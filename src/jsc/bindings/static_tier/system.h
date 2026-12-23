@@ -52,7 +52,7 @@ static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {
 // A negative position is the current one.
 static i64 sys_transfer(B writes, i64 fd, P bytes, u64 from, u64 count, f64 position) {
   if (from > LEN(bytes) || count > LEN(bytes) - from) return -EINVAL;
-  P at = DATA(bytes) + from;
+  P at = BYTES_OF(bytes) + from;
   return checked_call([&] { return position < 0 ? (writes ? write(fd, at, count) : read(fd, at, count)) : writes ? pwrite(fd, at, count, position) : pread(fd, at, count, position); });
 }
 // Whether a file has had just so many bytes. Its position stays, so it can be read again in another way.
@@ -65,7 +65,7 @@ static i64 sys_open_cached(P name) {
   size_t size;
   return Natives::Files::openCached(Path(name), size);
 }
-static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)DATA(bytes), LEN(bytes) }); }
+static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !lacks_pages_for(4 * size); }
 // Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
 static P sys_file_text(i64 fd, u64 size) {
@@ -147,14 +147,15 @@ static void sys_sleep(f64 ms) {
 static void bytes_random(P bytes) {
   static u8 pool[2048];
   static u64 left;
-  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)DATA(bytes), LEN(bytes));
+  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)BYTES_OF(bytes), LEN(bytes));
   if (left < LEN(bytes)) RAND_bytes(pool, left = sizeof pool);
-  copy_bytes(DATA(bytes), (P)pool + (left -= LEN(bytes)), LEN(bytes));
+  copy_bytes(BYTES_OF(bytes), (P)pool + (left -= LEN(bytes)), LEN(bytes));
   memset(pool + left, 0, LEN(bytes));
 }
 static P sys_uuid(void) {
   P s = str_new(36, 0), out = s + 16;
-  LEN(s) = 16, bytes_random(s), LEN(s) = 36;
+  Typed bytes { {}, 16, out };
+  bytes_random((P)&bytes);
   Chunk c = CHUNK(out), digits = CHUNK("0123456789abcdef");
   c[8] = (c[8] & 0xf3) | 8;
   Chunk first = look_up(digits, c >> 4), second = look_up(digits, c & 15);
@@ -167,16 +168,19 @@ static P sys_uuid(void) {
 // Text
 
 INLINE StringView view_of(P s) { return flatten(s), IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : StringView(std::span((const Latin1Character*)DATA(s), LEN(s))); }
+// It must start within them.
+static i64 find_in_bytes(P bytes, P part, u64 size, u64 from, B backward) {
+  u64 end = std::min<u64>(from + size, LEN(bytes));
+  if (size == 1) return find_byte((u8*)BYTES_OF(bytes), backward ? 0 : from, backward ? end : LEN(bytes), *part, backward);
+  if (backward) return highway_memrmem((u8*)BYTES_OF(bytes), end, (u8*)part, size);
+  P found = (P)memmem(BYTES_OF(bytes) + from, LEN(bytes) - from, part, size);
+  return found ? found - BYTES_OF(bytes) : -1;
+}
 // `part` has a character for each byte.
 static i64 bytes_find(P bytes, P part, u64 from, B backward) {
   flatten(part);
-  if (u64 end = std::min<u64>(from + LEN(part), LEN(bytes)); from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || LEN(part) == 1 || is_bulk(LEN(bytes)))) {
-    if (LEN(part) == 1) return find_byte((u8*)DATA(bytes), backward ? 0 : from, backward ? end : LEN(bytes), *DATA(part), backward);
-    if (backward) return highway_memrmem((u8*)DATA(bytes), end, (u8*)DATA(part), LEN(part));
-    P found = (P)memmem(DATA(bytes) + from, LEN(bytes) - from, DATA(part), LEN(part));
-    return found ? found - DATA(bytes) : -1;
-  }
-  StringView all(std::span((const Latin1Character*)DATA(bytes), LEN(bytes)));
+  if (from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || LEN(part) == 1 || is_bulk(LEN(bytes)))) return find_in_bytes(bytes, DATA(part), LEN(part), from, backward);
+  StringView all(std::span((const Latin1Character*)BYTES_OF(bytes), LEN(bytes)));
   return backward ? all.reverseFind(view_of(part), from) : all.find(view_of(part), from);
 }
 // These two convert to and from a string of UTF-16 bytes.
@@ -186,7 +190,7 @@ static P str_utf16(P s) {
 }
 static P bytes_utf16(P bytes, u64 from, u64 to) {
   u64 count = i64_max(std::min<u64>(to, LEN(bytes)) - std::min<u64>(from, LEN(bytes)), 0) / 2;
-  P out = str_narrowed(DATA(bytes) + from, count);
+  P out = str_narrowed(BYTES_OF(bytes) + from, count);
   return keep(P_V(bytes)), out;
 }
 static P num_radix(f64 x, i64 radix) { return str_of(JSC::toStringWithRadix(x, std::clamp<i64>(radix, 2, 36))); }

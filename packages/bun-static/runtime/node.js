@@ -80,7 +80,7 @@ function toBinarySlowly(text, encoding) {
 function fromBinarySlowly(binary, encoding) {
   "use shared";
   "use rare";
-  if (binary.length > HUGE) needRoom(binary.length);
+  if (binary.length > HUGE) needRoomForBytes(binary.length);
   const [code, bytes] = [encodingOf(encoding), filledWith($typed("Buffer", binary.length), binary)];
   if (code < 0) return ask("encoding text", binary, "latin1", encoding);
   for (let i = 0; code === 4 && i < bytes.length; i++) bytes[i] &= 127;
@@ -123,7 +123,7 @@ const filledWith = (bytes, binary) => ($c_bytes_write(bytes, 0, binary), bytes);
 function localBytes(x, anyView) {
   const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, +!anyView) : -1;
   if (!$is(x, "host") || size < 0 || (__leavesBytes && size > 2 ** 29)) return x;
-  if (size > HUGE) needRoom(size);
+  if (size > HUGE) needRoomForBytes(size);
   const copy = $typed("Buffer", size);
   return ($c_host_view_copy(idOf(x) | 0, copy), copy);
 }
@@ -131,7 +131,7 @@ function localBytes(x, anyView) {
 function bytesOf(data, encoding) {
   if (typeof data === "string") {
     const binary = toBinary(data, textOnly(encoding) || "utf8");
-    if (binary.length > HUGE) needRoom(binary.length);
+    if (binary.length > HUGE) needRoomForBytes(binary.length);
     return filledWith($typed("Buffer", binary.length), binary);
   }
   const view = localBytes(__open ? storageOf(data) : data, true);
@@ -157,7 +157,7 @@ function allocator(name) {
       "use factory";
       if ($fold(isTooLarge, size)) $unsupported("a typed array this long");
       if (typeof size === "number" && size > MAX_BYTES && size <= 2 ** 32) return unusualView(Buffer, size);
-      if (typeof size === "number" && size > HUGE && size <= MAX_BYTES) needRoom(size);
+      if (typeof size === "number" && size > HUGE && size <= MAX_BYTES) needRoomForBytes(size);
       return $typed(
         "Buffer",
         typeof size === "number" && size >= 0 && size < 2 ** 32 ? size >>> 0 : refuse("Buffer", name, size),

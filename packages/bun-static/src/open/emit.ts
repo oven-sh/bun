@@ -55,6 +55,7 @@ import type { Ownership } from "../ownership";
 import { targets, written } from "../plan";
 import {
   convert,
+  bytesOf,
   DATA,
   EXTRA,
   HEADER,
@@ -147,7 +148,7 @@ const elementAt = (array: Node) => place("V", add(load(DATA(array)), mul(INDEX, 
 const GETTER = variable("getter");
 const findsGetter = (pair: Node) => seq(set(GETTER, load(word(load(DATA(pair)), 0, "V"))), ne(GETTER, 0));
 const BYTES: T.Kind = { bits: 0, has: c => c.name === "Uint8Array" || c.name === "Buffer" };
-const byteOf = (array: Node) => place("u8", add(load(DATA(array)), INDEX), 0);
+const byteOf = (array: Node) => place("u8", add(bytesOf(array), INDEX), 0);
 const listFlags = (array: Node) => load(word(load(word(array, 16)), 0));
 const allFlags = (array: Node) => bitOr(listFlags(array), load(word(RUNTIME["&state.list_flags"], 0)));
 /** Whether it can be the key of a site. */
@@ -678,7 +679,7 @@ export class OpenEmitter extends Emitter {
           this.#isElement(array, index, rep === "u8" ? BYTES : { bits: 0, has: c => c === only }),
           fits,
         );
-        const at = place(rep, add(load(DATA(boxed(array))), mul(INDEX, this.plan.sizeOf(rep))), 0);
+        const at = place(rep, add(bytesOf(boxed(array)), mul(INDEX, this.plan.sizeOf(rep))), 0);
         return when(isElement, body(at), rest);
       }, otherwise);
   }
@@ -690,7 +691,7 @@ export class OpenEmitter extends Emitter {
         const rep = this.plan.elementRep(c);
         return when(
           eq(this.tagAt(o), this.plan.tags.get(c)!),
-          body(place(rep, add(load(DATA(o)), mul(INDEX, this.plan.sizeOf(rep))), 0)),
+          body(place(rep, add(bytesOf(o), mul(INDEX, this.plan.sizeOf(rep))), 0)),
         );
       },
     );
@@ -706,7 +707,7 @@ export class OpenEmitter extends Emitter {
       if (this.inference.snapshot.words.has(name))
         otherwise = when(
           this.#isElement(array, index, { bits: 0, has: c => c.name === name }),
-          body(place(rep, add(load(DATA(boxed(array))), mul(INDEX, 4)), 0)),
+          body(place(rep, add(bytesOf(boxed(array)), mul(INDEX, 4)), 0)),
           otherwise,
         );
     return otherwise;
@@ -1259,7 +1260,7 @@ export class OpenEmitter extends Emitter {
           );
         const { cls } = inference.brandedPart(a.type, b.type.only);
         const prototype = image.address(b.type.only.prototype);
-        const isDirect = cls[0]?.indexed ? NO : eq(load(word(boxed(a), 8)), prototype);
+        const isDirect = cls.some(c => c.indexed) ? NO : eq(load(word(boxed(a), 8)), prototype);
         const isBranded = this.isKind(a, { bits: 0, has: c => cls.includes(c) });
         return this.made(and(isBranded, or(isDirect, native("dyn_inherits", boxed(a), prototype))), "B");
       }

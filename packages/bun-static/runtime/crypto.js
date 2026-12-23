@@ -171,7 +171,7 @@ provide("node:crypto", {
       return soon(() => void callback(null, randomized($typed("Buffer", size >>> 0))));
     if (callback !== undefined) return fallBack(randomBytes, undefined, size, callback);
     if (typeof size === "number" && size > HUGE && size < 2 ** 31)
-      size > MAX_BYTES ? refuseLength(0, "") : needRoom(size);
+      size > MAX_BYTES ? refuseLength(0, "") : needRoomForBytes(size);
     return randomized(
       $typed(
         "Buffer",

@@ -278,6 +278,8 @@ export const tagOf = (p: Node) => node("Load16Z", "w", [p], accessOf(HEADER(p)))
 export const LENGTH = (p: Node) => place("u32", p, 4, "length");
 export const DATA = (p: Node) => place("R", p, 8, "data");
 export const EXTRA = (p: Node) => place("u32", p, 12, "extra");
+/** Where those of a typed array are. It takes the place of both. */
+export const bytesOf = (view: Node) => load(place("i64", view, 8, "data"));
 export const lengthOf = (p: Node) => load(LENGTH(p));
 /** Where the characters are, of a string that may be a rope. */
 export const charactersOf = (s: Node) =>
@@ -369,7 +371,7 @@ const bytesAt = (address: Node, { x: size }: Node, { x: big }: Node) =>
   );
 /** Its place as a float and as an integer. One whose bytes are in reverse passes through the frame. */
 function floatAt(view: Node, at: Node, { x: size }: Node, { x: big }: Node) {
-  const address = big ? slot("float", 8) : add(load(DATA(view)), at);
+  const address = big ? slot("float", 8) : add(bytesOf(view), at);
   return (size === 4n ? ["f32", "u32"] : ["f64", "i64"]).map(rep => place(rep, address, 0));
 }
 
@@ -464,15 +466,15 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
   bytes_get: (view, at, size, big) =>
     size.op !== "Const" || big.op !== "Const"
       ? native("bytes_get", view, at, size, big)
-      : bytesAt(add(load(DATA(view)), at), size, big)
+      : bytesAt(add(bytesOf(view), at), size, big)
           .map((p, n) => shl(load(p), 8 * n))
           .reduce((a, b) => add(a, b)),
   bytes_set: (view, at, size, big, value) =>
     size.op !== "Const" || big.op !== "Const"
       ? native("bytes_set", view, at, size, big, value)
-      : once(add(load(DATA(view)), at), to => bytesAt(to, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
+      : once(add(bytesOf(view), at), to => bytesAt(to, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
   re_search: (code, ...rest) =>
-    once(load(place("R", add(load(DATA(code)), shl(lengthOf(code), 2)), -4, "constant")), entry =>
+    once(load(place("R", add(bytesOf(code), shl(lengthOf(code), 2)), -4, "constant")), entry =>
       choose(ne(entry, 0), node("CCall", "i", [entry, ...rest], "writes"), native("re_search", code, ...rest)),
     ),
   re_capture: n => load(registerAt(n)),

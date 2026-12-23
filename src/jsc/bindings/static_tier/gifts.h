@@ -130,7 +130,7 @@ static void host_take_more(u64 may_come_back) {
 }
 static void host_take_bytes(P to) {
   auto [size, from] = take_item();
-  if (size) memcpy(DATA(to), from, std::min<u64>(size, LEN(to)));
+  if (size) memcpy(BYTES_OF(to), from, std::min<u64>(size, LEN(to)));
 }
 // If the promise is fulfilled, this leaves its value as a message to the program.
 static B host_read_result(u64 id) {

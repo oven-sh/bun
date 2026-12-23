@@ -29,7 +29,7 @@ static i64 weak_next_dead(P list, u64 from) {
 // Fills a table of a Map with those of the first entries of another that are not deleted. They may be the same.
 static void weak_link(P table, P old, u64 length) {
   u32 buckets = LEN(table) / 3, count = 0;
-  i32 *heads = (i32*)DATA(table), *to = heads + buckets, *from = (i32*)DATA(old) + LEN(old) / 3;
+  i32 *heads = (i32*)BYTES_OF(table), *to = heads + buckets, *from = (i32*)BYTES_OF(old) + LEN(old) / 3;
   if (table == old) memset(heads, 0, 4ul * buckets);
   for (i32* end = from + 2 * std::min<u64>(length, LEN(old) / 3); from < end && count < buckets; from += 2)
     if (i32 hash = *from; hash >= 0) to[0] = hash, to[1] = std::exchange(heads[hash & (buckets - 1)], ++count), to += 2;

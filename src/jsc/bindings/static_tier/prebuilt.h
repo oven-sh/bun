@@ -62,7 +62,7 @@ template<typename Inner> static u64 digest_with(V v, Inner of_inner) {
   for (const Field& f : fields_of(p)) add(digest_of_leaf(f.key)), add_value(value_in(p, f));
   if (is_function(v)) add((u64)INFO(p)), add_all(p + 24, INFO(p)->captures);
   else if (is_list(p)) add_all(DATA(p), LEN(p));
-  else if (is_tagged(v, I8_TAG, BYTES_TAG)) for (u8 byte : TAG(p) == BYTES_TAG ? std::span<u8>((u8*)DATA(p), +LEN(p)) : bytes_in(v)) add(byte);
+  else if (is_tagged(v, I8_TAG, BYTES_TAG)) for (u8 byte : TAG(p) == BYTES_TAG ? std::span<u8>((u8*)BYTES_OF(p), +LEN(p)) : bytes_in(v)) add(byte);
   return digest;
 }
 typedef HashMap<R, u64> Digests;

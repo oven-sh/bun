@@ -511,7 +511,7 @@ static V part_copy_elements(V first, V end, V to, V to_offset, V from, V from_of
   i64 start = V_i64(first), count = V_i64(end) - start, a = start + V_i64(to_offset), b = start + V_i64(from_offset);
   if (count <= 0 || a + count > LEN(to) || b + count > LEN(from)) return boolean(false);
   i64 size = "\1\1\1\2\2\4\4\4\10"[SHORT_TAG(to) - I8_TAG];
-  P target = DATA(to) + a * size, source = DATA(from) + b * size;
+  P target = BYTES_OF(to) + a * size, source = BYTES_OF(from) + b * size;
   // There, the loop reads what it has written.
   if (target > source && target < source + count * size) return boolean(false);
   memmove(target, source, count * size);
@@ -524,7 +524,7 @@ SHORTCUT(typed_fill) {
   NEED(is_tagged(self, I8_TAG, F64_TAG) && LEN(self) && V_is_number(a) && is_position(b) && is_position(c));
   i64 from = relative(b, LEN(self), 0), size = "\1\1\1\2\2\4\4\4\10"[SHORT_TAG(self) - I8_TAG], total = (relative(c, LEN(self), LEN(self)) - from) * size;
   if (total > 0) typed_set(V_P(self), from, V_f64(a));
-  for (i64 done = size; done < total; done *= 2) copy_bytes(DATA(self) + from * size + done, DATA(self) + from * size, i64_min(done, total - done));
+  for (i64 done = size; done < total; done *= 2) copy_bytes(BYTES_OF(self) + from * size + done, BYTES_OF(self) + from * size, i64_min(done, total - done));
   return self;
 }
 // One that is detached is empty.
@@ -533,8 +533,7 @@ template<B is_backward, B wants_index> static V search_buffer(SIX) {
   NEED(has_bytes(self) && (!b || (V_is_number(b) && V_f64(b) >= 0)) && !c && !d);
   NEED(V_is_number(a) || has_bytes(a) || (is_text(a) && LEN(a) - 1 < MAX_COPIED && !IS_WIDE(a) && is_ascii(DATA(a), LEN(a))));
   P part = V_is_number(a) ? str_unit((u8)to_int32(V_f64(a))) : V_P(a);
-  Sequence wanted { { STRING_TAG }, LEN(part), P_R(DATA(part)), 0 };
-  i64 at = bytes_find(V_P(self), (P)&wanted, clamped(b, LEN(self), is_backward * LEN(self)), is_backward);
+  i64 at = find_in_bytes(V_P(self), start_of_bytes(part), LEN(part), clamped(b, LEN(self), is_backward * LEN(self)), is_backward);
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }
 constexpr auto part_buffer_index_of = search_buffer<false, true>, part_buffer_last_index_of = search_buffer<true, true>, part_buffer_includes = search_buffer<false, false>;
@@ -1307,19 +1306,19 @@ static i64 size_in_utf8(V s, V encoding) {
 SHORTCUT(byte_length) { i64 size = size_in_utf8(a, b); NEED(size >= 0); return i64_V(size); }
 static V buffer_with(P data, u64 size) {
   P bytes = part_alloc(32);
-  *(Sequence*)bytes = Sequence { { BUFFER_TAG }, size, P_R(data), OWNS_DATA };
+  *(Typed*)bytes = Typed { { BUFFER_TAG | OWNS_BYTES }, size, data };
   return set_body(bytes + 16, REALM->empty_shape, parts.buffer_prototype, 0, 0), P_V(bytes);
 }
 // A long text does not fit in the cache, so this reads it once and hopes that it is nearly all ASCII. Otherwise 0.
 static V encode_hopefully(P s) {
   constexpr u64 STEP = 2048;
   u64 room = usable_size(LEN(s) + LEN(s) / 32 + 3 * STEP), size = 0;
-  if (!has_room(room)) return 0;
-  P data = alloc_text(room, false);
+  if (!has_room_for_bytes(room)) return 0;
+  P data = try_outside(room, false) ?: alloc_text(room, false);
   for (u64 from = 0, to; from < LEN(s); from = to) {
     to = LEN(s) - from <= STEP ? LEN(s) : from + STEP - is_pair(s, from + STEP - 1);
     u64 written = size > from + LEN(s) / 32 ? 0 : simdutf::convert_utf16_to_utf8((const char16_t*)CHARS(s) + from, to - from, data + size);
-    if (!written) return dealloc(data), 0;
+    if (!written) return dealloc_bytes(data), 0;
     size += written;
   }
   return buffer_with(data, size);
@@ -1329,8 +1328,8 @@ SHORTCUT(buffer_from) {
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);
   NEED(size > 0 && size < MAX_LENGTH);
-  if (!has_room(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = alloc_packed_text(size, false);
+  if (!has_room_for_bytes(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+  P data = try_outside(size, false) ?: alloc_packed_text(size, false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);
@@ -1433,8 +1432,8 @@ OUTLINE V prepare_pattern(SIX) {
   NEED(!(flags & (IS_FOREIGN | (refused))))
 OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   P code = V_P(FIELD(re, PATTERN_CODE));
-  if (auto* p = (YarrProgram*)DATA(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
-  u32 compiled = UNTYPED(u32, DATA(code) + 4ul * (LEN(code) - 1));
+  if (auto* p = (YarrProgram*)BYTES_OF(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
+  u32 compiled = UNTYPED(u32, BYTES_OF(code) + 4ul * (LEN(code) - 1));
   if (compiled && !is_prebuilding) FIELD(re, PATTERN_FLAGS) = (V)FIELD(re, PATTERN_FLAGS) + 256ul * compiled;
   return compiled ? generated<i64>(compiled, s, from, sticky) : re_search(code, s, from, sticky);
 }

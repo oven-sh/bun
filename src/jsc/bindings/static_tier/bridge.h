@@ -21,7 +21,7 @@ constexpr u64 SPARE_PAGES = (64 << 20) / PAGE;
 // Or has taken half the room that was left. Nothing else may collect while only the engine's strings arrive.
 INLINE u64 next_page_limit(void) {
   i64 left = PAGE_LIMIT - std::max(first_own_page, FIRST_PAGE) - state.used_pages;
-  return state.used_pages + std::clamp<i64>(left / 2, SPARE_PAGES / 4, state.used_pages + SPARE_PAGES);
+  return pages_in_use() + std::clamp<i64>(left / 2, SPARE_PAGES / 4, pages_in_use() + SPARE_PAGES);
 }
 constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
 // In place of the node of an object that only the tables hold, and that no edge starts or ends at.
@@ -249,13 +249,13 @@ static u64 engine_size(void) {
 static B has_engine_grown(void) {
   u64 bytes = engine_size();
   BRIDGE.relieved_bytes = std::min(BRIDGE.relieved_bytes, bytes);
-  return bytes > 2 * BRIDGE.relieved_bytes + (state.used_pages + SPARE_PAGES) * PAGE;
+  return bytes > 2 * BRIDGE.relieved_bytes + (pages_in_use() + SPARE_PAGES) * PAGE;
 }
 // Nor does the weight of a cycle show how much of the engine's heap it holds. That survives the engine's own collections.
 static B have_survivors_grown(void) {
   u64 bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
   BRIDGE.surviving_bytes = std::min(BRIDGE.surviving_bytes, bytes);
-  return bytes > 2 * BRIDGE.surviving_bytes + (state.used_pages + SPARE_PAGES / 4) * PAGE;
+  return bytes > 2 * BRIDGE.surviving_bytes + (pages_in_use() + SPARE_PAGES / 4) * PAGE;
 }
 // The size of an object does not tell what it leads to, so the growth of the engine's heap counts too.
 static B is_sweep_due(void) {
@@ -427,16 +427,16 @@ static String share_text(P s) {
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
 static JSObject* share_bytes(P bytes, B is_shared) {
   note_shared(bytes);
-  auto buffer = JSC::ArrayBuffer::createFromBytes({ (const u8*)DATA(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
+  auto buffer = JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
   if (is_shared) buffer->makeShared();
-  if (HAS_WASM && !(EXTRA(bytes) & OWNS_DATA)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
+  if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
   return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer));
 }
 
 // Detaches a buffer and gives its storage to an empty one, unless the engine may still be using that.
 static B dyn_transfer(P to, P bytes, u64 epoch) {
-  if (TAG(to) != BYTES_TAG || TAG(bytes) != BYTES_TAG || !(EXTRA(bytes) & OWNS_DATA) || is_prebuilding) return false;
+  if (TAG(to) != BYTES_TAG || TAG(bytes) != BYTES_TAG || !owns_bytes(bytes) || is_prebuilding) return false;
   if (the_bridge && BRIDGE.shared.contains(bytes)) return false;
   u32 size = LEN(bytes);
   dyn_detach(bytes, epoch);
@@ -739,12 +739,12 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   }
   if (BRIDGE.turns % 16 == 0) watch_memory();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
-  B has_grown = state.used_pages > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
+  B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
   if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;
   u64 next = 2 * std::exchange(BRIDGE.limit, UINT64_MAX);
   u64 page_limit = std::exchange(BRIDGE.page_limit, UINT64_MAX);
-  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + state.used_pages * PAGE), JSC::jsBoolean(has_survivors) });
+  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + pages_in_use() * PAGE), JSC::jsBoolean(has_survivors) });
   if (has_survivors) BRIDGE.surviving_bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
   if (has_grown) BRIDGE.relieved_bytes = engine_size();
   BRIDGE.page_limit = has_grown ? next_page_limit() : page_limit;
@@ -1579,7 +1579,7 @@ static B host_release(u64 id, B is_unused) {
 }
 // A small cycle can hold much of the engine's memory.
 static void host_tidy(void) {
-  if (BRIDGE.held_bytes < 2 * BRIDGE.lasting_bytes + (state.used_pages + SPARE_PAGES / 2) * PAGE) return;
+  if (BRIDGE.held_bytes < 2 * BRIDGE.lasting_bytes + (pages_in_use() + SPARE_PAGES / 2) * PAGE) return;
   BRIDGE.lasting_bytes = BRIDGE.held_bytes;
   collect_all();
 }
@@ -1679,7 +1679,7 @@ static i64 host_view_size(u64 id, u64 mode) {
   return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)MAX_BYTES ? view->byteLength() : -1l;
 }
 static void host_view_copy(u64 id, P to) {
-  if (auto* view = view_at(id); view && view->byteLength()) memmove(DATA(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));
+  if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));
 }
 // False unless it is an element of a typed array of numbers.
 static B host_set_byte(P handle, u64 n, f64 x) {

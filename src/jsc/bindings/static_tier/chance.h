@@ -10,7 +10,7 @@ static void forbid_stores(u64 from, u64 to) {
 }
 // A build, a check, an inspection and a run under stress have to be the same each time. With a seed of 0, nothing moves.
 static void choose_layout(void) {
-  u64 dice[5] {}, slide = HEAP_SLIDE;
+  u64 dice[6] {}, slide = HEAP_SLIDE;
   // The environment has no say in an ordinary executable.
   const char* given = CAN_STRESS || program.checking ? getenv("BUN_STATIC_LAYOUT") ?: getenv("BUN_STATIC_STRESS") : program.inspects ? getenv("BUN_STATIC_LAYOUT") : nullptr;
   if (given || program.checking || program.inspects) {
@@ -27,6 +27,7 @@ static void choose_layout(void) {
   state.stack_top = HEAP, state.desk = &state.fixed_desk;
   if (!dice[0] || program.prebuilt == PREBUILDS) return;
   u64 page = getpagesize();
+  state.outside_dice = dice[5];
   state.stack_top -= SEGMENT + (dice[0] % STACK_SLIDE & -16);
   if ((CAN_STRESS || program.checking) && getenv("BUN_STATIC_DEEP")) state.stack_top -= HEAP - DEEP;
   // Text spells many of these addresses, and would pass for stale words.

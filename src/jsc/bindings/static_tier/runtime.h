@@ -149,7 +149,7 @@ KEPT_VARIABLES
 static P bytes_text(P bytes, u64 from, u64 to, B utf8) {
   to = std::min<u64>(to, LEN(bytes));
   if (from >= to) return EMPTY;
-  return utf8 ? str_decode((u8*)DATA(bytes) + from, to - from) : str_latin1(DATA(bytes) + from, to - from);
+  return utf8 ? str_decode((u8*)BYTES_OF(bytes) + from, to - from) : str_latin1(BYTES_OF(bytes) + from, to - from);
 }
 // There are 16 digits or 64.
 static P bytes_digits(P bytes, u64 from, u64 to, P digits, B pads) {
@@ -157,7 +157,7 @@ static P bytes_digits(P bytes, u64 from, u64 to, P digits, B pads) {
   if (from >= to) return EMPTY;
   u64 count = to - from, length = LEN(digits) == 16 ? 2 * count : (count + 2) / 3 * 4;
   P s = str_new(length, 0), out = s + 16, table = DATA(digits);
-  const u8 *in = (u8*)DATA(bytes) + from, *end = in + count;
+  const u8 *in = (u8*)BYTES_OF(bytes) + from, *end = in + count;
   if (LEN(digits) == 16) {
     for (; end - in >= 8; in += 8, out += 16) {
       WideChunk pairs = __builtin_convertvector(*(HalfChunk*)in, WideChunk);
@@ -211,13 +211,13 @@ static P str_undigits(P s, P values, u64 bits) {
     memcpy(out, &bytes, 12);
   }
   if (bits == 6 && !IS_WIDE(s) && LEN(values) >= 123)
-    for (const u8 *in = (u8*)DATA(s), *table = (u8*)DATA(values); n + 4 <= end && std::max({ in[n], in[n + 1], in[n + 2], in[n + 3] }) < 123; n += 4, out += 3) {
+    for (const u8 *in = (u8*)DATA(s), *table = (u8*)BYTES_OF(values); n + 4 <= end && std::max({ in[n], in[n + 1], in[n + 2], in[n + 3] }) < 123; n += 4, out += 3) {
       u32 a = table[in[n]], b = table[in[n + 1]], c = table[in[n + 2]], d = table[in[n + 3]];
       if ((a | b | c | d) > 63) break;
       out[0] = a << 2 | b >> 4, out[1] = b << 4 | c >> 2, out[2] = c << 6 | d;
     }
   for (; n < end; n++) {
-    u32 c = str_code(s, n), digit = c < LEN(values) ? (u8)DATA(values)[c] : 255;
+    u32 c = str_code(s, n), digit = c < LEN(values) ? (u8)BYTES_OF(values)[c] : 255;
     if (digit >> bits) return nullptr;
     held = held << bits | digit;
     if ((count += bits) >= 8) *out++ = held >> (count -= 8);
@@ -228,33 +228,33 @@ static i64 bytes_move(P target, u64 at, P source, u64 from, u64 to) {
   to = std::min<u64>(to, LEN(source));
   if (from >= to || at >= LEN(target)) return 0;
   u64 count = std::min(to - from, LEN(target) - at);
-  memmove(DATA(target) + at, DATA(source) + from, count);
+  memmove(BYTES_OF(target) + at, BYTES_OF(source) + from, count);
   return count;
 }
 static void bytes_fill(P bytes, u64 from, u64 to, u64 value) {
   to = std::min<u64>(to, LEN(bytes));
-  if (from < to) memset(DATA(bytes) + from, value, to - from);
+  if (from < to) memset(BYTES_OF(bytes) + from, value, to - from);
 }
 static i64 bytes_compare(P a, P b) {
-  i64 order = (LEN(a) && LEN(b) ? memcmp(DATA(a), DATA(b), i64_min(LEN(a), LEN(b))) : 0) ?: (i64)LEN(a) - LEN(b);
+  i64 order = (LEN(a) && LEN(b) ? memcmp(BYTES_OF(a), BYTES_OF(b), i64_min(LEN(a), LEN(b))) : 0) ?: (i64)LEN(a) - LEN(b);
   return (order > 0) - (order < 0);
 }
 static i64 bytes_write(P target, u64 at, P s) {
   flatten(s);
-  if (!IS_WIDE(s)) return bytes_move(target, at, s, 0, LEN(s));
+  if (Typed bytes { {}, LEN(s), DATA(s) }; !IS_WIDE(s)) return bytes_move(target, at, (P)&bytes, 0, LEN(s));
   u64 count = 0;
-  for (; count < LEN(s) && at < LEN(target); count++) DATA(target)[at++] = str_code(s, count);
+  for (; count < LEN(s) && at < LEN(target); count++) BYTES_OF(target)[at++] = str_code(s, count);
   return count;
 }
 // Step 0 starts a hash, 1 adds the bytes, and 2 writes the digest over them.
 static void bytes_hash(P context, u64 size, u64 step, P bytes) {
   auto run = [&]<typename Context>(int (*start)(Context*), auto add, auto finish) {
     // Copying it takes longer than a short input does.
-    Context copy, *c = (u64)DATA(context) % alignof(Context) ? &copy : (Context*)DATA(context);
+    Context copy, *c = (u64)BYTES_OF(context) % alignof(Context) ? &copy : (Context*)BYTES_OF(context);
     RELEASE_ASSERT(LEN(context) >= sizeof copy && (step != 2 || LEN(bytes) == size));
-    if (UNLIKELY(c == &copy)) memcpy(c, DATA(context), sizeof copy);
-    step == 0 ? start(c) : step == 1 ? add(c, DATA(bytes), LEN(bytes)) : finish((u8*)DATA(bytes), c);
-    if (UNLIKELY(c == &copy)) memcpy(DATA(context), c, sizeof copy);
+    if (UNLIKELY(c == &copy)) memcpy(c, BYTES_OF(context), sizeof copy);
+    step == 0 ? start(c) : step == 1 ? add(c, BYTES_OF(bytes), LEN(bytes)) : finish((u8*)BYTES_OF(bytes), c);
+    if (UNLIKELY(c == &copy)) memcpy(BYTES_OF(context), c, sizeof copy);
   };
   if (size == 16) run(MD5_Init, MD5_Update, MD5_Final);
   if (size == 20) run(SHA1_Init, SHA1_Update, SHA1_Final);
@@ -266,22 +266,23 @@ static void bytes_hash(P context, u64 size, u64 step, P bytes) {
 // Adds the first block of an HMAC.
 static void bytes_hash_key(P context, u64 size, P key, u64 mask) {
   u32 length = size > 32 ? 128 : 64, count = std::min<u32>(LEN(key), length);
-  P room = alloc(length), from = DATA(key);
+  P room = alloc(length), from = BYTES_OF(key);
   memset(room, mask, length);
   for (u32 n = 0; n < count; n++) room[n] ^= from[n];
-  Sequence block { {}, length, P_R(room) };
+  Typed block { {}, length, room };
   bytes_hash(context, size, 1, (P)&block);
   dealloc(room);
 }
 // Adds the UTF-8 of a string, in pieces that stay in the cache.
 static void bytes_hash_text(P context, u64 size, P s) {
   if (stays_rope(s)) return hash_rope(context, size, s);
-  if (!IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return bytes_hash(context, size, 1, s);
+  if (Typed bytes { {}, LEN(s), DATA(s) }; !IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return bytes_hash(context, size, 1, (P)&bytes);
   constexpr u64 STEP = 2048;
   P room = alloc(3 * i64_min(LEN(s), STEP) + 1);
   for (u64 from = 0, to; from < LEN(s); from = to) {
     to = LEN(s) - from <= STEP ? LEN(s) : from + STEP - is_pair(s, from + STEP - 1);
-    Sequence piece { {}, to - from, P_R(DATA(s) + (from << IS_WIDE(s))), IS_WIDE(s) }, bytes { {}, encode_to(room, (P)&piece) - room, P_R(room) };
+    Sequence piece { {}, to - from, P_R(DATA(s) + (from << IS_WIDE(s))), IS_WIDE(s) };
+    Typed bytes { {}, encode_to(room, (P)&piece) - room, room };
     bytes_hash(context, size, 1, (P)&bytes);
   }
   dealloc(room);
@@ -315,7 +316,7 @@ static B bytes_text_fits(P bytes, u64 from, u64 to, i64 encoding) {
   u64 count = to - from;
   if (encoding) return str_fits(encoding == 7 ? 2 * count : encoding > 4 ? (count + 2) / 3 * 4 : count >> (encoding == 2), encoding == 2);
   if (count < MAX_LENGTH && !lacks_pages_for(16 + 2 * count)) return true;
-  P start = DATA(bytes) + from;
+  P start = BYTES_OF(bytes) + from;
   if (!simdutf::validate_utf8(start, count)) return str_fits(count, WIDE);
   u8 highest = 0;
   for (u8 byte : std::span(start, count)) highest = std::max(highest, byte);

@@ -79,7 +79,7 @@ struct DanglingSearch {
     if ((u64)p >= HEAP && !has_objects(*PAGE_OF(p))) return;
     if (tag >= SYMBOL_TAG) add_inferred(p);
     else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
-    else if (tag >= ARRAY_TAG) add_body((Body*)(p + 16)), add_storage(DATA(p), tag < I8_TAG ? LEN(p) : 0);
+    else if (tag >= ARRAY_TAG) add_body((Body*)(p + 16)), tag < I8_TAG ? add_storage(DATA(p), LEN(p)) : is_outside(BYTES_OF(p)) ? (void)0 : add_storage(BYTES_OF(p), 0);
     else if (tag >= FUNCTION_TAG) add_body((Body*)(p + 4)), add_all(p + 24, skips_coroutines && !((Body*)(p + 4))->proto ? 0 : INFO(p)->captures);
     else if (tag >= OBJECT_TAG) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));

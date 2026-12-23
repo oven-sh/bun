@@ -238,7 +238,7 @@ template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto
   if (UNLIKELY(LEN(s) > MAX_SMALL)) s = shelve_new_string(s, R_P(recent.string));
   return recent = { P_R(s), hash }, has_recent_texts = true, P_V(s);
 }
-// With "is_utf8", the source only looks like a string, so nothing may become a view of it.
+// With "is_utf8", the source is a range of bytes, so nothing may become a view of it.
 // With "is_tight", the result might not fit, so it looks at the heap after each stretch of the text.
 template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader {
   // The values of the objects and arrays that are open.
@@ -255,7 +255,9 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   ALWAYS_INLINE B may_go_on() { return !is_tight || LIKELY(at <= next_look) || finds_room(0); }
   ALWAYS_INLINE B fits(u64 bytes) { return !is_tight || LIKELY(bytes <= STRETCH) || finds_room(bytes); }
   ALWAYS_INLINE B push(V list, V v) { return (!is_tight || LIKELY(LEN(list) < EXTRA(list) >> 2) || fits(16ul * LEN(list))) && part_push(list, v) != HOLE; }
-  i32 unit() { return at < LEN(source) ? ((Unit*)DATA(source))[at] : -1; }
+  ALWAYS_INLINE P characters() { return is_utf8 ? BYTES_OF(source) : DATA(source); }
+  ALWAYS_INLINE B goes_on_with(P key) { return is_utf8 ? !IS_WIDE(key) && same_bytes(characters() + at, DATA(key), LEN(key)) : str_matches(V_P(source), key, at); }
+  i32 unit() { return at < LEN(source) ? ((Unit*)characters())[at] : -1; }
   static Unit once(const Unit* unit) { return is_utf8 ? read_once<Unit>(unit) : *unit; }
   i32 peek() {
     for (;; at++) if (i32 c = unit(); c > 32 || (c != 32 && c != 10 && c != 13 && c != 9)) return c;
@@ -273,7 +275,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   u64 plain_end() { return plain_end(at); }
   ALWAYS_INLINE u64 plain_end(u64 at) {
     if (!is_utf8) return str_plain_end(V_P(source), at);
-    auto odd = [&](u64 n) __attribute__((always_inline)) { return is_odd(CHUNK(DATA(source) + n)); };
+    auto odd = [&](u64 n) __attribute__((always_inline)) { return is_odd(CHUNK(characters() + n)); };
     u64 n = at, end = LEN(source);
     if (u64 hits = hits_of(odd(n))) return i64_min(n + first_of(hits), end);
     for (n += 16; n + 16 < end && !hits_of(odd(n) | odd(n + 16));) n += 32;
@@ -298,7 +300,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   }
   // It is a copy, or it would keep the whole text alive.
   V plain_string(u64 from, u64 length) {
-    const Unit* units = (Unit*)DATA(source) + from;
+    const Unit* units = (Unit*)characters() + from;
     if (is_utf8 && length == 1) {
       u8 c = once(units);
       if (UNLIKELY((i8)(c ^ 2) <= 32 || c == '\\')) has_changed = true;
@@ -368,7 +370,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   }
   // Copies up to what is neither plain nor an escape of one letter, or until the room is used up.
   template<typename To> u64 unescape(u64 to) {
-    const Unit *start = (Unit*)DATA(source), *from = start + at, *last = start + i64_min(LEN(source), at + text_capacity - to) - 17;
+    const Unit *start = (Unit*)characters(), *from = start + at, *last = start + i64_min(LEN(source), at + text_capacity - to) - 17;
     To* out = (To*)text + to;
 #if CPU(X86_64)
     if constexpr (sizeof(Unit) == 1) if (last - from > 128 && vector_size() == 64) std::tie(out, from) = unescape_by_lines(out, from, last, is_utf8);
@@ -390,7 +392,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   }
   // From a byte that is not ASCII. Returns how many units that has added, or 0 for an error.
   [[gnu::noinline]] u64 decode(u64 to) {
-    const u8 *start = (u8*)DATA(source), *from = start + at, *end = start + LEN(source);
+    const u8 *start = (u8*)characters(), *from = start + at, *end = start + LEN(source);
     Portion portion;
     u64 size = 0, most = std::min<u64>(end - from, sizeof portion.bytes), found = 0;
     for (; size < most && !found; size += 16) {
@@ -442,7 +444,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     if (c == 't') return word("true", boolean(true));
     if (c == 'f') return word("false", boolean(false));
     if (c == 'n') return word("null", 1);
-    const Unit *units = (Unit*)DATA(source), *first = units + at + (c == '-'), *next = first, *end = units + LEN(source);
+    const Unit *units = (Unit*)characters(), *first = units + at + (c == '-'), *next = first, *end = units + LEN(source);
     u64 whole = 0;
     auto take_digits = [&] __attribute__((always_inline)) {
       const Unit* from = next;
@@ -470,14 +472,14 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     return fast_float::to_float(is_negative, fast_float::compute_float<fast_float::binary_format<f64>>(-places, whole), x), f64_V(x);
   }
   template<u64 size> ALWAYS_INLINE V word(const char (&text)[size], V meaning) {
-    return at + size - 1 <= LEN(source) && std::equal(text, text + size - 1, (Unit*)DATA(source) + at) ? (at += size - 1, meaning) : HOLE;
+    return at + size - 1 <= LEN(source) && std::equal(text, text + size - 1, (Unit*)characters() + at) ? (at += size - 1, meaning) : HOLE;
   }
   [[gnu::noinline]] V any_number(i32 c) {
     u64 from = at;
     at = from + (c == '-');
     if (!(unit() == '0' ? ++at : digits()) || (unit() == '.' && (at++, !digits())) || ((unit() | 32) == 'e' && (at++, at += unit() == '+' || unit() == '-', !digits()))) return HOLE;
-    Sequence piece { {}, at - from, P_R(DATA(source) + from * sizeof(Unit)), sizeof(Unit) - 1 };
-    if (is_utf8) return number_from_copy(DATA(&piece), at - from);
+    if (is_utf8) return number_from_copy(characters() + from, at - from);
+    Sequence piece { {}, at - from, P_R(characters() + from * sizeof(Unit)), sizeof(Unit) - 1 };
     if (size_t parsed; sizeof(Unit) == 2) return f64_V(WTF::parseDouble(std::span((const char16_t*)DATA(&piece), at - from), parsed));
     return f64_V(parse_number((P)&piece, true));
   }
@@ -501,7 +503,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   ALWAYS_INLINE static void copy_stored(V* to, V* from, u64 count) { while (count--) UNTYPED(V, to + count) = read_once<V>(from + count); }
   [[gnu::noinline]] V array(u32 depth) {
     u32 bottom = LEN(stack);
-    const Unit* units = (Unit*)DATA(source);
+    const Unit* units = (Unit*)characters();
     if (peek() != ']')
       for (u64 n = at, end = LEN(source);;) {
         if (!push(stack, value_at(units, n, end, depth + 1))) return HOLE;
@@ -521,10 +523,10 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   // Reads a key, if that leads to another shared shape. One that has come behind this shape before only needs comparing.
   Shape* follow(Shape* shape) {
     u64 end = plain_end(), length = end - at;
-    const Unit* units = (Unit*)DATA(source);
+    const Unit* units = (Unit*)characters();
     if (end == LEN(source) || units[end] != '"') return 0;
     JSONStep& step = json_steps[mix((u64)shape + (length << 16 | units[at] << 8 | units[end - 1])) % std::size(json_steps)];
-    if (UNLIKELY(step.from != P_R((P)shape) || LEN(R_P(step.key)) != length || !str_matches(V_P(source), R_P(step.key), at))) {
+    if (UNLIKELY(step.from != P_R((P)shape) || LEN(R_P(step.key)) != length || !goes_on_with(R_P(step.key)))) {
       Key key = key_of(plain_string(at, length));
       Shape* next = !(key & 1) && shape->count < i64_min(MAX_SHARED_KEYS, 96) && shape_find(shape, key) < 0 ? transition(shape, key, 0) : 0;
       if (!next) return 0;
@@ -550,7 +552,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   // The usual object has few keys, which have come in this order before. Its values wait in this frame.
   [[gnu::noinline]] V record(u32 depth) {
     V values[32];
-    const Unit* units = (Unit*)DATA(source);
+    const Unit* units = (Unit*)characters();
     u64 n = at, end = LEN(source), count = 0;
     R shape = REALM->empty_shape;
     // Skips white space.
@@ -631,7 +633,7 @@ SHORTCUT(parse_bytes) {
   NEED((is_tagged(a, BUFFER_TAG, BUFFER_TAG) || is_tagged(a, U8_TAG, U8_TAG)) && V_is_number(b) && V_is_number(c));
   i64 from = clamped(b, LEN(a), 0), length = clamped(c, LEN(a), 0) - from;
   NEED(length > 0 && length < MAX_LENGTH / 2);
-  Sequence range { { STRING_TAG }, length, P_R(DATA(a) + from), 0 };
+  Typed range { {}, length, BYTES_OF(a) + from };
   V result = JSONReader<u8, true>::read((V)&range);
   return keep(a), result == HOLE ? 0 : result;
 }

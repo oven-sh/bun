@@ -31,7 +31,7 @@ static f64 until_rest_is_due(f64 now) {
   if (INSPECTOR_WANTS(TO_REST)) return 0;
   if (STRESSING && stress.seed && stress.credit > 0 && !stress.below(4)) return 0;
   // A trimmed heap may not grow at all while most of it dies, so all new pages count, and not only those that are left.
-  i64 growth = i64_max(state.used_pages + dirty_pages - pages_at_rest, program.trims ? pages_since_rest : 0);
+  i64 growth = i64_max(pages_in_use() + dirty_pages + dirty_pages_outside() - pages_at_rest, program.trims ? pages_since_rest : 0);
   if (growth < (i64)(pages_at_rest / 16 + (2 << 20) / PAGE)) return since = 0, 1 << 30;
   if (since && put_off) {
     // It begins when a key has just been answered, even from a timer, unless that has started some work.
@@ -96,6 +96,7 @@ static void sys_rest(void) {
   doubt_clean_pages();
   // Moving takes memory of its own.
   purge(), collect_between_jobs(FULLY | TIGHTLY), purge(), purge_spans();
+  if (outside) outside->purge();
   advise(page_top << PAGE_BITS, i64_min((page_top << PAGE_BITS) + (2 << 20), HEAP_END), MADV_DONTNEED);
   // Of these, only a part is in use between two turns.
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
@@ -105,5 +106,5 @@ static void sys_rest(void) {
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0;
-  pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : state.used_pages, rest_cost = thread_time() - rested_at, rested_at += rest_cost;
+  pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : pages_in_use(), rest_cost = thread_time() - rested_at, rested_at += rest_cost;
 }

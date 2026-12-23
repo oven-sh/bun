@@ -828,6 +828,7 @@ INLINE P list_from(u64 count, auto item) {
 }
 static P dyn_list(u64 count, const V* values) { return list_from(count, [=](u64 n) { return UNTYPED(V, values + n); }); }
 INLINE B is_dynamic(P p) { return program.realm && TAG(p) <= BYTES_TAG; }
+INLINE B is_typed(P p) { return is_dynamic(p) ? TAG(p) >= I8_TAG : TAG(p) < program.tags && OUTLINE_OF(p).is_typed; }
 OUTLINE void destroy_shape(Shape* s) {
   forget_tally(s);
   dealloc_unless_image(s->properties);
@@ -857,7 +858,7 @@ INLINE i64 find_own(P o, Key key) {
 // Elements
 
 INLINE V typed_get(P a, u64 n) {
-  P data = DATA(a);
+  P data = BYTES_OF(a);
   switch (TAG(a)) {
   case I8_TAG: return f64_V(UNTYPED(i8, data + n));
   case I16_TAG: return f64_V(UNTYPED(i16, data + 2 * n));
@@ -870,7 +871,7 @@ INLINE V typed_get(P a, u64 n) {
   return f64_V(UNTYPED(u8, data + n));
 }
 INLINE void typed_set(P a, u64 n, f64 x) {
-  P data = DATA(a);
+  P data = BYTES_OF(a);
   if (TAG(a) == F32_TAG) return (void)(UNTYPED(f32, data + 4 * n) = x);
   if (TAG(a) == F64_TAG) return (void)(UNTYPED(f64, data + 8 * n) = x);
   u32 bits = TAG(a) == CLAMPED_TAG ? clamp_byte(x) : LIKELY(fabs(x) < 0x1p62) ? f64_i64(x) : wrap_int32(x);
@@ -1017,11 +1018,11 @@ static UNSANITIZED B complete_view_index(void) {
 static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
   if (TAG(bytes) != BYTES_TAG) return false;
   view_epoch += !is_prebuilding && view_epoch < MAX_LENGTH - 1;
-  u64 from = (u64)DATA(bytes), size = LEN(bytes);
-  B is_kept_by_views = EXTRA(bytes) & OWNS_DATA && !is_prebuilding;
+  u64 from = (u64)BYTES_OF(bytes), size = LEN(bytes);
+  B is_kept_by_views = owns_bytes(bytes) && !is_prebuilding;
   auto empty = [=](P o) __attribute__((always_inline)) {
-    if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !LEN(o) || (u64)DATA(o) - from >= size) return;
-    if (is_kept_by_views && !(EXTRA(o) & OWNS_DATA)) keep_data(o);
+    if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !LEN(o) || (u64)BYTES_OF(o) - from >= size) return;
+    if (is_kept_by_views && !owns_bytes(o)) keep_data(o);
     LEN(o) = 0;
   };
   empty(bytes);
@@ -1852,12 +1853,12 @@ static B dyn_define_all(P o, V all, P fields) {
 }
 
 // In units of 32 KB.
-static i64 dyn_used_pages(void) { return (HAS_PARTS ? state.used_pages * PAGE : marked_bytes) >> 15; }
+static i64 dyn_used_pages(void) { return (HAS_PARTS ? pages_in_use() * PAGE : marked_bytes) >> 15; }
 // Likewise, of the buffers that are too large to share a page.
 static i64 dyn_buffer_pages(void) {
   u64 pages = 0;
   for (u64 n = first_own_page; n < page_top; n++) pages += page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].is_bytes;
-  return pages * PAGE >> 15;
+  return (pages * PAGE + state.outside_bytes) >> 15;
 }
 // For each, a number that stands for its key and is negative for a brand, then its value.
 static P dyn_private_fields(P o) {

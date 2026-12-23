@@ -138,7 +138,7 @@ RARE void record_search(P pattern, P s) {
   B is_first = !cost;
   if (state.counting.cause || cost >= BUSY || ((cost += LEN(s) + 16) < BUSY && !is_first)) return;
   u32 crc = ~0u;
-  for (u64 at = 0, end = 4 * re_end((i32*)DATA(pattern), LEN(pattern)); at < end + 4; at++) crc = add_to_crc(crc, at < end ? DATA(pattern)[at] : 0);
+  for (u64 at = 0, end = 4 * re_end((i32*)BYTES_OF(pattern), LEN(pattern)); at < end + 4; at++) crc = add_to_crc(crc, at < end ? BYTES_OF(pattern)[at] : 0);
   note_use(~crc + (cost < BUSY)), note_use((IS_WIDE(s) ? crc : ~crc) + (cost < BUSY));
 }
 INLINE void note_search(P pattern, P s) {
@@ -147,7 +147,7 @@ INLINE void note_search(P pattern, P s) {
 // Fills in a program that has room for the source and for a last word of 0. Returns whether it compiles.
 // In parts, a program without room for the source keeps the string instead.
 static B re_compile(P code, P source, P flags) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   auto parsed = JSC::Yarr::parseFlags(view_of(flags));
   B has_room = 4ul * LEN(code) >= sizeof *p + 2ul * LEN(source) + 4;
   if (!parsed || (!has_room && (!HAS_PARTS || 4ul * LEN(code) < sizeof *p + 4 || shape_of(code)->count))) return false;
@@ -204,7 +204,7 @@ INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky, P code = 0) {
 }
 // One that keeps Yarr busy is known by its source.
 RARE void record_yarr_search(P code) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   static auto* counts = new HashMap<YarrProgram*, u8>;
   if (++counts->add(p, 0).iterator->value) return;
   u32 crc = ~0u;
@@ -214,7 +214,7 @@ RARE void record_yarr_search(P code) {
 }
 static i64 yarr_search(P code, P s, i64 from, B sticky) {
   if (UNLIKELY(marks)) record_yarr_search(code);
-  return yarr_run((YarrProgram*)DATA(code), s, from, sticky, code);
+  return yarr_run((YarrProgram*)BYTES_OF(code), s, from, sticky, code);
 }
 // The first position that the texts of every match leave for one.
 static i64 yarr_first_start(JSC::Yarr::BytecodePattern& form, P s, i64 from) {

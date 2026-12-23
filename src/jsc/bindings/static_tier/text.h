@@ -744,7 +744,7 @@ INLINE u16 has_no_case(u16 c) {
 }
 // "table" has what each of the first characters turns into, or 0xffff. Undefined if that does not tell.
 static P str_map_case(P s, P table) {
-  const u16* changed = (u16*)DATA(table);
+  const u16* changed = (u16*)BYTES_OF(table);
   auto map = [&, count = LEN(table), length = LEN(s)](const auto* units) -> P {
     auto at = [&](u64 n) __attribute__((always_inline)) -> u16 { return LIKELY(units[n] < count) ? changed[units[n]] : has_no_case(units[n]) ? units[n] : 0xffff; };
     u16 highest = 0, changes = 0;
@@ -1558,8 +1558,8 @@ INLINE i64 re_find_start(const i32* first, P s, i64 from, i64 last) {
 INLINE u64 re_end(const i32* code, u64 size) { return size - 1 - (code[size - 3] ? (code[size - 3] + 5) / 2 : 0); }
 // A pattern is often made again with another flag or spelling. `compiled` has the end, the address and the last index of each program that has machine code.
 static void re_adopt(P pattern, const u32* compiled) {
-  for (u64 end = re_end((i32*)DATA(pattern), LEN(pattern)); *compiled; compiled += 3)
-    if (*compiled == end && !memcmp(DATA(pattern), R_P(compiled[1]), 4 * end)) UNTYPED(u32, DATA(pattern) + 4ul * (LEN(pattern) - 1)) = UNTYPED(u32, R_P(compiled[1]) + 4ul * compiled[2]);
+  for (u64 end = re_end((i32*)BYTES_OF(pattern), LEN(pattern)); *compiled; compiled += 3)
+    if (*compiled == end && !memcmp(BYTES_OF(pattern), R_P(compiled[1]), 4 * end)) UNTYPED(u32, BYTES_OF(pattern) + 4ul * (LEN(pattern) - 1)) = UNTYPED(u32, R_P(compiled[1]) + 4ul * compiled[2]);
 }
 
 constexpr i32 YARR_MARK = 255;
@@ -1715,9 +1715,9 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
 // and the address of its compiled form or 0. In front of that may be the source in UTF-16, its length, and a bit for each letter among the flags.
 OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   flatten(s);
-  if (UNLIKELY(((i32*)DATA(pattern))[1] == YARR_MARK)) return yarr_search(pattern, s, from, sticky);
+  if (UNLIKELY(((i32*)BYTES_OF(pattern))[1] == YARR_MARK)) return yarr_search(pattern, s, from, sticky);
   note_search(pattern, s);
-  const i32 *code = (i32*)DATA(pattern), *first = code + 1, *start = first + first[1];
+  const i32 *code = (i32*)BYTES_OF(pattern), *first = code + 1, *start = first + first[1];
   for (int n = 2; n < 2 * code[0]; n++) state.re_registers[n] = -1;
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);

@@ -659,7 +659,7 @@ static i64 wasm_find_module(P bytes, u32 size, P path, P digest) {
   u64 offset = offset_in_file(file.data());
   if (!offset || file.size() != size) return -1;
   auto source = world->file.subspan(offset, file.size());
-  if (!read_source(source, [&](auto part, u64 at) { return !memcmp(part.data(), DATA(bytes) + at, part.size()); })) return -1;
+  if (!read_source(source, [&](auto part, u64 at) { return !memcmp(part.data(), BYTES_OF(bytes) + at, part.size()); })) return -1;
   if (auto known = world->modules.findIf([&](auto& module) { return module.source.data() == source.data(); }); known != notFound) return known;
   // It has no functions of its own.
   if (!LEN(digest)) return world->modules.append({ nullptr, source }), world->modules.size() - 1;
@@ -675,7 +675,7 @@ static void copy_source(P to, u32 module, u64 from, u64 count) {
   RELEASE_ASSERT(from + count <= source.size());
   read_source(source.subspan(from, count), [&](auto part, u64 at) { return !!memcpy(to + at, part.data(), part.size()); });
 }
-static void wasm_read_source(P bytes, u32 module) { copy_source(DATA(bytes), module, 0, LEN(bytes)); }
+static void wasm_read_source(P bytes, u32 module) { copy_source(BYTES_OF(bytes), module, 0, LEN(bytes)); }
 static void wasm_leave_source(u32 module) { drop_pages(world->modules[module].source); }
 // From the kinds of the parameters, a colon, and those of the results. Returns its number.
 static i64 wasm_new_type(P text) {
@@ -736,14 +736,14 @@ static B wasm_open_window(P record, P window, u32 pages) {
   for (u64 n = start; n < start + count; n++) blank_pages[n] = true;
   world->windows.append(start * PAGE), world->window_bytes.used += size;
   if (!alias(thing_of<Memory>(record).base, PAGE_START(start), size)) return end_alias(PAGE_START(start), size), false;
-  return set_data(window, PAGE_START(start)), EXTRA(window) = OWNS_DATA, true;
+  return set_bytes(window, 0, PAGE_START(start), OWNS_BYTES), true;
 }
 // Its pages would count twice. They stay mapped, since native code may still write there.
-static void wasm_leave_window(P window) { madvise(DATA(window), size_of_cell(P_R(DATA(window))), MADV_DONTNEED); }
+static void wasm_leave_window(P window) { madvise(BYTES_OF(window), size_of_cell(P_R(BYTES_OF(window))), MADV_DONTNEED); }
 static void wasm_show_memory(P record, P window, P bytes) {
   u64 size = thing_of<Memory>(record).size;
-  RELEASE_ASSERT(size <= size_of_cell(P_R(DATA(window))) && size <= MAX_BYTES);
-  *(Sequence*)bytes = Sequence { { HEADER(bytes) }, size, P_R(DATA(window)), 0 };
+  RELEASE_ASSERT(size <= size_of_cell(P_R(BYTES_OF(window))) && size <= MAX_BYTES);
+  set_bytes(bytes, size, BYTES_OF(window), 0);
 }
 
 // It is empty, but has room for so many functions in its block. That is where the code expects those of a table that cannot grow.

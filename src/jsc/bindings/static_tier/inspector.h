@@ -236,9 +236,10 @@ public:
   // Calls "value" with the place of each, "storage" for each pointer to slots, elements or the like, and "inside" for what has to be in the cell.
   static void walk(P o, auto& on) {
     auto values = [&](P at, u64 count) { for (u64 n = 0; n < count; n++, at += 8) on.value(at, UNTYPED(V, at)); };
-    auto elements = [&](u64 size, B is_typed) {
+    auto elements = [&](u64 size) {
       on.inside(o + 16);
-      return on.storage(o + 8, size * LEN(o), size * (is_typed ? LEN(o) : std::max(+LEN(o), EXTRA(o) >> 2)), EXTRA(o) & OWNS_DATA, EXTRA(o) & SHIFTED);
+      if (is_typed(o)) return on.storage(o + 8, size * LEN(o), size * LEN(o), owns_bytes(o), false);
+      return on.storage(o + 8, size * LEN(o), size * std::max(+LEN(o), EXTRA(o) >> 2), EXTRA(o) & OWNS_DATA, EXTRA(o) & SHIFTED);
     };
     u32 tag = TAG(o);
     if (tag == STRING_TAG) return on.string(o);
@@ -248,7 +249,7 @@ public:
       const Outline& outline = OUTLINE_OF(o);
       auto steps = std::span((Outline::Step*)R_P(outline.steps), outline.fields + outline.element_steps);
       for (auto step : steps.first(outline.fields)) on.inside(o + step.offset + 4), on.value(o + step.offset, follow(o, step));
-      if (outline.element_size && elements(outline.element_size, false))
+      if (outline.element_size && elements(outline.element_size))
         for (u64 n = 0; outline.element_steps && n < LEN(o); n++)
           for (P at = DATA(o) + n * outline.element_size; auto step : steps.last(outline.element_steps)) on.value(at + step.offset, follow(at, step));
       for (u32 offset : outline.tables)
@@ -266,7 +267,7 @@ public:
     for (const Field& f : fields_of(o)) if (f.size) on.value(o + f.offset, value_in(o, f));
     if (is_function(P_V(o))) on.inside(o + 24 + 8ul * INFO(o)->captures), values(o + 24, INFO(o)->captures);
     constexpr u8 SIZES[] = { 8, 8, 1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1 };
-    if (tag >= ARRAY_TAG && elements(SIZES[tag - ARRAY_TAG], tag >= I8_TAG) && tag < I8_TAG && on.list(o)) values(DATA(o), LEN(o));
+    if (tag >= ARRAY_TAG && elements(SIZES[tag - ARRAY_TAG]) && tag < I8_TAG && on.list(o)) values(DATA(o), LEN(o));
   }
 
   // The rules of the heap
@@ -401,7 +402,7 @@ public:
   u32 suspicions = 0;
   void check_other_storage(void) {
     for (Vector& cells : permanent_cells) for (R p : std::span(cells.items, cells.length)) put_bit(claimed, p, true);
-    for (R o : pins) if (P p = R_P(o); has_objects(*PAGE_OF(o)) && has_only_numbers(p)) put_bit(claimed, cell_with(P_R(DATA(p))), true);
+    for (R o : pins) if (P p = R_P(o); has_objects(*PAGE_OF(o)) && has_only_numbers(p)) put_bit(claimed, cell_with(P_R(is_typed(p) ? BYTES_OF(p) : DATA(p))), true);
     each_page([&](u64 n, Page& page) {
       // What the build has made is never freed, so it may have been left behind.
       if (n * PAGE < first_own()) return;
@@ -547,7 +548,7 @@ public:
         for (; next < order.size(); next++)
           if (P o = R_P(order.first[next]); !in.is_unfinished(P_R(o))) {
             hash = HEADER(o), in.work += 30, walk(holder = o, *this);
-            if (is_dynamic(o) && TAG(o) >= I8_TAG) add(P_R(DATA(o)));
+            if (is_dynamic(o) && TAG(o) >= I8_TAG) add(P_R(BYTES_OF(o)));
             end_with(P_R(o));
           }
         for (R t : weak) {

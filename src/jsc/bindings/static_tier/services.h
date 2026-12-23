@@ -9,7 +9,7 @@ INLINE NativeCall& native_state(void) {
 INLINE Natives::Value& native_argument(u64 n) { return native_state().given[n % Natives::maxArguments]; }
 static void native_number(u64 n, f64 x) { native_argument(n) = x; }
 static void native_text(u64 n, P s) { native_argument(n) = text_of(s); }
-static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)DATA(bytes), LEN(bytes))); }
+static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)BYTES_OF(bytes), LEN(bytes))); }
 // Returns how many results there are. Undefined is none. The arguments at two positions may be the program's own bytes.
 static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
   Natives::Argument given[Natives::maxArguments];
@@ -20,7 +20,7 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
     if (auto* x = std::get_if<String>(held)) given[n].text = *x;
     if (auto* x = std::get_if<Natives::Buffer>(held)) given[n].bytes = x->mutableSpan();
   }
-  if (first < count && second < count) given[first].bytes = { (u8*)DATA(input), LEN(input) }, given[second].bytes = { (u8*)DATA(output), LEN(output) };
+  if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
   Natives::Value result = Natives::call(number, { given, count });
   for (u64 n = 0; n < count; n++) native_argument(n) = {};
   auto& results = native_state().results;
@@ -40,13 +40,13 @@ static f64 native_take_number(u64 n) {
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? str_of(*native_result<String>(n)) : 0; }
 static void native_take_bytes(u64 n, P to) {
-  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), DATA(to)), native_state().results[n] = Natives::Buffer();
+  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
 }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
 static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {
   if (at >= LEN(bytes) || !(most = std::min(most, LEN(bytes) - at)) || !LEN(s)) return 0;
-  u8* to = (u8*)DATA(bytes) + at;
+  u8* to = (u8*)BYTES_OF(bytes) + at;
   // ASCII is written as Latin-1.
   encoding -= encoding == 4;
   return flatten(s), IS_WIDE(s) ? Bun__encoding__writeUTF16((const char16_t*)DATA(s), LEN(s), to, most, encoding & 7) : Bun__encoding__writeLatin1((const Latin1Character*)DATA(s), LEN(s), to, most, encoding & 7);
@@ -151,7 +151,7 @@ static i64 host_move_word(u64 id, u64 n, P bytes, B writes) {
   auto* view = view_at(id);
   if (!view || n >= view->length() || LEN(bytes) < 8 || (view->type() != JSC::BigInt64ArrayType && view->type() != JSC::BigUint64ArrayType)) return -1;
   P word = (P)view->vector() + 8 * n;
-  return memcpy(writes ? word : DATA(bytes), writes ? DATA(bytes) : word, 8), view->type() == JSC::BigInt64ArrayType;
+  return memcpy(writes ? word : BYTES_OF(bytes), writes ? BYTES_OF(bytes) : word, 8), view->type() == JSC::BigInt64ArrayType;
 }
 // As `HostKind` in host.js.
 static i64 host_kind(u64 id) {
@@ -177,7 +177,7 @@ static B host_lacks_global(P key) {
   return true;
 }
 
-static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, DATA(bytes), LEN(bytes)); }
+static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, BYTES_OF(bytes), LEN(bytes)); }
 
 // Without a chain of calls, for loops over the bytes of the engine. Null if it is no Uint8Array of a fixed length.
 INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {
@@ -281,7 +281,7 @@ OUTLINE f64 atomically_as(i64 format, void* data, u64 at, u64 operation, f64 x, 
   default: return NAN;
   }
 }
-static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, DATA(view), at, operation, x, y) : NAN; }
+static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, BYTES_OF(view), at, operation, x, y) : NAN; }
 static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
   auto* view = view_at(id);
   auto type = view && at < view->length() ? JSC::typedArrayType(view->type()) : JSC::NotTypedArray;

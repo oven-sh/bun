@@ -20,7 +20,7 @@ INLINE P contents_of(V buffer) {
 }
 INLINE P empty_view(i32 tag, R prototype, V buffer = 0) {
   P view = new_cell(40, true);
-  *(Sequence*)view = Sequence { { tag }, 0, P_R(view + 32), 0 };
+  *(Typed*)view = Typed { { tag }, 0, view + 32 };
   UNTYPED(V, view + 32) = buffer, set_body(view + 16, buffer ? shapes.view : REALM->empty_shape, prototype, P_R(view + 32), 1 << 1);
   return view;
 }
@@ -131,7 +131,7 @@ INLINE V part_of_view(V view, i32 tag, V start, V end) {
   if (!bytes) return 0;
   u64 size = tag == BUFFER_TAG ? 1 : element_size(view);
   P part = empty_view(tag, ((Body*)(view + 16))->proto, SLOT((Body*)(view + 16), 0));
-  return bytes_view(part, bytes, DATA(view) - DATA(bytes) + from * size, count, size) ? P_V(part) : 0;
+  return bytes_view(part, bytes, BYTES_OF(view) - BYTES_OF(bytes) + from * size, count, size) ? P_V(part) : 0;
 }
 SHORTCUT(typed_subarray) {
   V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, SHORT_TAG(self), a, b) : 0;
@@ -166,7 +166,7 @@ SHORTCUT(buffer_copy) {
 }
 SHORTCUT(buffer_equals) {
   NEED(has_bytes(self) && has_bytes(a));
-  return boolean(LEN(self) == LEN(a) && !memcmp(DATA(self), DATA(a), LEN(a)));
+  return boolean(LEN(self) == LEN(a) && !memcmp(BYTES_OF(self), BYTES_OF(a), LEN(a)));
 }
 
 // Walks. A callback may detach the buffer.

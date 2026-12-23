@@ -12,7 +12,7 @@ static V value_of_column(const Databases::Column& c, u64 how) {
   if (c.type == Type::Blob || UNLIKELY(how & AS_BYTES)) {
     if (c.size >= MAX_LENGTH || !has_room(c.size)) return 0;
     V bytes = new_bytes(U8_TAG, parts.bytes_prototype, c.size);
-    return copy_bytes(DATA(bytes), c.type <= Type::Float ? (P)&c.integer : (P)c.bytes, c.size), bytes;
+    return copy_bytes(BYTES_OF(bytes), c.type <= Type::Float ? (P)&c.integer : (P)c.bytes, c.size), bytes;
   }
   if (c.type == Type::Integer) return how & WITH_BIGINTS ? new_bigint(c.integer) : i64_V(c.integer);
   if (c.type == Type::Float) return f64_V(purify(c.real));

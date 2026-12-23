@@ -94,6 +94,7 @@ import {
   characterAt,
   charactersOf,
   convert,
+  bytesOf,
   DATA,
   EXTRA,
   hashOfBits,
@@ -1141,7 +1142,8 @@ export class Emitter {
   }
   #element(array: Value, c: Class, index = INDEX) {
     const heap = c.kind !== "typed" ? "element" : this.#aliased ? "bytes" : "typed";
-    return place(this.plan.elementRep(c), add(load(DATA(array.code)), mul(index, this.#elementSize(c))), 0, heap);
+    const data = c.kind === "typed" ? bytesOf(array.code) : load(DATA(array.code));
+    return place(this.plan.elementRep(c), add(data, mul(index, this.#elementSize(c))), 0, heap);
   }
   #loadElement(array: Value, c: Class, index = INDEX) {
     const at = this.#element(array, c, index);
@@ -2365,7 +2367,7 @@ export class Emitter {
       this.image.array([...fields, ...element]),
       fields.length | (element.length << 16),
       (c.indexed ? this.#elementSize(c) : 0) | (table << 16),
-      attributes | (c.indexed || table || attributes ? 1 << 16 : 0),
+      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (c.kind === "typed" ? 1 << 24 : 0),
     ];
   }
   /** The start of a `Description`. */
@@ -2473,7 +2475,10 @@ export class Emitter {
     this.unique = new Set(classes.filter(c => this.#mayBeUnique(c)));
     for (const c of classes.filter(c => plan.mayBeOwned(c))) {
       const children = seq(this.#children(pointerTo(c, p), v => this.giveUp(v, true, depth)));
-      const storage = c.indexed && when(ne(bitAnd(load(EXTRA(p)), 1), 0), native("array_free", p));
+      const storage =
+        c.kind === "typed"
+          ? when(ne(bitAnd(load(HEADER(p)), RUNTIME.OWNS_BYTES), 0), native("bytes_free", p))
+          : c.indexed && when(ne(bitAnd(load(EXTRA(p)), 1), 0), native("array_free", p));
       define(`clear${c.id}`, [p, depth], [children, storage], true);
       define(
         `free${c.id}`,

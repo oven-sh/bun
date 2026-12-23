@@ -308,6 +308,12 @@ function needRoom(bytes) {
   "use rare";
   if (!$c_has_room(bytes >>> 0)) throwTooLong();
 }
+/** For those of a typed array, which need not be in the heap. */
+function needRoomForBytes(bytes) {
+  "use shared";
+  "use rare";
+  if (!$c_has_room_for_bytes(bytes >>> 0)) throwTooLong();
+}
 /** For what gathers pieces for as long as its input likes. No piece is large enough to ask for room itself. */
 const isHeapNearlyFull = () => $c_is_nearly_full();
 /** The same for a list of such pieces, which may need so many bytes next. */
@@ -1437,7 +1443,7 @@ const FORMATS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float
 /** A new typed array of the same kind. */
 const viewLike = (view, count) =>
   __open
-    ? (count > HUGE / 8 && needRoom(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
+    ? (count > HUGE / 8 && needRoomForBytes(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
     : view instanceof Buffer
       ? $typed("Buffer", count)
       : new view.constructor(count);
@@ -1461,14 +1467,14 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       const count = Math.trunc(source) || 0;
       if ($fold(isTooLarge, count))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
-      if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoom(count * size);
+      if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoomForBytes(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     if ($isSparse(items) && SPARSE.length(items) >= 2 ** 29) refuseLength(0, "");
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
-    if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
+    if (count > (__inParts ? HUGE / 8 : HUGE)) needRoomForBytes(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;

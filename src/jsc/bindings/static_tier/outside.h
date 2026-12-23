@@ -1,0 +1,171 @@
+// clang-format off
+// Once the heap is large, the bytes of new typed arrays get addresses outside of it. See "Bytes outside" in DESIGN.md.
+
+// What the process needs for its objects.
+INLINE u64 pages_in_use(void) { return state.used_pages + state.outside_bytes / PAGE; }
+
+// A cell of storage that stands for a block. Whatever points into the block marks it, and the block is freed when it dies.
+struct __attribute__((packed, may_alias)) Keeper {
+  static constexpr u64 UNIT = 64;
+  u32 header;
+  // None once the block is free.
+  u32 units : 31, is_bulk : 1;
+  u64 start;
+  u64 size(void) const { return units * UNIT; }
+};
+#define KEEPER(cell) (*(Keeper*)R_P(cell))
+
+// Free ranges. Those that touch are joined.
+struct Holes {
+  std::map<u64, u64> sizes;
+  std::set<std::pair<u64, u64>> by_size;
+  u64 bytes = 0;
+  u64 remove(std::map<u64, u64>::iterator hole) {
+    auto [start, size] = *hole;
+    return sizes.erase(hole), by_size.erase({ size, start }), bytes -= size, size;
+  }
+  // Returns the bounds of the hole that it has become a part of.
+  [[gnu::noinline]] std::pair<u64, u64> add(u64 from, u64 to) {
+    auto next = sizes.lower_bound(from);
+    if (next != sizes.begin()) if (auto before = std::prev(next); before->first + before->second == from) from -= remove(before);
+    if (next != sizes.end() && next->first == to) to += remove(next++);
+    return sizes.emplace_hint(next, from, to - from), by_size.emplace(to - from, from), bytes += to - from, std::pair(from, to);
+  }
+  // From the smallest that has so much, or else 0.
+  [[gnu::noinline]] u64 take(u64 size) {
+    auto found = by_size.lower_bound({ size, 0 });
+    if (found == by_size.end()) return 0;
+    auto [room, start] = *found;
+    if (remove(sizes.find(start)); room > size) add(start + size, start + room);
+    return start;
+  }
+};
+
+// Positions count from "base". It is mapped as it grows, so that a limit on addresses only counts what is used.
+struct Outside {
+  static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 128 << 10;
+  // Some loops read a little past either end of their bytes.
+  static constexpr u64 MARGIN = SEGMENT;
+  P base = 0;
+  u64 extent = 0;
+  // The second are all zero.
+  Holes dirty, clean;
+  // Only a full collection looks at the first so many.
+  Vector keepers {};
+  u64 old_keepers = 0;
+
+  // For each LEAST_BLOCK, the block that starts in it, and for each STRETCH, the one that goes on into it.
+  static constexpr u64 TABLE_SIZE = MOST / LEAST_BLOCK * sizeof(R);
+  R* starts(void) { return (R*)(base - TABLE_SIZE); }
+  R* covers(void) { return (R*)(base - 2 * TABLE_SIZE); }
+  void enter(const Keeper& block, R cell) {
+    starts()[block.start / LEAST_BLOCK] = cell;
+    for (u64 n = block.start / STRETCH + 1; n * STRETCH < block.start + block.size(); n++) covers()[n] = cell;
+  }
+  B has(const void* p) { return (u64)p - (u64)base < extent; }
+  // Of the block that has this address, or else 0.
+  [[gnu::noinline]] R keeper_at(const void* p) {
+    u64 at = (P)p - base, n = at / LEAST_BLOCK;
+    R cell = starts()[n];
+    if (cell && KEEPER(cell).start > at) cell = 0;
+    while (!cell && n % (STRETCH / LEAST_BLOCK)) cell = starts()[--n];
+    return (cell = cell ?: covers()[at / STRETCH]) && at - KEEPER(cell).start < KEEPER(cell).size() ? cell : 0;
+  }
+
+  B map_up_to(u64 end) {
+    std::span<char> made[3];
+    for (u32 n = 0; auto [start, scale] : { std::pair(base, 1ul), { (P)starts(), LEAST_BLOCK / sizeof(R) }, { (P)covers(), STRETCH / sizeof(R) } }) {
+      P from = start + ((extent / scale + SEGMENT - 1) & -SEGMENT), to = start + ((end / scale + SEGMENT - 1) & -SEGMENT);
+      if (from == to) continue;
+      P got = (P)mmap(from, to - from, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (got != MAP_FAILED) made[n++] = { got, got + (to - from) }, madvise(got, to - from, MADV_NOHUGEPAGE);
+      if (got == from) continue;
+      while (n--) munmap(made[n].data(), made[n].size());
+      return false;
+    }
+    return clean.add(extent ? extent - MARGIN : MARGIN, end - MARGIN), extent = end, true;
+  }
+  B grow(u64 size) {
+    u64 end = (extent + size + 2 * MARGIN + STEP - 1) & -STEP;
+    if (extent) return end <= MOST && map_up_to(end);
+    // The high half of such an address is no usual number, and neither the system nor "malloc" goes there. Some kernels only have 39 bits.
+    for (auto [first, span] : { std::pair(40ul << 40, 16ul << 40), { 1ul << 37, 1ul << 35 } })
+      if (base = (P)first + (state.outside_dice % span & -STEP); map_up_to(end)) return true;
+    return false;
+  }
+  [[gnu::noinline]] void purge(void) {
+    u64 page = getpagesize();
+    auto wipe = [&](u64 from, u64 to) { if (from < to) memset(base + from, 0, to - from); };
+    for (int error = errno; auto [start, size] : std::exchange(dirty, {}).sizes) {
+      u64 end = start + size;
+      auto [first, last] = clean.add(start, end);
+      u64 from = std::max((first + page - 1) & -page, start & -page), to = std::min(last & -page, (end + page - 1) & -page);
+      // The system refuses if a library has locked a buffer that was there.
+      from < to && !madvise(base + from, to - from, MADV_DONTNEED) ? (wipe(start, from), wipe(to, end)) : wipe(start, end);
+      errno = error;
+    }
+  }
+  void purge_surplus(void) { if ((i64)dirty.bytes > most_dirty_bytes()) purge(); }
+  // Or 0.
+  u64 take(u64 size, B zeroed) {
+    // Much of a long one may stay untouched.
+    if (u64 start = zeroed && size > 32 << 20 ? 0 : dirty.take(size)) return zeroed && memset(base + start, 0, size), start;
+    if (dirty.bytes > state.outside_bytes / 32 + (2 << 20)) purge();
+    return clean.take(size) ?: grow(size) ? clean.take(size) : 0;
+  }
+  void advise(const Keeper& block, int advice) {
+    u64 from = (block.start + HUGE_PAGE - 1) & -HUGE_PAGE, to = (block.start + block.size()) & -HUGE_PAGE;
+    if (int error = errno; block.size() >= 8 * HUGE_PAGE && madvise(base + from, to - from, advice)) errno = error;
+  }
+  [[gnu::noinline]] void release(Keeper& block) {
+    if (STRESSING) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
+    advise(block, MADV_NOHUGEPAGE), enter(block, 0), dirty.add(block.start, block.start + block.size());
+    state.outside_bytes -= block.size(), block.units = 0;
+  }
+};
+NO_ROOT Outside* outside;
+INLINE B is_outside(const void* p) { return UNLIKELY(outside) && outside->has(p); }
+INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty.bytes / PAGE : 0; }
+
+// A cell is quicker to get than a block, so short ones wait until the heap is larger still.
+constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
+INLINE B goes_outside(u64 size) {
+  if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size < OUTSIDE_FROM)) return false;
+  return (size > MAX_SMALL || state.used_pages * PAGE > 2 * OUTSIDE_FROM) && !is_prebuilding && !program.inspects;
+}
+// It does not collect, and gives null if the system has no room.
+OUTLINE P alloc_outside(u64 bytes, B zeroed) {
+  u64 size = std::max((bytes + Keeper::UNIT - 1) & -Keeper::UNIT, Outside::LEAST_BLOCK);
+  int error = errno;
+  u64 start = (outside = outside ?: new Outside)->take(size, zeroed);
+  if (errno = error; !start) return 0;
+  R cell = P_R(take_storage(bin_of(sizeof(Keeper))));
+  outside->enter(KEEPER(cell) = { 0, size / Keeper::UNIT, count_large_cell(size), start }, cell), vector_push(&outside->keepers, cell);
+  if (HAS_PARTS || !zeroed) outside->advise(KEEPER(cell), MADV_HUGEPAGE);
+  state.outside_bytes += size, pages_since_rest += size / PAGE;
+  if ((until_collection -= size) < 0) end_runs();
+  return outside->base + start;
+}
+static B is_marked_cell(R);
+// The keeper is left to the collector.
+OUTLINE void free_outside(P p) {
+  R cell = outside->keeper_at(p);
+  Keeper& block = KEEPER(cell);
+  block.is_bulk ? (is_marked_cell(cell) ? marked_bulk : young_bulk) -= block.size() : until_collection += block.size();
+  state.allocated -= block.size(), outside->release(block), outside->purge_surplus();
+}
+OUTLINE void pace_large_cell(i64 bytes);
+// For a typed array. Null if the bytes belong in the heap. It may collect.
+INLINE P try_outside(u64 size, B zeroed) {
+  if (!goes_outside(size) && !(STRESSING && stress.seed && size && !FENCING && !census && stress.below(2))) return 0;
+  return size > MAX_SMALL ? pace_large_cell(size) : (void)0, alloc_outside(size, zeroed);
+}
+RARE B makes_room_outside(u64 size) {
+  int error = errno;
+  outside = outside ?: new Outside;
+  auto fits = [&](Holes& holes) { return holes.bytes && holes.by_size.rbegin()->first >= size; };
+  B has_it = fits(outside->clean) || outside->grow(size) || (collect(AMID_OBJECT | FULLY), outside->purge(), fits(outside->clean));
+  return errno = error, has_it;
+}
+// As "has_room", for the bytes of a typed array.
+INLINE B has_room_for_bytes(u64 size) { return LIKELY(size < 1 << 20) || (goes_outside(size) && makes_room_outside(size)) || has_room(size); }

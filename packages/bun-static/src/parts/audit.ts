@@ -58,6 +58,7 @@ const [SMALL, BOOLEAN, HOLE, STRING, CELL] = [31, 12, 16, 64, 128];
 const LEAST = 64 << TAGS.length;
 const NUMBER = 32 | LEAST;
 const REFERENCE = tagged(STRING_TAG, TAGS.at(-1));
+const TYPED = tagged(TAG.array + 2, TAG.bytes);
 const ALL = SMALL | NUMBER | REFERENCE;
 const [SHAPED, FUNCTION] = [tagged(TAG.object, TAG.array - 1), tagged(TAG.function, TAG.function + 1)];
 const [LIST, INDEXED, BIGINT] = [
@@ -505,6 +506,8 @@ class Audit extends Terms {
       const slots = bare(rest[0]).args[0].args[0];
       return (writes || !this.#isFresh(slots) || !this.#matchesSite(slots.args[0], +slots.x - 8, site)) && "a cache";
     }
+    const bytes = take(t => t.op === "Load" && !t.isWord && t.x === "8" && this.#is(t.args[0], TYPED));
+    if (bytes) return this.#behind(bytes, offset, rest, size, writes, !!float);
     const pointer =
       !rest.some(term => this.#halves.has(term)) &&
       (take(term => isPointer(term) && term.args[0].x !== "4") ?? take(isPointer))?.args[0];
@@ -581,6 +584,7 @@ class Audit extends Terms {
           const isAtAnEnd = least > 0 && rest.every((term, n) => !n && fieldOf(term, object, 4));
           return !(isAtAnEnd && this.#holds("AboveEqual", [object], isEnough, true)) && "bounds";
         }
+        if (pointer.isWord && !this.#is(object, ALL & ~TYPED)) return "the kind of elements";
         // Any bytes may be taken for a larger number.
         const isAtByte = size > 1 && (size < 8 || isFloat) && !offset && rest.length === 1;
         if (isAtByte && this.#is(object, VIEWS[1])) {

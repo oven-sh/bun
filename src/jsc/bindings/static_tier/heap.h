@@ -426,13 +426,18 @@ INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM
 INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - (p % (u32)PAGE + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
 INLINE u64 size_of_cell(R cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
 static P take_large_cell(u64 bytes, B zeroed);
+// Returns whether it goes on the budget of the bulky ones.
+INLINE B count_large_cell(i64 size) {
+  B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
+  if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
+  else largest_allocation = i64_max(largest_allocation, size);
+  return is_bulk;
+}
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(false);
   i64 size = (bytes + PAGE - 1) & -PAGE;
-  B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
-  if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
-  else largest_allocation = i64_max(largest_allocation, size);
+  B is_bulk = count_large_cell(size);
   P start = take_large_cell(bytes, zeroed);
   IS_BULK(*PAGE_OF(start)) = is_bulk;
   if (!zeroed) advise_size((u64)start, bytes, MADV_HUGEPAGE);
@@ -543,6 +548,8 @@ static B grow_in_place(P p, u64 bytes) {
   return true;
 }
 
+#include "outside.h"
+
 // Where an object of an inferred class has references. A step is an offset, and the bits to leave out of the 64 there.
 struct Outline {
   struct Step { u16 offset, shift; };
@@ -550,7 +557,8 @@ struct Outline {
   R steps;
   u16 fields, element_steps;
   // These are 0 in a class without elements or without that side table.
-  u16 element_size, tables[2], has_storage;
+  u16 element_size, tables[2];
+  B has_storage, is_typed;
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 
@@ -571,10 +579,11 @@ static void arena_enter(void) {
   if (UNLIKELY(!state.arena.next)) state.arena.next = arena_refill();
   for (u64 word : { (u64)state.arena.next, (u64)state.arena.end, arena_chunks.length, arena_owners.length }) vector_push(&outer_arenas, word);
 }
-INLINE void array_free(P);
+INLINE void array_free(P), bytes_free(P);
+INLINE B is_typed(P);
 static void arena_leave(void) {
   auto [next, end, chunks, owners] = *(u32(*)[4])(outer_arenas.items + (outer_arenas.length -= 4));
-  while (arena_owners.length > owners) array_free(R_P(arena_owners.items[--arena_owners.length]));
+  for (P o; arena_owners.length > owners;) is_typed(o = R_P(arena_owners.items[--arena_owners.length])) ? bytes_free(o) : array_free(o);
   while (arena_chunks.length > chunks) dealloc(R_P(arena_chunks.items[--arena_chunks.length]));
   if (CHECKING) memset(R_P(next), 0, end - next);
   state.arena.next = R_P(CHECKING ? end : next);
@@ -589,6 +598,7 @@ typedef struct Sequence { Header header; u32 length; R data; u32 extra; } Sequen
 #define LEN(p) (((Sequence*)(p))->length)
 INLINE P data_of(Sequence* p) {
   if (CHECKING && !p->data && TAG(p) == STRING_TAG) die("a rope is taken for flat");
+  if (STATIC_TIER_STRESS && is_typed((P)p)) die("a typed array is taken for a list or a string");
   return R_P(p->data);
 }
 #define DATA(p) data_of((Sequence*)(p))
@@ -839,18 +849,31 @@ static void array_sink(P a, u64 to, u64 from, u64 size) {
   if (size > sizeof item) std::rotate(first, last, last + size);
   else copy_bytes(item, last, size), memmove(first + size, first, last - first), copy_bytes(first, item, size);
 }
-INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
-  if (count > MAX_LENGTH && count > MAX_BYTES / size) die("out of memory: an array of more than 2^29 elements");
-  u64 bytes = count * size;
-  collect_before(bytes);
-  set_data(a, alloc_elements(a, bytes, true, zeroed));
-  LEN(a) = count;
-  EXTRA(a) = OWNS_DATA;
-}
-OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 
 // Typed arrays
 
+// The bytes may be anywhere. See outside.h.
+struct __attribute__((packed, aligned(4))) Typed { Header header; u32 length; P bytes; };
+INLINE P typed_bytes(P view) {
+  if (STATIC_TIER_STRESS && TAG(view) && !is_typed(view)) die("a list or a string is taken for a typed array");
+  return ((Typed*)view)->bytes;
+}
+#define BYTES_OF(view) typed_bytes((P)(view))
+// Of a typed array or a flat string.
+INLINE P start_of_bytes(P p) { return TAG(p) == STRING_TAG ? DATA(p) : BYTES_OF(p); }
+INLINE B owns_bytes(P view) { return HEADER(view) & OWNS_BYTES; }
+INLINE void set_bytes(P view, u64 length, P bytes, i32 flags) {
+  HEADER(view) = (HEADER(view) & ~(OWNS_BYTES | KEEPS_BYTES)) | flags, LEN(view) = length, ((Typed*)view)->bytes = bytes;
+  if (flags) note_store(view + 8);
+}
+INLINE void dealloc_bytes(P p) { is_outside(p) ? free_outside(p) : dealloc(p); }
+INLINE void bytes_free(P view) { if (owns_bytes(view)) dealloc_bytes(BYTES_OF(view)); }
+INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
+  if (count > MAX_LENGTH && count > MAX_BYTES / size) die("out of memory: an array of more than 2^29 elements");
+  u64 bytes = count * size;
+  set_bytes(a, count, try_outside(bytes, zeroed) ?: (collect_before(bytes), alloc_elements(a, bytes, true, zeroed)), OWNS_BYTES);
+}
+OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 // The pages that dyn_detach has to search.
 LARGE_TABLE(B, has_views, PAGE_LIMIT);
@@ -870,28 +893,22 @@ INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
   if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch, view_count++, latest_view(0) = { P_R(view), view_epoch };
 }
-// The EXTRA of a detached one, which keeps the allocation that its DATA points into, whoever owns that by now.
-constexpr u32 KEEPS_DATA = 1 << 8;
-INLINE void keep_data(P view) { EXTRA(view) = KEEPS_DATA, note_store(view + 8); }
+INLINE void keep_data(P view) { set_bytes(view, LEN(view), BYTES_OF(view), KEEPS_BYTES); }
 static void bytes_adopt(P bytes, P owner, u64 size) {
   note_view(owner);
   if (LEN(owner) * size > (u64)MAX_BYTES) die("out of memory: a buffer of more than 2^29 bytes");
-  array_free(bytes);
-  *(Sequence*)bytes = Sequence { { HEADER(bytes) }, LEN(owner) * size, P_R(DATA(owner)), EXTRA(owner) };
-  EXTRA(owner) = 0, note_store(bytes + 8);
+  bytes_free(bytes), set_bytes(bytes, LEN(owner) * size, BYTES_OF(owner), HEADER(owner) & (OWNS_BYTES | KEEPS_BYTES));
+  HEADER(owner) &= ~(OWNS_BYTES | KEEPS_BYTES);
 }
 static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
   if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size) return false;
-  array_free(view), note_view(view);
-  if (UNLIKELY(offset >= MAX_SYSTEM_PAGE)) PAGE_OF(DATA(bytes) + offset)->starts_view = true;
-  *(Sequence*)view = Sequence { { HEADER(view) }, count, P_R(DATA(bytes) + offset), 0 };
-  return true;
+  return bytes_free(view), note_view(view), set_bytes(view, count, BYTES_OF(bytes) + offset, 0), true;
 }
-INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(DATA(view) - DATA(bytes), MAX_BYTES); }
-static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(DATA(to) + at * size, DATA(from), LEN(from) * size); }
+INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(BYTES_OF(view) - BYTES_OF(bytes), MAX_BYTES); }
+static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(BYTES_OF(to) + at * size, BYTES_OF(from), LEN(from) * size); }
 // These two count in elements of that size, and clamp their ranges.
 static void typed_move(P to, u64 at, P source, u64 from, i64 count, u64 size) {
-  if (at < LEN(to) && from < LEN(source) && count > 0) memmove(DATA(to) + at * size, DATA(source) + from * size, i64_min(count, i64_min(LEN(to) - at, LEN(source) - from)) * size);
+  if (at < LEN(to) && from < LEN(source) && count > 0) memmove(BYTES_OF(to) + at * size, BYTES_OF(source) + from * size, i64_min(count, i64_min(LEN(to) - at, LEN(source) - from)) * size);
 }
 static void typed_repeat(P a, u64 from, i64 to, u64 size) {
   for (i64 done = 1, count = i64_min(to, LEN(a)) - from; done < count; done *= 2) typed_move(a, from + done, a, from, i64_min(done, count - done), size);
@@ -900,12 +917,12 @@ static void bytes_move_within(u64 memory, u64 to, u64 from, u64 count) { memmove
 static void wasm_fill(P memory, u64 to, u64 byte, u64 count) { memset(memory + to, byte, count); }
 INLINE u64 in_order(u64 bits, u64 size, B big) { return big ? __builtin_bswap64(bits) >> (64 - 8 * size) : bits; }
 INLINE i64 bytes_get(P view, u64 at, u64 size, B big) {
-  P p = DATA(view) + at;
+  P p = BYTES_OF(view) + at;
   return in_order(size == 4 ? UNTYPED(u32, p) : size == 8 ? UNTYPED(u64, p) : size == 2 ? UNTYPED(u16, p) : (u8)*p, size, big);
 }
 INLINE void bytes_set(P view, u64 at, u64 size, B big, u64 bits) {
   bits = in_order(bits, size, big);
-  copy_bytes(DATA(view) + at, (P)&bits, size);
+  copy_bytes(BYTES_OF(view) + at, (P)&bits, size);
 }
 // A NaN with an arbitrary payload would be a pointer once it is in a V.
 INLINE f64 purify(f64 x) { return LIKELY(x == x) ? x : NAN; }

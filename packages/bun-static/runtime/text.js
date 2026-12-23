@@ -11,7 +11,7 @@ function decodeChunk(state, chunk, isLast, isStrict) {
   if (MAX_BYTES > 2 ** 29 && chunk.length >= 2 ** 29) refuseLargeFile();
   const { held } = state;
   if (isLast) state.held = "";
-  if (held && chunk.length > HUGE) needRoom(held.length + chunk.length);
+  if (held && chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let at = bytes.length - 1;
@@ -34,7 +34,7 @@ function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
   if (isLast) state.held = "";
-  if (chunk.length > HUGE) needRoom(held.length + chunk.length);
+  if (chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
   const bytes = filledWith($typed("Buffer", held.length + chunk.length), held);
   $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let end = isLast ? bytes.length : bytes.length - (bytes.length % (encoding === "utf16le" ? 2 : 3));
@@ -99,7 +99,7 @@ provideClass(
 /** A worker could change shared bytes between two looks at them. */
 function unshared(bytes) {
   if (!(__open && engineLeads && isSharedBuffer(bytes.$$buffer))) return bytes;
-  if (bytes.length > HUGE) needRoom(bytes.length);
+  if (bytes.length > HUGE) needRoomForBytes(bytes.length);
   const copy = $typed("Buffer", bytes.length);
   return ($c_bytes_move(copy, 0, bytes, 0, bytes.length), copy);
 }

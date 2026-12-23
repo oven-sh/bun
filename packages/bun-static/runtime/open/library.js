@@ -156,7 +156,7 @@ __native(ArrayBuffer, function (length, options) {
   const size = Math.trunc(length) || 0;
   if (!(size >= 0 && size <= 2 ** 29))
     return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
-  if (size > HUGE) needRoom(size);
+  if (size > HUGE) needRoomForBytes(size);
   const buffer = $create(ArrayBuffer.prototype);
   buffer.$$bytes = $typed("Bytes", size >>> 0);
   if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();

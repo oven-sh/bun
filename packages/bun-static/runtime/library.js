@@ -75,7 +75,7 @@ __native(ArrayBuffer, function (length, options) {
   if (options !== undefined) $unsupported("resizable buffers");
   const size = Math.trunc(length) || 0;
   if ($fold(isTooLarge, size)) $unsupported("a buffer this long");
-  if (size > HUGE && size <= MAX_BYTES) needRoom(size);
+  if (size > HUGE && size <= MAX_BYTES) needRoomForBytes(size);
   this.$$bytes = $typed("Bytes", size >= 0 && size <= MAX_BYTES ? size >>> 0 : refuseLength(size, "length"));
 });
 const isSharedBuffer = x => false;
@@ -871,12 +871,12 @@ function bufferSourceOf(o) {
 function bufferOfText(text, encoding) {
   "use inline";
   const binary = toBinary(text, typeof encoding === "string" ? textOnly(encoding) : "utf8");
-  if (binary.length > HUGE) needRoom(binary.length);
+  if (binary.length > HUGE) needRoomForBytes(binary.length);
   return filledWith($typed("Buffer", binary.length), binary);
 }
 function bufferOfItems(items, length) {
   "use inline";
-  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : needRoom(length);
+  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : needRoomForBytes(length);
   const out = $typed("Buffer", $max(indexOf(length), 0));
   for (let i = 0; i < out.length; i++) out[i] = +items[i];
   return out;

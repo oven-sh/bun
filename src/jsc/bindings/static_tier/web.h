@@ -24,25 +24,25 @@ static V part_put_chunk(V room, V start, V chunk) {
   P piece = is_bytes(room) && V_is_number(start) ? bytes_of_chunk(chunk) : nullptr;
   u64 at = piece ? clamped(start, LEN(room), 0) : 0;
   if (!piece || LEN(piece) > LEN(room) - at) return 0;
-  return memmove(DATA(room) + at, DATA(piece), LEN(piece)), i64_V(LEN(piece));
+  return memmove(BYTES_OF(room) + at, start_of_bytes(piece), LEN(piece)), i64_V(LEN(piece));
 }
 static V part_put_range(V room, V start, V bytes, V first, V end) {
   if (!is_bytes(room) || !is_bytes(bytes) || !V_is_number(start) || !V_is_number(first) || !V_is_number(end)) return 0;
   u64 at = clamped(start, LEN(room), 0), to = clamped(end, LEN(bytes), 0), from = clamped(first, to, 0);
-  return to - from > LEN(room) - at ? 0 : (memmove(DATA(room) + at, DATA(bytes) + from, to - from), boolean(true));
+  return to - from > LEN(room) - at ? 0 : (memmove(BYTES_OF(room) + at, BYTES_OF(bytes) + from, to - from), boolean(true));
 }
 // Zeroed bytes that will soon be filled. The constructor takes pages for an array that may stay blank, which cost more.
 static V part_room_for(V count) {
   u64 size = V_is_number(count) ? clamped(count, MAX_LENGTH, 0) : 0;
-  V room = size && size <= 16 * MB && !is_prebuilding && has_room(size) ? new_bytes(U8_TAG, parts.bytes_prototype, size) : 0;
-  return room ? memset(DATA(room), 0, size), room : 0;
+  V room = size && size <= 16 * MB && !is_prebuilding && has_room_for_bytes(size) ? new_bytes(U8_TAG, parts.bytes_prototype, size) : 0;
+  return room ? memset(BYTES_OF(room), 0, size), room : 0;
 }
 // Zero unless all are bytes, and none is empty.
 static u64 size_of_pieces(V list, B must_be_ascii) {
   u64 size = 0;
   for (u32 n = 0; is_plain_list(list) && n < LEN(list); n++) {
     V piece = ELEMENT(list, n);
-    if (!is_bytes(piece) || !LEN(piece) || (must_be_ascii && !is_ascii(DATA(piece), LEN(piece)))) return 0;
+    if (!is_bytes(piece) || !LEN(piece) || (must_be_ascii && !is_ascii(BYTES_OF(piece), LEN(piece)))) return 0;
     size += LEN(piece);
   }
   return size;
@@ -51,7 +51,7 @@ static u64 size_of_pieces(V list, B must_be_ascii) {
 static void gather_pieces(V list, P at, u64 size, B are_spent) {
   for (u32 n = 0; n < LEN(list); n++) {
     V piece = ELEMENT(list, n);
-    memcpy(at, DATA(piece), LEN(piece)), at += LEN(piece);
+    memcpy(at, BYTES_OF(piece), LEN(piece)), at += LEN(piece);
     if (are_spent && size >= 16 * MB) part_discard_bytes(piece, i64_V(0), i64_V(LEN(piece)));
   }
   // Not before, since one may be in the list twice.
@@ -61,11 +61,11 @@ static V part_join_spent(V list) {
   u64 size = size_of_pieces(list, false);
   // A single one that has had no view only needs to be no Buffer.
   V only = size && LEN(list) == 1 ? +ELEMENT(list, 0) : 0;
-  if (Body* b = (Body*)(only + 16); only && (EXTRA(only) & 3) == OWNS_DATA && b->shape == REALM->empty_shape && part_are_usual_bytes(only) == boolean(true))
+  if (Body* b = (Body*)(only + 16); only && owns_bytes(V_P(only)) && b->shape == REALM->empty_shape && part_are_usual_bytes(only) == boolean(true))
     return SHORT_TAG(only) = U8_TAG, b->proto = parts.bytes_prototype, only;
-  if (!size || size >= MAX_LENGTH / 2 || is_prebuilding || !has_room(size)) return 0;
+  if (!size || size >= MAX_LENGTH / 2 || is_prebuilding || !has_room_for_bytes(size)) return 0;
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
-  return gather_pieces(list, DATA(whole), size, true), whole;
+  return gather_pieces(list, BYTES_OF(whole), size, true), whole;
 }
 static V part_join_ascii(V list, V are_spent) {
   u64 size = size_of_pieces(list, true);
@@ -89,9 +89,9 @@ static P text_of_field(std::span<const u8> field) {
 }
 // The names and values of a short query in ASCII, in turn.
 static V part_plain_pairs(V bytes) {
-  if (!is_bytes(bytes) || LEN(bytes) > 1 << 17 || !is_ascii(DATA(bytes), LEN(bytes))) return 0;
+  if (!is_bytes(bytes) || LEN(bytes) > 1 << 17 || !is_ascii(BYTES_OF(bytes), LEN(bytes))) return 0;
   V list = new_list(16);
-  for (const u8 *at = (u8*)DATA(bytes), *last = at + LEN(bytes), *end; at < last; at = end + 1) {
+  for (const u8 *at = (u8*)BYTES_OF(bytes), *last = at + LEN(bytes), *end; at < last; at = end + 1) {
     if (end = std::find(at, last, '&'); end == at) continue;
     const u8* sign = std::find(at, end, '=');
     for (auto field : { std::span(at, sign), std::span(sign + (sign < end), end) })
@@ -121,7 +121,7 @@ static V part_is_field_value(V v) {
 // Of a whole head of a response that has nothing unusual: where it ends, its status, its reason, and its names and values in turn.
 static V part_plain_head(V bytes) {
   if (!is_bytes(bytes)) return 0;
-  std::string_view rest((const char*)DATA(bytes), std::min<u64>(LEN(bytes), 1 << 16));
+  std::string_view rest((const char*)BYTES_OF(bytes), std::min<u64>(LEN(bytes), 1 << 16));
   auto skip = [&](std::string_view text) { return rest.starts_with(text) && (rest.remove_prefix(text.size()), true); };
   auto take = [&](auto test) {
     auto taken = rest.substr(0, std::ranges::find_if_not(rest, test) - rest.begin());
@@ -140,7 +140,7 @@ static V part_plain_head(V bytes) {
     part_push(lines, string(name)), part_push(lines, string(value));
   }
   V head = new_list(4);
-  part_push(head, i64_V(rest.data() - (const char*)DATA(bytes))), part_push(head, i64_V(100 * digits[0] + 10 * digits[1] + digits[2] - 111 * '0'));
+  part_push(head, i64_V(rest.data() - (const char*)BYTES_OF(bytes))), part_push(head, i64_V(100 * digits[0] + 10 * digits[1] + digits[2] - 111 * '0'));
   return part_push(head, reason), part_push(head, lines), head;
 }
 

@@ -265,21 +265,21 @@ INLINE void read_frame_in_slice(Marker& m, P f) { static_cast<Slice&>(m).read_fr
 static B can_tour(void) { return HAS_PARTS && program.tours && !is_prebuilding && !has_finished && !program.inspects && !doubts && !census && !zones && !FINDS_DANGLING && !weak_lists.length; }
 static B suits_tour(void) {
   if (STRESSING || !can_tour()) return false;
-  if (!minds_pauses() || tour_delay || is_launching || (program.heap_size && marked_bytes > complete_at) || lacks_pages_for(marked_bytes / 4)) return false;
+  if (!minds_pauses() || tour_delay || is_launching || (program.heap_size && marked_bytes > complete_at) || lacks_pages_for(marked_inside() / 4)) return false;
   // A move takes one long pause, so a larger heap has fewer. Only a part of it would take part anyway.
   return full_work > (last_live > 2 * live_after_move ? 64 : 16) << 20 || !program.moves || !is_move_due();
 }
 OUTLINE void begin_tour(void) {
   tour = { .tables = (Tour::Tables*)map_room(sizeof(Tour::Tables)), .first_carded = PAGE_LIMIT };
   tour.expected = full_work * std::clamp(1.25 * marked_bytes / (last_live + 1), 1.25, 3.0);
-  tour.pages = state.used_pages, tour.slack = state.used_pages / 32 + (512 << 10) / PAGE;
+  tour.pages = pages_in_use(), tour.slack = pages_in_use() / 32 + (512 << 10) / PAGE;
   toured_at = MonotonicTime::now(), is_touring = true;
 }
 // Whether a full collection that is due is left to a tour. That is in vain if the program stays in one job.
 static B leaves_to_tour(u32 reason) {
   // A nap also begins in a nearly full heap, which has no room for the slack.
-  if (reason & (FULLY | FOR_OWNERS) || (is_touring && lacks_pages_for(marked_bytes / 4))) return false;
-  if (is_touring) return STRESSING ? !!stress.below(32) : !is_surging() && (tour.collections < 2 || (tour.collections < 8 && state.used_pages < tour.pages + tour.slack));
+  if (reason & (FULLY | FOR_OWNERS) || (is_touring && lacks_pages_for(marked_inside() / 4))) return false;
+  if (is_touring) return STRESSING ? !!stress.below(32) : !is_surging() && (tour.collections < 2 || (tour.collections < 8 && pages_in_use() < tour.pages + tour.slack));
   return suits_tour() && (begin_tour(), true);
 }
 // At the start of any full collection, whose marks are clear.
@@ -327,7 +327,7 @@ OUTLINE B take_slice(void) {
   if ((STRESSING ? stress.below(2) : gap < 250_us || grace) || !is_between_jobs()) return false;
   int error = errno;
   // One large cell, as when a table grows, must not bring on all that is left at once.
-  i64 growth = (i64)state.used_pages - tour.pages, leap = growth - i64_max(std::exchange(tour.growth, growth), 0) - tour.slack / 8;
+  i64 growth = (i64)pages_in_use() - tour.pages, leap = growth - i64_max(std::exchange(tour.growth, growth), 0) - tour.slack / 8;
   tour.forgiven = i64_min(tour.forgiven + i64_max(leap, 0), 3 * tour.slack);
   i64 owed = std::max(tour.expected, tour.work) * (growth - tour.forgiven) / tour.slack - tour.work;
   B is_complete = STRESSING ? mark_slice({}, 1 + stress.below(64 << stress.below(14)), frame) : mark_slice(start + std::min(gap, 500_us + gap / 8), i64_max(owed, 1), frame);
@@ -351,9 +351,9 @@ static void begin_nap(void) { if (!is_touring) begin_tour(); is_napping = true; 
 static void end_nap(void) {
   int error = errno;
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE), purge(), purge_spans(), rest_tracing();
-  pages_since_rest = 0, pages_at_rest = state.used_pages, rest_cost = tour.time.milliseconds(), rested_at = thread_time();
+  pages_since_rest = 0, pages_at_rest = pages_in_use(), rest_cost = tour.time.milliseconds(), rested_at = thread_time();
   // Clients may never stay away, and only a rest merges and compresses strings. Such pauses get well under 1% of the time.
   if (!owed_rest) rest_deadline = MonotonicTime::now() + quiet_for_rest() * 25;
   // So many holes are worth a long pause.
-  owed_rest = (i64)(state.used_pages * PAGE) > marked_bytes + marked_bytes / 4 + marked_bulk ? URGENT_REST : QUIET_REST, errno = error;
+  owed_rest = (i64)((pages_in_use() + dirty_pages_outside()) * PAGE) > marked_bytes + marked_bytes / 4 + marked_bulk ? URGENT_REST : QUIET_REST, errno = error;
 }

@@ -2586,13 +2586,15 @@ export class PartEmitter {
   ) {
     const o = this.#as(object, "V");
     this.#needReference(object, need);
-    const [n, data] = [this.#index(o, index, need), this.#fixedField(o, 8)];
+    const n = this.#index(o, index, need);
+    const dataOf = (tag: number) => (VIEWS.has(`${tag}`) ? this.#loadFixed(o, 8, "i") : this.#fixedField(o, 8));
+    const data = new Set(tags.map(tag => VIEWS.has(`${tag}`))).size === 1 ? dataOf(tags[0]) : undefined;
     const from = (k: number): Line | void => {
       if (k === 2) (this.#hints.extras.push(this.#currentLabel), need(this.#word(1)));
       const readsList = kind !== "v" && tags[k] === TAG.array;
       const isIt = readsList ? this.#hasTag(o, TAGS["%list"]) : this.#isLike(o, tags[k]);
       const shift = +(VIEWS.get(`${tags[k]}`)?.[1] ?? 3);
-      const way = () => use(tags[k], this.#op("Add", data, this.#op("Shl", n, this.#word(shift))));
+      const way = () => use(tags[k], this.#op("Add", data ?? dataOf(tags[k]), this.#op("Shl", n, this.#word(shift))));
       if (!k && tags.length > 1 && tags[0] === TAG.array && this.#seemsArray(this.#instr))
         return this.#mostly(
           kind,
@@ -2823,8 +2825,10 @@ export class PartEmitter {
     if (few.length) return this.#byHeader(few, object, key, value, otherwise, false);
     const number = () =>
       this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 2 ** RUNTIME.STRUCT_SHIFT));
+    // A typed array has flags there.
+    const isPacked = () => this.#and(number(), () => this.#hasTag(o, [TAG.object, TAG.object]));
     return this.#made(
-      value ? slowly() : this.#choose("i", this.#and(this.#isReference(object), number), slowly, otherwise),
+      value ? slowly() : this.#choose("i", this.#and(this.#isReference(object), isPacked), slowly, otherwise),
     );
   }
   #byHeader(

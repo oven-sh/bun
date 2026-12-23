@@ -69,6 +69,8 @@ constexpr u32 VENEER = 16, FACT_ROWS = 1 << 20, SHAPE_BITS = 11, INHERITS_ROOM =
 constexpr u32 ABSENT = 255, COLUMN = 2048, COLUMN_ABSENT = 127;
 // Where the header of a packed object has the number of its struct, and whether it has no Body of its own. See declared.h.
 constexpr u32 STRUCT_SHIFT = 17, MAX_DECLARED = 1 << 14, IS_BODILESS = 1 << 16;
+// In the header of a typed array: whether it owns its bytes. A detached one keeps the allocation that it points into, whoever owns that by now.
+constexpr i32 OWNS_BYTES = 1 << 17, KEEPS_BYTES = 1 << 18;
 // What a claim says besides the position of a key. See structs.h.
 constexpr u32 CLAIMS_WRITES = 1, CLAIMS_INSIDE = 2, CLAIMS_METHOD = 4, CLAIMS_GETTER = 8, CLAIMS_NOTHING_ABOVE = 12, CLAIMS_ABOVE = 12, CLAIMS_ORIGIN = 16, CLAIMS_ANSWER = 32;
 // An image is a segment that has a Program at HEADER_OFFSET, then segments of data, then the code, then the notes of parts.h.
@@ -323,8 +325,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(str_offset, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
   X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) \
-  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(allow_refusal, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_can_be_flat, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
-  X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) \
+  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(has_room_for_bytes, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
+  X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) X(bytes_free, writes) \
   X(array_grow, writes) X(array_trim, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
@@ -392,7 +394,7 @@ struct Program {
 typedef struct Vector { u32* items; u64 length, capacity; } Vector;
 typedef struct Page {
   u8 bin;
-  // In a string of at least HUGE_TEXT characters, or in so many bytes.
+  // In a string of at least HUGE_TEXT characters.
   B starts_view : 1;
   // In the head of a large cell. What a cell holds says nothing, since the numbers of a program can spell any header.
   B is_string : 1, is_bytes : 1, has_only_numbers : 1;
@@ -441,6 +443,8 @@ struct State {
   alignas(32) u8 mask[32];
   Page* current[ALL_BINS];
   u64 used_pages;
+  // See outside.h.
+  u64 outside_bytes, outside_dice;
   // See "wants_answer".
   u8 site_misses;
   // What a program that records does to a counter. "cause" is the module, the step or the lazy variable that a build will evaluate.

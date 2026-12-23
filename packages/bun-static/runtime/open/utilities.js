@@ -117,7 +117,7 @@ function cloneOfBytes(bytes) {
 const storageOf = view => ($is(view, "object") && $hasOwn(view, "$$words") ? view.$$words : view);
 const kindOfBuffer = o => (isSharedBuffer(o) ? "shared" : "buffer");
 function newSharedBuffer(length) {
-  if (numberOnly(length) > HUGE) needRoom(numberOnly(length));
+  if (numberOnly(length) > HUGE) needRoomForBytes(numberOnly(length));
   const buffer = $create(SharedArrayBuffer.prototype);
   buffer.$$bytes = $typed("Bytes", arrayLength(numberOnly(length)));
   return ((buffer.$$isShared = true), buffer);
@@ -272,7 +272,7 @@ Object.assign(SYSTEM, {
   /** The size must be one that a static Buffer may have. */
   newBuffer(size) {
     const length = numberOnly(size) >>> 0;
-    return (length > HUGE && needRoom(length), $typed("Buffer", length));
+    return (length > HUGE && needRoomForBytes(length), $typed("Buffer", length));
   },
   randomBelow: end => randomBelow(numberOnly(end)),
   /** It is no proxy, array, function or built-in, and has no accessors of its own. */

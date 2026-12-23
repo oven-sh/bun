@@ -1076,7 +1076,7 @@ impl RewriterPipe {
                 self.begin_suspension();
                 if self.output_buffer.is_incomplete.get() {
                     self.fail_with(
-                        (self.global)
+                        self.global
                             .create_error_instance(format_args!("{MemoryLimitExceededError}")),
                     );
                 }

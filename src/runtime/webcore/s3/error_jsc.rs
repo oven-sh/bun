@@ -105,6 +105,7 @@ pub(crate) fn throw_sign_error(err: SignError, global_this: &JSGlobalObject) -> 
 }
 
 #[repr(C)]
+#[cfg_attr(mordant, allow(stringly_error))] // The properties of the error that JavaScript sees.
 struct JSS3Error<'a> {
     code: BunString,
     message: BunString,

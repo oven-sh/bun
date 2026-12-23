@@ -107,19 +107,34 @@ where
     Ok(())
 }
 
+/// An S3 static host fn got neither an S3 file nor a path.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum NoTarget {
+    #[error("Expected an S3 file or a path to upload to")]
+    Write,
+    #[error("Expected an S3 file or a path to presign")]
+    Presign,
+    #[error("Expected an S3 file or a path to check if it exists")]
+    Exists,
+    #[error("Expected an S3 file or a path to get the size of")]
+    Size,
+    #[error("Expected an S3 file or a path to delete")]
+    Unlink,
+}
+
 /// Shared prologue of the S3 static host fns: parse the first argument as a
 /// path or Blob and require Blob arguments to be S3-backed.
 pub(crate) fn parse_s3_path_or_blob(
     global: &JSGlobalObject,
     path: JSValue,
-    error_message: &str,
+    error: NoTarget,
 ) -> JsResult<PathOrBlob> {
     let mut args =
         bun_jsc::call_frame::ArgumentsSlice::init(global.bun_vm(), core::slice::from_ref(&path));
     let path_or_blob = PathOrBlob::from_js_no_copy(global, &mut args)?;
     if let PathOrBlob::Blob(blob) = &path_or_blob {
         if !blob.is_s3() {
-            return Err(global.throw_invalid_arguments(format_args!("{error_message}")));
+            return Err(global.throw_invalid_arguments(format_args!("{error}")));
         }
     }
     Ok(path_or_blob)
@@ -130,12 +145,12 @@ pub(crate) fn resolve_s3_blob(
     global: &JSGlobalObject,
     options: Option<JSValue>,
     path_or_blob: PathOrBlob,
-    error_message: &str,
+    error: NoTarget,
 ) -> JsResult<Box<Blob>> {
     match path_or_blob {
         PathOrBlob::Path(path) => {
             let crate::node::PathOrFileDescriptor::Path(path) = &path else {
-                return Err(global.throw_invalid_arguments(format_args!("{error_message}")));
+                return Err(global.throw_invalid_arguments(format_args!("{error}")));
             };
             // The clone owns a copy of a buffer's bytes; `path` unpins at scope exit.
             let blob = construct_s3_file_internal_store(global, path.clone(), options)?;
@@ -149,10 +164,10 @@ pub(crate) fn s3_blob_from_js(
     global: &JSGlobalObject,
     path: JSValue,
     options: Option<JSValue>,
-    error_message: &str,
+    error: NoTarget,
 ) -> JsResult<Box<Blob>> {
-    let path_or_blob = parse_s3_path_or_blob(global, path, error_message)?;
-    resolve_s3_blob(global, options, path_or_blob, error_message)
+    let path_or_blob = parse_s3_path_or_blob(global, path, error)?;
+    resolve_s3_blob(global, options, path_or_blob, error)
 }
 
 fn construct_s3_file_internal_store(

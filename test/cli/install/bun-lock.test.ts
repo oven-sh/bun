@@ -632,7 +632,7 @@ index 0000000..e69de29
 
     const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "hoisted" }, files });
 
-    await runBunInstall(env, packageDir);
+    await runBunInstall(env, packageDir, { allowWarnings: true });
     expect(trustedAndPatchedSections(await file(join(packageDir, "bun.lock")).text())).toBe(expected);
 
     // Re-saving the lockfile because something else changed must leave both
@@ -641,7 +641,7 @@ index 0000000..e69de29
       join(packageDir, "packages", "left-pad", "package.json"),
       JSON.stringify({ name: "left-pad", version: "1.0.0" }),
     );
-    await runBunInstall(env, packageDir);
+    await runBunInstall(env, packageDir, { allowWarnings: true });
     const resaved = await file(join(packageDir, "bun.lock")).text();
     expect(resaved).toContain('"left-pad": ["left-pad@workspace:packages/left-pad"]');
     expect(trustedAndPatchedSections(resaved)).toBe(expected);

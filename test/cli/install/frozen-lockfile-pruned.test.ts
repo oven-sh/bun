@@ -646,11 +646,55 @@ describe.each(linkers)("linker: %s", linker => {
 
     // a tool that also prunes bun.lock leaves a key that names nothing: said, and not a reason to fail
     await write(join(packageDir, "bun.lock"), withoutOther(full));
-    await frozen(packageDir, linker, [
-      "warn: patches/left-pad@1.0.0.patch no longer applies (left-pad is no longer installed)",
+    await frozen(packageDir, linker, ['warn: patch "left-pad@1.0.0" was not used (left-pad is not installed)']);
+
+    // unless the project asked for it
+    await registry.writeBunfig(packageDir, { linker, allowUnusedPatches: false });
+    await frozenFails(packageDir, linker, [
+      'error: patch "left-pad@1.0.0" was not used (left-pad is not installed)',
+      "note: remove or regenerate the unused patches, or pass --allow-unused-patches to keep them",
     ]);
+    await passes(
+      packageDir,
+      linker,
+      [...frozenInstall, "--allow-unused-patches"],
+      ['warn: patch "left-pad@1.0.0" was not used (left-pad is not installed)'],
+    );
     expect(await installedPackages(packageDir, linker)).toEqual(survivorsInstalled(linker));
   });
+
+  test.concurrent(
+    "pruning a patched version while another version survives warns, and fails with allowUnusedPatches = false",
+    async () => {
+      const tree: Tree = {
+        ...withApp({ dependencies: { shared: "workspace:*", "a-dep": "1.0.1", "no-deps": "1.1.0" } }),
+        root: { ...rootPackageJson, patchedDependencies: { "no-deps@1.0.0": "patches/old.patch" } },
+        files: { ...monorepo.files, "patches/old.patch": aDepPatch },
+      };
+      const { packageDir, full } = await verbatimScenario(linker, tree, survivors);
+      const lock = Bun.JSONC.parse(withoutOther(full));
+      const oldVersions = Object.entries(lock.packages).filter(
+        ([, row]) => Array.isArray(row) && row[0] === "no-deps@1.0.0",
+      );
+      expect(oldVersions).toHaveLength(1);
+      delete lock.packages[oldVersions[0][0]];
+      await write(join(packageDir, "bun.lock"), JSON.stringify(lock));
+      await frozen(packageDir, linker, ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)']);
+
+      await registry.writeBunfig(packageDir, { linker, allowUnusedPatches: false });
+      await frozenFails(packageDir, linker, [
+        'error: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)',
+        "note: remove or regenerate the unused patches, or pass --allow-unused-patches to keep them",
+      ]);
+      await passes(
+        packageDir,
+        linker,
+        [...frozenInstall, "--allow-unused-patches"],
+        ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)'],
+      );
+      expect((await file(installedPath(packageDir, linker, "no-deps", "1.1.0")).json()).version).toBe("1.1.0");
+    },
+  );
 
   test.concurrent("overrides added after bun.lock was written still fail --frozen-lockfile", async () => {
     const { packageDir, full } = await verbatimTree(linker);

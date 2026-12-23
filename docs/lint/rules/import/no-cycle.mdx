@@ -98,6 +98,7 @@ export const isCurrent = user => user.id === currentUser.id;
 | `esmodule` | `true` | Check `import`, `export ... from` and `import()`. |
 | `ignore` | `[]` | Regular expressions. An import path that matches one isn't checked. |
 | `disableScc` | `false` | Skip the first pass that groups the modules that can reach each other. It only changes how fast the rule is. |
+| `ignoreTypes` | `true` | Only for an oxlint config. `false` also follows `import type`. `bunfig.toml` rejects this option. |
 
 Here the way back takes two steps. By default the import is reported with `Dependency cycle via ./log:1`, which means that `./session` gets back to this file through its import of `./log` on line 1. With `maxDepth: 1` it isn't reported:
 

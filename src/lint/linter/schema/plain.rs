@@ -21,7 +21,7 @@ pub struct OptionMistake {
     pub path: Vec<Step>,
     /// Whether the last key in `path` or its value is the problem.
     pub part: EntryPart,
-    /// The error, plus a second line with the expected values if they're known.
+    /// The error, plus indented lines with a hint or the expected values if they're known.
     pub message: Vec<u8>,
 }
 
@@ -120,8 +120,9 @@ fn expected_by(why: &Why, into: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// Picks the most useful of `errors` and describes it. `rule` is the rule name as the user wrote it.
-pub(super) fn explain(rule: &[u8], errors: &[SchemaError]) -> OptionMistake {
+/// Picks the most useful of `errors` and describes it. `rule` is the rule name as the user wrote it, and `id` is the
+/// rule's own name.
+pub(super) fn explain(rule: &[u8], id: &[u8], errors: &[SchemaError]) -> OptionMistake {
     let mut specific = errors.iter().filter(|it| !matches!(it.why, Why::Composite));
     let Some(first) = specific.next() else {
         return OptionMistake {
@@ -155,10 +156,23 @@ pub(super) fn explain(rule: &[u8], errors: &[SchemaError]) -> OptionMistake {
             let distance = |it: &&Vec<u8>| strings::edit_distance(name.iter().copied(), &it[..]);
             let close = known.iter().min_by_key(distance);
             let names: Vec<Vec<u8>> = known.iter().map(|it| string(it)).collect();
+            let keys = match names.is_empty() {
+                true => Vec::new(),
+                false => [b"\n  Expected ", &one_of(&names)[..]].concat(),
+            };
+            let is_oxlint_only = matches!(&path[..], [Step::Index(_), Step::Key(_)])
+                && super::OXLINT_ONLY_OPTIONS.contains(&(id, &name[..]));
             let hint = match close.filter(|it| distance(it) <= most) {
                 Some(close) => [b"\n  Did you mean ", &string(close)[..], b"?"].concat(),
-                None if names.is_empty() => Vec::new(),
-                None => [b"\n  Expected ", &one_of(&names)[..]].concat(),
+                // The rule accepts the option with an oxlint config. Options are only checked here without a config file.
+                None if is_oxlint_only => [
+                    b"\n  ",
+                    &string(name)[..],
+                    b" is an oxlint option\n  This run uses Bun's defaults.",
+                    &keys,
+                ]
+                .concat(),
+                None => keys,
             };
             [b"Unknown option ", &string(name)[..], b" for ", rule, &hint].concat()
         }

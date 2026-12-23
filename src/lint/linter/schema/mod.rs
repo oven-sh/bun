@@ -60,6 +60,22 @@ const BUN_ONLY_OPTIONS: [(&[u8], &[u8]); 4] = [
     (b"react/jsx-key", b"checkArraysOutsideJSX"),
 ];
 
+/// Options that a rule reads only with an oxlint config, as `(rule, option)`. ESLint's schema doesn't have them, so
+/// bunfig.toml and `--rule` reject them. Each is a key of one of the rule's options objects. The table only changes the
+/// error message.
+pub(super) const OXLINT_ONLY_OPTIONS: [(&[u8], &[u8]); 7] = [
+    (b"@typescript-eslint/no-unused-vars", b"fix"),
+    (
+        b"@typescript-eslint/no-unused-vars",
+        b"reportVarsOnlyUsedAsTypes",
+    ),
+    (b"id-length", b"checkGeneric"),
+    (b"import/no-cycle", b"ignoreTypes"),
+    (b"no-inner-declarations", b"namespaces"),
+    (b"no-underscore-dangle", b"allowInUsingDeclarations"),
+    (b"react/jsx-no-literals", b"restrictedAttributes"),
+];
+
 /// [`find`], with [`BUN_ONLY_OPTIONS`] added to the schema.
 fn find_with_bun_options(id: &[u8]) -> Option<Json> {
     let found = find(id);
@@ -175,7 +191,7 @@ pub fn mistake_in_options(
     let parts = found.as_ref().and_then(Json::as_array).unwrap_or_default();
     let defaults = parts.get(1).and_then(Json::as_array).unwrap_or_default();
     let errors = errors_of(parts.first(), defaults, options).err()?;
-    Some(plain::explain(rule, &errors))
+    Some(plain::explain(rule, &id, &errors))
 }
 
 /// Finds the first placeholder in `json` for a config value that JSON can't represent, other than a regular expression.

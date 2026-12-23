@@ -26,7 +26,7 @@ const ASYNC: &Message = &Message::new(
     "",
     "React Hook \"{{hook}}\" cannot be called in an async function.",
 );
-const CONDITIONAL: &Message = &Message::new(
+static CONDITIONAL: &Message = &Message::new(
     "",
     "React Hook \"{{hook}}\" is called conditionally. React Hooks must be called in the exact same order in every component render.{{hint}}",
 );
@@ -1097,7 +1097,7 @@ impl RulesOfHooks {
                         function_name.map_or(&b""[..], |it| cx.slice(it.span())),
                     )
                     .hint_with(|| {
-                        let why = why_conditional(hook, func?).filter(|_| message.text == CONDITIONAL.text);
+                        let why = why_conditional(hook, func?).filter(|_| std::ptr::eq(message, CONDITIONAL));
                         why.map(Conditional::hint)
                     });
             }

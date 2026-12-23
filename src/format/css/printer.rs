@@ -1859,7 +1859,7 @@ fn is_signed_word(values: &Values, id: ValueId) -> bool {
 }
 
 /// The first condition of `shouldBreakList`. `signed_word_is_one` is oxfmt's behavior, which keeps
-/// `font-family: a, -apple-system` on one line.
+/// `font-family: a,-apple-system` on one line. In `a, -apple-system` the parser has made one node of the two for it.
 pub(crate) fn is_list_with_comma_group(
     values: &Values,
     id: ValueId,

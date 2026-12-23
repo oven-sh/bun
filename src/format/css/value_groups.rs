@@ -203,6 +203,24 @@ enum Shape {
     GroupIndentFill,
 }
 
+/// What the items of a group in parentheses are, which says what comes after the last one.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ParenItems {
+    /// `($a + $b,)`: the one item of a list, which keeps its comma.
+    OneOfList,
+    /// `isSCSSMapItemNode`: they get a comma if each is on a line of its own.
+    OfScssMap,
+    Other,
+}
+
+/// How a group in parentheses is laid out.
+struct ParenLayout {
+    items: ParenItems,
+    /// Each item is on a line of its own.
+    should_break: bool,
+    should_dedent: bool,
+}
+
 impl<'a> Printer<'a, '_> {
     /// Returns an ancestor, within the value, of the node being printed. Level 0 is the parent, level 1 the
     /// grandparent.
@@ -233,6 +251,143 @@ impl<'a> Printer<'a, '_> {
             Shape::GroupFill
         } else {
             Shape::GroupIndentFill
+        }
+    }
+
+    /// True if the innermost function around the node being printed takes a calculation, for `parse_function` of
+    /// oxc-css-parser 0.0.16.
+    fn is_in_math_function(&self, statement: Statement<'_, 'a>) -> bool {
+        const NAMES: [&[u8]; 23] = [
+            b"calc",
+            b"-webkit-calc",
+            b"-moz-calc",
+            b"min",
+            b"max",
+            b"clamp",
+            b"sin",
+            b"cos",
+            b"tan",
+            b"asin",
+            b"acos",
+            b"atan",
+            b"sqrt",
+            b"exp",
+            b"abs",
+            b"sign",
+            b"hypot",
+            b"round",
+            b"mod",
+            b"rem",
+            b"atan2",
+            b"pow",
+            b"log",
+        ];
+        (self.value_function(statement.values))
+            .is_some_and(|name| NAMES.iter().any(|it| name.eq_ignore_ascii_case(it)))
+    }
+
+    /// True if Less does arithmetic here wherever it can: in the value of a variable, in parentheses and in a math
+    /// function. The first two are `LESS_CTX_ALLOW_DIV` of oxc-css-parser 0.0.16.
+    fn is_less_math(&self, statement: Statement<'_, 'a>) -> bool {
+        let (values, node) = (statement.values, statement.node());
+        let mut is_in_function = false;
+        (node.kind == Kind::AtRule && node.variable)
+            || self.is_in_math_function(statement)
+            || self.value_stack.iter().any(|&id| {
+                let ancestor = values.node(id);
+                let is_arguments =
+                    std::mem::replace(&mut is_in_function, ancestor.kind == ValueKind::Func);
+                ancestor.kind == ValueKind::ParenGroup && ancestor.open != 0 && !is_arguments
+            })
+    }
+
+    /// True if oxfmt reads `sign`, which has whitespace before it and none after it, as part of the value that
+    /// `operand` starts, and not as an operator. Where that value is a word, the parser has made one node of the two
+    /// (`is_signed_value_in_oxfmt`). This is about the rest:
+    ///
+    /// - Less: `-@a`, `-$a` and `-(1)`, which is `LessNegativeValue` of oxc-css-parser 0.0.16, unless Less does
+    ///   arithmetic there.
+    /// - SCSS: `-#{$a}`, an identifier for its tokenizer.
+    /// - CSS: whatever isn't CSS. Only the place where the line breaks is oxfmt's then.
+    fn is_sign_of_value_in_oxfmt(
+        &self,
+        statement: Statement<'_, 'a>,
+        sign: ValueRef<'_>,
+        operand: ValueRef<'_>,
+    ) -> bool {
+        self.flavor == Flavor::Oxfmt
+            && (is_subtraction(sign) || is_addition(sign))
+            && !has_empty_raw_before(sign)
+            && match self.syntax() {
+                Syntax::Css => has_empty_raw_before(operand),
+                Syntax::Less => {
+                    is_subtraction(sign)
+                        && match operand.kind() {
+                            // Not `@{a}`.
+                            ValueKind::AtWord => {
+                                operand.byte_after() != Some(b'{') && has_empty_raw_before(operand)
+                            }
+                            ValueKind::Word => {
+                                operand.node().first_byte == b'$' && has_empty_raw_before(operand)
+                            }
+                            _ => paren_group_open(operand).is_some_and(has_empty_raw_before),
+                        }
+                        && !self.is_less_math(statement)
+                }
+                Syntax::Scss => {
+                    is_subtraction(sign)
+                        && is_the_word(operand, b"#")
+                        && has_empty_raw_before(operand)
+                }
+            }
+    }
+
+    /// True if oxfmt prints nothing between `sign` and `operand`: in SCSS, `a +b` is an addition whose operator stays
+    /// where it is written (`write_sass_binary` of oxc_formatter_css), and `(+b)` has a sign. Prettier prints `a + b`
+    /// and `(+ b)`. So does oxfmt for the params of the at-rules below, which aren't SassScript
+    /// (`write_token_pair_space`).
+    fn is_glued_addition_in_oxfmt(
+        &self,
+        statement: Statement<'_, 'a>,
+        before: Option<ValueRef<'_>>,
+        sign: ValueRef<'_>,
+        operand: ValueRef<'_>,
+    ) -> bool {
+        self.flavor == Flavor::Oxfmt
+            && self.syntax() == Syntax::Scss
+            && is_addition(sign)
+            && (!has_empty_raw_before(sign)
+                || before.is_none_or(|it| is_colon(it) || is_one_of_the_words(it, &[b"[", b"{"])))
+            && has_no_whitespace_before(operand)
+            && !self.enclosing_at_rule(statement).is_some_and(|it| {
+                [&b"import"[..], b"define-mixin", b"add-mixin"]
+                    .iter()
+                    .any(|name| it.name.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// What oxfmt has between two values of a list, `at` and after it in the group `list`. What is next to a group in
+    /// parentheses that has each of its items on a line of its own stays on that group's lines: `(⏎  a: b,⏎) c`.
+    /// Prettier breaks the line there.
+    fn separator_of_values_in_oxfmt(
+        &mut self,
+        statement: Statement<'_, 'a>,
+        list: ValueId,
+        at: usize,
+        value: ValueRef<'_>,
+        next: ValueRef<'_>,
+    ) -> Separator {
+        let mut has_a_line_for_each_item = |index: usize, group: ValueRef<'_>| {
+            paren_group_open(group).is_some() && {
+                self.value_stack.push(list);
+                let layout = self.paren_layout(statement, group, index);
+                self.value_stack.pop();
+                layout.should_break
+            }
+        };
+        match has_a_line_for_each_item(at, value) || has_a_line_for_each_item(at + 1, next) {
+            true => Separator::Space,
+            false => Separator::Line,
         }
     }
 
@@ -327,12 +482,17 @@ impl<'a> Printer<'a, '_> {
                 continue;
             }
 
-            // `a -1px` is two values.
+            // `a -#{$b}` is two values. So is `a -1px`, whose sign the parser has made part of the number. `a *2` is a
+            // multiplication, like `a * 2`, and `a -$b` a subtraction, but a calculation is no SassScript.
             let is_operator_at = |at: usize| {
                 node.group(at).is_some_and(|it| {
                     is_expression_operator(it)
                         && (has_empty_raw_before(it)
-                            || !node.group(at + 1).is_some_and(has_empty_raw_before))
+                            || !node.group(at + 1).is_some_and(|operand| {
+                                has_empty_raw_before(operand)
+                                    && (self.is_sign_of_value_in_oxfmt(statement, it, operand)
+                                        || self.is_in_math_function(statement))
+                            }))
                 })
             };
             let is_before_operator = has_expressions
@@ -677,6 +837,10 @@ impl<'a> Printer<'a, '_> {
             let require_space_after_operator =
                 is_func_or_word(next_node) || prev_node.is_some_and(is_func_or_word);
 
+            if is_math && self.is_glued_addition_in_oxfmt(statement, prev_node, i_node, next_node) {
+                continue;
+            }
+
             // `/`, `+`, `-`
             if !(is_multiplication(next_node) || is_multiplication(i_node))
                 && !inside_calc
@@ -770,19 +934,24 @@ impl<'a> Printer<'a, '_> {
             if self.flavor == Flavor::Oxfmt && next_node.value() == Some(b";") {
                 continue;
             }
-            // oxfmt treats `-600px` after whitespace as one word, and the line can break before it.
-            if self.flavor == Flavor::Oxfmt
-                && self.syntax() == Syntax::Css
-                && !inside_calc
-                && (is_addition(next_node) || is_subtraction(next_node))
-                && !has_empty_raw_before(next_node)
-                && next_next_node.is_some_and(has_empty_raw_before)
-            {
-                self.sink.fill_separator(Separator::Line);
-                continue;
-            }
             if is_next_math {
-                self.sink.token(" ");
+                // The line can break before a value's sign, not before an operator, and not between an operator and
+                // the sign of its operand. What isn't CSS has no operand after `*` and `/`.
+                let is_operand = match self.syntax() {
+                    Syntax::Css => is_addition(i_node) || is_subtraction(i_node),
+                    Syntax::Less | Syntax::Scss => is_math,
+                };
+                match !is_operand
+                    && next_next_node.is_some_and(|operand| {
+                        self.is_sign_of_value_in_oxfmt(statement, next_node, operand)
+                    }) {
+                    true => {
+                        let separator =
+                            self.separator_of_values_in_oxfmt(statement, id, i, i_node, next_node);
+                        self.sink.fill_separator(separator);
+                    }
+                    false => self.sink.token(" "),
+                }
                 continue;
             }
             // `function(returns-list($list)...)`
@@ -838,7 +1007,13 @@ impl<'a> Printer<'a, '_> {
                 self.sink.fill_separator(Separator::DedentedLine);
                 continue;
             }
-            self.sink.fill_separator(Separator::Line);
+            let separator = match self.flavor {
+                Flavor::Oxfmt => {
+                    self.separator_of_values_in_oxfmt(statement, id, i, i_node, next_node)
+                }
+                Flavor::Prettier => Separator::Line,
+            };
+            self.sink.fill_separator(separator);
         }
 
         if has_inline_comment {
@@ -996,7 +1171,19 @@ impl<'a> Printer<'a, '_> {
         }
         // `$map: (key: (value other-value other-other-value))`
         if is_in_pair {
-            return !parent.is_some_and(|it| it.groups().any(is_math_operator));
+            return match self.flavor {
+                // In oxfmt a list has to be all of the pair's value, whatever comments are around it. A map has to be
+                // in an argument.
+                Flavor::Oxfmt => match starts_with_pair(node) {
+                    true => self.value_function(statement.values).is_some(),
+                    false => parent.is_some_and(|it| {
+                        let mut after_key = it.groups().rev().filter(|it| !is_comment(*it));
+                        after_key.next().is_some_and(|last| last.id == node.id)
+                            && after_key.next().is_some_and(is_colon)
+                    }),
+                },
+                Flavor::Prettier => !parent.is_some_and(|it| it.groups().any(is_math_operator)),
+            };
         }
         // `func((key: value, other-key: other-value))`
         grandparent.is_some_and(is_func)
@@ -1017,6 +1204,67 @@ impl<'a> Printer<'a, '_> {
     fn is_top_level_of_value(&self, statement: Statement<'_, 'a>) -> bool {
         matches!(self.value_stack[..], [root, value]
             if statement.values.node(root).kind == ValueKind::Root && statement.values.node(value).kind == ValueKind::Value)
+    }
+
+    /// How to lay out `node`, a group in parentheses whose ancestors are in `self.value_stack`. `hint` is where the
+    /// caller thinks that it is in its parent.
+    #[inline]
+    fn paren_layout(
+        &self,
+        statement: Statement<'_, 'a>,
+        node: ValueRef<'_>,
+        hint: usize,
+    ) -> ParenLayout {
+        let (id, close) = (node.id, node.node().close);
+        let parent = self.value_ancestor(statement, 0);
+        let count = node.groups().len();
+        let is_scss_map_item = self.is_scss_map_item(statement, node);
+        // Searching for the node instead would be quadratic in a group with many parenthesized members.
+        let index_in_parent = parent
+            .filter(|it| it.kind() == ValueKind::CommaGroup)
+            .and_then(|parent| {
+                match parent.group(hint).is_some_and(|it| it.id == id) {
+                    true => Some(hint),
+                    false => parent.groups().position(|it| it.id == id),
+                }
+                .map(|index| (parent, index))
+            });
+        // `isKeyInValuePairNode`
+        let is_key = index_in_parent.is_some_and(|(parent, index)| {
+            is_key_value_pair(parent) && parent.group(index + 1).is_some_and(is_colon)
+        });
+        // `isConfigurationNode`: `@use "a" with (..)`
+        let is_configuration = close != 0
+            && node.groups().all(|it| it.kind() == ValueKind::CommaGroup)
+            && index_in_parent.is_some_and(|(parent, index)| {
+                parent.kind() == ValueKind::CommaGroup
+                    && index
+                        .checked_sub(1)
+                        .and_then(|at| parent.group(at))
+                        .is_some_and(|it| is_the_word(it, b"with"))
+            });
+        // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
+        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
+        let is_one_value = self.flavor == Flavor::Oxfmt
+            && count == 1
+            && !node.group(0).is_some_and(is_key_value_pair);
+        let is_scss_map_item = is_scss_map_item && !is_one_value;
+        let is_list_of_one = is_one_value
+            && self.syntax() == Syntax::Scss
+            && !parent.is_some_and(is_func)
+            && self.has_comma_before_closing_parenthesis(node);
+        let should_break = is_configuration || (is_scss_map_item && !is_key);
+        let should_dedent = is_configuration || is_key;
+
+        ParenLayout {
+            items: match (is_list_of_one, is_scss_map_item) {
+                (true, _) => ParenItems::OneOfList,
+                (false, true) => ParenItems::OfScssMap,
+                (false, false) => ParenItems::Other,
+            },
+            should_break,
+            should_dedent,
+        }
     }
 
     pub(crate) fn print_parenthesized_value_group(
@@ -1115,45 +1363,11 @@ impl<'a> Printer<'a, '_> {
                     .value()
                     .is_some_and(|value| value.eq_ignore_ascii_case(b"var"))
         });
-        let is_scss_map_item = self.is_scss_map_item(statement, node);
-        // The caller printing the enclosing comma group recorded this node's index. Searching for it instead would be
-        // quadratic in a group with many parenthesized members.
-        let hint = self.index_in_comma_group;
-        let index_in_parent = parent
-            .filter(|it| it.kind() == ValueKind::CommaGroup)
-            .and_then(|parent| {
-                match parent.group(hint).is_some_and(|it| it.id == id) {
-                    true => Some(hint),
-                    false => parent.groups().position(|it| it.id == id),
-                }
-                .map(|index| (parent, index))
-            });
-        // `isKeyInValuePairNode`
-        let is_key = index_in_parent.is_some_and(|(parent, index)| {
-            is_key_value_pair(parent) && parent.group(index + 1).is_some_and(is_colon)
-        });
-        // `isConfigurationNode`: `@use "a" with (..)`
-        let is_configuration = close != 0
-            && node.groups().all(|it| it.kind() == ValueKind::CommaGroup)
-            && index_in_parent.is_some_and(|(parent, index)| {
-                parent.kind() == ValueKind::CommaGroup
-                    && index
-                        .checked_sub(1)
-                        .and_then(|at| parent.group(at))
-                        .is_some_and(|it| is_the_word(it, b"with"))
-            });
-        // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
-        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
-        let is_one_value = self.flavor == Flavor::Oxfmt
-            && count == 1
-            && !node.group(0).is_some_and(is_key_value_pair);
-        let is_scss_map_item = is_scss_map_item && !is_one_value;
-        let is_list_of_one = is_one_value
-            && self.syntax() == Syntax::Scss
-            && !parent.is_some_and(is_func)
-            && self.has_comma_before_closing_parenthesis(node);
-        let should_break = is_configuration || (is_scss_map_item && !is_key);
-        let should_dedent = is_configuration || is_key;
+        let ParenLayout {
+            items,
+            should_break,
+            should_dedent,
+        } = self.paren_layout(statement, node, self.index_in_comma_group);
 
         if should_dedent {
             self.sink.start_dedent();
@@ -1209,9 +1423,12 @@ impl<'a> Printer<'a, '_> {
             } else {
                 let is_only_comments = is_comment(child)
                     || (child.kind() == ValueKind::CommaGroup && child.groups().all(is_comment));
-                if is_list_of_one || (is_var && self.has_comma_before_closing_parenthesis(node)) {
+                if items == ParenItems::OneOfList
+                    || (is_var && self.has_comma_before_closing_parenthesis(node))
+                {
                     self.sink.token(",");
-                } else if !is_only_comments && self.trailing_comma && is_scss_map_item {
+                } else if !is_only_comments && self.trailing_comma && items == ParenItems::OfScssMap
+                {
                     self.sink.if_break(",");
                 }
             }

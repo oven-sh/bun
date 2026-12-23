@@ -1843,6 +1843,11 @@ describe("deno_task", () => {
       .runAsTest("conditional with subshell2");
   });
 
+  describe(":", () => {
+    TestBuilder.command`: a b && echo next`.stdout("next\n").runAsTest("ignores its arguments");
+    TestBuilder.command`: > out.txt`.file("out.txt", "old").fileEquals("out.txt", "").runAsTest("does its redirect");
+  });
+
   describe("command substitution", async () => {
     TestBuilder.command`echo $(echo 1)`.stdout("1\n").runAsTest("nested echo cmd subst");
     TestBuilder.command`echo $(echo 1 && echo 2)`.stdout("1 2\n").runAsTest("nested echo cmd subst with conditional");
@@ -1885,6 +1890,54 @@ describe("deno_task", () => {
     TestBuilder.command`VAR=$(echo a && echo b) && echo "$VAR"`
       .stdout("a\nb\n")
       .runAsTest("assignment keeps command substitution newlines");
+
+    // With no command name, the status is that of the last command substitution (POSIX 2.9.1).
+    describe("exit code of an assignment", () => {
+      test.each([
+        ["V=$(exit 3)", 3, ""],
+        ["V=$(exit 3) && echo next", 3, ""],
+        ["V=$(exit 3) || echo next", 0, "next\n"],
+        ["V=$(exit 3); echo next", 0, "next\n"],
+        ["V=$(echo out && exit 3); echo $V", 0, "out\n"],
+        ["if V=$(exit 3); then echo yes; else echo no; fi", 0, "no\n"],
+        ["(V=$(exit 3)) && echo next", 3, ""],
+        ["V=$(W=$(exit 3))", 3, ""],
+        ['V="a$(exit 3)b"', 3, ""],
+        ["V={a,b}$(exit 3)", 3, ""],
+        ["V=$(true)$(exit 3)", 3, ""],
+        ["V=$(exit 3)$(true)", 0, ""],
+        ["A=$(exit 3) B=1", 3, ""],
+        ["A=$(exit 3) B=$(true)", 0, ""],
+        ["V=$(exit 3); V=1", 0, ""],
+        ["V=$(exit 3) echo cmd", 0, "cmd\n"],
+        ["V=$(true) false", 1, ""],
+        ["export V=$(exit 3)", 0, ""],
+        ["V=$(false || :) && echo next", 0, "next\n"],
+      ])("%s", async (script, exitCode, stdout) => {
+        const result = await $`${{ raw: script }}`.nothrow().quiet();
+        expect({
+          stdout: result.stdout.toString(),
+          stderr: result.stderr.toString(),
+          exitCode: result.exitCode,
+        }).toEqual({
+          stdout,
+          stderr: "",
+          exitCode,
+        });
+      });
+
+      test("rejects with it", async () => {
+        const error = await $`V=$(exit 3)`
+          .throws(true)
+          .quiet()
+          .then(
+            () => null,
+            e => e,
+          );
+        expect(error).toBeInstanceOf($.ShellError);
+        expect(error.exitCode).toBe(3);
+      });
+    });
   });
 
   describe("env variables", async () => {
@@ -2282,6 +2335,56 @@ describe("deno_task", () => {
       .runAsTest("redirect stdout to stderr quiet");
 
     TestBuilder.command`echo hi > /dev/null`.quiet().runAsTest("redirect /dev/null");
+
+    describe("of an assignment", () => {
+      for (const [script, stdout] of [
+        ["A=`echo 1` 2>/dev/null; echo $A", "1\n"],
+        ["A=$(echo 1) 2>/dev/null && echo $A", "1\n"],
+        ["A=1 B=$A 2>&1; echo $A $B", "1 1\n"],
+        ["A=1 2>/dev/null | cat; echo [$A]", "[]\n"],
+      ]) {
+        TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(script);
+      }
+      TestBuilder.command`A=1 > out.txt; echo $A`
+        .quiet()
+        .stdout("1\n")
+        .fileEquals("out.txt", "")
+        .runAsTest("creates the file");
+      TestBuilder.command`A=1 > out.txt B=2 echo hi; echo [$A$B]`
+        .quiet()
+        .stdout("[]\n")
+        .fileEquals("out.txt", "hi\n")
+        .runAsTest("is the redirect of a command after it");
+      TestBuilder.command`V=$(exit 3) > out.txt`
+        .ensureTempDir()
+        .exitCode(3)
+        .fileEquals("out.txt", "")
+        .runAsTest("leaves the exit code of the assignment");
+      TestBuilder.command`V=$(exit 3) > $(echo out.txt)`
+        .ensureTempDir()
+        .fileEquals("out.txt", "")
+        .runAsTest("with a later command substitution");
+      TestBuilder.command`A=1 2>&1 echo hi; ls`
+        .quiet()
+        .ensureTempDir()
+        .stdout("hi\n")
+        .runAsTest("2>&1 before a command takes no file");
+      TestBuilder.command`A=1>out.txt; B=x12>>out.txt; C="q"$A${{ raw: "`echo 3`" }}2>>out.txt; echo $A $B $C`
+        .quiet()
+        .stdout("1 x12 q132\n")
+        .fileEquals("out.txt", "")
+        .runAsTest("leaves a digit in the value");
+      TestBuilder.command`A=1 < missing.txt || echo $A`
+        .quiet()
+        .ensureTempDir()
+        .stdout("1\n")
+        .stderr("bun: No such file or directory: missing.txt")
+        .runAsTest("fails when the file cannot be opened");
+      TestBuilder.command`export A=0; A=1 2>/dev/null; ${BUN} -p process.env.A`
+        .quiet()
+        .stdout("1\n")
+        .runAsTest("changes an exported variable");
+    });
 
     TestBuilder.command`BUN_DEBUG_QUIET_LOGS=1 ${BUN} -e ${"console.log('Hello friends')"} > /dev/null`
       .quiet()

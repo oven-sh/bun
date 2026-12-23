@@ -46,9 +46,8 @@ pub(crate) struct Expansion<'a> {
     /// [`ExpansionOut`] (both → `buf=[], bounds=[]`) and Cmd would push an
     /// empty arg for unset vars — diverging from POSIX field-splitting.
     pub(crate) has_quoted_empty: bool,
-    /// Exit code of a sole-command-substitution arg — propagated to `Cmd`
-    /// so `$(false)` as argv0 fails.
-    pub(crate) out_exit_code: ExitCode,
+    /// See [`ExpansionOut::cmd_subst_exit`].
+    pub(crate) cmd_subst_exit: Option<ExitCode>,
 }
 
 #[derive(Default, strum::IntoStaticStr)]
@@ -73,11 +72,9 @@ pub(crate) struct ExpansionOut {
     pub(crate) buf: Vec<u8>,
     /// Word boundaries within `buf` (for IFS splitting / glob results).
     pub(crate) bounds: Vec<u32>,
-    /// Set when the atom is a sole `$(…)`
-    /// that exited non-zero, so [`Cmd::child_done`] can propagate it as the
-    /// command's exit code when that substitution was argv0 and argv is
-    /// otherwise empty.
-    pub(crate) out_exit_code: ExitCode,
+    /// Exit code of the last `$(…)` in the word: the status of a command that
+    /// has no command name (POSIX 2.9.1).
+    pub(crate) cmd_subst_exit: Option<ExitCode>,
     /// When `buf`/`bounds` are both
     /// empty, this distinguishes `""` (push one empty arg) from `$unset`
     /// (push no arg). See [`Expansion::has_quoted_empty`].
@@ -103,7 +100,7 @@ impl<'a> Expansion<'a> {
             child_script: None,
             assign_ctx,
             has_quoted_empty: false,
-            out_exit_code: 0,
+            cmd_subst_exit: None,
         }))
     }
 
@@ -564,19 +561,10 @@ impl<'a> Expansion<'a> {
             stdout.retain(|&b| b != 0);
         }
 
-        // Propagate the exit code if the *whole* atom was a single `$(...)`
-        // (so `$(false)` as argv0 fails the command).
-        let sole_cmd_subst = matches!(
-            interp.as_expansion(this).node,
-            ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))
-        );
-
         {
             let me = interp.as_expansion_mut(this);
             let quoted = matches!(me.state, ExpansionState::CmdSubst { quoted: true });
-            if exit_code != 0 && sole_cmd_subst {
-                me.out_exit_code = exit_code;
-            }
+            me.cmd_subst_exit = Some(exit_code);
             if quoted || me.assign_ctx {
                 let mut hi = stdout.len();
                 while hi > 0 && matches!(stdout[hi - 1], b' ' | b'\n' | b'\r' | b'\t') {
@@ -689,7 +677,7 @@ impl<'a> Expansion<'a> {
     pub(crate) fn take_out(interp: &mut Interpreter, this: NodeId) -> ExpansionOut {
         let me = interp.as_expansion_mut(this);
         let mut out = core::mem::take(&mut me.out);
-        out.out_exit_code = me.out_exit_code;
+        out.cmd_subst_exit = me.cmd_subst_exit;
         out.has_quoted_empty = me.has_quoted_empty;
         out
     }

@@ -93,6 +93,7 @@ macro_rules! shell_builtins {
 
 shell_builtins! {
     True     "true"     |interp, cmd, _| Builtin::done(interp, cmd, 0),
+    Colon    ":"        |interp, cmd, _| Builtin::done(interp, cmd, 0),
     False    "false"    |interp, cmd, _| Builtin::done(interp, cmd, 1),
     Pwd      "pwd"      pwd::start,
     Exit     "exit"     exit::start,

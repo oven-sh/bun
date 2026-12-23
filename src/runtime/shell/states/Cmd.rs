@@ -289,7 +289,7 @@ impl<'a> Cmd<'a> {
                     let new_idx = *idx;
                     // When the sole
                     // `name_and_args` atom is a `.simple == .cmd_subst`, stash
-                    // `e.out_exit_code` so an empty-argv command consisting
+                    // `out.cmd_subst_exit` so an empty-argv command consisting
                     // only of `$(cmd)` propagates `cmd`'s exit code via the
                     // empty-argv0 branch in `transition_to_exec` (POSIX: "if
                     // there is no command name, but the command contained a
@@ -302,7 +302,7 @@ impl<'a> Cmd<'a> {
                             && let [ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))] =
                                 n.name_and_args
                         {
-                            interp.as_cmd_mut(this).exit_code = Some(out.out_exit_code);
+                            interp.as_cmd_mut(this).exit_code = out.cmd_subst_exit;
                         }
                     }
                     // `out.bounds` splits the expansion into multiple argv
@@ -352,7 +352,7 @@ impl<'a> Cmd<'a> {
     fn transition_to_exec(interp: &mut Interpreter, this: NodeId) -> Yield {
         // Empty/null argv[0] → exit
         // with the exit code from a sole command-substitution (stashed by
-        // `child_done` from `Expansion::out_exit_code`), else 0.
+        // `child_done` from `ExpansionOut::cmd_subst_exit`), else 0.
         let me = interp.as_cmd(this);
         let first_arg = me.args.first().map_or(&b""[..], |a| trim_suffix(a, b"\0"));
         if first_arg.is_empty() {

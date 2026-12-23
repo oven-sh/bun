@@ -362,6 +362,30 @@ export function other() {
   });
 });
 
+test("bun/no-message-match", async () => {
+  using dir = tempDir("oxlint-plugin-bun", {
+    "oxlint.json": JSON.stringify({ jsPlugins: [pluginPath], rules: { "bun/no-message-match": "error" } }),
+    "a.ts": `
+export function a(e: any, stack: string) {
+  if (e.message === "gone") return;
+  if (e?.message.includes("gone")) return;
+  if (/gone/.test(e.message!)) return;
+  if (StringPrototypeStartsWith.$call(e.message, "gone")) return;
+  return e.code === "ENOENT" || e.message === "" || typeof e.message === "string" || stack.includes(e.message);
+}
+`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "lint", "--config=oxlint.json", "--format=json"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout).diagnostics.map(it => it.labels[0].span.line)).toEqual([3, 4, 5, 6]);
+  expect(exitCode).toBe(1);
+});
+
 describeOxlint("src/js lint", () => {
   test("a statement that is only a value is an error in every built-in module outside src/js/builtins", async () => {
     await using proc = Bun.spawn({

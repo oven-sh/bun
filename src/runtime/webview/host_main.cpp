@@ -24,6 +24,7 @@
 #include <errno.h>
 
 #include <unordered_map>
+#include <unordered_set>
 #include <wtf/NeverDestroyed.h>
 
 namespace Bun {
@@ -143,8 +144,8 @@ struct Host {
     FrameWriter writer;
 
     std::unordered_map<uint32_t, Ref<WebViewHost>> views;
-    // Views whose Create failed, with the reason. Every later op on one fails with that reason.
-    std::unordered_map<uint32_t, WTF::String> failedViews;
+    // Their Create failed, and so does every later op.
+    std::unordered_set<uint32_t> viewsThatNeedNewerWebKit;
 
     // CFFileDescriptor delivers one callback then disarms; read until EAGAIN,
     // then re-enable. Incomplete frame at buffer tail stays until more bytes.
@@ -175,14 +176,14 @@ struct Host {
     {
         auto it = views.find(viewId);
         if (it != views.end()) return it->second.ptr();
-        auto failed = failedViews.find(viewId);
-        if (failed == failedViews.end()) {
+        if (!viewsThatNeedNewerWebKit.contains(viewId)) {
             writer.sendReplyStr(viewId, failureFor(op), "invalid viewId"_s);
             return nullptr;
         }
+        auto message = "dataStore.directory needs a newer WebKit (macOS 15.2 or later); use dataStore: \"ephemeral\" or backend: \"chrome\""_s;
         // Send NavFailEvent first, like navigateIPC does, because a constructor url's promise is marked handled.
-        if (op == Op::Navigate) writer.sendReplyStr(viewId, Reply::NavFailEvent, failed->second);
-        writer.sendReplyStr(viewId, failureFor(op), failed->second);
+        if (op == Op::Navigate) writer.sendReplyStr(viewId, Reply::NavFailEvent, message);
+        writer.sendReplyStr(viewId, failureFor(op), message);
         return nullptr;
     }
 };
@@ -252,7 +253,7 @@ void Host::dispatch(uint32_t viewId, Op op, Reader r)
             persistDir = r.str();
         // An older WebKit raises an exception for initWithDirectory:, and nothing here catches it.
         if (!persistDir.isEmpty() && !objc::WKWebViewConfiguration::s_hasInitWithDirectory) {
-            failedViews.emplace(viewId, "dataStore.directory needs a newer WebKit (macOS 15.2 or later); use dataStore: \"ephemeral\" or backend: \"chrome\""_s);
+            viewsThatNeedNewerWebKit.insert(viewId);
             return;
         }
         views.emplace(viewId, WebViewHost::createForIPC(viewId, p.width, p.height, persistDir));
@@ -275,7 +276,7 @@ void Host::dispatch(uint32_t viewId, Op op, Reader r)
     }
     case Op::Close:
         views.erase(viewId);
-        failedViews.erase(viewId);
+        viewsThatNeedNewerWebKit.erase(viewId);
         writer.sendReply(viewId, Reply::Ack);
         return;
     case Op::Resize: {
@@ -382,7 +383,6 @@ extern "C" [[noreturn]] void Bun__WebView__hostMain(int fd)
     // ActivationPolicyAccessory so no dock tile for the host.
     auto* rt = ObjCRuntime::tryLoad();
     if (!rt->m_loaded) {
-        fprintf(stderr, "webview-host: %s\n", WTF::makeUTF8CString(rt->m_loadError).legacyCStringPointer());
         _exit(70);
     }
 

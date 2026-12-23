@@ -757,7 +757,6 @@ struct NavigationDelegate : Ref {
 // ---------------------------------------------------------------------------
 class ObjCRuntime {
 public:
-    WTF::String m_loadError;
     bool m_loaded = false;
 
     static ObjCRuntime *tryLoad();

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 432b88ecde78cba7c5a0de17e3f806e749b32aea639cda9d0846265b05fcf943.
+// Written against that file with the SHA-256 740fc85b2e57b9169410c9ad76bc2850b88de129809f136c24140913166f291a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1562,7 +1562,7 @@ function listenInCluster(
       server[kClusterPendingBind] = undefined;
       if (errno) {
         const ex = new ExceptionWithHostPort(errno, "bind", address as string, queryPort as number);
-        if (typeof reply?.bunHint === "string") ex.message += `\n  note: ${reply.bunHint}`;
+        if (reply?.schedulingConflict) require("internal/net/errors").explainSchedulingConflict(ex);
         publishListenError(server, ex);
         server.emit("error", ex);
         return;

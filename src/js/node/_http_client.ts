@@ -208,14 +208,7 @@ function ClientRequest(input?, options?, cb?): void {
     // Explicitly pass through this statement as agent will not be used
     // when createConnection is provided.
   } else if (typeof agent.addRequest !== "function") {
-    // node renders ['Agent-like Object', 'undefined', 'false'] as "must be one of ..."
-    // (none of the entries are type names); Bun's native formatter always says
-    // "must be of type ...", so patch the fixed prefix while keeping its
-    // "Received ..." rendering of the offending value.
-    // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_client.js#L168-L170
-    const err = $ERR_INVALID_ARG_TYPE("options.agent", ["Agent-like Object", "undefined", "false"], agent);
-    err.message = err.message.replace(" must be of type ", " must be one of ");
-    throw err;
+    throw $ERR_INVALID_ARG_TYPE("options.agent", ["Agent-like Object", "undefined", "false"], agent);
   }
   this.agent = agent;
 

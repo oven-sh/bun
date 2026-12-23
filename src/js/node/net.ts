@@ -1376,9 +1376,6 @@ const SocketHandlers = {
       // The socket stays reachable while 'tlsClientError' is emitted through the '_tlsError' hop.
       self._closeAfterHandlingError = true;
       self.destroy(error);
-    } else if (self.isServer && self._rejectUnauthorized && /peer did not return a certificate/.test(error?.message)) {
-      // Ignore server's authorization errors
-      self.destroy();
     } else if (tlsError && !self[kWriteReq]) {
       // The handle outlives destroy() while records wait for the kernel, and goes on reading.
       if (!self.destroyed) self._emitTLSError(error);
@@ -3984,7 +3981,7 @@ function listenInCluster(
     err = checkBindError(err, port, handle);
     if (err) {
       const ex = new ExceptionWithHostPort(err, "bind", address, port);
-      if (typeof _reply?.bunHint === "string") ex.message += `\n  note: ${_reply.bunHint}`;
+      if (_reply?.schedulingConflict) require("internal/net/errors").explainSchedulingConflict(ex);
       // Node publishes nothing.
       publishListenError(server, ex);
       server.emit("error", ex);

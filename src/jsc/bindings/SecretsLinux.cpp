@@ -237,7 +237,7 @@ static void updateError(Error& err, const GErrorPtr& gerror)
         return;
     }
 
-    err.message = String::fromUTF8(gerror->message);
+    err.platformMessage = String::fromUTF8(gerror->message);
     err.code = gerror->code;
     err.type = ErrorType::PlatformError;
 }
@@ -248,8 +248,7 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
 
     auto* framework = libsecretFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "libsecret not available"_s;
+        err.type = ErrorType::Unavailable;
         return err;
     }
 
@@ -283,9 +282,8 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
 
     if (!result || gerror) {
         updateError(err, gerror);
-        if (err.message.isEmpty()) {
-            err.type = ErrorType::PlatformError;
-            err.message = "Failed to store password"_s;
+        if (err.platformMessage.isEmpty()) {
+            err.type = ErrorType::StoreFailed;
         }
     }
 
@@ -298,8 +296,7 @@ std::optional<WTF::Vector<uint8_t>> getPassword(const UTF8CString& service, cons
 
     auto* framework = libsecretFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "libsecret not available"_s;
+        err.type = ErrorType::Unavailable;
         return std::nullopt;
     }
 
@@ -342,8 +339,7 @@ bool deletePassword(const UTF8CString& service, const UTF8CString& name, Error& 
 
     auto* framework = libsecretFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "libsecret not available"_s;
+        err.type = ErrorType::Unavailable;
         return false;
     }
 

@@ -1232,7 +1232,7 @@ class Worker extends EventEmitter {
     }
   }
 
-  #onError(event: ErrorEvent) {
+  #onError(event: ErrorEvent & { $detail?: string }) {
     let error = event?.error;
     // if the thrown value serialized successfully, the message will be empty
     // if not the message is the actual error
@@ -1240,15 +1240,10 @@ class Worker extends EventEmitter {
     if (message !== "") {
       error = new Error(message, { cause: event });
     }
-    // Reshape the native 'Could not find the entry point "..."' error into node's
-    // "Cannot find module '<path>'" (MODULE_NOT_FOUND).
-    const errorMessage = error?.message;
-    if (typeof errorMessage === "string") {
-      const m = /Could not find the entry point "(.+?)"/.exec(errorMessage);
-      if (m) {
-        error = new Error(`Cannot find module '${m[1]}'`, { cause: error });
-        (error as any).code = "MODULE_NOT_FOUND";
-      }
+    const missingEntryPoint = event.$detail;
+    if (missingEntryPoint !== undefined) {
+      error = new Error(`Cannot find module '${missingEntryPoint}'`, { cause: error });
+      (error as any).code = "MODULE_NOT_FOUND";
     }
     this.emit("error", error);
   }

@@ -147,12 +147,17 @@ pub(crate) enum ErrorReport {
         message: BunString,
         value: Option<Box<ThrownValue>>,
     },
+    /// `message` is what the resolver logged.
+    NoEntryPoint {
+        specifier: Box<[u8]>,
+        message: BunString,
+    },
     /// The heap of the worker is full, so the parent makes the error.
     OutOfMemory,
     /// The thread was to start after the constructor had returned.
     FailedToStart,
-    /// The thread has no event loop. It holds the name of the errno.
-    InitFailed(&'static str),
+    /// The thread has no event loop.
+    InitFailed(bun_sys::SystemErrno),
 }
 
 pub(crate) struct ThrownValue {

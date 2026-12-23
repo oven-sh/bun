@@ -245,8 +245,23 @@ fn version_tag() -> String {
 // Enable / init
 // ──────────────────────────────────────────────────────────────────────────
 
+#[derive(Debug, thiserror::Error)]
+pub enum EnableError {
+    #[error("Cannot create cache directory: path too long")]
+    PathTooLong,
+    #[error("Cannot resolve cache directory: {}", errno_name(.0))]
+    Resolve(sys::Error),
+    #[error("Cannot create cache directory: {}", errno_name(.0))]
+    Create(sys::Error),
+    #[cfg(unix)]
+    #[error(
+        "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
+    )]
+    NotPrivate,
+}
+
 pub enum EnableResult {
-    Failed { message: String },
+    Failed(EnableError),
     Enabled { directory: Vec<u8> },
     AlreadyEnabled { directory: Option<Vec<u8>> },
     Disabled,
@@ -357,9 +372,6 @@ fn platform_tmp_dir() -> &'static [u8] {
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let tag = version_tag();
-    let path_too_long = || EnableResult::Failed {
-        message: "Cannot create cache directory: path too long".to_string(),
-    };
 
     // Resolve `dir` to an absolute path against the process cwd.
     let resolved;
@@ -369,17 +381,13 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     } else {
         let cwd_len = match sys::getcwd(&mut cwd_buf[..]) {
             Ok(n) => n,
-            Err(e) => {
-                return EnableResult::Failed {
-                    message: format!("Cannot resolve cache directory: {}", errno_name(&e)),
-                };
-            }
+            Err(e) => return EnableResult::Failed(EnableError::Resolve(e)),
         };
         resolved = bun_resolver::resolve_keeping_sep(&[&cwd_buf[..cwd_len], dir]);
         &resolved
     };
     if abs.len() + 1 + tag.len() + 2 > MAX_PATH_BYTES {
-        return path_too_long();
+        return EnableResult::Failed(EnableError::PathTooLong);
     }
 
     let mut tagged = bun_paths::Path::from(abs);
@@ -403,15 +411,12 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let dir_handle = match opened {
         Ok(d) => d,
         Err(e) => {
-            let errname = errno_name(&e);
             cclog!(
                 "[compile cache] creating cache directory {}...{}\n",
                 tagged.as_bstr(),
-                errname
+                errno_name(&e)
             );
-            return EnableResult::Failed {
-                message: format!("Cannot create cache directory: {errname}"),
-            };
+            return EnableResult::Failed(EnableError::Create(e));
         }
     };
     #[cfg(unix)]
@@ -424,11 +429,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
                 tagged.as_bstr()
             );
-            return EnableResult::Failed {
-                message:
-                    "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
-                        .to_string(),
-            };
+            return EnableResult::Failed(EnableError::NotPrivate);
         }
     }
     cclog!(
@@ -1114,8 +1115,8 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
         },
     );
     match result {
-        EnableResult::Failed { message } => {
-            out_message.write(BunString::clone_utf8(message.as_bytes()));
+        EnableResult::Failed(error) => {
+            out_message.write(BunString::create_format(format_args!("{error}")));
             STATUS_FAILED
         }
         EnableResult::Enabled { directory } => {

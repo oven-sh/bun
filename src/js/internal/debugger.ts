@@ -138,7 +138,12 @@ export default function (
   isAutomatic: boolean,
   urlIsServer: boolean,
   isNodeInspector: boolean,
-  reportNodeInspectorServerStarted: (url: string, controlCallback?: (message: string) => void, error?: string) => void,
+  reportNodeInspectorServerStarted: (
+    url: string,
+    controlCallback?: (message: string) => void,
+    error?: string,
+    errorCode?: string,
+  ) => void,
 ): void {
   if (urlIsServer) {
     connectToUnixServer(executionContextId, url, createBackend, send, close);
@@ -198,8 +203,8 @@ export default function (
           try {
             debug = new Debugger(executionContextId, parsed.url, createBackend, send, close, true);
             reportNodeInspectorServerStarted(debug.url!.href, control, undefined);
-          } catch (error) {
-            reportNodeInspectorServerStarted("", control, nodeInspectorListenErrorDetail(error));
+          } catch (error: any) {
+            reportNodeInspectorServerStarted("", control, `${error?.message ?? error}`, error?.code);
           }
           return;
         }
@@ -233,11 +238,11 @@ export default function (
 
     try {
       debug = new Debugger(executionContextId, url, createBackend, send, close, true);
-    } catch (error) {
+    } catch (error: any) {
       // Register the control callback even though the server failed to start
       // (e.g. the port is in use), so a later inspector.open() can retry with
       // an "open" control message on this already-running debugger thread.
-      reportNodeInspectorServerStarted("", control, nodeInspectorListenErrorDetail(error));
+      reportNodeInspectorServerStarted("", control, `${error?.message ?? error}`, error?.code);
       return;
     }
 
@@ -292,15 +297,6 @@ export default function (
       });
     }
   }
-}
-
-// Node prints the libuv one-liner ("address already in use"), not the full
-// Bun.serve message, in "Starting inspector on ... failed:".
-function nodeInspectorListenErrorDetail(error: unknown): string {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === "EADDRINUSE") return "address already in use";
-  if (code === "EACCES") return "permission denied";
-  return `${(error as Error)?.message ?? error}`;
 }
 
 function unescapeUnixSocketUrl(href: string) {

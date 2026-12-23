@@ -103,7 +103,9 @@ pub(crate) struct Plan<'a> {
 
 pub(crate) enum StartError {
     InvalidExecArgv(bun_core::ZBox),
-    Other(BunString),
+    RefusedPreload(Refusal),
+    UnresolvedPreload(Box<bun_ast::Log>),
+    NoThread,
 }
 
 /// By the identifier of their execution context.
@@ -323,24 +325,10 @@ impl WebWorker {
                     }
                     Err(unresolved) => unresolved,
                 };
-            return Err(StartError::Other(match unresolved {
-                Unresolved::Because(text) => BunString::static_(text),
-                Unresolved::Logged => {
-                    let (global, log) = (parent.global(), temp_log.end());
-                    let out: jsc::JsResult<BunString> = (|| {
-                        let out =
-                            log.to_js(global, format_args!("Error resolving Worker entry point"))?;
-                        out.to_bun_string(global)
-                    })();
-                    match out {
-                        Ok(out) => out,
-                        Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-                        Err(JsError::Thrown | JsError::Terminated) => {
-                            BunString::static_("unexpected exception")
-                        }
-                    }
-                }
-            }));
+            return Err(match unresolved {
+                Unresolved::Refused(refusal) => StartError::RefusedPreload(refusal),
+                Unresolved::Logged(_) => StartError::UnresolvedPreload(Box::new(temp_log.end())),
+            });
         }
         drop(temp_log);
 
@@ -452,10 +440,7 @@ impl WebWorker {
                 thread.waits_for_room.set(true);
                 thread.arm_room_timer(parent);
             }
-            StartOutcome::NoRoom | StartOutcome::Failed => {
-                let message = BunString::static_("Failed to spawn worker thread");
-                return Err(StartError::Other(message));
-            }
+            StartOutcome::NoRoom | StartOutcome::Failed => return Err(StartError::NoThread),
         }
         // Keep the parent's event loop alive until the parent releases this
         // thread, unless the user opted out with `{ ref: false }`.
@@ -714,7 +699,7 @@ impl WebWorker {
             return 0;
         }
         if let Err(err) = bun_uws::Loop::try_get() {
-            self.mailbox.report(ErrorReport::InitFailed(err.into()));
+            self.mailbox.report(ErrorReport::InitFailed(err));
             self.shutdown();
             // Node reports 0 for a worker that never had an environment.
             return i32::from(self.options.kind != WorkerKind::Node);
@@ -821,10 +806,21 @@ impl WebWorker {
             Ok(p) => p,
             Err(unresolved) => {
                 vm.exit_handler.exit_code.set(1);
-                if !vm.log.has_errors()
-                    && let Unresolved::Because(text) = unresolved
-                {
-                    vm.log.add_error(None, bun_ast::Loc::EMPTY, text);
+                match unresolved {
+                    Unresolved::Logged(bun_bundler::Error::Resolver(
+                        bun_resolver::Error::ModuleNotFound,
+                    )) => {
+                        if let Some((_, message)) = error_from_logs(vm) {
+                            let specifier = self.unresolved_specifier.clone();
+                            (self.mailbox).report(ErrorReport::NoEntryPoint { specifier, message });
+                        }
+                        return;
+                    }
+                    Unresolved::Refused(refusal) if !vm.log.has_errors() => {
+                        let text = format_args!("{refusal}");
+                        vm.log.add_error_fmt(None, bun_ast::Loc::EMPTY, text);
+                    }
+                    _ => {}
                 }
                 self.flush_logs(vm);
                 return;
@@ -1036,31 +1032,36 @@ impl WebWorker {
     }
 
     /// Report the VM log (entry resolution / load errors) to the parent as the
-    /// worker's 'error' event. Nothing is reported once the worker is being
-    /// stopped: the parent asked for exactly that, and building the error
-    /// object would run into the pending termination.
+    /// worker's 'error' event.
     fn flush_logs(&self, vm: &VirtualMachine) {
-        jsc::mark_binding();
-        if vm.log.msgs.is_empty() || !vm.script_allowed() {
-            return;
+        if let Some((err, str)) = error_from_logs(vm) {
+            self.dispatch_error(vm.global(), str, err);
         }
-        let global = vm.global();
-        let result: jsc::JsResult<(JSValue, BunString)> = (|| {
-            let err = vm.log.to_js(global, format_args!("Error in worker"))?;
-            let str = err.to_bun_string(global)?.thread_isolated_copy();
-            Ok((err, str))
-        })();
-        let (err, str) = match result {
-            Ok(pair) => pair,
-            Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-            Err(err) => {
-                // The worker's start sequence is its outermost frame: building the error from the
-                // log threw, and that is reported here instead (a termination just stands down).
-                let _ = crate::task::report_error_or_terminate(global, err);
-                return;
-            }
-        };
-        self.dispatch_error(global, str, err);
+    }
+}
+
+/// `None` once the worker is being stopped: the parent asked for exactly that,
+/// and building the error object would run into the pending termination.
+fn error_from_logs(vm: &VirtualMachine) -> Option<(JSValue, BunString)> {
+    jsc::mark_binding();
+    if vm.log.msgs.is_empty() || !vm.script_allowed() {
+        return None;
+    }
+    let global = vm.global();
+    let result: jsc::JsResult<(JSValue, BunString)> = (|| {
+        let err = vm.log.to_js(global, format_args!("Error in worker"))?;
+        let str = err.to_bun_string(global)?.thread_isolated_copy();
+        Ok((err, str))
+    })();
+    match result {
+        Ok(pair) => Some(pair),
+        Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
+        Err(err) => {
+            // The worker's start sequence is its outermost frame: building the error from the
+            // log threw, and that is reported here instead (a termination just stands down).
+            let _ = crate::task::report_error_or_terminate(global, err);
+            None
+        }
     }
 }
 
@@ -1153,9 +1154,17 @@ fn resolve_entry_point_specifier_quietly<'s>(
 
 /// Why [`resolve_entry_point_specifier`] has no path.
 enum Unresolved {
-    Because(&'static str),
-    /// The transpiler's log has the resolver's error.
-    Logged,
+    Refused(Refusal),
+    /// The transpiler's log has it too.
+    Logged(bun_bundler::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Refusal {
+    #[error("A backslash does not separate names on this platform")]
+    Backslash,
+    #[error("Blob URL is missing")]
+    MissingBlob,
 }
 
 /// The module of this executable that a Worker or `fork()` starts with `specifier`.
@@ -1229,9 +1238,7 @@ fn resolve_entry_point_specifier<'s>(
             || resolver.resolve_embedded_entry_point(&converted).is_some()
             || (resolver.resolve_embedded_entry_point_from_working_directory(&converted)).is_some()
         {
-            return Err(Unresolved::Because(
-                "A backslash does not separate names on this platform",
-            ));
+            return Err(Unresolved::Refused(Refusal::Backslash));
         }
     }
 
@@ -1253,7 +1260,7 @@ fn resolve_entry_point_specifier<'s>(
                 None => str,
             });
         } else {
-            return Err(Unresolved::Because("Blob URL is missing"));
+            return Err(Unresolved::Refused(Refusal::MissingBlob));
         }
     }
 
@@ -1282,7 +1289,7 @@ fn resolve_entry_point_specifier<'s>(
                     ),
                 );
             }
-            return Err(Unresolved::Logged);
+            return Err(Unresolved::Logged(error));
         }
     };
 

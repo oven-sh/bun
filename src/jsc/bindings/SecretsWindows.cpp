@@ -131,7 +131,7 @@ static void updateError(Error& err, DWORD errorCode)
         return;
     }
 
-    err.message = getWindowsErrorMessage(errorCode);
+    err.platformMessage = getWindowsErrorMessage(errorCode);
     err.code = errorCode;
 
     if (errorCode == ERROR_NOT_FOUND) {
@@ -160,8 +160,7 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
 
     auto* framework = credentialFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Credential Manager not available"_s;
+        err.type = ErrorType::Unavailable;
         return err;
     }
 
@@ -207,8 +206,7 @@ std::optional<WTF::Vector<uint8_t>> getPassword(const UTF8CString& service, cons
 
     auto* framework = credentialFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Credential Manager not available"_s;
+        err.type = ErrorType::Unavailable;
         return std::nullopt;
     }
 
@@ -242,8 +240,7 @@ bool deletePassword(const UTF8CString& service, const UTF8CString& name, Error& 
 
     auto* framework = credentialFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Credential Manager not available"_s;
+        err.type = ErrorType::Unavailable;
         return false;
     }
 

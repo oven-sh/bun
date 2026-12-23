@@ -35,6 +35,12 @@ describe("fs.opendir", () => {
       fs.rmSync(file, { force: true });
     }
   });
+
+  it.each(["", "missing", "new\nline"])("the error for %j names opendir alone", async missing => {
+    const message = `ENOENT: no such file or directory, opendir '${missing}'`;
+    expect(() => fs.opendirSync(missing)).toThrow(expect.objectContaining({ message }));
+    await expect(fs.promises.opendir(missing)).rejects.toMatchObject({ message });
+  });
 });
 
 describe("fs.Dir", () => {

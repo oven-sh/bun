@@ -623,8 +623,11 @@ static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, cons
     return true;
 }
 
-static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFunctionCount)
+static void checkLazyFunctionTable(JSC::JSGlobalObject* globalObject, uint32_t id, unsigned& lazyFunctionCount)
 {
+    JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto fail = [&](auto... message) { throwVMError(globalObject, scope, makeString(message...)); };
     const auto& m = internalModuleRecord(id);
     String moduleName = internalModuleString(m.nameOffset, m.nameLength);
     String url = internalModuleString(m.urlOffset, m.urlLength);
@@ -632,15 +635,15 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
     SourceCode prefilled = makeInternalModuleSource(internalModuleSource(id), moduleName, url, JSC::SourceProvenance::Static);
     lazyFunctionCount = prefillSourceProviderCache(vm, prefilled, id);
     if (!lazyFunctionCount)
-        return {};
+        return;
 
     HashSet<RefPtr<UniquedStringImpl>> capturedWhenParsed;
     HashSet<RefPtr<UniquedStringImpl>> capturedWhenPrefilled;
     if (!collectCapturedVariables(vm, parsed, moduleName, capturedWhenParsed) || !collectCapturedVariables(vm, prefilled, moduleName, capturedWhenPrefilled))
-        return makeString(moduleName, ": does not parse"_s);
+        return fail(moduleName, ": does not parse"_s);
     for (auto& name : capturedWhenParsed) {
         if (!capturedWhenPrefilled.contains(name))
-            return makeString(moduleName, ": "_s, StringView(name.get()), " is captured, and the lazy function table does not say so"_s);
+            return fail(moduleName, ": "_s, StringView(name.get()), " is captured, and the lazy function table does not say so"_s);
     }
 
     JSC::SourceProviderCache* parsedCache = vm.addSourceProviderCache(parsed.provider());
@@ -653,7 +656,7 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
             continue;
         ++found;
         if (!expected)
-            return makeString(moduleName, ": no function has its parameters at "_s, offset);
+            return fail(moduleName, ": no function has its parameters at "_s, offset);
         if (expected->endFunctionOffset != actual->endFunctionOffset
             || expected->lastTokenStartOffset != actual->lastTokenStartOffset
             || expected->lastTokenEndOffset != actual->lastTokenEndOffset
@@ -668,11 +671,10 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
             || expected->implementationVisibility != actual->implementationVisibility
             || expected->isBodyArrowExpression != actual->isBodyArrowExpression
             || expected->containsTaggedTemplate != actual->containsTaggedTemplate)
-            return makeString(moduleName, ": the lazy function table describes the function at "_s, offset, " differently from the parser"_s);
+            return fail(moduleName, ": the lazy function table describes the function at "_s, offset, " differently from the parser"_s);
     }
     if (found < lazyFunctionCount)
-        return makeString(moduleName, ": the lazy function table names a function twice"_s);
-    return {};
+        return fail(moduleName, ": the lazy function table names a function twice"_s);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsInternalModuleBytecode, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -702,8 +704,8 @@ JSC_DEFINE_HOST_FUNCTION(jsInternalModuleBytecode, (JSC::JSGlobalObject * global
         name = internalModuleString(m.nameOffset, m.nameLength);
         url = internalModuleString(m.urlOffset, m.urlLength);
         stamp = bun_internal_modules_header.sourceStamp;
-        if (String mismatch = checkLazyFunctionTable(vm, index, lazyFunctionCount); !mismatch.isNull())
-            return throwVMError(globalObject, scope, mismatch);
+        checkLazyFunctionTable(globalObject, index, lazyFunctionCount);
+        RETURN_IF_EXCEPTION(scope, {});
     }
     JSC::EncoderStringTable externalStrings;
     const uint8_t* bytes = nullptr;

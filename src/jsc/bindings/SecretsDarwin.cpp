@@ -205,8 +205,6 @@ static String CFStringToWTFString(CFStringRef cfstring)
 static String errorStatusToString(OSStatus status)
 {
     auto* framework = securityFramework();
-    if (!framework) return "Security framework not loaded"_s;
-
     auto errorMessage = framework->adopt(framework->SecCopyErrorMessageString(status, NULL));
     return errorMessage ? CFStringToWTFString(errorMessage.get()) : String();
 }
@@ -218,7 +216,7 @@ static void updateError(Error& err, OSStatus status)
         return;
     }
 
-    err.message = errorStatusToString(status);
+    err.platformMessage = errorStatusToString(status);
     err.code = status;
 
     switch (status) {
@@ -233,11 +231,7 @@ static void updateError(Error& err, OSStatus status)
         break;
     case errSecNotAvailable:
     case errSecReadOnlyAttr:
-        err.type = ErrorType::AccessDenied;
-        // Provide more helpful message for common CI permission issues
-        if (err.message.isEmpty() || err.message.contains("Write permissions error")) {
-            err.message = "Keychain access denied. In CI environments, use {allowUnrestrictedAccess: true} option."_s;
-        }
+        err.type = err.platformMessage.isEmpty() ? ErrorType::KeychainDenied : ErrorType::AccessDenied;
         break;
     default:
         err.type = ErrorType::PlatformError;
@@ -273,8 +267,7 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
 
     auto* framework = securityFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Security framework not available"_s;
+        err.type = ErrorType::Unavailable;
         return err;
     }
 
@@ -296,8 +289,7 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
 
     auto query = createQuery(framework, service, name);
     if (!query || !cfPassword) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Failed to create query or password data"_s;
+        err.type = ErrorType::CreatePasswordFailed;
         return err;
     }
 
@@ -335,8 +327,7 @@ Error setPassword(const UTF8CString& service, const UTF8CString& name, UTF8CStri
             framework->kCFTypeDictionaryValueCallBacks));
 
         if (!attributesToUpdate) {
-            err.type = ErrorType::PlatformError;
-            err.message = "Failed to create update dictionary"_s;
+            err.type = ErrorType::CreateUpdateFailed;
             return err;
         }
 
@@ -356,15 +347,13 @@ std::optional<WTF::Vector<uint8_t>> getPassword(const UTF8CString& service, cons
 
     auto* framework = securityFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Security framework not available"_s;
+        err.type = ErrorType::Unavailable;
         return std::nullopt;
     }
 
     auto query = createQuery(framework, service, name);
     if (!query) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Failed to create query"_s;
+        err.type = ErrorType::CreateQueryFailed;
         return std::nullopt;
     }
 
@@ -392,15 +381,13 @@ bool deletePassword(const UTF8CString& service, const UTF8CString& name, Error& 
 
     auto* framework = securityFramework();
     if (!framework) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Security framework not available"_s;
+        err.type = ErrorType::Unavailable;
         return false;
     }
 
     auto query = createQuery(framework, service, name);
     if (!query) {
-        err.type = ErrorType::PlatformError;
-        err.message = "Failed to create query"_s;
+        err.type = ErrorType::CreateQueryFailed;
         return false;
     }
 

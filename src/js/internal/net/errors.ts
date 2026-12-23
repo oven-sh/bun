@@ -50,4 +50,10 @@ function bindException(err, address?: string, port?: number) {
     : new ExceptionWithHostPort(errno, syscall, address, port);
 }
 
-export default { listenException, bindException };
+function explainSchedulingConflict(err: Error) {
+  err.message +=
+    "\n  note: http, https and TLS cluster workers cannot share the same address:port with a net worker under SCHED_RR " +
+    "(their accept is native and cannot adopt round-robin connection fds)";
+}
+
+export default { listenException, bindException, explainSchedulingConflict };

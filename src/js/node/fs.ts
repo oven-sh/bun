@@ -1037,12 +1037,13 @@ function opendirSync(path, options) {
   return new Dir(1, path, options);
 }
 
-// Reshape a stat error as node's eager opendir error. Stat errors arrive as
-// "ECODE: <description>, stat '<path>'"; pull out just the description before
-// re-prefixing (avoids "EACCES: EACCES: ...").
+let uvErrorMap: Map<number, [code: string, description: string]> | undefined;
+
+// Reshape a stat error as node's eager opendir error.
 function opendirStatError(err, path) {
   err.syscall = "opendir";
-  const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
+  uvErrorMap ??= process.binding("uv").getErrorMap() as Map<number, [code: string, description: string]>;
+  const description = uvErrorMap.$get(err.errno)?.[1] ?? "unknown error";
   err.message = `${err.code}: ${description}, opendir '${path}'`;
   return err;
 }

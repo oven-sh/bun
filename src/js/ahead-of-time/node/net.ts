@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 88feb706acae20efb346e18da1cb93a8e59ccae3dddb701f54aaa6c68e36adbf.
+// Written against that file with the SHA-256 e7d3dc3f10d0089347e457bbd2aa675c1f4e3f79599094209396f1aaeb03a818.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1764,9 +1764,6 @@ const SocketHandlers = {
       // The socket stays reachable while 'tlsClientError' is emitted through the '_tlsError' hop.
       self._closeAfterHandlingError = true;
       self.destroy(error);
-    } else if (self.isServer && self._rejectUnauthorized && /peer did not return a certificate/.test(error?.message)) {
-      // Ignore server's authorization errors
-      self.destroy();
     } else if (tlsError && !self[kWriteReq]) {
       // The handle outlives destroy() while records wait for the kernel, and goes on reading.
       if (!self.destroyed) self._emitTLSError(error);
@@ -4459,7 +4456,7 @@ function listenInCluster(
     function listenOnPrimaryHandle(
       err: number | undefined,
       handle: ClusterFauxHandle | ClusterSharedHandle | null,
-      _reply?: { bunHint?: unknown },
+      _reply?: { schedulingConflict?: boolean },
     ) {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
@@ -4468,7 +4465,7 @@ function listenInCluster(
       err = checkBindError(err, port, handle);
       if (err) {
         const ex = new ExceptionWithHostPort(err, "bind", address!, port!);
-        if (typeof _reply?.bunHint === "string") ex.message += `\n  note: ${_reply.bunHint}`;
+        if (_reply?.schedulingConflict) require("internal/net/errors").explainSchedulingConflict(ex);
         // Node publishes nothing.
         publishListenError(server, ex);
         server.emit("error", ex);

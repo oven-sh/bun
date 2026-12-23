@@ -303,11 +303,8 @@ function queryServer(worker: ClusterWorker, message) {
   let handle: Handle | undefined;
   if (cachedHandle && !cachedHandle.has(worker)) handle = cachedHandle;
 
-  const kSharedOnlyHint =
-    "http, https and TLS cluster workers cannot share the same address:port with a net worker under SCHED_RR " +
-    "(their accept is native and cannot adopt round-robin connection fds)";
   if (handle !== undefined && message.sharedOnly === true && handle instanceof RoundRobinHandle) {
-    send(worker, { errno: UV_EINVAL, key, ack: message.seq, data: handle.data, bunHint: kSharedOnlyHint }, null);
+    send(worker, { errno: UV_EINVAL, key, ack: message.seq, data: handle.data, schedulingConflict: true }, null);
     return;
   }
   if (
@@ -319,7 +316,7 @@ function queryServer(worker: ClusterWorker, message) {
     message.addressType !== "udp4" &&
     message.addressType !== "udp6"
   ) {
-    send(worker, { errno: UV_EINVAL, key, ack: message.seq, data: handle.data, bunHint: kSharedOnlyHint }, null);
+    send(worker, { errno: UV_EINVAL, key, ack: message.seq, data: handle.data, schedulingConflict: true }, null);
     return;
   }
 

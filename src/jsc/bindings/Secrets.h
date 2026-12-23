@@ -21,12 +21,18 @@ enum class ErrorType {
     None,
     NotFound,
     AccessDenied,
-    PlatformError
+    PlatformError,
+    Unavailable,
+    KeychainDenied,
+    CreateQueryFailed,
+    CreatePasswordFailed,
+    CreateUpdateFailed,
+    StoreFailed,
 };
 
 struct Error {
     ErrorType type = ErrorType::None;
-    WTF::String message;
+    WTF::String platformMessage;
     int code = 0;
 
     bool isError() const { return type != ErrorType::None; }

@@ -153,45 +153,54 @@ static const char* importName(const MappedImage& image, const IMAGE_THUNK_DATA64
     return image.cstring(DWORD(entry.u1.AddressOfData) + offsetof(IMAGE_IMPORT_BY_NAME, Name));
 }
 
+using Unresolved = NodeExeImports::Unresolved;
+
+struct MissingImport {
+    Unresolved why { Unresolved::None };
+    const char* name { "" };
+
+    explicit operator bool() const { return why != Unresolved::None; }
+};
+
 // Rebinds a load-time node.exe import address table from the node.exe the loader found to this executable's exports.
-// Returns null, or the first name this executable doesn't export. Slots for missing names aren't rebound.
-static const char* rebindImportAddressTable(const MappedImage& image, DWORD nameTableRva, DWORD addressTableRva)
+// Returns the first import this executable doesn't export. Slots for missing names aren't rebound.
+static MissingImport rebindImportAddressTable(const MappedImage& image, DWORD nameTableRva, DWORD addressTableRva)
 {
     auto* names = image.at<const IMAGE_THUNK_DATA64>(nameTableRva);
     auto* slots = image.at<IMAGE_THUNK_DATA64>(addressTableRva);
     if (!names || !slots)
-        return "<import table outside image>";
+        return { Unresolved::TableOutsideImage };
     size_t limit = std::min(image.countAvailable(nameTableRva, sizeof(*names)), image.countAvailable(addressTableRva, sizeof(*slots)));
     size_t count = 0;
     while (count < limit && names[count].u1.AddressOfData)
         ++count;
     if (count == limit)
-        return "<unterminated import table>";
+        return { Unresolved::UnterminatedTable };
 
-    const char* missing = nullptr;
+    MissingImport missing;
     for (size_t i = 0; i < count;) {
         WritablePage page(&slots[i]);
         if (!page.ok())
-            return "<VirtualProtect failed>";
+            return { Unresolved::VirtualProtectFailed };
         for (; i < count && page.contains(&slots[i]); ++i) {
             const char* name = importName(image, names[i]);
             FARPROC function = name ? GetProcAddress(hostExecutable(), name) : nullptr;
             if (function)
                 slots[i].u1.Function = reinterpret_cast<ULONGLONG>(function);
             else if (!missing)
-                missing = name ? name : "<import by ordinal>";
+                missing = name ? MissingImport { Unresolved::NotExported, name } : MissingImport { Unresolved::ByOrdinal };
         }
     }
     return missing;
 }
 
-// Returns null, or `base`'s first load-time node.exe import that this executable doesn't export.
-static const char* redirectNodeExeImports(void* base)
+// Returns `base`'s first load-time node.exe import that this executable doesn't export.
+static MissingImport redirectNodeExeImports(void* base)
 {
     MappedImage image;
     if (!MappedImage::open(base, image))
-        return nullptr;
-    const char* missing = nullptr;
+        return {};
+    MissingImport missing;
 
     if (const IMAGE_DATA_DIRECTORY* dir = image.directory(IMAGE_DIRECTORY_ENTRY_IMPORT)) {
         auto* imports = image.at<const IMAGE_IMPORT_DESCRIPTOR>(dir->VirtualAddress);
@@ -200,9 +209,9 @@ static const char* redirectNodeExeImports(void* base)
             if (!isNodeExe(image.cstring(imports[i].Name)))
                 continue;
             // Without a name table there's no way to map bound slots back to names.
-            const char* result = imports[i].OriginalFirstThunk
+            MissingImport result = imports[i].OriginalFirstThunk
                 ? rebindImportAddressTable(image, imports[i].OriginalFirstThunk, imports[i].FirstThunk)
-                : "<no import name table>";
+                : MissingImport { Unresolved::NoNameTable };
             if (result && !missing)
                 missing = result;
         }
@@ -253,15 +262,15 @@ static thread_local NodeExeImports::Scope* t_currentScope = nullptr;
 
 class NodeExeImports::ScopeAccess {
 public:
-    static void record(Scope& scope, void* base, const NtUnicodeString* moduleName, const char* missing)
+    static void record(Scope& scope, void* base, const NtUnicodeString* moduleName, MissingImport missing)
     {
         // A module past the capacity is treated as unseen and is redirected again after LoadLibrary returns.
         if (scope.m_notifiedCount < std::size(scope.m_notified))
             scope.m_notified[scope.m_notifiedCount++] = base;
-        if (!missing || scope.m_failed)
+        if (!missing || scope.m_unresolved != Unresolved::None)
             return;
-        scope.m_failed = true;
-        strncpy_s(scope.m_symbol, missing, _TRUNCATE);
+        scope.m_unresolved = missing.why;
+        strncpy_s(scope.m_symbol, missing.name, _TRUNCATE);
         if (moduleName && moduleName->Buffer)
             wcsncpy_s(scope.m_module, moduleName->Buffer, std::min<size_t>(moduleName->Length / sizeof(wchar_t), std::size(scope.m_module) - 1));
     }
@@ -317,7 +326,7 @@ NodeExeImports::Scope::~Scope()
     t_currentScope = m_previous;
 }
 
-WTF::String NodeExeImports::Scope::unresolvedImportError(HMODULE loaded)
+bool NodeExeImports::Scope::hasUnresolvedImport(HMODULE loaded)
 {
     if (loaded) {
         bool notified = false;
@@ -336,12 +345,37 @@ WTF::String NodeExeImports::Scope::unresolvedImportError(HMODULE loaded)
             NtUnicodeString name { USHORT((path + length - base) * sizeof(wchar_t)), USHORT((path + length - base) * sizeof(wchar_t)), const_cast<wchar_t*>(base) };
             ScopeAccess::record(*this, loaded, length ? &name : nullptr, redirectNodeExeImports(loaded));
         }
-        if (m_failed)
+        if (m_unresolved != Unresolved::None)
             processed.modules.remove(loaded);
     }
-    if (!m_failed)
-        return {};
-    return makeString(m_module[0] ? WTF::String(m_module) : "it"_s, " imports '"_s, WTF::String::fromLatin1(m_symbol), "' from node.exe, which Bun does not provide"_s);
+    return m_unresolved != Unresolved::None;
+}
+
+WTF::String NodeExeImports::Scope::describeUnresolvedImport() const
+{
+    WTF::String symbol;
+    switch (m_unresolved) {
+    case Unresolved::None:
+    case Unresolved::NotExported:
+        symbol = WTF::String::fromLatin1(m_symbol);
+        break;
+    case Unresolved::ByOrdinal:
+        symbol = "<import by ordinal>"_s;
+        break;
+    case Unresolved::NoNameTable:
+        symbol = "<no import name table>"_s;
+        break;
+    case Unresolved::TableOutsideImage:
+        symbol = "<import table outside image>"_s;
+        break;
+    case Unresolved::UnterminatedTable:
+        symbol = "<unterminated import table>"_s;
+        break;
+    case Unresolved::VirtualProtectFailed:
+        symbol = "<VirtualProtect failed>"_s;
+        break;
+    }
+    return makeString(m_module[0] ? WTF::String(m_module) : "it"_s, " imports '"_s, symbol, "' from node.exe, which Bun does not provide"_s);
 }
 
 void NodeExeImports::forget(HMODULE module)

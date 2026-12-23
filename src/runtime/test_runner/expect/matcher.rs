@@ -1,13 +1,13 @@
 //! One call of a matcher: it is counted, reads the received value, then passes or fails.
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use bun_core::{Output, write_pretty};
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
 
 use super::expect_deferred::{MatcherCall, Settled};
-use super::{Promise, js, show};
+use super::{Promise, js, show, throw_shown};
 use crate::test_runner::diff_format::DiffFormatter;
 
 pub(crate) type This<'a> = &'a MatcherCall<'a>;
@@ -134,7 +134,7 @@ impl<'a> MatcherCall<'a> {
         let body = fmt::from_fn(|f| {
             write_pretty!(f, colors, "{}<r>\n{}<red>{}<r>\n", expected, received, show(global, value))
         });
-        Err(global.throw(format_args!("{}\n\n{body}", self.label_or(&signature))))
+        Err(throw_shown(global, format_args!("{}\n\n{body}", self.label_or(&signature))))
     }
 
     fn label_or<'l>(&'l self, signature: &'l dyn fmt::Display) -> &'l dyn fmt::Display {
@@ -261,13 +261,7 @@ impl<'a> Matcher<'a> {
     #[cold]
     #[optimize(size)]
     fn fail_under(&self, signature: &dyn fmt::Display, body: fmt::Arguments<'_>) -> JsError {
-        let mut message = String::with_capacity(256);
-        let rendered = write!(message, "{}\n\n{body}", self.call.label_or(signature));
-        // If printing a value threw (a getter, a Proxy trap), propagate that error like Jest does.
-        if rendered.is_err() && self.global.has_exception() {
-            return JsError::Thrown;
-        }
-        self.global.throw(format_args!("{message}"))
+        throw_shown(self.global, format_args!("{}\n\n{body}", self.call.label_or(signature)))
     }
 
     #[cold]

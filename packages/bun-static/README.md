@@ -127,7 +127,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
 - `delete globalThis.Map` has no effect. With `--without system`, the namespace of `path` lacks a key.
 - `instanceof` may use the own `prototype` of a bound function, and a spread misses a key that one of its getters makes enumerable.
-- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller and uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`.
+- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call to an unknown function may use stack if it passes such an object, as does one with more than 32 arguments.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
 With [the system library](DESIGN.md#the-system-library), files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
@@ -184,9 +184,9 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
-- **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Local and captured variables, and other parameters, may go after their last use. Unlike in AOT, so may those of a suspended generator that is not async. An `AbortController` that only those hold can then miss an abort. Use an async function that is not transpiled to a generator, or keep the object in a `Set` until a `finally` deletes it.
+- **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Local and captured variables, and other parameters, may go after their last use. A generator that seems to stand for an async function, or that makes a weak reference, keeps its parameters too, and those that it uses of the function around it, but unlike in AOT, not in a program above 1 MB. An `AbortController` that only those hold can then miss an abort. Use an async function that is not transpiled to a generator, or keep the object in a `Set` until a `finally` deletes it.
 - Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`. A busy program in parts also looks once a second at most.
-- In `bun:jsc`, `edenGC` collects only the engine's objects, and `heapStats` counts only those, as does a heap snapshot. `heapSize` and `heapStats` include the size of the static heap only in a program in parts. The `arrayBuffers` and `external` of `process.memoryUsage()` leave out small static buffers.
+- In `bun:jsc`, `edenGC` collects only the engine's objects, and `heapStats` counts only those, as does a heap snapshot. The build warns of that. `heapSize` and `heapStats` include the size of the static heap only in a program in parts, which one that spells `heapSize` is by default. The `arrayBuffers` and `external` of `process.memoryUsage()` leave out small static buffers.
 - What a program drops without allocating stays until it allocates again or calls `Bun.gc(true)`, however long it is idle.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
@@ -208,7 +208,7 @@ export const store = new Store(); // Its methods hand out a Map that it keeps in
 export const load = () =>
   store.update(map => map.set("color", process.env.COLOR));
 // In a module that is imported after a call of that:
-const color = store.settings().get("color"); // undefined, since the build has not called load()
+const color = store.settings().get("color"); // Above 1 MB: undefined, since the build has not called load()
 ```
 
 A top-level statement that is left makes its changes at run time too. A declaration that uses such an object is left as well, unless it always runs first.
@@ -230,7 +230,7 @@ settings (`inspect`), a global that the program assigns by name (`Date.now = f`)
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
 Code that reads a variable before its declaration may see its value already, which breaks the rule as well. So may code that, around a cycle, reads one
-before the first statement of its module. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
+before the first statement of its module, if the cycles have more than 512 variables. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
 
 A few differences give no error in any build:
 
@@ -614,7 +614,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Some features are only compiled in if the source spells them, such as `RegExp.$1`. See `SPELLINGS` in `src/snapshot.ts`.
 - `JSON.parse` of a text that is nested a million deep, and a match of a pattern with more than 2,048 groups, throw a `RangeError`.
 - The segments of `Intl.Segmenter` are the same objects each time they are iterated, so a change to one stays.
-- Tail calls in a function that can never return use stack, so about a million in a row throw a `RangeError`.
+- With `--record`, tail calls may use stack, so about a million in a row throw a `RangeError`.
 - **Stack traces** have the original files, lines and names. Taking one apart keeps a program from being closed, and a closed one has no async frames. An error is printed without an excerpt of its source.
   Frames of some built-ins are missing, and the column may differ in a report, or for an implicit operation such as a conversion.
 - **The text of a function** is as the bundler prints it, with the original names of its variables.
@@ -638,7 +638,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **An imported HTML file is bundled during the build, for production.** As in AOT, there is no development server, and `[serve.static]` of `bunfig.toml` does not apply, so neither do plugins such as Tailwind's.
   Also as in AOT, but unlike in plain Bun, `[define]` does apply. **So a browser gets each value that a page's scripts name.**
 - A JSON file that is required by a relative path or from `__dirname` has the contents that it had during the build. A package that calls `require` under another name, as moment does for locales, only gets a file if the program's own code spells its name or that of its directory. In a package, `module.require` only works where it is spelled so, or in a helper that is called like `dynamicRequire(module, name)`.
-- An `arguments` object that is only indexed, spread, or passed to something named like `apply` or `slice.call` is an array. A method of the program's own by such a name can tell, and its changes to that list or to a rest parameter may be lost. A computed name finds no `callee` in it, and may find the methods of an array, though hardly in parts. In parts, a function that is called where it is written shares its variables between calls if it gets at its `callee` other than as `arguments.callee`. A function that replaces the iterator of arrays may still spread its own rest parameter by index.
+- An `arguments` object that is only indexed, spread, or passed to something named like `apply` or `slice.call` is an array. A method of the program's own by such a name can tell, and its changes to that list may be lost. A computed name finds no `callee` in it, and may find the methods of an array, though hardly in parts. In parts, a function that is called where it is written shares its variables between calls if it gets at its `callee` other than as `arguments.callee`. A function that replaces the iterator of arrays may still spread its own rest parameter by index.
 - Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. Outside of parts, so may a missing parameter of a function that has defaults and uses `arguments`. `Array.from`, and a loop that is not in parts, go by its elements even if they change its `length`.
   Unless the program is in parts, a recursion that adds an argument at each level may take 2 GB before it throws, or run out of memory if it goes through several functions.
 - `Array(-1).fill(f())` calls `f` before it throws.
@@ -668,8 +668,7 @@ In a program that is open or in parts:
   Without the system library, a `WeakRef` keeps a symbol or an object of the engine. Most built-ins, and the engine, go on with the original of a replaced built-in of the language.
 - **Throws a `TypeError` where Bun does not:** changing a member of a built-in in a way that the build did not foresee, if the program also reads it by name. A program in parts may change any.
   So may an asynchronous generator with a prototype of another kind, unless the program is in parts and that came by `setPrototypeOf`.
-- **An open program may silently miss what evaluated text does to a built-in,** if that text is not in the source. A replaced method stays the original and an added one is `undefined`, unless it is simply called on a primitive. Assign the member in the source first, as in `Array.prototype.last = undefined`, or build with `--without inference`.
-- A closed program misses what it adds to the prototypes of the iterators of arrays, maps and the like, and what it stores at run time in that of async iterators. Add to `Iterator.prototype` or to the prototype that async generators share, or build with `--without closed`.
+- **Static code may miss what text in the engine adds to a built-in.** It gets what an `eval` or `runInThisContext` adds, while it runs, to a common one that it names, or there is a warning. It misses what a `Script` or a function of such text adds later.
 - An array with a fixed layout, or a typed array of a known kind, only sees those changes to its prototypes or its `length` that the build has foreseen. None sees a replaced `length` of a built-in prototype.
 - **Does not build:** more than 216 MB of machine code.
   With `--without parts`, a build needs about 1.6 GB of memory and makes about 3 MB of code for each MB of source.
@@ -686,9 +685,9 @@ Known bugs:
 - An endless recursion whose calls each hold several KB fills the heap before the stack, and so aborts where Bun throws a `RangeError`. In parts, lists of arguments are an exception.
 - Once a read may find an accessor that is defined at run time, most checks that would make the program open miss it, and so does the `closed` rule.
 - Static code sees the engine's store to a global variable that both have, other than `fetch`, only if the evaluated text spells that store, and never if code from disk makes it. `process.listeners` lacks the listeners of such code.
-- A direct `eval` sees the top-level variables of its file as they are in the bundle, where a variable or an import of a package may have another name. Unlike with `bun build --compile`, it cannot count on those of other files. It only has private names, `super` and `new.target` if its text is a constant. What it declares does not hide a built-in global such as `escape` from the code around (put `var escape;` before the call), is only seen by the functions around once the text has ended, and is lost in a default or in an arrow without braces. An `eval` inside the text cannot hide an outer variable. A declaration whose name has a Unicode escape is lost, and a constant text that declares the name of an unused `let` may not throw. The text gets a copy of `arguments` without `callee`, and a function that it calls by name may get an object for `this`. `import()` of a relative path fails in the text of `new Function`, unless that is all it does.
+- A direct `eval` sees the top-level variables of its file as they are in the bundle, where a variable or an import of a package may have another name. Unlike with `bun build --compile`, it cannot count on those of other files. It only has private names, `super` and `new.target` if its text is a constant. The code around misses what it declares in a default or in an arrow without braces, and a variable named like `JSON` or `process` unless a string in the source declares that. Both print a warning. An `eval` inside the text cannot hide an outer variable. A declaration whose name has a Unicode escape is lost, and a constant text that declares the name of an unused `let` may not throw. The text gets a copy of `arguments` without `callee`, and a function that it calls by name may get an object for `this`. `import()` of a relative path fails in the text of `new Function`, unless that is all it does.
 - In a closed program that sets a prototype as transpiled subclasses of `Error` do, `Error.call(this) || this` initializes `this`, even in a class that does not. An accessor named `lastIndex` in a subclass of `RegExp` hides the pattern's own, and so does such a field in a closed program.
-- In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a finished generator gives its result again.
+- In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a call that returns a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
 - A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
   `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced.
@@ -707,7 +706,7 @@ Known bugs:
 - A closed program ignores the deletion or definition of a run-time function's `name` or `length` under a computed key, and the deletion if it freezes the function later.
 - In a closed program, a symbol on the left of an operator throws before the right operand is converted, and a typed array loses the attributes of a property named `null`, `undefined`, `true` or `false`. `Array.prototype` is no array where it is mixed with other values. A spread copies a key that one of its getters has just hidden, `process.env` takes a symbol as a key, and a setter without a getter is printed as `[Getter/Setter]`.
 - In a closed program, a store goes to an inherited accessor or read-only property even if `defineProperty` has hidden that under a key that the build does not know. A callback that is passed on before `super()` can use `this` too early without an error.
-- An async function from the constructor `AsyncFunction`, or from `eval` under another name, does not stop the snapshot. If the top level calls one before anything needs run time and ignores the promise, what follows its first `await` is lost, and a rejection fails the build.
+- An async function from the constructor `AsyncFunction` in a helper, or from `eval` under another name, does not stop the snapshot. If the top level calls one before anything needs run time and ignores the promise, what follows its first `await` is lost, and a rejection fails the build.
 - Adjacent top-level `const` declarations of a single file become one statement. If one needs run time, so do the others, which can make a program open.
 - Outside of parts, an array pattern that has passed the end of its source goes on if a function that a target's key calls lengthens that. In any program, if a pattern gives an element of its own source a getter, an elision may not call that and a rest may.
 - A `URL`, `URLSearchParams`, `TextDecoder` or `TextEncoder` cannot be made for a `new.target` whose prototype does not inherit from theirs. The getters of such a `DataView` throw, and `ArrayBuffer.isView` may be false for it.
@@ -715,7 +714,7 @@ Known bugs:
 - `copy` of `Buffer` accepts another typed array that was given its prototype, and so does `setFromHex` of `Uint8Array`.
 - With `--strict`, `cluster.worker` is `undefined` in a worker too.
 - In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
-- In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it.
+- In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it where they also meet other objects.
 - An error has a `stack` for `in` even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.
 - `defineProperty` takes an error's `line`, `column` or `sourceURL` that has not been read for absent. A message calls `arguments` an instance of `Object`. As in AOT, there is no `ShadowRealm`. Outside of parts, a `Response` may not inherit what a computed key adds to `Object.prototype`.
 - In the engine, `Reflect.set` of a name with a static array as only the receiver is refused.

@@ -460,7 +460,9 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 // See "note_time" in pacing.h.
 static B has_leisure;
 static i64 haste;
-INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
+// Each collection goes through all pages, also if a few long strings have had most of them.
+static i64 least_allowance;
+INLINE i64 bulk_budget(void) { return i64_max(((512 << 10) + (headroom + haste) / 8) >> has_leisure, least_allowance); }
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;
 // Whether the memory will run out before what is mapped of the heap does.

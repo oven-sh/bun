@@ -1323,6 +1323,8 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
   if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);
   if (shelf.text && has_shelf() && !upper_size && !has_finished) plan_shelving(room);
+  least_allowance = i64_min(((i64)((page_top - FIRST_PAGE - pages_in_gap) * PAGE) - (1 << 30)) / 256, room / 4);
+  allowance = i64_max(allowance, least_allowance);
   // Each collection reads all of the stack.
   until_collection = allowance = i64_max(allowance, (2 << HAS_PARTS) * (state.stack_top - (u64)__builtin_frame_address(0)));
 }

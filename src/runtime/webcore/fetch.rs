@@ -1535,19 +1535,12 @@ impl S3StreamWrapper {
             }
             s3::S3UploadResult::Failure(err) => {
                 // A response can leave this machine, so it does not show what an environment variable holds.
-                let fixed = s3::Error::get_sign_error_code_and_message(
-                    bun_s3_signing::Error::InvalidEndpoint,
-                );
-                let message = if err.code == fixed.code {
-                    fixed.message
-                } else {
-                    err.message
-                };
+                let message = err.message();
                 let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
                         status_code: 500,
-                        status_text: BunString::create_atom_if_possible(err.code),
+                        status_text: BunString::create_atom_if_possible(err.code()),
                         ..Default::default()
                     },
                     Body::new(BodyValue::InternalBlob(InternalBlob::from_string_bytes(

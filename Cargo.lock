@@ -1780,6 +1780,7 @@ dependencies = [
  "bun_base64",
  "bun_collections",
  "bun_core",
+ "bun_http",
  "bun_http_types",
  "bun_ptr",
  "bun_sha_hmac",

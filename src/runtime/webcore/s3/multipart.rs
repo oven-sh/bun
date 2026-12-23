@@ -101,8 +101,7 @@ impl bun_event_loop::Taskable for WriterCollected {
 }
 impl WriterCollected {
     pub(crate) fn run(sink: &RefPtr<NetworkSink>) -> JsResult<()> {
-        let message = b"S3 writer was garbage collected before end() was called";
-        sink.fail(b"UnknownError", message)
+        sink.fail(S3Error::WriterCollected)
     }
 }
 
@@ -202,13 +201,12 @@ impl NetworkSink {
         self.take_step(step)
     }
 
-    fn fail(self: &RefPtr<Self>, code: &[u8], message: &[u8]) -> JsResult<()> {
-        let error = S3Error { code, message };
+    fn fail(self: &RefPtr<Self>, error: S3Error<'_>) -> JsResult<()> {
         self.take_step(self.upload.with_mut(|upload| upload.fail(error)))
     }
 
     fn abort(self: &RefPtr<Self>) {
-        let _ = self.fail(b"AbortError", b"The operation was aborted");
+        let _ = self.fail(S3Error::Aborted);
     }
 
     /// `self` is the caller's own ref, never the one in `self_ref`.
@@ -345,7 +343,7 @@ impl NetworkSink {
                 stream_error.set(&self.global, reason);
             }
         });
-        let _ = self.fail(b"UnknownError", b"ReadableStream ended with an error");
+        let _ = self.fail(S3Error::StreamFailed);
     }
 
     /// From the `ByteStream`, which has let go of the sink.

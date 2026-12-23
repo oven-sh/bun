@@ -257,11 +257,8 @@ pub(crate) fn list_objects(
         Err(sign_err) => {
             drop(search_params);
 
-            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
-            return callback(S3ListObjectsResult::Failure(Error::S3Error {
-                code: error_code_and_message.code,
-                message: error_code_and_message.message,
-            }));
+            let error = Error::S3Error::Sign(sign_err.into());
+            return callback(S3ListObjectsResult::Failure(error));
         }
     };
 
@@ -517,7 +514,7 @@ fn download_stream(
 ) {
     bun_removable_features::removable_definition!(S3Client, download_stream);
     if s3_simple_request::nothing_new_leaves(context) {
-        return wrapper.on_error(&s3_simple_request::NOTHING_NEW_LEAVES);
+        return wrapper.on_error(&Error::S3Error::VmShutdown);
     }
     let range: Option<Vec<u8>> = 'brk: {
         if let Some(size_) = size {
@@ -552,11 +549,7 @@ fn download_stream(
         Ok(r) => r,
         Err(sign_err) => {
             drop(range);
-            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
-            return wrapper.on_error(&Error::S3Error {
-                code: error_code_and_message.code,
-                message: error_code_and_message.message,
-            });
+            return wrapper.on_error(&Error::S3Error::Sign(sign_err.into()));
         }
     };
 
@@ -572,11 +565,6 @@ pub(crate) struct S3DownloadStreamWrapper {
 }
 
 impl S3DownloadStreamWrapper {
-    const OUT_OF_MEMORY: Error::S3Error<'static> = Error::S3Error {
-        code: b"OutOfMemory",
-        message: b"Out of memory",
-    };
-
     pub(crate) fn on_error(&self, err: &Error::S3Error) {
         if let Some(bytes) = self.stream.take() {
             self.fail(&bytes, err);
@@ -603,7 +591,7 @@ impl S3HttpDownloadStreamingTask {
             let chunk = crate::webcore::streams::StreamResult::Temporary(chunk.list.as_slice());
             if bytes.try_on_data(chunk).is_err() {
                 self.on_stream_cancelled();
-                return wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
+                return wrapper.fail(&bytes, &Error::S3Error::OutOfMemory);
             }
             // `on_data` can cancel us, which releases the hold.
             if wrapper.stream.is_held() {
@@ -616,7 +604,7 @@ impl S3HttpDownloadStreamingTask {
         };
         let chunk = crate::webcore::streams::StreamResult::TemporaryAndDone(chunk.list.as_slice());
         if bytes.try_on_data(chunk).is_err() {
-            wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
+            wrapper.fail(&bytes, &Error::S3Error::OutOfMemory);
         }
     }
 

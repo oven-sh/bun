@@ -102,6 +102,8 @@ bun test --environment=happy-dom
 
 A `// @vitest-environment <name>` comment in a test file overrides both. So does a `/** @jest-environment <name> */` comment at the very top of the file.
 
+Bun doesn't read `vitest.config.ts` or `jest.config.js`. Replace `environment: "jsdom"` in a Vitest config, or `testEnvironment: "jsdom"` in a Jest config, with `environment = "jsdom"` in `bunfig.toml`.
+
 ### Globals
 
 By default, `test`, `expect` and the other globals come from `"bun:test"`. A file that imports anything from `"vitest"` gets them from `"vitest"` instead. If that file is a test file or a preload script, so do the modules it loads.

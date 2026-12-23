@@ -801,7 +801,7 @@ static bool isClonedAsPlainObject(JSGlobalObject* globalObject, JSObject* object
     if (object->classInfo() == Zig::NapiPrototype::info() || object->classInfo() == ObjectPrototype::info() || isProcessEnv(globalObject, object))
         return true;
     using namespace Bindgen::Generated;
-    if (object->inherits<JSBlob>() || object->inherits<JSBlockList>() || object->inherits<JSELDHistogram>() || object->inherits<JSX509Certificate>())
+    if (object->inherits<JSBlob>() || object->inherits<JSBlockList>() || object->inherits<JSELDHistogram>())
         return true;
 #if ENABLE(AOT)
     if (auto& vm = getVM(globalObject); vm.hasCompiledCode()) {
@@ -854,13 +854,13 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
         return writeBigInt(bigInt->internalValue());
     }
     scope.release();
-    bool isKey = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>();
-    if (isChannel(m_host) && (isKey || object->inherits<JSX509Certificate>()))
+    bool isKeyOrCertificate = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>() || object->inherits<JSX509Certificate>();
+    if (isChannel(m_host) && isKeyOrCertificate)
         return m_host == Host::BunChannel ? writeBunClone(globalObject, object) : throwUncloneable(globalObject, object);
     bool isPort = object->inherits<Bindgen::Generated::JSMessagePort>();
     if (isPort && isChannel(m_host) && Bun__pretendsToBeNode)
         return writePlainObject(globalObject, object);
-    if (isKey || isPort)
+    if (isKeyOrCertificate || isPort)
         return writeHostObject(globalObject, object);
     if (isClonedAsPlainObject(globalObject, object) || (Bun__pretendsToBeNode && isPlainObjectInNode(object)))
         return writePlainObject(globalObject, object);

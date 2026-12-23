@@ -171,7 +171,10 @@ SHORTCUT(bind) {
 INLINE const V* all_arguments(const V* first) { return argument_count() > 4 ? state.arguments : first; }
 COUNTED(bound, SIX) {
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  V callee = CAPTURE(f, 0), target = new_target(), list = new_list(argument_count() + 4);
+  V callee = CAPTURE(f, 0), target = new_target();
+  // Or it would only be shifted later on, and the collector would not know it until then.
+  asm volatile("" : "+r"(target));
+  V list = new_list(argument_count() + 4);
   for (u32 n = 2; n < INFO(f)->captures; n++) part_push(list, CAPTURE(f, n));
   for (u32 n = 0, count = argument_count(); n < count; n++) part_push(list, UNTYPED(V, args + n));
   V result = call_on_list(callee, target ? 0 : +CAPTURE(f, 1), list, target == f ? callee : target);

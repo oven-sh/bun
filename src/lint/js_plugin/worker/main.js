@@ -509,8 +509,12 @@ function readTypes() {
       },
     }),
     tsNodeToESTreeNodeMap: lookAlike("tsNodeToESTreeNodeMap", {}),
+    getContextualType: node => refuse(`getContextualType(${node.type})`),
+    getResolvedSignature: node => refuse(`getResolvedSignature(${node.type})`),
     getSymbolAtLocation: node => refuse(`getSymbolAtLocation(${node.type})`),
     getTypeAtLocation,
+    getTypeFromTypeNode: node => refuse(`getTypeFromTypeNode(${node.type})`),
+    getTypeOfSymbolAtLocation: (symbol, node) => refuse(`getTypeOfSymbolAtLocation(${node.type})`),
   };
   return { asked: new Set(words.subarray(2, first)), services };
 }

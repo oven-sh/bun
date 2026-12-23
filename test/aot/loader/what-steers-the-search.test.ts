@@ -183,6 +183,21 @@ test.each([
   expect([plain.stdout, compiled.stdout]).toEqual([prints, prints]);
 });
 
+test('Bun.build() does not add the "production" condition', async () => {
+  using dir = tempDir("aot-what-steers-the-search", {
+    "tsconfig.json": tsconfig,
+    ...printsLib,
+    "node_modules/lib/package.json": manifest({ exports: { production: "./production.js", default: "./default.js" } }),
+    "node_modules/lib/production.js": says("production"),
+    "node_modules/lib/default.js": says("default"),
+  });
+  const folder = String(dir);
+  const build = `await Bun.build({ entrypoints: ["./main.js"], compile: { aot: true, outfile: "program" } });`;
+  expect(await spawned([bunExe(), "-e", build], folder, bunEnv)).toMatchObject({ exitCode: 0 });
+  const program = join(folder, isWindows ? "program.exe" : "program");
+  expect(await spawned([program], folder, bunEnv)).toEqual({ stdout: "default\n", stderr: "", exitCode: 0 });
+});
+
 test.each(["import", "require"] as const)(
   'what "imports" names is a module of Bun\'s own or a package, for %s',
   kind => {

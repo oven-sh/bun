@@ -23,6 +23,30 @@ import { unsupported } from "../aot/harness/commands";
 import { buildNoThrow } from "./buildNoThrow";
 
 describe("Bun.build", () => {
+  test.concurrent.each([
+    [undefined, "production"],
+    ["development", "production"],
+    // Bun 1.4 matched neither "development" nor "production" for this one.
+    ["production", "default"],
+  ])("where NODE_ENV is %p, picks the %s export", async (NODE_ENV, picked) => {
+    using dir = tempDir("bun-build-api-production-condition", {
+      "entry.js": `import "pkg";`,
+      "node_modules/pkg/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
+      "node_modules/pkg/production.js": `console.log("picked production");`,
+      "node_modules/pkg/default.js": `console.log("picked default");`,
+    });
+    const build = `const { outputs } = await Bun.build({ entrypoints: ["./entry.js"] }); console.log(await outputs[0].text());`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", build],
+      env: { ...bunEnv, NODE_ENV },
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toContain(`picked ${picked}`);
+    expect(exitCode).toBe(0);
+  });
+
   test("css works", async () => {
     const dir = tempDirWithFiles("bun-build-api-css", {
       "a.css": `

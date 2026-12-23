@@ -88,6 +88,26 @@ function parse(text: string) {
 }
 ```
 
+Two types can be assignable to each other and still differ. With no config, an assertion from one to the other isn't reported. Here the spread tells the union and `object` apart, and without the assertion the call doesn't type check:
+
+{/* good */}
+```ts
+declare function render(props: { items: string[]; start?: number }): void;
+declare const extra: { start: { index: number } } | {};
+
+render({ items: [], ...(extra as object) });
+```
+
+oxlint reports it, and so does `bun lint` with an oxlint config:
+
+{/* bad {"config": "oxlint"} */}
+```ts
+declare function render(props: { items: string[]; start?: number }): void;
+declare const extra: { start: { index: number } } | {};
+
+render({ items: [], ...(extra as object) });
+```
+
 ## Options
 
 | Option | Default | What it does |

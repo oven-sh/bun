@@ -854,6 +854,121 @@ declare class URL { constructor(url: string, base?: string | URL); searchParams:
     });
   });
 
+  // typescript-eslint and tsgolint take two types that are assignable to each other and list the same properties for the
+  // same type. A union lists the properties of one constituent.
+  test("no-unnecessary-type-assertion reports an assertion between types that aren't identical only with a config", async () => {
+    const rule = "@typescript-eslint/no-unnecessary-type-assertion";
+    const files = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "jsx": "preserve", "lib": ["esnext"], "types": [] } }`,
+      "declarations.d.ts": `declare function render(props: { items: string[]; start?: number }): void;
+declare function take(value: object): void;
+declare const enabled: boolean;
+declare const either: { start: { index: number } } | {};
+declare const swapped: {} | { start: { index: number } };
+declare namespace JSX {
+  interface IntrinsicElements {
+    item: { title: string; start?: number };
+  }
+  interface Element {}
+}
+`,
+      // typescript-eslint reports only the last line, as one that the receiver accepts: TypeScript 6 lists the properties
+      // of the first constituent. With an ESLint config, `bun lint` reports all of these lines like tsgolint.
+      "first.ts": `render({ items: [], ...((enabled ? { start: { index: 0 } } : {}) as object) });
+export const plain = (enabled ? { start: { index: 0 } } : {}) as object;
+take((enabled ? { start: { index: 0 } } : {}) as object);
+`,
+      "element.tsx": `export const item = <item title="" {...((enabled ? { start: { index: 0 } } : {}) as object)} />;\n`,
+      "other.ts": `render({ items: [], ...((enabled ? {} : { start: { index: 0 } }) as object) });
+render({ items: [], ...(either as object) });
+render({ items: [], ...(swapped as object) });
+export const angle = <object>either;
+export const empty = either as {};
+export const has = "start" in (either as object);
+export const twice = either as unknown as object;
+`,
+      "deeper.ts": `interface Options {
+  id?: string;
+}
+interface TextOptions extends Options {
+  selection?: number;
+}
+enum Level {
+  Low,
+  High,
+}
+declare const holder: { inner: { start: { index: number } } | {} };
+declare const getter: () => { start: { index: number } } | {};
+declare const options: Options | undefined;
+declare const level: number;
+declare const names: Record<Level, string>;
+render({ items: [], ...(holder as { inner: object }).inner });
+render({ items: [], ...(getter as () => object)() });
+render({ items: [], ...(either as { start: number } | {}) });
+export function generic<T extends { start: { index: number } }>(value: T | {}) {
+  render({ items: [], ...(value as object) });
+}
+export const selection = (options as TextOptions | undefined)?.selection;
+export const name = names[level as Level];
+`,
+      "same.ts": `export interface Named {
+  name: string;
+}
+declare const text: unknown;
+declare const named: { name: string } | undefined;
+declare const point: { x: number; y: number };
+export const same = text as unknown;
+export const optional = named as Named | undefined;
+export const structure = point as { y: number; x: number };
+`,
+    };
+    const eslintConfig = `export default [{
+  files: ["**/*.ts", "**/*.tsx"],
+  plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+  languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+  rules: { "${rule}": "error" },
+}];
+`;
+    const oxlintConfig = `{ "categories": { "correctness": "off" }, "rules": { "typescript/no-unnecessary-type-assertion": "error" } }`;
+    const bunfig = `[lint.rules]\n"${rule}" = "error"\n"@typescript-eslint/no-empty-object-type" = "off"\n`;
+    const inBoth = ["other.ts", "same.ts"];
+    const [native, eslint, oxlint, fixed] = await Promise.all([
+      lint({ ...files, "bunfig.toml": bunfig }, ["--type-check"]),
+      lint({ ...files, "eslint.config.mjs": eslintConfig }, inBoth),
+      lint({ ...files, ".oxlintrc.json": oxlintConfig }, ["--type-aware", "first.ts", "element.tsx", ...inBoth]),
+      lint({ ...files, "bunfig.toml": bunfig }, ["--fix-dangerously", "--type-check"]),
+    ]);
+    const unchanged = "This assertion is unnecessary since it does not change the type of the expression.";
+    const accepted = "This assertion is unnecessary since the receiver accepts the original type of the expression.";
+    const same = ["7:21", "8:25", "9:26"].map(at => `same.ts:${at} ${unchanged}`);
+    const other = ["1:25", "2:25", "3:25", "4:22", "5:22", "6:32", "7:22"].map(at => `other.ts:${at} ${unchanged}`);
+    expect(native.problems).toEqual([`first.ts:3:6 ${accepted}`, ...same]);
+    expect(eslint.problems).toEqual([...other, ...same]);
+    expect(
+      (oxlint.json.diagnostics as { filename: string; labels: { span: { line: number; column: number } }[] }[])
+        .map(it => `${it.filename}:${it.labels[0].span.line}:${it.labels[0].span.column}`)
+        .sort(),
+    ).toEqual(
+      [
+        "element.tsx:1:41",
+        ...["1:25", "2:22", "3:6"].map(at => `first.ts:${at}`),
+        ...["1:25", "2:25", "3:25", "4:22", "5:22", "6:32", "7:22"].map(at => `other.ts:${at}`),
+        ...["7:21", "8:25", "9:26"].map(at => `same.ts:${at}`),
+      ].sort(),
+    );
+    // The call accepts the union, so that assertion goes. The other files keep theirs, and have no type error.
+    expect(fixed.problems).toEqual([]);
+    expect(fixed.texts).toEqual({
+      ...files,
+      "bunfig.toml": bunfig,
+      "first.ts": files["first.ts"].replace(
+        "take((enabled ? { start: { index: 0 } } : {}) as object)",
+        "take((enabled ? { start: { index: 0 } } : {}))",
+      ),
+      "same.ts": files["same.ts"].replace(/ as (unknown|Named \| undefined|\{ y: number; x: number \});/g, ";"),
+    });
+  });
+
   test("with --type-aware, no-implied-eval ignores a setTimeout argument of type any", async () => {
     const rule = "@typescript-eslint/no-implied-eval";
     const files = {

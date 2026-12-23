@@ -580,7 +580,8 @@ export async function lintExamples(dir: string, examples: Example[], byPage: Map
         rules: { [name]: ["error", ...it.options] },
       }),
     );
-    const { stdout, stderr, exitCode } = await lint(directoryOf(it), ["-f", "json", "."]);
+    const typed = rule.type_aware ? ["--type-aware"] : [];
+    const { stdout, stderr, exitCode } = await lint(directoryOf(it), ["-f", "json", ...typed, "."]);
     if (exitCode === 2) {
       outcomes.set(it, { reports: [], error: stderr.slice(0, 300) });
       continue;

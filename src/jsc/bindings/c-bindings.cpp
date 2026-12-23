@@ -41,6 +41,9 @@
 #include <new>
 #include <wtf/Threading.h>
 #endif // !OS(WINDOWS)
+#if BUSE(HARDENED_MALLOC)
+#include <bmalloc/MimallocDomains.h>
+#endif
 
 // Runs before Output and the Windows env block are initialized, so it uses the CRT.
 extern "C" [[noreturn]] void bun_abort_missing_simd()
@@ -473,6 +476,14 @@ extern "C" int __real_execve(const char*, char* const[], char* const[]);
 extern "C" bool CrashHandler__isReloadingProcess();
 extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
 
+// The addresses that this file draws lie above.
+[[maybe_unused]] constexpr uintptr_t lowestRandomAddress =
+#if BUSE(HARDENED_MALLOC)
+    74ull << 40; // the allocator places its arenas between 48 TB and 74 TB (on arm64: 38 TB and 64 TB). Nothing of Bun or WebKit maps there: a convention that this code keeps, which the kernel does not enforce.
+#else
+    64ull << 30;
+#endif
+
 #if defined(BUN_SAFE_STACK)
 extern "C" __attribute__((visibility("default"))) thread_local void* __safestack_unsafe_stack_ptr = nullptr;
 
@@ -502,7 +513,6 @@ UnsafeStack* retiredUnsafeStacks = nullptr;
 // Runs before the C library's own initializers too: it asks the kernel itself for the random number.
 void* mapAtRandomAddress(size_t mappingSize)
 {
-    constexpr uintptr_t lowestRandomAddress = 64ull << 30;
     constexpr uintptr_t highestRandomAddress = 124ull << 40;
     constexpr unsigned maxDraws = 16;
     if (WTF::isAddressRandomizationDisabled())
@@ -865,6 +875,14 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
+#if BUSE(HARDENED_MALLOC)
+// bun_global_allocator defines the first and WebKit's library (MimallocDomains.cpp) the second, which refers to the other two as well: a build with one of the three switched off does not link.
+extern "C" const uint8_t Bun__rustSortsIntoDomains;
+extern "C" const uint8_t Bun__webkitSortsIntoDomains;
+extern "C" const uint8_t Bun__bindingsSortIntoDomains;
+const uint8_t Bun__bindingsSortIntoDomains = 1;
+#endif
+
 extern "C" void bun_initialize_process()
 {
 #if OS(DARWIN)
@@ -887,6 +905,14 @@ extern "C" void bun_initialize_process()
     bun_close_range(4, ~0U, CLOSE_RANGE_CLOEXEC);
 
     execve_counting_pid = getpid();
+#if BUSE(HARDENED_MALLOC)
+    asm volatile("" ::"r"(&Bun__rustSortsIntoDomains), "r"(&Bun__webkitSortsIntoDomains));
+    if (bmalloc::MimallocDomains::endOfWindows() > lowestRandomAddress) [[unlikely]] {
+        static constexpr char lastWords[] = "error: the allocator places its arenas where Bun draws addresses at random.\n";
+        (void)write(STDERR_FILENO, lastWords, sizeof(lastWords) - 1);
+        abort();
+    }
+#endif
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
@@ -1300,12 +1326,35 @@ struct BlobHeader {
 
 extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
 
+// A payload with compiled code is three sections, one behind the other: the pages that hold the code are executable,
+// the data in front of them and behind them is not.
+static unsigned long sizeOfPayloadSections()
+{
+    static constexpr struct {
+        const char* segment;
+        const char* section;
+    } parts[] = { { "__BUN", "__bun_data" }, { "__BUN_CODE", "__bun_code" }, { "__BUN_DATA", "__bun_data" } };
+
+    unsigned long totalSize = 0;
+    if (getsectiondata(&_mh_execute_header, "__BUN", "__bun", &totalSize)) return totalSize;
+
+    totalSize = 0;
+    const uint8_t* end = nullptr;
+    for (const auto& part : parts) {
+        unsigned long size = 0;
+        const uint8_t* start = getsectiondata(&_mh_execute_header, part.segment, part.section, &size);
+        if (!start || (end && start != end)) break;
+        end = start + size;
+        totalSize += size;
+    }
+    return totalSize;
+}
+
 extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
 {
     // A corrupt file can claim any length, so check it against the section size from the load command.
-    unsigned long sectionSize = 0;
-    uint8_t* sectionData = getsectiondata(&_mh_execute_header, "__BUN", "__bun", &sectionSize);
-    if (!sectionData || sectionSize < sizeof(uint64_t)) return nullptr;
+    unsigned long sectionSize = sizeOfPayloadSections();
+    if (sectionSize < sizeof(uint64_t)) return nullptr;
     if (BUN_COMPILED.size > sectionSize - sizeof(uint64_t)) return nullptr;
     return &BUN_COMPILED.size;
 }
@@ -1329,6 +1378,11 @@ extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr()
 static uint64_t* pe_section_size = nullptr;
 static uint8_t* pe_section_data = nullptr;
 
+static bool hasName(const IMAGE_SECTION_HEADER& section, const char (&name)[9])
+{
+    return memcmp(section.Name, name, 8) == 0;
+}
+
 // Helper function to find and map the .bun section
 static bool initializePESection()
 {
@@ -1345,12 +1399,21 @@ static bool initializePESection()
 
     PIMAGE_SECTION_HEADER sectionHeader = IMAGE_FIRST_SECTION(ntHeaders);
 
-    for (int i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
-        if (memcmp(sectionHeader->Name, ".bun\0\0\0\0", 8) == 0) {
+    const PIMAGE_SECTION_HEADER endOfSections = sectionHeader + ntHeaders->FileHeader.NumberOfSections;
+
+    for (; sectionHeader != endOfSections; sectionHeader++) {
+        if (hasName(*sectionHeader, ".bun\0\0\0\0") || hasName(*sectionHeader, ".bundata")) {
             // Found the .bun section
             // Section format: 8 bytes size (uint64_t) + data
             // A corrupt file can claim any length, but only VirtualSize bytes are mapped.
             uint64_t sectionSize = sectionHeader->Misc.VirtualSize;
+            // A payload with compiled code goes on in the sections behind it: the pages that hold the code are executable,
+            // the data in front of them and behind them is not.
+            for (PIMAGE_SECTION_HEADER next = sectionHeader + 1; next != endOfSections; next++) {
+                if (!hasName(*next, ".buncode") && !hasName(*next, ".bundata")) break;
+                if (next->VirtualAddress != sectionHeader->VirtualAddress + sectionSize) break;
+                sectionSize += next->Misc.VirtualSize;
+            }
             if (sectionSize < sizeof(uint64_t)) return false;
 
             BYTE* sectionData = (BYTE*)hModule + sectionHeader->VirtualAddress;
@@ -1362,7 +1425,6 @@ static bool initializePESection()
             pe_section_data = sectionData + sizeof(uint64_t); // Skip size (8)
             return true;
         }
-        sectionHeader++;
     }
 
     return false;
@@ -1378,6 +1440,21 @@ extern "C" uint8_t* Bun__getStandaloneModuleGraphPEData()
 {
     if (!initializePESection()) return nullptr;
     return pe_section_data;
+}
+
+#endif
+
+#if BUSE(HARDENED_MALLOC) && !ASAN_ENABLED
+
+// For C and C++ that has no allocator of WTF's (us_malloc_bytes). mi_free() frees them.
+extern "C" void* Bun__allocateBytes(size_t size)
+{
+    return bmalloc::MimallocDomains::tryMalloc(bmalloc::MimallocHeap::PrimitiveBytes, size);
+}
+
+extern "C" void* Bun__reallocateBytes(void* block, size_t size)
+{
+    return bmalloc::MimallocDomains::tryRealloc(bmalloc::MimallocHeap::PrimitiveBytes, block, size);
 }
 
 #endif

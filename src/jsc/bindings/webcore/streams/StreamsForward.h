@@ -38,7 +38,6 @@ namespace WebCore {
 
 using Bun::Bindgen::Generated::JSReadableSinkController;
 
-class AbortSignal;
 // NOTE: JSDOMGlobalObject is deliberately NOT forward-declared here. In Bun it is not a
 // class but a type alias (`using JSDOMGlobalObject = Zig::GlobalObject;` in
 // ZigGlobalObject.h), so `class JSDOMGlobalObject;` is a typedef-redefinition error.

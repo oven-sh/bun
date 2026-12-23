@@ -7,6 +7,7 @@ use bun_sema::check::aot::NamedValues;
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::program::Files;
 use bun_sema::session::Arena;
+use bun_sema_driver::host::to_native;
 use bun_trim::UsedFeatures;
 
 use crate::compile::{BuildFailed, CodeOfWorkers, Compilation, compile};
@@ -38,7 +39,11 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         levels_above_root: compilation.started_workers.levels_above_root,
         holds_source_paths: compilation.holds_source_paths,
         program_files: compilation.started_workers.program_files,
+        prefixed_forms: compilation.started_workers.prefixed_forms,
         names_added_to_builtins: compilation.names_added_to_builtins,
+        importers: (compilation.importers.into_iter())
+            .map(|(file, importer)| (to_native(&file).to_vec(), to_native(&importer).to_vec()))
+            .collect(),
         engine: interface::engine::EngineResult(Opaque::new(compilation.engine)),
         summary: interface::compile::ProgramSummary {
             entry_points: summary.entry_points,
@@ -155,10 +160,6 @@ interface::define_linked_functions! {
 
     fn bun_aot_lists_laid_anew_between_test_files() -> Vec<u32> {
         crate::load::asked_by_test_runner::lists_laid_anew_between_test_files()
-    }
-
-    fn bun_aot_find_importers_outside_run(root: &[u8], files: &[Vec<u8>], is_compiled: &(dyn Fn(&[u8]) -> bool + Sync)) -> Vec<Option<Vec<u8>>> {
-        crate::test_runs::files_of_run::find_importers_on_disk(root, files, is_compiled)
     }
 
     fn bun_aot_imports_vitest(path: &[u8], text: &[u8]) -> bool {

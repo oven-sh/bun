@@ -352,14 +352,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 [[override]]
 lint = "hawk::dead_public"
 crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::InvalidURLError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::CryptoOperationFailedError"
 kind = "enum_variant"
 level = "expect"

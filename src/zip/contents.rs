@@ -200,12 +200,12 @@ impl ReadAhead {
 struct Position {
     contents: Contents,
     codec: Codec,
-    checksum: Checksum,
     pace: Pace,
     consumed: u64,
     produced: u64,
     expected: u64,
-    crc32: u32,
+    /// Of what was produced. `None`: it is not verified.
+    crc32: Option<u32>,
 }
 
 /// Reads one entry after the other, with the memory of the one before.
@@ -281,15 +281,14 @@ impl<'a> Reader<'a> {
         self.position = Some(Position {
             contents,
             codec,
-            checksum: match contents.encryption {
-                Some(Encryption::Aes { has_crc32, .. }) if !has_crc32 => Checksum::Ignore,
-                _ => checksum,
-            },
             pace,
             consumed: 0,
             produced: 0,
             expected: contents.size,
-            crc32: 0,
+            crc32: match contents.encryption {
+                Some(Encryption::Aes { has_crc32, .. }) if !has_crc32 => None,
+                _ => (checksum == Checksum::Verify).then_some(0),
+            },
         });
         Ok(())
     }
@@ -358,10 +357,7 @@ impl Position {
     #[cold]
     fn error(&self, problem: Problem) -> Error {
         match (self.contents.encryption, problem.kind()) {
-            // One in 128 gets past the check.
-            (Some(Encryption::Traditional { .. }), Kind::CorruptEntry) => {
-                Problem::DamagedOrWrongPassword.into()
-            }
+            (Some(_), Kind::CorruptEntry) => Problem::DamagedOrWrongPassword.into(),
             _ => problem.into(),
         }
     }
@@ -442,8 +438,8 @@ impl Position {
         if self.produced > self.expected {
             return Err(too_long);
         }
-        if self.checksum == Checksum::Verify {
-            self.crc32 = bun_highway::crc32(self.crc32, new);
+        if let Some(crc32) = &mut self.crc32 {
+            *crc32 = bun_highway::crc32(*crc32, new);
         }
 
         if !has_ended {
@@ -462,7 +458,7 @@ impl Position {
                 false => too_long,
             });
         }
-        if self.checksum == Checksum::Verify && self.crc32 != self.contents.crc32 {
+        if self.crc32.is_some_and(|it| it != self.contents.crc32) {
             return Err(Problem::WrongCrc32);
         }
         Ok(Progress::Done)

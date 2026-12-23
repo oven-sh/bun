@@ -16,11 +16,14 @@ use bun_threading::guarded::GuardedLock;
 use bun_threading::{Condition, Guarded, Mutex};
 
 use super::{BundleJs, JSBundleCompletionTask};
+use crate::cli::content_mapper_process::KillSwitch;
 
 /// How long the plugins may be silent if a build is likely to be ahead of one that it needs. Per started build.
 const SHORT_PATIENCE: Duration = Duration::from_millis(100);
 /// The same if that is less likely, the first time.
 const LONG_PATIENCE: Duration = Duration::from_secs(1);
+
+const WATCHER_STACK_SIZE: u32 = 2 << 20;
 
 #[derive(Clone, Copy)]
 struct Order {
@@ -54,7 +57,7 @@ impl Claims {
         let is_aot = (config.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
         Self {
             plugins_addr: (task.plugins).map(|plugins| plugins.as_non_null().addr().get()),
-            uses_checker: is_aot || config.check || config.dts,
+            uses_checker: is_aot || config.check.is_some() || config.dts,
             waits_in_checker: is_aot && task.plugins.is_some(),
         }
     }
@@ -97,6 +100,8 @@ enum Stuck {
 struct Started {
     /// The address of its `BundleJs`.
     js_addr: usize,
+    /// Stops its content mappers, whose answers the thread waits for without a limit.
+    content_mappers: KillSwitch,
     seat: &'static Seat,
     claims: Claims,
     vm: VmHandle,
@@ -116,7 +121,7 @@ struct State {
     idle_threads: u32,
     has_watcher: bool,
     are_started_stuck: Stuck,
-    /// The resolver rereads a directory whose listing has a lower generation. The runtime's have 0.
+    /// The resolver of a build rereads a directory whose listing has another generation. The runtime's have 0.
     generation: Generation,
 }
 
@@ -186,7 +191,7 @@ impl State {
             return Ok(());
         }
         if self.idle_threads == 0 {
-            spawn("Bundler", thread_main)?;
+            spawn("Bundler", bun_sema_driver::WORKER_STACK_SIZE, thread_main)?;
             self.idle_threads = 1;
         }
         IDLE.signal();
@@ -211,7 +216,7 @@ impl State {
             && !self.started.is_empty()
             && !self.queue.is_empty()
         {
-            self.has_watcher = spawn("Bundler Watcher", || watch()).is_ok();
+            self.has_watcher = spawn("Bundler Watcher", WATCHER_STACK_SIZE, || watch()).is_ok();
         }
     }
 }
@@ -343,12 +348,29 @@ pub(super) fn take_unstarted(js: *mut BundleJs) -> Option<QueuedBuild> {
 pub(super) fn cancel_if_started(js: &BundleJs) {
     let state = STATE.lock();
     let js_addr = core::ptr::from_ref(js).addr();
-    for Started { seat, .. } in state.started.iter().filter(|it| it.js_addr == js_addr) {
+    for Started {
+        seat,
+        content_mappers,
+        ..
+    } in state.started.iter().filter(|it| it.js_addr == js_addr)
+    {
         seat.cancelled.store(true, Ordering::SeqCst);
+        content_mappers.stop();
         // SAFETY: a thread that has a loop never exits or frees it, and wakeup is thread-safe.
         unsafe { bun_uws::us_wakeup_loop(seat.uws_loop.load(Ordering::Relaxed)) };
     }
     TURN.broadcast();
+}
+
+/// `Started::content_mappers` of the build whose seat has `cancelled`, for its type check.
+pub(super) fn content_mappers(cancelled: &AtomicBool) -> KillSwitch {
+    let state = STATE.lock();
+    let started =
+        (state.started.iter()).find(|it| core::ptr::eq(&raw const it.seat.cancelled, cancelled));
+    debug_assert!(started.is_some());
+    started
+        .map(|it| it.content_mappers.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) struct StuckBuildsProbe {
@@ -460,6 +482,7 @@ fn start_next(seat: &'static Seat, mut state: Locked) -> (QueuedBuild, Generatio
     state.idle_threads -= 1;
     state.started.push(Started {
         js_addr: next.task.js.as_ptr().addr(),
+        content_mappers: KillSwitch::default(),
         seat,
         claims: Claims::of(&next.task),
         vm: next.vm.clone(),
@@ -483,9 +506,9 @@ fn finish(seat: &Seat) -> Locked {
     state
 }
 
-fn spawn(name: &str, main: fn()) -> std::io::Result<()> {
+fn spawn(name: &str, stack_size: u32, main: fn()) -> std::io::Result<()> {
     let thread = std::thread::Builder::new().name(name.into());
-    thread.spawn(main).map(drop)
+    thread.stack_size(stack_size as usize).spawn(main).map(drop)
 }
 
 fn thread_main() {

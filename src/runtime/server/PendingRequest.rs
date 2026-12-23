@@ -15,7 +15,7 @@ impl Served for AnyServer {
     }
 }
 
-impl<const SSL: bool, const DEBUG: bool> Served for BackRef<NewServer<SSL, DEBUG>> {
+impl<const SSL: bool> Served for BackRef<NewServer<SSL>> {
     fn served_by(&self) -> Option<AnyServer> {
         Some(self.as_any_server())
     }

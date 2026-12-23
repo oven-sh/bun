@@ -126,7 +126,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 flags, readonly, ..
             } => self.shape_of_tuple(ty, flags, *readonly),
             TypeData::Anon { origin, .. } => self.shape_of_anonymous_type(ty, *origin),
-            TypeData::Synth(shape) => match shape.constructed_by.0 {
+            TypeData::Synth(shape) => match shape.constructed_by().0 {
                 Some((file, function)) => {
                     let function = FunctionRef { file, function };
                     let kind = ShapeKind::ConstructorFunctionInstance(function);

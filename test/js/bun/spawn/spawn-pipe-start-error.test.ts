@@ -250,10 +250,12 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
 // pidfd once its exit is reaped, a wrapper that becomes collectable only then)
 // get a bounded window; whatever is still there when it lapses is reported.
 const FIXTURE = /* js */ `
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { heapStats } from "bun:jsc";
 const kind = process.argv[2];
-const openFds = () => readdirSync("/proc/self/fd").length;
+// Not what another thread has open for a moment: libc asks /sys how many processors there are.
+const lasts = fd => { try { return !readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+const openFds = () => readdirSync("/proc/self/fd").filter(lasts).length;
 // Running or zombie. The kernel lists them per spawning thread, which is this one, unless it was built without
 // CONFIG_PROC_CHILDREN. Then every process is asked for its parent, the field after its parenthesized name and state.
 const children = () => {
@@ -579,6 +581,34 @@ test.skipIf(!isLinux || !cc)("a child that moves from its pidfd to the waiter th
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+// The waiter thread posted the exit to the loop of the call that had ended, and the program kept waiting for it.
+test.skipIf(!isLinux || !cc)("a child that Bun.spawnSync gave up doesn't keep the program waiting", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const env = { PATH: process.env.PATH };
+       try {
+         Bun.spawnSync({ cmd: ["sleep", "0.2"], env, stdin: Buffer.from("text"), stdout: "ignore" });
+       } catch (error) {
+         console.log(error.code);
+       }
+       await new Promise(() => {});`,
+    ],
+    env: {
+      ...bunEnv,
+      BUN_FEATURE_FLAG_DISABLE_MEMFD: "1",
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      FAIL_SIGKILL: "1",
+      LD_PRELOAD: join(String(dir), "shim.so"),
+    },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "ENOSPC\n", exitCode: 13 });
 });
 
 // The event loop watched fd 0 for its exit.

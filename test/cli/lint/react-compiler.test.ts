@@ -1,3 +1,4 @@
+// Runs alone: it judges by the memory that a run holds.
 // Tests for the React Compiler rules: oxlint's 22 `react/*` rules and eslint-plugin-react-hooks's 27 `react-hooks/*`
 // rules. oracle/react-compiler/expected.json has what oxlint and ESLint report for the same inputs. expected.ts in that
 // directory writes it.
@@ -214,6 +215,13 @@ describe.concurrent(`bun lint: the React Compiler rules match oxlint ${expected.
     const { diagnostics, exit } = await report(small.order);
     expect(diagnostics).toEqual(expected.reports.order.diagnostics);
     expect(diagnostics["order.jsx"]).toHaveLength(4);
+    expect(exit).toBe(1);
+  });
+
+  test("a condition over constant numbers is folded to what it is for oxlint", async () => {
+    const { diagnostics, exit } = await report(small.folds);
+    expect(diagnostics).toEqual(expected.reports.folds.diagnostics);
+    expect(Object.keys(diagnostics).sort()).toEqual(["nan.jsx", "power.jsx", "wraps.jsx", "zeros.jsx"]);
     expect(exit).toBe(1);
   });
 

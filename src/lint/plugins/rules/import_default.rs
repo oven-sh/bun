@@ -27,7 +27,7 @@ impl Rule for Default {
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint's module records are complete only after every file has been read. The plugin loads the imported file
         // on demand.
-        if file.language().is_oxlint && is_waiting_for_modules(file) || file.modules().is_none() {
+        if file.language().is_oxlint() && is_waiting_for_modules(file) || file.modules().is_none() {
             return None;
         }
         file.has_stmts([StmtTag::Import]).then_some(())
@@ -35,7 +35,7 @@ impl Rule for Default {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let (file, maps) = (cx.file(), OnceCell::new());
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         for stmt in file.stmts_of_kind(StmtTag::Import) {
             let StmtKind::Import(import) = stmt.kind() else {
                 continue;

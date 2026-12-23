@@ -2,10 +2,10 @@ use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, CodeUnit, InitialState, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{FnKind, IdList, StmtId, StmtKind};
+use bun_sema::util::find_by_key;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::analysis::find_by_key;
 use super::state::{EnteredScope, EnvironmentPutOff};
 use super::{
     BindingRef, DeadZone, LocalBinding, ScopeSlot, Storage, bindings, dead_zone, environments,
@@ -599,6 +599,7 @@ fn emit_entry_value(
             ScopeSlot::Callee => lowering.builder.callee(),
             ScopeSlot::HomeObject => lowering.find_captured_value(Capture::Value(binding)),
             ScopeSlot::ModuleInstance => Some(lowering.get_module_instance()),
+            ScopeSlot::TemplateObject(_) => Some(lowering.get_entry_undefined(entry)),
             ScopeSlot::Class(slot) if class::is_filled_by_decorators(lowering.file.hir, slot) => {
                 Some(lowering.get_entry_undefined(entry))
             }

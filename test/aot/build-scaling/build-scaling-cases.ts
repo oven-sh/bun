@@ -54,6 +54,7 @@ import { shapes, type Shape } from "./shapes";
 type Built = Cost & { counts: Record<string, number> };
 
 const leastBytesJudged = 96 * 1024 * 1024;
+const bytesThatWaver = 16 * 1024 * 1024;
 const leastInstructionsJudged = 300_000_000;
 const leastCountJudged = 20_000;
 const factor = Number(process.env.AOT_BUILD_SCALING_FACTOR) || 1;
@@ -264,10 +265,13 @@ export const buildScaling = (part: number, parts: number) =>
           const buildAtFourTimes = () => (builtAtFourTimes ??= slot(() => measure(shape, 4 * size, carrier)));
           if (growsInMemory && growth.peakBytes! > mostGrowthInMemory && (growth.instructions ?? 0) <= mostGrowthInInstructions) {
             const fourTimes = await buildAtFourTimes();
-            growth.peakBytes = Math.min(
-              growth.peakBytes!,
-              (fourTimes.peakBytes - twice.peakBytes) / Math.max(twice.peakBytes - once.peakBytes, leastBytesJudged / 4),
-            );
+            const [added, addedBefore] = [fourTimes.peakBytes - twice.peakBytes, twice.peakBytes - once.peakBytes];
+            growth.peakBytes = Math.min(growth.peakBytes!, added / Math.max(addedBefore, leastBytesJudged / 4));
+            // A peak wavers by 2 MB either way, which is up to 12 MB in this reading, and behind a doubling that added 58 MB a straight line has 6 MB to its bound. One doubling on it has 12.
+            if (growth.peakBytes > mostGrowthInMemory && added - mostGrowthInMemory * addedBefore < bytesThatWaver) {
+              const eightTimes = await slot(() => measure(shape, 8 * size, carrier));
+              growth.peakBytes = Math.min(growth.peakBytes, (eightTimes.peakBytes - fourTimes.peakBytes) / added);
+            }
           }
           // Where half the size adds nothing there is no growth to read.
           // A count may begin to rise only past a limit of the compiler: an object lists 4,095 names, data is nested 2,000 deep, a text of 64 KB is made: past it each name, level or line counts, and in front of it

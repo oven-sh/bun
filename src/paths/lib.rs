@@ -490,10 +490,9 @@ pub mod fs {
 
         #[inline]
         pub fn ext_without_leading_dot(&self) -> &'a [u8] {
-            if !self.ext.is_empty() && self.ext[0] == b'.' {
-                &self.ext[1..]
-            } else {
-                self.ext
+            match self.ext {
+                [b'.', rest @ ..] => rest,
+                ext => ext,
             }
         }
 
@@ -524,10 +523,10 @@ pub mod fs {
             // so if dir does not have a trailing slash, but is spaced one apart from the basename
             // we can assume there is a trailing slash there
             // so we extend the original slice's length by one
-            if self.dir.is_empty() {
+            let Some(&last) = self.dir.last() else {
                 return b"./";
-            }
-            let extend = (!is_sep(self.dir[self.dir.len() - 1])
+            };
+            let extend = (!is_sep(last)
                 && (self.dir.as_ptr() as usize + self.dir.len() + 1) == self.base.as_ptr() as usize)
                 as usize;
             // SAFETY: when `extend == 1`, `dir.ptr[dir.len]` is the separator byte
@@ -624,6 +623,8 @@ pub mod fs {
         pub namespace: &'a [u8],
         pub is_disabled: bool,
         pub is_symlink: bool,
+        /// See [`Path::ignored_suffix`].
+        pub ignored_suffix_len: u32,
     }
 
     const _: () = assert!(core::mem::size_of::<Path<'static>>() <= 56);
@@ -642,6 +643,7 @@ pub mod fs {
                 text: b"",
                 namespace: b"",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -653,6 +655,7 @@ pub mod fs {
             text: b"",
             namespace: b"file",
             is_disabled: false,
+            ignored_suffix_len: 0,
             is_symlink: false,
         };
 
@@ -673,6 +676,7 @@ pub mod fs {
                 text,
                 namespace: b"file",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -686,6 +690,7 @@ pub mod fs {
                 text,
                 namespace: b"file",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -699,6 +704,7 @@ pub mod fs {
                 text,
                 namespace,
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -717,6 +723,7 @@ pub mod fs {
                 text,
                 namespace,
                 is_disabled: false,
+                ignored_suffix_len: 0,
             }
         }
 
@@ -725,7 +732,7 @@ pub mod fs {
         #[inline]
         pub fn assert_pretty_is_valid(&self) {
             #[cfg(all(windows, debug_assertions))]
-            if strings::contains_char(self.pretty, b'\\') {
+            if strings::contains_char(&self.pretty[..self.ignored_suffix_start()], b'\\') {
                 panic!(
                     "Expected pretty file path to have only forward slashes, got '{}'",
                     bstr::BStr::new(self.pretty)
@@ -817,6 +824,22 @@ pub mod fs {
             self.text = to;
             self.pretty = old_path;
             self.is_symlink = true;
+        }
+
+        /// The `?query` or `#hash` that was left out to find the file. Each one makes a module of
+        /// its own. It is kept as the end of `pretty`, since every import record holds a `Path`.
+        pub fn ignored_suffix(&self) -> &'a [u8] {
+            &self.pretty[self.ignored_suffix_start()..]
+        }
+
+        fn ignored_suffix_start(&self) -> usize {
+            (self.pretty.len()).saturating_sub(self.ignored_suffix_len as usize)
+        }
+
+        /// For a path that does not have its `pretty` form yet.
+        pub fn set_ignored_suffix(&mut self, suffix: &'a [u8]) {
+            self.pretty = suffix;
+            self.ignored_suffix_len = u32::try_from(suffix.len()).unwrap_or(0);
         }
     }
 }

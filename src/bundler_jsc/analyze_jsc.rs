@@ -10,7 +10,8 @@
 use crate::{JSGlobalObject, VM};
 
 use analyze::{
-    ModuleInfoDeserialized, ModuleInfoString, RecordKind, RequestedModuleValue, StringID,
+    ModuleInfoDeserialized, ModuleInfoString, ModulePhase, RecordKind, RequestedModuleValue,
+    StringID,
 };
 use bun_bundler::analyze_transpiled_module as analyze;
 use handles::{Identifier, IdentifierSlot};
@@ -71,16 +72,22 @@ fn to_js_module_record<'a>(
     // `IdCursor` already vetted) and materialized.
     let ready = |id: StringID| -> Result<&Identifier, analyze::ModuleInfoError> {
         let Some(target) = identifiers.get(id.0 as usize) else {
+            if id == StringID::STAR_SOURCE {
+                return Err(analyze::ModuleInfoError::BadModuleInfo);
+            }
             return Ok(JSC__VM__starPrivateName(vm, id == StringID::STAR_DEFAULT));
         };
         if let Some(identifier) = JSC__Identifier__nonNull(target) {
             return Ok(identifier);
         }
         match res.string(id.0) {
-            // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
-            Some(ModuleInfoString::Chars { chars, is_8bit }) => Some(unsafe {
-                JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
-            }),
+            Some(string @ (ModuleInfoString::Latin1(chars) | ModuleInfoString::Utf16(chars))) => {
+                let is_8bit = matches!(string, ModuleInfoString::Latin1(_));
+                // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
+                Some(unsafe {
+                    JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
+                })
+            }
             Some(ModuleInfoString::Slot(slot)) => JSC__Identifier__setFromSlot(target, vm, slot),
             None => None,
         }
@@ -120,29 +127,26 @@ fn to_js_module_record<'a>(
 
     let mut ids = res.ids();
     for &tag in body.requested_tags {
-        // bit 0: ModulePhase::Defer; bits 1..: fetch-parameter kind.
-        let phase_defer = tag & 1 != 0;
+        let (phase, fetch_kind) = analyze::requested_tag(tag)?;
         let key = ready(ids.next_id()?)?;
-        match ids.next_fetch(tag >> 1)? {
-            RequestedModuleValue::None => JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(
-                module_record,
-                key,
-                phase_defer,
-            ),
+        match ids.next_fetch(fetch_kind)? {
+            RequestedModuleValue::None => {
+                JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(module_record, key, phase)
+            }
             RequestedModuleValue::Javascript => {
-                JSC_JSModuleRecord__addRequestedModuleJavaScript(module_record, key, phase_defer)
+                JSC_JSModuleRecord__addRequestedModuleJavaScript(module_record, key, phase)
             }
             RequestedModuleValue::Webassembly => {
-                JSC_JSModuleRecord__addRequestedModuleWebAssembly(module_record, key, phase_defer)
+                JSC_JSModuleRecord__addRequestedModuleWebAssembly(module_record, key, phase)
             }
             RequestedModuleValue::Json => {
-                JSC_JSModuleRecord__addRequestedModuleJSON(module_record, key, phase_defer)
+                JSC_JSModuleRecord__addRequestedModuleJSON(module_record, key, phase)
             }
             host => JSC_JSModuleRecord__addRequestedModuleHostDefined(
                 module_record,
                 key,
                 ready(StringID(host.0))?,
-                phase_defer,
+                phase,
             ),
         }
     }
@@ -156,7 +160,25 @@ fn to_js_module_record<'a>(
         match kind {
             RecordKind::ImportInfoSingle | RecordKind::ImportInfoSingleTypeScript => {
                 let module_name = ready(ids.next_id()?)?;
-                let import_name = ready(ids.next_id()?)?;
+                let import_id = ids.next_id()?;
+                if import_id == StringID::STAR_SOURCE {
+                    // `import source local_name from "module_name"`
+                    if kind != RecordKind::ImportInfoSingle || same_name {
+                        return Err(analyze::ModuleInfoError::BadModuleInfo);
+                    }
+                    let local_name = ready(ids.next_id()?)?;
+                    let ty = ids
+                        .next_fetch(fetch_kind)?
+                        .to_script_fetch_parameters_type();
+                    JSC_JSModuleRecord__addImportEntrySource(
+                        module_record,
+                        local_name,
+                        module_name,
+                        ty,
+                    );
+                    continue;
+                }
+                let import_name = ready(import_id)?;
                 let local_name = if same_name {
                     import_name
                 } else {
@@ -208,7 +230,6 @@ fn to_js_module_record<'a>(
             RecordKind::ExportInfoIndirect => {
                 let export_name = ready(ids.next_id()?)?;
                 let import_id = ids.next_id()?;
-                let import_name = ready(import_id)?;
                 let module_name = ready(ids.next_id()?)?;
                 let ty = ids
                     .next_fetch(fetch_kind)?
@@ -220,11 +241,13 @@ fn to_js_module_record<'a>(
                         module_name,
                         ty,
                     )
+                } else if import_id == StringID::STAR_SOURCE {
+                    JSC_JSModuleRecord__addSourceExport(module_record, export_name, module_name, ty)
                 } else {
                     JSC_JSModuleRecord__addIndirectExport(
                         module_record,
                         export_name,
-                        import_name,
+                        ready(import_id)?,
                         module_name,
                         ty,
                     )
@@ -360,32 +383,39 @@ unsafe extern "C" {
         module_name: &Identifier,
         module_request_type: u8,
     );
+    /// `export { x }` where `x` is the binding of `import source x from "module_name"`.
+    safe fn JSC_JSModuleRecord__addSourceExport(
+        module_record: &JSModuleRecord,
+        export_name: &Identifier,
+        module_name: &Identifier,
+        module_request_type: u8,
+    );
 
     safe fn JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(
         module_record: &JSModuleRecord,
         module_name: &Identifier,
-        phase_defer: bool,
+        phase: ModulePhase,
     );
     safe fn JSC_JSModuleRecord__addRequestedModuleJavaScript(
         module_record: &JSModuleRecord,
         module_name: &Identifier,
-        phase_defer: bool,
+        phase: ModulePhase,
     );
     safe fn JSC_JSModuleRecord__addRequestedModuleWebAssembly(
         module_record: &JSModuleRecord,
         module_name: &Identifier,
-        phase_defer: bool,
+        phase: ModulePhase,
     );
     safe fn JSC_JSModuleRecord__addRequestedModuleJSON(
         module_record: &JSModuleRecord,
         module_name: &Identifier,
-        phase_defer: bool,
+        phase: ModulePhase,
     );
     safe fn JSC_JSModuleRecord__addRequestedModuleHostDefined(
         module_record: &JSModuleRecord,
         module_name: &Identifier,
         host_defined_import_type: &Identifier,
-        phase_defer: bool,
+        phase: ModulePhase,
     );
 
     safe fn JSC_JSModuleRecord__addImportEntrySingle(
@@ -409,6 +439,13 @@ unsafe extern "C" {
         module_request_type: u8,
     );
     safe fn JSC_JSModuleRecord__addImportEntryNamespaceDefer(
+        module_record: &JSModuleRecord,
+        local_name: &Identifier,
+        module_name: &Identifier,
+        module_request_type: u8,
+    );
+    /// `import source local_name from "module_name"`.
+    safe fn JSC_JSModuleRecord__addImportEntrySource(
         module_record: &JSModuleRecord,
         local_name: &Identifier,
         module_name: &Identifier,

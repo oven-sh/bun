@@ -213,22 +213,16 @@ impl<'a> Coordinator<'a> {
             if !self.has_live_workers() {
                 break;
             }
-            // Bound the wait so we wake to scale up, or to look at the workers' children, even if no I/O arrives.
+            // Bound the wait so we wake to notice a signal, to scale up, or to look at the workers' children, even if no I/O arrives.
             let longest_wait_ms = [
+                Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS),
                 self.may_scale_up().then_some(self.scale_up_after_ms),
                 (self.children_of_workers.as_ref()).map(|_| ChildrenOfWorkers::MS_BETWEEN_LOOKS),
             ];
-            if let Some(wait_ms) = longest_wait_ms.into_iter().flatten().min() {
-                const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
-                let ts = bun_core::Timespec {
-                    sec: wait_ms / MS_PER_S,
-                    nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
-                };
-                let loop_ = self.spawn.vm.event_loop().usockets_loop();
-                loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
-            } else {
-                self.spawn.vm.event_loop().auto_tick();
-            }
+            crate::jsc_hooks::auto_tick_within(
+                self.spawn.vm,
+                longest_wait_ms.into_iter().flatten().min(),
+            );
             self.handle_worker_events();
         }
         debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());
@@ -405,18 +399,18 @@ impl<'a> Coordinator<'a> {
             bstr::BStr::new(file_prefix),
             bstr::BStr::new(self.rel_path(file_idx).as_bytes())
         );
-        let _ = Output::error_writer().write_all(&header);
+        Output::error_writer().write_all(&header);
     }
 
     pub(crate) fn end_group(&mut self) {
         if self.last_header_idx.take().is_some() && Output::is_github_action() {
-            let _ = Output::error_writer().write_all(b"\n::endgroup::\n");
+            Output::error_writer().write_all(b"\n::endgroup::\n");
         }
     }
 
     fn break_dots(&self) {
         if self.reporter.last_printed_dot.take() {
-            let _ = Output::error_writer().write_all(b"\n");
+            Output::error_writer().write_all(b"\n");
         }
     }
 
@@ -430,9 +424,9 @@ impl<'a> Coordinator<'a> {
             self.ensure_header(idx);
         }
         let w = &mut self.workers[slot];
-        let _ = Output::error_writer().write_all(&w.captured);
+        Output::error_writer().write_all(&w.captured);
         if !strings::ends_with_char(&w.captured, b'\n') {
-            let _ = Output::error_writer().write_all(b"\n");
+            Output::error_writer().write_all(b"\n");
         }
         w.captured.clear();
     }
@@ -480,7 +474,7 @@ impl<'a> Coordinator<'a> {
                     self.break_dots();
                     self.ensure_header(idx);
                 }
-                let _ = Output::error_writer().write_all(formatted);
+                Output::error_writer().write_all(formatted);
                 self.reporter.last_printed_dot.set(is_dot);
                 Output::flush();
             }
@@ -499,8 +493,7 @@ impl<'a> Coordinator<'a> {
                 // fd 3 is writable from test JS, so a frame that doesn't
                 // decode is dropped rather than trusted.
                 if let Some(report) = wire::decode(rd.str()) {
-                    let merged =
-                        bun_core::handle_oom(self.coverage_files.get_or_put(&report.source_url));
+                    let merged = self.coverage_files.get_or_put(&report.source_url);
                     bun_core::handle_oom(merged.value_ptr.add(&report));
                 }
             }

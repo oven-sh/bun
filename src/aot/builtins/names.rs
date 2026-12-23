@@ -13,7 +13,8 @@ const PRIVATE_PREFIX: &[u8] = b"$";
 const SYMBOL_KEY_PREFIX: &[u8] = b"$$";
 
 pub struct BuiltinNames {
-    by_atom: FxHashMap<Atom, BuiltinName>,
+    /// The names are interned before any other text of the program, so their atoms are low.
+    by_atom: Box<[Option<BuiltinName>]>,
     by_private_atom: FxHashMap<Atom, BuiltinName>,
     by_symbol_key_atom: FxHashMap<Atom, BuiltinName>,
     texts_of_symbols_that_host_looks_for: Box<[Atom]>,
@@ -42,15 +43,28 @@ fn intern_with_prefix(atoms: &Interner<'_>, prefix: &[u8], name: BuiltinName) ->
     atoms.intern(&[prefix, table::text_of_name(name)].concat())
 }
 
+fn list_by_atom(names: impl Iterator<Item = (Atom, BuiltinName)>) -> Box<[Option<BuiltinName>]> {
+    let mut by_atom = Vec::new();
+    for (atom, name) in names {
+        let index = atom.0 as usize;
+        if by_atom.len() <= index {
+            by_atom.resize(index + 1, None);
+        }
+        by_atom[index] = Some(name);
+    }
+    by_atom.into_boxed_slice()
+}
+
 impl BuiltinNames {
     pub fn new(atoms: &Interner<'_>) -> BuiltinNames {
         let name_atoms: Box<[Option<Atom>]> = all_names()
             .map(|name| intern_text_name(atoms, name))
             .collect();
-        let by_atom = all_names()
-            .zip(name_atoms.iter())
-            .filter_map(|(name, &atom)| Some((atom?, name)))
-            .collect();
+        let by_atom = list_by_atom(
+            all_names()
+                .zip(name_atoms.iter())
+                .filter_map(|(name, &atom)| Some((atom?, name))),
+        );
         let by_private_atom = table::intrinsic_names()
             .map(|name| (intern_with_prefix(atoms, PRIVATE_PREFIX, name), name))
             .collect();
@@ -86,7 +100,7 @@ impl BuiltinNames {
 
     #[inline]
     pub fn get(&self, atom: Atom) -> Option<BuiltinName> {
-        self.by_atom.get(&atom).copied()
+        *self.by_atom.get(atom.0 as usize)?
     }
 
     #[inline]
@@ -109,15 +123,8 @@ impl BuiltinNames {
         let names = self.names_of_language_members.get_or_init(|| {
             let of_language = all_names()
                 .zip(self.atoms.iter())
-                .filter(|&(name, _)| is_name_of_language_member_with_code(name))
-                .filter_map(|(name, &atom)| Some((atom?, name)));
-            let of_language: Vec<(Atom, BuiltinName)> = of_language.collect();
-            let last = of_language.iter().map(|&(atom, _)| atom.0 as usize).max();
-            let mut names = vec![None; last.map_or(0, |last| last + 1)];
-            for (atom, name) in of_language {
-                names[atom.0 as usize] = Some(name);
-            }
-            names.into_boxed_slice()
+                .filter(|&(name, _)| is_name_of_language_member_with_code(name));
+            list_by_atom(of_language.filter_map(|(name, &atom)| Some((atom?, name))))
         });
         *names.get(atom.0 as usize)?
     }

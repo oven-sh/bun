@@ -6,8 +6,9 @@
 //   BUN_JSC_thresholdForFTLOptimizeAfterWarmUp=1000  DFG code asks for FTL code after about 1000 loops, not 64000
 //   BUN_JSC_testTheFTL=1                             numberOfDFGCompiles() counts FTL compiles, not DFG compiles
 import { ptr, read } from "bun:ffi";
+import { jscInternals } from "bun:internal-for-testing";
 // @ts-expect-error bun-types does not declare noInline
-import { noInline, numberOfDFGCompiles, reoptimizationRetryCount } from "bun:jsc";
+import { noInline, numberOfDFGCompiles } from "bun:jsc";
 import crypto from "node:crypto";
 import { statSync } from "node:fs";
 import vm from "node:vm";
@@ -177,15 +178,14 @@ const realms: Record<string, () => Record<string, Case>> = {
 };
 
 const loopsPerCall = 50;
-// JSC throws optimized code away after more than 100 bail-outs from it, and counts that as a reoptimization. So FTL
-// code that bails out on every call does not survive this many calls.
+// JSC throws optimized code away after more than 100 bail-outs from it. So FTL code that bails out on every call does
+// not survive this many calls.
 const callsInFTL = 128;
 // The largest case gets FTL code after about 100 calls.
 const maxCalls = 1000;
 
-// With testTheFTL, numberOfDFGCompiles() is 1 once the FTL code of `fn` is installed, plus the number of
-// reoptimizations. It is 1000000 if `fn` cannot get FTL code.
-const hasFTLCode = (fn: Case) => numberOfDFGCompiles(fn) - reoptimizationRetryCount(fn) === 1;
+// The tier of the code that a call of `fn` enters: "LLInt", "Baseline", "DFG" or "FTL".
+const tierOf = (fn: Case): string => jscInternals.jitTierOf(fn);
 
 function drive(fn: Case) {
   // The loop must tier up in the code of `fn`, not in a copy of it inside the caller.
@@ -197,13 +197,16 @@ function drive(fn: Case) {
     calls++;
   };
 
-  while (!hasFTLCode(fn) && calls < maxCalls) call();
-  let tier = hasFTLCode(fn) ? "FTL" : `no FTL code after ${calls} calls`;
+  while (tierOf(fn) !== "FTL" && calls < maxCalls) call();
+  let tier = tierOf(fn) === "FTL" ? "FTL" : `${tierOf(fn)} after ${calls} calls`;
   for (let i = 0; i < callsInFTL; i++) call();
-  // Read before the next case runs. JSC also counts one when a later case makes this code invalid, as the first use of
-  // Buffer.allocUnsafe does to the code of the Buffer.alloc case.
-  const reoptimizations = reoptimizationRetryCount(fn);
-  if (reoptimizations) tier += `, reoptimized ${reoptimizations} times`;
+  // Read before the next case runs: a later case can make this code invalid, as the first use of Buffer.allocUnsafe
+  // does to the code of the Buffer.alloc case.
+  // With testTheFTL, numberOfDFGCompiles() is 1 for the first FTL code of `fn`, plus one for each time that JSC threw
+  // optimized code of `fn` away. reoptimizationRetryCount() leaves some of those times out.
+  const compiles = numberOfDFGCompiles(fn);
+  if (tier === "FTL" && (tierOf(fn) !== "FTL" || compiles !== 1))
+    tier += `, then ${tierOf(fn)} after ${compiles} compiles`;
 
   // One element if every call, in every tier, returned the same value.
   return { tier, results: Array.from(results, result => JSON.parse(result)) };

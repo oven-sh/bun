@@ -220,7 +220,6 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
 
     let additional_output_files = assets;
     let file_entry_bits: &[AutoBitSet] = linker_graph.files.items_entry_bits();
-    let mut already_visited_output_file = AutoBitSet::init_empty(additional_output_files.len())?;
 
     for (chunk_index, ch) in chunks.iter().enumerate() {
         if chunks_to_write.is_set(chunk_index) {
@@ -257,10 +256,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 // chunks, so its etag must change when those do. `isolated_hash`
                 // by design excludes those substitutions; the placeholder hash
                 // folds them in via `appendIsolatedHashesForImportedChunks`.
-                ch.template
-                    .placeholder
-                    .hash
-                    .map_or(ch.isolated_hash, |h| h.value),
+                ch.id().value,
                 ch.content.loader(),
                 if ch.entry_point.is_entry_point() {
                     OutputKind::EntryPoint
@@ -271,20 +267,33 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
         }
     }
 
-    for (i, output_file) in additional_output_files.iter().enumerate() {
-        // Only print the file once.
-        if already_visited_output_file.is_set(i) {
-            continue;
+    // Several modules can have one output: "a.svg#b" and "a.svg#c", or those of the server and of the page.
+    let additional_files = bundle.graph.input_files.items_additional_files();
+    let asset_of = |file: usize| match additional_files[file].last() {
+        Some(&crate::AdditionalFile::OutputFile(asset)) => Some(asset),
+        _ => None,
+    };
+    let mut used_assets = bun_hash::FxHashSet::default();
+    let mut mark_used = |file: usize, by: usize| {
+        if let Some(asset) = asset_of(file)
+            && file_entry_bits[by].has_intersection(&entry_point_bits)
+        {
+            used_assets.insert(asset);
         }
+    };
+    (0..additional_files.len()).for_each(|file| mark_used(file, file));
+    // An import of a copied file is external, so it gives the file no entry bits.
+    for import in &bundle.imports_of_copies {
+        mark_used(import.copied, import.importer);
+    }
 
+    for output_file in additional_output_files {
         if let Some(source_index) = output_file.source_index.unwrap() {
             if source_index.get() == server_source_index {
                 continue;
             }
-            let bits: &AutoBitSet = &file_entry_bits[source_index.get() as usize];
 
-            if bits.has_intersection(&entry_point_bits) {
-                already_visited_output_file.set(i);
+            if asset_of(source_index.get() as usize).is_some_and(|it| used_assets.contains(&it)) {
                 if !first {
                     writer.write_all(b",")?;
                 }
@@ -321,31 +330,6 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
 
     writer.write_all(b"]}")?;
     Ok(())
-}
-
-pub mod html_import_manifest {
-    use crate::{BundleV2, LinkerGraph, chunk::Chunk};
-
-    pub(crate) fn count_escaped_json(
-        index: u32,
-        bundle: &BundleV2<'_>,
-        linker_graph: &LinkerGraph<'_>,
-        chunks: &[Chunk],
-    ) -> usize {
-        let mut counter = bun_io::DiscardingWriter::new();
-        let _ = super::write_escaped_json(index, bundle, linker_graph, chunks, &mut counter);
-        counter.count
-    }
-
-    pub(crate) fn write_escaped_json(
-        index: u32,
-        bundle: &BundleV2<'_>,
-        linker_graph: &LinkerGraph<'_>,
-        chunks: &[Chunk],
-        out: &mut Vec<u8>,
-    ) -> Result<(), crate::Error> {
-        super::write_escaped_json(index, bundle, linker_graph, chunks, out)
-    }
 }
 
 /// The manifest's `input` / asset-key form of a source path: root-relative, `/`-separated.

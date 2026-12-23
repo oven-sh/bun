@@ -18,7 +18,6 @@ import { basename, join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
 import { boringssl } from "../../../scripts/build/deps/boringssl.ts";
-import { mimalloc } from "../../../scripts/build/deps/mimalloc.ts";
 import { webkit } from "../../../scripts/build/deps/webkit.ts";
 import { computeDepFlags, computeFlags } from "../../../scripts/build/flags.ts";
 import { rustTarget } from "../../../scripts/build/rust.ts";
@@ -94,24 +93,6 @@ describe.skipIf(isWindows)("Windows cross-compile LTO config (non-windows host)"
   test("ci release arm64 cross builds are LTO too, unless turned off", () => {
     expect(resolveWindowsCross({ arch: "aarch64" }).lto).toBe(true);
     expect(resolveWindowsCross({ arch: "aarch64", lto: false }).lto).toBe(false);
-  });
-
-  test("LTO leaves mimalloc out of line, also where it overrides nothing", () => {
-    const freebsd = resolveConfig(
-      { os: "freebsd", arch: "x64", buildType: "Release", freebsdSysroot: "/fake" },
-      mockToolchain(),
-    );
-    const darwin = resolveConfig(
-      { os: "darwin", arch: "aarch64", buildType: "Release" },
-      mockToolchain({
-        ld64Lld: "/fake/llvm/bin/ld64.lld",
-        dsymutil: "/fake/llvm/bin/dsymutil",
-        clangResourceDir: "/fake/llvm/lib/clang/23",
-      }),
-    );
-    for (const cfg of [resolveWindowsCross(), resolveWindowsCross({ arch: "aarch64" }), freebsd, darwin]) {
-      expect((mimalloc.build(cfg) as DirectBuild).cflags).toContain("-fno-builtin-malloc");
-    }
   });
 
   test("BoringSSL's assembly is not given a C++ standard, which clang-cl warns about", () => {

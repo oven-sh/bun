@@ -10,6 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 bun_opaque.workspace = true
 strum.workspace = true
 bstr.workspace = true
@@ -22,13 +23,6 @@ bun_errno.workspace = true
 bun_paths.workspace = true
 bun_wyhash.workspace = true
 thiserror.workspace = true
-
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-# Raw Linux syscalls (linux_raw backend — no libc trampoline). Mirrors Zig's
-# `std.os.linux`: hot-path open/read/write/close/fstat/etc go straight to the
-# kernel via inline asm, skipping glibc's PLT + errno-TLS + cancellation check.
-# Android: same kernel ABI; rustix's linux_raw backend supports it directly.
-rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 bun_windows_sys.workspace = true

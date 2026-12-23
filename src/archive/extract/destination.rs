@@ -1,7 +1,5 @@
 //! The directory that an archive is extracted to.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use bun_alloc::AllocError;
 #[cfg(unix)]
 use bun_core::ZStr;
@@ -14,12 +12,13 @@ use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, FdDirExt as _, File, Mode, O, S, Stat, Tag, TimeLike};
 #[cfg(unix)]
 use bun_sys::{Tmpfile, UnlinkOnDrop};
+use bun_zip::EntryKind;
 
 use crate::Failure;
 #[cfg(windows)]
 use crate::make_path_u16;
 #[cfg(unix)]
-use crate::{directory_mode, is_symlink_target_safe};
+use crate::{directory_mode, is_resource_failure, is_symlink_target_safe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -44,10 +43,11 @@ pub(crate) fn selects(filter: Filter<'_>, destination: &[u8]) -> bool {
 
 /// A symlink can stand for a directory.
 #[optimize(size)]
-pub(crate) fn is_excluded(filter: Filter<'_>, path: &[u8], is_file: bool) -> bool {
+pub(crate) fn is_excluded(filter: Filter<'_>, path: &[u8], kind: EntryKind) -> bool {
     let mut as_directory = Path::from(path);
     as_directory.extend_from_slice(b"/");
-    filter(path) == Verdict::Excluded || (!is_file && filter(&as_directory) == Verdict::Excluded)
+    filter(path) == Verdict::Excluded
+        || (kind != EntryKind::File && filter(&as_directory) == Verdict::Excluded)
 }
 
 /// Whether `filter` selects what the symlink at `path` leads to.
@@ -70,7 +70,7 @@ fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
 #[cfg(unix)]
 fn may_lead(filter: Option<Filter<'_>>, path: &[u8], target: &[u8]) -> bool {
     filter.is_none_or(|filter| {
-        !is_excluded(filter, path, false) && selects_target(filter, path, target)
+        !is_excluded(filter, path, EntryKind::Symlink) && selects_target(filter, path, target)
     })
 }
 
@@ -168,7 +168,7 @@ fn make_legal_on_macos(mut path: &mut [u8]) {
 }
 
 /// Where an entry is extracted, written with `/`, and with one at the end of a directory. `None` for one to skip.
-pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>, AllocError> {
+pub fn destination_of(name: &[u8], kind: EntryKind) -> Result<Option<Vec<u8>>, AllocError> {
     let mut path = resolved(name)?;
     if path.is_empty() {
         return Ok(None);
@@ -179,14 +179,14 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
     if cfg!(target_os = "macos") {
         make_legal_on_macos(&mut path);
     }
-    if is_directory {
+    if kind == EntryKind::Directory {
         path.push(b'/');
     }
     Ok(Some(path))
 }
 
 /// A system call takes a walk through all of them.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// What DEFLATE can make of an archive of `len` bytes, 258 bytes of 2 bits.
 pub(crate) fn most_contents_of(len: u64) -> u64 {
@@ -228,8 +228,8 @@ fn time_of(ms: i64) -> TimeLike {
     }
 }
 
-/// With whether a file has taken the place of something, and the time at which all counts as accessed.
-pub(crate) struct Destination(Dir, AtomicBool, TimeLike);
+/// With the time at which all counts as accessed.
+pub(crate) struct Destination(Dir, TimeLike);
 
 impl Destination {
     pub(crate) fn make(root: &[u8]) -> bun_sys::Result<Self> {
@@ -241,29 +241,23 @@ impl Destination {
             _ => err,
         });
         let now = time_of(bun_core::time::milli_timestamp());
-        opened.map(|dir| Self(dir, AtomicBool::new(false), now))
+        opened.map(|dir| Self(dir, now))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         matches!(bun_sys::iterate_dir(self.0.fd()).next(), Ok(None))
     }
 
-    pub(crate) fn has_made_way(&self) -> bool {
-        self.1.load(Ordering::Relaxed)
-    }
-
     fn stat(&self, path: &[OSPathChar]) -> bun_sys::Result<Stat> {
         bun_sys::fstatat(&self.0, &Path::from(path))
     }
 
-    /// Not of what has hard links, which has been there before.
     pub(crate) fn has(&self, path: &OSPath) -> bool {
         bun_sys::lstatat(&self.0, &Path::from(path)).is_ok()
     }
 
     pub(crate) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
-        let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
-        identity(&stat.filter(|it| it.st_nlink <= 1)?)
+        identity(&bun_sys::lstatat(&self.0, &Path::from(path)).ok()?)
     }
 
     /// If this fails, the file tries again, and gets to tell what is wrong.
@@ -276,7 +270,7 @@ impl Destination {
     /// After the last write. Not every file system takes every time, or any, and some say so with `EIO`.
     pub(crate) fn set_modified(&self, file: Fd, ms: Option<i64>) {
         if let Some(ms) = ms {
-            let _ = bun_sys::futimens(file, self.2, time_of(ms));
+            let _ = bun_sys::futimens(file, self.1, time_of(ms));
         }
     }
 
@@ -296,13 +290,10 @@ impl Destination {
             Ok(stat) if S::ISDIR(stat.st_mode as _) => {
                 Err(bun_sys::Error::from_code(E::EISDIR, Tag::open))
             }
-            _ => {
-                self.1.store(true, Ordering::Relaxed);
-                self.remove_file(path).or_else(|err| match err.get_errno() {
-                    E::ENOENT => Ok(()),
-                    _ => Err(err),
-                })
-            }
+            _ => self.remove_file(path).or_else(|err| match err.get_errno() {
+                E::ENOENT => Ok(()),
+                _ => Err(err),
+            }),
         }
     }
 
@@ -607,8 +598,7 @@ impl DeferredSymlinks {
             // Otherwise it has no place there, or the file system has none, which each says in its own way.
             let is_about_disk = match err.get_errno() {
                 E::EACCES | E::EPERM | E::EROFS => !destination.takes_files_beside(path.as_bytes()),
-                E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => true,
-                _ => false,
+                errno => is_resource_failure(errno),
             };
             match is_about_disk {
                 true => Err(err.with_path(path)),
@@ -632,7 +622,7 @@ impl DeferredSymlinks {
                 _ => Err(err),
             });
             if let (Ok(()), &Some(ms)) = (&created, modified) {
-                let _ = beneath::lutimens(root, path.as_bytes(), destination.2, time_of(ms));
+                let _ = beneath::lutimens(root, path.as_bytes(), destination.1, time_of(ms));
             }
             count += u32::from(is_done(created, path)?);
         }

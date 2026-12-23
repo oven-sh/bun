@@ -485,8 +485,8 @@ describe("transportParams.maxIdleTimeout", () => {
 // A graceful close() waits for live sessions to drain, but the listener kept
 // accepting: each new session re-filled `sessions`, so the
 // `closing && sessions.is_empty()` finish gate never tripped and `closed`
-// never resolved. Bun's own HTTP/3 listener refuses in on_new_conn while
-// closing (packages/bun-usockets/src/quic.cpp us_quic_on_new_conn).
+// never resolved. Bun's own HTTP/3 listener refuses in on_new_mini_conn while
+// closing (packages/bun-usockets/src/quic.cpp us_quic_on_new_mini_conn).
 describe("the default congestion controller", () => {
   test("keeps its window while the sender's event loop is busy", async () => {
     let received = 0;
@@ -518,7 +518,9 @@ describe("the default congestion controller", () => {
     // If the sender had to be killed, its output and the bytes it sent show where it hung.
     expect({ stderr, killed: proc.signalCode && { stdout, received } }).toEqual({ stderr: "", killed: null });
     // BBRv1 takes loop latency for the path and shrinks to its 4-packet floor, 5840 bytes. Cubic only reacts to loss.
-    expect(JSON.parse(stdout).minCwnd).toBeGreaterThanOrEqual(16 * 1024);
+    const { shrankWithoutLoss, minCwnd } = JSON.parse(stdout);
+    expect(shrankWithoutLoss).toBe(0);
+    expect(minCwnd).toBeGreaterThanOrEqual(16 * 1024);
     expect(exitCode).toBe(0);
   }, 20_000);
 });
@@ -574,6 +576,50 @@ describe("endpoint.close() while a session is live", () => {
     held.close();
     await server.closed;
     expect({ announced, resolved }).toEqual({ announced: 1, resolved: true });
+  });
+
+  test.each(["close", "destroy"] as const)("%s() refuses a client whose ClientHello is half in", async how => {
+    // This key share takes the ClientHello past one datagram.
+    const groups = "X25519MLKEM768";
+    let announced = 0;
+    await using server = await listen(
+      session => {
+        announced++;
+        session.closed.catch(() => {});
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"], groups },
+    );
+    const { port } = server.address!;
+    const relay = createSocket("udp4");
+    const secondHalf = Promise.withResolvers<Buffer>();
+    let clientPort = 0;
+    let datagrams = 0;
+    relay.on("message", (datagram, from) => {
+      if (from.port === port) return void relay.send(datagram, clientPort, "127.0.0.1");
+      clientPort = from.port;
+      if (datagrams++ === 0 || server.closing) relay.send(datagram, port, "127.0.0.1");
+      else secondHalf.resolve(datagram);
+    });
+    await once(relay.bind(0, "127.0.0.1"), "listening");
+    try {
+      await using endpoint = new QuicEndpoint();
+      const client = await connect(`127.0.0.1:${relay.address().port}`, {
+        endpoint,
+        alpn: "quic-test",
+        groups,
+        verifyPeer: "manual",
+      } as SessionOptions);
+      client.closed.catch(() => {});
+      const held = await secondHalf.promise;
+      while (server.stats.packetsReceived < 1) await new Promise(setImmediate);
+      server[how]();
+      relay.send(held, port, "127.0.0.1");
+      await expect(client.opened).rejects.toThrow("QUIC transport error 2");
+      await server.closed;
+      expect(announced).toBe(0);
+    } finally {
+      relay.close();
+    }
   });
 });
 
@@ -1043,13 +1089,14 @@ describe("ondatagramstatus", () => {
       await until(() => datagramPackets.length === 5);
       const [late, ...rest] = datagramPackets.splice(0);
 
-      // The server's first ACK has a gap where `late` belongs.
-      sendBatch(upstream, serverPort, rest.slice(0, 3));
-      await until(() => received.length === sent - 2 && serverPackets.length >= 1);
+      // The server's first ACK has a gap where `late` belongs. Read by itself, it must not reach four packet numbers
+      // higher, which is a loss, and lsquic leaves out one number at random.
+      sendBatch(upstream, serverPort, rest.slice(0, 2));
+      await until(() => received.length === sent - 3 && serverPackets.length >= 1);
       const withGap = serverPackets.length;
 
       // Its second ACK reaches higher and has no gap.
-      sendBatch(upstream, serverPort, [rest[3], late]);
+      sendBatch(upstream, serverPort, [late, ...rest.slice(2)]);
       await until(() => serverPackets.some(carriesMark));
       expect(serverPackets.findIndex(carriesMark)).toBeGreaterThan(withGap);
 

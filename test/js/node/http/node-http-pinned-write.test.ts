@@ -110,10 +110,8 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
   );
 
   // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the
-  // pending write holds it without materializing one (doing so registers the
-  // bytes with the GC a second time). transfer() mid-write therefore detaches,
-  // as in Node, but it moves the storage rather than freeing it, so the bytes
-  // still to be written reach the client intact.
+  // pending write pins it without materializing one (doing so registers the
+  // bytes with the GC a second time). transfer() mid-write copies, as above.
   test.skipIf(isWindows)("a plain Buffer transferred while its write is pending still arrives intact", async () => {
     const payload = makePayload(CHUNK_SIZE);
     const expectedHash = sha1(payload);
@@ -155,7 +153,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const body = received.subarray(received.indexOf("\r\n\r\n") + 4);
     expect(body.length).toBe(CHUNK_SIZE);
     expect(sha1(body)).toBe(expectedHash);
-    expect(detachedWhilePending).toBe(true);
+    expect(detachedWhilePending).toBe(false);
     expect(moved?.byteLength).toBe(CHUNK_SIZE);
   });
 
@@ -504,5 +502,34 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const body = await fetch(`http://localhost:${port}/`).then(r => r.arrayBuffer());
     expect(body.byteLength).toBe(total);
     expect(detachedAfterSecondWrite).toBe(true);
+  });
+
+  test.each([
+    ["end()", "transfer()"],
+    ["end()", "structuredClone()"],
+    ["write()", "transfer()"],
+    ["write()", "structuredClone()"],
+  ])("a Buffer given to %s behind an earlier pipelined response outlives %s", async (method, transfer) => {
+    const size = 64 * 1024;
+    let first: http.ServerResponse;
+    await using server = http.createServer((req, res) => {
+      if (req.url === "/first") return void (first = res);
+      // It has no ArrayBuffer until `.buffer` is read.
+      const payload = Buffer.alloc(size, "a");
+      res.setHeader("Content-Length", size);
+      if (method === "end()") res.end(payload);
+      else (res.write(payload), res.end());
+      const moved =
+        transfer === "transfer()"
+          ? payload.buffer.transfer()
+          : structuredClone(payload.buffer, { transfer: [payload.buffer] });
+      new Uint8Array(moved).fill(0x62);
+      first.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    client.write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const received = Buffer.concat(await client.toArray());
+    expect(sha1(received.subarray(-size))).toBe(sha1(Buffer.alloc(size, "a")));
   });
 });

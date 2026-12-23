@@ -27,7 +27,7 @@ namespace WebCore {
 // keep in sync with DOMExceptionCode in src/jsc/JSErrorCode.rs
 enum ExceptionCode : uint8_t {
     // DOMException error names (https://webidl.spec.whatwg.org/#idl-DOMException-error-names).
-    // Those need to be kept in sync with the array in DOMException.cpp.
+    // Those need to be kept in sync with the array in src/jsc/webcore/DOMException.rs.
     IndexSizeError, // Deprecated. Use RangeError instead.
     HierarchyRequestError,
     WrongDocumentError,
@@ -75,10 +75,7 @@ enum ExceptionCode : uint8_t {
 
     // Node errors
     InvalidThisError,
-    InvalidURLError,
     CryptoOperationFailedError,
-    EVENT_RECURSION,
-    WORKER_INVALID_EXEC_ARGV,
 };
 
 } // namespace WebCore
@@ -126,7 +123,6 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::StackOverflowError,
         WebCore::ExceptionCode::ExistingExceptionError,
         WebCore::ExceptionCode::InvalidThisError,
-        WebCore::ExceptionCode::InvalidURLError,
         WebCore::ExceptionCode::CryptoOperationFailedError>;
 };
 

@@ -179,7 +179,7 @@ impl<'bump> SyntaxString<'bump> {
                                     if input.is_exhausted() {
                                         return Ok(ParsedComponent::Repeated(Repeated {
                                             components: parsed,
-                                            multiplier: component.multiplier,
+                                            separator: Separator::Space,
                                         }));
                                     }
                                 }
@@ -195,7 +195,7 @@ impl<'bump> SyntaxString<'bump> {
                                         Err(_) => {
                                             return Ok(ParsedComponent::Repeated(Repeated {
                                                 components: parsed,
-                                                multiplier: component.multiplier,
+                                                separator: Separator::Comma,
                                             }));
                                         }
                                     }
@@ -438,17 +438,22 @@ pub enum ParsedComponent<'bump> {
 pub struct Repeated<'bump> {
     /// The components to repeat.
     pub(crate) components: Vec<ParsedComponent<'bump>>,
-    /// A multiplier describing how the components repeat.
-    pub(crate) multiplier: Multiplier,
+    separator: Separator,
+}
+
+#[derive(Clone, Copy)]
+enum Separator {
+    Space,
+    Comma,
 }
 
 impl<'bump> Repeated<'bump> {
     fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         // Hand-expanded `css.implementDeepClone` (field-wise reflection):
-        // ArrayList → Vec deep-cloned per element; `Multiplier` is `Copy`.
+        // ArrayList → Vec deep-cloned per element; `Separator` is `Copy`.
         Repeated {
             components: self.components.iter().map(|c| c.deep_clone(bump)).collect(),
-            multiplier: self.multiplier,
+            separator: self.separator,
         }
     }
 }
@@ -474,10 +479,9 @@ impl<'bump> ParsedComponent<'bump> {
             ParsedComponent::Literal(v) => dest.serialize_identifier(v.v),
             ParsedComponent::Repeated(r) => dest.write_separated(
                 r.components.iter(),
-                |d| match r.multiplier {
-                    Multiplier::Comma => d.delim(b',', false),
-                    Multiplier::Space => d.write_char(b' '),
-                    Multiplier::None => unreachable!(),
+                |d| match r.separator {
+                    Separator::Comma => d.delim(b',', false),
+                    Separator::Space => d.write_char(b' '),
                 },
                 |d, c| c.to_css(d),
             ),
@@ -493,9 +497,7 @@ impl<'bump> ParsedComponent<'bump> {
             ParsedComponent::Length(v) => ParsedComponent::Length(v.deep_clone()),
             ParsedComponent::Number(v) => ParsedComponent::Number(*v),
             ParsedComponent::Percentage(v) => ParsedComponent::Percentage(*v),
-            ParsedComponent::LengthPercentage(v) => {
-                ParsedComponent::LengthPercentage(v.deep_clone())
-            }
+            ParsedComponent::LengthPercentage(v) => ParsedComponent::LengthPercentage(v.clone()),
             ParsedComponent::Color(v) => ParsedComponent::Color(v.deep_clone(bump)),
             ParsedComponent::Image(v) => ParsedComponent::Image(v.deep_clone(bump)),
             ParsedComponent::Url(v) => ParsedComponent::Url(v.deep_clone(bump)),

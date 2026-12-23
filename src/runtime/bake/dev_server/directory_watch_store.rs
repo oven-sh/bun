@@ -1,6 +1,8 @@
 //! `DirectoryWatchStore`: directory watches that retry failed import resolutions.
 
+use super::incremental_graph::AnyFileIndex;
 use super::*;
+use bun_ast::ImportKind;
 use bun_paths::{Path, dirname_or_root};
 
 /// `DevServer.DirectoryWatchStore` — sparse map of directories under watch
@@ -9,7 +11,8 @@ use bun_paths::{Path, dirname_or_root};
 /// When a file fails to import a relative path, directory watchers are added
 /// so that when a matching file is created, the dependencies can be rebuilt.
 /// This handles HMR cases where a user writes an import before creating the
-/// file, or moves files around. Not thread-safe.
+/// file, or moves files around. A package that is not found is retried when one is
+/// installed. Not thread-safe.
 ///
 /// Known gap: when the importing file fixes its resolution (the failing
 /// import is removed or renamed), nothing walks this store to release the
@@ -26,10 +29,7 @@ pub(crate) struct DirectoryWatchStore {
 impl DirectoryWatchStore {
     /// Returns a dependency slot to the free list so it can be reused.
     pub(crate) fn free_dependency_index(&mut self, index: u32) {
-        // Zero out the slot so DevServer.deinit/memoryCost — which iterate
-        // `dependencies` without consulting the free list — do not touch the
-        // freed allocation or stale borrowed pointers.
-        self.dependencies[index as usize] = Dep::default();
+        self.dependencies[index as usize].specifier = Box::default();
         if index as usize == self.dependencies.len() - 1 {
             self.dependencies.truncate(self.dependencies.len() - 1);
         } else {
@@ -70,22 +70,13 @@ pub(crate) struct Entry {
 /// `DirectoryWatchStore.Dep` — one resolution-failure to retry on dir change.
 pub(crate) struct Dep {
     pub(crate) next: Option<u32>,
-    /// The file used. BORROWED slice into `IncrementalGraph.bundled_files`
-    /// key storage; compared by *pointer identity*. The graph calls
-    /// `removeDependenciesForFile` before freeing the key, so the slice
-    /// outlives every read — `RawSlice` invariant.
-    pub(crate) source_file_path: bun_ptr::RawSlice<u8>,
+    /// The file with the failed import.
+    pub(crate) source_file: AnyFileIndex,
     /// The specifier that failed. Allocated memory.
     pub(crate) specifier: Box<[u8]>,
-}
-impl Default for Dep {
-    fn default() -> Self {
-        Dep {
-            next: None,
-            source_file_path: bun_ptr::RawSlice::EMPTY,
-            specifier: Box::default(),
-        }
-    }
+    /// Where it was looked up. What does not resolve in one graph, or for `require()`, can resolve in another, or for `import`.
+    pub(crate) resolved_in: Graph,
+    pub(crate) kind: ImportKind,
 }
 
 impl DevServer {
@@ -95,28 +86,43 @@ impl DevServer {
         &mut self,
         import_source: &[u8],
         specifier: &[u8],
+        kind: ImportKind,
+        resolved_in: Graph,
         renderer: Graph,
         loader: bun_ast::Loader,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         use bun_ast::Loader;
         // When it does not resolve to a file path, there is nothing to track.
         if specifier.is_empty() {
-            return Ok(());
+            return;
         }
         if !bun_paths::is_absolute(import_source) {
-            return Ok(());
+            return;
         }
 
         match loader {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
-                if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
-                    return Ok(());
+                if bun_resolver::is_package_path(specifier) {
+                    return self.track_missing_package(
+                        import_source,
+                        specifier,
+                        kind,
+                        resolved_in,
+                        renderer,
+                    );
+                }
+                if !(specifier.starts_with(b"./")
+                    || specifier.starts_with(b"../")
+                    // From the `resolveDir` of an onLoad callback.
+                    || bun_paths::is_absolute(specifier))
+                {
+                    return;
                 }
             }
             // Imports in CSS can resolve to relative files without './'
             // Imports in HTML can resolve to project-relative paths by
             // prefixing with '/', but that is done in HTMLScanner.
-            Loader::Css | Loader::Html => {}
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Html => {}
             // Multiple parts of DevServer rely on the fact that these
             // loaders do not depend on importing other files.
             _ => debug_assert!(false),
@@ -125,36 +131,75 @@ impl DevServer {
         let joined = Path::resolve(&[dirname_or_root(import_source), specifier]);
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
-        // The `import_source` parameter is not a stable string. Since the
-        // import source will be added to IncrementalGraph anyways, this is a
-        // great place to share memory.
         let _g = self.graph_safety_lock.guard();
-        let owned_file_path: bun_ptr::RawSlice<u8> = match renderer {
-            Graph::Client => {
-                self.graphs
-                    .client
-                    .insert_empty(import_source, FileKind::Unknown)?
-                    .key
-            }
-            Graph::Server | Graph::Ssr => {
-                self.graphs
-                    .server
-                    .insert_empty(import_source, FileKind::Unknown)?
-                    .key
-            }
+        let source_file = self.file_with_failed_import(import_source, renderer);
+        let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
+            Box::from(specifier)
+        } else {
+            [b"./", specifier].concat().into_boxed_slice()
         };
 
-        self.insert_directory_watch(dir, owned_file_path, specifier)
+        // Like an import statement, but it takes a path.
+        let kind = ImportKind::EntryPointBuild;
+        self.insert_directory_watch(dir, source_file, specifier, resolved_in, kind);
     }
 
-    /// `dir_name_to_watch` is cloned; `file_path` must outlive the watch;
-    /// `specifier` is cloned.
+    /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
+    fn track_missing_package(
+        &mut self,
+        import_source: &[u8],
+        specifier: &[u8],
+        kind: ImportKind,
+        resolved_in: Graph,
+        renderer: Graph,
+    ) {
+        let _g = self.graph_safety_lock.guard();
+        let source_file = self.file_with_failed_import(import_source, renderer);
+        for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
+            let folder = bun_paths::without_trailing_sep(folder);
+            let modules = Path::resolve(&[folder, b"node_modules"]);
+            let has_modules = sys::exists(&modules);
+            if has_modules || sys::exists(&Path::resolve(&[folder, b"package.json"])) {
+                self.insert_directory_watch(
+                    folder,
+                    source_file,
+                    specifier.into(),
+                    resolved_in,
+                    kind,
+                );
+            }
+            if has_modules {
+                self.insert_directory_watch(
+                    &modules,
+                    source_file,
+                    specifier.into(),
+                    resolved_in,
+                    kind,
+                );
+                return;
+            }
+        }
+    }
+
+    fn file_with_failed_import(&mut self, path: &[u8], renderer: Graph) -> AnyFileIndex {
+        match renderer {
+            Graph::Client => {
+                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown))
+            }
+            Graph::Server | Graph::Ssr => {
+                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown))
+            }
+        }
+    }
+
     fn insert_directory_watch(
         &mut self,
         dir_name_to_watch: &[u8],
-        file_path: bun_ptr::RawSlice<u8>,
-        specifier: &[u8],
-    ) -> Result<(), bun_alloc::AllocError> {
+        source_file: AnyFileIndex,
+        specifier: Box<[u8]>,
+        resolved_in: Graph,
+        kind: ImportKind,
+    ) {
         debug_assert!(!specifier.is_empty());
         // TODO: watch the parent dir too.
         let store = &mut self.directory_watchers;
@@ -163,8 +208,8 @@ impl DevServer {
             DevServer,
             "DirectoryWatchStore.insert({}, {}, {})",
             bun_core::fmt::quote(dir_name_to_watch),
-            bun_core::fmt::quote(file_path.slice()),
-            bun_core::fmt::quote(specifier),
+            bun_core::fmt::quote(self.graphs.abs_path(source_file)),
+            bun_core::fmt::quote(&specifier),
         );
 
         if store.dependencies_free_list.is_empty() {
@@ -173,20 +218,9 @@ impl DevServer {
 
         // Note: reshaped for borrowck — capture gop scalars before
         // calling methods that need &mut store.
-        let gop = store.watches.get_or_put(dir_name_to_watch)?;
+        let gop = store.watches.get_or_put(dir_name_to_watch);
         let gop_index = gop.index;
         let found_existing = gop.found_existing;
-
-        let specifier_cloned: Box<[u8]> =
-            if specifier[0] == b'.' || bun_paths::is_absolute(specifier) {
-                Box::<[u8]>::from(specifier)
-            } else {
-                let mut v = Vec::with_capacity(2 + specifier.len());
-                v.extend_from_slice(b"./");
-                v.extend_from_slice(specifier);
-                v.into_boxed_slice()
-            };
-        // errdefer free(specifier_cloned) — handled by Drop on `?` paths.
 
         if found_existing {
             let prev_first = Some(store.watches.values()[gop_index].first_dep);
@@ -194,20 +228,24 @@ impl DevServer {
             let mut it = prev_first;
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
-                if dep.source_file_path.slice().as_ptr() == file_path.slice().as_ptr()
-                    && dep.specifier == specifier_cloned
+                if dep.source_file == source_file
+                    && dep.specifier == specifier
+                    && dep.resolved_in == resolved_in
+                    && dep.kind == kind
                 {
-                    return Ok(());
+                    return;
                 }
                 it = dep.next;
             }
             let dep = store.append_dep_assume_capacity(Dep {
                 next: prev_first,
-                source_file_path: file_path,
-                specifier: specifier_cloned,
+                source_file,
+                specifier,
+                resolved_in,
+                kind,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
-            return Ok(());
+            return;
         }
 
         let Ok(watch_index) = self
@@ -216,19 +254,20 @@ impl DevServer {
         else {
             // TODO: watch the parent of a directory that does not exist yet (BUN-10968).
             let _ = store.watches.swap_remove_at(gop_index);
-            return Ok(()); // ignoring watch errors.
+            return; // ignoring watch errors.
         };
 
         let dep = store.append_dep_assume_capacity(Dep {
             next: None,
-            source_file_path: file_path,
-            specifier: specifier_cloned,
+            source_file,
+            specifier,
+            resolved_in,
+            kind,
         });
         store.watches.values_mut()[gop_index] = Entry {
             first_dep: dep,
             watch_index,
         };
-        Ok(())
     }
 }
 
@@ -248,10 +287,6 @@ impl DirectoryWatchStore {
 }
 
 impl DevServer {
-    /// Removes all dependencies whose `source_file_path` is the exact slice
-    /// of `file`'s key, compared by *pointer identity* since the slice is shared
-    /// with `IncrementalGraph.bundled_files`. Called before IncrementalGraph
-    /// frees a file's key string so no `Dep` is left holding a dangling pointer.
     pub(crate) fn remove_dependencies_for_file(
         &mut self,
         file: incremental_graph::ClientFileIndex,
@@ -259,15 +294,13 @@ impl DevServer {
         if self.directory_watchers.watches.count() == 0 {
             return;
         }
-        let file_path = &self.graphs.client.bundled_files.keys()[file.get() as usize];
+        let file = AnyFileIndex::Client(file);
 
         bun_core::scoped_log!(
             DevServer,
             "DirectoryWatchStore.removeDependenciesForFile({:?})",
-            bstr::BStr::new(file_path),
+            bstr::BStr::new(self.graphs.abs_path(file)),
         );
-
-        let file_path = file_path.as_ptr();
 
         // Iterate in reverse since `free_directory_watch` uses `swap_remove_at`.
         let mut watch_index = self.directory_watchers.watches.count();
@@ -279,11 +312,8 @@ impl DevServer {
             let mut new_chain: Option<u32> = None;
             let mut it: Option<u32> = Some(store.watches.values()[watch_index].first_dep);
             while let Some(index) = it {
-                let dep_next = store.dependencies[index as usize].next;
-                let dep_path = store.dependencies[index as usize].source_file_path;
-                it = dep_next;
-                // Pointer-identity comparison.
-                if dep_path.slice().as_ptr() == file_path {
+                it = store.dependencies[index as usize].next;
+                if store.dependencies[index as usize].source_file == file {
                     store.free_dependency_index(index);
                 } else {
                     store.dependencies[index as usize].next = new_chain;

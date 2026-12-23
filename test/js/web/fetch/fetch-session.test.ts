@@ -3,6 +3,7 @@ import { once } from "events";
 import { bunEnv, bunExe, isIPv6, isWindows, tempDir, tls as tlsCert } from "harness";
 import net from "node:net";
 import { join } from "node:path";
+import { Duplex } from "node:stream";
 import tls from "node:tls";
 import { deadPort, proxyFreeEnv } from "../../bun/http/proxy-stress-helpers";
 
@@ -172,6 +173,39 @@ describe("Bun.FetchSession", () => {
       expect(await (await fetch(server.url, { session })).text()).toBe("ok");
       // The client closes it; nothing else in this test would.
       expect(await server.closed).toBe("FIN");
+    },
+    20_000,
+  );
+
+  // Whoever sends the first FIN is left with the TIME_WAIT.
+  test.concurrent(
+    "keepAlive.idleTimeout sends the FIN of a TLS connection without waiting for the server's close_notify",
+    async () => {
+      const accepted = Promise.withResolvers<[net.Socket, tls.TLSSocket]>();
+      let isMute = false;
+      await using server = net.createServer({ allowHalfOpen: true }, tcp => {
+        const transport = new Duplex({
+          read() {},
+          write: (chunk, _encoding, callback) => void (isMute ? callback() : tcp.write(chunk, callback)),
+        });
+        tcp.on("data", chunk => transport.push(chunk));
+        const secured = new tls.TLSSocket(transport as net.Socket, { isServer: true, ...tlsCert });
+        secured.on("data", () => secured.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+        accepted.resolve([tcp, secured]);
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      using other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      using session = new Bun.FetchSession({ keepAlive: { idleTimeout: 1 } });
+      const url = `https://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+      expect(await (await fetch(url, { session, tls: { ca: tlsCert.cert } })).text()).toBe("ok");
+      isMute = true;
+      const [tcp, secured] = await accepted.promise;
+      await once(secured, "end");
+      // The thread that closes the connection sends this request afterwards.
+      await fetch(other.url);
+      const hasFin = tcp.readableEnded;
+      tcp.destroy();
+      expect(hasFin).toBe(true);
     },
     20_000,
   );

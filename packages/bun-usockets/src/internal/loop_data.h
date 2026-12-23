@@ -44,16 +44,16 @@ struct us_internal_unresumable_socket_t {
 
 struct us_internal_loop_data_t {
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
-     * timeout — no timerfd, no EVFILT_TIMER. */
+     * timeout along with sweep_due_tick — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. The sweep timer is armed while this isn't 0. */
+    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. The sweep timer is armed while this isn't 0. */
     int sweep_timer_count;
-    /* Counts the sweeps. us_socket_t.timeout is the count at which that socket's timeout is due. */
+    /* Counts the sweeps, the skipped ones too. us_socket_t.timeout is the count at which that socket's timeout is due. */
     uint32_t sweep_tick;
+    /* No socket linked in a group has a timeout before this count, so the loop sleeps through the sweeps before it. Only a sweep raises it. */
+    uint32_t sweep_due_tick;
     /* us_internal_coarse_ms() at the last sweep, or at the first socket if there was none since. */
     uint64_t sweep_time_ms;
-    /* The time that all listeners have spent in their accept loops. */
-    uint64_t accept_batches_ns;
     struct us_internal_async *wakeup_async;
     struct us_socket_group_t *head;
     /* QUIC engines on this loop. us_quic_loop_process walks the list from
@@ -86,6 +86,11 @@ struct us_internal_loop_data_t {
     /* Filled by us_socket_resume(), closed by us_internal_loop_post(). */
     int num_unresumable_sockets;
     struct us_internal_unresumable_socket_t *unresumable_sockets;
+    /* A second after the last large read or write, monotonic ns, or 0: when the pages that it left resident in
+     * the buffers of this loop are given back. Folded into the poll timeout. Linux only. */
+    long long scratch_trim_ns;
+    /* 0 when the deadline is only a wakeup, for a buffer that the embedder trims. */
+    int scratch_has_grown;
     /* Absolute monotonic ns at which the listeners that backed off after a
      * failed accept() are polled again, or 0 if there are none. epoll only. */
     long long accept_retry_ns;

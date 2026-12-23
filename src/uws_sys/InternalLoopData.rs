@@ -29,8 +29,8 @@ pub struct InternalLoopData {
     sweep_next_tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
     sweep_tick: Cell<u32>,
+    sweep_due_tick: Cell<u32>,
     sweep_time_ms: Cell<u64>,
-    accept_batches_ns: Cell<u64>,
     wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
@@ -65,6 +65,8 @@ pub struct InternalLoopData {
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
+    scratch_trim_ns: Cell<i64>,
+    scratch_has_grown: Cell<c_int>,
     accept_retry_ns: Cell<i64>,
     num_lingering: Cell<usize>,
     connect_next_tick_ns: Cell<i64>,
@@ -77,13 +79,17 @@ impl InternalLoopData {
         self.head.get()
     }
 
+    /// Ends the sleep of a POSIX tick at `monotonic_ns`, unless the loop already wakes to trim its own buffers.
+    #[inline]
+    pub fn wake_to_trim_scratch(&self, monotonic_ns: u64) {
+        if self.scratch_trim_ns.get() == 0 {
+            self.scratch_trim_ns.set(monotonic_ns as i64);
+        }
+    }
+
     #[inline]
     pub(crate) fn has_quic(&self) -> bool {
         !self.quic_head.get().is_null()
-    }
-
-    pub(crate) fn should_enable_date_header_timer(&self) -> bool {
-        self.sweep_timer_count.get() > 0
     }
 
     /// How many sockets the timeout sweep visits.

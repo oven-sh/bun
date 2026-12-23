@@ -154,6 +154,14 @@ unsafe extern "C" {
 
     fn highway_copy_ascii_prefix(src: *const u8, len: usize, dst: *mut u8) -> usize;
 
+    fn highway_index_of_first_ascii_upper(input: *const u8, len: usize) -> usize;
+
+    fn highway_index_of_first_ascii_upper16(input: *const u16, len: usize) -> usize;
+
+    fn highway_lower_ascii(src: *const u8, len: usize, dst: *mut u8);
+
+    fn highway_lower_ascii16(src: *const u16, len: usize, dst: *mut u16);
+
     fn highway_encode_hex_lower(input: *const u8, len: usize, output: *mut u8);
 
     fn highway_decode_hex8(input: *const u8, output: *mut u8, out_len: usize) -> usize;
@@ -704,8 +712,8 @@ impl ByteSet {
     }
 
     #[inline(always)]
-    pub fn contains(&self, byte: u8) -> bool {
-        self.is_member[usize::from(byte)]
+    pub const fn contains(&self, byte: u8) -> bool {
+        self.is_member[byte as usize]
     }
 
     /// How many members `text` starts with.
@@ -720,6 +728,14 @@ impl ByteSet {
         let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
         debug_assert_eq!(len, scalar());
         len
+    }
+
+    #[inline]
+    pub fn contains_all(&self, text: &[u8]) -> bool {
+        if scalar_only(text.len()) {
+            return (text.iter()).fold(true, |all, &byte| all & self.contains(byte));
+        }
+        self.prefix_len(text) == text.len()
     }
 
     /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.
@@ -774,12 +790,11 @@ impl ScannerStopsBuffer {
     pub fn find_again(&mut self, text: &[u8]) -> ScannerStops<'_> {
         if self.filled_for != Some((text.as_ptr().addr(), text.len())) {
             self.fill(text);
-        }
-        #[cfg(debug_assertions)]
-        {
-            let found = self.planes.clone();
+        } else if cfg!(debug_assertions) {
+            let len = 3 * Self::plane_len(text);
+            let found = self.planes[..len].to_vec();
             self.fill(text);
-            assert!(found == self.planes, "the text has changed");
+            assert!(found == self.planes[..len], "the text has changed");
         }
         self.filled(text)
     }
@@ -1144,16 +1159,60 @@ pub fn copy_u16_to_u8(input: &[u16], mut output: BorrowedCursor<'_, u8>) {
     }
 }
 
+#[inline]
+pub fn has_ascii_uppercase(input: &[u8]) -> bool {
+    if scalar_only(input.len()) {
+        return input.iter().any(u8::is_ascii_uppercase);
+    }
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn has_ascii_uppercase16(input: &[u16]) -> bool {
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper16(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase(input: &[u8], mut output: BorrowedCursor<'_, u8>) {
+    if scalar_only(input.len()) {
+        return (input.iter()).for_each(|it| output.append(&[it.to_ascii_lowercase()]));
+    }
+    assert!(input.len() <= output.capacity());
+    // SAFETY: input.ptr/len readable; the kernel writes all of input.len() bytes, which have room.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase16(input: &[u16], mut output: BorrowedCursor<'_, u16>) {
+    assert!(input.len() <= output.capacity());
+    // SAFETY: as in `copy_ascii_lowercase`.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii16(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
 #[inline(always)]
-pub fn copy_ascii_prefix(src: &[u8], dst: &mut [u8]) -> usize {
-    let len = src.len().min(dst.len());
+pub fn copy_ascii_prefix(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let len = src.len().min(dst.capacity());
     if len == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable and `dst` writable for at least `len` bytes;
-    // the kernel reads and writes at most `len` bytes of each.
-    let copied = unsafe { highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut_ptr()) };
+    // the kernel reads and writes at most `len` bytes of each, and has written `copied`.
+    let copied = unsafe {
+        let copied = highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut().as_mut_ptr().cast());
+        dst.advance(copied);
+        copied
+    };
 
     debug_assert!(copied <= len);
     debug_assert!(copied == len || src[copied] >= 0x80);
@@ -1163,13 +1222,13 @@ pub fn copy_ascii_prefix(src: &[u8], dst: &mut [u8]) -> usize {
 
 /// Lowercase hex encode: writes exactly `2 * src.len()` bytes to `dst`.
 #[inline(always)]
-pub fn encode_hex_lower(src: &[u8], dst: &mut [u8]) {
+pub fn encode_hex_lower(src: &[u8], mut dst: BorrowedCursor<'_, u8>) {
     // Runtime check (not just debug): this is a safe wrapper around an FFI
     // write, so a too-small `dst` must panic instead of corrupting memory.
     assert!(
-        dst.len() / 2 >= src.len(),
+        dst.capacity() / 2 >= src.len(),
         "encode_hex_lower: destination too small ({} bytes for {} source bytes)",
-        dst.len(),
+        dst.capacity(),
         src.len()
     );
     if src.is_empty() {
@@ -1179,23 +1238,30 @@ pub fn encode_hex_lower(src: &[u8], dst: &mut [u8]) {
     // SAFETY: `src` is readable for `src.len()` bytes and `dst` is writable
     // for `2 * src.len()` bytes (asserted above); the kernel writes exactly
     // that many bytes and the slices cannot overlap (`&`/`&mut`).
-    unsafe { highway_encode_hex_lower(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+    unsafe {
+        highway_encode_hex_lower(src.as_ptr(), src.len(), dst.as_mut().as_mut_ptr().cast());
+        dst.advance(2 * src.len());
+    }
 }
 
 /// Decode pairs of ASCII hex digits from `src` into bytes in `dst`, stopping at
 /// the first pair that contains a non-hex character. Returns the number of
-/// bytes written (`min(src.len() / 2, dst.len())` when the input is fully
+/// bytes written (`min(src.len() / 2, dst.capacity())` when the input is fully
 /// valid). A trailing lone hex digit is ignored.
 #[inline(always)]
-pub fn decode_hex(src: &[u8], dst: &mut [u8]) -> usize {
-    let pairs = (src.len() / 2).min(dst.len());
+pub fn decode_hex(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let pairs = (src.len() / 2).min(dst.capacity());
     if pairs == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable for at least `2 * pairs` bytes and `dst` is
-    // writable for at least `pairs` bytes; the kernel reads/writes at most that.
-    let written = unsafe { highway_decode_hex8(src.as_ptr(), dst.as_mut_ptr(), pairs) };
+    // writable for at least `pairs` bytes; the kernel reads/writes at most that, and has written `written`.
+    let written = unsafe {
+        let written = highway_decode_hex8(src.as_ptr(), dst.as_mut().as_mut_ptr().cast(), pairs);
+        dst.advance(written);
+        written
+    };
 
     debug_assert!(written <= pairs);
     written
@@ -1205,15 +1271,19 @@ pub fn decode_hex(src: &[u8], dst: &mut [u8]) -> usize {
 /// byte, as Node's `Buffer` hex decoder does: U+FF41 decodes as `'A'`, and a
 /// unit whose low byte is not a hex digit stops decoding.
 #[inline(always)]
-pub fn decode_hex_u16(src: &[u16], dst: &mut [u8]) -> usize {
-    let pairs = (src.len() / 2).min(dst.len());
+pub fn decode_hex_u16(src: &[u16], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let pairs = (src.len() / 2).min(dst.capacity());
     if pairs == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable for at least `2 * pairs` code units and `dst`
-    // is writable for at least `pairs` bytes; the kernel reads/writes at most that.
-    let written = unsafe { highway_decode_hex16(src.as_ptr(), dst.as_mut_ptr(), pairs) };
+    // is writable for at least `pairs` bytes; the kernel reads/writes at most that, and has written `written`.
+    let written = unsafe {
+        let written = highway_decode_hex16(src.as_ptr(), dst.as_mut().as_mut_ptr().cast(), pairs);
+        dst.advance(written);
+        written
+    };
 
     debug_assert!(written <= pairs);
     written
@@ -1222,22 +1292,28 @@ pub fn decode_hex_u16(src: &[u16], dst: &mut [u8]) -> usize {
 /// Apply a WebSocket mask to data using SIMD acceleration
 /// If skip_mask is true, data is copied without masking
 #[inline(always)]
-pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_mask: bool) {
+pub fn fill_with_skip_mask(
+    mask: [u8; 4],
+    mut output: BorrowedCursor<'_, u8>,
+    input: &[u8],
+    skip_mask: bool,
+) {
     if input.is_empty() {
         return;
     }
-    let output = &mut output[..input.len()];
+    assert!(input.len() <= output.capacity());
 
-    // SAFETY: mask is 4 bytes; input.ptr/len readable; output.ptr writable for input.len() bytes.
+    // SAFETY: mask is 4 bytes; the kernel reads `input` and writes `input.len()` bytes, which `output` has room for.
     unsafe {
         highway_fill_with_skip_mask(
             mask.as_ptr(),
             4,
-            output.as_mut_ptr(),
+            output.as_mut().as_mut_ptr().cast(),
             input.as_ptr(),
             input.len(),
             skip_mask,
         );
+        output.advance(input.len());
     }
 }
 

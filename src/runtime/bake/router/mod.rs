@@ -7,7 +7,7 @@ use bun_core::strings;
 use core::mem::size_of;
 
 use bun_alloc::{AllocError, Arena};
-use bun_collections::{ArrayHashMap, BoundedArray, StringArrayHashMap};
+use bun_collections::{ArrayHashMap, BoundedArray, MapEntry, StringArrayHashMap};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc, StrongOptional};
 use bun_paths::{self as paths, Path};
 use bun_resolver::{DirInfo, Resolver};
@@ -162,14 +162,10 @@ pub(crate) enum TypeMarker {}
 pub(crate) type TypeIndex = bun_core::GenericIndex<u8, TypeMarker>;
 
 impl FrameworkRouter {
-    pub(crate) fn init_empty(
-        root: &[u8],
-        mut types: Box<[Type]>,
-    ) -> Result<FrameworkRouter, AllocError> {
+    pub(crate) fn init_empty(root: &[u8], mut types: Box<[Type]>) -> FrameworkRouter {
         debug_assert!(paths::is_absolute(root));
 
         let mut routes: Vec<Route> = Vec::with_capacity(types.len());
-        // errdefer: Vec drops on error path automatically
 
         for (type_index, ty) in types.iter_mut().enumerate() {
             ty.abs_root = paths::without_trailing_sep(&ty.abs_root).into();
@@ -187,14 +183,14 @@ impl FrameworkRouter {
                 bundle: RouteBundleIndexOptional::None,
             });
         }
-        Ok(FrameworkRouter {
+        FrameworkRouter {
             root: paths::without_trailing_sep(root).into(),
             types,
             routes,
             dynamic_routes: DynamicRouteMap::default(),
             static_routes: StaticRouteMap::default(),
             part_payloads: Vec::new(),
-        })
+        }
     }
 }
 
@@ -276,7 +272,7 @@ impl FrameworkRouter {
                         route_index = current;
                         continue 'outer;
                     }
-                    next = match self.route_ptr(next.unwrap()).next_sibling {
+                    next = match self.route_ptr(current).next_sibling {
                         Some(s) => Some(s),
                         None => break,
                     };
@@ -293,7 +289,7 @@ impl FrameworkRouter {
                     file_page: None,
                     file_layout: None,
                     bundle: RouteBundleIndexOptional::None,
-                })?;
+                });
 
                 if let Some(attach) = next {
                     self.route_ptr_mut(attach).next_sibling = Some(new_route_index);
@@ -314,7 +310,7 @@ impl FrameworkRouter {
                         file_page: None,
                         file_layout: None,
                         bundle: RouteBundleIndexOptional::None,
-                    })?;
+                    });
                     self.route_ptr_mut(new_route_index).first_child = Some(newer_route_index);
                     new_route_index = newer_route_index;
                 }
@@ -341,22 +337,22 @@ impl FrameworkRouter {
             let aliased = match static_len {
                 Some(len) => {
                     // The inner map takes ownership of the key instead of copying it.
-                    let gop = (*self.static_routes).get_or_put(static_route_path(parts, len))?;
-                    if gop.found_existing {
-                        Some(*gop.value_ptr)
-                    } else {
-                        *gop.value_ptr = new_route_index;
-                        None
+                    match (*self.static_routes).entry(static_route_path(parts, len)) {
+                        MapEntry::Occupied(route) => Some(*route.get()),
+                        MapEntry::Vacant(route) => {
+                            route.insert(new_route_index);
+                            None
+                        }
                     }
                 }
                 None => {
                     let pattern = EncodedPattern::init_from_parts(parts);
-                    let gop = self.dynamic_routes.get_or_put(pattern)?;
-                    if gop.found_existing {
-                        Some(*gop.value_ptr)
-                    } else {
-                        *gop.value_ptr = new_route_index;
-                        None
+                    match self.dynamic_routes.entry(pattern) {
+                        MapEntry::Occupied(route) => Some(*route.get()),
+                        MapEntry::Vacant(route) => {
+                            route.insert(new_route_index);
+                            None
+                        }
                     }
                 }
             };
@@ -456,10 +452,10 @@ impl FrameworkRouter {
         &self.types[i.get() as usize]
     }
 
-    fn new_route(&mut self, route_data: Route) -> Result<RouteIndex, AllocError> {
+    fn new_route(&mut self, route_data: Route) -> RouteIndex {
         let i = self.routes.len();
         self.routes.push(route_data);
-        Ok(RouteIndex::init(u32::try_from(i).expect("int cast")))
+        RouteIndex::init(u32::try_from(i).expect("int cast"))
     }
 }
 
@@ -519,7 +515,7 @@ impl FrameworkRouter {
             return Ok(());
         };
         let mut arena_state = Arena::new();
-        self.scan_inner(ty, r, &root_info, &mut arena_state, ctx)
+        self.scan_inner(ty, r, root_info, &mut arena_state, ctx)
     }
 
     fn scan_inner(
@@ -530,7 +526,7 @@ impl FrameworkRouter {
         arena_state: &mut Arena,
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
-        let fs_ref = bun_resolver::fs::FileSystem::get();
+        let fs = bun_resolver::fs::FileSystem::get();
 
         {
             // Note: `entries.data` is backed by `std::collections::HashMap`,
@@ -547,20 +543,20 @@ impl FrameworkRouter {
                 ZigStringHashContext,
             > = Default::default();
             {
-                // Copy under `entries_mutex`: other threads rewrite the cached
+                // Copy under the `entries` lock: other threads rewrite the cached
                 // `DirEntry` map in place under that lock. Dropped before the
                 // walk so the `read_dir_info_ignore_error` recursion can re-lock.
-                let _entries_lock = fs_ref.fs.entries_mutex.lock_guard();
-                if let Some(entries) = dir_info.get_entries_const() {
+                let mut entries_map = fs.fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for (k, &v) in entries.data.iter() {
-                        let _ = zig_order.put(Box::from(&**k), v);
+                        zig_order.put(Box::from(&**k), v);
                     }
                 }
             }
             'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
-                match file.kind(&fs_ref.fs, false) {
+                match file.kind(&fs.fs, false) {
                     bun_resolver::fs::EntryKind::Dir => {
                         let t = &self.types[t_index.get() as usize];
                         if t.ignore_underscores && base.starts_with(b"_") {
@@ -577,7 +573,7 @@ impl FrameworkRouter {
                             .build_abs_path()
                             .and_then(|path| r.read_dir_info_ignore_error(&path));
                         if let Some(child_info) = child_info {
-                            self.scan_inner(t_index, r, &child_info, arena_state, ctx)?;
+                            self.scan_inner(t_index, r, child_info, arena_state, ctx)?;
                         }
                     }
                     bun_resolver::fs::EntryKind::File => {

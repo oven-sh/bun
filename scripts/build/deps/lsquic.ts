@@ -15,6 +15,7 @@ import { depSourceDir } from "../source.ts";
 import { lsxpackDefines } from "./lsqpack.ts";
 
 const LSQUIC_COMMIT = "f52c00172e04f9b889ab9e28d21e5d1805133cfb";
+const LSQUIC_SHA256 = "de0e594c9310646ee778b57d5ec9c887de547621fef7dbe1ff9f8fe448dd6611";
 
 // gQUIC (Google QUIC, pre-IETF) sources are excluded — Bun only negotiates
 // IETF QUIC. The unconditional engine/global references to gQUIC vtables are
@@ -97,6 +98,7 @@ export const lsquic: Dependency = {
     kind: "github-archive",
     repo: "litespeedtech/lsquic",
     commit: LSQUIC_COMMIT,
+    sha256: LSQUIC_SHA256,
   }),
 
   patches: [
@@ -239,9 +241,19 @@ export const lsquic: Dependency = {
     // learned the final size, so it kept the stream and its MAX_STREAMS credit
     // until the connection ended. Applies on top of node-quic-accessors.
     "patches/lsquic/stop-sending-after-fin.patch",
+    // A client connection is LSCONN_NEVER_TICKABLE while it is being created.
+    "patches/lsquic/client-not-tickable-until-created.patch",
+    // HANDSHAKE_DONE calls ignore_init() first, as process_ack() does.
+    "patches/lsquic/handshake-done-ignores-initial-packets.patch",
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
+    // From 4.12.1: the Advisory Tick Time Queue honors LSCONN_NEVER_TICKABLE.
+    "patches/lsquic/advisory-tick-queue-never-tickable.patch",
+    // From 4.13.0: read_data_frames() checks HQFI_FLAG_ERROR in both branches.
+    "patches/lsquic/read-stops-on-filter-error.patch",
+    // ci_destroy() marks the non-critical streams done before it destroys any.
+    "patches/lsquic/streams-done-before-destroy.patch",
   ],
 
   fetchDeps: ["lsqpack", "boringssl"],

@@ -29,6 +29,9 @@ export interface Ran {
    * other commands, whose outputs are edited by hand (vendor/) or shared between build directories.
    */
   wrote?: string | undefined;
+  /** `inputs` and `wrote` as they are once the mtimes have lost their fractions of a second, as in a Docker layer. */
+  inputsTruncated?: string | undefined;
+  wroteTruncated?: string | undefined;
   /** Unix milliseconds: when the build that ran it started. The times below are milliseconds since then. */
   build: number;
   start: number;

@@ -267,6 +267,26 @@ When deploying to production, we recommend the following:
   </Tab>
 </Tabs>
 
+### In a container
+
+On Linux, an executable needs the C library, the C math library and their loader: `libc.so.6`, `libm.so.6` and `ld-linux-x86-64.so.2` (on arm64, `ld-linux-aarch64.so.1`). Any image based on glibc has them, including the distroless ones without a shell.
+
+```dockerfile title="Dockerfile" icon="docker"
+FROM oven/bun:1 AS build
+WORKDIR /app
+COPY . .
+RUN bun install --frozen-lockfile
+RUN bun build --compile --minify ./src/index.ts --outfile /server
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /server /server
+CMD ["/server"]
+```
+
+- `FROM scratch` has no C library. The container ends with `exec /server: no such file or directory`, which is about the loader and not about your file.
+- Alpine Linux uses musl. Build with `--target=bun-linux-x64-musl` or `--target=bun-linux-arm64-musl`.
+- The file system of the container can be read-only. An [N-API addon](#embed-n-api-addons) is written to the folder for temporary files before it's loaded, or loaded from memory if that folder can't be written. If the folder is mounted `noexec`, set `BUN_TMPDIR` to another one.
+
 ### Bytecode compilation
 
 To improve startup time, enable bytecode compilation:
@@ -469,6 +489,10 @@ Standalone executables can automatically load configuration files from the direc
 
 - **`tsconfig.json`** and **`package.json`** loading is **disabled** — these are typically only needed at development time, and the bundler already uses them when compiling
 - **`.env`** and **`bunfig.toml`** loading is **enabled** — these often contain runtime configuration that may vary per deployment
+
+The executable doesn't set `NODE_ENV`. Set it to `production` when you run it, for `.env.production` and for packages it loads from disk.
+
+[`--aot`](/compiler/compatibility#config-files), the default of `bun compile`, disables `.env` and `bunfig.toml` too.
 
 <Note>
   In a future version of Bun, `.env` and `bunfig.toml` may also be disabled by default for more deterministic behavior.
@@ -917,6 +941,8 @@ bun build --compile ./index.ts --outfile mycli
 
 In the compiled executable, the embedded database is read-write. Because the database is stored in memory, all changes are lost when the executable exits.
 
+If the database is in WAL mode, the embedded copy includes the commits that are still in its `-wal` file. An import with `type: "file"` embeds the database file exactly as it is on disk, except with `--aot`, which adds those commits to every database that it embeds.
+
 ### Embed N-API Addons
 
 You can embed `.node` files into executables.
@@ -929,7 +955,7 @@ console.log(addon.hello());
 
 If you're using `@mapbox/node-pre-gyp` or similar tools, require the `.node` file directly, or it won't bundle correctly.
 
-Some addons load a shared library that ships beside them, like `sharp` and `libvips`. With `--aot`, embed the folder that holds both:
+Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if the package names it, with `require.resolve()` or an import, as newer versions of `sharp` do. If an addon doesn't find its library, embed the folder that holds both:
 
 ```bash terminal icon="terminal"
 bun build --compile --aot ./index.ts --asset node_modules/@img --outfile mycli
@@ -984,7 +1010,7 @@ Bun puts each asset at the root of the executable, which is `import.meta.dir` in
 
 With `--aot`, an asset from outside the working directory is also at the root under its own name: `--asset ../../shared/data.txt` is at `/$bunfs/root/data.txt`. See [Files above the root](/compiler/compatibility#files-above-the-root) for the limits on `..` paths.
 
-`__dirname` and `__filename` are the paths your source file had on the build machine, so using them puts those paths in the executable. With `--aot`, Bun falls back to embedded files when such a path isn't on disk, so `path.join(__dirname, "public")` finds the files from `--asset ./public`.
+`__dirname` and `__filename` are the paths your source file had on the build machine, so using them puts those paths in the executable. With `--obfuscate`, they're the same as `import.meta.dirname` and `import.meta.filename`. With `--aot`, Bun falls back to embedded files when such a path isn't on disk, so `path.join(__dirname, "public")` finds the files from `--asset ./public`.
 
 You can also embed individual files with the `with { type: "file" }` import attribute, or by adding them as extra entry points. Entry points work for files that use the `file` loader (images, fonts and so on), and for `.wasm` and `.node` files. With `--aot`, Bun parses text files with an unknown extension, like `.svg` or `.csv`, as code, so use `--asset` for those.
 
@@ -1106,7 +1132,7 @@ To trim down the size of the executable, enable minification:
       compile: {
         outfile: "./myapp",
       },
-      minify: true, // Enable all minification
+      minify: true, // Minify whitespace, syntax and identifiers
     });
 
     // Or granular control:
@@ -1354,17 +1380,18 @@ interface CompileBuildOptions {
   executablePath?: string; // Bun executable to use instead of downloading one for target
   autoloadTsconfig?: boolean; // Load tsconfig.json (default: false)
   autoloadPackageJson?: boolean; // Load package.json (default: false)
-  autoloadDotenv?: boolean; // Load .env files (default: true)
-  autoloadBunfig?: boolean; // Load bunfig.toml (default: true, or false with trim)
+  autoloadDotenv?: boolean; // Load .env files (default: true, or false with aot)
+  autoloadBunfig?: boolean; // Load bunfig.toml (default: true, or false with aot or trim)
   bytecodeOrder?: string | string[] | false | null; // Order file(s) to lay the bytecode out by (requires bytecode: true)
   jitPolicy?: number; // JIT tier-up threshold scale at startup (default: 1 = normal)
   aot?: boolean; // Compile the program to machine code ahead of time (default: false)
-  aotExplain?: AotReport | AotReport[]; // With aot: reports to add to BuildOutput.logs, such as "guards"
+  explain?: AotReport | AotReport[]; // With aot: reports to add to BuildOutput.logs, such as "guards"
   functionSource?: boolean; // With aot: embed function source code for fn.toString() (default: true)
+  runtime?: boolean; // With aot: include the Bun runtime. false writes a file for bun --aot-program-file (default: true)
   obfuscate?: boolean; // With aot: strip function names and source locations, and write them to <outfile>.map (default: false)
-  allowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
+  aotAllowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
   inspector?: boolean; // With aot: let a debugger attach to the executable (default: false)
-  aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "ignore-told-ranges" (default: none)
+  aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "bounds-checks" (default: none)
   aotOrder?: string | string[]; // With aot: order file(s) to lay the executable out by, most important first
   aotRecordOrder?: boolean; // With aot: build an executable that writes an order file when it runs (default: false)
   trim?: boolean | TrimOptions; // Remove the Bun and Node.js APIs your code never calls (default: false)

@@ -10,7 +10,7 @@ mod writer;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{Loader, Loc};
-use bun_js_parser::Define;
+use bun_js_parser::defines::{Define, DefineExpr};
 use bun_react_compiler::diagnostics::CompilerError;
 use bun_react_compiler::environment::is_hook_name;
 use bun_react_compiler::{AddedImport, CompiledFunction, Observer};
@@ -19,7 +19,7 @@ use bun_sema::hir::{self, ExprKind, FileBuilder, FnBody, FnId};
 use bun_sema::resolve::{EarlyTransformRequest, JsxSettings, TreeChange};
 use bun_sema::session::Arena;
 use bun_sema_driver::host::to_native;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub(crate) use self::module_items::POSITION;
 use self::names_bound_again::find_name_bound_elsewhere;
@@ -149,6 +149,7 @@ impl<'a> ReactCompiler<'a> {
         };
         let file = ComponentFile {
             module,
+            resolve_dir: None,
             contents: &tree.text,
             loader,
             mode: self.mode,
@@ -194,11 +195,8 @@ impl<'a> ReactCompiler<'a> {
 }
 
 fn writes_hook_name(define: &Define) -> bool {
-    let of_names = define.identifiers.values();
-    let of_paths = define.dots.values().flatten().map(|it| &it.data);
-    of_names.chain(of_paths).any(|it| {
-        let written = it.original_name.as_deref().unwrap_or_default();
-        (0..written.len()).any(|start| is_hook_name(&written[start..]))
+    define.iter().any(|(_, data)| {
+        matches!(&data.expr, Some(DefineExpr::Parts(parts)) if parts.iter().any(|it| is_hook_name(it)))
     })
 }
 

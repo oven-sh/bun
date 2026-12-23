@@ -16,6 +16,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
@@ -1366,6 +1367,138 @@ describe("Bun.file in serve routes", () => {
   });
 });
 
+// A Bun.file() stream opens its file on first use. When the open fails, the stream is left errored.
+// These cases pin what a handler sees after that, for each way it can react.
+describe("a handler that consumes a Bun.file() stream that fails to open", () => {
+  const missing = () => Bun.file(join(import.meta.dir, "does-not-exist.txt")).stream();
+  const notFound = () => new Response("not found", { status: 404 });
+
+  // Two requests: the second shows that the server is still up. error() answers 500.
+  async function ask(handler: () => Response | Promise<Response>) {
+    const errors: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      development: false,
+      fetch: handler,
+      error(error: NodeJS.ErrnoException) {
+        errors.push(String(error.code));
+        return new Response("error()", { status: 500 });
+      },
+    });
+    const statuses = [(await fetch(server.url)).status, (await fetch(server.url)).status];
+    return { statuses, errors };
+  }
+
+  // The throw already gave the handler the open error, so cancel() on the errored stream fulfills, as on every release.
+  it("cancel() in the handler's catch fulfills: the handler answers with or without an await", async () => {
+    const dropped = await ask(() => {
+      const stream = missing();
+      try {
+        return new Response(stream.pipeThrough(new TransformStream()));
+      } catch {
+        stream.cancel();
+        return notFound();
+      }
+    });
+    const awaited = await ask(async () => {
+      const stream = missing();
+      try {
+        return new Response(stream.pipeThrough(new TransformStream()));
+      } catch {
+        await stream.cancel();
+        return notFound();
+      }
+    });
+    expect({ dropped, awaited }).toEqual({
+      dropped: { statuses: [404, 404], errors: [] },
+      awaited: { statuses: [404, 404], errors: [] },
+    });
+  });
+
+  // A whole-body reader returns a promise. The open error is its rejection, so a try/catch around the call does not see it.
+  it.each(["bytes", "text"] as const)(
+    "stream.%s() rejects: .catch() answers, a try/catch around the call does not",
+    async method => {
+      const chained = await ask(() =>
+        missing()
+          [method]()
+          .then(body => new Response(body))
+          .catch(notFound),
+      );
+      const wrapped = await ask(() => {
+        try {
+          return missing()
+            [method]()
+            .then(body => new Response(body));
+        } catch {
+          return notFound();
+        }
+      });
+      expect({ chained, wrapped }).toEqual({
+        chained: { statuses: [404, 404], errors: [] },
+        wrapped: { statuses: [500, 500], errors: ["ENOENT", "ENOENT"] },
+      });
+    },
+  );
+
+  // pipeTo() aborts its destination with the open error. A fallback that writes to the same destination needs preventAbort.
+  async function pipeWithFallback(options?: StreamPipeOptions) {
+    using server = Bun.serve({
+      port: 0,
+      development: false,
+      fetch() {
+        const { readable, writable } = new TransformStream();
+        missing()
+          .pipeTo(writable, options)
+          .catch(async () => {
+            const writer = writable.getWriter();
+            await writer.write(new TextEncoder().encode("fallback"));
+            await writer.close();
+          })
+          .catch(() => {});
+        return new Response(readable);
+      },
+    });
+    // Awaited here: the server must stay up until the response has ended.
+    return await fetch(server.url)
+      .then(response => response.text())
+      .catch(() => "no response");
+  }
+
+  it("pipeTo() into the writable side of the body aborts the response unless preventAbort", async () => {
+    expect({
+      default: await pipeWithFallback(),
+      preventAbort: await pipeWithFallback({ preventAbort: true }),
+    }).toEqual({ default: "no response", preventAbort: "fallback" });
+  });
+
+  // node:http has no error(): nothing answers for a rejection that the handler does not catch. The reader's rejection reaches the handler's own arm.
+  it("node:http: the rejection of stream.bytes() reaches the handler", async () => {
+    const server = createServer((_request, response) => {
+      try {
+        missing()
+          .bytes()
+          .then(
+            bytes => response.end(bytes),
+            () => response.writeHead(404).end("not found"),
+          );
+      } catch {
+        response.writeHead(500).end("threw at the call");
+      }
+    });
+    const { promise: listening, resolve } = Promise.withResolvers<void>();
+    server.listen(0, "127.0.0.1", resolve);
+    await listening;
+    try {
+      const address = server.address() as { port: number };
+      const response = await fetch(`http://127.0.0.1:${address.port}/`);
+      expect({ status: response.status, body: await response.text() }).toEqual({ status: 404, body: "not found" });
+    } finally {
+      server.close();
+    }
+  });
+});
+
 // What If-Range is for: the client has part of a file, and the file changes on
 // disk before the client asks for the rest. A 206 here would splice the old
 // first half onto the new second half.
@@ -1398,6 +1531,36 @@ test.concurrent("a download resumed with If-Range after the file changed gets th
     contentRange: resumed.headers.get("content-range"),
     body: await resumed.text(),
   }).toEqual({ status: 200, contentRange: null, body: Buffer.alloc(400, "B").toString() });
+});
+
+test.concurrent.each([
+  ["grew", "0123456789ABCDEF"],
+  ["shrank", "01234"],
+])("a file that %s after its size was asked for is served as it is now", async (_, now) => {
+  using dir = tempDir("serve-file-changed", { "file.txt": "0123456789" });
+  const path = join(String(dir), "file.txt");
+  const file = Bun.file(path);
+  expect(file.size).toBe(10);
+  await using server = Bun.serve({
+    port: 0,
+    routes: { "/route": new Response(file) },
+    fetch: () => new Response(file),
+  });
+  writeFileSync(path, now);
+
+  const length = String(now.length);
+  for (const pathname of ["/route", "/handler"]) {
+    const url = new URL(pathname, server.url);
+    const ask = async (init: RequestInit) => {
+      const response = await fetch(url, init);
+      const { status, headers } = response;
+      return [status, headers.get("content-length"), headers.get("content-range"), await response.text()];
+    };
+    expect(await ask({})).toEqual([200, length, null, now]);
+    expect(await ask({ method: "HEAD" })).toEqual([200, length, null, ""]);
+    const range = { headers: { Range: "bytes=1-3" } };
+    expect(await ask(range)).toEqual([206, "3", `bytes 1-3/${length}`, "123"]);
+  }
 });
 
 // A body write that returns backpressure must pause the reader until the

@@ -508,9 +508,33 @@ function bridge(roots, units, open) {
   let misses = 0;
   /** A closed program only collects early once a trace has freed much. */
   let isEager = !!open;
+  /** The least size of both heaps since the last trace, and the fewest wrappers. Each cycle has one. */
+  let [tracedSize, tracedWrappers] = [Infinity, Infinity];
+  /** What the engine had after the last full collection of the static heap. Only that finds the handles that have died old. */
+  let settledBytes = 0;
+  /** A trace goes through the whole static heap. Without a sign of cycles, it waits until they could have doubled the heaps. */
+  function doesWithoutTrace() {
+    if (tracedSize === Infinity && request(Op.SWEEP) < 1024) return false;
+    let visited = collect(true);
+    const pages = request(Op.SWEEP);
+    if (pages >= 1024 && visited > 2 * settledBytes + 2048 * pages) {
+      const before = weight();
+      (request(Op.SWEEP, true), request(Op.SWEEP));
+      settledBytes = visited = 2 * weight() < before ? collect(true) : visited;
+    } else if (visited < settledBytes) settledBytes = visited;
+    const [size, wrappers] = [binding.sizeOfBoth(), binding.wrapperCount()];
+    if (size < tracedSize) tracedSize = size;
+    if (size > 2 ** 31) return false;
+    if (wrappers <= tracedWrappers) tracedWrappers = wrappers;
+    else if (size > 2 * tracedSize || size > tracedSize + 2 ** 29) return false;
+    fullLimit = (lastingWeight = weight()) + ALLOWANCE + visited / 2;
+    return true;
+  }
   /** This also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
   function collectBoth(atOnce, keepsKeys = false) {
-    const [edges, linked] = [new WeakMap(), []];
+    const isOnSuspicion = !isEager && fullLimit > 0;
+    if (isOnSuspicion && doesWithoutTrace()) return;
+    const [edges, linked, untraced] = [new WeakMap(), [], weight()];
     if (open) binding.anchorTied();
     // A copy, since the original has a weight.
     const words = new Int32Array(request(Op.TRACE) ?? binding.takeTrace());
@@ -522,7 +546,9 @@ function bridge(roots, units, open) {
     const loose = endTrace(words);
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     const before = weight();
-    request(Op.SWEEP, atOnce);
+    if (isOnSuspicion) request(Op.SWEEP);
+    if (!isOnSuspicion || weight() < untraced) request(Op.SWEEP, atOnce);
+    ((tracedSize = binding.sizeOfBoth()), (tracedWrappers = binding.wrapperCount()));
     isEager ||= linked.length > 0 && before - weight() > EARLY_ALLOWANCE;
     fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / (hasLightCycles ? 4 : 2);
     // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
@@ -587,7 +613,7 @@ function bridge(roots, units, open) {
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
     beforeCollection();
     // See relieve_both in static_tier/pressure.h.
-    if (sizeOfHeaps === undefined) return (request(Op.SWEEP), collectBoth(true));
+    if (sizeOfHeaps === undefined) return (request(Op.SWEEP), (fullLimit = 0), collectBoth(true));
     // The heap of the engine may be held by a few light cycles.
     if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle(sizeOfHeaps)) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));

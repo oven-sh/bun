@@ -1513,6 +1513,9 @@ BINDING(pinBuffer) {
   return ARGUMENT(1).isTrue() ? buffer->pin() : buffer->unpin(), JSC::jsUndefined();
 }
 BINDING(weight) { return JSC::jsNumber(BRIDGE.weight); }
+BINDING(wrapperCount) { return JSC::jsNumber(BRIDGE.wrappers.size()); }
+// Of both heaps.
+BINDING(sizeOfBoth) { return JSC::jsNumber(realm->vm().heap.sizeAfterLastFullCollection() + state.used_pages * PAGE); }
 // The next collection may take the wrapper of this id although it is anchored. Returns whether it is.
 BINDING(loosen) {
   u64 key = table_key(ARGUMENT(0).asNumber());

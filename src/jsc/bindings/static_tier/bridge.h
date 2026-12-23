@@ -1724,7 +1724,7 @@ static i64 host_collected(void) {
 }
 // A form may have got files since it arrived. A loop over a long one causes many sweeps, so only its end counts, and only now and then.
 static void measure_again(JSObject* o, u64 id) {
-  if (is_crumb(id) || o->type() <= JSC::LastJSCObjectType || (BRIDGE.sizes[id] > 4 << 20 && collections % 17)) return;
+  if (is_crumb(id) || o->type() <= JSC::LastJSCObjectType || (BRIDGE.form_entries > 4096 && BRIDGE.sizes[id] > 4 << 20 && collections % 17)) return;
   u32 size = std::clamp<u64>(Bun__StaticWeb__contentSize(JSValue::encode(o), 4096), BRIDGE.sizes[id], UINT32_MAX);
   BRIDGE.weight -= host_weight(id);
   BRIDGE.held_bytes += size - std::exchange(BRIDGE.sizes[id], size);

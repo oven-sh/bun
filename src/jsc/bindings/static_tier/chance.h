@@ -12,10 +12,10 @@ static void forbid_stores(u64 from, u64 to) {
 }
 INLINE u64 forbidden_of_gap(void) { return (state.gap - state.head_start) & -(u64)getpagesize(); }
 // See src/relocated.lds. In Bun itself, ld.so is not done with these until each function has been called.
-extern "C" char bun_relocated_begin[], bun_relocated_end[];
+extern "C" char bun_relocated_begin[], bun_relocated_end[], *bun_plt_got[];
 INLINE void protect_relocated(void) {
-  for (auto* entry = _DYNAMIC; entry->d_tag; entry++)
-    if (entry->d_tag == DT_FLAGS && entry->d_un.d_val & DF_BIND_NOW) mprotect(bun_relocated_begin, bun_relocated_end - bun_relocated_begin, PROT_READ);
+  // That is where ld.so leaves its resolver. The flag would not do, since patchelf moves the tags away from _DYNAMIC.
+  if (!bun_plt_got[2]) mprotect(bun_relocated_begin, bun_relocated_end - bun_relocated_begin, PROT_READ);
 }
 RARE void map_first_of_heap(void) {
   u64 from = HEAP + program.heap_size, to = std::min((from + state.gap + 3 * HUGE_PAGE - 1) & -HUGE_PAGE, HEAP_END + SEGMENT);

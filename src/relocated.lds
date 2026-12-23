@@ -7,6 +7,7 @@ SECTIONS {
   .dynamic : { }
   .got : { }
   .got.plt : {
+    HIDDEN(bun_plt_got = .);
     *(.got.plt)
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     HIDDEN(bun_relocated_end = .);

@@ -214,7 +214,7 @@ async function opendir(dir: string, options?) {
 let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
 if (USES_THREADS) fileHandleRegistry = new FinalizationRegistry(onFileHandleCollected);
 
-// close(), [kRef]() and [kUnref]() of a FileHandle that threads may share.
+// close(), [kRef](), [kUnref](), [kCloseSync]() and [kTransfer]() of a FileHandle that threads may share.
 const kClosedBy = USES_THREADS ? Symbol("kClosedBy") : undefined!;
 function closeSharedHandle(handle: any): Promise<void> | undefined {
   const { lock, unlock } = require("internal/threads");
@@ -255,6 +255,8 @@ function refSharedHandle(handle: any, syscall: string | undefined): void {
   // The caller may have read the descriptor before that.
   const closedBy = handle[kClosedBy];
   if (closedBy === undefined || closedBy === ofThread(newCloser)) return;
+  // [kCloseSync]() leaves this null. A stream can still be made after it, as without threads.
+  if (handle[kClosePromise] === null && (syscall === "createReadStream" || syscall === "createWriteStream")) return;
   if (syscall === undefined) throw $ERR_INVALID_STATE("The FileHandle is closed");
   throwEBADFIfNecessary(syscall, -1);
 }
@@ -267,11 +269,49 @@ function unrefSharedHandle(handle: any, close: (fd: number) => Promise<void>): v
     if (--handle[kRefs] !== 0 || handle[kClosedBy] !== undefined) return;
     fd = handle[kFd];
     handle[kFd] = -1;
-    Object.$defineProperty(handle, kClosedBy, { __proto__: null, value: ofThread(newCloser) } as PropertyDescriptor);
+    handle[kClosedBy] = ofThread(newCloser);
   } finally {
     unlock(handle);
   }
   (fd !== -1 ? close(fd) : Promise.$resolve()).$then(handle[kCloseResolve], handle[kCloseReject]);
+}
+
+function closeSharedHandleSync(handle: any): void {
+  const { lock, unlock, ofThread } = require("internal/threads");
+  let fd: number, isClosing: boolean;
+  lock(handle);
+  try {
+    fd = handle[kFd];
+    if (fd === -1) return;
+    isClosing = !!handle[kClosePromise];
+    if (!isClosing) {
+      handle[kFd] = -1;
+      handle[kClosedBy] = ofThread(newCloser);
+    }
+  } finally {
+    unlock(handle);
+  }
+  if (isClosing) throw $ERR_INVALID_STATE("The FileHandle is closing");
+  fileHandleRegistry!.unregister(handle);
+  require("node:fs").closeSync(fd);
+  handle.emit("close");
+}
+
+// Sets no kClosedBy: a transfer can be rolled back, and the callers of [kRef]() do not undo their work if it throws.
+function transferSharedHandle(handle: any) {
+  const { lock, unlock } = require("internal/threads");
+  let fd: number, isInUse: boolean;
+  lock(handle);
+  try {
+    fd = handle[kFd];
+    isInUse = !!handle[kClosePromise] || handle[kRefs] > 1;
+    if (!isInUse) handle[kFd] = -1;
+  } finally {
+    unlock(handle);
+  }
+  if (isInUse) throw new DOMException("Cannot transfer FileHandle while in use", "DataCloneError");
+  fileHandleRegistry!.unregister(handle);
+  return { data: { fd, flag: handle[kFlag] }, deserializeInfo: "internal/fs/promises:FileHandle" };
 }
 
 function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
@@ -568,6 +608,12 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       this[kRefs] = 1;
       this[kClosePromise] = null;
       this[kFlag] = flag;
+      if (USES_THREADS)
+        Object.$defineProperty(this, kClosedBy, {
+          __proto__: null,
+          writable: true,
+          configurable: true,
+        } as PropertyDescriptor);
       if (this[kFd] !== -1) {
         (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(this, { fd, path }, this);
       }
@@ -1656,6 +1702,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     // Synchronously close the FileHandle (used by pullSync/writer autoClose).
     [kCloseSync]() {
+      if (USES_THREADS) return closeSharedHandleSync(this);
       if (this[kFd] === -1) return;
       if (this[kClosePromise]) {
         throw $ERR_INVALID_STATE("The FileHandle is closing");
@@ -1668,6 +1715,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     [kTransfer]() {
+      if (USES_THREADS) return transferSharedHandle(this);
       if (this[kClosePromise] || this[kRefs] > 1) {
         throw new DOMException("Cannot transfer FileHandle while in use", "DataCloneError");
       }

@@ -51,6 +51,9 @@ function leaveBehindSlowSink(open) {
   }).asyncJoin();
 }
 
+const keyOfHandle = (handle, name) =>
+  Object.getOwnPropertySymbols(Object.getPrototypeOf(handle)).find(key => key.description === name);
+
 function refusesOtherThreads(...calls) {
   new Thread(() => {
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
@@ -1703,6 +1706,8 @@ const cases = {
 
   async "threads share a FileHandle"() {
     const handle = await require("node:fs/promises").open("shared.txt", "w+");
+    // This throws if threads add a property that is not configurable.
+    assert.deepStrictEqual(Object.keys(new Proxy(handle, { ownKeys: () => [] })), []);
     let closes = 0;
     handle.on("close", () => closes++);
     await race(id => Promise.all(Array.from({ length: 500 }, (_, i) => handle.write(String(id), i * 4 + id))));
@@ -1760,23 +1765,103 @@ const cases = {
         return describe("throws", error);
       }
     }
-    const [racing, later] = [{}, {}];
-    for (const [name, call] of Object.entries(calls)) {
-      const handle = await require("node:fs/promises").open("closed.txt", "w+");
-      const kRef = Object.getOwnPropertySymbols(Object.getPrototypeOf(handle)).find(key => key.description === "kRef");
-      // Closes it after the method has found it open.
-      handle[kRef] = (...args) => {
-        delete handle[kRef];
-        new Thread(() => handle.close()).join();
-        handle[kRef](...args);
-      };
-      racing[name] = await failureOf(call, handle);
-      later[name] = await failureOf(call, handle);
-      assert.strictEqual(handle.fd, -1);
-      // This needs the handle's lock.
-      await new Thread(() => handle.close()).asyncJoin();
+    const closers = {
+      close: handle => handle.close(),
+      closeSync: handle => handle[keyOfHandle(handle, "kCloseSync")](),
+    };
+    for (const [how, close] of Object.entries(closers)) {
+      const [racing, later] = [{ how }, { how }];
+      for (const [name, call] of Object.entries(calls)) {
+        // These return a stream where a later call throws EBADF.
+        if (how === "closeSync" && name.startsWith("create")) continue;
+        const handle = await require("node:fs/promises").open("closed.txt", "w+");
+        const kRef = keyOfHandle(handle, "kRef");
+        // Closes it after the method has found it open.
+        handle[kRef] = (...args) => {
+          delete handle[kRef];
+          new Thread(close, handle).join();
+          handle[kRef](...args);
+        };
+        racing[name] = await failureOf(call, handle);
+        later[name] = await failureOf(call, handle);
+        assert.strictEqual(handle.fd, -1);
+        // This needs the handle's lock.
+        await new Thread(() => handle.close()).asyncJoin();
+      }
+      assert.deepStrictEqual(racing, later);
     }
-    assert.deepStrictEqual(racing, later);
+  },
+
+  async "a FileHandle write does not reach the file that has reused an auto-closed descriptor"() {
+    const fs = require("node:fs");
+    for (const close of [
+      handle => handle.writer({ autoClose: true }).endSync(),
+      handle => handle.writer({ autoClose: true }).fail(),
+      handle => Array.from(handle.pullSync({ autoClose: true })),
+    ]) {
+      const handle = await fs.promises.open("closed.txt", "w+");
+      let other;
+      const options = {
+        get offset() {
+          other = new Thread(() => (close(handle), fs.openSync("other.txt", "w"))).join();
+          return 0;
+        },
+      };
+      // The kernel's EBADF, if the number is not reused, has another name.
+      await assert.rejects(handle.write(Buffer.from("text"), options), { name: "SystemError", code: "EBADF" });
+      await new Promise(resolve => fs.createReadStream(null, { fd: handle }).on("close", resolve).destroy());
+      await new Promise(resolve => fs.createWriteStream(null, { fd: handle }).on("close", resolve).end());
+      await race(() => handle.close());
+      assert.strictEqual(fs.fstatSync(other).size, 0);
+      fs.closeSync(other);
+    }
+  },
+
+  async "a FileHandle that is in use is not transferred, and one that is closing is not auto-closed"() {
+    const handle = await require("node:fs/promises").open("closed.txt", "w");
+    const writer = handle.writer({ autoClose: true });
+    const refuses = (use, error) => new Thread(() => assert.throws(use, error)).join();
+    const transfer = () => handle[keyOfHandle(handle, "kTransfer")]();
+    const written = handle.write("text");
+    refuses(transfer, { name: "DataCloneError" });
+    const closed = handle.close();
+    refuses(transfer, { name: "DataCloneError" });
+    refuses(() => writer.endSync(), /is closing/);
+    assert.strictEqual((await written).bytesWritten, 4);
+    await closed;
+  },
+
+  async "one of the threads that close or transfer a FileHandle gets its descriptor"() {
+    const fs = require("node:fs");
+    for (let round = 0; round < 6; round++) {
+      const handles = await Promise.all(Array.from({ length: 100 }, () => fs.promises.open("closed.txt", "a")));
+      const counts = new Int32Array(handles.length);
+      handles.forEach((handle, i) => handle.on("close", () => Atomics.add(counts, i, 1)));
+      const [kCloseSync, kTransfer] = ["kCloseSync", "kTransfer"].map(name => keyOfHandle(handles[0], name));
+      const closers = [
+        handle => handle[kCloseSync](),
+        (handle, i) => {
+          const { fd } = handle[kTransfer]().data;
+          if (fd !== -1) (Atomics.add(counts, i, 1), fs.closeSync(fd));
+        },
+        handle => handle.close(),
+      ];
+      const arrived = new Int32Array(handles.length);
+      await race(id =>
+        Promise.all(
+          handles.map((handle, i) => {
+            Atomics.add(arrived, i, 1);
+            for (let spins = 0; spins < 2000 && Atomics.load(arrived, i) < 4; spins++);
+            try {
+              return closers[(i + (id >> 1) * round) % 3](handle, i);
+            } catch (error) {
+              assert.match(error.message, /is closing|while in use/);
+            }
+          }),
+        ),
+      );
+      assert.deepStrictEqual([...new Set(counts)], [1]);
+    }
   },
 
   async "close() of a FileHandle goes ahead while its caller is blocked"() {

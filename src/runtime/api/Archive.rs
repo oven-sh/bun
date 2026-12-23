@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
-    JsThread, Strong,
+    JsThread, MAX_SAFE_INTEGER, Strong,
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
@@ -436,11 +436,13 @@ impl Drop for Password {
     }
 }
 
-/// What a zip archive does not tell.
+/// What an archive does not tell. Only a zip archive has a password or an encoding.
 #[derive(Clone, Default)]
 struct Reading {
     password: Option<SharedBytes>,
     encoding: Option<NameEncoding>,
+    /// `maxExtractedSize`
+    max_contents: Option<u64>,
 }
 
 impl Reading {
@@ -468,11 +470,22 @@ impl Reading {
                 (global.err(code, format_args!("Unsupported encoding label {label}"))).throw()
             })?);
         }
+        if let Some(max) = get("maxExtractedSize")? {
+            let bytes = max
+                .get_number()
+                .filter(|it| (0.0..=MAX_SAFE_INTEGER as f64).contains(it));
+            let Some(bytes) = bytes.filter(|it| it.fract() == 0.0) else {
+                return Err(refuse(
+                    "maxExtractedSize option must be an integer from 0 to Number.MAX_SAFE_INTEGER",
+                ));
+            };
+            reading.max_contents = Some(bytes as u64);
+        }
         Ok(reading)
     }
 
-    /// The name of an option that is set
-    fn any(&self) -> Option<&'static str> {
+    /// The name of an option that is set and that only a zip archive has
+    fn for_zip(&self) -> Option<&'static str> {
         let all = [
             ("password", self.password.is_some()),
             ("encoding", self.encoding.is_some()),
@@ -480,13 +493,24 @@ impl Reading {
         all.into_iter().find(|it| it.1).map(|it| it.0)
     }
 
+    /// The name of an option that is set, and the kind of archive that has it
+    fn any(&self) -> Option<(&'static str, &'static str)> {
+        let for_zip = self.for_zip().map(|name| (name, "zip archive"));
+        for_zip.or_else(|| (self.max_contents).map(|_| ("maxExtractedSize", "archive")))
+    }
+
     fn refuse(&self, global: &JSGlobalObject) -> JsResult<()> {
         match self.any() {
-            Some(name) => Err(global.throw_invalid_arguments(format_args!(
-                "Archive: {name} option is only for reading an existing zip archive"
+            Some((name, kind)) => Err(global.throw_invalid_arguments(format_args!(
+                "Archive: {name} option is only for reading an existing {kind}"
             ))),
             None => Ok(()),
         }
+    }
+
+    /// For a tarball
+    fn budget(&self) -> Option<extract::Budget> {
+        self.max_contents.map(extract::Budget::new)
     }
 
     fn with_options<T>(self, run: impl FnOnce(zip::ReadOptions<'_>) -> T) -> T {
@@ -495,6 +519,7 @@ impl Reading {
         run(zip::ReadOptions {
             password: self.password,
             encoding: decode.as_ref().map(|it| it as _),
+            max_contents: self.max_contents,
         })
     }
 }
@@ -543,7 +568,7 @@ impl Options {
         });
         let level = options.get_truthy(global, "level")?;
         let reading = Reading::from_js(global, options)?;
-        if format == Some(Format::Tar) || compress.is_some() {
+        if (format == Some(Format::Tar) || compress.is_some()) && reading.for_zip().is_some() {
             reading.refuse(global)?;
         }
         Ok(Self {
@@ -1361,7 +1386,7 @@ impl Opened {
 
     fn format(&self, reading: &Reading) -> Fallible<Format> {
         let format = (self.known.format()).map_or_else(|| detect(self.input.view()), Ok)?;
-        match (format, reading.any()) {
+        match (format, reading.for_zip()) {
             (Format::Tar, Some(option)) => Err(Failure::OptionForZip(option)),
             _ => Ok(format),
         }
@@ -1415,7 +1440,8 @@ impl Opened {
         let extracted = with_filter(globs, |filter| match self.format(&reading)? {
             Format::Tar => {
                 let mut buffer = Vec::new();
-                extract::tarball(self.all(&mut buffer)?, path, filter, restores_times)
+                let data = self.all(&mut buffer)?;
+                extract::tarball(data, path, filter, restores_times, reading.budget())
             }
             Format::Zip => {
                 // The first look takes milliseconds.
@@ -1439,7 +1465,7 @@ impl Opened {
     #[inline(never)]
     fn files(self, globs: Option<&[GlobPattern]>, reading: Reading) -> Fallible<Vec<FileEntry>> {
         if self.format(&reading)? == Format::Tar {
-            return read_files_of_tar(self.all(&mut Vec::new())?, globs);
+            return read_files_of_tar(self.all(&mut Vec::new())?, globs, reading.budget());
         }
         let files = with_filter(globs, |filter| {
             reading.with_options(|options| zip::read_files(self.input, filter, options))
@@ -1466,7 +1492,11 @@ fn with_filter<T>(
     }
 }
 
-fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
+fn read_files_of_tar(
+    data: &[u8],
+    globs: Option<&[GlobPattern]>,
+    mut budget: Option<extract::Budget>,
+) -> Fallible<Vec<FileEntry>> {
     let mut reader = bun_archive::open_memory(data, tar::Dialect::General)?;
     let mut entries = Vec::new();
     while let Some(entry) = reader.next_entry()? {
@@ -1490,6 +1520,9 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();
+        if let Some(budget) = &mut budget {
+            budget.spend(size as u64)?;
+        }
         reader.read_data(size, &mut data)?;
         entries.push(FileEntry {
             path,
@@ -2153,6 +2186,9 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
         Failure::Alloc(_) => return global.create_out_of_memory_error(),
         Failure::OptionForZip(_) => {
             return (global.err(ErrorCode::INVALID_ARG_VALUE, format_args!("{error}"))).to_js();
+        }
+        Failure::ContentsTooLarge(_) | Failure::LongerThanHeader(..) => {
+            return (global.err(ErrorCode::ARCHIVE_TOO_LARGE, format_args!("{error}"))).to_js();
         }
         error => return global.create_error_instance(format_args!("{error}")),
     };

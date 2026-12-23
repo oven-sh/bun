@@ -210,6 +210,84 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
     });
   });
 
+  describe("with maxExtractedSize, a file is not read further than its header says", () => {
+    const beyond = (name: string, size = zeros.length) => ({
+      code: "ERR_ARCHIVE_TOO_LARGE",
+      message: `entry "${name}" inflates beyond its declared size of ${size} bytes, and maxExtractedSize allows no more than that`,
+    });
+
+    // The file is 4 GiB longer than the 16 MiB that its header has room for. No file can get longer than 64 MiB here.
+    test.skipIf(!isPosix)("which is all that is written", async () => {
+      using dir = tempDir("zip-wrapped", {
+        "in.zip": build([{ name: "a", method: 8, size: zeros.length, crc32: sum, compressed }]),
+      });
+      const script = `
+        const archive = new Bun.Archive(Bun.file("in.zip"), { maxExtractedSize: ${zeros.length + wrap} });
+        console.log(await archive.extract("out").catch(error => error.code + ": " + error.message));`;
+      // Blocks of 512 bytes. The sh of macOS counts blocks of 1024. SIGXFSZ must not end the child.
+      const limited = `trap '' XFSZ; ulimit -f ${(4 * zeros.length) / (isMacOS ? 1024 : 512)} && exec "$@"`;
+      const { code, message } = beyond("a");
+      expect(await run(["sh", "-c", limited, "sh", bunExe(), "-e", script], String(dir))).toEqual({
+        stdout: `${code}: ${message}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(listing(String(dir))).toEqual(["in.zip", "out"]);
+    });
+
+    // 20 MiB where the header says 16 MiB.
+    const longer = (name: string): Raw => ({
+      name,
+      method: 8,
+      size: zeros.length,
+      compressed: deflateRawSync(Buffer.alloc(20 * MiB, "a"), { level: 0 }),
+    });
+
+    test("whichever of the files is read first", async () => {
+      using dir = tempDir("zip-wrapped", {});
+      const archive = new Bun.Archive(build([{ name: "first", data: "first" }, longer("a"), longer("b")]), {
+        maxExtractedSize: 2 * zeros.length + wrap,
+      });
+      for (let round = 0; round < 8; round++) {
+        expect(await failure(archive.files())).toEqual(beyond("a"));
+        expect(await failure(archive.extract(String(dir)))).toEqual(beyond("a"));
+      }
+      expect(listing(String(dir))).toEqual(["first"]);
+    });
+
+    test("and it does not replace another one in vain", async () => {
+      using dir = tempDir("zip-wrapped", { a: "as it was" });
+      const archive = new Bun.Archive(build([longer("a")]), { maxExtractedSize: zeros.length + wrap });
+      expect(await failure(archive.extract(String(dir)))).toEqual(beyond("a"));
+      expect(readFileSync(join(String(dir), "a"), "utf8")).toBe("as it was");
+    });
+
+    // 5 MiB where the header says 2 MiB. To the reader, an encrypted file that is not right can have another password.
+    test("with the same error for a file that is encrypted", async () => {
+      const stored = deflateRawSync(Buffer.alloc(5 * MiB, "a"), { level: 0 });
+      const bytes = build([zipCrypto("secret", { name: "a", method: 8, size: 2 * MiB, compressed: stored })]);
+      using dir = tempDir("zip-wrapped", { "replaced/a": "as it was" });
+      const archive = new Bun.Archive(bytes, { password: "secret", maxExtractedSize: 2 * MiB + wrap });
+      expect(await failure(archive.files())).toEqual(beyond("a", 2 * MiB));
+      for (const to of ["new", "replaced"]) {
+        expect(await failure(archive.extract(join(String(dir), to)))).toEqual(beyond("a", 2 * MiB));
+      }
+      expect(listing(String(dir))).toEqual(["new", "replaced", "replaced/a"]);
+      expect(readFileSync(join(String(dir), "replaced", "a"), "utf8")).toBe("as it was");
+
+      const other = new Bun.Archive(bytes, { password: "other", maxExtractedSize: 2 * MiB + wrap });
+      expect(await failure(other.files())).toMatchObject({ code: "ERR_ZIP_INVALID_PASSWORD" });
+    });
+
+    test("and without it, the file is not what its header says either", async () => {
+      const archive = new Bun.Archive(build([longer("a")]), { maxExtractedSize: Number.MAX_SAFE_INTEGER });
+      expect(await failure(archive.files())).toEqual({
+        code: "ERR_ZIP_ENTRY_CORRUPT",
+        message: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${zeros.length} bytes`,
+      });
+    });
+  });
+
   test("is taken at its word for a small file, which does not replace another one in vain", async () => {
     using dir = tempDir("zip-wrapped", { a: "as it was" });
     expect(
@@ -3843,6 +3921,161 @@ describe.concurrent("the options for reading", () => {
     const archive = new Bun.Archive(Bun.file(path).slice(0, bytes.length), { password: "a", encoding: "cp850" });
     const [read] = await Promise.all([texts(archive), writeFile(path, bytes)]);
     expect(read).toEqual({ "ø": "a" });
+  });
+});
+
+describe.concurrent("the maxExtractedSize option", () => {
+  const KiB = 1024;
+  const tooLarge = (max: number) => ({
+    code: "ERR_ARCHIVE_TOO_LARGE",
+    message: `The selected files of the archive hold more than the ${max} bytes that maxExtractedSize allows`,
+  });
+  const sizes = async (archive: Bun.Archive, glob?: string) =>
+    Object.fromEntries([...(await archive.files(glob))].map(([name, file]) => [name, file.size]));
+  const bytes = build([
+    { name: "first.bin", data: Buffer.alloc(64 * KiB, "a"), method: 8 },
+    { name: "dir/" },
+    { name: "dir/second.bin", data: Buffer.alloc(64 * KiB, "b"), method: 93 },
+    { name: "dir/stored.bin", data: Buffer.alloc(KiB, "c") },
+  ]);
+  const total = 129 * KiB;
+  const all = { "first.bin": 64 * KiB, "dir/second.bin": 64 * KiB, "dir/stored.bin": KiB };
+
+  test("files() reads up to it", async () => {
+    expect(await sizes(new Bun.Archive(bytes, { maxExtractedSize: total }))).toEqual(all);
+    expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: total - 1 }).files())).toEqual(tooLarge(total - 1));
+  });
+
+  test("extract() writes up to it, and nothing of an archive that goes past it", async () => {
+    using dir = tempDir("zip-max-extracted-size", { part: { "first.bin": "as it was" } });
+    const [whole, part] = ["whole", "part"].map(name => join(String(dir), name));
+    expect(await new Bun.Archive(bytes, { maxExtractedSize: total }).extract(whole)).toBe(4);
+    expect(listing(whole)).toEqual(["dir", "dir/second.bin", "dir/stored.bin", "first.bin"]);
+    expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: total - 1 }).extract(part))).toEqual(
+      tooLarge(total - 1),
+    );
+    expect(listing(part)).toEqual(["first.bin"]);
+    expect(readFileSync(join(part, "first.bin"), "utf8")).toBe("as it was");
+  });
+
+  test.each([undefined, "**", ["**", "!dir/stored.bin"]])(
+    "extract() does not make the target directory for an archive that goes past it (glob %p)",
+    async glob => {
+      using dir = tempDir("zip-max-extracted-size", {});
+      const archive = new Bun.Archive(bytes, { maxExtractedSize: 64 * KiB });
+      expect(await failure(archive.extract(join(String(dir), "new", "target"), { glob }))).toEqual(tooLarge(64 * KiB));
+      expect(listing(String(dir))).toEqual([]);
+    },
+  );
+
+  test("counts only what the glob selects, and no directories", async () => {
+    using dir = tempDir("zip-max-extracted-size", {});
+    const archive = new Bun.Archive(bytes, { maxExtractedSize: 65 * KiB });
+    expect(await sizes(archive, "dir/**")).toEqual({ "dir/second.bin": 64 * KiB, "dir/stored.bin": KiB });
+    expect(await archive.extract(String(dir), { glob: "dir/**" })).toBe(3);
+    expect(await failure(archive.files())).toEqual(tooLarge(65 * KiB));
+    expect(await failure(archive.extract(String(dir)))).toEqual(tooLarge(65 * KiB));
+    expect(listing(String(dir))).toEqual(["dir", "dir/second.bin", "dir/stored.bin"]);
+  });
+
+  test.skipIf(!isPosix)("does not count symlinks, in files() and in extract() alike", async () => {
+    using dir = tempDir("zip-max-extracted-size", {});
+    const linked = build([
+      { name: "file.bin", data: Buffer.alloc(KiB, "a"), method: 8 },
+      { name: "link", mode: 0o120777, data: "file.bin" },
+    ]);
+    const archive = new Bun.Archive(linked, { maxExtractedSize: KiB });
+    expect(await sizes(archive)).toEqual({ "file.bin": KiB });
+    expect(await archive.extract(String(dir))).toBe(2);
+    expect(readlinkSync(join(String(dir), "link"))).toBe("file.bin");
+    const tooLittle = new Bun.Archive(linked, { maxExtractedSize: KiB - 1 });
+    expect(await failure(tooLittle.files())).toEqual(tooLarge(KiB - 1));
+    expect(await failure(tooLittle.extract(String(dir)))).toEqual(tooLarge(KiB - 1));
+  });
+
+  test.skipIf(!isPosix).each([
+    ["zip", build],
+    ["tar", buildTar],
+  ])("does not count what a symlink in the target directory leads out of the glob (%s)", async (_, pack) => {
+    using dir = tempDir("zip-max-extracted-size", { out: { dir: {} } });
+    const out = join(String(dir), "out");
+    symlinkSync("dir", join(out, "to"));
+    const packed = pack([
+      { name: "to/a", data: Buffer.alloc(KiB, "a") },
+      { name: "to/b", data: Buffer.alloc(KiB, "b") },
+    ]);
+    const glob = ["**", "!dir/a"];
+    expect(await failure(new Bun.Archive(packed, { maxExtractedSize: KiB - 1 }).extract(out, { glob }))).toEqual(
+      tooLarge(KiB - 1),
+    );
+    expect(await new Bun.Archive(packed, { maxExtractedSize: KiB }).extract(out, { glob })).toBe(1);
+    expect(readdirSync(join(out, "dir"))).toEqual(["b"]);
+  });
+
+  // Without Zip64, the header of a file that Deflate can have made 4 GiB longer does not tell its size for sure.
+  test("reads all of a file that could be longer than its header says, and is not", async () => {
+    const [first, second] = [noise(5 * MiB, 1), noise(5 * MiB, 2)];
+    const large = build([
+      { name: "first.bin", data: first, method: 8 },
+      { name: "second.bin", data: second, method: 8 },
+    ]);
+    using dir = tempDir("zip-max-extracted-size", { "in.zip": large });
+    for (const data of [large, Bun.file(join(String(dir), "in.zip"))]) {
+      const archive = new Bun.Archive(data, { maxExtractedSize: 10 * MiB });
+      const files = await archive.files();
+      expect(Buffer.from(await files.get("first.bin")!.bytes()).equals(first)).toBe(true);
+      expect(Buffer.from(await files.get("second.bin")!.bytes()).equals(second)).toBe(true);
+      // The second time, it replaces what is there.
+      for (let round = 0; round < 2; round++) {
+        expect(await archive.extract(join(String(dir), "out"))).toBe(2);
+        expect(readFileSync(join(String(dir), "out", "first.bin")).equals(first)).toBe(true);
+        expect(readFileSync(join(String(dir), "out", "second.bin")).equals(second)).toBe(true);
+        truncateSync(join(String(dir), "out", "first.bin"), 1);
+      }
+      expect(await failure(new Bun.Archive(data, { maxExtractedSize: 10 * MiB - 1 }).files())).toEqual(
+        tooLarge(10 * MiB - 1),
+      );
+    }
+  });
+
+  test("every call counts from zero", async () => {
+    using dir = tempDir("zip-max-extracted-size", {});
+    const archive = new Bun.Archive(bytes, { maxExtractedSize: total });
+    for (const round of ["one", "two"]) {
+      const calls = [sizes(archive), sizes(archive), archive.extract(join(String(dir), round))];
+      expect(await Promise.all(calls)).toEqual([all, all, 4]);
+    }
+  });
+
+  test("0 allows directories and empty files", async () => {
+    const empty = [{ name: "dir/" }, { name: "dir/empty" }];
+    expect(await sizes(new Bun.Archive(build(empty), { maxExtractedSize: 0 }))).toEqual({ "dir/empty": 0 });
+    const oneByte = build([...empty, { name: "dir/a", data: "a" }]);
+    expect(await failure(new Bun.Archive(oneByte, { maxExtractedSize: 0 }).files())).toEqual(tooLarge(0));
+    expect(await sizes(new Bun.Archive(oneByte, { maxExtractedSize: 1 }))).toEqual({ "dir/empty": 0, "dir/a": 1 });
+  });
+
+  test("does not raise the limit that Bun has without it", async () => {
+    const limit = 64 * MiB;
+    const announcing = (size: number, maxExtractedSize: number) =>
+      new Bun.Archive(build([{ name: "f", method: 93, data: "x", size }]), { maxExtractedSize });
+    expect(await failure(announcing(limit + 1, Number.MAX_SAFE_INTEGER).files())).toMatchObject({
+      code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
+    });
+    expect(await failure(announcing(limit + 1, limit).files())).toMatchObject({ code: "ERR_ZIP_ARCHIVE_TOO_LARGE" });
+    // What is past both limits is past that of Bun first.
+    expect(await failure(announcing(limit + 1, 1024).files())).toMatchObject({ code: "ERR_ZIP_ARCHIVE_TOO_LARGE" });
+    expect(await failure(announcing(limit, limit - 1).files())).toEqual(tooLarge(limit - 1));
+  });
+
+  test("goes with the other options for reading, and applies to a file on disk", async () => {
+    const secret = build([zipCrypto("a", { name: Buffer.of(0x9b), flags: 0, data: "secret" })]);
+    using dir = tempDir("zip-max-extracted-size", { "in.zip": secret });
+    const options = { ...zip, password: "a", encoding: "cp850" } as const;
+    for (const data of [secret, Bun.file(join(String(dir), "in.zip"))]) {
+      expect(await texts(new Bun.Archive(data, { ...options, maxExtractedSize: 6 }))).toEqual({ "ø": "secret" });
+      expect(await failure(new Bun.Archive(data, { ...options, maxExtractedSize: 5 }).files())).toEqual(tooLarge(5));
+    }
   });
 });
 

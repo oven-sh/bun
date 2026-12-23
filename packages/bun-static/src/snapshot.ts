@@ -1635,7 +1635,7 @@ export class Snapshot {
     const made = { id: this.#nextGlobal++, v, env, value, initialized, constant };
     let found: Global | undefined;
     if (constant && value !== 0) known.set(value, (found = known.get(value) ?? made));
-    else if (key === env && v.reassigned && initialized && v.kind !== "const") {
+    else if (key === env && v.reassigned && initialized && v.kind !== "const" && v.kind !== "self") {
       // Two closures share a variable if a write through one shows through the other.
       found = known.get(value);
       if (!found) env(`${v.name}=__build_value`, made);
@@ -1657,6 +1657,16 @@ export class Snapshot {
     const stack = Object(o) === o && !types.isProxy(o) && Object.getOwnPropertyDescriptor(o, "stack")?.value;
     if (typeof stack === "string" && stack.includes(BUILD_SCRIPT))
       (this.#mender ??= stackMender(this.origins!, this.#script, BUILD_SCRIPT))(o);
+  }
+  /** Also of an object that the image could not have. */
+  *valuesIn(o: any) {
+    if (types.isProxy(o) || ArrayBuffer.isView(o) || this.isOfHost(o)) return;
+    const fields = {};
+    for (const read of this.#privateFields) read(o, fields);
+    for (const from of [o, fields])
+      for (const key of Reflect.ownKeys(from)) yield Object.getOwnPropertyDescriptor(from, key)!.value;
+    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) yield* entry;
+    if (types.isSet(o)) yield* Set.prototype.values.call(o);
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);

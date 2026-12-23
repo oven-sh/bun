@@ -70,6 +70,8 @@ export class Image {
   /** By address, the second word of each `ImagePiece`. */
   #pieces = new Map<number, number>();
   #hasPieces = false;
+  /** In a program that sees deaths, the values of the fields that the image lacks. */
+  #unread?: Set<any>;
   #lastBytes = 0;
   #endsWithObject = false;
   #isFinished = false;
@@ -83,7 +85,9 @@ export class Image {
       this.#kinds.set(from.kinds);
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
-      this.#hasPieces = !(this.plan = from).inference.snapshot.parts;
+      const { snapshot } = (this.plan = from).inference;
+      this.#hasPieces = !snapshot.parts;
+      if (this.#hasPieces && snapshot.text.has(SEES_DEATHS)) this.#unread = new Set();
     }
     // runtime.h finds these by position.
     for (let code = 0; code < 256; code++) this.address(String.fromCharCode(code));
@@ -266,6 +270,7 @@ export class Image {
       const d = properties.get(f.key);
       if (!d || (f.read && "value" in d)) this.write(at + f.offset, plan.fieldRep(f), d ? d.value : HOLE);
     }
+    if (this.#unread) for (const [key, d] of properties) if (!c.fields.get(key)!.read) this.#unread.add(d.value);
     const entries = [...properties].filter(([key]) => c.fields.get(key)!.external);
     const flags = (c.singleton ? entries : [...properties]).flatMap(([key, d]) =>
       flagsOf(d) ? [this.key(key), flagsOf(d), 0] : [],
@@ -311,6 +316,21 @@ export class Image {
     const seldomRead: unknown[] = [];
     for (const object of this.#pending) this.isSeldomRead(object) ? seldomRead.push(object) : yield object;
     yield* (this.#pending = seldomRead);
+  }
+  /**
+   * The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
+   * or to what native code has the address of. So the objects that they lead to never die.
+   */
+  #keepUnread(values: Set<any>) {
+    const { snapshot, globals } = this.plan.inference;
+    for (const { fn, env } of snapshot.closures.values())
+      for (const v of fn.prelude ? [] : fn.free)
+        if (!v.fn.prelude && !globals.has(snapshot.global(v, env))) values.add(snapshot.global(v, env).value);
+    for (const o of values) {
+      if (Object(o) !== o || snapshot.paths.has(o)) continue;
+      if (this.#addresses.has(o)) this.address(o);
+      else for (const value of snapshot.valuesIn(o)) values.add(value);
+    }
   }
 
   /** `atoms` is the table that `interned` searches. */
@@ -373,6 +393,7 @@ export class Image {
     const rank = ([{ kind }, at]: Image["objects"][number]) => (kind === "symbol" ? 0 : at);
     this.objects.sort((a, b) => rank(a) - rank(b));
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);
+    if (this.#unread) this.#keepUnread(this.#unread);
     const pieces = this.array([...this.#pieces].flat());
     this.#isFinished = true;
     return {
@@ -386,9 +407,7 @@ export class Image {
       objects,
       pieces,
       piece_count: this.#pieces.size,
-      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
-      // or to what native code has the address of.
-      sees_deaths: +(this.#hasPieces && this.plan.inference.snapshot.text.has(SEES_DEATHS)),
+      sees_deaths: +!!this.#unread,
     };
   }
 }

@@ -71,6 +71,12 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
     });
 
+  test.skipIf(isASAN)("frees old garbage before an inferred program runs out of room", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "replaced.mjs", "--without", "parts");
+    expect(await run(cwd, ["./main"], FILLABLE)).toBe("true\n");
+  });
+
   test.skipIf(isASAN)("leaves a result in the engine if its copy might not fit", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "results.mjs", "--without", "parts");

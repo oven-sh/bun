@@ -7,7 +7,10 @@
 static i64 peak_bytes, peak_live;
 // Out of 256 young bytes, amid a turn and between two.
 static i64 survivors[2];
+// The heap is nearly full, and has lost half of its room since the last full collection. It may not get to its next peak.
+static B is_room_short;
 static B is_full_due(u32 reason) {
+  if (is_room_short) return true;
   // A tiny heap is marked faster than its cards are read, and then has no old garbage.
   if (full_work + (program.realm ? (memo_masks[READS] + memo_masks[STORES]) / 8 : 0) < allowance / 6) return true;
   // If most of what is young survives, marking only that gains nothing.
@@ -16,7 +19,7 @@ static B is_full_due(u32 reason) {
 }
 // Returns the bytes to allocate until the next collection. Before this one, so many were marked, and so many were young.
 static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
-  static i64 base, limit, given;
+  static i64 base, limit, given, least_room;
   // The most that has been alive since half of the heap last died, and the limit then. How often it has died, and for how many bytes "peak_bytes" stays.
   static i64 top_live, top_limit, waves, held;
   i64 live = marked_bytes, step = least_heap() + i64_min(live / 8, 16 * full_work), &rate = survivors[!!(m.reason & BETWEEN_TURNS)];
@@ -37,6 +40,8 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   }
   // A structure may be growing, so the steps stay small, unless the roots and cards take long to read. Less is marked than before if arrays have given up room.
   if (m.is_young()) step = std::clamp<i64>((m.work - 4 * i64_max(live - before, 0)) * 4, step, 4 * step);
+  if (!m.is_young()) least_room = room / 2;
+  is_room_short = room < i64_min(least_room, live / 8);
   full_at = base + (i64_max(limit, peak_bytes) - base) * 11 / 16;
   return given = i64_min(i64_max(peak_bytes - live, step), room / 2);
 }

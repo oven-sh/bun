@@ -799,9 +799,10 @@ function runTasks() {
   ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
+    hasSignalTask = false;
     for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn());
     const hasResults = rejections.length > 0 && SYSTEM_HOOKS.takeJobs?.();
-    if (!SYSTEM_HOOKS.takeSignals?.() && !hasResults) break;
+    if (!SYSTEM_HOOKS.takeSignals?.() && !hasResults && !hasSignalTask) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -899,7 +900,18 @@ function restInEngine(isTimer) {
 }
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** Counts the calls on files that have ended. Bun looks for input after nine at most. */
+let fileTasks = 0;
 let hasPosted = false;
+/** In Bun, a signal to the process itself is a task at once, which no later one passes. */
+let [hasSentSignal, hasSignalTask] = [false, false];
+function takeSentSignal() {
+  "use shared";
+  "use rare";
+  const before = tasks.length;
+  hasSentSignal = false;
+  if (!engineLeads && SYSTEM_HOOKS.takeSignals?.() && tasks.length > before) hasPosted = hasSignalTask = true;
+}
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
 /**
@@ -1447,6 +1459,8 @@ const SYSTEM = {
     $c_dyn_changes_builtin();
     eventSources += numberOnly(difference);
   },
+  noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
+  noteSentSignal: () => void (hasSentSignal = true),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
@@ -1466,6 +1480,7 @@ const SYSTEM = {
   noteTask: beginTask,
   /** Calls back in a turn of its own, as finished input does. */
   soon(f, value) {
+    if (hasSentSignal) takeSentSignal();
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));
     if (engineLeads) addStandIn();
   },

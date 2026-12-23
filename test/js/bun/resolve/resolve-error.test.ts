@@ -220,7 +220,7 @@ describe("ResolveMessage", () => {
   it("has all of a specifier that is longer than 64 KiB", async () => {
     const spec = "data:" + Buffer.alloc(70_000, "a").toString();
     const err = await import(spec).catch(e => e);
-    expect(err.specifier.length).toBe(spec.length);
+    expect(err.specifier === spec).toBe(true);
   });
 
   it("doesn't crash", async () => {

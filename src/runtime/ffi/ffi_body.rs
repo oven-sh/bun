@@ -48,7 +48,7 @@ unsafe extern "C" {
     fn pthread_jit_write_protect_np(enable: c_int);
 }
 
-use super::get_dl_error;
+use super::OpenError;
 
 /// Run a function that needs to write to JIT-protected memory.
 ///
@@ -1491,31 +1491,27 @@ impl FFI {
         let dylib: bun_sys::DynLib = 'brk: {
             let open = |path: &[u8]| {
                 // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
-                unsafe { bun_sys::DynLib::open(path) }.map_err(|errno| match errno {
-                    bun_sys::E::ENAMETOOLONG => Box::from(&b"File name too long"[..]),
-                    _ => get_dl_error(),
-                })
+                unsafe { bun_sys::DynLib::open(path) }.map_err(OpenError::last)
             };
             // First try using the name directly
-            let reason = match open(name) {
+            let error = match open(name) {
                 Ok(d) => break 'brk d,
-                Err(reason) => reason,
+                Err(error) => error,
             };
             // if that fails, try resolving the filepath relative to the current working directory
             let cwd = Fs::FileSystem::get().top_level_dir();
             let path = bun_resolver::resolve_keeping_sep(&[cwd, name]);
-            let reason_in_cwd = match open(&path) {
+            let error_in_cwd = match open(&path) {
                 Ok(d) => break 'brk d,
-                Err(reason) => reason,
+                Err(error) => error,
             };
 
-            let describe = |library: &[u8], reason: &[u8]| {
-                let (library, reason) = (BStr::new(library), BStr::new(reason));
-                format!("Failed to open library \"{library}\": {reason}")
+            let describe = |library: &[u8], error: &OpenError| {
+                format!("Failed to open library \"{}\": {error}", BStr::new(library))
             };
-            let mut msg = describe(name, &reason);
-            if reason_in_cwd != reason {
-                msg = msg + "\n" + &describe(&path, &reason_in_cwd);
+            let mut msg = describe(name, &error);
+            if error_in_cwd != error {
+                msg = msg + "\n" + &describe(&path, &error_in_cwd);
             }
             let system_error = SystemError {
                 code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),

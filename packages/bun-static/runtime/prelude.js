@@ -343,6 +343,17 @@ function repeatFar(s, length) {
   if (length >= 2 ** 29 || !$c_str_fits(length | 0, +$c_str_is_wide(s))) throwTooLong();
   return $c_str_repeat(s, length | 0);
 }
+function padFar(s, length, filler, atEnd) {
+  "use rare";
+  const unit = filler === undefined ? " " : `${filler}`;
+  return unit ? ($c_str_pad(s, unit, $min(length, 2 ** 31) >>> 0, atEnd) ?? throwTooLong()) : s;
+}
+/** For a list that is about to be made, with elements as large as the engine's. Without a limit on the process, it is just tried. */
+function needRoomForList(count) {
+  "use shared";
+  "use rare";
+  if ($c_exceeds_limit(count >>> 0)) throwTooLong();
+}
 function needRoomToDecode(bytes, from, to, encoding) {
   "use shared";
   "use rare";
@@ -841,6 +852,7 @@ const SPARSE = {
 };
 function copyRange(out, list, from, to) {
   if ($isSparse(list) || $isSparse(out)) return SPARSE.copy(out, list, from, to);
+  if (to - from > HUGE) needRoomForList(to - from);
   if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to > from) $reserve(out, out.length + to - from);
   if (to - from > 8 && $c_array_append(out, list, from, to)) return out;
@@ -870,7 +882,9 @@ function sortList(list, compare) {
   if (length < 2) return list;
   const from = [];
   const isSparse = $isSparse(list);
-  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
+  if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);
+  if (!isSparse && length > HUGE) needRoomForList(length);
+  if (!isSparse) $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -1085,6 +1099,7 @@ function arrayFrom(source, f) {
   } else {
     const length = indexOf(source.length);
     if (length >= 2 ** 29) refuseLength(0, "");
+    if (length > HUGE) needRoomForList(length);
     const blank = __open && source.$$blank;
     for (let i = 0; i < length; i++) {
       const item = blank && $isRegular(blank) ? undefined : source[i];
@@ -2410,16 +2425,17 @@ implement(String.prototype, {
     const n = indexOf(count);
     if (n < 0 || count === Infinity)
       throw new RangeError("String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity");
-    if (__inParts && n * s.length > HUGE) return repeatFar(s, n * s.length);
-    if (!__inParts && n * s.length >= 2 ** 29) throw new RangeError("Out of memory");
+    if (n * s.length > HUGE) return repeatFar(s, n * s.length);
     return $c_str_repeat(s, (n * s.length) | 0);
   },
   padStart(length, filler) {
     const s = textOf(this);
+    if (typeof length === "number" && length > HUGE && length > 2 * s.length) return padFar(s, length, filler, 0);
     return padding(s, length, filler) + s;
   },
   padEnd(length, filler) {
     const s = textOf(this);
+    if (typeof length === "number" && length > HUGE && length > 2 * s.length) return padFar(s, length, filler, 1);
     return s + padding(s, length, filler);
   },
   trim() {

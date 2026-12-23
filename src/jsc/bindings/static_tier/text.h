@@ -631,6 +631,18 @@ static P str_repeat(P s, i64 length) {
   for (u64 done = LEN(s) << IS_WIDE(s), bytes = length << IS_WIDE(s); done < bytes; done *= 2) copy_bytes(out + 16 + done, out + 16, i64_min(done, bytes - done));
   return out;
 }
+// For much padding, which is then not in memory twice. Null if it does not fit.
+RARE P str_pad(P s, P unit, u64 length, B at_end) {
+  if (length <= LEN(s) || !LEN(unit)) return 0;
+  u64 count = length - LEN(s);
+  if (count < LEN(unit)) unit = str_slice(unit, 0, count);
+  u64 wide = IS_WIDE(s) | IS_WIDE(unit), start = at_end ? LEN(s) : 0;
+  if (!str_fits(length, wide)) return 0;
+  P out = str_new(length, wide), first = DATA(out) + (start << wide);
+  str_copy(out, start, unit);
+  for (u64 done = (u64)LEN(unit) << wide, bytes = count << wide; done < bytes; done *= 2) memcpy(first + done, first, std::min(done, bytes - done));
+  return str_copy(out, at_end ? 0 : count, s), out;
+}
 // From `from` up to the next separator, or to the end.
 OUTLINE P str_piece_any(P s, P separator, i64 from) {
   i64 to = str_find(s, separator, from);
@@ -787,6 +799,7 @@ OUTLINE P str_case_any(P s, B upper) {
   if (hits_of(all > 127)) return 0;
   if (!hits_of(changes)) return s;
   if (length == 1) return str_unit((u8)(*DATA(s) ^ 32));
+  if (!has_room(length)) return 0;
   P out = str_new((length + 15) & -16, 0);
 #pragma nounroll
   for (u64 at = 0; at < length; at += 16) CHUNK(out + 16 + at) = CHUNK(DATA(s) + at) ^ ((Chunk)(CHUNK(DATA(s) + at) - first < 26) & 32);

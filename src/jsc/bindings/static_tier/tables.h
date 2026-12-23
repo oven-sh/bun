@@ -149,6 +149,11 @@ template<Home home = IN_HEAP> INLINE V empty_table(u32 kind, u64 values) {
 constexpr u64 MAX_TABLE_ROOM = MAX_LENGTH / 8;
 // With fewer holes, it would be rebuilt over and over. Bun's tables end earlier.
 INLINE B is_at_its_end(V t) { return UNLIKELY(TABLE_SIZE(t) > MAX_TABLE_ROOM / 8 * 7); }
+// Of a full one. It may collect.
+RARE B cannot_grow(V t, u64 width) {
+  u64 room = std::bit_ceil(TABLE_SIZE(t) * 3ul / 2 + 1);
+  return is_at_its_end(t) || (room > room_in(t, width) && exceeds_limit((room << width) + room));
+}
 OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   u64 width = width_of(kind), room = std::bit_ceil(std::clamp(wanted, 4ul, MAX_TABLE_ROOM));
   V old = FIELD(o, 0);
@@ -190,7 +195,7 @@ INLINE V put_entry_of(V o, u32 kind, V key, V value, B refuses = false) {
   if (!t) set_field(o, 0, t = width_of(kind) ? empty_table(kind, 8) : empty_table(kind, 4));
   else if (P at = search_table(t, key, width_of(kind))) return width_of(kind) && part_store(P_V(at) + 8, value), o;
   if (UNLIKELY(LEN(t) == EXTRA(t) >> 2)) {
-    if (refuses && is_at_its_end(t)) return 0;
+    if (refuses && UNLIKELY(TABLE_SIZE(t) > 1 << 17) && cannot_grow(t, width_of(kind))) return 0;
     t = rebuild_table(o, kind, TABLE_SIZE(t) == MAX_UNINDEXED ? 4 * MAX_UNINDEXED : TABLE_SIZE(t) + TABLE_SIZE(t) / 2 + 1);
   }
   return append_entry(t, key, width_of(kind) ? value : 0, width_of(kind)), o;

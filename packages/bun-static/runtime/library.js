@@ -718,6 +718,7 @@ function changeCaseSlowly(s, upper) {
   "use shared";
   const mapped = $c_str_map_case(s, upper ? $fold(nearCases, 1) : $fold(nearCases, 0));
   if (mapped !== undefined) return mapped;
+  if (s.length > HUGE) needRoom(s.length);
   const table = upper ? $fold(caseTable, 1) : $fold(caseTable, 0);
   if (!upper && s.includes("\u03a3")) return textOnly(nativeText(Native.icuLowerCase, s));
   let out = "";

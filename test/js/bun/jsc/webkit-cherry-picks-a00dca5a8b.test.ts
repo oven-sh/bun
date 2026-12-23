@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isGlibc } from "harness";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 // Coverage for the fixes of upstream JavaScriptCore that Bun's fork picked ahead of the sync that contains them
 // (oven-sh/WebKit#1237). Each case names its upstream commit. Without the fix, each gave a wrong answer or stopped
@@ -329,6 +330,7 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
   // kind then needs is made where the old one was, so the array has the storage, the length and the identity that join()
   // remembers. join() compares the kind of the storage, which the array holds itself (WebKit/WebKit@e31485e25298).
   // `sameStorage` and `sameShape` say that all of this came about: where one is false, the case has shown nothing.
+  // With --hardened-malloc=on the storage of this program does not come back at its address.
   test("join() sees the storage of another kind at the same address, also under a shape with the identity of the old one", async () => {
     const body = `
       const { jscDescribe, edenGC } = require("bun:jsc");
@@ -399,8 +401,10 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
     `;
     const { result, stderr, exitCode } = await evaluate(body);
     expect({ asWritten: result?.asWritten, stderr, exitCode }).toEqual({ asWritten: true, stderr: "", exitCode: 0 });
-    // The heap is known to lie this way with glibc on x64. Another allocator may put the storage elsewhere.
-    if (isGlibc && !isArm64) expect(result).toMatchObject({ sameStorage: true, sameShape: true });
+    // The heap is known to lie this way with glibc on x64. Another allocator may put the storage elsewhere, and
+    // the one of --hardened-malloc=on does.
+    const reached = hasHardenedMalloc ? { sameShape: true } : { sameStorage: true, sameShape: true };
+    if (isGlibc && !isArm64) expect(result).toMatchObject(reached);
   });
 
   // `value instanceof C` first asks whether C has a Symbol.hasInstance other than the default one of the realm that

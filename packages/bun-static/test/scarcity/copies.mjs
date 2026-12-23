@@ -14,6 +14,7 @@ const cases = {
   variables: () => parseEnv(lines(1e6, "\n")).k1001,
   cookies: () => new Bun.CookieMap(lines(1e6, "; ")).toJSON().k1001,
   json5: () => Bun.JSON5.parse("[" + "[],".repeat(sized(2e6)) + "0]").length,
+  lengths: () => Array.from({ length: sized(40) }, () => Object.assign([1], { length: 2e6 })).at(-1).length,
   async form() {
     const headers = { "content-type": "application/x-www-form-urlencoded" };
     return [...(await new Response("a&".repeat(sized(1e6)), { headers }).formData())].length;

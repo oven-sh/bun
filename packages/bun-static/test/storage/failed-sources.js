@@ -46,6 +46,8 @@ async function write(source) {
 checkpoint();
 for (const [name, [fields, start, fail]] of Object.entries(FAILURES))
   for (const [how, wrap] of Object.entries(WRAPPERS)) {
+    // A fork reads on, so the connection may not be paused.
+    if (start.length > 1e5 && (how === "clone" || how === "branch")) continue;
     const [source, socket] = [wrap(await download(fields, start)), peer];
     (await catchUp(), fail(socket), await catchUp());
     console.log(name, how, ...(await write(source)));

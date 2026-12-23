@@ -24,17 +24,19 @@ async function run(cmd: string[], variables = {}) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode, files: readdirSync(`${cwd}`).sort() };
 }
-async function build(source: string, output: string, ...flags: string[]) {
+const build = (source: string, output: string, ...flags: string[]) =>
+  buildWithout("inference", source, output, ...flags);
+async function buildWithout(without: string, source: string, output: string, ...flags: string[]) {
   const cli = join(import.meta.dir, "../cli.ts");
-  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference", ...flags])).toMatchObject({
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", without, ...flags])).toMatchObject({
     exitCode: 0,
   });
 }
 
-async function expectOutput(text: string, stdout: string, variables = {}) {
+async function expectOutput(text: string, stdout: string, variables = {}, without = "inference") {
   using directory = tempDir("bun-static-storage", { "main.mjs": text });
   const output = `${directory}/main`;
-  await build(`${output}.mjs`, output);
+  await buildWithout(without, `${output}.mjs`, output);
   for (const cmd of [[bunExe(), `${output}.mjs`], [output]])
     expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 }
@@ -244,11 +246,13 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
   });
 
   const LOCALE_FILES = "/usr/lib/locale/C.utf8";
-  test.skipIf(!existsSync(LOCALE_FILES))("the default locale follows setlocale", async () => {
-    using locales = tempDir("bun-static-storage", {});
-    symlinkSync(LOCALE_FILES, `${locales}/tr_TR`);
-    await expectOutput(
-      `import { dlopen } from "bun:ffi";
+  test.skipIf(!existsSync(LOCALE_FILES)).each(["inference", "parts"])(
+    "the default locale follows setlocale without %s",
+    async without => {
+      using locales = tempDir("bun-static-storage", {});
+      symlinkSync(LOCALE_FILES, `${locales}/tr_TR`);
+      await expectOutput(
+        `import { dlopen } from "bun:ffi";
       const { setlocale } = dlopen("libc.so.6", { setlocale: { args: ["int", "ptr"], returns: "ptr" } }).symbols;
       const LC_CTYPE = 0;
       const one = +!!setlocale(LC_CTYPE, Buffer.from("tr_TR\\0"));
@@ -256,11 +260,14 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       console.log(new Intl.DateTimeFormat().resolvedOptions().locale, new Intl.NumberFormat("xx").format(1234.5 * one));
       console.log((1234 * one).toLocaleString(), (0.5 * one).toLocaleString(), (1234 * one).toLocaleString("en"));
       console.log(date.toLocaleDateString(), date.toTimeString());
+      console.log(new Intl.DisplayNames(undefined, { type: "region" }).of("JP"));
       console.log("i".repeat(one).toLocaleUpperCase(), "ça".repeat(one).localeCompare("cb"), new Intl.Collator().compare("ça", "cb"));`,
-      "tr-TR 1.234,5\n1.234 0,5 1,234\n9.9.2001 01:46:40 GMT+0000 (Eş Güdümlü Evrensel Zaman)\nİ 1 1\n",
-      { LOCPATH: `${locales}` },
-    );
-  });
+        "tr-TR 1.234,5\n1.234 0,5 1,234\n9.9.2001 01:46:40 GMT+0000 (Eş Güdümlü Evrensel Zaman)\nJaponya\nİ 1 1\n",
+        { LOCPATH: `${locales}` },
+        without,
+      );
+    },
+  );
 
   test.skipIf(isASAN || !Bun.which("cc"))("calls on a slow disk go to threads", async () => {
     using directory = tempDir("bun-static-storage", {

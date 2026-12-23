@@ -193,7 +193,8 @@ implement(Number.prototype, {
   toLocaleString(locales, options) {
     const setup = setupOf(locales, options);
     if (setup === undefined) return textOnly(onBytes(Number.prototype.toLocaleString, this, locales, options));
-    if (setup === "en-US" && Number.isSafeInteger(this) && !Object.is(this, -0)) return $call(numberInEnglish, this);
+    if (setup === "en-US" && Number.isSafeInteger(this) && !Object.is(this, -0))
+      return $call(numberInEnglish, this, "en-US");
     return formatNumber(numberFormat(setup), this) ?? ask("this use of Intl", setup, "Number", "toLocaleString", this);
   },
 });

@@ -212,7 +212,7 @@ Object.assign(SYSTEM, {
   collectYoung: () => void $c_settle(),
   /** Once the engine has started, the timer of its collector calls the function. There is only one. */
   eachTickOfEngine: f => void (engineLeads ? engine("eachTick", f) : $push(changes, $any(["eachTick", f]))),
-  usualLocale,
+  usualLocale: () => usualLocale() || undefined,
   heapSize: () => 32768 * $c_dyn_used_pages(),
   /** Whatever has become of process.cwd. Undefined if only the engine knows. */
   directory: () => $c_sys_directory(),

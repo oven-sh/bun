@@ -5,6 +5,7 @@
 //! ([`Configuration`]) plus the objects that this refers to, each taken from the module that exports it. The config
 //! file is only run again for values that JSON can't represent.
 
+use super::PluginError;
 use super::engine::Vm;
 use super::host::Host;
 use super::processor::{FindRule, read_messages};
@@ -25,9 +26,6 @@ mod call {
 /// First bytes of a call's result, numbered after those in `processor.rs`.
 const NEEDS_CONFIGURATION: u8 = b'4';
 pub(super) const NOT_INSTALLED: u8 = b'5';
-
-pub(super) const PLUGIN_PROTOCOL_ERROR: &[u8] =
-    b"Internal error while running JavaScript plugins. This is a bug in Bun.";
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -83,12 +81,12 @@ pub struct Linted {
 pub enum EslintFailure {
     /// The project has no `eslint`.
     NotInstalled,
-    Thrown(Vec<u8>),
+    Plugin(PluginError),
 }
 
-impl From<Vec<u8>> for EslintFailure {
-    fn from(message: Vec<u8>) -> EslintFailure {
-        EslintFailure::Thrown(message)
+impl From<PluginError> for EslintFailure {
+    fn from(error: PluginError) -> EslintFailure {
+        EslintFailure::Plugin(error)
     }
 }
 
@@ -108,7 +106,9 @@ impl Host<'_> {
             let returned = vm.call(call::LINT, message, &mut serve)?;
             match returned.split_first() {
                 Some((&result::DONE, json)) => return Ok(json.to_vec()),
-                Some((&result::FAILED, why)) => return Err(why.to_vec().into()),
+                Some((&result::FAILED, why)) => {
+                    return Err(PluginError::Thrown(why.to_vec()).into());
+                }
                 Some((&NEEDS_CONFIGURATION, _)) => {}
                 _ => break,
             }
@@ -126,11 +126,13 @@ impl Host<'_> {
             match configured.split_first() {
                 Some((&result::DONE, _)) => {}
                 Some((&NOT_INSTALLED, _)) => return Err(EslintFailure::NotInstalled),
-                Some((&result::FAILED, why)) => return Err(why.to_vec().into()),
+                Some((&result::FAILED, why)) => {
+                    return Err(PluginError::Thrown(why.to_vec()).into());
+                }
                 _ => break,
             }
         }
-        Err(PLUGIN_PROTOCOL_ERROR.to_vec().into())
+        Err(PluginError::Protocol.into())
     }
 
     /// Calls ESLint's `Linter.verify`. `run` is JSON with what all files of a config file share: `from`, `basePath`,
@@ -156,15 +158,15 @@ impl Host<'_> {
         message.extend_from_slice(file.path);
         message.extend_from_slice(file.text);
         self.count_eslint_run();
-        let mut returned = Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+        let mut returned = Err(PluginError::Protocol.into());
         self.engine.with_vm(file.text.len(), &mut |vm| {
             returned = self.lint_in(vm, &message, configuration, run)
         })?;
         let Some(parts) = crate::json::parse(&returned?).and_then(Json::into_array) else {
-            return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+            return Err(PluginError::Protocol.into());
         };
         let [shown, suppressed, deprecated] = &parts[..] else {
-            return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+            return Err(PluginError::Protocol.into());
         };
         let mut deprecated_json = Vec::new();
         write_json(&mut deprecated_json, deprecated);

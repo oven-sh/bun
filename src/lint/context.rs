@@ -185,8 +185,7 @@ pub enum RuleError {
         length: i64,
     },
     Selector(crate::selector::Error),
-    /// From a JavaScript plugin's rule: [`Failure::message`](crate::js_plugin::Failure::message).
-    Js(Vec<u8>),
+    Js(crate::js_plugin::PluginError),
 }
 
 impl RuleError {
@@ -207,7 +206,7 @@ impl RuleError {
                 Tool::Eslint => error.message(),
                 Tool::Oxlint => [&b"Error: "[..], &error.message()].concat(),
             },
-            RuleError::Js(printed) => printed.clone(),
+            RuleError::Js(error) => error.message(),
         }
     }
 }

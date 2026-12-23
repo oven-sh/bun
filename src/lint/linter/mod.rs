@@ -220,8 +220,8 @@ pub enum Thrown {
     /// With the file's path.
     Rule(ThrownError, Box<[u8]>),
     Config(ConfigError),
-    /// The error of [`process`](js_plugin::Host::process) or [`lint_with_eslint`](js_plugin::Host::lint_with_eslint).
-    Host(Vec<u8>),
+    /// From a processor, or from ESLint's own `Linter`.
+    Plugin(js_plugin::PluginError),
 }
 
 impl Thrown {
@@ -247,7 +247,7 @@ impl Thrown {
                 [&error, occurred, path, line.as_bytes(), &named].concat()
             }
             Thrown::Config(error) => error.message(),
-            Thrown::Host(text) => text.clone(),
+            Thrown::Plugin(error) => error.message(),
         }
     }
 }
@@ -889,7 +889,7 @@ impl<S: RuleSet> Linter<S> {
                     }
                     Err(failure) => {
                         let asks_for_types = |it: &RunningJs| {
-                            host.asks_for_types(&it.configured.rule, &failure.message)
+                            host.asks_for_types(&it.configured.rule, &failure.error)
                         };
                         let at = failure.rule.map(|it| it as usize);
                         if let Some(at) =
@@ -899,8 +899,7 @@ impl<S: RuleSet> Linter<S> {
                             if can_have_types && !had_asked[at] {
                                 continue;
                             }
-                            let unknown =
-                                js_plugin::Host::unknown_type_information(&failure.message);
+                            let unknown = js_plugin::Host::unknown_type_information(&failure.error);
                             if waits_for_types && unknown.is_none() {
                                 return needs_types();
                             }
@@ -909,9 +908,8 @@ impl<S: RuleSet> Linter<S> {
                             for failure in std::iter::once(&failure).chain(&failure.others) {
                                 let at = failure.rule.map_or(usize::MAX, |it| it as usize);
                                 if let Some(it) = running_js.get(at) {
-                                    let message = &failure.message;
                                     let unknown =
-                                        js_plugin::Host::unknown_type_information(message);
+                                        js_plugin::Host::unknown_type_information(&failure.error);
                                     skip(&it.configured.rule, unknown);
                                     stopped[at] = true;
                                 }
@@ -1425,7 +1423,7 @@ fn js_failure(
     config: &ResolvedConfig,
 ) -> Result<LintMessage, Box<Thrown>> {
     let error = ThrownError {
-        error: RuleError::Js(failure.message),
+        error: RuleError::Js(failure.error),
         at: failure.at,
         rule: rule.map(|it| it.configured.rule.id.clone()),
     };

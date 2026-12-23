@@ -190,7 +190,7 @@ impl Context<'_, '_> {
                 }
                 let result = self.verify_block(loaded, file, config, block);
                 if let LintStatus::Thrown(thrown) = result.status {
-                    return Err(thrown.message());
+                    return Err(thrown);
                 }
                 // An unread result only gets here if the block is the whole file.
                 needs_another_linter |= matches!(result.status, LintStatus::NeedsAnotherLinter);
@@ -214,7 +214,7 @@ impl Context<'_, '_> {
                     ..LintResult::default()
                 }
             }
-            Err(message) => thrown(Thrown::Host(message)),
+            Err(error) => thrown(*error),
         }
     }
 
@@ -248,7 +248,7 @@ impl Context<'_, '_> {
                 Some(linted.deprecated),
             ),
             Err(EslintFailure::NotInstalled) => (needs_eslint(), None),
-            Err(EslintFailure::Thrown(message)) => (thrown(Thrown::Host(message)), None),
+            Err(EslintFailure::Plugin(error)) => (thrown(Thrown::Plugin(error)), None),
         }
     }
 

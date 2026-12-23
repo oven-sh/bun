@@ -215,7 +215,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
                     _ => Err(LegacyFailure::Missing(path)),
                 }
             },
-            &mut |_, _| Err(Vec::new()),
+            &mut |_, _| Err(js_plugin::PluginError::NotFound(Vec::new())),
         ),
         _ => Config::from_flat_json(registry, base_path, json),
     };

@@ -2,6 +2,7 @@
 
 use super::eslintrc::{COMMAND_LINE, LegacyFailure, SchemaProblem, inspect, printed};
 use super::oxlint_options::{SerdeError, write_debug};
+use crate::js_plugin::PluginError;
 use crate::language::InvalidLanguageOptions;
 use crate::linter::message::{RuleId, write_js_string, write_json_indented};
 use crate::linter::registry::parse_rule_id;
@@ -41,8 +42,7 @@ pub enum ConfigError {
     TooManyExtends,
     PluginRedefined(Box<[u8]>),
     PluginLoadedTwice(Box<[u8]>),
-    /// With the error of [`LoadLocatedPlugin`](super::LoadLocatedPlugin).
-    PluginNotLoaded(Box<[u8]>, Vec<u8>),
+    PluginNotLoaded(Box<[u8]>, PluginError),
 
     // .oxlintrc.json
     Unparsable(SerdeError),
@@ -52,8 +52,7 @@ pub enum ConfigError {
     JsRuleTakesNoOptions(Box<[u8]>),
     /// With the options, merged with the defaults.
     InvalidJsOptions(Box<[u8]>, Json, InvalidOptions),
-    /// With the error of [`LoadPlugin`](super::LoadPlugin).
-    JsPluginNotLoaded(Box<[u8]>, Vec<u8>),
+    JsPluginNotLoaded(Box<[u8]>, PluginError),
     ReservedPluginName(Box<[u8]>),
     NamedConfig(Box<[u8]>),
     ExtendedFileNotFound(Box<[u8]>),
@@ -270,7 +269,9 @@ impl ConfigError {
                 prefix,
                 b"\" is loaded twice: here, and by plugins in bunfig.toml or --plugin",
             ],
-            PluginNotLoaded(prefix, why) => &[b"Failed to load the plugin \"", prefix, b"\": ", why],
+            PluginNotLoaded(prefix, why) => {
+                &[b"Failed to load the plugin \"", prefix, b"\": ", &why.message()]
+            }
 
             Unparsable(why) => {
                 write_debug(&mut text, &why.message());
@@ -318,7 +319,7 @@ impl ConfigError {
                 ]
             }
             JsPluginNotLoaded(specifier, why) => {
-                &[b"Failed to load JS plugin: ", specifier, b"\n  ", why]
+                &[b"Failed to load JS plugin: ", specifier, b"\n  ", &why.message()]
             }
             ReservedPluginName(name) => &[
                 b"Plugin name '",

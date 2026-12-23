@@ -260,13 +260,13 @@ impl NoUnusedModules {
         let extensions = Settings::new(file.settings()).file_extensions();
         let list_files_to_process = |src: &[Box<[u8]>]| {
             let src: Vec<&[u8]> = src.iter().map(|it| &**it).collect();
-            if src.is_empty() { Ok(Vec::new()) } else { modules.list_files(&src, &extensions) }
+            if src.is_empty() { Some(Vec::new()) } else { modules.list_files(&src, &extensions) }
         };
         let src_file_list = match &self.src {
             Some(src) => list_files_to_process(src),
             None => modules.list_files(&[modules.cwd()], &extensions),
         };
-        let (Ok(src_file_list), Ok(ignored_files_list)) = (src_file_list, list_files_to_process(&self.ignore_exports))
+        let (Some(src_file_list), Some(ignored_files_list)) = (src_file_list, list_files_to_process(&self.ignore_exports))
         else {
             return prepared;
         };

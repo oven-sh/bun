@@ -25,7 +25,7 @@ pub type NamedPlugin = (Arc<js_plugin::Plugin>, Json);
 /// Loads a JavaScript plugin: [`Host::load_located`](crate::js_plugin::Host). It gets the plugin's `$jsPlugins` entry
 /// and the prefix of its rules.
 pub type LoadLocatedPlugin<'l> =
-    dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
+    dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, js_plugin::PluginError> + 'l;
 
 /// State collected while the objects are read.
 pub(super) struct Reader<'r> {

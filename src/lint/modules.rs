@@ -173,8 +173,7 @@ pub struct Listed {
 }
 
 /// [`Modules::list_files`]
-pub type ListFiles<'h> =
-    Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
+pub type ListFiles<'h> = Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Option<Vec<Listed>> + Send + Sync + 'h>;
 
 /// Takes the importing file's path, the specifier, and how it's loaded. Returns the resolved path.
 pub type Resolve =
@@ -287,9 +286,9 @@ pub trait Modules: Sync {
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>>;
 
     /// `Array.from(new FileEnumerator({ extensions }).iterateFiles(patterns))` in ESLint 8 and 9, run from the working
-    /// directory. It always uses ESLint 8's config files, whatever config the run itself uses. Returns `Err` with the
-    /// message of the error it throws. Can be called at any time.
-    fn list_files(&self, patterns: &[&[u8]], extensions: &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>>;
+    /// directory. It always uses ESLint 8's config files, whatever config the run itself uses. `None` if that throws.
+    /// Can be called at any time.
+    fn list_files(&self, patterns: &[&[u8]], extensions: &[&[u8]]) -> Option<Vec<Listed>>;
 
     /// The result of `reader.read` on the file at `path`, which is read like [`Modules::read`] and parsed according to
     /// `language`. It's computed on first use and cached by the path and the parts of `language` that affect parsing.

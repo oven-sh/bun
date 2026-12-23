@@ -22,6 +22,7 @@ mod ast;
 mod calls;
 mod directives;
 mod engine;
+mod error;
 mod eslint;
 mod host;
 mod layouts;
@@ -40,6 +41,7 @@ pub use engine::{
     Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, has_long_answer, is_last_call,
     is_same_for_all_files, realms_for, rules_in_message,
 };
+pub use error::PluginError;
 pub use eslint::{Configuration, EslintFailure, Linted, Text};
 pub use host::{
     Failure, Host, Loading, ParseAgain, Refusals, Refused, Report, Suggested, ThrownAt,

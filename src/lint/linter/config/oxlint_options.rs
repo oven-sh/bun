@@ -656,9 +656,9 @@ impl SerdeError {
             Custom(text) => &[text],
             UnknownWord { custom, word } => &[&strings::replace_owned(custom, b"$", word)],
             InvalidFunctionName { custom, name, why } => {
-                &[&strings::replace_owned(custom, b"$", name), why]
+                &[&strings::replace_owned(custom, b"$", name), &why.message()]
             }
-            InvalidRegex(why) | InvalidGlob(why) => &[why],
+            InvalidRegex(why) => &[&why.message()],
             TakesNoOptions => &[b"This rule does not accept configuration options."],
             InFirstOption(why, first) => &[
                 &why.message(),
@@ -701,6 +701,7 @@ impl SerdeError {
             AllowPropertiesWithProperty => &[b"`allowProperties` cannot be used with `property`"],
             UnknownPlugin(name) => &[b"Unknown plugin: '", name, b"'."],
             InvalidGlobal => &[b"Invalid global value"],
+            InvalidGlob(why) => &[&why.message()],
             UnknownSeverityName(name) => &[
                 severity,
                 br#"one of "allow", "off", "deny", "error" or "warn", but got "#,

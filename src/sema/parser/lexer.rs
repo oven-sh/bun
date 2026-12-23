@@ -64,7 +64,7 @@ pub(crate) struct Lexer<'a> {
     /// each comment that begins with `<!--` or `-->`. Sorted.
     pub(crate) literals: Vec<(u32, u32)>,
     /// Errors that TypeScript's scanner reports about syntax ECMAScript allows outside strict mode: the message code,
-    /// start and end. Only filled in with `is_ecmascript`. Otherwise the text is rejected.
+    /// start and end. Only filled in with [`Lexer::takes_all_of_ecmascript`]. Otherwise the text is rejected.
     pub(crate) flagged: Vec<(u32, u32, u32)>,
     /// The errors that [`Lexer::error`] reported and the parser hasn't taken yet (`Parser::take_scanner_errors`), in
     /// the order they were reported.
@@ -91,6 +91,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) is_jsx: bool,
     /// `Dialect::ecmascript`, in a JavaScript file.
     pub(crate) is_ecmascript: bool,
+    /// `Dialect::ecmascript`, whatever the text is parsed as.
+    pub(crate) has_ecmascript_dialect: bool,
     /// The goal symbol is Script.
     pub(crate) is_script: bool,
     /// `Options::compiles`: text that is not UTF-8 is read as `bun run` reads it, so the value of every token is WTF-8, and the lines of JSX text are trimmed as `bun run` trims them.
@@ -304,6 +306,7 @@ impl<'a> Lexer<'a> {
             rejected_after: 0,
             is_jsx: false,
             is_ecmascript: false,
+            has_ecmascript_dialect: false,
             is_script: false,
             decodes_ill_formed_text: false,
             family: ParserFamily::Tsc,
@@ -472,14 +475,28 @@ impl<'a> Lexer<'a> {
         self.flagged.truncate(keep_len);
     }
 
+    /// True where valid JavaScript parses even if TypeScript's parser rejects it. For oxc that includes TypeScript files.
+    /// The linter gets there by tolerating the errors, but a formatter needs a tree without any.
+    #[inline(always)]
+    pub(crate) fn takes_all_of_ecmascript(&self) -> bool {
+        self.is_ecmascript
+            || self.attach_comments && matches!(self.family, ParserFamily::Oxc { .. })
+    }
+
+    /// The same, but not in a TypeScript file, where `<a />` and a `(b)` on the next line are two statements.
+    #[inline(always)]
+    pub(crate) fn is_in_ecmascript_file(&self) -> bool {
+        self.has_ecmascript_dialect && self.takes_all_of_ecmascript()
+    }
+
     /// Adds an entry to `flagged`. Returns false if the caller has to reject the text instead.
     #[cold]
     fn flag(&mut self, code: u32, start: usize, end: usize) -> bool {
-        if self.is_ecmascript && !self.compiles() {
+        if self.takes_all_of_ecmascript() && !self.compiles() {
             self.flagged.push((code, start as u32, end as u32));
         }
         self.has_legacy_octal |= self.compiles() || self.accepts_legacy_octal;
-        self.is_ecmascript || self.accepts_legacy_octal
+        self.takes_all_of_ecmascript() || self.accepts_legacy_octal
     }
 
     /// Drops the comments from `pos` on. That text is scanned again, possibly as something else.
@@ -737,7 +754,9 @@ impl<'a> Lexer<'a> {
                     (b'<', b'=') => self.set(T::LessThanLessThanEquals, pos, pos + 3),
                     (b'<', _) => self.set(T::LessThanLessThan, pos, pos + 2),
                     (b'=', _) => self.set(T::LessThanEquals, pos, pos + 2),
-                    (b'/', after) if self.is_jsx && !self.is_ecmascript && after != b'*' => {
+                    (b'/', after)
+                        if self.is_jsx && !self.takes_all_of_ecmascript() && after != b'*' =>
+                    {
                         self.set(T::LessThanSlash, pos, pos + 2);
                     }
                     (b'!', b'-')
@@ -1153,13 +1172,13 @@ impl<'a> Lexer<'a> {
             let is_name_char = match text.len() == usize::from(is_private) {
                 true => {
                     is_identifier_start(c)
-                        || self.is_ecmascript
+                        || self.takes_all_of_ecmascript()
                             && bun_core::lexer::is_recent_identifier_start(c as i32)
                 }
                 false => {
                     is_identifier_part(c)
                         || bun_core::lexer::is_type_script_identifier_part(c as i32)
-                        || self.is_ecmascript
+                        || self.takes_all_of_ecmascript()
                             && bun_core::lexer::is_recent_identifier_part(c as i32)
                 }
             };
@@ -1206,7 +1225,7 @@ impl<'a> Lexer<'a> {
             // wherever it can.
             kind = match kind.is_reserved_word() {
                 true => T::EscapedReservedWord,
-                false if self.is_ecmascript => {
+                false if self.is_in_ecmascript_file() => {
                     self.has_escaped_keyword = true;
                     T::Identifier
                 }
@@ -2530,9 +2549,10 @@ impl Lexer<'_> {
     }
 
     /// In TypeScript 5 and 6, which typescript-estree runs on, whitespace before the quote is enough for
-    /// `scanJsxAttributeValue` to leave the string to `scan`. Babel, acorn-jsx and oxc scan it like TypeScript 7.
+    /// `scanJsxAttributeValue` to leave the string to `scan`. Babel, acorn-jsx and oxc scan it like TypeScript 7, and so
+    /// does a formatter, which has to accept valid code.
     fn scans_jsx_strings_as_typescript_5(&self) -> bool {
-        self.family == ParserFamily::Estree && !self.is_ecmascript
+        self.family == ParserFamily::Estree && !self.is_ecmascript && !self.attach_comments
     }
 
     /// acorn, Babel, oxc and `bun run` skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a

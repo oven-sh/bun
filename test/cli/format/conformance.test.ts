@@ -62,7 +62,7 @@ test.skipIf(!hasRunner).concurrent.each([
     const isNotRun = (line: string) => line.startsWith("not run: ");
     expect(lines.filter(isNotRun)).toEqual(expected.split("\n").filter(isNotRun));
     // And something did run.
-    expect(stdout).toMatch(/^(?:format|as Prettier prints them): [1-9]/m);
+    expect(stdout).toMatch(/^(?:snapshot|as Prettier prints them): [1-9]/m);
     expect(exitCode).toBe(0);
   },
   5 * 60_000,

@@ -36,11 +36,12 @@ pub fn is_yaml_path(path: &[u8]) -> bool {
         b".yaml.sed",
         b".yml.mysql",
     ];
-    const NAMES: [&[u8]; 10] = [
+    const NAMES: [&[u8]; 11] = [
         b".clang-format",
         b".clang-tidy",
         b".clangd",
         b".gemrc",
+        b".releaserc",
         b"CITATION.cff",
         b"glide.lock",
         b"pixi.lock",

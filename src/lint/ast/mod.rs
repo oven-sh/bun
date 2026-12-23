@@ -58,9 +58,10 @@ pub use bun_sema::hir::{
     MappedModifier, MemberKind, PropKind, UnOp, VarKind,
 };
 
-use crate::language::LanguageOptions;
+use crate::language::{LanguageOptions, PrettierParser};
 use crate::span::Span;
 use bun_sema::atom::{Atom, Intern};
+use bun_sema::resolve::ScriptKind;
 use bun_sema::{bind, hir};
 use std::cell::{Cell, OnceCell};
 
@@ -413,6 +414,20 @@ impl<'a> File<'a> {
     #[inline]
     pub fn is_javascript(&self) -> bool {
         self.kind.is_js()
+    }
+
+    /// True if the text was parsed as TypeScript with JSX, whatever the file is called.
+    #[inline]
+    pub fn is_tsx(&self) -> bool {
+        self.kind == FileKind::Code(ScriptKind::Tsx)
+    }
+
+    /// [`LanguageOptions::prettier_parser`], or else Prettier's default for the language.
+    pub fn prettier_parser(&self) -> PrettierParser {
+        (self.language.prettier_parser).unwrap_or_else(|| match self.is_javascript() {
+            true => PrettierParser::Babel,
+            false => PrettierParser::TypeScript,
+        })
     }
 
     /// True if `hir::File::rare_syntax` has `bit`, a `hir::rare` flag. With several flags, true if any is set.

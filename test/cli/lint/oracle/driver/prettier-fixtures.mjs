@@ -86,10 +86,15 @@ function commandLines() {
   return found;
 }
 
+/** In the same order on every file system. */
+function entriesOf(root) {
+  const entries = fs.readdirSync(root, { withFileTypes: true, recursive: true }).map(entry => [path.join(entry.parentPath, entry.name), entry]);
+  return entries.sort(([a], [b]) => a.split(path.sep).length - b.split(path.sep).length || (a < b ? -1 : 1));
+}
+
 function readAll(root) {
   const files = {};
-  for (const entry of fs.readdirSync(root, { withFileTypes: true, recursive: true })) {
-    const file = path.join(entry.parentPath, entry.name);
+  for (const [file, entry] of entriesOf(root)) {
     if (entry.isFile() && !notCompared.test(entry.name)) files[path.relative(root, file)] = fs.readFileSync(file, "utf8");
   }
   return files;
@@ -113,8 +118,7 @@ const listed = text => [...new Set(text.split("\n").map(line => line.replace(/^\
 // Every file of a directory of fixtures. A link is `{ link }`.
 function fixturesOf(root) {
   const files = {};
-  for (const entry of fs.readdirSync(root, { withFileTypes: true, recursive: true })) {
-    const file = path.join(entry.parentPath, entry.name);
+  for (const [file, entry] of entriesOf(root)) {
     if (entry.isSymbolicLink()) files[path.relative(root, file)] = { link: fs.readlinkSync(file) };
     else if (entry.isFile()) files[path.relative(root, file)] = fs.readFileSync(file, "utf8");
   }

@@ -6023,6 +6023,18 @@ exports.format = async text => "by Prettier";
     expect(result.exitCode).toBe(2);
   });
 
+  test.each([
+    ["package.json", '{"prettier": {"tabWidth": 5}}'],
+    [".prettierrc", "tabWidth: 5"],
+    [".prettierrc.json", '{"tabWidth": 5}'],
+    [".prettierrc.yml", "tabWidth: 5"],
+    [".prettierrc.json5", "{tabWidth: 5}"],
+    [".prettierrc.toml", "tabWidth = 5"],
+  ])("skips a byte order mark in %s", async (name, config) => {
+    const result = await format({ [name]: `\uFEFF${config}`, "a.js": "{a}" }, ["a.js"], { reads: ["a.js"] });
+    expect(result).toMatchObject({ files: { "a.js": "{\n     a;\n}\n" }, exitCode: 0 });
+  });
+
   // The file is entirely sparse. Node fails with "Cannot create a string longer than 0x1fffffe8 characters".
   test("doesn't read a file too large for a JavaScript string, and still reads the others", async () => {
     const result = await format({ "a.json": "", "b.js": ugly }, ["--check", "."], {
@@ -6208,6 +6220,11 @@ exports.format = async text => "by Prettier";
     ],
     ["--plugin", {}, ["--plugin", "@prettier/plugin-oxc"]],
   ])("@prettier/plugin-oxc, set by %s, only swaps the parser and changes nothing", async (_, files, flags = []) => {
+    const yuku = JSON.parse(JSON.stringify({ files, flags }).replaceAll("oxc", "yuku"));
+    const other = await format({ ...yuku.files, "a.js": ugly }, ["--log-level=warn", ...yuku.flags], {
+      reads: ["a.js"],
+    });
+    expect(other).toMatchObject({ stderr: "", files: { "a.js": formatted }, exitCode: 0 });
     const result = await format({ ...files, "a.js": ugly, "a.ts": "let  a: 1\n" }, ["--log-level=warn", ...flags], {
       reads: ["a.js", "a.ts"],
     });
@@ -6263,8 +6280,13 @@ exports.format = async text => "by Prettier";
       "h.MD": "#   h\n",
       "i.yaml.sed": "a:   1\n",
       "j.frag": script,
+      "k.hujson": json,
+      ".secrets.baseline": json,
+      ".releaserc": "a:   1\n",
     };
     expect(await different(files, [])).toEqual([
+      ".releaserc",
+      ".secrets.baseline",
       "a.es6",
       "b.jsm",
       "c.start.frag",
@@ -6274,6 +6296,7 @@ exports.format = async text => "by Prettier";
       "h.MD",
       "i.yaml.sed",
       "Jakefile",
+      "k.hujson",
     ]);
     expect(await different({ ...files, ".oxfmtrc.json": "{}\n" }, [])).toEqual([
       "Jakefile",
@@ -7169,6 +7192,8 @@ module.exports = {};
     "function f(this) {}",
     "class A { get a?() {} }",
     "export export class A {}",
+    "for (const a, b of c);",
+    "class A { #a; b() { delete (this.#a); } }",
   ])("syntax that only TypeScript's parser accepts is a syntax error in JavaScript: %j", async code => {
     const result = await format({ "a.js": code + "\n" }, ["a.js"], { reads: ["a.js"] });
     expect(result.files).toEqual({ "a.js": code + "\n" });
@@ -7346,6 +7371,17 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     ["a.ts", "({ a!: 1 });"],
     ["a.ts", "({ a?() {} });"],
     ["a.ts", "({ a? } = b);"],
+    ["a.tsx", "async class A {}"],
+    ["a.ts", 'import defer "a";'],
+    ["a.ts", "function f() { import a from b; }"],
+    ["a.ts", 'declare import "a";'],
+    ["a.ts", "export export {};"],
+    ["a.ts", "declare export as namespace a;"],
+    ["a.ts", "a = @b export class {};"],
+    ["a.tsx", "<a #b />;"],
+    // oxfmt 0.72 drops the modifier.
+    ["a.ts", "class A { default a }"],
+    ["a.js", "@a export {};"],
   ])("with an .oxfmtrc.json, code that OXC's parser rejects is a syntax error: %s: %j", async (name, code) => {
     const files = { [name]: code + "\n" };
     const result = await format({ ...files, ".oxfmtrc.json": "{}\n" }, [name], { reads: [name] });
@@ -7370,10 +7406,487 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     ["a.js", "if (a) label: function f() {}"],
     ["a.js", 'import("m", { with: { type: 1 } });'],
     ["a.ts", "class C<const A> {}\nfunction g<const A>() {}\ninterface I<in out A> {}"],
+    ["a.ts", '010;\nf<T>("\\033");'],
+    ["a.tsx", "<a\\u0062 c\\u0064 />;"],
   ])("with an .oxfmtrc.json, code that OXC's parser accepts is formatted: %s: %j", async (name, code) => {
     const result = await format({ [name]: code + "\n", ".oxfmtrc.json": "{}\n" }, ["--check", name]);
     expect(result.stderr).not.toMatch(anError);
     expect(result.exitCode).toBe(0);
+  });
+
+  test("with an .oxfmtrc.json, `let` before a keyword on the next line is a name, as for oxfmt 0.81", async () => {
+    const result = await format({ "a.js": "let\nif (a) b;\n", ".oxfmtrc.json": "{}\n" }, ["a.js"], { reads: ["a.js"] });
+    expect(result).toMatchObject({ files: { "a.js": "let;\nif (a) b;\n" }, exitCode: 0 });
+  });
+
+  // The key is an extension and the parsers with which Prettier 3.10.3 formats the code. The others reject it.
+  describe("the parser decides what is accepted", () => {
+    const withTypes = {
+      "ts: typescript babel-ts oxc-ts yuku-ts": [
+        "return;",
+        "let\nif (a) b;",
+        "(a as B) = 1;",
+        "(a as const) = b;",
+        "a! = 1;",
+        "class A { constructor(); constructor() {} }",
+        "export default function a(); export default function a() {}",
+        "<T>a;",
+      ],
+      "ts: typescript babel-ts yuku-ts": [
+        "a: enum A {}",
+        "a: declare var b;",
+        "function f(a? = 1) {}",
+        "function f(a?, b) {}",
+        "function f(a, this) {}",
+        "function f<any>() {}",
+        "class A { set a(b?) {} }",
+        "class A { set a(b = 1) {} }",
+        "class A { set a(b): void {} }",
+        "class A { get a<T>() {} }",
+        "class A { constructor(): void {} }",
+        "class A { constructor(this: B) {} }",
+        "class A { [a: 1]: 1 }",
+        "class A { constructor(private constructor) {} }",
+        "class A { *a(); *a() {} }",
+        "class A { readonly accessor a }",
+        "class A { static a!: B }",
+        "abstract class A { private abstract a }",
+        "declare class A { #a = 1 }",
+        "declare class A { *a() }",
+        "declare namespace A { b; }",
+        "declare namespace A { declare let b; }",
+        'module "a" {}',
+        "class any {}",
+        "interface any {}",
+        "enum any {}",
+        "type any = 1;",
+        "type A = { [a: boolean]: 1 };",
+        "type A = [...a?: B];",
+        "interface A<const B> {}",
+        'import a from "a" with { b: "c", b: "d" };',
+      ],
+      "ts: typescript babel-ts oxc-ts": [
+        "class A<in const B> {}",
+        '{ import a from "a"; }',
+        "{ export const a = 1; }",
+        "a: export const b = 1;",
+      ],
+      "ts: typescript oxc-ts yuku-ts": [
+        "module a {}",
+        "function f(a = 1);",
+        "@a`b` class A {}",
+        'import a from "a" assert { b: "c" };',
+      ],
+      "ts: babel-ts oxc-ts yuku-ts": [
+        "class A extends B<<T>() => void> {}",
+        '/// <reference path="a />\na;',
+        "(a)\n{}",
+        "010;",
+        "09;",
+        '"\\033";',
+        'import source a from "a";',
+        'import.source("a");',
+      ],
+      "ts: typescript babel-ts": [
+        "type A = { [a: string] };",
+        "function f(...a?) {}",
+        "function f(...a,) {}",
+        "let [...a,] = b;",
+        "[...a,] = b;",
+        "let [a];",
+        "const a;",
+        "a?.b = 1;",
+        "(a?.b)! = c;",
+        "a: declare class A {}",
+        "a: abstract class A {}",
+        "function* f() { let yield; }",
+        'import { a as await } from "a";',
+        "({ #a: b } = c);",
+      ],
+      "ts: typescript oxc-ts": ["a = @b declare class {};", "class A { static accessor prototype }"],
+      "ts: typescript yuku-ts": [
+        "function f(a, this) {} class A { static public a }",
+        "(this: A) => 1;",
+        "declare class A { a = 1 }",
+        "declare class A { a() {} }",
+        "declare namespace A { using b = c; }",
+        "declare namespace A { await using b = c; }",
+        "declare import a = b.c;",
+        "class A { static public a }",
+        "class A { declare override a }",
+        "class A { override declare a }",
+        "class A { accessor a? }",
+        "abstract class A { static abstract a }",
+        "abstract class A { abstract #a }",
+        "type A = readonly B;",
+        'import type { type A } from "a";',
+        "export type { type A };",
+        "namespace A { export = b; }",
+        'namespace A { import b from "b"; }',
+        'namespace A { export * from "b"; }',
+        "namespace A { export as namespace b; }",
+        "namespace A { export default b; }",
+        "namespace A { await 1; }",
+      ],
+      "ts: babel-ts oxc-ts": ["for (var a = 1 in b);", "for (var a = [b in c] in d);"],
+      "ts: oxc-ts yuku-ts": ["a as B = 1;"],
+      "ts: typescript": [
+        "(a?.())! = b;",
+        'declare import "a";',
+        'export import a from "a";',
+        "export export {};",
+        'export export * from "a";',
+        "{ export export default a; }",
+        "declare export = a;",
+        "export export as namespace a;",
+        "a = @b export class {};",
+        "/a/gg;",
+        "/a/uv;",
+        "switch (a) { case 1: using b = c; }",
+        'import.defer<T>("a");',
+      ],
+      "ts: babel-ts": ["`\\u`;", "for (let a = 1 in b);", "<a />;"],
+      "ts: oxc-ts": ["function <T>() {}", "declare function ();", "class A implements B, if {}"],
+      "ts: yuku-ts": ["await (); import.meta;"],
+      "ts:": [
+        "function f() { import a from b; }",
+        "function f() { export * from b; }",
+        "function f() { export { a } from b; }",
+        "function f() { import a = require(b); }",
+        "import < T;",
+        "a = import<T>;",
+        "let a, class;",
+        "class A { accessor constructor }",
+        "abstract export class A {}",
+        'import a from "a" with { b: 1 };',
+      ],
+      "tsx: typescript babel-ts oxc-ts yuku-ts": [
+        "<a-b.c />;",
+        "class A implements \u{1d4b3} {}",
+        "class A implements yield {}",
+      ],
+      "tsx: babel-ts oxc-ts yuku-ts": ["<// a\nb />;", "a </b/.c;"],
+      "tsx: typescript": ["<a>{b, c}</a>;"],
+      "tsx: oxc-ts": ["<a\\u0062 />;", "<a b\\u0063 />;"],
+      "tsx:": ["async class A {}"],
+      "mts: typescript babel-ts oxc-ts yuku-ts": ["<T>a;"],
+      "mts: typescript babel-ts yuku-ts": ["new.target;"],
+      "cts: typescript babel-ts oxc-ts": ['import a from "a";'],
+      "cts: typescript yuku-ts": ["import.meta;"],
+      "cts: typescript": ["await a;", "for await (a of b);"],
+      "d.ts: typescript babel-ts oxc-ts yuku-ts": ["const a: B;"],
+      "d.mts: typescript babel-ts oxc-ts yuku-ts": ["const a: B;"],
+      "d.cts: typescript babel-ts oxc-ts yuku-ts": ["const a: B;"],
+      "d.css.ts: typescript babel-ts": ["const a: B;"],
+      "txt: typescript babel-ts oxc-ts yuku-ts": ["<a />;", "<T>a;", "const a: B;"],
+      "txt:": ["<a></a>; <T>a;"],
+      "js: typescript babel-ts oxc-ts yuku-ts": ["type A = 1;"],
+      "js: babel-ts oxc-ts yuku-ts": [
+        "010;",
+        'import source a from "a";',
+        "class A { #a; m(b) { return b?.#a } }",
+        "a.\nb instanceof c;",
+        "var \ua7cd;",
+        // Prettier's `oxc-ts` lacks these, and `yuku-ts` the last two.
+        "<a />.b;",
+        "<a />();",
+        "for (var a = <a b={c in d} />;;);",
+        "new <a />;",
+        "class A extends <a /> {}",
+      ],
+    };
+    const withoutTypes = {
+      "js: babel acorn espree meriyah oxc yuku": ["return;", "<a-b.c />;", '/// <reference path="a />\na;'],
+      "js: babel acorn meriyah oxc yuku": ["a.#b;"],
+      "js: babel acorn espree meriyah": ["for (using o\\u0066 of a);"],
+      "js: babel acorn oxc yuku": ["super.a;"],
+      "js: babel meriyah oxc yuku": [
+        "let\nif (a) b;",
+        "@a class A {}",
+        "@(a()()) class A {}",
+        "@a.b.c() class A {}",
+        "class A { accessor a; }",
+        "class A { static { arguments: for (;;) break arguments; } }",
+        'import defer * as a from "a";',
+        'import source a from "a";',
+        'import.source("a");',
+        "<a>{...b}</a>;",
+        "/(/;",
+        "let a, a;",
+        'function f(a, a) { "use strict"; }',
+        "export { a };",
+      ],
+      "js: babel meriyah yuku": ["export let a; export { a };"],
+      "js: babel oxc yuku": ["break;", "a: { continue a; }"],
+      "js: meriyah oxc yuku": ["class A { #a; #a; }"],
+      "js: babel acorn": ['if (a) { import b from "b"; }', "a: export const b = 1;"],
+      "js: babel meriyah": ["f() = 1;", "f()++;", "for (f() in a);"],
+      "js: babel yuku": ['import a from "a" with { b: "c", b: "d" };'],
+      "js: acorn espree": ['new import("a").b;', 'new import("a")`b`;', "<a>{b, c}</a>;"],
+      "js: meriyah yuku": ["export default a; export { b as default };"],
+      "js: babel": ["class A { a(@b c) {} }"],
+      "js: oxc": ["class {}", "class A { static accessor prototype }"],
+      "js: yuku": ["await (); import.meta;"],
+      "js:": [
+        "class A { a? }",
+        "export default interface A {}",
+        "export default abstract class A {}",
+        "export export {};",
+        'export import a from "a";',
+        "a = @b export class {};",
+        "switch (a) { case 1: using b = c; }",
+        "/a/gg;",
+        "class A { static { return; } }",
+        "function f() { for await (a of b); }",
+        "function f() { await using a = b; }",
+        "f() ||= 1;",
+        '"use strict"; f() = 1;',
+        'function a() { "use strict"; f() = 1; }',
+        "class A { a() { f() = 1; } }",
+        "class A extends B { constructor() { super() = 1; } }",
+        "class A { a(@b ...c) {} }",
+        "({ ...{ a } } = b);",
+        "({ #a: 1 });",
+        "let if (a) b;",
+        "import.a;",
+        "new.a;",
+        'export { a as "\\ud800" };',
+        "type A = 1;",
+      ],
+      "mjs: babel acorn oxc": ["return;"],
+      "mjs: babel acorn": ["let await;"],
+      "mjs: babel yuku": ["new.target;"],
+      "mjs:": ["f() = 1;"],
+      "cjs: babel acorn espree meriyah oxc yuku": ["return;", "new.target;"],
+      "cjs: babel": ['import a from "a";'],
+      "cjs: yuku": ["import.meta;"],
+      "cjs:": ["await a;", "for await (a of b);", "await using a = b;"],
+      // Prettier rejects the second.
+      "ts: babel acorn espree meriyah oxc yuku": ["<a />;", "type A = 1;"],
+    };
+    const forFlow = {
+      "js: flow": [
+        "while (1) { a: { continue a; } }",
+        "while (1) { class A { static { break; } } }",
+        "class A { static { return; } }",
+        "({ ...{ a } } = b);",
+      ],
+      "js:": [
+        "break;",
+        "a: { continue a; }",
+        "a: export const b = 1;",
+        "let\nif (a) b;",
+        "@a()() class A {}",
+        'import a from "a" assert { b: "c" };',
+        "f() = 1;",
+        "(a as B) = 1;",
+      ],
+      // Prettier accepts it.
+      "ts:": ["type A = {| a: 1 |};"],
+    };
+    test.each<[string, Record<string, string[]>]>([
+      ...["typescript", "babel-ts", "oxc-ts", "yuku-ts"].map(it => [it, withTypes] as [string, typeof withTypes]),
+      ...["babel", "acorn", "espree", "meriyah", "oxc", "yuku"].map(it => [it, withoutTypes] as [string, {}]),
+      ["flow", forFlow],
+    ])("%s", async (parser, table) => {
+      const rows = Object.entries(table).flatMap(([key, codes]) => codes.map(code => [...key.split(":"), code]));
+      const nameOf = (row: string[]) => `a${rows.indexOf(row)}.${row[0]}`;
+      const files = Object.fromEntries(rows.map(row => [nameOf(row), `${row[2]}\n`]));
+      const { stderr } = await format(files, ["--check", "--parser", parser, ...Object.keys(files)]);
+      expect(rows.filter(row => !syntaxErrorIn(nameOf(row)).test(stderr))).toEqual(
+        rows.filter(row => row[1].split(" ").includes(parser)),
+      );
+    });
+
+    test.each([
+      // Prettier drops a token.
+      ["typescript", "a.ts", 'import defer "a";'],
+      ["oxc-ts", "a.ts", "class A { default a }"],
+      ["oxc", "a.js", "@a export {};"],
+      ["oxc", "a.js", "@a abstract class A {}"],
+      // Prettier takes the element for a type assertion.
+      ["babel-ts", "a.tsx", "<a><b>c</b></> a;"],
+      ["babel-ts", "a.js", "<a>b;"],
+      // TypeScript 7.1 rejects it.
+      ["typescript", "a.tsx", "<a #b />;"],
+      // Only `typescript` accepts these.
+      ["babel-ts", "a.ts", 'import defer "a";'],
+      ["babel-ts", "a.ts", "export { default };"],
+      ["babel-ts", "a.ts", "export { if as a };"],
+      ["babel-ts", "a.ts", 'import a from "a" with { #b: "c" };'],
+    ])("%s leaves %s as it is: %j", async (parser, name, code) => {
+      const files = { [name]: `${code}\n` };
+      const result = await format(files, ["--parser", parser, name], { reads: [name] });
+      expect(result.stderr).toMatch(syntaxErrorIn(name));
+      expect(result).toMatchObject({ files, exitCode: 2 });
+    });
+
+    test("a TypeScript file with an error isn't read again as JavaScript", async () => {
+      const call = 'const a = useState<string>("");\n';
+      const files = { "a.tsx": `a?.b<T>\`c\`;\n${call}`, "b.ts": `a?.b<T>\`c\`;\n${call}` };
+      const blocks = { "c.md": "```ts\nfunction f() { import a from b; }\n```\n" };
+      for (const config of [{}, { ".oxfmtrc.json": "{}" }, { ".prettierrc": '{ "parser": "babel-ts" }' }]) {
+        const result = await format({ ...files, ...config }, Object.keys(files), { reads: Object.keys(files) });
+        expect(result).toMatchObject({ files, exitCode: 2 });
+      }
+      for (const config of [{}, { ".oxfmtrc.json": "{}" }]) {
+        expect(await different({ ...blocks, ...config }, ["c.md"])).toEqual([]);
+      }
+      const forOxfmt = { "a.tsx": `class A {\n  set a(b = 1) {}\n}\n${call}`, "b.ts": "let a: \\u0073tring;\n" };
+      const result = await format({ ...forOxfmt, ".oxfmtrc.json": "{}" }, [], { reads: Object.keys(forOxfmt) });
+      expect(result).toMatchObject({ files: forOxfmt, exitCode: 2 });
+    });
+
+    test.each([
+      ["babel-ts", "a.ts", "0777;\nf<T>(1);"],
+      ["babel-ts", "a.tsx", 'useState<string>("\\033[31m");'],
+      // Prettier reads an element in the first, and drops the comma in the second.
+      ["babel-ts", "a.ts", "<a>b < /a>/g;"],
+      ["babel-ts", "a.ts", "<a />;\n<T,>(a) => b;"],
+      // Prettier prints two comparisons.
+      ["typescript", "a.js", 'type A = 1;\nuseState<string>("");'],
+      ["typescript", "a.js", 'declare global {}\nuseState<string>("");'],
+      ["typescript", "a.js", 'declare export {};\nuseState<string>("");'],
+      ...["babel", "acorn", "espree", "meriyah", "oxc", "yuku"].map(it => [it, "a.ts", "f<T>(a);\nnew A<B>(c);"]),
+      ["babel", "a.tsx", "<a b={f<T>(c)} />;"],
+      ["babel", "a.mts", "<a b={f<T>(c)} />;"],
+      ["babel", "a.d.ts", "export const a: B<C>;"],
+      ["babel-flow", "a.cts", "a<b>`c`;"],
+      ["flow", "a.ts", "type A<B> = {\n  [C in B]: D;\n};"],
+    ])("%s keeps the angle brackets in %s: %j", async (parser, name, code) => {
+      const result = await format({ [name]: ` ${code}\n` }, ["--parser", parser, name], { reads: [name] });
+      expect(result).toMatchObject({ files: { [name]: `${code}\n` }, exitCode: 0 });
+    });
+
+    test("typescript reads a JavaScript file without types as JavaScript", async () => {
+      const result = await format({ "a.js": "x = a < b >\n c;\n" }, ["--parser", "typescript", "a.js"], {
+        reads: ["a.js"],
+      });
+      expect(result.files["a.js"]).toMatch(/^x = \(?a < b\)? > c;\n$/);
+    });
+
+    test("an element is only called from the next line in a JavaScript file", async () => {
+      const files = { "a.js": "<a />\n(b);\n", "a.tsx": "<a />\n(b);\n" };
+      const result = await format(files, ["--parser", "babel-ts", "a.js", "a.tsx"], { reads: ["a.js", "a.tsx"] });
+      expect(result.files).toEqual({ "a.js": "(<a />)(b);\n", "a.tsx": "<a />;\nb;\n" });
+    });
+
+    // The parser that Prettier or oxfmt infers rejects these, and `bun run` accepts them.
+    test("without `parser`, code that the inferred parser lacks is formatted", async () => {
+      const assertion = 'import a from "a" assert { type: "json" };\n';
+      const files = {
+        "a.js.flow": assertion,
+        "b.js.flow": "@(a()())\nclass A {}\n",
+        "c.svelte": `<script>\n  ${assertion}</script>\n`,
+        "d.ts": "(class extends f<<T>(v: T) => void> {});\n",
+        "e.ts": 'import source a from "a";\n',
+        "e.md": '```mts\nimport source a from "a";\n```\n',
+        "f.cjs": "import.meta;\nfor await (a of b);\n",
+        "g": '#!/usr/bin/env tsx\nimport source a from "a";\n',
+      };
+      const names = Object.keys(files);
+      const spaced = Object.fromEntries(Object.entries(files).map(([name, it]) => [name, it.replace(" ", "  ")]));
+      spaced["b.js.flow"] = "@a()()\nclass A {}\n";
+      for (const name of ["c.svelte", "g"] as const) spaced[name] = files[name].replace("import", "import ");
+      const result = await format(spaced, ["--plugin", "prettier-plugin-svelte", ...names], { reads: names });
+      expect(result).toMatchObject({ files, exitCode: 0 });
+      const comma = await format({ "a.tsx": "<p>{1, 2}</p>;\n", ".oxfmtrc.json": "{}" }, [], { reads: ["a.tsx"] });
+      expect(comma).toMatchObject({ files: { "a.tsx": "<p>{(1, 2)}</p>;\n" }, exitCode: 0 });
+    });
+
+    test("an assignment to a cast in a Vue template is formatted", async () => {
+      const vue = (a: string, b: string) =>
+        `<script lang="ts"></script>\n\n<template>\n  <a @b="${a}" @c="${b}" />\n</template>\n`;
+      const result = await format({ "a.vue": vue("(d as const)=e", "(f?.g)!  = h") }, [], { reads: ["a.vue"] });
+      expect(result.files).toEqual({ "a.vue": vue("(d as const) = e", "(f?.g)! = h") });
+    });
+  });
+
+  // What Prettier 3.10.3 prints.
+  test.each([
+    [
+      "typescript",
+      "a.js",
+      "({ 'a': 1, '1': 2 });\nclass A { 'a' = 1 }",
+      '({ a: 1, "1": 2 });\nclass A {\n  "a" = 1;\n}',
+    ],
+    ["babel", "a.es6", "({ 'a': 1, '1': 2 });\nclass A { 'a' = 1 }", "({ a: 1, 1: 2 });\nclass A {\n  a = 1;\n}"],
+    ["babel-ts", "a.ts", "abstract class A { abstract 'a' }", 'abstract class A {\n  abstract "a";\n}'],
+    ["babel-ts", "a.ts", "async () => a as B ? await c : d", "async () => ((a as B) ? await c : d);"],
+    ["babel-ts", "a.js", 'export /* a */ * as b from "c"', 'export /* a */ * as b from "c";'],
+    ["espree", "a.js", 'export /* a */ * as b from "c"', 'export * as /* a */ b from "c";'],
+    ["meriyah", "a.js", "a = /** @type {B} */ (c);", "a = /** @type {B} */ (c);"],
+    ["typescript", "a.ts", "a = /** @type {B} */ (c);", "a = /** @type {B} */ c;"],
+    [
+      "typescript",
+      "a.js",
+      "type A = { [B in C]: bool };\ntype D = { a: 1, b: 2 }",
+      "type A = { [B in C]: bool };\ntype D = { a: 1; b: 2 };",
+    ],
+  ])("`parser: %s` in an override decides how %s is printed: %j", async (parser, name, code, printed) => {
+    const config = JSON.stringify({ overrides: [{ files: name, options: { parser } }] });
+    const result = await format({ ".prettierrc": config, [name]: `${code}\n` }, [name], { reads: [name] });
+    expect(result.files).toEqual({ [name]: `${printed}\n` });
+    expect(result.exitCode).toBe(0);
+  });
+
+  // Prettier drops the parentheses, and with them the cast.
+  test.each(["typescript", "oxc-ts", "espree", "flow"])(
+    "`parser: %s` keeps a type cast in JavaScript",
+    async parser => {
+      const code = "a = /** @type {B} */ (c).d;\n";
+      const files = { "a.js": code, "b.jsx": code, "c.mjs": code, "d.cjs": code };
+      expect(await different(files, ["--parser", parser, ...Object.keys(files)])).toEqual([]);
+    },
+  );
+
+  test("the language of a code block or a script decides on its parser", async () => {
+    const fenced = (blocks: string[][], at: 1 | 2) =>
+      blocks.map(it => `\`\`\`${it[0]}\n${it[at]}\n\`\`\`\n`).join("\n");
+    const blocks = [
+      ["flow", "type  A = {| a: 1 |}", "type A = {| a: 1 |};"],
+      ["hujson", '{"a":1,}', '{ "a": 1 }'],
+      ["mts", "let  a = <T,>() => <b />", "let a = <T,>() => <b />;"],
+      ["angular-ts", "let  a: 1", "let a: 1;"],
+    ];
+    const scripts = [
+      ['<script lang="flow">', "type  A = {| a: 1 |}", "type A = {| a: 1 |};"],
+      ['<script lang="hujson">', '{"a":1,}', '{ "a": 1 }'],
+      ["<script>", "// @flow\n  type  A = {| a: 1 |}", "// @flow\n  type A = {| a: 1 |};"],
+      ["<script>", "// @flow\n  function  f(a /*: string */) {}", "// @flow\n  function f(a /*: string */) {}"],
+      ['<script lang="angular-ts">', "let  a: 1", "let  a: 1"],
+    ];
+    const html = (at: 1 | 2) => scripts.map(it => `${it[0]}\n  ${it[at]}\n</script>\n`).join("");
+    const result = await format({ "a.md": fenced(blocks, 1), "a.html": html(1) }, [], { reads: ["a.md", "a.html"] });
+    expect(result.files).toEqual({ "a.md": fenced(blocks, 2), "a.html": html(2) });
+    // oxfmt 0.81 knows neither.
+    const vue = {
+      "a.vue": '<custom lang="hujson">\n{"a":1,}\n</custom>\n',
+      "b.vue": '<script lang="flow">\ntype  A = {| a: 1 |}\n</script>\n',
+    };
+    expect(await different(vue, [])).toEqual(["a.vue", "b.vue"]);
+    expect(await different({ ...vue, ".oxfmtrc.json": "{}\n" }, [])).toEqual([]);
+  });
+
+  // As in Prettier's API. Its command line drops the option.
+  test("jsxBracketSameLine only applies to JSX, whatever bracketSameLine is, and oxfmt's config doesn't have it", async () => {
+    const element = (end: string) => `<div\n  aaaaaaaaaaaa="1"\n  bbbbbbbbbbbb="2"${end}\n  a\n</div>`;
+    const files = {
+      "a.jsx": `${element(">")};\n`,
+      "a.html": `${element("\n>")}\n`,
+      "b.html": `<script>\n  ${element(">").replaceAll("\n", "\n  ")};\n</script>\n`,
+    };
+    for (const config of [
+      '{ "printWidth": 30, "jsxBracketSameLine": true, "bracketSameLine": false }\n',
+      '{ "printWidth": 30, "bracketSameLine": false, "jsxBracketSameLine": true }\n',
+    ]) {
+      const names = Object.keys(files);
+      expect(await different({ ...files, ".prettierrc": config }, names)).toEqual([]);
+      const unformatted = { "a.jsx": files["a.jsx"].replace("  a\n", "a\n"), ".prettierrc": config };
+      expect((await format(unformatted, ["a.jsx"], { reads: ["a.jsx"] })).files).toEqual({ "a.jsx": files["a.jsx"] });
+      expect(await different({ ...files, ".oxfmtrc.json": config }, names)).toEqual(["a.jsx", "b.html"]);
+      expect(await different({ ...files, ".oxfmtrc.json": config }, ["--jsx-bracket-same-line", ...names])).toEqual([]);
+    }
   });
 
   test("accepts JavaScript's modifiers wherever they're valid", async () => {
@@ -8810,6 +9323,7 @@ try {
       const result = await format({ ".prettierrc": "{}", "src/.prettierrc.json": "{}", "src/a.js": "" }, [
         "--find-config-path",
         "src/a.js",
+        "--log-level=silent",
       ]);
       expect(result.raw).toBe("src/.prettierrc.json\n");
       expect(result.exitCode).toBe(0);
@@ -9572,6 +10086,12 @@ try {
         "a  =  1;\nb = 2;\nc = 3;\n",
         "",
       ],
+      ...["babel", "babel-ts", "typescript"].map(parser => [
+        ["--parser", parser, "--range-start", "7", "--range-end", "20"],
+        "// c\n  a  ( ) ;\n  b  ( ) ;  c ( ) ;\n",
+        "// c\n  a();\n  b();  c ( ) ;\n",
+        "",
+      ]),
       [["--range-start", "10", "--cursor-offset", "3"], "a  =  1;\nb  =  2;\n", "a  =  1;\nb = 2;\n", "3"],
       [["--insert-pragma"], "a\n", "/** @format */\n\na;\n", ""],
       [["--require-pragma"], js, js, ""],

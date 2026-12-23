@@ -284,6 +284,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             }
             EmbeddedParser::Html(parser) => self.print_embedded_html(code, parser),
             EmbeddedParser::Script(ScriptLanguage::JavaScript) => program(Syntax::Babel, self),
+            EmbeddedParser::Flow => program(Syntax::Flow, self),
             // oxfmt parses every script of a file with the same syntax.
             EmbeddedParser::Script(ScriptLanguage::TypeScript)
                 if self.options.script_flavor.is_oxfmt() =>
@@ -339,9 +340,17 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
 
     // ───────────────────────────── `embed` ─────────────────────────────
 
+    fn knows_flow_and_hujson(&self) -> bool {
+        !self.options.format.html_flavor.is_oxfmt()
+    }
+
     /// `inferElementParser`
     fn infer_element_parser(&self, id: Id) -> Option<EmbeddedParser> {
         let (tree, node) = (self.tree, &self.tree[id]);
+        let infer_parser = |language: &[u8]| match language {
+            b"flow" | b"js.flow" | b"hujson" if !self.knows_flow_and_hujson() => None,
+            _ => infer_parser(language),
+        };
         let by_attributes = || {
             let language = tree.attribute_value(id, b"lang").and_then(infer_parser);
             language.or_else(|| {

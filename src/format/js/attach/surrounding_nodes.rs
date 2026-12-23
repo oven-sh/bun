@@ -813,6 +813,19 @@ impl<'a, 'c> AttachContext<'a, 'c> {
                 following_node = args.first().map(|it| NodeOrName::Node(Node::Expr(it)));
             }
         }
+        // Only Babel has a node for the `* as a` of `export * as a from "b"`.
+        if let (false, Some(Node::Stmt(statement))) = (self.is_babel(), enclosing_node)
+            && let StmtKind::ExportStar {
+                alias: Some(name), ..
+            } = statement.kind()
+        {
+            let star = statement.export_star_offset().map(NodeOrName::Name);
+            for node in [&mut preceding_node, &mut following_node] {
+                if *node == star {
+                    *node = Some(NodeOrName::Name(name.span().start));
+                }
+            }
+        }
         if self.file.is_flow() {
             preceding_node = match preceding_node {
                 Some(node) => flow::preceding_node(node, enclosing_node, comment.start),

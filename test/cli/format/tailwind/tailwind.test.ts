@@ -971,10 +971,17 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
         stderr: "",
         files: [sortedCode, sortedCode, byBabel, inVue(sortedCode, ' lang="ts"')],
       });
-      expect(await run([plugin, "@prettier/plugin-oxc"])).toMatchObject({
-        stderr: "",
-        files: [code, code, byBabel, inVue(code, ' lang="ts"')],
-      });
+      // It doesn't know the parsers of @prettier/plugin-yuku.
+      for (const plugins of [
+        [plugin, "@prettier/plugin-oxc"],
+        [plugin, "@prettier/plugin-yuku"],
+        ["@prettier/plugin-yuku", plugin],
+      ]) {
+        expect(await run(plugins)).toMatchObject({
+          stderr: "",
+          files: [code, code, byBabel, inVue(code, ' lang="ts"')],
+        });
+      }
     });
 
     test("in Angular it looks at a template's text parts as written", async () => {

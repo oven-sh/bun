@@ -11,15 +11,16 @@ mod keywords;
 mod names;
 mod targets;
 
-use super::espree::{self, CommonJsExtension, OxcPasses};
-use super::{Stage, SyntaxError, oxc_typescript};
+use super::espree::{self, OxcPasses};
+use super::{Reporters, Stage, SyntaxError, oxc_typescript};
 use crate::ast::{
     Class, Expr, ExprTag, File, FnBody, Func, Handle, ImportAttributes, KeyKind, Name, Node, Param,
     Pat, PropKind, Stmt, StmtTag,
 };
+use crate::language::{PrettierParser, SourceType};
 use crate::span::Span;
 use crate::tokens::{next_token, skip_trivia, token_len};
-use crate::utils::oxlint::{can_be_script_or_module, has_module_syntax};
+use crate::utils::oxlint::{can_be_script_or_module, has_module_syntax, source_type};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{ClassOwner, Parent};
 use bun_sema::hir::{
@@ -48,6 +49,9 @@ fn misplaced_await_and_yield<'a>(file: &'a File<'a>, recorded: &[Diagnostic]) ->
     if recorded.is_empty() {
         return Vec::new();
     }
+    // For yuku a namespace is part of the top level.
+    let is_module_for_yuku =
+        file.prettier_parser() == PrettierParser::YukuTs && source_type(file) == SourceType::Module;
     let is_in_body = |at: u32| {
         let functions = (0..hir.fns.len() as u32).map(|it| Func::from_raw(file, it));
         let bodies = functions.filter_map(|it| match it.body() {
@@ -55,9 +59,8 @@ fn misplaced_await_and_yield<'a>(file: &'a File<'a>, recorded: &[Diagnostic]) ->
             FnBody::Expr(body) => Some(body.span()),
             _ => it.body_span(),
         });
-        let statements = hir
-            .modules
-            .iter()
+        let statements = (hir.modules.iter())
+            .filter(|_| !is_module_for_yuku)
             .filter_map(|it| hir.stmts.get(it.stmt.idx()));
         let namespaces = statements.map(|it| Span::new(it.start, it.loc.end));
         bodies
@@ -65,7 +68,7 @@ fn misplaced_await_and_yield<'a>(file: &'a File<'a>, recorded: &[Diagnostic]) ->
             .any(|it| it.start <= at && at < it.end)
     };
     // A file that can still turn out to be a module may have an `await` outside every function and namespace.
-    let can_be_module = crate::utils::oxlint::can_be_script_or_module(file);
+    let can_be_module = can_be_script_or_module(file) || is_module_for_yuku;
     let is_await = |it: &Diagnostic| it.kind == DiagnosticKind::Grammar && it.code == 1308;
     // Only the first `await` of `await await a` is reported.
     let follows_await = |at: u32| {
@@ -248,7 +251,8 @@ fn declarations_without_initializer<'a>(
             };
             let error = SyntaxError::oxc_error(Pat::new(file, it.pat).span(), message)
                 .help("Add an initializer (e.g. ` = undefined`) here")
-                .stage(Stage::Parser);
+                .stage(Stage::Parser)
+                .reported_by(Reporters::OxcYuku);
             // By then oxc has read the whole pattern, and in a `for` head it's at the `;`.
             match is_pattern(it) || is_in_head(*list) {
                 true => error.noticed_at(skip_trivia(file.text(), it.loc.end)),
@@ -1689,7 +1693,8 @@ fn module_attributes<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             // oxc compares it with the previous occurrence, after it has read the value.
             match seen.iter_mut().find(|it| it.0 == name) {
                 Some(before) => {
-                    let error = SyntaxError::redeclared("Identifier", name.bytes(), before.1, key);
+                    let error = SyntaxError::redeclared("Identifier", name.bytes(), before.1, key)
+                        .reported_by(Reporters::Oxc);
                     all.push(error.noticed_at(entry.span().end).stage(Stage::Parser));
                     before.1 = key;
                 }
@@ -1939,16 +1944,8 @@ pub(super) fn errors<'a>(
     if passes == OxcPasses::ParserAndSemantic {
         all.extend(class_without_name(file));
     }
-    match file.path() {
-        [.., b'.', b'c', b'j', b's'] => all.extend(espree::module_syntax_in_commonjs(
-            file,
-            CommonJsExtension::Cjs,
-        )),
-        [.., b'.', b'c', b't', b's'] => all.extend(espree::module_syntax_in_commonjs(
-            file,
-            CommonJsExtension::Cts,
-        )),
-        _ => {}
+    if !can_be_script_or_module(file) && source_type(file) == SourceType::CommonJs {
+        all.extend(espree::module_syntax_in_commonjs(file));
     }
     let recorded = file.hir.diagnostics;
     let recorded = stop
@@ -1974,12 +1971,15 @@ pub(super) fn errors<'a>(
     }
     all.extend(deferred_imports(file));
     all.extend(espree::for_await_outside_async(file));
-    all.extend(keywords::errors(file));
+    all.extend(keywords::errors(file, tool));
     all.extend(declarations_without_initializer(
         file,
         !file.is_javascript(),
     ));
     all.extend(declaration_list(file));
+    if let Some(parser) = file.language().prettier_parser {
+        all.retain(|it| it.is_reported_by(parser));
+    }
     // The sort is stable, so errors with the same key stay in the order of the checks above.
     crate::utils::sort::sort_by_key(&mut all, SyntaxError::order);
     discard_errors_like_oxc(file, &mut all);

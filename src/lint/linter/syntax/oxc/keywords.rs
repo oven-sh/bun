@@ -4,7 +4,7 @@
 //!
 //! Our parser records where such a name is used as an identifier. Few files have one, and the other files are skipped.
 
-use super::{Stage, SyntaxError};
+use super::{OxcTool, Reporters, Stage, SyntaxError};
 use crate::ast::{
     self, Class, Expr, ExprKind, File, Flags, FnKind, Func, Handle, MemberKind, Node, Pat, Stmt,
     StmtKind, StmtTag, TypeKind, TypeNode, TypeParam, UnOp, VarDecl, VarKind,
@@ -334,7 +334,7 @@ impl<'a> Checks<'a> {
                 self.error(at, message.to_vec())
             }
         };
-        self.errors.push(error.stage(Stage::Parser));
+        (self.errors).push(error.stage(Stage::Parser).reported_by(Reporters::OxcYuku));
     }
 
     /// oxc's parser accepts any word as an import specifier's local name and checks it afterwards.
@@ -348,7 +348,7 @@ impl<'a> Checks<'a> {
         let message =
             format!("Identifier expected. '{word}' is a reserved word that cannot be used here.");
         let error = self.error(at, message.into_bytes());
-        self.errors.push(error.stage(Stage::Parser));
+        (self.errors).push(error.stage(Stage::Parser).reported_by(Reporters::OxcYuku));
     }
 
     /// oxc's `parse_let`, for the statements that start at one of `lets`, where our parser parsed `let` as an
@@ -752,7 +752,7 @@ fn is_assigned_to(it: Expr, name: Atom) -> bool {
     false
 }
 
-pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
+pub(super) fn errors<'a>(file: &'a File<'a>, tool: OxcTool) -> Vec<SyntaxError> {
     let hir = &file.hir;
     if hir.keyword_identifier_positions.is_empty() {
         return Vec::new();
@@ -980,7 +980,8 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     };
     let positions = hir.keyword_identifier_positions.iter();
     let lets: SmallVec<[u32; 4]> = positions.copied().filter(is_let).collect();
-    if !lets.is_empty() {
+    // oxfmt's oxc reads such a `let` as a name.
+    if !lets.is_empty() && tool == OxcTool::Oxlint {
         checks.let_statements(&lets);
     }
     // The parser records the `a` in `export * as a from "b"` like a declared name, but oxc accepts any word there.

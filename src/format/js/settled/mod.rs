@@ -29,6 +29,7 @@ use crate::options::*;
 use crate::tailwind::Oxc;
 use crate::text::CommentKind;
 use bun_core::strings;
+use bun_lint::language::PrettierParser;
 
 /// Allocations that are reused for the next file.
 #[derive(Default)]
@@ -54,12 +55,17 @@ pub struct Scratch {
     are_imports_unsettled: bool,
 }
 
-fn are_options_supported(options: &FormatOptions) -> bool {
+fn are_options_supported(options: &FormatOptions, language: Language) -> bool {
+    let inferred = match language.is_typescript() {
+        true => PrettierParser::TypeScript,
+        false => PrettierParser::Babel,
+    };
     (1..=16).contains(&options.indent_width.value())
         && options.line_width.value() <= 10_000
         && options.experimental_operator_position != OperatorPosition::Start
         && !options.experimental_ternaries
-        && options.parser.is_none()
+        && (options.parser.as_deref())
+            .is_none_or(|it| PrettierParser::from_name(it) == Some(inferred))
         && (
             options.range_start,
             options.range_end,
@@ -199,7 +205,7 @@ fn check_with(
     let is_renamed = (options.filepath.as_deref()).is_some_and(|it| !it.is_empty() && it != path);
     let is_ascii = strings::is_all_ascii(text);
     if is_renamed
-        || !are_options_supported(options)
+        || !are_options_supported(options, language)
         || !is_text_supported(text, is_ascii)
         || !is_indented_alike(text, options)
     {

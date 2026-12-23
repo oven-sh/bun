@@ -59,7 +59,7 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
     }
     // Prettier compares the lowercased name with the extensions as listed, so the ones with an uppercase letter
     // (`.4DForm`, `.4DProject`, `.JSON-tmLanguage`) never match.
-    const FILENAMES: [&[u8]; 15] = [
+    const FILENAMES: [&[u8]; 16] = [
         b".all-contributorsrc",
         b".arcconfig",
         b".auto-changelog",
@@ -67,6 +67,7 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         b".htmlhintrc",
         b".imgbotconfig",
         b".nycrc",
+        b".secrets.baseline",
         b".tern-config",
         b".tern-project",
         b".watchmanconfig",
@@ -76,7 +77,7 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         b".jslintrc",
         b".swcrc",
     ];
-    const EXTENSIONS: [(&[u8], Parser); 37] = [
+    const EXTENSIONS: [(&[u8], Parser); 38] = [
         (b".importmap", Parser::JsonStringify),
         (b".json", Parser::Json),
         (b".avsc", Parser::Json),
@@ -99,6 +100,7 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         (b".jsonc", Parser::Jsonc),
         (b".code-snippets", Parser::Jsonc),
         (b".code-workspace", Parser::Jsonc),
+        (b".hujson", Parser::Jsonc),
         (b".sublime-build", Parser::Jsonc),
         (b".sublime-color-scheme", Parser::Jsonc),
         (b".sublime-commands", Parser::Jsonc),

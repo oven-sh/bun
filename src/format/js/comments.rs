@@ -14,7 +14,9 @@ use super::owners::Owners;
 use crate::options::{Flavor, FormatOptions};
 pub(crate) use bun_lint::ast::comments::Comment;
 use bun_lint::ast::{File, Node};
+use bun_lint::language::PrettierParser;
 use bun_lint::span::Span;
+use bun_sema::resolve::ScriptKind;
 use std::cell::Cell;
 
 /// Checks on a comment's text that only the formatter needs.
@@ -277,20 +279,19 @@ impl FileComments {
 
 pub(crate) static NO_COMMENTS: FileComments = FileComments::EMPTY;
 
-/// Only Babel, which Prettier uses for JavaScript, keeps the parentheses after `/** @type {T} */` in its tree. In
-/// TypeScript they're ordinary parentheses. oxfmt keeps them there too.
-fn keeps_type_casts(file: &File<'_>, flavor: Flavor, has_babel_tree: bool) -> bool {
-    has_babel_tree || file.is_javascript() || flavor.is_oxfmt()
+/// True if the parentheses after `/** @type {T} */` stay in the tree. Some of Prettier's parsers drop them in
+/// JavaScript too, which removes the cast.
+pub(crate) fn keeps_type_casts(file: &File<'_>, flavor: Flavor) -> bool {
+    use PrettierParser::{OxcTs, TypeScript};
+    flavor.is_oxfmt()
+        || !matches!(file.prettier_parser(), OxcTs | TypeScript)
+        || ScriptKind::from_file_name(file.path()).is_some_and(ScriptKind::is_javascript)
 }
 
 /// Returns the sorted offsets of every `(` that directly follows a type cast comment. If such a `(` wraps an
 /// expression, Prettier keeps the `ParenthesizedExpression`.
-pub(crate) fn cast_parens<'a>(
-    file: &'a File<'a>,
-    flavor: Flavor,
-    has_babel_tree: bool,
-) -> Vec<u32> {
-    if !keeps_type_casts(file, flavor, has_babel_tree) {
+pub(crate) fn cast_parens<'a>(file: &'a File<'a>, flavor: Flavor) -> Vec<u32> {
+    if !keeps_type_casts(file, flavor) {
         return Vec::new();
     }
     let text = file.text();
@@ -313,10 +314,9 @@ pub(crate) fn cast_parens<'a>(
 /// Attaches the comments of `file`. The result is cached in the file, so it lives as long as the handles.
 pub(crate) fn for_file<'a>(file: &'a File<'a>, options: &FormatOptions) -> &'a FileComments {
     let comments = file.extension(|| {
-        let has_babel_tree = super::context::has_babel_tree(file, options);
-        let cast_parens = cast_parens(file, options.flavor, has_babel_tree);
+        let cast_parens = cast_parens(file, options.flavor);
         let attach_options = attach::Options {
-            has_babel_tree,
+            has_babel_tree: file.prettier_parser().is_babel(),
             experimental_ternaries: options.experimental_ternaries,
             flavor: options.flavor,
         };

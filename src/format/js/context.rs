@@ -4,22 +4,11 @@ use super::comments::{Comments, FileComments};
 use super::utils::tailwindcss::TailwindContext;
 use crate::cursor::CursorRegion;
 use crate::ir::element::FormatElement;
-use crate::options::{FormatOptions, HtmlRoot, JavaScriptParser};
+use crate::options::{FormatOptions, JavaScriptParser};
 use bun_lint::ast::{Expr, File};
 use bun_lint::span::{Span, Spanned};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
-
-/// True if Prettier parses the code with a parser that has no `ChainExpression` around an optional chain. That's Babel,
-/// which parses JavaScript and every expression in HTML (even TypeScript ones), or `angular-estree-parser`. Prettier's
-/// `flow` parser produces ESTree's tree, with the `ChainExpression`.
-pub(crate) fn has_babel_tree(file: &File<'_>, options: &FormatOptions) -> bool {
-    let is_read_by_flow_parser =
-        file.is_flow() && !super::print::flow::is_parsed_by_babel_flow(options, file.path());
-    (file.is_javascript() && !is_read_by_flow_parser)
-        || options.in_html.has_babel_tree
-        || !matches!(options.in_html.root, HtmlRoot::None | HtmlRoot::Program)
-}
 
 pub(crate) struct JsFormatContext<'a> {
     /// `None` for a document that isn't JavaScript.
@@ -68,7 +57,7 @@ impl<'a> JsFormatContext<'a> {
     ) -> Self {
         Self {
             file: Some(file),
-            has_babel_tree: has_babel_tree(file, &options),
+            has_babel_tree: file.prettier_parser().is_babel(),
             comments: Comments::new(Some(file), options.flavor, comments),
             ..Self::without_file(options, comments)
         }
@@ -107,7 +96,8 @@ impl<'a> JsFormatContext<'a> {
             .expect("only JavaScript printers call `file()`, and they always have a file")
     }
 
-    /// See [`has_babel_tree`].
+    /// True if there's no `ChainExpression` around an optional chain. That's the tree of Babel, and of
+    /// `angular-estree-parser`.
     #[inline]
     pub(crate) fn has_babel_tree(&self) -> bool {
         self.has_babel_tree

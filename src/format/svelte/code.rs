@@ -15,7 +15,7 @@ use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
 use crate::{FormatError, write};
 use bun_core::strings;
-use bun_lint::linter::{TypesInJavaScript, prettier_rejection};
+use bun_lint::linter::prettier_rejection;
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 
@@ -353,7 +353,6 @@ fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) 
                 ..
             }
         ),
-        has_babel_tree: true,
         ..InHtml::default()
     };
     let ends_with_line_comment = out.foreign(|f| match js.kind {
@@ -424,7 +423,7 @@ fn write_printed_text(
 fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
     let mut error = None;
     parse.module(b"dummy.ts", content, &mut |file| {
-        error = prettier_rejection(file, TypesInJavaScript::Rejected);
+        error = prettier_rejection(file);
     });
     error.map_or_else(
         || message_and_offset(SyntaxError(Message::CannotBeFormatted, 0)),
@@ -451,7 +450,6 @@ fn write_body(
     let program = |syntax: Syntax, out: &mut Writer<'_, '_>| {
         let in_html = InHtml {
             root: HtmlRoot::Program,
-            has_babel_tree: syntax == Syntax::BabelTs,
             ..InHtml::default()
         };
         let (source_type, flavor) = (SourceType::Unknown, settings.script_flavor);

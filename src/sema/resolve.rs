@@ -660,6 +660,8 @@ pub enum ParserFamily {
     Tsc,
     /// ESLint's parsers and `flow-parser`.
     Estree,
+    /// The same with `import source`.
+    Meriyah,
     /// Accepts what only Babel accepts, with the plugins that Prettier enables.
     Babel,
     /// Accepts what oxc accepts and ESLint's parsers don't:
@@ -681,7 +683,8 @@ pub enum ParserFamily {
 pub struct Dialect {
     pub family: ParserFamily,
     /// Parses JavaScript per ECMAScript, with Annex B and JSX, the way acorn and Babel do, where TypeScript's parser
-    /// rejects valid code or parses it differently. Doesn't affect TypeScript files.
+    /// rejects valid code or parses it differently. Doesn't affect TypeScript files. A formatter also sets it for a
+    /// JavaScript file that oxc's dialect reads as TSX.
     pub ecmascript: bool,
     /// The file is a script. With `ecmascript`, a JavaScript file is one no matter what's in it.
     /// Otherwise a file is one unless it has module syntax, whatever its extension.

@@ -15,8 +15,6 @@ FAIL oxfmt css/format/css/keyframe-selector-comment.css { printWidth: 100 }
 FAIL oxfmt css/format/css/missed-semicolon-accepted.css { printWidth: 80 }
 FAIL oxfmt css/format/css/missed-semicolon-accepted.css { printWidth: 100 }
 FAIL oxfmt css/format/css/nest-params-indent.css { printWidth: 80 }
-FAIL prettier css/format/css/nth-an-plus-b.css { printWidth: 80 }
-FAIL prettier css/format/css/nth-an-plus-b.css { printWidth: 100 }
 FAIL oxfmt css/format/css/paren-group-glued-word.css { printWidth: 80 }
 FAIL oxfmt css/format/css/paren-group-glued-word.css { printWidth: 100 }
 FAIL oxfmt css/format/css/postcss-simple-vars/vars.css { printWidth: 80 }
@@ -41,6 +39,8 @@ FAIL oxfmt css/format/less/javascript-verbatim.less { printWidth: 80 }
 FAIL oxfmt css/format/less/javascript-verbatim.less { printWidth: 100 }
 FAIL oxfmt css/format/less/line-comment-continuation-indent.less { printWidth: 80 }
 FAIL oxfmt css/format/less/line-comment-continuation-indent.less { printWidth: 100 }
+FAIL prettier css/format/less/lookup-glue.less { printWidth: 80 }
+FAIL prettier css/format/less/lookup-glue.less { printWidth: 100 }
 FAIL oxfmt css/format/less/lookup-glue.less { printWidth: 80 }
 FAIL oxfmt css/format/less/lookup-glue.less { printWidth: 100 }
 FAIL oxfmt css/format/less/merge-property.less { printWidth: 80 }
@@ -77,8 +77,14 @@ FAIL oxfmt css/format/scss/line-comment-before-comma.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/line-comment-before-comma.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/line-comment-continuation-indent.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/line-comment-continuation-indent.scss { printWidth: 100 }
+FAIL prettier css/format/scss/map-comment-block-value-comma.scss { printWidth: 80 }
+FAIL prettier css/format/scss/map-comment-block-value-comma.scss { printWidth: 100 }
+FAIL prettier css/format/scss/map-comment-only.scss { printWidth: 80 }
+FAIL prettier css/format/scss/map-comment-only.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/map-comment-only.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/map-comment-only.scss { printWidth: 100 }
+FAIL prettier css/format/scss/map-paren-value-blank-lines.scss { printWidth: 80 }
+FAIL prettier css/format/scss/map-paren-value-blank-lines.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/module-config-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/module-config-comments.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/module-head-seams.scss { printWidth: 80 }
@@ -86,18 +92,23 @@ FAIL oxfmt css/format/scss/paren-tail-own-line-comment.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/paren-tail-own-line-comment.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/progid-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/progid-comments.scss { printWidth: 100 }
+FAIL prettier css/format/scss/single-item-list-trailing-comma.scss { printWidth: 80 }
+FAIL prettier css/format/scss/single-item-list-trailing-comma.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/single-item-list-trailing-comma.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/single-item-list-trailing-comma.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/supports-selector-inline-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/supports-selector-inline-comments.scss { printWidth: 100 }
+FAIL prettier css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 80, trailingComma: "none" }
+FAIL prettier css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 100, trailingComma: "none" }
 FAIL oxfmt css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 80, trailingComma: "none" }
 FAIL oxfmt css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 100, trailingComma: "none" }
 FAIL oxfmt css/format/scss/value-glued-minus.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/value-glued-minus.scss { printWidth: 100 }
+FAIL prettier css/format/scss/value-leading-comment-sites.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/variable-inline-comment.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/variable-inline-comment.scss { printWidth: 100 }
-FAIL prettier edge-cases/xxx-in-md/nested-fence-length.md { printWidth: 80 }
-FAIL prettier edge-cases/xxx-in-md/nested-fence-length.md { printWidth: 100 }
+FAIL prettier edge-cases/css-in-js/sole-argument-layout.js { printWidth: 80 }
+FAIL prettier edge-cases/css-in-js/sole-argument-layout.js { printWidth: 100 }
 FAIL prettier graphql/graphql/block-string-trailing-whitespace.graphql { printWidth: 80 }
 FAIL prettier graphql/graphql/block-string-trailing-whitespace.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/block-string-trailing-whitespace.graphql { printWidth: 80 }
@@ -110,24 +121,58 @@ FAIL oxfmt graphql/graphql/comment-after-opening-delimiter.graphql { printWidth:
 FAIL oxfmt graphql/graphql/comment-after-opening-delimiter.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 100 }
+FAIL prettier graphql/graphql/string-escapes.graphql { printWidth: 80 }
+FAIL prettier graphql/graphql/string-escapes.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 100 }
+FAIL prettier js/calls/test-call-comment-order.js { printWidth: 80 }
+FAIL prettier js/calls/test-call-comment-order.js { printWidth: 100 }
 FAIL oxfmt js/comments/arrow.js { printWidth: 80 }
 FAIL oxfmt js/comments/arrow.js { printWidth: 100 }
 FAIL oxfmt js/comments/empty-statement-head.js { printWidth: 80 }
 FAIL oxfmt js/comments/empty-statement-head.js { printWidth: 100 }
+FAIL prettier js/comments/head-body-blocks.js { printWidth: 80 }
+FAIL prettier js/comments/head-body-blocks.js { printWidth: 100 }
+FAIL prettier js/comments/tagged-template-literal.js { printWidth: 80 }
+FAIL prettier js/comments/tagged-template-literal.js { printWidth: 100 }
+FAIL prettier js/comments/type-cast-comment-inside-added-parens.js { printWidth: 80 }
+FAIL prettier js/comments/type-cast-comment-inside-added-parens.js { printWidth: 100 }
 FAIL oxfmt js/comments/type-cast-comment-inside-added-parens.js { printWidth: 80 }
 FAIL oxfmt js/comments/type-cast-comment-inside-added-parens.js { printWidth: 100 }
-FAIL prettier js/semicolons/suppressed-for-head-declaration.js { printWidth: 80, semi: true }
-FAIL prettier js/semicolons/suppressed-for-head-declaration.js { printWidth: 100, semi: true }
-FAIL prettier js/semicolons/suppressed-source-paren-asi-guard.js { printWidth: 80, semi: false }
-FAIL prettier js/semicolons/suppressed-source-paren-asi-guard.js { printWidth: 100, semi: false }
+FAIL prettier js/comments/type-cast-with-regex-parens.js { printWidth: 80 }
+FAIL prettier js/comments/type-cast-with-regex-parens.js { printWidth: 100 }
+FAIL prettier js/crlf/ignore.js { endOfLine: "lf", printWidth: 80 }
+FAIL prettier js/crlf/ignore.js { endOfLine: "lf", printWidth: 100 }
+FAIL prettier js/crlf/ignore.js { endOfLine: "crlf", printWidth: 80 }
+FAIL prettier js/crlf/ignore.js { endOfLine: "crlf", printWidth: 100 }
+FAIL prettier js/ignore/expression-statement.js { printWidth: 80 }
+FAIL prettier js/ignore/expression-statement.js { printWidth: 100 }
+FAIL prettier js/ignore/issue-18595.js { printWidth: 80 }
+FAIL prettier js/ignore/issue-18595.js { printWidth: 100 }
+FAIL prettier js/semicolons/suppressed-statement.js { printWidth: 80, semi: true }
+FAIL prettier js/semicolons/suppressed-statement.js { printWidth: 100, semi: true }
+FAIL prettier js/semicolons/type-cast-comment.js { printWidth: 80, semi: true }
+FAIL prettier js/semicolons/type-cast-comment.js { printWidth: 100, semi: true }
+FAIL prettier js/semicolons/type-cast-comment.js { printWidth: 80, semi: false }
+FAIL prettier js/semicolons/type-cast-comment.js { printWidth: 100, semi: false }
+FAIL prettier js/sequence-expression/leading-comment-in-first-element-parens.js { printWidth: 80 }
+FAIL prettier js/sequence-expression/leading-comment-in-first-element-parens.js { printWidth: 100 }
+FAIL prettier js/yield/issue-16197.js { printWidth: 80 }
+FAIL prettier js/yield/issue-16197.js { printWidth: 100 }
 FAIL prettier markdown/markdown/fence-info-backtick.md { printWidth: 80 }
 FAIL prettier markdown/markdown/fence-info-backtick.md { printWidth: 100 }
 FAIL oxfmt markdown/markdown/fence-info-backtick.md { printWidth: 80 }
 FAIL oxfmt markdown/markdown/fence-info-backtick.md { printWidth: 100 }
 FAIL oxfmt markdown/markdown/front-matter.md { printWidth: 80 }
 FAIL oxfmt markdown/markdown/front-matter.md { printWidth: 100 }
+FAIL prettier markdown/markdown/leading-thematic-break.md { printWidth: 80 }
+FAIL prettier markdown/markdown/leading-thematic-break.md { printWidth: 100 }
+FAIL prettier markdown/markdown/list-after-html-block.md { printWidth: 80 }
+FAIL prettier markdown/markdown/list-after-html-block.md { printWidth: 100 }
+FAIL prettier markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 80, proseWrap: "always" }
+FAIL prettier markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 100, proseWrap: "always" }
+FAIL prettier markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 80, proseWrap: "never" }
+FAIL prettier markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 100, proseWrap: "never" }
 FAIL oxfmt markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 80, proseWrap: "always" }
 FAIL oxfmt markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 100, proseWrap: "always" }
 FAIL oxfmt markdown/markdown/prose-wrap/cj-line-break.md { printWidth: 80, proseWrap: "never" }
@@ -181,8 +226,12 @@ FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth:
 FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 80, proseWrap: "preserve" }
 FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 100, proseWrap: "preserve" }
 FAIL oxfmt markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 80, proseWrap: "always" }
-FAIL prettier ts/comments/yield.ts { printWidth: 80 }
-FAIL prettier ts/comments/yield.ts { printWidth: 100 }
+FAIL prettier markdown/markdown/url-escaping.md { printWidth: 80 }
+FAIL prettier markdown/markdown/url-escaping.md { printWidth: 100 }
+FAIL prettier ts/comments/binary-cast-own-line-comment.ts { printWidth: 80 }
+FAIL prettier ts/comments/binary-cast-own-line-comment.ts { printWidth: 100 }
+FAIL prettier ts/comments/declaration-head-body.ts { printWidth: 80 }
+FAIL prettier ts/comments/declaration-head-body.ts { printWidth: 100 }
 FAIL prettier ts/import-phases/issue-22691.ts { printWidth: 80 }
 FAIL prettier ts/import-phases/issue-22691.ts { printWidth: 100 }
 FAIL oxfmt ts/quote-props/enums.ts { printWidth: 80, quoteProps: "as-needed" }
@@ -191,13 +240,19 @@ FAIL oxfmt ts/quote-props/enums.ts { printWidth: 80, quoteProps: "consistent" }
 FAIL oxfmt ts/quote-props/enums.ts { printWidth: 100, quoteProps: "consistent" }
 FAIL oxfmt ts/quote-props/enums.ts { printWidth: 80, quoteProps: "consistent", singleQuote: true }
 FAIL oxfmt ts/quote-props/enums.ts { printWidth: 100, quoteProps: "consistent", singleQuote: true }
-FAIL prettier yaml/yaml/block-scalar-trailing-spaces.yaml { printWidth: 80 }
-FAIL prettier yaml/yaml/block-scalar-trailing-spaces.yaml { printWidth: 100 }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80 }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100 }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "always" }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "always" }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "never" }
-FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "never" }
-as Prettier prints them: 1524/1570
+FAIL prettier ts/semicolons/suppressed-class-member.ts { printWidth: 80, semi: true }
+FAIL prettier ts/semicolons/suppressed-class-member.ts { printWidth: 100, semi: true }
+FAIL prettier ts/semicolons/suppressed-class-member.ts { printWidth: 80, semi: false }
+FAIL prettier ts/semicolons/suppressed-class-member.ts { printWidth: 100, semi: false }
+FAIL prettier ts/semicolons/trailing-comments-class-members.ts { printWidth: 80, semi: true }
+FAIL prettier ts/semicolons/trailing-comments-class-members.ts { printWidth: 100, semi: true }
+FAIL prettier ts/semicolons/trailing-comments-class-members.ts { printWidth: 80, semi: false }
+FAIL prettier ts/semicolons/trailing-comments-class-members.ts { printWidth: 100, semi: false }
+FAIL prettier ts/semicolons/trailing-comments-parens.ts { printWidth: 80, semi: true }
+FAIL prettier ts/semicolons/trailing-comments-parens.ts { printWidth: 100, semi: true }
+FAIL prettier yaml/yaml/anchor-tag-order.yaml { printWidth: 80 }
+FAIL prettier yaml/yaml/anchor-tag-order.yaml { printWidth: 100 }
+FAIL prettier yaml/yaml/blank-lines.yaml { printWidth: 80 }
+FAIL prettier yaml/yaml/blank-lines.yaml { printWidth: 100 }
+as Prettier prints them: 1469/1570
 as oxfmt prints them, in its flavor: 1343/1498

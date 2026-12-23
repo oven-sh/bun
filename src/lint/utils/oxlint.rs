@@ -68,13 +68,15 @@ pub fn is_visited_as_pattern(node: Expr) -> bool {
 }
 
 /// True if the file's name allows both a script and a module. The scripts in `.vue` and `.svelte` files are modules.
+/// Prettier tells oxc what the file is.
 pub(crate) fn can_be_script_or_module(file: &File) -> bool {
-    !matches!(
-        file.path(),
-        [.., b'.', b'm' | b'c', b'j' | b't', b's']
-            | [.., b'.', b'v', b'u', b'e']
-            | [.., b'.', b's', b'v', b'e', b'l', b't', b'e']
-    )
+    file.language().prettier_parser.is_none()
+        && !matches!(
+            file.path(),
+            [.., b'.', b'm' | b'c', b'j' | b't', b's']
+                | [.., b'.', b'v', b'u', b'e']
+                | [.., b'.', b's', b'v', b'e', b'l', b't', b'e']
+        )
 }
 
 /// True if oxc treats the file as a script, where the `await` in an `await (a)` outside any function is a function's
@@ -128,6 +130,7 @@ fn find_module_syntax<'a>(file: &'a File<'a>) -> bool {
 /// module's scopes, which is what oxc's scopes look like for any file. Few oxlint rules need this.
 pub fn source_type<'a>(file: &'a File<'a>) -> SourceType {
     *file.lazy.oxc_source_type.get_or_init(|| match file.path() {
+        _ if file.language().prettier_parser.is_some() => file.language().source_type,
         [.., b'.', b'm', b'j' | b't', b's'] | [.., b'.', b'v', b'u', b'e'] => SourceType::Module,
         [.., b'.', b's', b'v', b'e', b'l', b't', b'e'] => SourceType::Module,
         [.., b'.', b'c', b'j' | b't', b's'] => SourceType::CommonJs,

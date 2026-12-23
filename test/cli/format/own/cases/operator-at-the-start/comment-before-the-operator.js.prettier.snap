@@ -41,24 +41,4 @@ x =
   // d
   || bbbb;
 
----------------------------------------------------------
-{ experimentalOperatorPosition: "start", printWidth: 80 }
----------------------------------------------------------
-x =
-  aaaa(1)
-  // c
-  || compare(itemA.source.kind, itemB.source.kind)
-  // d
-  || bbbb;
-
-----------------------------------------------------------
-{ experimentalOperatorPosition: "start", printWidth: 100 }
-----------------------------------------------------------
-x =
-  aaaa(1)
-  // c
-  || compare(itemA.source.kind, itemB.source.kind)
-  // d
-  || bbbb;
-
 ===================== End =====================

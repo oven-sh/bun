@@ -432,7 +432,7 @@ complete -c bun -n "__fish_seen_subcommand_from fmt" -l "range-end" -r -d "Only 
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "cursor-offset" -r -d "With --stdin-filepath, print on stderr where this offset ends up"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "experimental-ternaries" -d "Put the question mark of a ternary after the condition"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "experimental-operator-position" -r -d "end (default) or start"
-complete -c bun -n "__fish_seen_subcommand_from fmt" -l "jsx-bracket-same-line" -d "The old name of --bracket-same-line"
+complete -c bun -n "__fish_seen_subcommand_from fmt" -l "jsx-bracket-same-line" -d "Like --bracket-same-line, for JSX only"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "flavor" -r -d "Without a config file, format like prettier or like oxfmt"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "disable-nested-config" -d "Use the config file in the working directory for every file"
 complete -c bun -n "__fish_use_subcommand" -a "dedupe" -d "Remove duplicate versions from the lockfile" -f

@@ -5,7 +5,7 @@
 //! which run when the declaration ends. This file replays all of that, but only on the few files where the parser saw
 //! that a name may be declared twice.
 
-use super::{Stage, SyntaxError};
+use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{
     Class, ExprKind, File, Flags, FnKind, Func, Handle, KeyKind, Member, MemberKind, Module,
     ModuleName, Name, Node, PatKind, Stmt, StmtKind, StmtTag, VarKind,
@@ -828,7 +828,8 @@ pub(super) fn duplicate_exports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         let message = format!("Duplicated export '{}'", bstr::BStr::new(name)).into_bytes();
         let error = SyntaxError::oxc_error(before, message)
             .label_text(Cow::Borrowed("Export has already been declared here"))
-            .and(after, Cow::Borrowed("It cannot be redeclared here"));
+            .and(after, Cow::Borrowed("It cannot be redeclared here"))
+            .reported_by(Reporters::Oxc);
         errors.push(error.stage(Stage::Parser).noticed_at(u32::MAX));
     }
     own_defaults.append(&mut other_defaults);
@@ -836,7 +837,8 @@ pub(super) fn duplicate_exports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         && !others.is_empty()
     {
         let message = b"A module cannot have multiple default exports.".to_vec();
-        let mut error = SyntaxError::oxc_error(*first, message).code(2528);
+        let error = SyntaxError::oxc_error(*first, message).code(2528);
+        let mut error = error.reported_by(Reporters::Oxc);
         for &other in others {
             error = error.and(other, Cow::Borrowed(""));
         }

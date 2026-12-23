@@ -13,6 +13,7 @@
 //! | `trailingComma` | `trailing_commas` |
 //! | `bracketSpacing` | `bracket_spacing` |
 //! | `bracketSameLine` | `bracket_same_line` |
+//! | `jsxBracketSameLine` | `jsx_bracket_same_line` |
 //! | `arrowParens` | `arrow_parentheses` |
 //! | `objectWrap` | `expand` |
 //! | `singleAttributePerLine` | `attribute_position` |
@@ -36,6 +37,7 @@ pub struct FormatOptions {
     pub arrow_parentheses: ArrowParentheses,
     pub bracket_spacing: BracketSpacing,
     pub bracket_same_line: BracketSameLine,
+    pub jsx_bracket_same_line: BracketSameLine,
     pub attribute_position: AttributePosition,
     pub expand: Expand,
     pub experimental_operator_position: OperatorPosition,
@@ -85,6 +87,9 @@ pub struct FormatOptions {
     pub in_html: InHtml,
     /// Which tool's output to match where the two differ.
     pub flavor: Flavor,
+    /// The flavor that was asked for, in HTML and in the code in it, where `flavor` is Prettier's. See
+    /// `html::options_of_host`.
+    pub html_flavor: Flavor,
     /// How to sort a `package.json`'s keys, if at all: oxfmt's `sortPackageJson`, or `prettier-plugin-packagejson`.
     pub sort_package_json: Option<crate::json::SortPackageJson>,
     /// How to sort imports, if at all.
@@ -125,11 +130,7 @@ pub enum DebugComments {
 pub type FormatJavaScript = fn(&[u8], &[u8], &FormatOptions, &mut Vec<u8>) -> bool;
 
 /// ESTree's `sourceType`.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum ProgramKind {
-    Module,
-    Script,
-}
+pub type ProgramKind = bun_lint::language::SourceType;
 
 /// Code to parse.
 #[derive(Copy, Clone)]
@@ -138,6 +139,7 @@ pub struct Code<'c> {
     pub path: &'c [u8],
     pub text: &'c [u8],
     pub kind: ProgramKind,
+    pub parser: bun_lint::language::PrettierParser,
 }
 
 /// The callback that gets the file parsed from [`Code`], with or without errors.
@@ -207,8 +209,6 @@ pub struct InHtml {
     pub quote_style: QuoteStyle,
     /// `singleQuote: true`, regardless of the options: what `prettier-plugin-svelte` asks for between double quotes.
     pub has_single_quotes: bool,
-    /// The parser is `babel-ts`: TypeScript in Babel's tree.
-    pub has_babel_tree: bool,
 }
 
 /// Where in the HTML the code is.
@@ -434,11 +434,7 @@ impl FormatOptions {
             }
             b"bracketSpacing" => self.bracket_spacing = BracketSpacing(boolean()?),
             b"bracketSameLine" => self.bracket_same_line = BracketSameLine(boolean()?),
-            // Its name before 2.4. Setting either of the two is enough.
-            b"jsxBracketSameLine" => {
-                self.bracket_same_line =
-                    BracketSameLine(boolean()? || self.bracket_same_line.value());
-            }
+            b"jsxBracketSameLine" => self.jsx_bracket_same_line = BracketSameLine(boolean()?),
             b"arrowParens" => {
                 self.arrow_parentheses = match value {
                     b"always" => ArrowParentheses::Always,
@@ -563,6 +559,10 @@ impl FormatOptions {
             _ => return Err(InvalidOption),
         }
         Ok(())
+    }
+
+    pub(crate) fn has_jsx_bracket_on_same_line(&self) -> bool {
+        self.bracket_same_line.value() || self.jsx_bracket_same_line.value()
     }
 }
 

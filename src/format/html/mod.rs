@@ -231,6 +231,10 @@ pub(crate) fn options_of_host(options: &FormatOptions, parser: Parser) -> Format
         }),
         jsdoc: options.jsdoc.filter(|_| is_vue_file),
         flavor: Flavor::Prettier,
+        html_flavor: match options.flavor {
+            Flavor::Oxfmt => Flavor::Oxfmt,
+            Flavor::Prettier => options.html_flavor,
+        },
         ..options.clone()
     }
 }

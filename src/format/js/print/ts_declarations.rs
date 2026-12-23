@@ -393,7 +393,7 @@ fn type_alias_layout<'a>(
             true
         }
         // Flow's `StringLiteralTypeAnnotation`
-        TypeKind::StringLit(_) if f.file().is_javascript() => true,
+        TypeKind::StringLit(_) if f.file().is_flow() => true,
         _ => (leading_comments.iter())
             .any(|comment| comment.has_newline_after() || comment.is_indentable_block()),
     };

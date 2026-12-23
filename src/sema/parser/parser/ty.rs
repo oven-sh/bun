@@ -597,7 +597,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::Question => {
                     let is_before_type = self.look_ahead(|p| {
                         p.next();
+                        // oxfmt 0.81 reads `a as T ? await b : c`.
                         p.is_start_of_type()
+                            || p.options.attach_comments && p.is_name_in_type_for_oxc()
                     });
                     if is_before_type {
                         return ty;
@@ -1062,10 +1064,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// Call after a heritage clause's expression or a JSX element's name. `parseTypeArguments`
-    /// doesn't rescan a `<<`, but Babel's does.
+    /// doesn't rescan a `<<`, but Babel's and oxc's do.
     #[inline]
     pub(crate) fn is_at_type_arguments_of_heritage_element(&mut self) -> bool {
-        if self.token() == T::LessThanLessThan && self.options.dialect.is_babel() {
+        if self.token() == T::LessThanLessThan
+            && (self.options.dialect.is_babel()
+                || self.is_for_oxc() && self.options.attach_comments)
+        {
             self.lx.token = T::LessThan;
             self.lx.end = self.lx.start + 1;
         }
@@ -1198,7 +1203,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 p.next();
                 p.is_start_of_expression()
             }),
-            T::LessThan if self.is_ecmascript => true,
+            T::LessThan if self.lx.is_in_ecmascript_file() => true,
             T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.is_oxc() => {
                 true
             }

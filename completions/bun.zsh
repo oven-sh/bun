@@ -1047,7 +1047,7 @@ _bun_fmt_completion() {
         '--cursor-offset[With --stdin-filepath, print on stderr where this offset ends up]:cursor-offset' \
         '--experimental-ternaries[Put the question mark of a ternary after the condition]' \
         '--experimental-operator-position[end (default) or start]:experimental-operator-position' \
-        '--jsx-bracket-same-line[The old name of --bracket-same-line]' \
+        '--jsx-bracket-same-line[Like --bracket-same-line, for JSX only]' \
         '--flavor[Without a config file, format like prettier or like oxfmt]:flavor' \
         '--disable-nested-config[Use the config file in the working directory for every file]' &&
         ret=0

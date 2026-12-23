@@ -4,19 +4,20 @@
 //! Working code has none of these errors, so the common case of finding nothing has to be cheap. Each check scans the
 //! nodes of one kind, and most files have few or none of that kind.
 
-use super::{Checks, Emulated, OxcPasses, Tops};
+use super::{Checks, Emulated, OxcPasses, Problem, Tops};
 use crate::ast::{
-    BinOp, Chain, Class, Expr, ExprKind, ExprTag, FnKind, Func, Handle, KeyKind, Member,
+    BinOp, Chain, Class, Expr, ExprKind, ExprTag, FnKind, Func, Handle, KeyKind, List, Member,
     MemberKind, Node, Param, PatElem, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag,
     UnOp, VarKind,
 };
-use crate::language::SourceType;
+use crate::language::{ParserChoice, PrettierParser, SourceType};
 use crate::linter::syntax::oxc::{closest, private_name_as_operand};
-use crate::linter::syntax::{Stage, SyntaxError};
+use crate::linter::syntax::{Reporters, Stage, SyntaxError};
 use crate::regex;
 use crate::tokens::skip_trivia;
 use crate::types::IdMap;
 use crate::utils::ancestor_memo::AncestorMemo;
+use crate::utils::text::{is_identifier_es6, is_identifier_name};
 use bun_core::strings;
 use bun_sema::bind::Parent;
 use bun_sema::hir::{self, DiagnosticKind, Flags, ModifierKind, rare};
@@ -24,6 +25,9 @@ use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
+
+const ONLY_IMPORT_META: &str = "The only valid meta property for import is 'import.meta'";
+const ONLY_NEW_TARGET: &str = "The only valid meta property for new is 'new.target'";
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Jump {
@@ -99,18 +103,205 @@ impl<'a> Checks<'a, '_> {
         self.object_literals();
         self.string_module_names();
         self.async_before_of();
-        if self.is_babel() {
+        if self.has_stage_3_syntax() {
             self.sequences_in_jsx();
+        }
+        if self.is_babel() {
             self.decorators_before_default();
         }
         if let Emulated::Acorn { is_whole: true } | Emulated::Babel = self.parser {
             self.exports();
+        }
+        // `bun lint` doesn't report these.
+        if self.file.language().prettier_parser.is_some() {
+            self.awaiting_statements();
+            self.duplicate_import_attributes();
+            self.jsx_spread_children();
+            // Flow has `declare export`.
+            if !self.file.is_flow() {
+                self.misplaced_modifiers();
+            }
+        }
+        // `bun run` accepts the rest.
+        if self.file.language().parser_choice == ParserChoice::Inferred {
+            return;
+        }
+        if !self.is_for(PrettierParser::Babel) && !self.is_for(PrettierParser::BabelFlow) {
+            self.import_assertions();
+            self.expressions_of_decorators();
+        }
+        if self.is_for(PrettierParser::BabelTs) {
+            self.typescript_for_babel();
+        }
+        if self.is_babel()
+            && !self.is_for(PrettierParser::Flow)
+            && self.source_type() == SourceType::CommonJs
+        {
+            for it in self.file.exprs_of_kind(ExprTag::ImportMeta) {
+                self.reject(it.span().start, Problem::ImportMetaInCommonJs);
+            }
+        }
+    }
+
+    fn import_assertions(&mut self) {
+        for it in self
+            .file
+            .hir
+            .diagnostics
+            .iter()
+            .filter(|it| it.code == 2880)
+        {
+            self.reject(it.start, Problem::ImportAssertion);
+        }
+    }
+
+    /// Outside of parentheses a decorator is a name with dots, which can be called once.
+    fn expressions_of_decorators(&mut self) {
+        for raw in self.file.hir.modifiers {
+            let ModifierKind::Decorator(id) = raw.kind else {
+                continue;
+            };
+            let mut it = Expr::new(self.file, id);
+            if let (ExprKind::Call(call), false) = (it.kind(), it.is_parenthesized()) {
+                it = call.callee();
+            }
+            while let (ExprKind::Dot { obj, .. }, false) = (it.kind(), it.is_parenthesized()) {
+                it = obj;
+            }
+            if it.tag() != ExprTag::Ident && !it.is_parenthesized() {
+                self.reject(raw.pos, Problem::DecoratorWithoutParentheses);
+            }
+        }
+    }
+
+    /// What neither oxc nor typescript-estree reports.
+    fn typescript_for_babel(&mut self) {
+        for it in self.file.hir.modules {
+            if it.specifies_module && matches!(it.name, hir::ModuleName::Ident(_)) {
+                self.reject(it.name_pos, Problem::ModuleWithoutStringName);
+            }
+        }
+        let signatures = self.file.funcs().filter(|it| !it.has_body());
+        for it in signatures.flat_map(|it| it.params()) {
+            if it.default().is_some() {
+                self.reject(it.span().start, Problem::InitializerInSignature);
+            }
+        }
+    }
+
+    /// `declare import "a"`, `a = @b export class {}`, `class A { default b }`. The printer has no place for these.
+    fn misplaced_modifiers(&mut self) {
+        let file = self.file;
+        let statements = (file.hir.modifiers_of_stmts.iter())
+            .filter(|it| !matches!(file.bound.parent_of_stmt(it.0), Parent::None))
+            .map(|it| Stmt::new(file, it.0))
+            .filter(|it| {
+                use StmtTag::*;
+                matches!(
+                    it.tag(),
+                    Import
+                        | ExportNamed
+                        | ExportStar
+                        | ExportDefault
+                        | ExportAssign
+                        | ExportAsNamespace
+                )
+            });
+        let mut misplaced: Vec<_> = statements.flat_map(Stmt::modifiers).collect();
+        for class in file.classes() {
+            if let Node::Expr(_) = class.owner() {
+                let allowed = match self.is_only_like_oxc() {
+                    true => Flags::ABSTRACT,
+                    false => Flags::ABSTRACT | Flags::AMBIENT,
+                };
+                misplaced.extend(
+                    class
+                        .modifiers()
+                        .iter()
+                        .filter(|it| !allowed.contains(it.flag())),
+                );
+            }
+            let of_members = class.members().iter().flat_map(Member::modifiers);
+            misplaced.extend(of_members.filter(|it| it.flag() == Flags::DEFAULT));
+        }
+        for it in misplaced {
+            self.reject(it.span().start, Problem::MisplacedModifier);
+        }
+    }
+
+    /// True for the parsers whose files our parser reads like oxc's, and that accept less.
+    fn is_only_like_oxc(&self) -> bool {
+        use PrettierParser::{BabelTs, Yuku, YukuTs};
+        matches!(
+            self.file.language().prettier_parser,
+            Some(BabelTs | Yuku | YukuTs)
+        )
+    }
+
+    /// `function <T>() {}`, `class {}`, `class A implements if {}`
+    fn missing_names(&mut self) {
+        let file = self.file;
+        let functions = (file.funcs().filter(|it| it.kind() == FnKind::Decl))
+            .map(|it| (it.name(), it.flags(), it.span()));
+        let classes = (file
+            .classes()
+            .filter(|it| matches!(it.owner(), Node::Stmt(_))))
+        .map(|it| (it.name(), it.flags(), it.span()));
+        for (name, flags, span) in functions.chain(classes) {
+            if name.is_none() && !flags.contains(Flags::DEFAULT) {
+                self.reject(span.start, Problem::DeclarationWithoutName);
+            }
+        }
+        for it in file.classes().flat_map(Class::implements) {
+            let name = self.token_at(it.span().start);
+            if is_identifier_name(name) && !is_identifier_es6(name) && name != b"yield" {
+                self.reject(it.span().start, Problem::KeywordAsName);
+            }
+        }
+    }
+
+    fn order_of_type_parameter_modifiers(&mut self) {
+        let hir = &self.file.hir;
+        let rank = |it: &hir::Modifier| {
+            let order = [Flags::CONST, Flags::IN, Flags::OUT];
+            order.iter().position(|flag| it.kind.flag() == *flag)
+        };
+        for raw in hir.type_params {
+            let modifiers = hir.modifiers.get(raw.modifiers.range()).unwrap_or_default();
+            if let Some([_, late]) = modifiers.array_windows().find(|[a, b]| rank(a) > rank(b)) {
+                self.reject(late.pos, Problem::ModifierOutOfOrder);
+            }
+        }
+    }
+
+    /// `for (using o\u0066 of a)`, which the oxc and the yuku of Prettier's plugins take for the keyword.
+    fn escaped_of_after_using(&mut self) {
+        for it in self.file.stmts_of_kind(StmtTag::ForOf) {
+            if let StmtKind::ForOf { left, .. } = it.kind()
+                && let Some(first) = left.as_var().and_then(|it| it.first())
+                && first.var_kind() == VarKind::Using
+                && matches!(first.pat().kind(), PatKind::Ident(name) if name.is("of"))
+            {
+                self.reject(first.pat().span().start, Problem::EscapedKeyword);
+            }
+        }
+    }
+
+    fn using_in_cases(&mut self) {
+        for it in self.file.stmts_of_kind(StmtTag::Var) {
+            let first = it.as_var().and_then(|it| it.first());
+            if let (Some(VarKind::Using | VarKind::AwaitUsing), Node::Case(_)) =
+                (first.map(|it| it.var_kind()), it.parent())
+            {
+                self.reject(it.span().start, Problem::UsingInCase);
+            }
         }
     }
 
     /// The subset of [`Checks::early_errors`] that oxc is known to have, and to report for the same code. oxc supports
     /// decorators, `accessor` and `import defer`, and it accepts a lot that acorn rejects.
     pub(super) fn oxc_early_errors(&mut self) {
+        use PrettierParser::{Yuku, YukuTs};
         // Some checks are only reported by the semantic pass.
         let all = self.parser == Emulated::Oxc(OxcPasses::ParserAndSemantic);
         let file = self.file;
@@ -118,7 +309,33 @@ impl<'a> Checks<'a, '_> {
         let are_counted = kinds.len() == file.hir.exprs.len();
         let has_none = |tag: ExprTag| are_counted && counts.get(2 * tag as usize) == Some(&0);
         self.oxc_parser_early_errors();
-        if self.parser != Emulated::Oxc(OxcPasses::ParserOfOxfmt) && !has_none(ExprTag::Regex) {
+        // `bun lint` doesn't report these.
+        if self.parser == Emulated::Oxc(OxcPasses::ParserOfOxfmt) {
+            self.as_parser(|checks| {
+                checks.string_module_names();
+                checks.names_of_meta_properties();
+                checks.misplaced_modifiers();
+                if checks.is_for(Yuku) || checks.is_for(YukuTs) {
+                    checks.returns();
+                    checks.nested_module_syntax();
+                }
+                if checks.is_for(YukuTs) {
+                    checks.order_of_type_parameter_modifiers();
+                }
+                if checks.is_only_like_oxc() {
+                    checks.escapes_in_jsx_names();
+                    checks.missing_names();
+                }
+                if file.prettier_parser().is_from_plugin() {
+                    checks.sequences_in_jsx();
+                    checks.escaped_of_after_using();
+                    checks.using_in_cases();
+                }
+            });
+        }
+        let is_for_oxfmt = self.parser == Emulated::Oxc(OxcPasses::ParserOfOxfmt)
+            && !file.prettier_parser().is_from_plugin();
+        if !is_for_oxfmt && !has_none(ExprTag::Regex) {
             self.regular_expressions();
         }
         if all {
@@ -253,6 +470,55 @@ impl<'a> Checks<'a, '_> {
         }
     }
 
+    /// `<a\u0062 />`, which only oxc reads.
+    fn escapes_in_jsx_names(&mut self) {
+        let file = self.file;
+        if !strings::contains(file.text(), b"\\u") {
+            return;
+        }
+        for it in file.exprs_of_kind(ExprTag::Jsx) {
+            let ExprKind::Jsx(jsx) = it.kind() else {
+                continue;
+            };
+            let attributes = jsx.attrs().iter().filter_map(Prop::key);
+            let names =
+                (jsx.tag().map(Expr::span).into_iter()).chain(attributes.map(|it| it.span(file)));
+            for name in names.filter(|it| strings::contains_char(file.slice(*it), b'\\')) {
+                self.reject(name.start, Problem::EscapeInJsxName);
+            }
+        }
+    }
+
+    /// `<a>{...b}</a>`, which acorn-jsx lacks.
+    fn jsx_spread_children(&mut self) {
+        if self.has_stage_3_syntax() {
+            return;
+        }
+        for it in self.file.exprs_of_kind(ExprTag::Spread) {
+            if matches!(it.parent(), Node::Expr(parent) if parent.tag() == ExprTag::Jsx) {
+                self.unexpected(self.after_token(it.span().start));
+            }
+        }
+    }
+
+    /// `parseWithClause`. Prettier tolerates Babel's error.
+    fn duplicate_import_attributes(&mut self) {
+        if self.is_babel() {
+            return;
+        }
+        for attributes in self.file.body().iter().filter_map(Stmt::import_attributes) {
+            let mut seen = FxHashSet::default();
+            for key in attributes.entries().iter().filter_map(Prop::key) {
+                if let KeyKind::Ident(name) | KeyKind::String(name) = key.kind()
+                    && !seen.insert(name)
+                {
+                    let problem = Problem::DuplicateAttribute(name.bytes());
+                    self.reject(key.span(self.file).start, problem);
+                }
+            }
+        }
+    }
+
     /// `export @a default class {}`
     fn decorators_before_default(&mut self) {
         for it in self.file.body() {
@@ -275,19 +541,21 @@ impl<'a> Checks<'a, '_> {
         (self.file.text().get(at as usize) == Some(&byte)).then_some(at)
     }
 
-    /// acorn doesn't support decorators.
+    /// acorn doesn't support decorators, meriyah not on a parameter, Babel not on a rest parameter.
     fn decorators(&mut self) {
+        let file = self.file;
         let is_decorator = |it: &&hir::Modifier| matches!(it.kind, ModifierKind::Decorator(_));
-        if let Some(first) = self
-            .file
-            .hir
-            .modifiers
-            .iter()
-            .filter(is_decorator)
-            .map(|it| it.pos)
-            .min()
-        {
-            self.unexpected_character(first);
+        let decorators = file.hir.modifiers.iter().filter(is_decorator);
+        let Some(first) = decorators.map(|it| it.pos).min() else {
+            return;
+        };
+        if !self.has_stage_3_syntax() {
+            return self.unexpected_character(first);
+        }
+        for it in (0..file.hir.params.len()).map(|i| Param::from_raw(file, i as u32)) {
+            if (it.is_rest() || !self.is_babel()) && it.decorators().next().is_some() {
+                self.reject(it.span().start, Problem::DecoratedParameter);
+            }
         }
     }
 
@@ -309,9 +577,17 @@ impl<'a> Checks<'a, '_> {
             if is_plain(target) || it.is_assignment_target() {
                 continue;
             }
+            let target = self.without_types(target);
+            if !matches!(op, Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                && self.is_assignable_call(target)
+            {
+                continue;
+            }
             self.when_read_to(target.outer_span().end, |checks| match op {
                 // `a?.b = c` is a proposal that Prettier has Babel accept.
-                _ if checks.is_babel() && target.is_in_optional_chain() => {}
+                _ if checks.is_babel()
+                    && target.is_in_optional_chain()
+                    && target.tag() != ExprTag::Call => {}
                 None => checks.to_assignable(target, 0),
                 Some(_) => checks.check_simple_target(target),
             });
@@ -320,6 +596,8 @@ impl<'a> Checks<'a, '_> {
             if let Some((UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec, operand)) =
                 it.as_unary()
                 && !is_plain(operand)
+                && let operand = self.without_types(operand)
+                && !self.is_assignable_call(operand)
             {
                 self.when_read_to(operand.outer_span().end, |checks| {
                     checks.check_simple_target(operand)
@@ -332,13 +610,52 @@ impl<'a> Checks<'a, '_> {
                 else {
                     continue;
                 };
-                if let StmtKind::Expr(target) = left.kind() {
+                if let StmtKind::Expr(target) = left.kind()
+                    && let target = self.without_types(target)
+                    && !self.is_assignable_call(target)
+                {
                     self.when_read_to(target.outer_span().end, |checks| {
                         checks.to_assignable(target, 0)
                     });
                 }
             }
         }
+    }
+
+    /// Babel's `isValidLVal` looks through `a!`, and through `a as T` unless it has no parentheses before a `=`.
+    fn without_types(&self, mut target: Expr<'a>) -> Expr<'a> {
+        while self.is_for(PrettierParser::BabelTs)
+            && match target.tag() {
+                ExprTag::NonNull => true,
+                ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies => {
+                    target.is_parenthesized()
+                        || !matches!(target.parent(), Node::Expr(it) if it.tag() == ExprTag::Assign)
+                }
+                _ => false,
+            }
+            && let Some(operand) = target.operand()
+        {
+            target = operand;
+        }
+        target
+    }
+
+    /// Annex B's `f() = 1`, in code that isn't strict. acorn and flow-parser reject it.
+    fn is_assignable_call(&mut self, target: Expr<'a>) -> bool {
+        let is_strict = |body: List<'a, Stmt<'a>>| {
+            (body.iter().map_while(Stmt::directive)).any(|it| it == b"use strict")
+        };
+        self.has_stage_3_syntax()
+            && !self.is_for(PrettierParser::Flow)
+            && matches!(target.kind(), ExprKind::Call(call) if call.callee().tag() != ExprTag::Super)
+            && !target.is_in_optional_chain()
+            && self.source_type() != SourceType::Module
+            && !self.tops.outward(Node::Expr(target)).any(|it| match it {
+                Node::Class(_) => true,
+                Node::Func(func) => func.body_statements().is_some_and(is_strict),
+                Node::File(file) => is_strict(file.body()),
+                _ => false,
+            })
     }
 
     /// `checkLValSimple`
@@ -359,6 +676,7 @@ impl<'a> Checks<'a, '_> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
             return;
         }
+        let target = self.without_types(target);
         let is_simple = matches!(
             target.kind(),
             ExprKind::Ident(_) | ExprKind::Dot { .. } | ExprKind::Index { .. }
@@ -398,7 +716,12 @@ impl<'a> Checks<'a, '_> {
                         PropKind::Spread => {
                             self.to_assignable(value, depth + 1);
                             if matches!(value.kind(), ExprKind::Object(_) | ExprKind::Array(_)) {
-                                self.fail(value.span().start, "Unexpected token");
+                                let at = value.span().start;
+                                match self.is_babel() {
+                                    true if self.is_for(PrettierParser::Flow) => {}
+                                    true => self.reject(at, Problem::PatternAfterRest),
+                                    false => self.fail(at, "Unexpected token"),
+                                }
                             }
                             if !self.is_babel() {
                                 self.comma_after_rest(value.outer_span().end);
@@ -618,7 +941,9 @@ impl<'a> Checks<'a, '_> {
                 };
                 let (Some(first), 1) = (list.first(), list.len()) else {
                     // acorn parses it as the head of a plain `for` and expects a `;`.
-                    if !self.is_oxc() {
+                    if self.is_babel() {
+                        self.reject(left.span().start, Problem::SeveralLoopVariables);
+                    } else if !self.is_oxc() {
                         self.unexpected(left.span().end);
                     }
                     continue;
@@ -722,6 +1047,15 @@ impl<'a> Checks<'a, '_> {
     }
 
     fn declaration_as_body(&mut self, it: Stmt<'a>, parent: Stmt<'a>) {
+        // What follows these keywords is parsed without a `context`.
+        let exempt = match self.file.language().prettier_parser {
+            None | Some(PrettierParser::Flow | PrettierParser::BabelFlow) => Flags::empty(),
+            Some(PrettierParser::BabelTs) => Flags::EXPORT | Flags::AMBIENT | Flags::ABSTRACT,
+            Some(_) => Flags::EXPORT,
+        };
+        if it.flags().intersects(exempt) {
+            return;
+        }
         let start = it.span().start;
         let is_lexical = match it.kind() {
             StmtKind::Var(list) => {
@@ -858,6 +1192,10 @@ impl<'a> Checks<'a, '_> {
     }
 
     fn nested_module_syntax(&mut self) {
+        // `allowImportExportEverywhere`
+        if self.is_for(PrettierParser::Acorn) && self.source_type() == SourceType::Module {
+            return;
+        }
         let (hir, bound) = (&self.file.hir, &self.file.bound);
         for (i, raw) in hir.stmts.iter().enumerate() {
             let is_export = |it: &hir::Modifier| it.kind == ModifierKind::Keyword(Flags::EXPORT);
@@ -873,10 +1211,11 @@ impl<'a> Checks<'a, '_> {
                 .unwrap_or_default()
                 .iter()
                 .any(is_export);
-            let is_nested = !matches!(
-                bound.parent_of_stmt(hir::StmtId(i as u32)),
-                Parent::None | Parent::File
-            );
+            let is_nested = match bound.parent_of_stmt(hir::StmtId(i as u32)) {
+                Parent::None | Parent::File => false,
+                Parent::Module(_) => !self.is_oxc(),
+                _ => true,
+            };
             if is_module_syntax && is_nested && !self.file.is_in_jsdoc(raw.start) {
                 self.fail(
                     raw.start,
@@ -901,9 +1240,7 @@ impl<'a> Checks<'a, '_> {
             else {
                 continue;
             };
-            // Babel doesn't look inside parentheses, because Prettier has it keep them as nodes.
             if matches!(operand.kind(), ExprKind::Dot { name, .. } if name.bytes().starts_with(b"#"))
-                && !(self.is_babel() && operand.is_parenthesized())
             {
                 if let (true, ExprKind::Dot { name, .. }) = (self.is_oxc(), operand.kind()) {
                     let is_chained = matches!(
@@ -929,12 +1266,10 @@ impl<'a> Checks<'a, '_> {
     /// `import.meta` and `new.target` are the only meta properties acorn supports.
     fn meta_properties(&mut self) {
         let file = self.file;
-        let import_message = "The only valid meta property for import is 'import.meta'";
-        let new_message = "The only valid meta property for new is 'new.target'";
         for it in self.exprs_of(ExprTag::ImportCall) {
             let name = self.after_token(self.after_token(it.span().start));
             // Prettier enables these proposals in Babel, which accepts them only as the proposals spell them.
-            let is_rejected = match self.is_babel() {
+            let is_rejected = match self.has_stage_3_syntax() {
                 true => {
                     matches!(
                         it.import_call_phase(),
@@ -944,13 +1279,13 @@ impl<'a> Checks<'a, '_> {
                 false => it.is_deferred_import_call(),
             };
             if is_rejected {
-                self.fail(name, import_message);
+                self.fail(name, ONLY_IMPORT_META);
             }
         }
         // In `import defer * as a from "a"`, acorn reads `defer` as the default import's name.
         let has_phase = |it: &&hir::Import| it.phase != hir::ImportPhase::Evaluation;
         for raw in file.hir.imports.iter().filter(has_phase) {
-            if !self.is_babel() {
+            if !self.has_stage_3_syntax() {
                 self.unexpected(self.after_token(raw.clause_start));
                 continue;
             }
@@ -964,12 +1299,13 @@ impl<'a> Checks<'a, '_> {
                 self.fail(raw.clause_start, "Only `import defer * as x` is valid");
             }
         }
-        for it in file
-            .hir
-            .diagnostics
-            .iter()
-            .filter(|it| it.kind == DiagnosticKind::Grammar)
-        {
+        self.names_of_meta_properties();
+        self.new_targets();
+    }
+
+    fn names_of_meta_properties(&mut self) {
+        let diagnostics = self.file.hir.diagnostics.iter();
+        for it in diagnostics.filter(|it| it.kind == DiagnosticKind::Grammar) {
             // acorn reports these at the name.
             let name = match it.code {
                 17012 | 18061 => it.start,
@@ -986,12 +1322,11 @@ impl<'a> Checks<'a, '_> {
                 b"import" if is_meta && !self.is_babel() => {
                     self.fail(keyword, "'import.meta' must not contain escaped characters");
                 }
-                b"import" => self.fail(name, import_message),
-                b"new" => self.fail(name, new_message),
+                b"import" => self.fail(name, ONLY_IMPORT_META),
+                b"new" => self.fail(name, ONLY_NEW_TARGET),
                 _ => {}
             }
         }
-        self.new_targets();
     }
 
     fn new_targets(&mut self) {
@@ -999,7 +1334,6 @@ impl<'a> Checks<'a, '_> {
         if self.lacks(rare::NEW_TARGET) {
             return;
         }
-        let new_message = "The only valid meta property for new is 'new.target'";
         for it in self.exprs_of(ExprTag::NewTarget) {
             // acorn has three checks for a `new.target` and throws at the first that fails, whatever their offsets.
             let name = self.after_token(self.after_token(it.span().start));
@@ -1013,7 +1347,7 @@ impl<'a> Checks<'a, '_> {
                 continue;
             }
             if !is_target || self.is_babel() && self.token_at(name) != b"target" {
-                self.fail(name, new_message);
+                self.fail(name, ONLY_NEW_TARGET);
                 continue;
             }
             if self.token_at(name) != b"target" && self.is_oxc() {
@@ -1037,7 +1371,8 @@ impl<'a> Checks<'a, '_> {
                 self.report(
                     SyntaxError::oxc_error(it.span(), "Unexpected new.target expression")
                         .help(help)
-                        .stage(Stage::Parser),
+                        .stage(Stage::Parser)
+                        .reported_by(Reporters::Oxc),
                 );
             } else if !is_allowed && self.source_type() != SourceType::CommonJs {
                 self.fail(
@@ -1070,6 +1405,8 @@ impl<'a> Checks<'a, '_> {
                 self.fail(at, "Duplicate regular expression flag");
             } else if strings::contains_char(flags, b'u') && strings::contains_char(flags, b'v') {
                 self.fail(at, "Invalid regular expression flag");
+            } else if self.is_for(PrettierParser::Meriyah) {
+                // `validateRegex: false`
             } else if let Err(error) = regex::validate_pattern(
                 pattern,
                 regex::Mode::from_flags(flags),
@@ -1166,6 +1503,9 @@ impl<'a> Checks<'a, '_> {
                     .noticed_at(literal.end),
             );
         }
+        if self.parser == Emulated::Oxc(OxcPasses::ParserOfOxfmt) {
+            return;
+        }
         let validated = regex::validate_pattern(
             pattern,
             regex::Mode::from_flags(flags),
@@ -1246,15 +1586,16 @@ impl<'a> Checks<'a, '_> {
                 continue;
             };
             // `import()` can't follow `new`. acorn-jsx doesn't check this.
-            if (self.is_babel() || !self.file.language().jsx) && !it.is_parenthesized() {
+            if (self.has_stage_3_syntax() || !self.file.language().jsx) && !it.is_parenthesized() {
                 let mut callee = it;
-                // Babel only checks the expression directly after `new`.
-                while !self.is_babel()
-                    && let Node::Expr(outer) = callee.parent()
-                    && matches!(
-                        outer.kind(),
-                        ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if obj == callee
-                    )
+                while let Node::Expr(outer) = callee.parent()
+                    && match outer.kind() {
+                        ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj == callee,
+                        ExprKind::TaggedTemplate(call) if self.has_stage_3_syntax() => {
+                            call.callee() == callee
+                        }
+                        _ => false,
+                    }
                     && !outer.is_parenthesized()
                 {
                     callee = outer;
@@ -1268,7 +1609,7 @@ impl<'a> Checks<'a, '_> {
                     }
                 }
             }
-            if it.is_deferred_import_call() && !self.is_babel() {
+            if it.is_deferred_import_call() && !self.has_stage_3_syntax() {
                 continue;
             }
             let provided: SmallVec<[Expr<'a>; 4]> =
@@ -1432,7 +1773,10 @@ impl<'a> Checks<'a, '_> {
                     Node::Func(function) => !for_oxc || function.has_body(),
                     _ => false,
                 });
-                if !matches!(first, Some(Node::Param(_))) {
+                let Some(Node::Param(param)) = first else {
+                    continue;
+                };
+                if self.is_babel() && !param.func().is_some_and(Func::has_body) {
                     continue;
                 }
                 let span = it.span();
@@ -1536,7 +1880,7 @@ impl<'a> Checks<'a, '_> {
                 ),
                 Some(_) => true,
                 None => false,
-            };
+            } || self.is_for(PrettierParser::Acorn);
             let call = match it.parent() {
                 Node::Expr(parent) if matches!(parent.kind(), ExprKind::Call(call) if call.callee() == it) => {
                     Some(parent)
@@ -1613,31 +1957,35 @@ impl<'a> Checks<'a, '_> {
         }
         // Collect each class's private names once, since there can be as many names as uses.
         let mut names_of: IdMap<Class<'a>, FxHashSet<&'a [u8]>> = IdMap::default();
+        // `checkPrivateFields: false`
+        let are_unchecked = self.is_for(PrettierParser::Acorn) || !self.tracks_names();
         let mut is_declared = |tops: &mut Tops<'a>, node: Node<'a>, name: &[u8]| {
             let mut inside = node;
-            tops.outward(node).any(|it| {
-                let from = std::mem::replace(&mut inside, it);
-                match it {
-                    // A class's `extends` expression is outside the class. For oxc, so are its decorators.
-                    Node::Class(class)
-                        if match is_oxc {
-                            true => matches!(from, Node::Member(_)),
-                            false => class.extends().map(Node::Expr) != Some(from),
-                        } =>
-                    {
-                        let private = |member: Member<'a>| match member.key().map(|it| it.kind()) {
-                            Some(KeyKind::Private(declared)) => Some(declared.bytes()),
-                            _ => None,
-                        };
-                        names_of
-                            .get_or_insert_with(class, || {
-                                class.members().iter().filter_map(private).collect()
-                            })
-                            .contains(name)
+            are_unchecked
+                || tops.outward(node).any(|it| {
+                    let from = std::mem::replace(&mut inside, it);
+                    match it {
+                        // A class's `extends` expression is outside the class. For oxc, so are its decorators.
+                        Node::Class(class)
+                            if match is_oxc {
+                                true => matches!(from, Node::Member(_)),
+                                false => class.extends().map(Node::Expr) != Some(from),
+                            } =>
+                        {
+                            let private =
+                                |member: Member<'a>| match member.key().map(|it| it.kind()) {
+                                    Some(KeyKind::Private(declared)) => Some(declared.bytes()),
+                                    _ => None,
+                                };
+                            names_of
+                                .get_or_insert_with(class, || {
+                                    class.members().iter().filter_map(private).collect()
+                                })
+                                .contains(name)
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
-            })
+                })
         };
         let undeclared = |name: &[u8]| {
             [
@@ -1810,7 +2158,7 @@ impl<'a> Checks<'a, '_> {
                         }
                         _ => {}
                     }
-                    if has_constructor && !is_oxc {
+                    if has_constructor && !is_oxc && !self.is_for(PrettierParser::BabelTs) {
                         self.fail(
                             member.span().start,
                             "Duplicate constructor in the same class",
@@ -1852,7 +2200,7 @@ impl<'a> Checks<'a, '_> {
                                 error = error.code(2804);
                             }
                             self.report(error.noticed_at(u32::MAX));
-                        } else if !completes {
+                        } else if !completes && self.tracks_names() {
                             let message = [
                                 b"Identifier '",
                                 name.bytes(),
@@ -1896,7 +2244,10 @@ impl<'a> Checks<'a, '_> {
         let is_named = |name: &str| matches!(key.kind(), KeyKind::Ident(it) | KeyKind::String(it) if it.is(name));
         let is_field = member.kind() == MemberKind::Property;
         // oxc checks an `accessor`'s name only if it's private.
-        let skips_name_check = self.is_oxc() && member.flags().contains(Flags::ACCESSOR);
+        let skips_name_check = self.is_oxc()
+            && !self.is_only_like_oxc()
+            && member.flags().contains(Flags::ACCESSOR)
+            && (member.is_static() || self.parser != Emulated::Oxc(OxcPasses::ParserOfOxfmt));
         if matches!(key.kind(), KeyKind::Private(name) if name.is("#constructor")) {
             self.fail(start, "Classes can't have an element named '#constructor'");
         } else if skips_name_check || is_declared && !(is_field && is_named("constructor")) {
@@ -1977,6 +2328,28 @@ impl<'a> Checks<'a, '_> {
         }
     }
 
+    /// The same for `for await` and `await using`. `bun run` has them at the top of a CommonJS file.
+    fn awaiting_statements(&mut self) {
+        let file = self.file;
+        if !file.has_rare_syntax(rare::FOR_AWAIT | rare::AWAIT_USING) {
+            return;
+        }
+        let awaits = |it: &Stmt<'a>| match it.kind() {
+            StmtKind::ForOf { is_await, .. } => is_await,
+            StmtKind::Var(list) => list.iter().any(|it| it.var_kind() == VarKind::AwaitUsing),
+            _ => false,
+        };
+        let statements =
+            (file.stmts_of_kind(StmtTag::ForOf)).chain(file.stmts_of_kind(StmtTag::Var));
+        let can_at_top_level = file.language().parser_choice == ParserChoice::Inferred
+            || self.source_type() == SourceType::Module;
+        for it in statements.filter(awaits) {
+            if !(Node::Stmt(it).enclosing_function()).map_or(can_at_top_level, Func::is_async) {
+                self.reject(it.span().start, Problem::AwaitOutsideAsync);
+            }
+        }
+    }
+
     /// No line break before `=>`.
     fn arrows(&mut self) {
         let file = self.file;
@@ -2015,8 +2388,9 @@ impl<'a> Checks<'a, '_> {
             return;
         }
         // Outside a class, the parser doesn't record that a key is a private name.
-        let is_oxc = self.is_oxc();
-        let is_private_name = |at: u32| is_oxc && file.text().get(at as usize) == Some(&b'#');
+        let looks_at_text = self.is_oxc() || file.language().prettier_parser.is_some();
+        let is_private_name =
+            |at: u32| looks_at_text && file.text().get(at as usize) == Some(&b'#');
         let private_key = |at: u32, name: &[u8]| {
             let message = [
                 b"Private identifier '",
@@ -2024,7 +2398,8 @@ impl<'a> Checks<'a, '_> {
                 b"' is not allowed in property names",
             ];
             let key = crate::span::Span::new(at, at + name.len() as u32);
-            SyntaxError::oxc_error(key, message.concat()).stage(Stage::Parser)
+            let error = SyntaxError::oxc_error(key, message.concat());
+            error.stage(Stage::Parser).reported_by(Reporters::OxcYuku)
         };
         for (i, raw) in file.hir.props.iter().enumerate() {
             let is_default = raw.kind == PropKind::Shorthand
@@ -2050,8 +2425,10 @@ impl<'a> Checks<'a, '_> {
                 self.report(error);
                 continue;
             }
-            if is_private {
+            if is_private && !self.is_babel() {
                 self.unexpected(raw.pos);
+            } else if is_private && !object.is_assignment_target() {
+                self.reject(raw.pos, Problem::PrivateNameAsKey);
             }
             // `{ a = 1 }` is only valid as a pattern.
             if is_default
@@ -2121,7 +2498,7 @@ impl<'a> Checks<'a, '_> {
             }
         }
         // acorn doesn't support `accessor` and reads it as a field name.
-        let has_accessors = self.is_oxc();
+        let has_accessors = self.has_stage_3_syntax();
         for raw in file
             .hir
             .members
@@ -2161,6 +2538,7 @@ impl<'a> Checks<'a, '_> {
                                 checks.fail(local.start(), message)
                             });
                         } else if !self.is_babel()
+                            && self.tracks_names()
                             && file.top_level_scope().get_name(local.name()).is_none()
                         {
                             let message =
@@ -2196,7 +2574,7 @@ impl<'a> Checks<'a, '_> {
         }
         crate::utils::sort::sort_unstable(&mut exported);
         for (first, second) in exported.iter().zip(exported.iter().skip(1)) {
-            if first.0 == second.0 {
+            if first.0 == second.0 && self.tracks_names() && !self.is_for(PrettierParser::BabelTs) {
                 self.fail(second.1, [b"Duplicate export '", second.0, b"'"].concat());
             }
         }
@@ -2207,36 +2585,38 @@ impl<'a> Checks<'a, '_> {
     /// `parseBreakContinueStatement`
     fn jumps(&mut self) {
         let file = self.file;
-        if self.lacks(rare::ODD_JUMP) {
+        let is_flow = self.is_for(PrettierParser::Flow);
+        // Prettier tolerates Babel's `IllegalBreakContinue`.
+        if self.lacks(rare::ODD_JUMP) || self.is_babel() && !is_flow {
             return;
         }
+        // flow-parser jumps out of a static block, and continues a label in any loop.
+        let is_reached = |outer: &Node| match outer {
+            Node::Func(it) => is_flow && it.kind() == FnKind::StaticBlock,
+            _ => true,
+        };
         for jump in [Jump::Break, Jump::Continue] {
             for it in file.stmts_of_kind(jump.tag()) {
                 let label = it.label().map(|it| it.name());
-                let mut has_target = false;
-                for outer in Node::Stmt(it).ancestors() {
-                    let statement = match outer {
-                        Node::Func(_) => break,
-                        Node::Stmt(statement) => statement,
-                        _ => continue,
-                    };
-                    has_target = match (statement.kind(), label) {
-                        (StmtKind::Labeled { label: name, body }, Some(label)) if name == label => {
-                            // `continue` needs a loop, possibly under more labels.
-                            let mut body = body;
-                            while let StmtKind::Labeled { body: inner, .. } = body.kind() {
-                                body = inner;
-                            }
-                            jump == Jump::Break || body.is_loop()
+                let outward = || {
+                    let outward = Node::Stmt(it).ancestors().take_while(is_reached);
+                    outward.filter_map(Node::as_stmt)
+                };
+                let has_target = outward().any(|statement| match (statement.kind(), label) {
+                    (StmtKind::Labeled { label: name, body }, Some(label)) if name == label => {
+                        // `continue` needs a loop, possibly under more labels.
+                        let mut body = body;
+                        while let StmtKind::Labeled { body: inner, .. } = body.kind() {
+                            body = inner;
                         }
-                        (StmtKind::Switch { .. }, None) => jump == Jump::Break,
-                        (_, None) => statement.is_loop(),
-                        _ => false,
-                    };
-                    if has_target {
-                        break;
+                        jump == Jump::Break
+                            || body.is_loop()
+                            || is_flow && outward().any(Stmt::is_loop)
                     }
-                }
+                    (StmtKind::Switch { .. }, None) => jump == Jump::Break,
+                    (_, None) => statement.is_loop(),
+                    _ => false,
+                });
                 if !has_target && self.is_oxc() {
                     self.oxc_jump_error(it, jump);
                 } else if !has_target {

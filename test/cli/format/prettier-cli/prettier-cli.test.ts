@@ -1,5 +1,5 @@
 // The command lines from Prettier's own integration tests (`runCli("cli/..", [..])` in
-// `tests/integration/__tests__/*.js` in prettier/prettier, MIT: see LICENSE), with Prettier 3.9's result for each: the
+// `tests/integration/__tests__/*.js` in prettier/prettier, MIT: see LICENSE), with Prettier 3.10's result for each: the
 // exit code, the files afterwards, the files that `--check` and `--list-different` list, and the output for standard
 // input. `bun fmt` writes unless told otherwise, so Prettier was given `--write` where the command line only prints.
 // `cases.json` is written by `test/cli/lint/oracle/driver/prettier-fixtures.mjs --record`.

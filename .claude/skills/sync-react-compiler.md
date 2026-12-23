@@ -68,6 +68,7 @@ the porting reference for the AST-boundary files.
    ```sh
    cargo check -p bun_react_compiler
    bun bd test test/bundler/transpiler/react-compiler.test.ts
+   bun test test/internal/source-lints/react-compiler-texts.test.ts
    ```
    Snapshots will change if codegen changed upstream — review the diff against
    upstream's new fixture output and update with `bun bd test -u` if it

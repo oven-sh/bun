@@ -12,7 +12,7 @@
 //! derived from the syntax and the scopes here. [`render_all`] drops the repeats of diagnostics that oxc reports only
 //! once.
 
-use crate::finding::{Detail, Finding, FindingKind};
+use crate::finding::{Description, Detail, Finding, FindingKind, Message, Reason};
 use bun_core::strings;
 use bun_lint::ast::{
     BinOp, Call, Expr, ExprKind, ExprTag, File, Func, Name, Node, Param, StmtKind,
@@ -27,21 +27,23 @@ use std::fmt::Write;
 
 pub(crate) type Text = Cow<'static, str>;
 
-pub struct Label {
+pub struct Label<'f> {
     pub span: Span,
     /// Empty if the span is marked without a message.
     pub text: Text,
+    /// What the compiler says here.
+    original: Option<&'f Message>,
 }
 
-pub struct Rendered {
+pub struct Rendered<'f> {
     pub message: Text,
     pub help: Text,
     pub note: Text,
     /// In `-f json` order. The first is the primary label in every oxc diagnostic.
-    pub labels: Vec<Label>,
+    pub labels: Vec<Label<'f>>,
 }
 
-impl Rendered {
+impl<'f> Rendered<'f> {
     fn say(&mut self, message: &'static str, help: &'static str) {
         self.message = Cow::Borrowed(message);
         self.help = Cow::Borrowed(help);
@@ -52,9 +54,9 @@ impl Rendered {
         self.labels.first().map(|label| label.span)
     }
 
-    /// The first label's text.
-    fn text(&self) -> &str {
-        self.labels.first().map_or("", |label| &*label.text)
+    /// What the compiler says at the first label.
+    fn original(&self) -> Option<&'f Message> {
+        self.labels.first()?.original
     }
 
     /// Sets the first label's text.
@@ -84,6 +86,7 @@ impl Rendered {
         self.labels.push(Label {
             span,
             text: text.into(),
+            original: None,
         });
     }
 }
@@ -164,13 +167,11 @@ const fn default_note(category: ErrorCategory) -> &'static str {
     }
 }
 
-const LOCAL_FBT: &str = "Support local variables named `fbt`";
-
 /// Renders `findings` the way oxlint prints them, in order. Each result comes with the finding it was made from.
 pub fn render_all<'a, 'f>(
     file: &'a File<'a>,
     findings: impl IntoIterator<Item = &'f Finding>,
-) -> impl Iterator<Item = (&'f Finding, Rendered)> {
+) -> impl Iterator<Item = (&'f Finding, Rendered<'f>)> {
     let mut seen_labels = FxHashSet::default();
     findings.into_iter().filter_map(move |finding| {
         if is_about_callback_capture(file, finding) {
@@ -192,16 +193,16 @@ pub fn render_all<'a, 'f>(
 /// diagnostic that equals an earlier one (`DiagnosticKey`), and its `resolve_binding_with_span` only complains about a
 /// binding the first time it resolves it.
 fn is_reported_once(finding: &Finding) -> bool {
-    finding.category == ErrorCategory::Refs || finding.reason == LOCAL_FBT
+    finding.category == ErrorCategory::Refs || finding.reason == Reason::LocalFbt
 }
 
-fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Rendered {
+fn render<'a, 'f>(file: &'a File<'a>, finding: &'f Finding) -> Rendered<'f> {
     let category = finding.category;
     // oxc's `diagnostic()`. The compiler's hints are dropped.
     let mut out = Rendered {
-        message: Cow::Owned(finding.reason.clone()),
+        message: Cow::Owned(finding.reason.to_string()),
         help: match &finding.description {
-            Some(description) => Cow::Owned(description.clone()),
+            Some(description) => Cow::Owned(description.to_string()),
             None => Cow::Borrowed(default_help(category)),
         },
         note: Cow::Borrowed(default_note(category)),
@@ -213,7 +214,7 @@ fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Rendered {
         ErrorCategory::StaticComponents => static_components(file, &mut out),
         ErrorCategory::UseMemo => use_memo(file, finding, &mut out),
         ErrorCategory::VoidUseMemo => void_use_memo(file, finding, &mut out),
-        ErrorCategory::PreserveManualMemo => preserve_manual_memo(file, &mut out),
+        ErrorCategory::PreserveManualMemo => preserve_manual_memo(file, finding, &mut out),
         ErrorCategory::MemoDependencies | ErrorCategory::EffectExhaustiveDependencies => {
             exhaustive_dependencies(finding, &mut out);
         }
@@ -257,15 +258,12 @@ fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Rendered {
 fn is_about_callback_capture<'a>(file: &'a File<'a>, finding: &Finding) -> bool {
     let Some(Detail::Error {
         span: Some(at),
-        message: Some(message),
+        message: Some(Message::RefPassedToFunction),
     }) = finding.details.first()
     else {
         return false;
     };
-    if finding.category != ErrorCategory::Refs
-        || message != "Passing a ref to a function may read its value during render"
-        || finding.function_span.is_none()
-    {
+    if finding.function_span.is_none() {
         return false;
     }
     // If the operand is itself a function, that function doesn't count as enclosing it.
@@ -297,14 +295,14 @@ fn is_inlined(func: Func<'_>) -> bool {
     })
 }
 
-fn labels_of(finding: &Finding) -> Vec<Label> {
-    let text_of = |message: Option<&str>| match message {
-        Some(message) => Cow::Owned(message.to_owned()),
+fn labels_of(finding: &Finding) -> Vec<Label<'_>> {
+    let text_of = |message: Option<&Message>| match message {
+        Some(message) => Cow::Owned(message.to_string()),
         // The compiler's `invariant()` repeats the reason if it has no other message.
         None if finding.category == ErrorCategory::Invariant
             && finding.kind == FindingKind::Diagnostic =>
         {
-            Cow::Owned(finding.reason.clone())
+            Cow::Owned(finding.reason.to_string())
         }
         None => Cow::Borrowed(""),
     };
@@ -314,7 +312,8 @@ fn labels_of(finding: &Finding) -> Vec<Label> {
             message,
         } => Some(Label {
             span: *span,
-            text: text_of(message.as_deref()),
+            text: text_of(message.as_ref()),
+            original: message.as_ref(),
         }),
         Detail::Error { span: None, .. } | Detail::Hint { .. } => None,
     });
@@ -378,10 +377,9 @@ fn declaration_of<'a>(file: &'a File<'a>, span: Span) -> Option<Span> {
     reference.symbol()?.declarations().next()?.name_span()
 }
 
-/// Where the variable called `` `name` `` in the scope at the start of `span` is declared. The text at `span` can be
+/// Where the variable called `name` in the scope at the start of `span` is declared. The text at `span` can be
 /// another name for the same value, or more than a name.
 fn declaration_named<'a>(file: &'a File<'a>, span: Span, name: &str) -> Option<Span> {
-    let name = name.strip_prefix('`')?.strip_suffix('`')?;
     let scope = match file.reference_at(span.start) {
         Some(reference) => reference.scope(),
         None => get_node_by_range_index(file, span.start).scope(),
@@ -547,50 +545,54 @@ fn narrow_to_function_head<'a>(file: &'a File<'a>, out: &mut Rendered) {
 // ───────────────────────────── the exceptions ─────────────────────────────
 
 fn hooks<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    let reason = finding.reason.as_str();
-    if reason.starts_with("Hooks must always be called in a consistent order") {
+    match finding.reason {
         // `conditional_hook`
-        out.say(
-            "Hooks must always be called in a consistent order and may not be called conditionally",
-            "Call Hooks unconditionally at the top level of the component or custom Hook",
-        );
-        out.relabel("This Hook is called conditionally");
-    } else if reason.starts_with("Hooks may not be referenced as normal values") {
+        Reason::ConditionalHook => {
+            out.say(
+                "Hooks must always be called in a consistent order and may not be called conditionally",
+                "Call Hooks unconditionally at the top level of the component or custom Hook",
+            );
+            out.relabel("This Hook is called conditionally");
+        }
         // `hook_used_as_value`
-        out.say(
-            "Hooks may not be referenced as normal values; they must be called",
-            "Call the Hook directly instead of passing or storing it as a value",
-        );
-        out.relabel("This Hook is used as a value");
-    } else if reason.starts_with("Hooks must be the same function on every render") {
+        Reason::HookUsedAsValue => {
+            out.say(
+                "Hooks may not be referenced as normal values; they must be called",
+                "Call the Hook directly instead of passing or storing it as a value",
+            );
+            out.relabel("This Hook is used as a value");
+        }
         // `dynamic_hook`. A value called by name originates at the name's declaration, anything else where it's
         // written.
-        out.say(
-            "Hooks must be the same function on every render, but this value may change over time",
-            "Call a statically known Hook instead of selecting a Hook dynamically",
-        );
-        out.relabel("This Hook may change between renders");
-        let origin = out.primary_span().and_then(|at| declaration_of(file, at));
-        out.also(origin, "This dynamic Hook value originates here");
-    } else if reason.starts_with("Hooks must be called at the top level") {
+        Reason::DynamicHook => {
+            out.say(
+                "Hooks must be the same function on every render, but this value may change over time",
+                "Call a statically known Hook instead of selecting a Hook dynamically",
+            );
+            out.relabel("This Hook may change between renders");
+            let origin = out.primary_span().and_then(|at| declaration_of(file, at));
+            out.also(origin, "This dynamic Hook value originates here");
+        }
         // `hook_in_function_expression`
-        out.message = Cow::Borrowed(
-            "Hooks must be called at the top level of a function component or custom Hook",
-        );
-        out.relabel("This Hook is called inside a nested function");
-        let nested = out
-            .primary_span()
-            .and_then(|at| enclosing_function(file, at));
-        out.also(nested.map(function_head), "This is the nested function");
+        Reason::HookInFunctionExpression => {
+            out.message = Cow::Borrowed(
+                "Hooks must be called at the top level of a function component or custom Hook",
+            );
+            out.relabel("This Hook is called inside a nested function");
+            let nested = out
+                .primary_span()
+                .and_then(|at| enclosing_function(file, at));
+            out.also(nested.map(function_head), "This is the nested function");
+        }
+        _ => {}
     }
 }
 
 /// `capitalized_call`
 fn capitalized_calls<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    let description = finding.description.as_deref().unwrap_or_default();
-    let name = description
-        .strip_suffix(" may be a component")
-        .unwrap_or(description);
+    let Some(Description::MayBeComponent { name }) = &finding.description else {
+        return;
+    };
     out.message = Cow::Borrowed("Capitalized function called without JSX");
     out.help = Cow::Owned(format!(
         "Render `{name}` with JSX if it is a component; otherwise rename it to start with a lowercase letter or allowlist it \
@@ -621,21 +623,19 @@ fn static_components<'a>(file: &'a File<'a>, out: &mut Rendered) {
 }
 
 fn use_memo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    let reason = finding.reason.as_str();
-    match reason {
+    match &finding.reason {
         // `expected_inline_memo_function`
-        "Expected the first argument to be an inline function expression" => {
+        Reason::MemoFunctionNotInline => {
             out.help = Cow::Borrowed("Pass an inline function expression as the first argument");
         }
         // `expected_simple_memo_dependencies`
-        "Expected the dependency list to be an array of simple expressions (e.g. `x`, `x.y.z`, `x?.y?.z`)" =>
-        {
+        Reason::MemoDependenciesNotSimple => {
             out.help = Cow::Borrowed(
                 "Use an array literal containing identifiers or property access expressions",
             );
         }
         // `use_memo_callback_parameters`
-        "useMemo() callbacks may not accept parameters" => {
+        Reason::MemoCallbackParameters => {
             if let Some(param) = out.primary_span().and_then(|at| parameter_at(file, at)) {
                 match parameter_span(param) {
                     Some(span) => out.move_to(Some(span)),
@@ -644,41 +644,37 @@ fn use_memo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
             }
         }
         // `async_or_generator_use_memo`
-        "useMemo() callbacks may not be async or generator functions" => {
-            narrow_to_function_head(file, out)
-        }
+        Reason::AsyncOrGeneratorMemoCallback => narrow_to_function_head(file, out),
         // `use_memo_reassigns_outer_variable`
-        "useMemo() callbacks may not reassign variables declared outside of the callback" => {
+        Reason::MemoReassignsOuterVariable => {
             let origin = out.primary_span().and_then(|at| declaration_of(file, at));
             out.also(
                 origin,
                 "This variable is captured from outside the callback",
             );
         }
-        _ => {
-            // `expected_memo_dependency_array`
-            let hook = reason.strip_prefix("Expected the dependency list for ");
-            if let Some(hook) = hook.and_then(|it| it.strip_suffix(" to be an array literal")) {
-                out.help = Cow::Owned(format!(
-                    "Pass an array literal as the dependency list for {hook}"
-                ));
-            }
+        // `expected_memo_dependency_array`
+        Reason::MemoDependenciesNotArray { hook } => {
+            out.help = Cow::Owned(format!(
+                "Pass an array literal as the dependency list for {hook}"
+            ));
         }
+        _ => {}
     }
 }
 
 fn void_use_memo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
     // `use_memo_no_return`
-    if finding.reason == "useMemo() callbacks must return a value" {
+    if finding.reason == Reason::MemoReturnsNothing {
         narrow_to_function_head(file, out);
     }
 }
 
-fn preserve_manual_memo<'a>(file: &'a File<'a>, out: &mut Rendered) {
+fn preserve_manual_memo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
     let call = out.primary_span().and_then(|at| memo_call_at(file, at));
-    match out.text() {
+    match out.original() {
         // `preserve_memo_unmemoized`
-        "Could not preserve existing memoization" => {
+        Some(Message::Unmemoized) => {
             out.help = Cow::Borrowed(
                 "React Compiler could not prove that this useMemo/useCallback remains memoized. Fix related React Compiler \
                  errors inside the callback first. If manual memoization is not required for semantics, remove it; \
@@ -697,31 +693,30 @@ fn preserve_manual_memo<'a>(file: &'a File<'a>, out: &mut Rendered) {
             }
         }
         // `preserve_memo_inferred_dependencies`
-        "Could not preserve existing manual memoization" => {
+        Some(Message::DependenciesDiffer) => {
             if let Some(dependencies) = call.and_then(|call| call.args().get(1)) {
                 out.move_to(Some(dependencies.span()));
                 out.relabel("This dependency list does not match the dependencies inferred from the callback");
             }
-            let inferred = call.and_then(|call| inferred_dependency(call, &out.help));
-            out.also(inferred, "This dependency is inferred here");
+            if let Some(Description::DependenciesDiffer { inferred, .. }) = &finding.description {
+                let inferred = call.and_then(|call| inferred_dependency(call, inferred));
+                out.also(inferred, "This dependency is inferred here");
+            }
         }
         _ => {}
     }
 }
 
-/// The first place in a reactive scope of `call`'s callback where the compiler encounters the dependency named in
-/// `help`. oxc keeps that in its `ReactiveScopeDependency`. For `a.b.c` it's the span of the `c`. For a plain variable
-/// it's the whole `a.b.c` that's read from it there.
+/// The first place in a reactive scope of `call`'s callback where the compiler encounters `dependency`. oxc keeps that
+/// in its `ReactiveScopeDependency`. For `a.b.c` it's the span of the `c`. For a plain variable it's the whole `a.b.c`
+/// that's read from it there.
 ///
 /// Only the compiler knows where the scopes are. A `useCallback` callback is entirely in one scope, the function's. A
 /// `useMemo` callback is part of the component: see [`is_in_reactive_scope`].
-fn inferred_dependency(call: Call, help: &str) -> Option<Span> {
-    const BEFORE: &[u8] = b"The inferred dependency was `";
-    let help = help.as_bytes();
-    let rest = help.get(strings::index_of(help, BEFORE)? + BEFORE.len()..)?;
-    let dependency = rest.get(..strings::index_of_char_usize(rest, b'`')?)?;
+fn inferred_dependency(call: Call, dependency: &str) -> Option<Span> {
     // `a?.b` is printed as written.
-    let mut names = strings::split(dependency, b".").map(|it| it.strip_suffix(b"?").unwrap_or(it));
+    let names = strings::split(dependency.as_bytes(), b".");
+    let mut names = names.map(|it| it.strip_suffix(b"?").unwrap_or(it));
     let variable = names.next()?;
     let path: Vec<&[u8]> = names.collect();
 
@@ -820,8 +815,8 @@ fn creates_object(node: Node) -> bool {
 /// the compiler suggests replacing.
 fn exhaustive_dependencies(finding: &Finding, out: &mut Rendered) {
     if matches!(
-        finding.reason.as_str(),
-        "Found missing memoization dependencies" | "Found missing effect dependencies"
+        finding.reason,
+        Reason::MissingMemoDependencies | Reason::MissingEffectDependencies
     ) && let Some(suggestion) = finding.suggestions.first()
     {
         out.labels.insert(
@@ -829,80 +824,74 @@ fn exhaustive_dependencies(finding: &Finding, out: &mut Rendered) {
             Label {
                 span: suggestion.range,
                 text: Cow::Borrowed("This dependency list is missing values used by the callback"),
+                original: None,
             },
         );
     }
 }
 
 fn immutability<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    match finding.reason.as_str() {
+    match finding.reason {
         // `immutable_value`. A value without a name is a temporary, which originates where it's modified.
-        "This value cannot be modified" => {
-            if out.help
-                == "Modifying component props or hook arguments is not allowed. Consider using a local variable instead"
-            {
+        Reason::ImmutableValue => {
+            if finding.description == Some(Description::ModifiesProps) {
                 out.help = Cow::Borrowed(
                     "Do not mutate component props or hook arguments. If the value should change, update it where it is \
                      owned and pass an update callback, or use local state",
                 );
             }
-            if let Some(variable) = out.text().strip_suffix(" cannot be modified")
-                && variable.starts_with('`')
-            {
-                let text = format!("{variable} originates here");
+            if let Some(Message::CannotBeModified { variable }) = out.original() {
                 let origin = out
                     .primary_span()
                     .and_then(|at| declaration_named(file, at, variable));
-                out.also(origin, text);
+                out.also(origin, format!("`{variable}` originates here"));
             }
         }
         // `variable_accessed_before_declaration`, which isn't passed the variable's declaration.
-        "Cannot access variable before it is declared" => {
-            let description = finding.description.as_deref().unwrap_or_default();
-            let variable = (strings::index_of(
-                description.as_bytes(),
-                b" is accessed before it is declared",
-            ))
-            .and_then(|end| description.get(..end))
-            .filter(|it| it.starts_with('`'));
+        Reason::AccessedBeforeDeclaration => {
+            let variable = match &finding.description {
+                Some(Description::AccessedBeforeDeclaration { variable }) => {
+                    Some(format!("`{variable}`"))
+                }
+                _ => None,
+            };
             out.message = Cow::Borrowed("Cannot access variable while it is being initialized");
             out.help = Cow::Owned(format!(
                 "{} is read while its declaration is still being initialized. Move the access after initialization. For a \
                  recursive callback, use a named function expression or restructure the callback so it does not capture \
                  itself during initialization",
-                variable.unwrap_or("This variable")
+                variable.as_deref().unwrap_or("This variable")
             ));
-            out.labels
-                .retain(|label| label.text.ends_with(" accessed before it is declared"));
+            out.labels.retain(|label| {
+                matches!(
+                    label.original,
+                    Some(Message::AccessedBeforeDeclaration { .. })
+                )
+            });
             out.relabel(format!(
                 "{} is read during its own initialization",
-                variable.unwrap_or("variable")
+                variable.as_deref().unwrap_or("variable")
             ));
         }
-        // `reassigned_after_render`
-        "Cannot reassign variable after render completes" => {
-            let variable = out.text().strip_prefix("Cannot reassign ");
-            let variable = variable.and_then(|it| it.strip_suffix(" after render completes"));
-            let variable = variable.map(str::to_owned);
-            declared_here(file, variable.as_deref(), out);
+        // `reassigned_after_render`, `reassigned_in_async_function`
+        Reason::ReassignedAfterRender | Reason::ReassignedInAsyncFunction => {
+            declared_here(file, out)
         }
-        // `reassigned_in_async_function`
-        "Cannot reassign variable in async function" => {
-            let variable = out.text().strip_prefix("Cannot reassign ");
-            let variable = variable.map(str::to_owned);
-            declared_here(file, variable.as_deref(), out);
-        }
-        "Cannot modify local variables after render completes" => known_mutable_function(file, out),
+        Reason::KnownMutableFunction => known_mutable_function(file, out),
         _ => {}
     }
 }
 
-fn declared_here<'a>(file: &'a File<'a>, variable: Option<&str>, out: &mut Rendered) {
-    if let Some(variable) = variable {
+fn declared_here<'a>(file: &'a File<'a>, out: &mut Rendered) {
+    if let Some(
+        Message::ReassignedAfterRender { variable }
+        | Message::ReassignedInAsyncFunction { variable },
+    ) = out.original()
+    {
         let declaration = out
             .primary_span()
             .and_then(|at| declaration_named(file, at, variable));
-        out.also(declaration, format!("{variable} is declared here"));
+        out.also(declaration, format!("`{variable}` is declared here"));
     }
 }
 
@@ -911,7 +900,7 @@ fn declared_here<'a>(file: &'a File<'a>, variable: Option<&str>, out: &mut Rende
 fn known_mutable_function<'a>(file: &'a File<'a>, out: &mut Rendered) {
     let (modified, functions): (Vec<Label>, Vec<Label>) = std::mem::take(&mut out.labels)
         .into_iter()
-        .partition(|label| label.text.starts_with("This modifies "));
+        .partition(|label| matches!(label.original, Some(Message::Modifies { .. })));
     out.labels = modified;
     let modified = out.primary_span();
     for mut function in functions {
@@ -926,9 +915,9 @@ fn known_mutable_function<'a>(file: &'a File<'a>, out: &mut Rendered) {
 
 /// `global_reassignment`
 fn globals(out: &mut Rendered) {
-    if let Some(variable) = out.text().strip_suffix(" cannot be reassigned") {
+    if let Some(Message::CannotBeReassigned { variable }) = out.original() {
         out.help = Cow::Owned(format!(
-            "Variable {variable} is declared outside of the component/hook. Reassigning this value during render is a side \
+            "Variable `{variable}` is declared outside of the component/hook. Reassigning this value during render is a side \
              effect which can cause unpredictable behavior. If this variable is used in rendering, use useState instead. \
              Otherwise, update it in an effect"
         ));
@@ -942,17 +931,17 @@ fn refs<'a>(file: &'a File<'a>, out: &mut Rendered) {
          event handlers or effects. Accessing a ref value (the `current` property) during render can cause your component not \
          to update as expected",
     );
-    match out.text() {
-        "Cannot update ref during render" => ref_update(file, out),
+    match out.original() {
+        Some(Message::RefUpdate) => ref_update(file, out),
         // `function_accesses_ref`. The compiler reports the location of the function's first error:
         // `RefFnType::ref_access_span`.
-        "This function accesses a ref value" => {
+        Some(Message::FunctionAccessesRef) => {
             let primary_span = out.primary_span();
             if let Some(access) = out.labels.get_mut(1) {
-                if access.text == "The ref is updated here" {
+                if access.original == Some(&Message::RefUpdatedHere) {
                     access.span = updated_part(file, access.span).map_or(access.span, |it| it.0);
                 }
-                access.text = Cow::Borrowed("The ref is accessed here");
+                access.text = Cow::Owned(Message::RefAccessedHere.to_string());
                 if Some(access.span) == primary_span {
                     out.labels.truncate(1);
                 }
@@ -1057,34 +1046,26 @@ fn jsx_in_try<'a>(file: &'a File<'a>, out: &mut Rendered) {
 
 /// `impure_function`
 fn purity(finding: &Finding, out: &mut Rendered) {
-    let description = finding.description.as_deref().unwrap_or_default();
-    if let Some(start) = strings::index_of(
-        description.as_bytes(),
-        b"Calling an impure function can produce",
-    ) && let Some(prefix) = description.get(..start)
-    {
+    if let Some(Description::ImpureFunction { name }) = &finding.description {
         out.help = Cow::Owned(format!(
-            "{prefix}Calling an impure function can produce unstable results that update unpredictably when the component \
-             re-renders"
+            "`{name}` is an impure function. Calling an impure function can produce unstable results that update \
+             unpredictably when the component re-renders"
         ));
     }
 }
 
 fn set_state_in_render(finding: &Finding, out: &mut Rendered) {
-    let description = finding.description.as_deref().unwrap_or_default();
-    match finding.reason.as_str() {
+    match finding.reason {
         // `set_state_in_use_memo`
-        "Calling setState from useMemo may trigger an infinite loop" => {
+        Reason::SetStateInMemo => {
             out.help = Cow::Borrowed(
                 "Each time the memo callback is evaluated it will change state. This can cause a memoization dependency to \
                  change, running the memo function again and causing an infinite loop. Instead of setting state in \
                  useMemo(), prefer deriving the value during render",
             );
         }
-        // `set_state_in_render`. `set_state_in_render_with_keyed_state` keeps the compiler's text.
-        "Cannot call setState during render"
-            if !strings::contains(description.as_bytes(), b"useKeyedState") =>
-        {
+        // `set_state_in_render`
+        Reason::SetStateInRender => {
             out.help = Cow::Borrowed(
                 "Calling setState during render may trigger an infinite loop.\n\
                  * To reset state when other state/props change, store the previous value in state and update conditionally.\n\
@@ -1098,157 +1079,149 @@ fn set_state_in_render(finding: &Finding, out: &mut Rendered) {
 /// The tree given to the compiler has `useVirtualizer` in place of `useWindowVirtualizer`.
 fn incompatible_library<'a>(file: &'a File<'a>, out: &mut Rendered) {
     if (out.primary_span()).is_some_and(|at| file.slice(at) == b"useWindowVirtualizer")
-        && let Some(rest) = (out.text()).strip_prefix("TanStack Virtual's `useVirtualizer()`")
+        && out.original() == Some(&Message::IncompatibleVirtualizer)
     {
-        let text = format!("TanStack Virtual's `useWindowVirtualizer()`{rest}");
-        out.relabel(text);
+        out.relabel(
+            "TanStack Virtual's `useWindowVirtualizer()` API returns functions that cannot be memoized safely",
+        );
     }
 }
 
 fn invariant(finding: &Finding, out: &mut Rendered) {
-    // `empty_goto`, which is never passed a span.
-    if finding.reason == "Unexpected empty block with `goto` terminal" {
-        out.labels.clear();
-    }
-    // `invariant_build_hir_lower_assignment_could_not_find_binding_declaration`
-    if finding.reason == "(BuildHIR::lowerAssignment) Could not find binding for declaration."
-        || finding.reason == "[PruneHoistedContexts] Unexpected hoisted function"
-    {
-        out.relabel("");
+    match finding.reason {
+        // `empty_goto`, which is never passed a span.
+        Reason::EmptyGoto => out.labels.clear(),
+        // `invariant_build_hir_lower_assignment_could_not_find_binding_declaration`
+        Reason::NoBindingForDeclaration | Reason::UnexpectedHoistedFunction => out.relabel(""),
+        _ => {}
     }
 }
 
 fn todo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    let reason = finding.reason.as_str();
-    let between = |prefix: &str, suffix: &str| reason.strip_prefix(prefix)?.strip_suffix(suffix);
     let primary_span = out.primary_span();
-    if reason == "(BuildHIR::lowerStatement) Handle TryStatement without a catch clause" {
+    match &finding.reason {
         // `todo_build_hir_lower_statement_handle_try_statement_without_catch_clause`
-        out.say(
-            "`try`/`finally` without `catch` is not supported by React Compiler",
-            "React Compiler cannot analyze this control flow. Refactor the cleanup to avoid `finally`, or suppress this \
-             warning if this function should remain uncompiled",
-        );
-        out.relabel("Unsupported `try` starts here");
-        out.move_to(primary_span.map(|at| start_of(at, 3)));
-        let finally = primary_span.and_then(|at| {
-            find(file, at, |node| match node.as_stmt()?.kind() {
-                StmtKind::Try {
-                    block,
-                    finalizer: Some(finalizer),
-                    ..
-                } => Some(block.span().between(finalizer.span())),
-                _ => None,
-            })
-        });
-        out.also(
-            finally,
-            "This `finally` clause requires unsupported control flow",
-        );
-    } else if reason
-        == "(BuildHIR::lowerStatement) Handle TryStatement with a finalizer ('finally') clause"
-    {
-        out.move_to(primary_span.and_then(|at| {
-            find(file, at, |node| match node.as_stmt()?.kind() {
-                StmtKind::Try {
-                    handler: Some(handler),
-                    finalizer: Some(finalizer),
-                    ..
-                } => Some(handler.span().between(finalizer.span())),
-                _ => None,
-            })
-        }));
-    } else if reason == "(BuildHIR::lowerStatement) Handle for-await loops" {
-        out.move_to(primary_span.and_then(|at| {
-            find(file, at, |node| match node.as_stmt()?.kind() {
-                StmtKind::ForOf { left, .. } => Some(Span::before(at.start, left.span())),
-                _ => None,
-            })
-        }));
-    } else if reason == "(BuildHIR::lowerExpression) Handle ClassExpression expressions" {
-        out.move_to(primary_span.map(|at| {
-            let name = find(file, at, |node| node.as_expr()?.as_class()?.name());
-            name.map_or_else(
-                || start_of(at, 5),
-                |name| Span::new(at.start, name.span().end),
-            )
-        }));
-    } else if reason == "(BuildHIR::lowerAssignment) Handle computed properties in ObjectPattern" {
-        // The compiler marks the key here, oxc the whole property.
-        out.move_to(primary_span.and_then(|at| enclosing_property(file, at)));
-    } else if let Some(kind) = between(
-        "(BuildHIR::lowerExpression) Handle ",
-        " functions in ObjectExpression",
-    ) {
-        // `unsupported_object_method`
-        out.relabel(format!("Unsupported {kind} function"));
-        out.move_to(primary_span.map(|at| start_of(at, kind.len() as u32)));
-    } else if let Some(kind) = between(
-        "(BuildHIR::lowerAssignment) Handle ",
-        " rest element in ObjectPattern",
-    ) {
-        // `unsupported_object_pattern_rest`
-        out.relabel(format!("Unsupported {kind} rest element"));
-    } else if let Some(kind) = between(
-        "(BuildHIR::node.lowerReorderableExpression) Expression type `",
-        "` cannot be safely reordered",
-    ) {
-        // `unsafe_reorderable_expression`
-        out.relabel(format!("`{kind}` cannot be safely reordered"));
-        let func = primary_span.and_then(|at| function_at(file, at));
-        out.move_to(func.map(crate::program::diagnostic_span));
-    } else if reason
-        == "Support functions with unreachable code that may contain hoisted declarations"
-    {
-        let func = primary_span.and_then(|at| function_at(file, at));
-        out.move_to(func.map(crate::program::diagnostic_span));
-    } else if reason
-        == "(BuildHIR::lowerExpression) Support UpdateExpression where argument is a global"
-    {
-        // oxc treats a variable of a function that encloses the compiled one as captured.
-        let variable = primary_span.and_then(|at| {
-            find(file, at, |node| match node.as_expr()?.kind() {
-                ExprKind::Unary { operand, .. } => operand.symbol(),
-                _ => None,
-            })
-        });
-        if variable.is_some_and(|it| it.scope().variable_scope().node().as_func().is_some()) {
-            out.message = Cow::Borrowed(
-                "(BuildHIR::lowerExpression) Handle UpdateExpression to variables captured within lambdas.",
+        Reason::TryWithoutCatch => {
+            out.say(
+                "`try`/`finally` without `catch` is not supported by React Compiler",
+                "React Compiler cannot analyze this control flow. Refactor the cleanup to avoid `finally`, or suppress \
+                 this warning if this function should remain uncompiled",
+            );
+            out.relabel("Unsupported `try` starts here");
+            out.move_to(primary_span.map(|at| start_of(at, 3)));
+            let finally = primary_span.and_then(|at| {
+                find(file, at, |node| match node.as_stmt()?.kind() {
+                    StmtKind::Try {
+                        block,
+                        finalizer: Some(finalizer),
+                        ..
+                    } => Some(block.span().between(finalizer.span())),
+                    _ => None,
+                })
+            });
+            out.also(
+                finally,
+                "This `finally` clause requires unsupported control flow",
             );
         }
-    } else if reason == LOCAL_FBT {
-        // `local_fbt_variable`, which is passed the variable's declaration.
-        out.relabel("Local variables named `fbt` are not supported");
-        out.move_to(primary_span.and_then(|at| declaration_of(file, at)));
-    } else if reason == "[hoisting] EnterSSA: Expected identifier to be defined before being used" {
-        // `undefined_ssa_identifier`
-        let description = finding.description.as_deref().unwrap_or_default();
-        let name = description.strip_prefix("Identifier ");
-        if let Some(name) = name.and_then(|it| it.strip_suffix(" is undefined")) {
-            out.relabel(format!("`{name}` is used before it is defined"));
+        Reason::TryWithFinally => {
+            out.move_to(primary_span.and_then(|at| {
+                find(file, at, |node| match node.as_stmt()?.kind() {
+                    StmtKind::Try {
+                        handler: Some(handler),
+                        finalizer: Some(finalizer),
+                        ..
+                    } => Some(handler.span().between(finalizer.span())),
+                    _ => None,
+                })
+            }));
         }
+        Reason::ForAwait => {
+            out.move_to(primary_span.and_then(|at| {
+                find(file, at, |node| match node.as_stmt()?.kind() {
+                    StmtKind::ForOf { left, .. } => Some(Span::before(at.start, left.span())),
+                    _ => None,
+                })
+            }));
+        }
+        Reason::ClassExpression => {
+            out.move_to(primary_span.map(|at| {
+                let name = find(file, at, |node| node.as_expr()?.as_class()?.name());
+                name.map_or_else(
+                    || start_of(at, 5),
+                    |name| Span::new(at.start, name.span().end),
+                )
+            }));
+        }
+        // The compiler marks the key here, oxc the whole property.
+        Reason::ComputedKeyInPattern => {
+            out.move_to(primary_span.and_then(|at| enclosing_property(file, at)));
+        }
+        // `unsupported_object_method`
+        Reason::ObjectMethod { kind } => {
+            out.relabel(format!("Unsupported {kind} function"));
+            out.move_to(primary_span.map(|at| start_of(at, kind.len() as u32)));
+        }
+        // `unsupported_object_pattern_rest`
+        Reason::ObjectPatternRest { kind } => {
+            out.relabel(format!("Unsupported {kind} rest element"));
+        }
+        // `unsafe_reorderable_expression`
+        Reason::CannotBeReordered { kind } => {
+            out.relabel(format!("`{kind}` cannot be safely reordered"));
+            let func = primary_span.and_then(|at| function_at(file, at));
+            out.move_to(func.map(crate::program::diagnostic_span));
+        }
+        Reason::UnreachableCode => {
+            let func = primary_span.and_then(|at| function_at(file, at));
+            out.move_to(func.map(crate::program::diagnostic_span));
+        }
+        // oxc treats a variable of a function that encloses the compiled one as captured.
+        Reason::UpdateOfOuterVariable => {
+            let variable = primary_span.and_then(|at| {
+                find(file, at, |node| match node.as_expr()?.kind() {
+                    ExprKind::Unary { operand, .. } => operand.symbol(),
+                    _ => None,
+                })
+            });
+            if variable.is_some_and(|it| it.scope().variable_scope().node().as_func().is_some()) {
+                out.message = Cow::Borrowed(
+                    "(BuildHIR::lowerExpression) Handle UpdateExpression to variables captured within lambdas.",
+                );
+            }
+        }
+        // `local_fbt_variable`, which is passed the variable's declaration.
+        Reason::LocalFbt => {
+            out.relabel("Local variables named `fbt` are not supported");
+            out.move_to(primary_span.and_then(|at| declaration_of(file, at)));
+        }
+        // `undefined_ssa_identifier`
+        Reason::UsedBeforeDefined => {
+            if let Some(Description::Undefined { name }) = &finding.description {
+                out.relabel(format!("`{name}` is used before it is defined"));
+            }
+        }
+        _ => {}
     }
 }
 
 fn syntax<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
-    match finding.reason.as_str() {
+    match finding.reason {
         // `const_reassignment`
-        "Cannot reassign a `const` variable" => {
-            let description = finding.description.as_deref().unwrap_or_default();
-            let Some(name) = description.strip_suffix(" is declared as const") else {
+        Reason::ConstReassignment => {
+            let Some(Description::DeclaredAsConst { name }) = &finding.description else {
                 return;
             };
-            out.relabel(format!("Cannot reassign {name}"));
+            out.relabel(format!("Cannot reassign `{name}`"));
             if let Some(declaration) = out
                 .primary_span()
                 .and_then(|at| declaration_named(file, at, name))
             {
-                out.push(declaration, format!("{name} is declared here"));
+                out.push(declaration, format!("`{name}` is declared here"));
             }
         }
         // `invalid_jsx_namespace`
-        "Expected JSXNamespacedName to have no colons in the namespace or name" => {
+        Reason::ColonInJsxNamespace => {
             out.relabel("JSX namespace names cannot contain additional colons");
         }
         _ => {}
@@ -1256,19 +1229,13 @@ fn syntax<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
 }
 
 fn unsupported_syntax(finding: &Finding, out: &mut Rendered) {
-    match finding.reason.as_str() {
+    match finding.reason {
         // `unsupported_eval`
-        "The 'eval' function is not supported" => {
-            out.relabel("`eval` cannot be analyzed by React Compiler")
-        }
+        Reason::Eval => out.relabel("`eval` cannot be analyzed by React Compiler"),
         // `unsupported_with_statement`
-        "JavaScript 'with' syntax is not supported" => {
-            out.relabel("`with` cannot be analyzed by React Compiler")
-        }
+        Reason::With => out.relabel("`with` cannot be analyzed by React Compiler"),
         // `unsupported_inline_class`
-        "Inline `class` declarations are not supported" => {
-            out.relabel("Move this class outside the component or hook");
-        }
+        Reason::InlineClass => out.relabel("Move this class outside the component or hook"),
         _ => {}
     }
 }
@@ -1281,6 +1248,6 @@ fn suppression(finding: &Finding, out: &mut Rendered) {
     );
     out.note = Cow::Owned(match &finding.description {
         Some(description) => format!("{}. {description}", finding.reason),
-        None => finding.reason.clone(),
+        None => finding.reason.to_string(),
     });
 }

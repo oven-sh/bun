@@ -4,7 +4,7 @@
 //! `eslint-plugin-react-hooks` doesn't have the compiler look for any of these. It looks for Flow comments itself and
 //! drops individual diagnostics because of them: [`remove_flow_suppressed`].
 
-use crate::finding::{Detail, Finding, FindingKind, Suggestion};
+use crate::finding::{Description, Detail, Finding, FindingKind, Message, Reason, Suggestion};
 use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::tokens::{Token, TokenKind};
@@ -144,17 +144,13 @@ pub(crate) fn suppressions_to_diagnostics(suppressions: &[SuppressionRange]) -> 
         let comment = suppression.disable_comment;
         Finding {
             category: ErrorCategory::Suppression,
-            reason: "React Compiler has skipped optimizing this component because one or more React ESLint rules were \
-                     disabled"
-                .to_owned(),
-            description: Some(format!(
-                "React Compiler only works when your components follow all the rules of React, disabling them may result \
-                 in unexpected or incorrect behavior. Found suppression `{}`",
-                bun_core::BStr::new(comment_value(comment))
-            )),
+            reason: Reason::Suppression,
+            description: Some(Description::Suppression {
+                comment: bun_core::BStr::new(comment_value(comment)).to_string(),
+            }),
             details: vec![Detail::Error {
                 span: Some(comment.span()),
-                message: Some("Found React rule suppression".to_owned()),
+                message: Some(Message::Suppression),
             }],
             suggestions: vec![Suggestion {
                 range: comment.span(),

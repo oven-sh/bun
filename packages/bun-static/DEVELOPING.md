@@ -269,6 +269,7 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------ |
 | `bun test/matrix.ts --sealed`             | Each fast path, trained on one kind of value, gives Bun's result for every other kind              | A guard in `src/parts/`  |
 | `bun test/reentry.ts <build directory>`   | The runtime uses no pointer, length or position from before a call that can run the program's code | `static_tier/`           |
+| `bun test/truncations.ts <build folder>`  | The runtime cuts no address to 32 bits without a cast                                              | `static_tier/`           |
 | `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
 
 ### Stress

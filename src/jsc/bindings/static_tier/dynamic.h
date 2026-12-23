@@ -153,8 +153,11 @@ static B refuses_arguments(u64 count);
 // "in_use" counts the arguments of the running calls.
 static B do_lists_fill_heap(u64 in_use) {
   static u32 earlier_top;
-  if (in_use <= 8 * MAX_ARGUMENTS) return earlier_top = page_top, false;
-  return page_top > std::max(earlier_top + (1ul << 30) / PAGE, FIRST_PAGE + (2ul << 30) / PAGE) || page_top - FIRST_PAGE > (last_page_limit() - FIRST_PAGE) * 3 / 4;
+  // The next overflow must not get more room for the garbage of this one.
+  static B has_filled;
+  if (in_use <= 8 * MAX_ARGUMENTS) return earlier_top = has_filled ? earlier_top : page_top, false;
+  B fills = page_top > std::max(earlier_top + (1ul << 30) / PAGE, FIRST_PAGE + (2ul << 30) / PAGE) || page_top - FIRST_PAGE > (last_page_limit() - FIRST_PAGE) * 3 / 4;
+  return has_filled |= fills, fills;
 }
 // Closed code does not say when a call ends, so this counts those that are ever deeper.
 static B lists_fill_heap(i64 count) {

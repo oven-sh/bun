@@ -47,8 +47,13 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     let has_list = is_parsed_by_babel || !is_about_dependencies;
     // The plugin doesn't say where a function accesses a ref.
     let is_plugin_detail = |it: &&Detail| {
-        !matches!(it, Detail::Error { message: Some(detail_message), .. }
-            if matches!(detail_message, Message::RefAccessedHere | Message::RefUpdatedHere))
+        !matches!(
+            it,
+            Detail::Error {
+                message: Some(Message::RefAccessedHere | Message::RefUpdatedHere),
+                ..
+            }
+        )
     };
     let details = finding.details.iter().filter(is_plugin_detail);
     let details = details.filter(|it| has_list || inferred_dependencies(it).is_none());

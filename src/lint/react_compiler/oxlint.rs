@@ -549,9 +549,9 @@ fn hooks<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
         // `conditional_hook`
         Reason::ConditionalHook => {
             out.say(
-            "Hooks must always be called in a consistent order and may not be called conditionally",
-            "Call Hooks unconditionally at the top level of the component or custom Hook",
-        );
+                "Hooks must always be called in a consistent order and may not be called conditionally",
+                "Call Hooks unconditionally at the top level of the component or custom Hook",
+            );
             out.relabel("This Hook is called conditionally");
         }
         // `hook_used_as_value`
@@ -566,9 +566,9 @@ fn hooks<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
         // written.
         Reason::DynamicHook => {
             out.say(
-            "Hooks must be the same function on every render, but this value may change over time",
-            "Call a statically known Hook instead of selecting a Hook dynamically",
-        );
+                "Hooks must be the same function on every render, but this value may change over time",
+                "Call a statically known Hook instead of selecting a Hook dynamically",
+            );
             out.relabel("This Hook may change between renders");
             let origin = out.primary_span().and_then(|at| declaration_of(file, at));
             out.also(origin, "This dynamic Hook value originates here");
@@ -1100,10 +1100,10 @@ fn todo<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
         // `todo_build_hir_lower_statement_handle_try_statement_without_catch_clause`
         Reason::TryWithoutCatch => {
             out.say(
-            "`try`/`finally` without `catch` is not supported by React Compiler",
-            "React Compiler cannot analyze this control flow. Refactor the cleanup to avoid `finally`, or suppress this \
-             warning if this function should remain uncompiled",
-        );
+                "`try`/`finally` without `catch` is not supported by React Compiler",
+                "React Compiler cannot analyze this control flow. Refactor the cleanup to avoid `finally`, or suppress \
+                 this warning if this function should remain uncompiled",
+            );
             out.relabel("Unsupported `try` starts here");
             out.move_to(primary_span.map(|at| start_of(at, 3)));
             let finally = primary_span.and_then(|at| {

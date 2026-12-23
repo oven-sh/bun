@@ -109,15 +109,15 @@ macro_rules! texts {
 
 texts! {
     Reason {
-        ConditionalHook = "Hooks must always be called in a consistent order, and may not be called conditionally. See \
-            the Rules of Hooks (https://react.dev/warnings/invalid-hook-call-warning)",
+        ConditionalHook = "Hooks must always be called in a consistent order, and may not be called conditionally. \
+            See the Rules of Hooks (https://react.dev/warnings/invalid-hook-call-warning)",
         HookUsedAsValue = "Hooks may not be referenced as normal values, they must be called. See \
             https://react.dev/reference/rules/react-calls-components-and-hooks#never-pass-around-hooks-as-regular-values",
         DynamicHook = "Hooks must be the same function on every render, but this value may change over time to a \
             different function. See \
             https://react.dev/reference/rules/react-calls-components-and-hooks#dont-dynamically-use-hooks",
-        HookInFunctionExpression = "Hooks must be called at the top level in the body of a function component or custom \
-            hook, and may not be called within function expressions. See the Rules of Hooks \
+        HookInFunctionExpression = "Hooks must be called at the top level in the body of a function component or \
+            custom hook, and may not be called within function expressions. See the Rules of Hooks \
             (https://react.dev/warnings/invalid-hook-call-warning)",
 
         MemoFunctionNotInline = "Expected the first argument to be an inline function expression",
@@ -188,9 +188,11 @@ texts! {
             happens to re-render. \
             (https://react.dev/reference/rules/components-and-hooks-must-be-pure#components-and-hooks-must-be-idempotent)",
         DependenciesDiffer { inferred, listed, difference } = "React Compiler has skipped optimizing this component \
-            because the existing manual memoization could not be preserved. The inferred dependencies did not match the \
-            manually specified dependencies, which could cause the value to change more or less frequently than expected."
-            " The inferred dependency was `{inferred}`, but the source dependencies were [{listed}]. {difference}",
+            because the existing manual memoization could not be preserved. The inferred dependencies did not match \
+            the manually specified dependencies, which could cause the value to change more or less frequently than \
+            expected."
+            " The inferred dependency was `" "{inferred}" "`, but the source dependencies were [" "{listed}" "]. "
+            "{difference}",
         Undefined { name } = "Identifier {name} is undefined",
         DeclaredAsConst { name } = "`{name}` is declared as const",
         TooDeep = "The function body is nested too deeply",

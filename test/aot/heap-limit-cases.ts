@@ -1,7 +1,7 @@
 import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { linkSync } from "node:fs";
+import { linkSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { hasHardenedMalloc, keepsRoomForTexts, ofThisProcess, runFills } from "./hardened-malloc";
@@ -1480,6 +1480,41 @@ attempt("a small copy afterward", () => structuredClone([1, { a: 2 }]));
     );
 
     inPart(test.skipIf(runsOutOfRoomEarly))(
+      "more strings or copies than fit are a RangeError of JSON.parse and of Bun.JSONL",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `const repeat = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
+const many = (count: number, make: (index: number) => string) => Array.from({ length: count }, (_, index) => make(index)).join("");
+const strings = many(100_000, index => '"' + index + '",');
+const kind = process.argv[2];
+let text = "";
+if (kind === "list" || kind === "one line") text = "[" + repeat(strings, 50) + "0]";
+if (kind === "many lines") text = repeat("[" + strings + "0]\\n", 50);
+if (kind === "object") text = "{" + many(500, part => many(10_000, index => '"' + (part * 10_000 + index) + '":"' + part + index + '",')) + '"a":0}';
+if (kind === "copies") text = "[" + repeat("[" + repeat("{},", 400_000) + "0],", 8) + "0]";
+console.log("parsing");
+try {
+  console.log("finished", (kind.includes("line") ? Bun.JSONL.parse(Buffer.from(text)) : JSON.parse(text)).length);
+} catch (error) {
+  console.log((error as Error).name, (error as Error).message);
+}
+`,
+        });
+        const program = await build(String(folder));
+        for (const kind of ["list", "object", "copies", "one line", "many lines"]) {
+          const { stdout, stderr, exitCode } = await run([program, kind], String(folder), smallHeap);
+          expect({ kind, stdout, stderr, exitCode }).toEqual({
+            kind,
+            stdout: "parsing\nRangeError Out of memory\n",
+            stderr: "",
+            exitCode: 0,
+          });
+        }
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(runsOutOfRoomEarly))(
       "one message with more values without members than fit is a RangeError",
       async () => {
         using folder = tempDir("aot-heap-limit", {
@@ -2706,6 +2741,31 @@ for (let attempt = 0; attempt < 2; attempt++) {
 console.log("afterward", Object.keys({ a: 1, b: 2 }).join());
 `),
       240_000,
+    );
+
+    inPart(test)(
+      "lines of Bun.JSONL whose first name never comes again do not take a shape for each name",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `// The spaces keep the names few enough per byte for the parser of compiled programs.
+const line = Buffer.alloc(4608, " ");
+line[line.length - 1] = 10;
+const rows: unknown[] = [];
+for (let id = 0; id < 120_000; id++) {
+  line.write('{"id' + id + '":1,"ts":2,"n":3}');
+  rows.push(Bun.JSONL.parse(line)[0]);
+}
+console.log(rows.length);
+`,
+        });
+        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), {
+          BUN_JSC_structureHeapSizeInKB: everyOtherCellIsRedZone ? "65536" : "32768",
+          BUN_JSC_aotCountsPath: join(String(folder), "counts"),
+        });
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: "120000\n", stderr: "", exitCode: 0 });
+        expect(readFileSync(join(String(folder), "counts"), "utf8")).toMatch(/^120000\tcounter:JSONParseFastPaths$/m);
+      },
+      120_000,
     );
 
     inPart(test)(

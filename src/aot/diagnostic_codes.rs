@@ -58,8 +58,8 @@ diagnostic_codes! {
         ResolvedFileNotEmbedded = 100099, Warning, "This path names {0}, which isn't in the executable, so the call throws at run time. Pass the file to bun compile as another entry point";
         IgnoreCommentSilencesNothing = 100073, Warning, "This ignore comment has no effect: {0}";
         DataFilesFoundByPattern = 100088, Note, "This path isn't a constant, so the executable embeds every file that it may name. These files aren't code: {0}";
-        UnembeddedFileRead = 100098, Warning, "This reads \"{0}\", but the executable has no file at that path. Embed it with --asset {0}";
-        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't reach it: a path built from import.meta, or from __dirname with --obfuscate, can go up at most one folder above the executable's root. Pass a higher --root";
+        UnembeddedFileRead = 100098, Warning, "This reads \"{0}\", but the executable has no file at that path. Embed it with --asset {0}{1}";
+        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't reach it: a path built from import.meta, or from __dirname with --obfuscate, can go up at most one folder above the executable's root{1}";
 
 
     }
@@ -103,7 +103,7 @@ diagnostic_codes! {
         NamedPathNotEmbedded = 100172, Warning, "This passes \"{0}\" on to other code, but once the program is moved, there is nothing at that path. Embed it with --asset {0}, or ship it {1}";
         PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on disk, and once the program is moved, there is nothing there. Ship it {1}";
         SearchMissesPackageJson = 100174, Warning, "This passes \"{0}\" on to other code, and the executable doesn't contain the nearest package.json above that path. Once the executable is moved, a search from there finds a different package.json, or none";
-        FolderListedInPart = 100175, Warning, "This passes \"{0}\" on to code that may list its contents, but the executable contains only some of its files. Once the executable is moved, the listing is shorter. Embed the folder with --asset {0}";
+        FolderListedInPart = 100175, Warning, "This passes \"{0}\" on to code that may list or read its contents, but the executable contains only some of its files. Once the executable is moved, the others are missing. Embed the folder with --asset {0}";
         NamedFilesEmbedded = 100176, Note, "The executable embeds the files that this path refers to: {0}";
         TextOfCodeEmbedded = 100178, Note, "The executable embeds the text of \"{0}\" ({1} bytes) because this reads it";
         RequiredTypeIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so this require() loads the file according to its extension. Write the type as a literal, as in require(\"./a.json\", { type: \"file\" })";
@@ -121,6 +121,7 @@ diagnostic_codes! {
         InvalidRegExp = 100307, Error, "{0}";
         DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
         TypeOfPhaseImportIsNotRead = 100309, Warning, "The build can't work out the type that these options specify, so it treats the file according to its extension. Write the type as a literal, as in { with: { type: \"wasm\" } }";
+        TextIsReadDifferently = 100310, Error, "`bun run` reads this differently from here on. Put the expression in parentheses, or write it differently";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

@@ -2,7 +2,8 @@ import { spawn, spawnSync } from "bun";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync } from "fs";
 import { exists, stat } from "fs/promises";
-import { bunExe, bunEnv as env, githubTarball, isASAN, isPosix, tempDir, tls, tmpdirSync } from "harness";
+import { bunExe, bunEnv as env, githubTarball, isASAN, isPosix, isRoot, tempDir, tls, tmpdirSync } from "harness";
+import { mkfifo } from "mkfifo";
 import { once } from "node:events";
 import * as nodetls from "node:tls";
 import { delimiter, join } from "path";
@@ -141,7 +142,7 @@ it("handles a close-delimited GitHub tarball body split across packets", async (
   }
 });
 
-function tarEntry(name: string, body: Buffer) {
+function tarEntry(name: string, body: Buffer, linkTo?: string) {
   const buf = Buffer.alloc(512 + ((body.length + 511) & ~511));
   const header = buf.subarray(0, 512);
   header.write(name);
@@ -151,7 +152,8 @@ function tarEntry(name: string, body: Buffer) {
   header.write(body.length.toString(8).padStart(11, "0"), 124);
   header.write("00000000000", 136);
   header.write("        ", 148);
-  header.write("0", 156);
+  header.write(linkTo ? "2" : "0", 156);
+  header.write(linkTo ?? "", 157);
   header.write("ustar\0", 257);
   header.write("00", 263);
   let sum = 0;
@@ -666,7 +668,7 @@ describe.concurrent("local template into an existing directory", () => {
     "bun-create/tpl/.gitignore": "template",
     "proj/index.ts": "mine",
     "proj/keep.txt": "mine",
-    "proj/sub/nested.ts": "",
+    "proj/sub/nested.ts": "mine",
     "proj/README.md": "mine",
     "proj/.gitignore": "mine",
   };
@@ -688,7 +690,7 @@ describe.concurrent("local template into an existing directory", () => {
       "README.md": "mine",
       "index.ts": "mine",
       "keep.txt": "mine",
-      "sub/nested.ts": "",
+      "sub/nested.ts": "mine",
     });
     expect(exitCode).toBe(1);
   });
@@ -753,37 +755,27 @@ describe.concurrent("local template into an existing directory", () => {
     },
   );
 
-  const otherKind = {
-    "bun-create/tpl/README.md": "template",
-    "bun-create/tpl/new.txt": "template",
-    "bun-create/tpl/sub/nested.ts": "template",
-  };
-
-  // The copy stopped at it with EISDIR / ENOTDIR, after the files that come before it in the walk.
-  it.each([
-    ["a directory where the template has a file", "README.md/index.md", "  README.md"],
-    // Windows reports a file on the way as ENOENT.
-    ...(isPosix ? [["a file where the template has a directory", "sub", "  sub/nested.ts"]] : []),
-  ])("lists %s and writes nothing", async (_, mine, listed) => {
-    using dir = tempDir("create-local-other-kind", { ...otherKind, [`proj/${mine}`]: "mine" });
+  it("updates the package.json of a read-only template", async () => {
+    using dir = tempDir("create-local-read-only", { "bun-create/tpl/package.json": `{"name":"tpl"}`, "proj": {} });
+    chmodSync(join(String(dir), "bun-create", "tpl", "package.json"), 0o444);
     const { err, exitCode } = await createInProj(String(dir));
 
-    expect(err.slice(err.indexOf("error:")).split("\n").filter(Boolean)).toEqual([
-      "error: The directory proj/ contains files that could conflict:",
-      listed,
-      "To overwrite them, use --force",
-    ]);
-    expect(await tree(join(String(dir), "proj"))).toEqual({ [mine]: "mine" });
-    expect(exitCode).toBe(1);
+    expect(err).not.toContain("error");
+    expect(await Bun.file(join(String(dir), "proj", "package.json")).json()).toEqual({ name: "proj" });
+    expect(exitCode).toBe(0);
   });
 
-  it.each(["README.md/index.md", "sub"])("--force deletes nothing to make room: %s", async mine => {
-    using dir = tempDir("create-local-other-kind-force", { ...otherKind, [`proj/${mine}`]: "mine" });
-    const { err, exitCode } = await createInProj(String(dir), "--force");
+  it.skipIf(!isPosix)("keeps a package.json where the template has a link, which is not copied", async () => {
+    using dir = tempDir("create-local-package-json-link", {
+      "bun-create/tpl/real.json": "{}",
+      "proj/package.json": `{"name":"mine"}`,
+    });
+    symlinkSync("real.json", join(String(dir), "bun-create", "tpl", "package.json"));
+    const { err, exitCode } = await createInProj(String(dir));
 
-    expect(err).toContain(": failed to copy file ");
-    expect(await tree(join(String(dir), "proj"))).toMatchObject({ [mine]: "mine" });
-    expect(exitCode).toBe(1);
+    expect(err).not.toContain("error");
+    expect(await tree(join(String(dir), "proj"))).toEqual({ "package.json": `{"name":"mine"}`, "real.json": "{}" });
+    expect(exitCode).toBe(0);
   });
 
   it("does not copy a template's .git file", async () => {
@@ -987,8 +979,8 @@ for (const [status, expected] of [
 }
 
 /** Serves `files` as the tarball of every GitHub repository. `env` points `bun create` at it and at the test registry. */
-async function serveGithub(files: Record<string, string>) {
-  const tarball = await githubTarball("dylan-conway-create-test-0123abc", files);
+async function serveGithub(files: Record<string, string> | Uint8Array) {
+  const tarball = files instanceof Uint8Array ? files : await githubTarball("dylan-conway-create-test-0123abc", files);
   const requests: string[] = [];
   const server = Bun.serve({
     tls,
@@ -1242,6 +1234,217 @@ describe.concurrent.each(["local", "GitHub"])("a link in the destination of a %s
     });
     expect(exitCode).toBe(0);
   });
+});
+
+const otherKindHint = "--force only overwrites a file with a file. Move them first";
+
+describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %s template", kind => {
+  const template = { "README.md": "template", ".env": "", "new.txt": "template", "sub/nested.ts": "template" };
+
+  /** `bun create <template> . ...args` in `<root>/proj`. `listed` is what it prints from the first error on. */
+  async function createInProj(root: string, files: Record<string, string>, ...args: string[]) {
+    using github = await serveGithub(files);
+    const { err, exitCode } = await create(
+      join(root, "proj"),
+      [kind === "local" ? "tpl" : "dylan-conway/create-test", ".", "--no-git", "--no-install", ...args],
+      { ...github.env, BUN_CREATE_DIR: join(root, "bun-create") },
+    );
+    const at = err.indexOf("error:");
+    return { listed: at < 0 ? [] : err.slice(at).replaceAll("\\", "/").split("\n").filter(Boolean), exitCode };
+  }
+  const header = "error: The directory proj/ contains files that could conflict:";
+  // On Windows a local template's directories are copied as well as its files.
+  const underSub = kind === "GitHub" ? ["  sub/"] : [...(isPosix ? [] : ["  sub"]), "  sub/nested.ts"];
+
+  it("lists a file where the template's is empty, and writes nothing", async () => {
+    using dir = tempDir("create-over-file", { "bun-create/tpl": template, "proj/.env": "mine" });
+
+    expect(await createInProj(String(dir), template)).toEqual({
+      listed: [header, "  .env", "To overwrite them, use --force"],
+      exitCode: 1,
+    });
+    expect(await tree(join(String(dir), "proj"))).toEqual({ ".env": "mine" });
+  });
+
+  it("fills in an empty file", async () => {
+    using dir = tempDir("create-over-empty-file", { "bun-create/tpl": template, "proj/new.txt": "" });
+
+    expect(await createInProj(String(dir), template)).toEqual({ listed: [], exitCode: 0 });
+    expect(await tree(join(String(dir), "proj"))).toEqual(template);
+  });
+
+  it.skipIf(isRoot).each(["new.txt", "README.md"])("lists a read-only %s, and --force replaces it", async name => {
+    using dir = tempDir("create-over-read-only", { "bun-create/tpl": template, "proj": { [name]: "mine" } });
+    chmodSync(join(String(dir), "proj", name), 0o444);
+
+    expect(await createInProj(String(dir), template)).toEqual({
+      listed: [header, `  ${name}`, "To overwrite them, use --force"],
+      exitCode: 1,
+    });
+    expect(await tree(join(String(dir), "proj"))).toEqual({ [name]: "mine" });
+    expect(await createInProj(String(dir), template, "--force")).toEqual({ listed: [], exitCode: 0 });
+    expect(await tree(join(String(dir), "proj"))).toEqual(template);
+  });
+
+  // It stopped there with EISDIR or ENOTDIR, after the files that come before.
+  describe.each([
+    ["a directory where the template has a file", "README.md/index.md", ["  README.md"]],
+    ["a file where the template has a directory", "sub", underSub],
+  ])("%s", (_, mine, listed) => {
+    it.each([
+      [[], "To overwrite them, use --force"],
+      [["--force"], otherKindHint],
+    ])("is listed with %j, and nothing is written", async (args, hint) => {
+      using dir = tempDir("create-over-other-kind", { "bun-create/tpl": template, [`proj/${mine}`]: "mine" });
+
+      expect(await createInProj(String(dir), template, ...args)).toEqual({
+        listed: [header, ...listed, hint],
+        exitCode: 1,
+      });
+      expect(await tree(join(String(dir), "proj"))).toEqual({ [mine]: "mine" });
+    });
+  });
+
+  it.skipIf(!isPosix)("--force removes nothing if it cannot go on", async () => {
+    using dir = tempDir("create-force-stops", { "bun-create/tpl": template, "proj/sub": "mine" });
+    for (const name of [".env", "README.md", "new.txt"]) symlinkSync("sub", join(String(dir), "proj", name));
+
+    expect(await createInProj(String(dir), template, "--force")).toEqual({
+      listed: [header, ...underSub, otherKindHint],
+      exitCode: 1,
+    });
+    expect(readdirSync(join(String(dir), "proj")).sort()).toEqual([".env", "README.md", "new.txt", "sub"]);
+  });
+
+  it.skipIf(!isPosix || isRoot).each([
+    ["a file is to be made", [], {}],
+    ["a file is to be removed", ["--force"], { "nested.ts": "mine" }],
+  ])("writes nothing if %s in a read-only folder", async (_, args, sub) => {
+    using dir = tempDir("create-read-only-folder", { "bun-create/tpl": template, "proj": { sub } });
+    const proj = join(String(dir), "proj");
+    for (const name in sub) chmodSync(join(proj, "sub", name), 0o444);
+    chmodSync(join(proj, "sub"), 0o555);
+    try {
+      expect(await createInProj(String(dir), template, ...args)).toEqual({
+        listed: [`error: could not write into ${join(proj, "sub")}: EACCES`],
+        exitCode: 1,
+      });
+      expect(readdirSync(proj)).toEqual(["sub"]);
+    } finally {
+      chmodSync(join(proj, "sub"), 0o755);
+    }
+  });
+
+  // To open it for writing waits for a reader.
+  it.skipIf(!isPosix)("lists a FIFO, and --force replaces it", async () => {
+    using dir = tempDir("create-over-fifo", { "bun-create/tpl": template, "proj": {} });
+    mkfifo(join(String(dir), "proj", "new.txt"));
+
+    expect(await createInProj(String(dir), template)).toEqual({
+      listed: [header, "  new.txt", "To overwrite them, use --force"],
+      exitCode: 1,
+    });
+    expect(await createInProj(String(dir), template, "--force")).toEqual({ listed: [], exitCode: 0 });
+    expect(await tree(join(String(dir), "proj"))).toEqual(template);
+  });
+
+  it.each([
+    ["with --no-package-json", `{"name":"tpl"}`, ["--no-package-json"]],
+    ["if it doesn't parse", `{"name": {{name}} }`, []],
+    ["if it isn't an object", `["tpl"]`, []],
+  ])("package.json is the template's, as it is, %s", async (_, packageJson, args) => {
+    const files = { "package.json": packageJson };
+    using dir = tempDir("create-package-json-as-is", { "bun-create/tpl": files, "proj": {} });
+    const { exitCode } = await createInProj(String(dir), files, ...args);
+
+    expect(await tree(join(String(dir), "proj"))).toEqual(files);
+    expect(exitCode).toBe(0);
+  });
+
+  it("package.json has nothing left of a longer one in the template", async () => {
+    const files = { "package.json": JSON.stringify({ "name": "tpl", "bun-create": { start: "bun run a-long-name" } }) };
+    using dir = tempDir("create-package-json-shorter", { "bun-create/tpl": files, "proj": {} });
+
+    expect(await createInProj(String(dir), files)).toEqual({ listed: [], exitCode: 0 });
+    expect(await tree(join(String(dir), "proj"))).toEqual({ "package.json": `{\n  "name": "proj"\n}\n` });
+  });
+});
+
+describe.concurrent("a link in a GitHub template", () => {
+  const tarball = gzipSync(
+    Buffer.concat([
+      tarEntry("pkg/a.txt", Buffer.from("template")),
+      tarEntry("pkg/link", Buffer.alloc(0), "a.txt"),
+      tarEntry("pkg/README.md", Buffer.alloc(0), "a.txt"),
+      tarEntry("pkg/leads-out", Buffer.alloc(0), "../a.txt"),
+      Buffer.alloc(1024),
+    ]),
+  );
+  async function createInDest(cwd: string, ...args: string[]) {
+    using github = await serveGithub(tarball);
+    return await create(cwd, ["dylan-conway/create-test", "dest", "--no-git", "--no-install", ...args], github.env);
+  }
+
+  it.skipIf(!isPosix).each([
+    ["a file", "link", [], "To overwrite them, use --force"],
+    ["a file", "link", ["--force"], otherKindHint],
+    ["a directory", "link/mine.txt", [], "To overwrite them, use --force"],
+    ["a directory", "link/mine.txt", ["--force"], otherKindHint],
+  ])("conflicts with %s (%s) with %j", async (_, mine, args, hint) => {
+    using dir = tempDir("create-link-over", { [`dest/${mine}`]: "mine" });
+    const { err, exitCode } = await createInDest(String(dir), ...args);
+
+    expect(err.slice(err.indexOf("error:")).split("\n").filter(Boolean)).toEqual([
+      "error: The directory dest/ contains files that could conflict:",
+      "  link",
+      hint,
+    ]);
+    expect(await tree(join(String(dir), "dest"))).toEqual({ [mine]: "mine" });
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([[[]], [["--force"]]])("is named if it is not made, and leaves a file alone with %j", async args => {
+    using dir = tempDir("create-link-skipped", { "dest/leads-out": "mine", "dest/README.md": "mine" });
+    const { err, exitCode } = await createInDest(String(dir), ...args);
+
+    expect(err.match(/(?<=^warn: ).*/gm)?.sort()).toEqual([
+      "could not create the link README.md -> a.txt",
+      "could not create the link leads-out -> ../a.txt",
+      ...(isPosix ? [] : ["could not create the link link -> a.txt"]),
+    ]);
+    expect(await tree(join(String(dir), "dest"))).toMatchObject({ "leads-out": "mine", "README.md": "mine" });
+    expect(exitCode).toBe(0);
+  });
+});
+
+it.skipIf(!isPosix).concurrent.each(["a.txt", "package.json"])("fails if %s cannot be extracted", async name => {
+  using github = await serveGithub({ [name]: "{}" });
+  using dir = tempDir("create-write-fails", {});
+  await using proc = spawn({
+    // No file can grow under `ulimit -f 0`.
+    cmd: ["sh", "-c", `trap '' XFSZ; ulimit -f 0 && exec "$0" create a/b dest --no-git --no-install`, bunExe()],
+    cwd: String(dir),
+    env: { ...env, ...github.env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(err).toMatch(/^error: could not write the template into .*dest: EFBIG$/m);
+  expect(out).not.toContain("Success!");
+  expect(exitCode).toBe(1);
+});
+
+it.concurrent("package.json is written if the extraction fails behind it", async () => {
+  const tooShort = tarEntry("pkg/a.txt", Buffer.alloc(1024)).subarray(0, 1024);
+  using github = await serveGithub(
+    gzipSync(Buffer.concat([tarEntry("pkg/package.json", Buffer.from("{}")), tooShort])),
+  );
+  using dir = tempDir("create-extraction-fails", {});
+  const { exitCode } = await create(String(dir), ["a/b", "dest", "--no-git", "--no-install"], github.env);
+
+  expect(await Bun.file(join(String(dir), "dest", "package.json")).text()).toBe("{}");
+  expect(exitCode).toBe(1);
 });
 
 it.concurrent("should preserve package.json indentation from the template", async () => {

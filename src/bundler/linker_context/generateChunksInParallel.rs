@@ -121,7 +121,8 @@ pub(crate) fn generate_compile_results<'a>(
     let mut total_count: usize = 0;
     for chunk in chunks.iter_mut() {
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
-            nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
+            let targets = c.css_targets(chunk.entry_point.source_index());
+            nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
         }
         total_count += chunk.content.compile_result_count();
     }
@@ -276,7 +277,8 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         // Compute the final hashes of each chunk, then use those to create the final
         // paths of each chunk.
         let hashes = c.final_chunk_hashes(chunks, &outputs)?;
-        for (index, chunk) in chunks.iter_mut().enumerate() {
+        for index in 0..chunks.len() {
+            let chunk = &mut chunks[index];
             chunk.template.placeholder.hash = Some(hashes[index]);
 
             let mut rel_path: Vec<u8> = Vec::new();
@@ -310,6 +312,15 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             let claimed = path_names_map.get_or_put(&rel_path);
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
+                // `bun build --app` names a style sheet by its content, so equal ones are one file.
+                if c.framework.is_some()
+                    && hashes[first] == hashes[index]
+                    && matches!(chunks[first].content, crate::chunk::Content::Css(_))
+                    && matches!(chunks[index].content, crate::chunk::Content::Css(_))
+                {
+                    chunks[index].final_rel_path = rel_path.into_boxed_slice();
+                    continue;
+                }
                 let dup = duplicates_map.get_or_put(&rel_path);
                 if !dup.found_existing {
                     dup.value_ptr.push(first);
@@ -609,6 +620,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         return Err(crate::Error::MultipleOutputFilesWithoutOutputDir);
     }
 
+    check_paths_of_copies(c, log, chunks)?;
     check_overwritten_inputs(c, log, chunks)?;
 
     let mut static_route_visitor = StaticRouteVisitor {
@@ -1447,6 +1459,50 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     Ok(result)
 }
 
+/// Makes sure that a file of the "copy" loader and another output do not overwrite each other.
+fn check_paths_of_copies(
+    c: &LinkerContext,
+    log: &bun_ast::Log,
+    chunks: &[Chunk],
+) -> crate::Result<()> {
+    let assets = &c.graph.additional_output_files;
+    let is_copy = |file: &options::OutputFile| file.loader == Loader::Copy;
+    let is_inlined = c.options.compile_mode.is_standalone_html();
+    if is_inlined || !assets.iter().any(is_copy) {
+        return Ok(());
+    }
+    let canonical = |path: &[u8]| bun_paths::Path::join(&[path]).into_portable();
+    // `None` is a chunk.
+    let mut output_file_map = StringHashMap::<Option<&options::OutputFile>>::default();
+    for chunk in chunks {
+        output_file_map.put(&canonical(&chunk.final_rel_path), None);
+    }
+    let mut result = Ok(());
+    for file in assets {
+        let path = canonical(&file.dest_path);
+        let conflicts = match output_file_map.get(&path[..]) {
+            None => false,
+            Some(None) => is_copy(file),
+            Some(Some(other)) => {
+                (is_copy(file) || is_copy(other)) && file.value.as_slice() != other.value.as_slice()
+            }
+        };
+        if conflicts {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Two output files share the same path but have different contents: {}",
+                    bun_core::fmt::quote(&path)
+                ),
+            );
+            result = Err(crate::Error::BuildFailed);
+        }
+        output_file_map.put(&path, Some(file));
+    }
+    result
+}
+
 fn check_overwritten_inputs(
     c: &LinkerContext,
     log: &bun_ast::Log,
@@ -1456,9 +1512,18 @@ fn check_overwritten_inputs(
         return Ok(());
     };
     let is_inlined = c.options.compile_mode.is_standalone_html();
-    let chunks = &mut (chunks.iter())
+    let chunks = (chunks.iter())
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
         .map(|chunk| &*chunk.final_rel_path);
+    // A copy that lands on its own path is written back unchanged.
+    let copies = (c.graph.additional_output_files.iter())
+        .filter(|file| file.loader == Loader::Copy && !is_inlined)
+        .filter(|file| {
+            let dest = bun_paths::Path::resolve(&[bun_core::top_level_dir(), dir, &file.dest_path]);
+            !crate::overwrite::is_same_file(&dest, &file.src_path)
+        })
+        .map(|file| &*file.dest_path);
+    let outputs = &mut chunks.chain(copies);
     let sources = c.parse_graph().input_files.items_source();
     let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
         let path = &sources[index.get() as usize].path;
@@ -1470,8 +1535,8 @@ fn check_overwritten_inputs(
                 .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
         })
     });
-    // Assets are left out: one that lands on its own path is written back unchanged.
-    crate::overwrite::check(log, &c.bundle.transpiler().options, dir, chunks, inputs)
+    // Other assets are left out: one that lands on its own path is written back unchanged.
+    crate::overwrite::check(log, &c.bundle.transpiler().options, dir, outputs, inputs)
 }
 
 /// Debug check: no in-memory output may still contain the per-build `unique_key` placeholder prefix.
@@ -1753,7 +1818,7 @@ fn generate_compile_result<'a>(
         ),
         crate::chunk::Content::Css(css) => {
             let order = &css.imports_in_chunk_in_order;
-            generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
+            generate_compile_result_for_css_chunk(&mut worker, c, chunk, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
     }

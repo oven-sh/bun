@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles, tls } from "harness";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -99,6 +99,7 @@ const TRAP = 0;
 const EPERM = 1;
 const EACCES = 13;
 const EINVAL = 22;
+const ENOSPC = 28;
 const ENOSYS = 38;
 // Driver-internal code that leaks to userspace; above EHWPOISON (133), the
 // last errno bun's SystemErrno table declares.
@@ -371,6 +372,40 @@ describe.skipIf(!isLinux)("bun install when faccessat2 is blocked by seccomp", (
       });
     });
   }
+});
+
+describe.skipIf(!isLinux)("bun create when a link of the template cannot be made", () => {
+  const symlinkFails = tryBuildHelper("__NR_symlinkat");
+  const mkdirFails = tryBuildHelper("__NR_mkdirat");
+  const diskFull = /^error: could not write the template into .*\/dest: ENOSPC$/m;
+
+  test.concurrent.skipIf(!symlinkFails).each([
+    ["fails on a full disk", symlinkFails!, ENOSPC, diskFull, 1],
+    ["fails if the disk has no room for its folder", mkdirFails!, ENOSPC, diskFull, 1],
+    ["warns where the file system has no links", symlinkFails!, EPERM, /^warn: .* link bin\/link -> \.\.\/a\.txt$/m, 0],
+  ])("%s", async (_, helperBin, errno, stderr, exitCode) => {
+    using dir = tempDir("create-symlinkat-fails", { "template/a.txt": "template", "template/bin": {}, "dest": {} });
+    const cwd = String(dir);
+    symlinkSync("../a.txt", join(cwd, "template", "bin", "link"));
+    const tar = spawnSync("tar", ["-cz", "template/a.txt", "template/bin/link"], { cwd });
+    expect(tar.status).toBe(0);
+    using github = Bun.serve({
+      tls,
+      port: 0,
+      fetch: () => new Response(tar.stdout, { headers: { "content-type": "application/x-gzip" } }),
+    });
+
+    const out = await runBunUnderSeccomp(helperBin, errno, ["create", "a/b", "dest", "--no-git", "--no-install"], {
+      cwd,
+      env: { ...bunEnv, NODE_TLS_REJECT_UNAUTHORIZED: "0", GITHUB_API_DOMAIN: github.url.host },
+    });
+    if (out == null) {
+      console.warn("SKIP symlinkat seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(readFileSync(join(cwd, "dest", "a.txt"), "utf8")).toBe("template");
+    expect(out).toMatchObject({ stderr: expect.stringMatching(stderr), exitCode });
+  });
 });
 
 // glibc implements getrlimit() with prlimit64. bun raises RLIMIT_NOFILE at

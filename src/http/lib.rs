@@ -368,6 +368,9 @@ const PREALLOCATE_MAX: usize = 1024 * 1024 * 256;
 /// bounded for long-lived streaming responses.
 pub const DECODED_BODY_RETAIN_CAP: usize = 512 * 1024;
 
+/// A chunk at least this long of a body that is read as it arrives is handed on with its allocation. Any other chunk is copied, and its buffer is used again.
+pub const MIN_MOVED_BODY_LEN: usize = 16 * 1024;
+
 /// Whether the experimental Alt-Svc-driven HTTP/3 upgrade is enabled at all
 /// (CLI flag or env var). Used on its own to gate `H3.AltSvc.record` — a
 /// response that arrived over a request shape h3 can't serve (proxy, sendfile,
@@ -472,13 +475,9 @@ pub enum BodySize {
 #[derive(Default)]
 pub struct HTTPClientResult<'a> {
     pub body: &'a [u8],
-    /// Populated only on the terminal (`!has_more`) progress callback:
-    /// `InFlightRequest::finish` moves the whole `decoded_body.list` here so
-    /// one-shot consumers (`send_sync`, `NetworkTask` manifest, S3 simple,
-    /// `send_all_sync`) can `mem::take` it instead of
-    /// `extend_from_slice`ing the borrowed `body`. Streaming consumers read
-    /// `body` on non-terminal callbacks and treat this as just the final
-    /// chunk's bytes.
+    /// In place of `body`, on the terminal (`!has_more`) callback and for a chunk that
+    /// `MIN_MOVED_BODY_LEN` is about: `decoded_body.list` itself, which a consumer can
+    /// `mem::take` instead of `extend_from_slice`ing the borrowed `body`.
     pub body_owned: Vec<u8>,
     pub has_more: bool,
     pub redirected: bool,
@@ -577,7 +576,7 @@ impl<'a> HTTPClientResult<'a> {
     }
 
     /// Returns this callback's body bytes as a slice regardless of which
-    /// field carries them (`body` on non-terminal, `body_owned` on terminal).
+    /// field carries them.
     #[inline]
     pub fn body_bytes(&self) -> &[u8] {
         if self.body.is_empty() {
@@ -587,8 +586,8 @@ impl<'a> HTTPClientResult<'a> {
         }
     }
 
-    /// Moves this callback's body bytes into `dest`. On a terminal callback
-    /// with `dest` empty this is a `Vec` move; otherwise it appends.
+    /// Moves this callback's body bytes into `dest`. If they are `body_owned`
+    /// and `dest` is empty, this is a `Vec` move; otherwise it appends.
     #[inline]
     pub fn body_into(&mut self, dest: &mut Vec<u8>) {
         bun_core::handle_oom(self.try_body_into(dest));
@@ -3435,14 +3434,14 @@ impl<'a> HTTPClient<'a> {
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "closeAndFail: {:?}", err);
         let has_body = self.state.original_request_body.len() > 0;
-        if cfg!(target_os = "macos") && has_body {
-            GenHttpContext::<IS_SSL>::fail_socket(socket);
-        } else if matches!(err, crate::Error::Aborted)
+        if matches!(err, crate::Error::Aborted)
             && has_body
             && self.is_request_fully_sent()
             && self.proxy_tunnel.is_none()
         {
             GenHttpContext::<IS_SSL>::terminate_socket_after_fin(socket);
+        } else if cfg!(target_os = "macos") && has_body {
+            GenHttpContext::<IS_SSL>::fail_socket(socket);
         } else {
             GenHttpContext::<IS_SSL>::terminate_socket(socket);
         }
@@ -3934,7 +3933,13 @@ impl<'a> HTTPClient<'a> {
         self.hold_slot(self.needs_slot());
         let mut result = self.to_result();
         let mut decoded_body = core::mem::take(&mut self.state.decoded_body);
-        result.body = decoded_body.list.as_slice();
+        let is_moved =
+            decoded_body.list.len() >= MIN_MOVED_BODY_LEN && !self.signals.wants_whole_body();
+        if is_moved {
+            result.body_owned = core::mem::take(&mut decoded_body.list);
+        } else {
+            result.body = decoded_body.list.as_slice();
+        }
         result.fail = None;
         result.has_more = true;
         self.owner.reborrow().on_progress(result);

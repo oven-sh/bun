@@ -83,6 +83,9 @@ impl Framework {
         out.options.minify_identifiers = minify(bundler_options.minify_identifiers);
         out.options.minify_whitespace = minify(bundler_options.minify_whitespace);
         out.options.css_chunking = true;
+        if mode == Mode::Development {
+            out.options.css_target = crate::cli::arguments::css_target(&cli_args.serve_css_target);
+        }
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;
 
@@ -98,6 +101,8 @@ impl Framework {
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
         out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.is_for_served_page = renderer == Graph::Client;
+        out.options.env.later_define_keys = bundler_options.define.keys.iter().cloned().collect();
         out.options.env.node_env = match mode {
             Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
             Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
@@ -108,6 +113,11 @@ impl Framework {
         out.sync_resolver_opts();
 
         out.configure_from_tsconfig();
+        if let Some(jsx) = &cli_args.jsx
+            && cli_args.tsconfig_override.is_none()
+        {
+            out.inherit_stated_jsx(jsx);
+        }
         out.configure_defines()?;
 
         add_import_meta_defines(

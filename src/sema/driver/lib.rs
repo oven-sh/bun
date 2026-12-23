@@ -602,13 +602,16 @@ pub fn use_pool_for_lowering(name: &'static str) {
     make_pool(&LOWERING_POOL, name, LOWERING_STACK_SIZE);
 }
 
+const THREADS_AT_FIRST: usize = 10;
+static STARTS_THREADS_GRADUALLY: AtomicBool = AtomicBool::new(false);
+
 /// For a process that ends after one request, and whose number of threads nobody chose. Each thread that joins touches
 /// megabytes of its own, and a short run ends no sooner for it. So the pool gets the others while the first stay busy.
 /// `now`: the first are there when the configuration has been read.
 pub fn start_threads_gradually(now: bool) {
-    const AT_FIRST: usize = 10;
+    STARTS_THREADS_GRADUALLY.store(true, Ordering::Relaxed);
     let pool = region_pool();
-    let allowed = AT_FIRST.min(pool.max_threads());
+    let allowed = THREADS_AT_FIRST.min(pool.max_threads());
     if !now && allowed == pool.max_threads() {
         return;
     }
@@ -629,6 +632,14 @@ pub fn start_threads_gradually(now: bool) {
         });
     if starter.is_err() {
         pool.allow_threads(usize::MAX);
+    }
+}
+
+/// After `start_threads_gradually`: the check of a program with many root files isn't short, so it doesn't wait for its threads.
+fn allow_threads_for_roots(roots: usize) {
+    if STARTS_THREADS_GRADUALLY.load(Ordering::Relaxed) {
+        // Every thread costs the same, and the nth saves about 1/n² of the work's time.
+        region_pool().allow_threads(THREADS_AT_FIRST + (roots / 4).isqrt());
     }
 }
 
@@ -1312,6 +1323,70 @@ fn cost_of_file(files: &Files<'_>, file: FileId) -> usize {
     identifiers as usize + type_nodes as usize + 1
 }
 
+/// How many workers take the files in program order while a file waits for its recheck, which waits for all files before it.
+const WORKERS_IN_PROGRAM_ORDER: usize = 8;
+
+/// A file of this cost takes tens of milliseconds. In a large program that isn't heavy, but too long to begin at the very end.
+const MIN_COST_OF_LARGE_FILE: usize = 4_000;
+/// A large file begins while this many times its cost is left for each worker: its time grows faster than its cost.
+const LEAD_OF_LARGE_FILE: usize = 4;
+
+/// See `is_jammed`. With less left for each worker, the files behind the jam would be the last to end.
+const MIN_COST_LEFT_TO_AVOID_JAM: usize = 50_000;
+const MIN_FILES_OF_JAM: usize = 4;
+
+/// Returns the indices in `to_check` of the first few files that import a declaration file that costs `heavy_cost` with all
+/// that it brings along. However small they are, one of them is the first to resolve and to compare its types.
+///
+/// A file only counts for the first few imports that bring it along, or each of a thousand icons would be as large as their framework.
+fn first_users_of_large_libraries(
+    files: &Files<'_>,
+    to_check: &[FileId],
+    heavy_cost: usize,
+) -> FxHashSet<usize> {
+    const USERS_PER_LIBRARY: u8 = 3;
+    const MOST_TIMES_COUNTED: u8 = 8;
+    const MIN_COST_OF_LIBRARY: usize = 2000;
+    /// The file that imports such a library, like the client of a generated API, often just passes it on. So it counts as one too.
+    const TIMES_HEAVY_OF_HUGE_LIBRARY: usize = 32;
+    let is_library = |file: &&FileId| files.module(**file).facts.kind == FileKind::Declaration;
+    let mut users_left: Vec<Option<u8>> = vec![None; files.modules.len()];
+    let mut times_counted = vec![0; files.modules.len()];
+    let mut seen_from = vec![None; files.modules.len()];
+    let mut times_heavy = |library: FileId| {
+        let (mut cost, mut pending) = (0, vec![library]);
+        while let Some(it) = pending.pop() {
+            if times_counted[it.idx()] < MOST_TIMES_COUNTED
+                && seen_from[it.idx()].replace(library) != Some(library)
+            {
+                times_counted[it.idx()] += 1;
+                cost += cost_of_file(files, it);
+                pending.extend(files.module(it).edges.iter().filter(is_library));
+            }
+        }
+        cost / heavy_cost.max(MIN_COST_OF_LIBRARY)
+    };
+    let mut is_huge = vec![false; files.modules.len()];
+    let mut users = FxHashSet::default();
+    for (index, &file) in to_check.iter().enumerate() {
+        for library in files.module(file).edges {
+            if users_left[library.idx()].is_none() && is_library(&library) {
+                let times = times_heavy(*library);
+                users_left[library.idx()] = Some(if times == 0 { 0 } else { USERS_PER_LIBRARY });
+                is_huge[library.idx()] = times >= TIMES_HEAVY_OF_HUGE_LIBRARY;
+            }
+            if let Some(left @ 1..) = &mut users_left[library.idx()] {
+                *left -= 1;
+                users.insert(index);
+                if is_huge[library.idx()] && !is_library(&&file) {
+                    users_left[file.idx()] = Some(USERS_PER_LIBRARY);
+                }
+            }
+        }
+    }
+    users
+}
+
 /// See `TaskSize::ByCostAndThreads`. What lowering has found out about a type goes with the task, and the next task finds it out
 /// again: a program of 30,000 files takes 226 G instructions to lower on 16 threads with 16 tasks for each, 220 G with 8 and
 /// 215 G with 4, and holds 95 MB and 170 MB more.
@@ -1334,7 +1409,11 @@ const BYTES_PARSED_TOGETHER: usize = 1 << 20;
 /// What a thread frees after a file lies between blocks that stay until the end of the check, so the pages stay
 /// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Giving it back
 /// takes a system call for each gap, and each call interrupts every running thread to flush its TLB.
-fn give_back_free_memory(files_left: usize, files: usize) {
+fn give_back_free_memory(
+    files_left: usize,
+    files: usize,
+    is_time_to_give_back: fn(usize, usize, usize) -> bool,
+) {
     thread_local! {
         /// `files_left` after the thread's previous file.
         static LEFT_BEFORE: Cell<usize> = const { Cell::new(0) };
@@ -1352,6 +1431,12 @@ fn is_time_to_give_back(before: usize, files_left: usize, files: usize) -> bool 
     };
     // Otherwise `before` is from another check.
     before < files && stage(files_left) < stage(before)
+}
+
+/// After half of the files and after seven eighths. Its tasks free little, and the next one touches most of that again.
+fn is_time_to_give_back_in_plain_check(before: usize, files_left: usize, files: usize) -> bool {
+    let is_passed = |left: usize| (files_left..before).contains(&left);
+    before < files && (is_passed(files / 2) || is_passed(files / 8))
 }
 
 /// How many files a task checks. See `PlanOptions::task_size`.
@@ -1379,10 +1464,9 @@ pub struct PlanOptions {
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
     /// Trees are parsed late and trimmed too, however small the program or the file.
     pub discards_first_visits: bool,
-    /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
-    /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
-    /// `node_modules`, count as checked even with `skipLibCheck`, which still means that nothing is reported for them.
-    pub after_file_only_for_checked_files: bool,
+    /// `iterateBaseline`: `Request::after_file` is called at the end for every declaration file and JSON file that isn't
+    /// checked. Otherwise only the project's own declaration files are visited, with the files that are checked.
+    pub visits_unchecked_files: bool,
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
@@ -1551,7 +1635,7 @@ pub struct CommandLine {
     pub project: Option<Vec<u8>>,
     /// `--build`, which need not be the first argument.
     pub build: bool,
-    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it has no effect, because only
+    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it's an error, because only
     /// the person who runs the command may allow a project to run programs.
     pub runs_external_code: bool,
     /// The other `options`.
@@ -1615,11 +1699,11 @@ impl CommandLineParser<'_> {
         let mut i = 0;
         while let Some(&s) = args.get(i) {
             i += 1;
-            match s.first() {
-                None => {}
-                Some(b'@') => self.parse_response_file(&s[1..]),
-                Some(b'-') => i = self.parse_option_value(args, i, s),
-                Some(_) => self.parsed.paths.push(s.to_vec()),
+            match s {
+                [] => {}
+                [b'@', file_name @ ..] => self.parse_response_file(file_name),
+                [b'-', ..] => i = self.parse_option_value(args, i, s),
+                _ => self.parsed.paths.push(s.to_vec()),
             }
         }
     }
@@ -1691,6 +1775,8 @@ impl CommandLineParser<'_> {
             if self.response_files.is_empty() {
                 self.parsed.runs_external_code =
                     matches!(inline_value.or(next), None | Some(b"true"));
+            } else {
+                self.parsed.errors.push(global(6266, &["runExternalCode"]));
             }
             return i + usize::from(next.is_some());
         }
@@ -2536,7 +2622,11 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
-    disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
+    disk.registers_content_mappers =
+        !matches!(provided.content_mappers, host::ContentMappers::Unsupported);
+    if let host::ContentMappers::Allowed(transport) = provided.content_mappers {
+        disk.content_mapper_processes = Some(Processes::new(transport));
+    }
     disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
@@ -2630,6 +2720,7 @@ fn dependencies_not_installed(
 ) -> Vec<NotInstalled> {
     // The package name in each message, and the package that has its types.
     let mut missing: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    let mut seen = FxHashSet::default();
     for reported in diagnostics {
         // `bun install` here can't install what a package in `node_modules` is missing.
         if strings::contains(&reported.path, b"/node_modules/") {
@@ -2655,14 +2746,14 @@ fn dependencies_not_installed(
             continue;
         }
         // `@scope/name/path` and `name/path`
-        let names = if specifier[0] == b'@' { 2 } else { 1 };
+        let names = if specifier.starts_with(b"@") { 2 } else { 1 };
         let package: Vec<&[u8]> = strings::split(specifier, b"/").take(names).collect();
         let package = package.join(&b'/');
         let from = match &reported.path[..] {
             b"" => project,
             path => parent_directory(path),
         };
-        if !missing.iter().any(|it| it.0 == from && it.1 == package) {
+        if seen.insert((from, package.clone())) {
             missing.push((from, package));
         }
     }
@@ -2674,13 +2765,19 @@ fn dependencies_not_installed(
     let cwd_manifest = nearest(cwd);
     let mut found: Vec<NotInstalled> = Vec::new();
     let mut manifests: FxHashMap<Vec<u8>, Option<Json>> = FxHashMap::default();
+    // Most of `missing` share their directory or its ancestors, and a query can be a system call.
+    let mut manifest_of: FxHashMap<&[u8], Option<Vec<u8>>> = FxHashMap::default();
+    let mut has_pnp: FxHashMap<&[u8], bool> = FxHashMap::default();
+    let mut has_package: FxHashMap<(&[u8], Vec<u8>), bool> = FxHashMap::default();
     for (from, package) in missing {
-        let Some(manifest) = nearest(from) else {
+        let manifest = manifest_of.entry(from).or_insert_with(|| nearest(from));
+        let Some(manifest) = manifest.clone() else {
             continue;
         };
         // Yarn Plug'n'Play doesn't create a `node_modules`. Before Yarn 3 the file is `.pnp.js`.
         let has_file = |dir, name: &[u8]| host.is_file(&join(dir, name));
-        if ancestors(from).any(|dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js")) {
+        let is_pnp = |dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js");
+        if ancestors(from).any(|dir| *has_pnp.entry(dir).or_insert_with(|| is_pnp(dir))) {
             continue;
         }
         let parse = || host.parse_package_json(&arena, &host.read(&manifest)?);
@@ -2698,7 +2795,10 @@ fn dependencies_not_installed(
             ];
             let is_listed =
                 (kinds.iter()).any(|kind| json.get(kind).is_some_and(|it| it.get(&name).is_some()));
-            let in_modules = |dir| host.is_dir(&join(&join(dir, b"node_modules"), &name));
+            let in_modules = |dir| {
+                let is_dir = || host.is_dir(&join(&join(dir, b"node_modules"), &name));
+                *(has_package.entry((dir, name.clone()))).or_insert_with(is_dir)
+            };
             if !is_listed || ancestors(from).any(in_modules) {
                 continue;
             }
@@ -4162,6 +4262,9 @@ impl Host for WithOutputs<'_> {
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.disk.content_mapper_processes()
     }
+    fn registers_content_mappers(&self) -> bool {
+        self.disk.registers_content_mappers()
+    }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         match self.built_now {
             Some(built_now) => (self.disk).with_helpers(self.helpers(built_now), count, work),
@@ -4321,21 +4424,11 @@ fn check_with_references(
         .map(|roots| roots.iter().map(|it| to_path(it, case_sensitivity)))
         .map(|paths| paths.map(Cow::into_owned).collect())
         .collect();
-    // The output directory of each project's declaration files, and the source directory it mirrors. `None`: next to
-    // the sources.
     let outputs: Vec<Option<(Vec<u8>, Vec<u8>)>> = projects
         .iter()
         .map(|p| {
-            let options = &p.project.options;
-            let output_dir = [&options.declaration_dir, &options.out_dir]
-                .into_iter()
-                .find(|dir| !dir.is_empty())?;
-            let root_dir = if options.root_dir.is_empty() {
-                parent_directory(&p.project.config_path)
-            } else {
-                options.root_dir.as_slice()
-            };
-            Some((output_dir.clone(), root_dir.to_vec()))
+            let (output_dir, root_dir) = p.project.declaration_output_dir_and_root_dir()?;
+            Some((output_dir.to_vec(), root_dir.to_vec()))
         })
         .collect();
     // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
@@ -4412,10 +4505,6 @@ fn check_with_references(
     let writes_declaration_files = |index: usize| {
         is_read_later[index] && !options_of_projects[index].no_emit && !reads_sources
     };
-    let output_of = |index: usize| {
-        let output = outputs[index].as_ref();
-        output.map(|it| (it.0.as_slice(), it.1.as_slice(), case_sensitivity))
-    };
     // Not `OutputDts`, for a source outside the common source directory.
     let declaration_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
@@ -4426,7 +4515,11 @@ fn check_with_references(
     // file itself.
     let js_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
-        if options.no_emit || options.emit_declaration_only || is_declaration_file_name(source) {
+        if options.no_emit
+            || options.emit_declaration_only
+            || is_declaration_file_name(source)
+            || options.is_content_mapped(source)
+        {
             return None;
         }
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
@@ -4441,7 +4534,8 @@ fn check_with_references(
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
         for source in sources {
             if writes_declaration_files(index)
-                && output_declaration_file_name(source, None).is_some()
+                && (output_declaration_file_name(source, None).is_some()
+                    || options_of_projects[index].is_content_mapped(source))
             {
                 expected.add(path_of(declaration_file_path(index, source)), index);
             }
@@ -4464,22 +4558,17 @@ fn check_with_references(
     }
     let mut project_files = ProjectFiles::default();
     for index in (0..count).filter(|&index| is_reached[index]) {
-        for (source, path) in roots[index].iter().zip(&root_paths[index]) {
+        for source in &roots[index] {
             let output_dts = match reads_sources {
                 true => None,
-                false => output_declaration_file_name(source, output_of(index)),
+                false => projects[index].project.output_dts(host, source),
             };
-            if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, case_sensitivity).into_owned();
-                let sources = project_files.outputs.entry(output_path).or_default();
-                sources.push(path.clone());
-            }
-            let per_project = project_files.sources.entry(path.clone()).or_default();
-            per_project.push(ProjectFile {
+            let file = ProjectFile {
                 project: index as u32,
                 source: source.clone(),
                 output_dts: output_dts.unwrap_or_default(),
-            });
+            };
+            project_files.add(file, case_sensitivity);
         }
     }
     let project_files = Arc::new(project_files);
@@ -4497,6 +4586,11 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
+    let is_mapper_failure = |it: &Diagnostic| {
+        bun_sema::content_mapper::is_failure(it.code)
+            && it.external_source.is_empty()
+            && host.registers_content_mappers
+    };
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
@@ -4625,9 +4719,23 @@ fn check_with_references(
             awaited.dedup();
             return Err(awaited);
         }
+        // Its declarations would have `any` for what comes from a mapped file. So the other projects read what an earlier
+        // build wrote, as in `tsc`. If there was none, the failure is reported.
+        let lacks_mapped_files =
+            !context.is_reported && checked.diagnostics.iter().any(is_mapper_failure);
+        if lacks_mapped_files {
+            let output_dts = |source: &Vec<u8>| inputs[index].0.output_dts(host.disk, source);
+            let mut outputs = roots[index].iter().filter_map(output_dts).peekable();
+            if outputs.peek().is_some() && outputs.all(|it| host.disk.is_file(&it)) {
+                checked.diagnostics.clear();
+            }
+        }
         // `HandleNoEmitOptions`
         let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
-        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit))
+            && !reads_sources
+            && !lacks_mapped_files
+        {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4762,6 +4870,14 @@ fn check_with_references(
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
+    // A project that's only read, with no file in the directory that was passed, isn't reported.
+    let is_reported =
+        |index: usize| reports_references && has_named[index] || Some(index) == root_index;
+    // Projects that extend the same file have the same errors in it.
+    let mut known_mapper_errors: Vec<&ConfigError> = (0..count)
+        .filter(|&index| is_reported(index))
+        .flat_map(|index| &inputs[index].0.content_mapper_errors)
+        .collect();
     for (index, mut checked) in reports.into_iter().enumerate() {
         while let Some((_, d)) = not_found.next_if(|it| it.0 <= index) {
             // This is the build's error. A plain `tsc` only has what the project reports at its reference.
@@ -4772,15 +4888,34 @@ fn check_with_references(
                 });
             }
         }
-        if let Some(mut checked) = checked.get_mut().take()
-            // A project that's only read, with no file in the directory that was passed, isn't reported.
-            && (reports_references && has_named[index] || Some(index) == root_index)
-        {
-            for d in &mut checked.diagnostics {
-                d.project = index as u32;
-            }
+        let Some(mut checked) = checked.get_mut().take() else {
+            continue;
+        };
+        for d in &mut checked.diagnostics {
+            d.project = index as u32;
+        }
+        if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
+        } else if host.registers_content_mappers && !is_excluded[index] {
+            // Except for why it lacks its mapped files, which would silently be `any`.
+            let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
+            for error in &project.content_mapper_errors {
+                if !known_mapper_errors.contains(&error) {
+                    known_mapper_errors.push(error);
+                    diagnostics.push(Diagnostic {
+                        project: index as u32,
+                        ..diagnostic_from_config_error(host, &project.config_path, error, &mut last)
+                    });
+                }
+            }
+            diagnostics.extend(checked.diagnostics.into_iter().filter(is_mapper_failure));
+            if !diagnostics.is_empty() {
+                report.report_task(Report {
+                    diagnostics,
+                    ..Default::default()
+                });
+            }
         }
     }
     report.follows_references = follows_references && named.is_none();
@@ -5001,15 +5136,17 @@ fn content_mapper_option_diagnostics(
 }
 
 /// Checks `project`, which is read through `host`. `report` holds the errors found so far, since `started`.
+/// `run` holds the files that it shares with other programs.
 pub fn check_project(
     host: &dyn Host,
     project: config::Project,
     request: &Request,
     report: Report,
     started: Instant,
+    run: Option<&Run<'_>>,
 ) -> Report {
     check_named_files(
-        host, project, request, report, started, None, None, None, None, None, None,
+        host, project, request, report, started, None, None, None, run, None, None,
     )
 }
 
@@ -5066,9 +5203,8 @@ fn text_may_declare_a_global(
     options: ParseOptions,
     imports: &dyn Fn(&[u8]),
 ) -> bool {
-    let has = |word: &[u8]| strings::contains(text, word);
     // `/// <reference lib="webworker" />`
-    if has(b"<reference ") {
+    if may_have_reference(text) {
         return true;
     }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
@@ -5092,6 +5228,22 @@ fn text_may_declare_a_global(
         }
     }
     options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
+}
+
+/// True if `text` may have a `/// <reference`. Its name is in any case, and any white space follows it.
+fn may_have_reference(text: &[u8]) -> bool {
+    const NAME: &[u8] = b"<reference";
+    let mut rest = text;
+    while let Some(at) = strings::index_of(rest, b"///") {
+        rest = &rest[at + 3..];
+        if let Some((name, [after, ..])) = rest.trim_ascii_start().split_at_checked(NAME.len())
+            && name.eq_ignore_ascii_case(NAME)
+            && after.is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.
@@ -5230,156 +5382,6 @@ fn ends_with_declare(text: &[u8]) -> bool {
             None => return false,
         }
     }
-}
-
-/// Calls `visit` with each string that stands behind `from`, `import` or `require`, in any form. Judged by the text: a false
-/// positive only costs a parse.
-fn for_each_imported_name(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    for word in [&b"from"[..], b"import", b"require"] {
-        let mut from = 0;
-        while let Some(found) = strings::index_of(&text[from..], word) {
-            from += found + word.len();
-            let rest = skip_trivia(&text[from..]);
-            let rest = rest.strip_prefix(b"(").map_or(rest, skip_trivia);
-            if let [quote @ (b'"' | b'\'' | b'`'), name @ ..] = rest
-                && let Some(end) = strings::index_of_char_usize(name, *quote)
-            {
-                visit(&name[..end]);
-            }
-        }
-    }
-}
-
-/// The path of `name`, which is relative, as seen from the folder `directory`.
-fn path_from_folder(directory: &[u8], name: &[u8]) -> Vec<u8> {
-    let joined = [directory, b"/", name].concat();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for part in strings::split(&joined, b"/") {
-        match part {
-            b"." => {}
-            b".." if parts.last().is_some_and(|last| !last.is_empty()) => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    parts.join(&b'/')
-}
-
-/// The one of `listed` that an import of `path`, a path without its resolution, may find.
-fn find_listed_file(listed: &FxHashMap<&[u8], usize>, path: &[u8]) -> Option<usize> {
-    const ENDINGS: [&[u8]; 16] = [
-        b"",
-        b".ts",
-        b".tsx",
-        b".d.ts",
-        b".mts",
-        b".cts",
-        b".js",
-        b".jsx",
-        b".mjs",
-        b".cjs",
-        b".json",
-        b"/index.ts",
-        b"/index.tsx",
-        b"/index.d.ts",
-        b"/index.js",
-        b"/index.jsx",
-    ];
-    const WRITTEN_AS_JAVASCRIPT: [(&[u8], &[&[u8]]); 4] = [
-        (b".js", &[b".ts", b".tsx", b".d.ts"]),
-        (b".jsx", &[b".tsx"]),
-        (b".mjs", &[b".mts", b".d.mts"]),
-        (b".cjs", &[b".cts", b".d.cts"]),
-    ];
-    let find =
-        |path: &[u8], ending: &&[u8]| listed.get([path, *ending].concat().as_slice()).copied();
-    ENDINGS
-        .iter()
-        .find_map(|ending| find(path, ending))
-        .or_else(|| {
-            WRITTEN_AS_JAVASCRIPT.iter().find_map(|(written, endings)| {
-                let stem = path.strip_suffix(*written)?;
-                endings.iter().find_map(|ending| find(stem, ending))
-            })
-        })
-}
-
-/// Calls `visit` with each relative name behind `declare module`. Judged by the text, as `text_may_declare_a_global` does.
-fn for_each_augmented_file(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    let mut from = 0;
-    while let Some(found) = strings::index_of(&text[from..], b"module") {
-        let is_declared = ends_with_declare(&text[..from + found]);
-        from += found + b"module".len();
-        if is_declared
-            && let [quote @ (b'"' | b'\''), name @ ..] = skip_trivia(&text[from..])
-            && let Some(end) = strings::index_of_char_usize(name, *quote)
-            && is_relative(&name[..end])
-        {
-            visit(&name[..end]);
-        }
-    }
-}
-
-/// The files of `files` that a program that starts elsewhere can't see unless it names them: modules that declare nothing for
-/// other files and bring in nothing that could. A file of `files` that one imports is judged by itself. A file beyond them may
-/// declare anything, and of the files that name a package the first brings the package in. A file that another adds to by
-/// `declare module` is seen with it: nothing else loads it. `is_wanted`: a file that counts whatever it holds. So a check of a few files of a large project reads each of the others once and loads only the few that
-/// matter.
-fn find_files_others_cannot_see(
-    host: &dyn Host,
-    files: &[Vec<u8>],
-    options: ParseOptions,
-    is_wanted: &(dyn Fn(&[u8]) -> bool + Sync),
-) -> FxHashSet<Vec<u8>> {
-    let listed: FxHashMap<&[u8], usize> = (files.iter().enumerate())
-        .map(|(at, it)| (it.as_slice(), at))
-        .collect();
-    let may_be_seen: Vec<AtomicBool> = files.iter().map(|_| AtomicBool::new(false)).collect();
-    let packages: Guarded<Vec<(Vec<u8>, usize)>> = Guarded::new(Vec::new());
-    host.parallel(files.len(), &|at| {
-        let file = &files[at][..];
-        let text = (!file.ends_with(b".json"))
-            .then(|| host.read(file))
-            .flatten();
-        if let Some(text) = &text {
-            for_each_augmented_file(text, &mut |name| {
-                let path = path_from_folder(parent_directory(file), name);
-                if let Some(augmented) = find_listed_file(&listed, &path) {
-                    may_be_seen[augmented].store(true, Ordering::Relaxed);
-                }
-            });
-        }
-        let is_seen = is_wanted(file)
-            || is_declaration_file_name(file)
-            || text.is_some_and(|text| {
-                let mut leads_beyond = false;
-                let mut named: Vec<(Vec<u8>, usize)> = Vec::new();
-                for_each_imported_name(&text, &mut |name| {
-                    if !is_relative(name) {
-                        named.push((name.to_vec(), at));
-                    } else if !leads_beyond {
-                        let path = path_from_folder(parent_directory(file), name);
-                        leads_beyond = find_listed_file(&listed, &path).is_none();
-                    }
-                });
-                if !named.is_empty() {
-                    packages.lock().append(&mut named);
-                }
-                leads_beyond || text_may_declare_a_global(host, file, &text, options, &|_| {})
-            });
-        if is_seen {
-            may_be_seen[at].store(true, Ordering::Relaxed);
-        }
-    });
-    // One file per name is enough to bring the package in, so the first counts.
-    let mut packages = std::mem::take(&mut *packages.lock());
-    packages.shared_sort_unstable();
-    packages.dedup_by(|a, b| a.0 == b.0);
-    for (_, at) in packages {
-        may_be_seen[at].store(true, Ordering::Relaxed);
-    }
-    let unseen = files.iter().zip(&may_be_seen);
-    let unseen = unseen.filter(|(_, it)| !it.load(Ordering::Relaxed));
-    unseen.map(|(file, _)| file.clone()).collect()
 }
 
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
@@ -5530,17 +5532,8 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
-    if !request.plan_options.only_globals
-        && !request.plan_options.reports_only_requested_paths
-        && !project.options.reports_files_outside_its_roots()
-        && let Some(named) = named
-    {
-        let options = project.options.for_parsing();
-        let case_sensitivity = host.case_sensitivity();
-        project.options.roots_read_when_named =
-            find_files_others_cannot_see(host, &project.files, options, &|file| {
-                is_among(named, &to_path(file, case_sensitivity))
-            });
+    if request.threads == 0 {
+        allow_threads_for_roots(included);
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
@@ -5564,6 +5557,7 @@ fn check_named_files(
             room_slot.files_found(session.allocated_bytes() + until_it_is_loaded);
         }
     };
+    let records = bun_sema::types::EmptyRecords::new_in(session);
     let files = Files::load(
         session,
         run,
@@ -5599,7 +5593,7 @@ fn check_named_files(
     // In an arena, so that no destructor runs for them. The session frees everything they refer to in one go.
     // `Program::release` frees the little that's on the regular heap.
     let files = session.arena().alloc(files);
-    let root = session.arena().alloc(Program::new(session, files));
+    let root = session.arena().alloc(Program::new(session, files, records));
     let program: &Program = root;
     report.files_loaded = program.files.modules.len();
     report.load_time = started.elapsed();
@@ -5670,7 +5664,7 @@ fn check_named_files(
                 FileKind::Declaration => {
                     !skip_lib_check && !(skip_default_lib_check && module.is_lib())
                         || request.after_file.is_some()
-                            && request.plan_options.after_file_only_for_checked_files
+                            && !request.plan_options.visits_unchecked_files
                             && !module.is_lib()
                             && !module.is_from_external_library
                 }
@@ -5742,6 +5736,7 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
+    let is_only_pass = pass.is_none();
     if let Some(pass) = &mut pass {
         is_reached = (pass.select)(program.files, &to_check);
         if is_reached.is_none() {
@@ -5810,7 +5805,10 @@ fn check_named_files(
             },
         }),
     });
-    root.release();
+    let ends_the_process = is_only_pass && dropped.before_the_process_ends.get().is_some();
+    if !ends_the_process || bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+        root.release();
+    }
     report
 }
 
@@ -6411,6 +6409,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let to_infer = (to_infer.zip(visited_ahead))
             .filter(|_| threads > 1 && round == Round::Parallel && expected == Requested::All);
         (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
+        let is_end_of_queries = file_work.is_none()
+            && expected == Requested::All
+            && request.after_file.is_none()
+            && only_emitted.is_empty();
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.
@@ -6421,7 +6423,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             TaskSize::ByCostAndThreads if round == Round::Parallel => (cost / MIN_TASKS).max(1),
             _ => task_cost,
         };
-        let is_heavy = |file: &usize| workers != 1 && size_of(*file) >= heavy_cost;
+        let first_users = match file_work {
+            None if workers != 1 => {
+                first_users_of_large_libraries(program.files, &to_check, heavy_cost)
+            }
+            _ => FxHashSet::default(),
+        };
+        let is_heavy = |file: &usize| {
+            workers != 1 && size_of(*file) >= heavy_cost || first_users.contains(file)
+        };
         let (mut queue, light): (Vec<usize>, Vec<usize>) =
             files.iter().partition(|it| is_heavy(it));
         let mut heavy = queue.len();
@@ -6464,7 +6474,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
             }
         }
-        queue.shared_sort_by_key(|&file| (taken_before[file], Reverse(size_of(file))));
+        let weight_of = |file: usize| match first_users.contains(&file) {
+            true => usize::MAX,
+            false => size_of(file),
+        };
+        queue.shared_sort_by_key(|&file| (taken_before[file], Reverse(weight_of(file))));
         let mut ahead_of_heavy = ahead.len();
         let cost_ahead: usize = ahead.iter().map(|&file| size_of(file)).sum();
         queue.extend(ahead);
@@ -6535,7 +6549,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 activity_has_changed.notify_one();
             }
         };
-        // Returns the first file in program order that was discarded and is worth rechecking now: its commit was
+        // Returns a file that was discarded and is worth rechecking now: its commit was
         // invalid, a commit has resolved the cycle it was discarded for, or all earlier files are done, so its task
         // will be trusted.
         //
@@ -6618,7 +6632,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let candidates = candidates.filter(|&(_, &file)| can_recheck(file));
             let candidates: Vec<(usize, usize)> =
                 candidates.map(|(at, &file)| (file, at)).collect();
-            let &(file, at) = candidates.iter().min()?;
+            // Other files may be waiting for `next`. After it the heavy files go first, as in the queue.
+            let &(file, at) = candidates.iter().min_by_key(|&&(file, _)| {
+                let is_heavy = workers != 1 && file_work.is_none() && size_of(file) >= heavy_cost;
+                (file != next, Reverse(is_heavy.then(|| size_of(file))), file)
+            })?;
             visits[file].was_retried_behind_imports |=
                 is_behind_its_imports(file, &mut visits[file]);
             visits[file].was_retried_as_first |= is_next(file);
@@ -6773,7 +6791,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let mut checked = checker.check_file(file);
                 note_time(file, check_began);
                 drop(step);
-                checker.wait_for_evaluations(false);
+                match questions.is_none() && request.after_file.is_none() {
+                    true => checker.stop_waiting_before_commit(),
+                    false => checker.wait_for_evaluations(false),
+                }
                 if passes_over_depth_limit && questions.is_none() {
                     loop {
                         match checker.compute_refused_instantiations() {
@@ -6841,6 +6862,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 // file's check evaluated. So a task only moves forward in program order.
                 let is_last = upcoming.is_none_or(|it| it < index) || spent >= task_cost;
                 let step = file_steps::count(FileStep::Commit);
+                if is_end_of_queries && files_done.load(Ordering::Acquire) + 1 == to_check.len() {
+                    checker.leave_entries_unpublished();
+                }
                 let is_kept = checker.commit_after_file(is_last);
                 if let (Some(step), Some(began), false) = (&step, began, is_kept) {
                     step.note_discarded_visit(began);
@@ -6886,6 +6910,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                     if !can_recheck_early && !recheck_when_first {
                         deferred_to_last_round.lock()[index] = true;
+                        program.note_left_to_last_round(file);
                     }
                     lost.lock().push(index);
                     visits_thrown_away.fetch_add(1, Ordering::Relaxed);
@@ -6897,6 +6922,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     is_checked[index] = true;
                     while is_checked.get(*next) == Some(&true) {
                         *next += 1;
+                    }
+                    if let Some(&first_unchecked) = to_check.get(*next).filter(|_| *next > index) {
+                        program.note_first_unchecked(first_unchecked);
                     }
                 }
                 let done = files_done.fetch_add(1, Ordering::Release) + 1;
@@ -6915,7 +6943,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         program.files.note_commit(file);
                     }
                 }
-                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len());
+                let is_plain_check = file_work.is_none() && request.after_file.is_none();
+                let is_time = match is_plain_check && !has_little_memory {
+                    true => is_time_to_give_back_in_plain_check,
+                    false => is_time_to_give_back,
+                };
+                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len(), is_time);
                 if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
@@ -6949,7 +6982,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             );
             checker.end_task_after_commits();
             // The checker borrows the files' HIR, so it must be gone before their trees are freed.
-            spares.lock().push((thread, checker.into_spare()));
+            let spare = checker.into_spare();
+            spares.lock().push((thread, spare));
             free_trees(trees_to_free);
             for file in texts_to_free {
                 if !program.files.is_tree_kept(file) && !program.has_buffered_diagnostics(file) {
@@ -6978,6 +7012,59 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let first_files_worker = AtomicUsize::new(usize::MAX);
         let workers_started = AtomicUsize::new(0);
+        // A file can be taken out of turn (`take_first_file`). Returns false if a worker has taken it before.
+        let is_taken: Vec<AtomicBool> = to_check.iter().map(|_| AtomicBool::new(false)).collect();
+        let cost_taken = AtomicUsize::new(0);
+        let take = |&file: &usize| {
+            let is_new = !is_taken[file].swap(true, Ordering::Relaxed);
+            if is_new {
+                cost_taken.fetch_add(size_of(file), Ordering::Relaxed);
+            }
+            is_new
+        };
+        let is_large = |file: &usize| {
+            file_work.is_none() && workers != 1 && size_of(*file) >= MIN_COST_OF_LARGE_FILE
+        };
+        let mut large: Vec<usize> = files.iter().copied().filter(is_large).collect();
+        large.shared_sort_by_key(|&file| Reverse(size_of(file)));
+        let large_taken = AtomicUsize::new(0);
+        // Returns the largest file that's left, once so little else is that it would otherwise be the last to end.
+        let take_large_file = || loop {
+            let at = large_taken.load(Ordering::Relaxed);
+            let &file = large.get(at)?;
+            let lead = size_of(file) * workers * LEAD_OF_LARGE_FILE;
+            if cost_taken.load(Ordering::Relaxed) + lead < cost {
+                return None;
+            }
+            large_taken.fetch_max(at + 1, Ordering::Relaxed);
+            if take(&file) {
+                return Some(file);
+            }
+        };
+        // True while the first unchecked file is rechecked and many wait behind it. The files next to them tend to need the same
+        // types, and would be discarded as well, one after the other as each waits for the evaluation that the last has begun.
+        let is_jammed = || {
+            let cost_left = cost.saturating_sub(cost_taken.load(Ordering::Relaxed));
+            if file_work.is_some()
+                || cost_left < workers * MIN_COST_LEFT_TO_AVOID_JAM
+                || lost.lock().len() < MIN_FILES_OF_JAM
+            {
+                return false;
+            }
+            let first = final_files.lock().1;
+            !lost.lock().contains(&first)
+                && (visits.lock().get(first)).is_some_and(|visit| visit.rechecks != 0)
+        };
+        let (take_large_file, is_jammed) = (&take_large_file, &is_jammed);
+        let taken_in_order = AtomicUsize::new(0);
+        // Returns the first file in program order that no worker has taken, whichever run it's in.
+        let take_first_file = || loop {
+            let &file = files.get(taken_in_order.fetch_add(1, Ordering::Relaxed))?;
+            if take(&file) {
+                return Some(file);
+            }
+        };
+        let (take, take_first_file) = (&take, &take_first_file);
         // For each worker, the part of its run that it hasn't started. A worker can spend a long time on one file, or
         // wait in the middle of it for another thread's result. So a worker that finds the queue empty takes the second
         // half of the longest of these.
@@ -7049,13 +7136,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
             let (mut first, mut is_active) = (None, false);
             move || {
-                let mut next = || {
-                    if has_stopped.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    if let Some(file) = take_file_to_recheck(false) {
-                        return Some(file);
-                    }
+                let next_in_queue = || {
                     if let Some(at) = runs.lock()[id].next() {
                         return Some(queue[at]);
                     }
@@ -7069,7 +7150,27 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         take_run(is_mine || first_files_worker.load(Ordering::Relaxed) == id);
                     let at = run.next();
                     runs.lock()[id] = run;
-                    let file = at.or_else(|| steal_run(id)).map(|at| queue[at]);
+                    at.or_else(|| steal_run(id)).map(|at| queue[at])
+                };
+                let mut next = || {
+                    if has_stopped.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let is_jammed = is_jammed();
+                    if !is_jammed && let Some(file) = take_file_to_recheck(false) {
+                        return Some(file);
+                    }
+                    if let Some(file) = take_large_file() {
+                        return Some(file);
+                    }
+                    if id < WORKERS_IN_PROGRAM_ORDER.min(workers / 2)
+                        && !is_jammed
+                        && has_file_to_recheck()
+                        && let Some(file) = take_first_file()
+                    {
+                        return Some(file);
+                    }
+                    let file = std::iter::from_fn(next_in_queue).find(take);
                     file.or_else(|| take_file_to_recheck(true))
                 };
                 let seen = {
@@ -7167,6 +7268,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             while run_a_task() {
                 ask_idle_threads_to_join();
             }
+            // Otherwise one thread frees them all when the last task has ended.
+            let thread = std::thread::current().id();
+            let own = spares.lock().extract_if(.., |it| it.0 == thread).next();
+            drop(own);
         };
         match host.helpers_now() {
             Some(_) if workers > 1 => {
@@ -7525,30 +7630,33 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
-        // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.
         if let Some(after_file) = request.after_file
-            && !request.plan_options.after_file_only_for_checked_files
+            && request.plan_options.visits_unchecked_files
         {
             let mut is_checked = vec![false; program.files.modules.len()];
             for file in to_check.iter().chain(&only_emitted) {
                 is_checked[file.idx()] = true;
             }
-            for i in 0..program.files.modules.len() {
-                let (file, module) = (FileId(i as u32), &program.files.modules[i]);
-                // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
-                // file.
-                let is_excluded = match module.is_lib() {
-                    true => !options.lib_replacement,
-                    false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
-                };
-                if is_excluded || is_checked[i] {
-                    continue;
+            host.parallel(1, &|_| {
+                for i in 0..program.files.modules.len() {
+                    let (file, module) = (FileId(i as u32), &program.files.modules[i]);
+                    // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
+                    // file.
+                    let is_excluded = match module.is_lib() {
+                        true => !options.lib_replacement,
+                        false => {
+                            !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
+                        }
+                    };
+                    if is_excluded || is_checked[i] {
+                        continue;
+                    }
+                    let mut checker = boxed_checker(None);
+                    checker.begin_stack_budget();
+                    after_file(&mut checker, file);
+                    checker.end();
                 }
-                let mut checker = boxed_checker(None);
-                checker.begin_stack_budget();
-                after_file(&mut checker, file);
-                checker.end();
-            }
+            });
         }
     }
     report.deepest_stack = deepest_stack.into_inner();

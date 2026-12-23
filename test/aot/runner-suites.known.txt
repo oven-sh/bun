@@ -53,6 +53,9 @@ test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, the on-dis
 # --aot refuses --watch and --hot, as docs/compiler/debugging.mdx says.
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --hot
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --watch
+# A compiled run admits no debugger, so inspector.url() is undefined.
+test/cli/test/isolation.test.ts: --isolate collects a global that had an inspector frontend
+test/cli/test/isolation.test.ts: --isolate collects a global whose last call under a debugger was a tail call
 # A compiled program has no ShadowRealm, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 3 files
@@ -63,8 +66,13 @@ test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 3 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 48 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 12 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 3 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 48 files
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a BroadcastChannel left open in a ShadowRealm stops receiving messages
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate=modules, a BroadcastChannel left open in a ShadowRealm stops receiving messages
+test/cli/test/isolation.test.ts: bun test --isolate=modules > a MySQL client of Bun.SQL > settles its queries after a ShadowRealm loaded bun:sql
+test/cli/test/isolation.test.ts: bun test --isolate=modules > a Postgres client of Bun.SQL > settles its queries after a ShadowRealm loaded bun:sql
 # These ask what plain Bun keeps from one test file to the next: the cache of sources of --isolate, how often code is generated, which sources are parsed. A compiled file never gets there.
 test/cli/test/isolation.test.ts: --isolate parses the source of an internal module for the first file that loads it, and for no other
 test/cli/test/isolation.test.ts: --isolate: code is generated once for the modules every file loads, however many there are
@@ -110,6 +118,14 @@ test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules >
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
+# With --aot, require() of a mock still returns its default, also where that is the default of the module itself.
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > also behind a second mock, vi.resetModules(), and a module that was loaded before
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the factory's object if it has all of a built-in module, a package or a file
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of mock.module()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.mock()
 test/js/bun/test/vitest-flavor.test.ts: [test] globals = "vitest" > is part of the transpiler cache key
 test/js/bun/test/import-meta-env.test.ts: import.meta.env > in other realms
 # These ask about the transpiler cache, which a compiled run doesn't use: they say nothing about compiled code.

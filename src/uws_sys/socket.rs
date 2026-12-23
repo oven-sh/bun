@@ -313,6 +313,11 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// Over TCP: whether unread input would make a close a reset, which loses what the kernel has yet to send.
+    pub fn close_would_drop_output(&self) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.close_would_drop_output())
+    }
+
     /// What the read side holds right now, without waiting for the loop to
     /// poll. Transports the loop does not `recv()` report nothing queued.
     pub fn queued_input(&self) -> QueuedInput {
@@ -358,7 +363,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             connected s => s.close(code),
             connecting c => c.close(),
             detached => {},
-            transport t => t.close(),
+            transport t => {
+                // Deliver no data behind a forceful close.
+                if IS_SSL && code != CloseCode::Normal {
+                    t.shutdown_read();
+                }
+                t.close()
+            },
         )
     }
 

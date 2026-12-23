@@ -87,8 +87,16 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class FFIPointerRoots;
 class StrongRootBlock;
 struct IsolatedInternalModule;
+
+struct IsolatedSource {
+    // A Zig::SourceProvider.
+    RefPtr<JSC::SourceProvider> provider;
+    // See IsolatedModuleCache::didUnloadModule().
+    bool isModuleUnloaded { false };
+};
 
 // JSC measures the live size of the heap at the end of each collection, but only
 // publishes it per scope: an eden collection updates
@@ -244,6 +252,8 @@ public:
     // Live size of the heap as measured by the most recent collection, eden or full.
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
+    Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* defaultGlobalObject { nullptr };
@@ -297,7 +307,7 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
@@ -368,6 +378,9 @@ private:
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
+
+    // Made by the first `ptr()` of bun:ffi.
+    std::unique_ptr<Bun::FFIPointerRoots> m_ffiPointerRoots;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

@@ -18,7 +18,7 @@ use bun_core::strings;
 use bun_core::{self};
 use bun_io::KeepAlive;
 use bun_jsc::rare_data::SocketGroups;
-use bun_ptr::{BackRef, ParentRef, RefPtr};
+use bun_ptr::{BackRef, RefPtr};
 use bun_uws as uws;
 use std::rc::Rc;
 
@@ -1388,16 +1388,16 @@ impl PostgresSQLConnection {
             }
             b'Z' => self.on_ready_for_query(reader)?,
             b'C' => {
-                let Some((_, statement, turn)) = self.executed()? else {
+                if self.pipeline.get().executed()?.is_none() {
                     return reader.skip_message();
-                };
+                }
                 let cmd = protocol::CommandComplete::decode_internal(reader)?;
-                self.on_result(&statement, turn, cmd.command_tag)?;
+                self.on_result(cmd.command_tag)?;
             }
             b'I' => {
                 reader.eat_message(&protocol::EMPTY_QUERY_RESPONSE)?;
-                if let Some((_, statement, turn)) = self.executed()? {
-                    self.on_result(&statement, turn, b"")?;
+                if self.pipeline.get().executed()?.is_some() {
+                    self.on_result(b"")?;
                 }
             }
             b'1' => {
@@ -1439,9 +1439,7 @@ impl PostgresSQLConnection {
                 .backend_key_data
                 .set(Some(protocol::BackendKeyData::decode_internal(reader)?)),
             b'E' => self.on_error_response(protocol::ErrorResponse::decode_internal(reader)?),
-            b'N' => {
-                protocol::NoticeResponse::decode_internal(reader)?;
-            }
+            b'N' => protocol::NoticeResponse::skip(reader)?,
             b'G' | b'H' => {
                 reader.skip_message()?;
                 self.on_copy_response(c == b'G')?;
@@ -1459,30 +1457,13 @@ impl PostgresSQLConnection {
         Ok(())
     }
 
-    /// Without a lifetime, so that the queue can change while the caller holds them.
-    fn executed(
-        &self,
-    ) -> Result<
-        Option<(
-            ParentRef<PostgresSQLQuery>,
-            ParentRef<PostgresSQLStatement>,
-            Turn,
-        )>,
-        AnyPostgresError,
-    > {
-        Ok(self.pipeline.get().executed()?.map(|head| {
-            (
-                ParentRef::from(head.request.as_non_null()),
-                ParentRef::from(head.statement.as_non_null()),
-                head.turn(),
-            )
-        }))
-    }
-
     fn on_data_row(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
-        let Some((request, statement, turn)) = self.executed()? else {
+        let Some(head) = self.pipeline.get().executed()? else {
             return reader.skip_message();
         };
+        let turn = head.turn();
+        // SAFETY: the queue owns refs on `request` and `statement` until user code runs, which is after their last use.
+        let (request, statement) = unsafe { (&*head.request.as_ptr(), &*head.statement.as_ptr()) };
         let global = self.global();
         let result_mode = request.result_mode.get();
         if result_mode == SQLQueryResultMode::Objects {
@@ -1541,13 +1522,14 @@ impl PostgresSQLConnection {
         Ok(())
     }
 
-    fn on_result(
-        &self,
-        statement: &PostgresSQLStatement,
-        turn: Turn,
-        tag: &[u8],
-    ) -> Result<(), AnyPostgresError> {
-        let request = self.pipeline.with_mut(|it| it.on_result().cloned())?;
+    fn on_result(&self, tag: &[u8]) -> Result<(), AnyPostgresError> {
+        let (request, statement, turn) = self.pipeline.with_mut(|it| {
+            it.on_result()
+                .map(|head| (head.request.clone(), head.statement.as_ptr(), head.turn()))
+        })?;
+        // SAFETY: the queue owns a ref on `statement` until user code runs. `PostgresSQLQuery::on_result`
+        // reads it only before its callback.
+        let statement = unsafe { &*statement };
         if let Err(err) = request.on_result(tag, self.global(), Some(statement)) {
             self.reject_in_flight(turn, self.global().take_exception(err));
         }

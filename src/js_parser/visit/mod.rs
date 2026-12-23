@@ -37,6 +37,32 @@ use crate::scan::scan_side_effects::SideEffects;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Outside of the current block, `arguments` is not a `let`, for example.
+    fn is_arguments_variable_of_function(&self) -> bool {
+        let hash = js_ast::Scope::get_member_hash(b"arguments");
+        for scope in self.outer_scopes.iter().rev() {
+            let member = scope.get_member_with_hash(b"arguments", hash);
+            let kind = member.map(|it| self.symbols[it.ref_.inner_index() as usize].kind);
+            if scope.kind_stops_hoisting() {
+                return matches!(
+                    kind,
+                    Some(
+                        SymbolKind::Arguments
+                            | SymbolKind::Hoisted
+                            | SymbolKind::HoistedFunction
+                            | SymbolKind::GeneratorOrAsyncFunction
+                    )
+                );
+            }
+            // A `var` in a block is a variable of the function.
+            let is_of_block = kind.is_some_and(|kind| kind != SymbolKind::Hoisted);
+            if is_of_block || scope.kind == ScopeKind::With {
+                return false;
+            }
+        }
+        false
+    }
+
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
     /// in the block of a generator or an async function would replace the arguments object before
     /// the block runs.
@@ -55,6 +81,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             name.loc,
         )
+    }
+
+    fn declare_arguments_in_body(&mut self, stmts: &mut ListManaged<'a, Stmt>, loc: bun_ast::Loc) {
+        let arguments = self.new_symbol(SymbolKind::Unbound, ARGUMENTS_STR);
+        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(self.arena);
+        decls.push(G::Decl {
+            binding: self.b(B::Identifier { r#ref: arguments }, loc),
+            value: None,
+        });
+        let variable = self.s(
+            S::Local {
+                kind: LocalKind::KVar,
+                decls: G::DeclList::from_bump_vec(decls),
+                ..Default::default()
+            },
+            loc,
+        );
+        let is_directive = |stmt: &&Stmt| matches!(stmt.data, StmtData::SDirective(_));
+        let directives = stmts.iter().take_while(is_directive).count();
+        stmts.insert(directives, variable);
     }
 
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
@@ -183,6 +229,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
             self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
+        }
+
+        if self
+            .fn_or_arrow_data_visit
+            .has_block_function_named_arguments
+            && func.arguments_ref.is_valid()
+            && !Self::is_simple_parameter_list(
+                func.args.slice(),
+                func.flags.contains(flags::Function::HasRestArg),
+            )
+        {
+            self.declare_arguments_in_body(&mut stmts, body_loc);
         }
 
         func.body = G::FnBody {
@@ -343,6 +401,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if restructure && !was_const && !self.macro_.refs.is_empty() {
                     self.options.features.minify_restructure = false;
                 }
+                // `s_local` leaves out "var require = require || fn", which reads nothing but "require"
+                let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+                if self.leaves_out_var_require
+                    && matches!(decl.binding.data, BData::BIdentifier(id) if self.is_var_require(id.r#ref))
+                {
+                    self.enter_dead_clause();
+                }
                 self.visit_expr_as(
                     &mut val,
                     if matches!(decl.binding.data, BData::BObject(_)) {
@@ -351,6 +416,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
+                (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
@@ -610,25 +676,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value);
         } else {
-            self.assigned_macro_results.push((ref_, value));
+            self.build_time_values.put(ref_, value);
         }
         self.may_have_const_value.insert(ref_);
     }
 
-    /// A macro runs before any assignment does.
-    #[cold]
-    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
-        let results = core::mem::take(&mut self.assigned_macro_results);
-        for &(ref_, value) in &results {
-            self.const_values.put(ref_, value);
+    pub(crate) fn const_value(&self, ref_: Ref) -> Option<Expr> {
+        if let Some(&value) = self.const_values.get(&ref_) {
+            return Some(value);
         }
-        for arg in args {
-            self.visit_expr(arg);
-        }
-        for (ref_, _) in &results {
-            self.const_values.fetch_swap_remove(ref_);
-        }
-        self.assigned_macro_results = results;
+        let is_bundled_path = self.is_in_specifier
+            && self.options.bundle
+            && self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        (self.build_time_values.get(&ref_).copied())
+            .filter(|_| self.is_in_macro_args || is_bundled_path)
     }
 
     /// For the target of an assignment whose reads are inlined.
@@ -647,6 +708,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         crate::log_assignment_to_macro_result(self.log(), self.source, loc);
         None
+    }
+
+    /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
+    fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
+        match (value.data, default) {
+            (ExprData::EUndefined(_), Some(default))
+                if default.unwrap_inlined().is_primitive_literal()
+                    && default.can_be_const_value() =>
+            {
+                default
+            }
+            _ => value,
+        }
     }
 
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
@@ -675,7 +749,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.put_const_value(id.r#ref, query.expr);
+                                                    let value = Self::value_or_default(
+                                                        query.expr,
+                                                        property.default_value,
+                                                    );
+                                                    self.put_const_value(id.r#ref, value);
                                                 }
                                             }
                                         }
@@ -708,7 +786,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *child_expr = self.new_expr(E::Missing {}, expr.loc);
                                 continue;
                             }
-                            self.visit_binding_and_expr_for_macro(item.binding, *child_expr);
+                            let value = Self::value_or_default(*child_expr, item.default_value);
+                            self.visit_binding_and_expr_for_macro(item.binding, value);
                         }
                     }
                 }
@@ -897,6 +976,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         new_stmt
     }
 
+    /// What has to stay of a statement that never runs.
+    pub(crate) fn mangle_unreachable_stmt(&mut self, stmt: Stmt) -> Option<Stmt> {
+        if SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena) {
+            return Some(stmt);
+        }
+        // Without the name of this `let`, `const` or class, the engine would hoist a function past it
+        let mut names = Vec::new();
+        let mut add_name = |name: js_ast::LocRef| {
+            if self.names_that_stop_block_fn.contains_key(&name.ref_) {
+                names.push(name);
+            }
+        };
+        match stmt.data {
+            StmtData::SLocal(local) if local.kind != LocalKind::KVar => {
+                for decl in local.decls.iter() {
+                    decl.binding.for_each_identifier(&mut add_name);
+                }
+            }
+            StmtData::SClass(class) => {
+                if let Some(name) = class.class.class_name {
+                    add_name(name);
+                }
+            }
+            _ => {}
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let decls: Vec<G::Decl> = names
+            .into_iter()
+            .map(|name| G::Decl {
+                binding: self.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                value: None,
+            })
+            .collect();
+        Some(self.s(
+            S::Local {
+                kind: LocalKind::KLet,
+                decls: G::DeclList::from_slice(&decls),
+                ..Default::default()
+            },
+            stmt.loc,
+        ))
+    }
+
     /// Also write the function to the hoisted sibling symbol if applicable
     fn hoisted_decl_for_block_level_fn(&mut self, name: js_ast::LocRef) -> Option<G::Decl> {
         let hoisted_ref = *self.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)?;
@@ -911,6 +1035,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
         if symbol.original_name == ARGUMENTS_STR {
             symbol.original_name = b"_arguments";
+            self.rename_catch_parameters_named_arguments();
         }
         self.record_declared_symbol(hoisted_ref);
         self.record_scope_use(hoisted_ref);
@@ -919,6 +1044,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             binding: self.b(B::Identifier { r#ref: hoisted_ref }, name.loc),
             value: Some(Expr::init_identifier(name.ref_, name.loc)),
         })
+    }
+
+    fn rename_catch_parameters_named_arguments(&mut self) {
+        let hash = js_ast::Scope::get_member_hash(ARGUMENTS_STR);
+        for scope in self.outer_scopes.iter().rev() {
+            if scope.kind_stops_hoisting() {
+                break;
+            }
+            if scope.kind == ScopeKind::CatchBinding
+                && let Some(parameter) = scope.get_member_with_hash(ARGUMENTS_STR, hash)
+            {
+                self.symbols[parameter.ref_.inner_index() as usize].original_name = b"_arguments";
+            }
+        }
     }
 
     fn hoisted_decls_to_stmt(&mut self, decls: &[G::Decl]) -> Option<Stmt> {
@@ -953,13 +1092,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let StmtData::SFunction(function) = stmt.data
                     && let Some(name) = function.func.name
                 {
-                    // It needs a name that is free in the whole function, in case the output is sloppy
-                    self.declare_temp_var(name.ref_);
+                    if self.is_in_block_of_repl() && self.current_scope.contains_direct_eval {
+                        self.functions_kept_in_switch.push(name);
+                        body.extend(self.store_block_function_of_repl(name));
+                    }
+                    self.guard_against_hoisting(name);
                     let decl = self.hoisted_decl_for_block_level_fn(name);
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
                 }
             }
             case.body = bun_ast::StoreSlice::from_bump(body);
+        }
+    }
+
+    /// Sloppy output also makes a function in a `switch` a variable of the function around it.
+    /// That includes "esm" output without imports or exports, which Node.js runs as CommonJS.
+    fn guard_against_hoisting(&mut self, name: js_ast::LocRef) {
+        if self.symbols[name.ref_.inner_index() as usize].kind != SymbolKind::HoistedFunction {
+            return;
+        }
+        // A top-level name that is free would be taken from another file
+        if !self.options.features.minify_identifiers
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self.is_strict_mode()
+        {
+            self.functions_kept_in_switch.push(name);
+        } else {
+            self.declare_temp_var(name.ref_);
         }
     }
 
@@ -1000,7 +1159,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         class: &mut G::Class,
         default_name_ref: Ref,
         form: Form,
-        name_from_context: Option<&'a [u8]>,
+        name_from_context: Option<E::EString>,
     ) -> Option<Box<LowerClassContext<'a, TYPESCRIPT>>> {
         debug_assert!(
             !self.scan_only,
@@ -1110,14 +1269,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && let ExprData::EPrivateIdentifier(pi) = &key.data
                 {
                     self.record_declared_symbol(pi.ref_);
-                } else if let Some(key) = property.key.as_mut() {
-                    self.visit_expr(key);
+                } else if let Some(mut key) = property.key {
+                    // The key of a field can move into the constructor with it
+                    let depth = self.field_init_class_bodies.len();
+                    if !property.flags.contains(flags::Property::IsMethod) {
+                        self.field_init_class_bodies
+                            .push(self.current_scope.visit_span[0]);
+                    }
+                    match &mut lowering {
+                        Some(lowering) if is_key_behind_class => {
+                            lowering.visit_key_behind_class(self, property, &mut key);
+                        }
+                        _ => self.visit_expr(&mut key),
+                    }
+                    self.field_init_class_bodies.truncate(depth);
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
                         && !is_key_behind_class
                     {
-                        self.check_early_class_access(key, name.ref_, inner_class_name_ref);
+                        self.check_early_class_access(&mut key, name.ref_, inner_class_name_ref);
                     }
+                    property.key = Some(key);
                 }
 
                 if let Some(lowering) = &mut lowering {
@@ -1172,6 +1344,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.mangle_class(class);
             }
 
+            // It would import helpers that nothing calls
+            if self.in_deleted_export {
+                lowering = None;
+            }
             if let Some(lowering) = &mut lowering {
                 lowering.lower_class(self, class);
             }
@@ -1288,11 +1464,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ListManaged::with_capacity_in(stmts.len(), p.arena);
 
             let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
+            // Where in `visited` each block-level function was declared
+            let mut places_of_functions: Vec<(core::ops::Range<usize>, js_ast::LocRef)> =
+                Vec::new();
 
             let mut preprocessed_enum_i: usize = 0;
 
             'stmt_loop: for stmt in stmts.iter_mut() {
+                let start = visited.len();
                 let mut hoisted_start = None;
+                let mut function_in_block = None;
                 let mut function_in_switch = None;
                 let mut function_named_arguments = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
@@ -1302,6 +1483,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // must happen at the end after everything is parsed because TypeScript
                             // moves this statement to the end when it generates code.
                             break 'list_getter &mut after;
+                        }
+                        StmtData::SFunction(data)
+                            if data.func.name.is_some_and(|name| {
+                                p.is_labeled_function_beside_variable(name.ref_)
+                            }) =>
+                        {
+                            hoisted_start = Some(visited.len());
                         }
                         StmtData::SFunction(data) => {
                             // Manually hoist block-level function declarations to preserve semantics.
@@ -1327,25 +1515,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .copied();
                                 if let Some(hoisted_ref) = hoisted_ref {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
+                                    if !p.will_use_renamer() {
+                                        p.record_declared_symbol(hoisted_ref);
+                                    }
                                 }
 
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
                                 if p.will_use_renamer()
-                                    || hoisted_ref.is_none()
+                                    || p.is_strict_mode()
+                                    || p.has_typescript_commonjs_syntax
+                                    // The "let" that keeps it from being hoisted is removed
+                                    || (hoisted_ref.is_none() && p.is_control_flow_dead)
+                                    || p.would_block_level_fn_replace_enum(name.ref_)
                                     || p.is_in_block_of_repl()
                                 {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {
                                         function_in_switch = Some(name);
                                     } else {
-                                        hoisted_start = Some(visited.len());
+                                        function_in_block = Some(name);
                                     }
-                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
-                                    && !p.current_scope.contains_direct_eval
-                                    && hoisted_ref
-                                        .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                } else if hoisted_ref
+                                    .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
                                 {
-                                    function_named_arguments = Some(name);
+                                    let visit = &mut p.fn_or_arrow_data_visit;
+                                    visit.has_block_function_named_arguments = true;
+                                    if visit.is_generator_or_async_fn
+                                        && !p.current_scope.contains_direct_eval
+                                        && p.is_arguments_variable_of_function()
+                                    {
+                                        function_named_arguments = Some(name);
+                                    }
                                 }
                             }
                         }
@@ -1368,11 +1568,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
                 }
+                if let Some(name) = function_in_block
+                    // In dead code, only the last of several with one name has to declare the "var"
+                    && !(p.is_control_flow_dead && visited.len() == start)
+                {
+                    places_of_functions.push((start..visited.len(), name));
+                }
                 if let Some(name) = function_named_arguments {
                     visited.push(p.store_function_named_arguments(name));
                 }
                 if let Some(name) = function_in_switch
                     && ((p.is_in_block_of_repl() && !p.will_use_renamer())
+                        || p.would_block_level_fn_replace_enum(name.ref_)
                         || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
                 {
                     p.functions_kept_in_switch.push(name);
@@ -1391,10 +1598,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .unwrap_or_else(|| ListManaged::new_in(p.arena));
 
             // Transform block-level function declarations into variable declarations
-            if before.len() > 0 {
+            if before.len() > 0 || !places_of_functions.is_empty() {
+                if !p.current_scope.contains_direct_eval {
+                    for (place, _) in &places_of_functions {
+                        before.extend_from_slice(&visited[place.clone()]);
+                    }
+                }
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
-                let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
+                let mut labeled_functions: Vec<G::Decl> = Vec::new();
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1407,20 +1619,36 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // direct "eval" is present then it's not possible to preserve the
                             // semantics because we need two identifiers to do that and direct "eval"
                             // means neither identifier can be renamed to something else. So in that
-                            // case we give up and do not preserve the semantics of the original code.
+                            // case the function stays a declaration, and the engine hoists it.
                             let name = data.func.name.unwrap();
                             let written_name = p.load_name_from_ref(name.ref_);
-                            if p.will_use_renamer() || p.current_scope.contains_direct_eval {
-                                var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
-                            } else {
-                                non_fn_stmts.extend(p.store_block_function_of_repl(name));
+                            if p.is_labeled_function_beside_variable(name.ref_) {
+                                Self::record_assignment(&mut p.symbols, name.ref_);
+                                data.func.name = None;
+                                let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                                labeled_functions.push(G::Decl {
+                                    binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                                    value: Some(value),
+                                });
+                                continue;
                             }
                             if p.current_scope.contains_direct_eval {
                                 non_fn_stmts.push(stmt);
                                 continue;
                             }
+                            // Nothing runs that could call it. A later case of a `switch` can still have a
+                            // direct "eval", and then a "let" would have the same name as the "var".
+                            if p.is_control_flow_dead && p.options.features.dead_code_elimination {
+                                continue;
+                            }
 
-                            data.func.name = None;
+                            // Inside a named function expression, the name is a constant.
+                            if !p.would_block_level_fn_replace_enum(name.ref_)
+                                || p.symbols[name.ref_.inner_index() as usize]
+                                    .has_been_assigned_to()
+                            {
+                                data.func.name = None;
+                            }
                             let mut value = p.new_expr(E::Function { func: data.func }, stmt.loc);
                             // The "var" takes the name, and the printer cannot restore it next to "with" or "eval".
                             if p.options.features.minify_keep_names
@@ -1443,11 +1671,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 before.clear();
 
-                before.reserve(
-                    usize::from(let_decls.len() > 0)
-                        + usize::from(var_decls.len() > 0)
-                        + non_fn_stmts.len(),
-                );
+                before.reserve(usize::from(let_decls.len() > 0) + non_fn_stmts.len());
 
                 if let_decls.len() > 0 {
                     let decls = G::DeclList::from_bump_vec(let_decls);
@@ -1462,9 +1686,46 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
-                before.extend(p.hoisted_decls_to_stmt(&var_decls));
-
+                before.extend(p.hoisted_decls_to_stmt(&labeled_functions));
                 before.extend_from_slice(&non_fn_stmts);
+
+                // The block can use the function from its start, but the "var" only gets it
+                // when the declaration is reached: "{ g(); function f() {} }"
+                let mut with_vars = ListManaged::with_capacity_in(visited.len() + 1, p.arena);
+                let mut functions_beside_eval =
+                    bun_collections::HashMap::<Ref, core::ops::Range<usize>>::default();
+                if p.current_scope.contains_direct_eval {
+                    for (place, name) in &places_of_functions {
+                        if !place.is_empty() {
+                            functions_beside_eval.insert(name.ref_, place.clone());
+                        }
+                    }
+                }
+                let mut copied = 0;
+                for functions in places_of_functions.chunk_by(|a, b| a.0.end == b.0.start) {
+                    with_vars.extend_from_slice(&visited[copied..functions[0].0.start]);
+                    let mut var_decls: Vec<G::Decl> = Vec::new();
+                    for (place, name) in functions {
+                        copied = place.end;
+                        // The last of several with one name replaces the others, so it is printed where the first was
+                        if let Some(function) = functions_beside_eval.remove(&name.ref_) {
+                            with_vars.extend_from_slice(&visited[function]);
+                        }
+                        let is_stored = if p.current_scope.contains_direct_eval {
+                            p.is_in_block_of_repl()
+                        } else {
+                            !p.will_use_renamer()
+                        };
+                        if is_stored {
+                            with_vars.extend(p.store_block_function_of_repl(*name));
+                        } else {
+                            var_decls.extend(p.hoisted_decl_for_block_level_fn(*name));
+                        }
+                    }
+                    with_vars.extend(p.hoisted_decls_to_stmt(&var_decls));
+                }
+                with_vars.extend_from_slice(&visited[copied..]);
+                visited = with_vars;
 
                 // A directive only counts while it comes first, so the prologue of
                 // `visited` moves ahead of these statements.
@@ -1485,10 +1746,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.is_control_flow_dead && p.options.features.dead_code_elimination {
                 let mut end: usize = 0;
                 for idx in 0..visited.len() {
-                    let item = visited[idx];
-                    if !SideEffects::should_keep_stmt_in_dead_control_flow(item, p.arena) {
+                    let Some(item) = p.mangle_unreachable_stmt(visited[idx]) else {
                         continue;
-                    }
+                    };
 
                     visited[end] = item;
                     end += 1;
@@ -1569,23 +1829,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if !p.options.features.minify_syntax {
             let mut is_control_flow_dead = false;
-            stmts.retain(|stmt| {
-                if is_control_flow_dead
-                    && !SideEffects::should_keep_stmt_in_dead_control_flow(*stmt, p.arena)
-                {
-                    return false;
+            let mut kept = 0;
+            for i in 0..stmts.len() {
+                let mut stmt = stmts[i];
+                if is_control_flow_dead {
+                    match p.mangle_unreachable_stmt(stmt) {
+                        Some(rest) => stmt = rest,
+                        None => continue,
+                    }
                 }
                 match stmt.data {
-                    StmtData::SEmpty(_) => return false,
-                    StmtData::SBlock(block) if block.stmts.is_empty() => return false,
+                    StmtData::SEmpty(_) => continue,
+                    StmtData::SBlock(block) if block.stmts.is_empty() => continue,
                     StmtData::SReturn(_)
                     | StmtData::SBreak(_)
                     | StmtData::SContinue(_)
                     | StmtData::SThrow(_) => is_control_flow_dead = true,
                     _ => {}
                 }
-                true
-            });
+                stmts[kept] = stmt;
+                kept += 1;
+            }
+            stmts.truncate(kept);
             return;
         }
 

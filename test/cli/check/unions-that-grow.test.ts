@@ -1,3 +1,4 @@
+// Runs alone: it keeps every processor busy.
 import { afterAll, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, tempDir } from "harness";
 import { endChildren, longLimit } from "../children";

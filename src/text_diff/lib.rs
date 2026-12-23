@@ -2403,12 +2403,10 @@ fn cleanup_semantic_lossless(hunks: &mut Vec<Hunk>, a: &[u8], b: &[u8]) {
 
 /// Scores how good a boundary between `one` and `two` is; 6 (best) to 0.
 fn semantic_score(one: &[u8], two: &[u8]) -> u32 {
-    if one.is_empty() || two.is_empty() {
+    let (Some(&char1), Some(&char2)) = (one.last(), two.first()) else {
         // Edges are the best.
         return 6;
-    }
-    let char1 = one[one.len() - 1];
-    let char2 = two[0];
+    };
     let non_alphanumeric1 = !char1.is_ascii_alphanumeric();
     let non_alphanumeric2 = !char2.is_ascii_alphanumeric();
     let whitespace1 = non_alphanumeric1 && char1.is_ascii_whitespace();

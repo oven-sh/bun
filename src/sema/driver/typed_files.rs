@@ -1022,8 +1022,9 @@ impl<'a, 's> Syntax<'a, 's> {
         let kind = self.file[operand].kind;
         if matches!(kind, ExprKind::Call(_) | ExprKind::New(_))
             && context.required[slot.idx()].gte(Level::Postfix)
-            && (self.text.get(..self.file[operand].pos as usize))
-                .is_some_and(|before| before.ends_with(b"/* @__PURE__ */ "))
+            && (self.text.get(..self.file[operand].pos as usize)).is_some_and(|before| {
+                before.ends_with(b"/* @__PURE__ */ ") || before.ends_with(b"/*@__PURE__*/")
+            })
             && !self.parentheses(operand).is_empty()
         {
             return true;
@@ -1674,7 +1675,7 @@ impl<'a, 's> Syntax<'a, 's> {
             };
             let Some(&variable) = variables
                 .get(self.word(object.pos))
-                .filter(|_| self.word(callee.pos) == b"__export")
+                .filter(|_| matches!(self.word(callee.pos), b"__export" | b"__exportSetters"))
             else {
                 continue;
             };

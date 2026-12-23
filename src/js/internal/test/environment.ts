@@ -41,6 +41,10 @@ type Failure =
   | { failure: "cannot-define"; key: string; error: Error }
   | { failure: "thrown"; error: unknown };
 
+function isFailure(result: object): result is Failure {
+  return $getByIdDirect(result as Failure, "failure") !== undefined;
+}
+
 // Always copied from the window, even when `globalThis` already has them.
 // prettier-ignore
 const KEYS = [
@@ -565,7 +569,7 @@ function open(
   // With --isolate every file has a new global. Loaded into that, the package would be evaluated and compiled again for each file.
   const lasting = keep || sharesGlobal ? undefined : lastingCopyOfThisModule();
   const found = (lasting ? lasting.find : find)(name, file, !keep);
-  if ("failure" in found) return found;
+  if (isFailure(found)) return found;
   // happy-dom's window has the classes of the global that the package is loaded into.
   const forgetTestFile = name === "happy-dom" ? lasting?.acceptValuesOfTestFile(classesOfArguments()) : undefined;
   const { packagePath, requireFromTest } = found;
@@ -584,7 +588,7 @@ function open(
   }
   const exports = found.load(isForSameFile);
   const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, exports, options ?? {});
-  if ("failure" in environment) return environment;
+  if (isFailure(environment)) return environment;
   if (keep) kept.$set(id, environment);
   if (forgetTestFile) {
     const { close } = environment;
@@ -773,7 +777,7 @@ function setupSharedGlobal(
     if (!isFromComment) throw error;
     result = { failure: "thrown", error };
   }
-  if ("failure" in result) {
+  if (isFailure(result)) {
     uninstallFromSharedGlobal();
     return report(name, file, isFromComment, result);
   }
@@ -828,8 +832,8 @@ function setup(
     leaveLast();
     if ("document" in globalThis) return;
   }
-  const entered = "failure" in result ? result : enter(name, result, keep);
-  return "failure" in entered ? report(name, file, isFromComment, entered) : entered;
+  const entered = isFailure(result) ? result : enter(name, result, keep);
+  return isFailure(entered) ? report(name, file, isFromComment, entered) : entered;
 }
 
 setup.find = find;

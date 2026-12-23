@@ -473,3 +473,217 @@ test("looking up a missing file doesn't get slower as the directory gets larger"
   }
   expect(together / apart).toBeLessThan(3);
 });
+
+// `allowMixedPromiseArrays` is from typescript-eslint 8.72.0 and oxlint 1.90.0, which are later than the releases
+// that the other rules and options are from, so the recorded cases don't have it.
+// `src/lint/linter/newer-than-pin.json` lists it. Each expectation is what typescript-eslint 8.72.0 does under
+// ESLint 10.12.0 or 8.57.1, or oxlint 1.90.0 with tsgolint 7.0.2009.
+describe.concurrent("allowMixedPromiseArrays of await-thenable, from a later typescript-eslint and oxlint", () => {
+  /** Returns `line:column` for each report of the rule, what else is printed, and the exit code. */
+  async function run(files: Record<string, string>, args: string[]) {
+    using dir = tempDir("bun-lint-rules", files);
+    await using proc = spawn({
+      // This format is the same with either tool's config.
+      cmd: [bunExe(), "lint", "-f", "json-with-metadata", ...args],
+      env,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    type Result = { messages: { ruleId: string | null; line: number; column: number }[] };
+    const results: Result[] = stdout.startsWith('{"results":') ? JSON.parse(stdout).results : [];
+    const reports = results
+      .flatMap(it => it.messages)
+      .map(it => (it.ruleId === "@typescript-eslint/await-thenable" ? `${it.line}:${it.column}` : String(it.ruleId)));
+    return { reports, stdout, stderr: stderr.trim(), exitCode };
+  }
+
+  const allowed = ["error", { allowMixedPromiseArrays: true }];
+  const project = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { strict: true, target: "esnext", module: "esnext", types: [] },
+    }),
+    "a.ts": `declare const later: Promise<number>;
+declare const mixed: (number | Promise<number>)[];
+declare const pair: [Promise<number>, number];
+declare const numbers: number[];
+export async function run() {
+  await Promise.all([later, 1]);
+  await Promise.all(mixed);
+  await Promise.all(pair);
+  await Promise.race([1, later, "x"]);
+  await Promise.all([1, 2]);
+  await Promise.all(numbers);
+  await 1;
+}
+`,
+  };
+  const mixed = ["6:29", "7:21", "8:21", "9:23", "9:33"];
+  // An input without a value that can be a promise is reported with the option too.
+  const synchronous = ["10:22", "10:25", "11:21"];
+  // ESLint reports an `await` at the keyword, oxlint at its operand.
+  const [awaited, awaitedInOxlint] = ["12:3", "12:9"];
+
+  const oxlintrc = (config: object) =>
+    JSON.stringify({ plugins: ["typescript"], categories: { correctness: "off" }, ...config });
+  const preset = JSON.stringify({ rules: { "@typescript-eslint/await-thenable": allowed } });
+
+  test.each<[where: string, files: Record<string, string>]>([
+    ["rules", { ".oxlintrc.json": oxlintrc({ rules: { "typescript/await-thenable": allowed } }) }],
+    [
+      "overrides",
+      { ".oxlintrc.json": oxlintrc({ overrides: [{ files: ["*.ts"], rules: { "await-thenable": allowed } }] }) },
+    ],
+    ["a file in `extends`", { ".oxlintrc.json": oxlintrc({ extends: ["./preset.json"] }), "preset.json": preset }],
+    [
+      "a package that an oxlint.config.ts extends",
+      {
+        "oxlint.config.ts": `import preset from "preset";
+          export default { plugins: ["typescript"], categories: { correctness: "off" }, extends: [preset] };`,
+        "node_modules/preset/package.json": JSON.stringify({ name: "preset", type: "module", main: "index.js" }),
+        "node_modules/preset/index.js": `export default ${preset};`,
+      },
+    ],
+  ])("an oxlint config takes it in %s", async (_, files) => {
+    const { reports, stdout, exitCode } = await run({ ...project, ...files }, ["--type-aware", "a.ts"]);
+    expect(stdout).not.toContain("Invalid configuration");
+    expect(reports).toEqual([...synchronous, awaitedInOxlint]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("an oxlint config without it reports a mixed input", async () => {
+    const files = { ".oxlintrc.json": oxlintrc({ rules: { "typescript/await-thenable": ["error", {}] } }) };
+    const { reports, exitCode } = await run({ ...project, ...files }, ["--type-aware", "a.ts"]);
+    expect(reports).toEqual([...mixed, ...synchronous, awaitedInOxlint]);
+    expect(exitCode).toBe(1);
+  });
+
+  // prettier-ignore
+  test.each<[options: unknown, expectedError: string]>([
+    [{ bogusOption: true }, "  unknown field `bogusOption`, expected `allowMixedPromiseArrays`\n  received config: `{ \"bogusOption\": true }`"],
+    [{ allowMixedPromiseArrays: "yes" }, "  invalid type: string \"yes\", expected a boolean\n  received config: `{ \"allowMixedPromiseArrays\": \"yes\" }`"],
+    [1, "  invalid type: integer `1`, expected struct AwaitThenableConfig\n  received config: `1`"],
+  ])("an oxlint config with %j for its options is refused like in oxlint 1.90", async (options, expectedError) => {
+    const files = {
+      ".oxlintrc.json": oxlintrc({ rules: { "typescript/await-thenable": ["error", options] } }),
+      "a.js": "export {};\n",
+    };
+    // Like oxlint, it's printed on stdout.
+    const { stdout, exitCode } = await run(files, ["a.js"]);
+    const at = stdout.indexOf("Invalid configuration");
+    expect(at < 0 ? "" : stdout.slice(at).trimEnd()).toBe(
+      `Invalid configuration for rule \`typescript/await-thenable\`:\n${expectedError}`,
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  const installed = {
+    "node_modules/@typescript-eslint/parser/index.js": `throw new Error("loaded");`,
+    "node_modules/@typescript-eslint/eslint-plugin/package.json": `{ "version": "8.72.0", "main": "index.js" }`,
+    "node_modules/@typescript-eslint/eslint-plugin/index.js": `module.exports = { rules: {} };`,
+  };
+  const eslintrc = (options: object) => ({
+    ...installed,
+    ".eslintrc.json": JSON.stringify({
+      root: true,
+      parser: "@typescript-eslint/parser",
+      parserOptions: { project: "./tsconfig.json" },
+      plugins: ["@typescript-eslint"],
+      rules: { "@typescript-eslint/await-thenable": ["error", options] },
+    }),
+  });
+  const flat = (options: object) => ({
+    ...installed,
+    "eslint.config.js": `const plugin = require("@typescript-eslint/eslint-plugin");
+      module.exports = [{
+        files: ["**/*.ts"],
+        plugins: { "@typescript-eslint": plugin },
+        languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { project: "./tsconfig.json" } },
+        rules: { "@typescript-eslint/await-thenable": ["error", ${JSON.stringify(options)}] },
+      }];`,
+  });
+  const comment = `/* eslint @typescript-eslint/await-thenable: ${JSON.stringify(allowed)} */\n`;
+
+  test.each<[where: string, files: Record<string, string>, flags?: string[]]>([
+    ["--rule", {}, ["--rule", "@typescript-eslint/await-thenable: [error, { allowMixedPromiseArrays: true }]"]],
+    [
+      "a bunfig.toml",
+      { "bunfig.toml": `[lint.rules]\n"typescript/await-thenable" = ["error", { allowMixedPromiseArrays = true }]\n` },
+    ],
+    ["an eslint.config.js", flat({ allowMixedPromiseArrays: true })],
+    ["an .eslintrc.json", eslintrc({ allowMixedPromiseArrays: true })],
+    [
+      "a comment, in a file that the rule is on for",
+      { "a.ts": project["a.ts"] + comment },
+      ["--rule", "@typescript-eslint/await-thenable: error"],
+    ],
+  ])("%s takes it", async (_, files, flags = []) => {
+    const { reports, exitCode } = await run({ ...project, ...files }, [...flags, "a.ts"]);
+    expect(reports).toEqual([...synchronous, awaited]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("without it, or with `false`, a mixed input is reported", async () => {
+    for (const rule of ["error", "[error, { allowMixedPromiseArrays: false }]"]) {
+      const flags = ["--rule", `@typescript-eslint/await-thenable: ${rule}`];
+      const { reports, exitCode } = await run(project, [...flags, "a.ts"]);
+      expect(reports).toEqual([...mixed, ...synchronous, awaited]);
+      expect(exitCode).toBe(1);
+    }
+  });
+
+  const unknown = `Value {"bogusOption":true} should NOT have additional properties.`;
+  test.each<[where: string, files: Record<string, string>, flags: string[], expected: string]>([
+    [
+      "--rule",
+      {},
+      ["--rule", "@typescript-eslint/await-thenable: [error, { bogusOption: true }]"],
+      `error: Unknown option "bogusOption" for @typescript-eslint/await-thenable\n  Expected "allowMixedPromiseArrays"`,
+    ],
+    [
+      "an eslint.config.js",
+      flat({ bogusOption: true }),
+      [],
+      `error: Invalid config in eslint.config.js\nKey "rules": Key "@typescript-eslint/await-thenable":\n\t${unknown}\n\t\tUnexpected property "bogusOption". Expected properties: "allowMixedPromiseArrays".`,
+    ],
+    // It took any options for this rule, and dropped them.
+    [
+      "an .eslintrc.json",
+      eslintrc({ bogusOption: true }),
+      [],
+      `error: Invalid config in .eslintrc.json\n.eslintrc.json:\n\tConfiguration for rule "@typescript-eslint/await-thenable" is invalid:\n\t${unknown}`,
+    ],
+  ])("%s refuses another option of the rule", async (_, files, flags, expected) => {
+    const { reports, stderr, exitCode } = await run({ ...project, ...files }, [...flags, "a.ts"]);
+    expect(stderr).toBe(expected);
+    expect(reports).toEqual([]);
+    expect(exitCode).toBe(2);
+  });
+
+  test("--rules -f json has its schema and its default", async () => {
+    using dir = tempDir("bun-lint-rules", {});
+    await using proc = spawn({
+      cmd: [bunExe(), "lint", "--rules", "-f", "json"],
+      env,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (!stdout.startsWith("[")) throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
+    type Listed = { id: string; schema: unknown; default_options: unknown };
+    const rule = (JSON.parse(stdout) as Listed[]).find(it => it.id === "@typescript-eslint/await-thenable");
+    expect({ schema: rule?.schema, default_options: rule?.default_options }).toEqual({
+      schema: [
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: { allowMixedPromiseArrays: { type: "boolean" } },
+        },
+      ],
+      default_options: [{ allowMixedPromiseArrays: false }],
+    });
+    expect(exitCode).toBe(0);
+  });
+});

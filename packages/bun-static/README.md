@@ -133,6 +133,8 @@ With [the system library](DESIGN.md#the-system-library), files, child processes,
 
 The build compiles each WebAssembly module that it finds in the program's literals, its assets and the files that it names, also a variant that a package never loads. That can add tens of megabytes to the executable. `--without wasm` leaves them to the engine.
 
+Of the static tier's own variables, a finished executable reads `BUN_STATIC_STATS`, `BUN_STATIC_KEEP_CLIENTS` and `BUN_STATIC_BYTES_INSIDE`. The others are for the compiler, or for builds that check, record or verify. Otherwise it reads the variables that one from `bun compile` does, such as `BUN_OPTIONS`.
+
 `--exec-argv=<option>` builds in one of Bun's options, as `--compile-exec-argv` does. `runtime/system/options.build.ts` lists those that hold for static code, and the build refuses the rest.
 One of the rest in `BUN_OPTIONS` starts the engine at once and gives it `fetch`, but the library may still ignore it.
 With `--disallow-code-generation-from-strings`, `Function("return this")` and what `Function` has made during the build still work, and `Bun.inspect` throws on a static function.

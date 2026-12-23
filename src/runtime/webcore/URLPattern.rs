@@ -77,10 +77,46 @@ enum Kind {
 
 type Components<T> = EnumMap<Kind, T>;
 
+#[derive(Debug, thiserror::Error)]
 enum PatternError {
-    Type(&'static str),
+    #[error("Invalid input to canonicalize a URL protocol string.")]
+    InvalidProtocol,
+    #[error("Invalid input to canonicalize a URL host string.")]
+    InvalidHost,
+    #[error("Invalid input to canonicalize a URL IPv6 host string.")]
+    InvalidIPv6Host,
+    #[error("Invalid input to canonicalize a URL port string.")]
+    InvalidPort,
+    #[error("Invalid input to canonicalize a URL opaque path string.")]
+    InvalidOpaquePath,
+    #[error("Invalid baseURL.")]
+    InvalidBaseURL,
+    #[error("Unable to create RegExp object regular expression from provided URLPattern string.")]
+    InvalidRegExp,
+    #[error("Null token was produced when consuming a required token.")]
+    MissingToken,
+    #[error("Duplicate name token produced when adding to parser part list.")]
+    DuplicateName,
+    #[error("No character is provided after escape.")]
+    NothingToEscape,
+    #[error("Current codepoint is not ascii")]
+    NotAscii,
+    #[error("Regex cannot start with modifier.")]
+    ModifierStartsRegexp,
+    #[error("No closing token is provided by end of string.")]
+    GroupOpensAtEnd,
+    #[error("Required OtherModifier token is not provided in regex.")]
+    CapturingGroup,
+    #[error("Current open token does not have a corresponding close token.")]
+    UnclosedRegexp,
+    #[error("Regex length is zero.")]
+    EmptyRegexp,
+    #[error("URLPattern constructor: Failed to create URLPattern (from input string)")]
+    TooManyTokens,
     /// The position after a `:` that no name follows.
+    #[error("Name position {0} is less than name start {0}")]
     EmptyName(usize),
+    #[error("OutOfMemory")]
     OutOfMemory,
 }
 
@@ -88,11 +124,8 @@ impl<'a> IntoError<'a> for PatternError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
         match self {
-            Self::Type(message) => heap.type_error(format_args!("{message}")),
-            Self::EmptyName(position) => heap.type_error(format_args!(
-                "Name position {position} is less than name start {position}"
-            )),
             Self::OutOfMemory => AllocError.into(),
+            _ => heap.type_error(format_args!("{self}")),
         }
     }
 }

@@ -60,10 +60,6 @@ pub(super) type Tokens = SmallVec<[Token; 64]>;
 /// WebKit's list holds as many bytes as a string has characters, which bounds what the URL parser is then given.
 const WEBKIT_TOKEN_SIZE: usize = 40;
 
-const NOTHING_TO_ESCAPE: PatternError =
-    PatternError::Type("No character is provided after escape.");
-const NOT_ASCII: PatternError = PatternError::Type("Current codepoint is not ascii");
-
 /// <https://urlpattern.spec.whatwg.org/#is-a-valid-name-code-point>
 pub(super) fn is_valid_name_code_point(code_point: u32, is_first: bool) -> bool {
     if code_point == u32::from(b'_') || code_point == u32::from(b'$') {
@@ -115,35 +111,29 @@ fn regexp_end(input: EncodedSlice<'_>, start: usize) -> Result<usize, PatternErr
     let mut position = start;
     while position < input.len {
         let is_last = position == input.len - 1;
-        match ascii_at(input, position).ok_or(NOT_ASCII)? {
+        match ascii_at(input, position).ok_or(PatternError::NotAscii)? {
             b'?' if position == start => {
-                return Err(PatternError::Type("Regex cannot start with modifier."));
+                return Err(PatternError::ModifierStartsRegexp);
             }
-            b'\\' if is_last => return Err(NOTHING_TO_ESCAPE),
+            b'\\' if is_last => return Err(PatternError::NothingToEscape),
             b'\\' => {
                 position += 1;
-                ascii_at(input, position).ok_or(NOT_ASCII)?;
+                ascii_at(input, position).ok_or(PatternError::NotAscii)?;
             }
             b')' if depth == 1 => return Ok(position),
             b')' => depth -= 1,
             b'(' if is_last => {
-                return Err(PatternError::Type(
-                    "No closing token is provided by end of string.",
-                ));
+                return Err(PatternError::GroupOpensAtEnd);
             }
             b'(' if ascii_at(input, position + 1) != Some(b'?') => {
-                return Err(PatternError::Type(
-                    "Required OtherModifier token is not provided in regex.",
-                ));
+                return Err(PatternError::CapturingGroup);
             }
             b'(' => depth += 1,
             _ => {}
         }
         position += 1;
     }
-    Err(PatternError::Type(
-        "Current open token does not have a corresponding close token.",
-    ))
+    Err(PatternError::UnclosedRegexp)
 }
 
 fn token_at(input: EncodedSlice<'_>, index: usize) -> Result<Token, PatternError> {
@@ -153,7 +143,7 @@ fn token_at(input: EncodedSlice<'_>, index: usize) -> Result<Token, PatternError
         Ok(b'+' | b'?') => (TokenType::OtherModifier, index..next),
         Ok(b'{') => (TokenType::Open, index..next),
         Ok(b'}') => (TokenType::Close, index..next),
-        Ok(b'\\') if next == input.len => return Err(NOTHING_TO_ESCAPE),
+        Ok(b'\\') if next == input.len => return Err(PatternError::NothingToEscape),
         Ok(b'\\') => (TokenType::EscapedChar, next..code_point_at(input, next).1),
         Ok(b':') => (TokenType::Name, next..name_end(input, next)?),
         Ok(b'(') => (TokenType::Regexp, next..regexp_end(input, next)?),
@@ -171,9 +161,7 @@ pub(super) fn tokenize(
     let max_tokens = bun_core::String::max_length() / WEBKIT_TOKEN_SIZE;
     let mut add = |token| {
         if tokens.len() >= max_tokens || tokens.try_reserve(1).is_err() {
-            return Err(PatternError::Type(
-                "URLPattern constructor: Failed to create URLPattern (from input string)",
-            ));
+            return Err(PatternError::TooManyTokens);
         }
         tokens.push(token);
         Ok(())
@@ -197,7 +185,7 @@ pub(super) fn tokenize(
         add(token)?;
         index = token.value().end + usize::from(is_regexp);
         if is_empty_regexp && policy == Policy::Strict && index < input.len {
-            return Err(PatternError::Type("Regex length is zero."));
+            return Err(PatternError::EmptyRegexp);
         }
     }
     add(Token::new(TokenType::End, index, index..index))

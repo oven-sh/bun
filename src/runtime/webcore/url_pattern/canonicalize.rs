@@ -162,8 +162,6 @@ fn set_query(url: &mut Parsed, value: EncodedSlice<'_>) -> Result<(), PatternErr
 
 /// The port state of the URL parser, with a state override. `None` if there is no digit.
 fn parse_port(value: EncodedSlice<'_>) -> Result<Option<u16>, PatternError> {
-    const INVALID: PatternError =
-        PatternError::Type("Invalid input to canonicalize a URL port string.");
     let mut port = None::<u16>;
     for index in 0..value.len {
         match u8::try_from(value.char_at(index)) {
@@ -171,9 +169,9 @@ fn parse_port(value: EncodedSlice<'_>) -> Result<Option<u16>, PatternError> {
             Ok(digit @ b'0'..=b'9') => {
                 let shifted = port.unwrap_or(0).checked_mul(10);
                 let next = shifted.and_then(|n| n.checked_add(u16::from(digit - b'0')));
-                port = Some(next.ok_or(INVALID)?);
+                port = Some(next.ok_or(PatternError::InvalidPort)?);
             }
-            _ if port.is_none() => return Err(INVALID),
+            _ if port.is_none() => return Err(PatternError::InvalidPort),
             _ => break,
         }
     }
@@ -223,9 +221,7 @@ impl Encoding {
         match self {
             Self::Protocol => {
                 let url = concat_within_limit(value, EncodedSlice::latin1(b"://w/"))?;
-                let url = Parsed::from_string(&url).ok_or(PatternError::Type(
-                    "Invalid input to canonicalize a URL protocol string.",
-                ))?;
+                let url = Parsed::from_string(&url).ok_or(PatternError::InvalidProtocol)?;
                 Ok(Text::PartOf(url, URL::protocol))
             }
             Self::Username => {
@@ -241,9 +237,7 @@ impl Encoding {
             Self::Hostname => {
                 let mut url = dummy_url();
                 if !url.set_host(value) {
-                    return Err(PatternError::Type(
-                        "Invalid input to canonicalize a URL host string.",
-                    ));
+                    return Err(PatternError::InvalidHost);
                 }
                 Ok(Text::PartOf(url, URL::host))
             }
@@ -254,9 +248,7 @@ impl Encoding {
                     *unit = u8::try_from(value.char_at(index))
                         .ok()
                         .filter(|c| c.is_ascii_hexdigit() || matches!(c, b'[' | b']' | b':'))
-                        .ok_or(PatternError::Type(
-                            "Invalid input to canonicalize a URL IPv6 host string.",
-                        ))?
+                        .ok_or(PatternError::InvalidIPv6Host)?
                         .to_ascii_lowercase();
                 }
                 Ok(Text::Owned(string))
@@ -277,9 +269,7 @@ impl Encoding {
             }
             Self::OpaquePathname => {
                 let url = concat_within_limit(EncodedSlice::latin1(b"a:"), value)?;
-                let url = Parsed::from_string(&url).ok_or(PatternError::Type(
-                    "Invalid input to canonicalize a URL opaque path string.",
-                ))?;
+                let url = Parsed::from_string(&url).ok_or(PatternError::InvalidOpaquePath)?;
                 Ok(Text::PartOf(url, URL::pathname))
             }
             Self::Search => {

@@ -475,14 +475,14 @@ provide("", {
 function normalizedParts(path, keepsParents) {
   "use shared";
   const parts = [];
-  for (let from = 0; from < path.length; ) {
-    const end = path.indexOf("/", from);
-    const part = path.slice(from, end < 0 ? path.length : end);
-    from = (from + part.length + 1) | 0;
-    if (!(~parts.length & 65535)) needRoomToGrow(16 * parts.length);
-    if (part !== "..") part && part !== "." && parts.push(part);
-    else if (parts.length && parts.at(-1) !== "..") parts.pop();
-    else if (keepsParents) parts.push(part);
+  // A list of all of its parts could take many times the size of a long path.
+  for (let from = 0, end = 0; end >= 0; from = (end + 1) | 0) {
+    end = path.length > 65536 ? path.indexOf("/", from + 65536) : -1;
+    if (from) needRoomToGrow(16 * parts.length);
+    for (const part of (end < 0 && !from ? path : path.slice(from, end < 0 ? path.length : end)).split("/"))
+      if (part !== "..") part && part !== "." && parts.push(part);
+      else if (parts.length && parts.at(-1) !== "..") parts.pop();
+      else if (keepsParents) parts.push(part);
   }
   return parts;
 }

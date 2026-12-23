@@ -823,7 +823,7 @@ The limit is that of the tightest control group, or else the machine's memory (`
 - **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left.
 - **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. That needs a limit at which the process would be killed, and a process that uses most of it.
 
-Parsed data and short slices are made for speed at first. Once 48 MB are alive, or 8 MB with little memory, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
+Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
 
 ### Spans
 

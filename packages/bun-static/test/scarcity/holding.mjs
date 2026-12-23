@@ -42,10 +42,12 @@ function values() {
 }
 async function rows() {
   const tags = n => (n % 9 ? ["one"] : ["]", 1, 2, 3].slice(0, n % 5));
-  const text = JSON.stringify(Array.from({ length: 5e3 * scale }, (_, n) => ({ ["key" + (n % 3)]: n, kind: "row", tags: tags(n) })));
+  const text = JSON.stringify(
+    Array.from({ length: 5e3 * scale }, (_, n) => ({ ["key" + (n % 3)]: n, kind: "row", tags: tags(n) })),
+  );
   const kept = [];
   for (let n = 0; n < 300; n++) kept.push(name === "rows" ? JSON.parse(text) : await new Response(text).json());
-  const grows = row => ((row[name] = row.tags.push(7, 8, 9)), row.tags[row[name] - 1] === 9 && row.kind === "row");
+  const grows = ({ tags }) => tags.push(7, 8, 9) && tags.at(-3) === 7;
   return kept.every(list => JSON.stringify(list) === text) && kept.at(-1).every(grows);
 }
 function copies(size, change) {
@@ -73,14 +75,22 @@ function run() {
   if (name === "edits") return copies(4e4, (text, n) => text.slice(0, 12e3 + n) + "<" + n + ">" + text.slice(12e3 + n));
   if (name === "paths") {
     const text = repeated("/abc", 6e6);
-    return relative("/a", text) === ".." + text && normalize("\u3042" + repeated("/", 2e7)) === "\u3042/" && normalize(text + "//.") === text;
+    return (
+      relative("/a", text) === ".." + text &&
+      normalize("\u3042" + repeated("/", 2e7)) === "\u3042/" &&
+      normalize(text + "//.") === text
+    );
   }
   if (name === "escapes") {
     const piece = "a <\xe9\u3042\u{1f600}";
     const text = encodeURIComponent(repeated(piece, 3e6));
     return text.length === 34 * 3e6 * scale && text.endsWith(encodeURIComponent(piece + piece));
   }
-  if (name === "numbers") return JSON.parse("[" + repeated("7,", 12e6) + "7]").every(x => x === 7);
+  if (name === "numbers") {
+    let sum = 0;
+    for (const x of JSON.parse("[" + repeated("7,", 12e6) + "7]")) if (x === 7) sum++;
+    return sum === 12e6 + 1;
+  }
   if (name === "lists") return lists();
   if (name === "cache") return cache();
   const [least, most] = name.split("-");

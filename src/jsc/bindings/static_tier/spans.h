@@ -21,7 +21,8 @@ static P new_span(u32 size) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
   if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
-  until_collection += !HAS_PARTS * count * PAGE;
+  // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
+  until_collection += count * PAGE;
   P start = take_pages(count * PAGE, false);
   for (u32 n = 0; n < count; n++) PAGE_OF(start)[n] = Page { .bin = SPAN_BIN, .size = size, .free = PAGE, .next = n * PAGE };
   return start;
@@ -38,7 +39,10 @@ OUTLINE P take_from_span(u64 bytes) {
       if (!start) return 0;
       s.at = start, s.end = start + span_pages(size) * PAGE;
     }
-    if (!has_bit(live_bits, P_R(s.at))) return count_bytes(!HAS_PARTS * size), std::exchange(s.at, s.at + size);
+    if (has_bit(live_bits, P_R(s.at))) continue;
+    // As in "take_pages".
+    if (count_bytes(size); until_collection < 0 && !is_flattening) end_runs();
+    return std::exchange(s.at, s.at + size);
   }
 }
 // It may collect.

@@ -1974,19 +1974,19 @@ export class Emitter {
                     ? 0
                     : 48;
         const withRoom = (spare: number) => {
-        const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
-        const bytes = capacity * this.#elementSize(cls);
-        const inline = bytes <= 256;
-        const fill = (o: Value) => [
-          inline
-            ? [store(DATA(o.code), add(o.code, plan.layout(cls).size)), store(EXTRA(o.code), capacity << 2)]
-            : this.#reserve(o, cls, int(args.length)),
-          store(LENGTH(o.code), args.length),
-          this.constantElements(load(DATA(o.code)), plan.elementRep(cls)) ??
-            args.map((v, n) => this.#putElement(o, cls, int(n), v, inline)),
-          this.#finish(o),
-        ];
-        return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
+          const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
+          const bytes = capacity * this.#elementSize(cls);
+          const inline = bytes <= 256;
+          const fill = (o: Value) => [
+            inline
+              ? [store(DATA(o.code), add(o.code, plan.layout(cls).size)), store(EXTRA(o.code), capacity << 2)]
+              : this.#reserve(o, cls, int(args.length)),
+            store(LENGTH(o.code), args.length),
+            this.constantElements(load(DATA(o.code)), plan.elementRep(cls)) ??
+              args.map((v, n) => this.#putElement(o, cls, int(n), v, inline)),
+            this.#finish(o),
+          ];
+          return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
         };
         const asks = spare === 48 && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths");
         return asks ? when(native("expects_short_list"), withRoom(16), withRoom(spare)) : withRoom(spare);

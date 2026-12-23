@@ -58,7 +58,8 @@ pub(super) fn take(call: &mut Call<'_>) -> Outcome {
     let id = Id(call.count());
     let upload = STATE.uploads.get(id)?;
     let mut room = call.room();
-    let is_large = room.len() >= LARGE || (room.len() >= BLOCK_SIZE && WAITING.load(Relaxed) >= MUCH);
+    let is_large =
+        room.len() >= LARGE || (room.len() >= BLOCK_SIZE && WAITING.load(Relaxed) >= MUCH);
     let mut blocks = upload.blocks.borrow_mut();
     while let Some(mut block) = blocks.pop_front() {
         let count = block.len().min(room.len());

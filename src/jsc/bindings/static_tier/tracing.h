@@ -69,7 +69,7 @@ static i64 filled_holes;
 static i64 grace;
 // Before the heap takes another page. If many holes have been filled, a collection is worth its time already. They alone never cause one.
 INLINE void count_holes(void) {
-  if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * thrift / 256, until_collection);
+  if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * (ceiling_bytes ? 256 : thrift) / 256, until_collection);
 }
 static Page* next_page(u32 bin) {
   Page* page = &state.pages[partial[bin]];
@@ -1024,7 +1024,6 @@ static Usage sweep_pages(Marker& m) {
   }
   if (HAS_PARTS && zones) zones->after_sweep();
   if (!doubts) after_sweeping_spans();
-  is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : usage.live > (has_little_memory ? 8 : 48) << 20);
   return { usage.live + of_spans.live, usage.used + of_spans.used, usage.newcomers + of_spans.newcomers, usage.young + of_spans.young };
 }
 
@@ -1042,6 +1041,10 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = (PAGE_LIMIT - FIRST_PAGE - state.used_pages) * PAGE;
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
+  // It only pays for what stays. A full collection may hide the growth.
+  NO_ROOT u8 frugal_rounds;
+  frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - !!frugal_rounds;
+  is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes);
   grace = 0;
   // A cache of the build that is replaced leaves the heap about twice as large, and no more.
   // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.

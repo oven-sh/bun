@@ -45,14 +45,14 @@ static struct {
     int64_t bytes;
     // Whether the process would be killed there, rather than slowed down.
     bool isFatal;
-    // The folder of the control group that has it, if any.
-    char* group;
     bool isUnified;
+    // The folder of the control group that has it, or else empty. The first call of malloc would cost a megabyte.
+    char group[512];
 } limit;
 
 static void findLimit()
 {
-    free(std::exchange(limit, {}).group);
+    limit = {};
     if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
         return void(limit.isFatal = true);
     struct sysinfo machine {};
@@ -61,21 +61,21 @@ static void findLimit()
     const char* path = *groups.after(":memory:") ? groups.after(":memory:") : groups.after(",memory:");
     if ((limit.isUnified = !*path))
         path = groups.after("0::");
-    std::string folder = limit.isUnified ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
-    size_t root = folder.size();
+    char folder[sizeof limit.group] {};
+    size_t root = std::string_view(limit.isUnified ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory").copy(folder, sizeof folder);
     // In a container, the path may be that of the host, and the root is the group itself.
-    if (size_t length = strcspn(path, "\n"); length > 1 && length < 2048)
-        folder.append(path, length);
-    for (; folder.size() >= root; folder.resize(folder.rfind('/'))) {
-        auto setting = [&](const char* name) { return Report(folder.c_str(), name).limit(); };
+    if (size_t length = strcspn(path, "\n"); length > 1 && root + length < sizeof folder)
+        memcpy(folder + root, path, length);
+    for (; strlen(folder) >= root; *strrchr(folder, '/') = 0) {
+        auto setting = [&](const char* name) { return Report(folder, name).limit(); };
         int64_t most = setting(limit.isUnified ? "/memory.max" : "/memory.limit_in_bytes");
         int64_t bytes = limit.isUnified ? std::min(most, setting("/memory.high")) : most;
         if (bytes >= limit.bytes)
             continue;
         bool canSwap = machine.totalswap && (limit.isUnified ? setting("/memory.swap.max") > 0 : setting("/memory.memsw.limit_in_bytes") > most);
-        free(limit.group);
-        limit = { bytes, bytes == most && !canSwap, strdup(folder.c_str()), limit.isUnified };
+        limit.bytes = bytes, limit.isFatal = bytes == most && !canSwap, memcpy(limit.group, folder, sizeof folder);
     }
+    explicit_bzero(folder, sizeof folder);
 }
 
 // Without the pages of files, which the kernel can drop. It is 0 if unknown.
@@ -89,7 +89,7 @@ static int64_t ownBytes()
 // What else counts against the limit: other processes, files in memory, and what the kernel has for sockets.
 static int64_t otherBytes(int64_t own)
 {
-    if (!limit.group)
+    if (!*limit.group)
         return 0;
     Report use(limit.group, "/memory.stat");
     // The tables of pages are not listed everywhere.

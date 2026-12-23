@@ -123,7 +123,7 @@ constexpr uint64_t ownMark = 1ull << 63;
 static int lodger;
 static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
-extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) 
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd)
 {
     us_loop_set_doorman(loop, admitsPoll);
     return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller());

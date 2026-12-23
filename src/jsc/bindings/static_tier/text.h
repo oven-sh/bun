@@ -163,7 +163,7 @@ INLINE P str_of_two_chunks(P data, u64 length) {
   P s = str_in(bin_of(40), length);
   return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
 }
-// A large heap takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
+// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
 static B is_frugal;
 OUTLINE P shared_short_text(P data, u64 length);
 INLINE u64 least_fresh_slice(void) { return 2 + is_frugal; }

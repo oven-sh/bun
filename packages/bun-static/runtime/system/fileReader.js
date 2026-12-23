@@ -1,7 +1,7 @@
 // Reads stdin, a pipe, a terminal, a socket or a device for a stream, as FileReader.rs and PosixBufferedReader in PipeReader.rs.
 // When Bun reads, and when it waits, decides which input a program gets, which is left for others, and when the process ends.
 
-const { Watch, READABLE, FAILED, HUNG_UP } = require("./loop");
+const { Watch, READABLE, FAILED, HUNG_UP, lateRound } = require("./loop");
 const { TERMINAL, guardOf } = require("./pipes");
 const { joinOwned } = require("./interfaces");
 const { Deferred } = require("./readable");
@@ -62,6 +62,7 @@ class FileReader {
   #isPaused = false;
   /** Bun asks for one event at a time. The watch stays on meanwhile, which saves calls of the kernel. */
   #isArmed = false;
+  #lateRound = 0;
   #isHeld = true;
   #wasShort = true;
   #hasFailed = false;
@@ -183,7 +184,7 @@ class FileReader {
   }
   #disarm() {
     this.#release();
-    this.#isArmed = false;
+    [this.#isArmed, this.#lateRound] = [false, 0];
     this.#watch?.want(0);
   }
   #pause() {
@@ -258,7 +259,10 @@ class FileReader {
     reason === END ? this.#end() : reason === EAGAIN ? this.isDone || this.#arm() : this.#fail(reason);
   }
   #onEvent(events) {
-    this.#isArmed = false;
+    // Input that has missed the poll of this turn is for the next. The program may pause before that.
+    const round = lateRound();
+    if (round && (this.#lateRound ||= round) === round) return $prelude.awaitNextPoll();
+    [this.#isArmed, this.#lateRound] = [false, 0];
     if (this.#isTerminal) $prelude.hurry();
     this.#readChunks(events, true);
   }

@@ -819,8 +819,7 @@ function catchUp(isForEngine) {
   "use shared";
   pollRound++;
   for (let steps = 4; steps > 0; steps--) {
-    for (let n = 256; engineLeads === isForEngine; n--)
-      if (!pollOnce(0, pollRound, n <= 0 || isEnding() || (isPollOver && !isForEngine))) break;
+    for (let n = 256; engineLeads === isForEngine && pollOnce(0, pollRound, n <= 0 || isEnding());) n--;
     if (!tasks.length || engineLeads !== isForEngine || isEnding()) return;
     const others = immediates.length - standIns;
     isForEngine ? runTasksForEngine() : runTasks();
@@ -851,8 +850,6 @@ function restInEngine(isTimer) {
 }
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
-/** See awaitNextPoll. */
-let isPollOver = false;
 let hasPosted = false;
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
@@ -885,7 +882,6 @@ function runTimers() {
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
-  isPollOver = false;
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil || isLast || rejections.length) {
     quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
@@ -1338,10 +1334,10 @@ const SYSTEM = {
     $c_dyn_changes_builtin();
     holds += numberOnly(difference);
   },
-  /** For a reader whose input has to come with the poll of the next turn, and neither sooner nor later. */
+  /** The next turn must not skip its poll. */
   awaitNextPoll() {
     $c_dyn_changes_builtin();
-    ((quietUntil = 0), (isPollOver = true));
+    quietUntil = 0;
   },
   /** Counts what may still call the program, even if it is not referenced. A top-level await waits for that. */
   expectEvents(difference) {

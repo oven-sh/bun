@@ -57,9 +57,17 @@ function serve(event, round) {
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }
+/** The round that has fetched the batch, or zero if that was the poll of a turn. */
+let roundOfBatch = 0;
+const lateRound = () => roundOfBatch;
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
-  if (!round) hasSent = false;
+  if (!round) [hasSent, roundOfBatch] = [false, 0];
+  else if (round !== roundOfBatch) {
+    const event = $sys.nextEvent(0, true);
+    if (event >= 0) return serve(event, round);
+    roundOfBatch = round;
+  }
   return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
 });
 
@@ -109,4 +117,4 @@ function inThread(callback, native, ...args) {
   $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent };
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent, lateRound };

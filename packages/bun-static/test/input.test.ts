@@ -136,7 +136,12 @@ describe.skipIf(!hasTier)("stdin", () => {
     compare(STREAMS, "feed wait unref listen turn", "unref listen feed wait", "feed wait read unref turn"),
   );
   test.concurrent("input comes with the poll of the next turn", () =>
-    compare(STREAMS, "feed child listen turn pause", "lock pause feed wait release lock read turn turn pause"),
+    compare(
+      STREAMS,
+      "feed child listen turn pause",
+      "listen wait child feed turn pause",
+      "lock pause feed wait release lock read turn turn pause",
+    ),
   );
   test.concurrent("input after a pause is left for others", () =>
     compare(

@@ -96,7 +96,7 @@ process.on("unhandledRejection", () => {});
 for (const spawn of [Bun.spawn, spawnThere])
   for (const source of failing) log(await spawn(["cat"], { stdin: new ReadableStream(source) }).stdout.text());
 
-{
+for (const prepare of [() => {}, response => response.body, response => outcome(response.clone().text())]) {
   const start = c => c.enqueue("<p>");
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -105,6 +105,6 @@ for (const spawn of [Bun.spawn, spawnThere])
   });
   const controller = new AbortController();
   const response = await fetch(server.url, { signal: controller.signal });
-  (controller.abort("of the signal"), await turn());
+  (prepare(response), controller.abort("of the signal"), await turn());
   log(await outcome(Promise.try(() => new HTMLRewriter().transform(response).status)));
 }

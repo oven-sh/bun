@@ -726,7 +726,7 @@ class Exchange {
         status,
         statusText,
         fields,
-        hasBody ? Body.ofSource(this.source) : NO_BODY,
+        hasBody ? Body.ofDownload(this.source) : NO_BODY,
         plan.url.href,
         !!this.firstURL,
       ),

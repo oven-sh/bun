@@ -50,6 +50,7 @@ class Body {
   #hasConsumer = false;
   /** Its failure is that of a stream that the program has, and not one of a download. */
   hasFailedStream = false;
+  #isFetched = false;
   constructor(kind, content) {
     this.#kind = kind;
     this.content = content;
@@ -63,10 +64,17 @@ class Body {
     [body.#source, body.#stream, body.#facts] = [source, stream, source?.facts ?? 0];
     return body;
   }
+  static ofDownload(source) {
+    const body = Body.ofSource(source);
+    return ((body.#isFetched = true), body);
+  }
   get kind() {
     if (this.#inflow?.hasFailed && !this.#hasConsumer) this.#become(FAILED, this.#inflow.error);
     else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable)
-      ((this.hasFailedStream = !!this.#stream && !this.isBroken), this.#become(FAILED, this.#source.error));
+    {
+      this.hasFailedStream = !!this.#stream && !this.isBroken && !this.#isFetched;
+      this.#become(FAILED, this.#source.error);
+    }
     return this.#kind;
   }
   #become(kind, content) {

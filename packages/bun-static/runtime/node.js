@@ -54,7 +54,9 @@ const isUTF8 = encoding => encoding === "utf8" || encoding === "utf-8";
 const isLatin1 = encoding => encoding === "latin1" || encoding === "binary";
 const isUTF16 = encoding =>
   encoding === "utf16le" || encoding === "ucs2" || encoding === "utf-16le" || encoding === "ucs-2";
-const isBytes = x => $is(x, "typed") && x instanceof Uint8Array;
+const isBytes = x => $is(x, "typed") && (__open ? x.$$format === 1 : x instanceof Uint8Array);
+/** An ArrayBuffer or a SharedArrayBuffer. */
+const isAnyBuffer = x => $is(x, "object") && $hasOwn(x, "$$bytes");
 const NIBBLES = Int8Array.from({ length: 128 }, (_, c) => digitValue(c));
 function unpackDigits(text, bits) {
   if (text.length > HUGE) needRoom(32 + (text.length >> 3) * bits);
@@ -135,7 +137,7 @@ function bytesOf(data, encoding) {
     return filledWith($typed("Buffer", binary.length), binary);
   }
   const view = localBytes(__open ? storageOf(data) : data, true);
-  if ($is(view, "typed") && view instanceof Uint8Array) return view;
+  if ($is(view, "typed") && (__open ? isBytes(view) : view instanceof Uint8Array)) return view;
   if ($is(view, "typed"))
     return attach(
       $typed("Buffer", 0),
@@ -143,7 +145,10 @@ function bytesOf(data, encoding) {
       $c_bytes_offset(view, bufferOf(view).$$bytes),
       view.length * view.$$size,
     );
-  return (view instanceof DataView ? view.$$view : undefined) ?? throwTypeError("Type error");
+  return (
+    ((__open ? ArrayBuffer.isView(view) : view instanceof DataView) ? view.$$view : undefined) ??
+    throwTypeError("Type error")
+  );
 }
 /** The engine shares the bytes, so it can write them although it is only shown them. */
 function onBytes(method, self, ...args) {
@@ -193,13 +198,14 @@ Object.assign(HOST.Buffer, {
       if (code < 5) return code < 1 ? utf8Of(x).length : x.length << +(code === 2);
       return code === 7 ? x.length >> 1 : ((x.length - x.endsWith("=") - x.endsWith("==")) * 3) >>> 2;
     }
-    if (x instanceof ArrayBuffer && x.$$bytes) return x.$$bytes.length;
-    return $is(x, "typed") ? x.byteLength : numberOnly(onBytes(byteLength, Buffer, x));
+    if ((__open ? isAnyBuffer(x) : x instanceof ArrayBuffer) && x.$$bytes) return x.$$bytes.length;
+    return $is(x, "typed") ? x.length * x.$$size : numberOnly(onBytes(byteLength, Buffer, x));
   },
   isEncoding: name => encodingOf(name) >= 0,
   concat: function concat(list, length) {
     "use factory";
-    if (!$is(list, "array")) return hostOnly(onBytes(concat, Buffer, list, length));
+    if (!$is(list, "array"))
+      return __open && !arguments.length ? allocUnsafe(0) : hostOnly(onBytes(concat, Buffer, list, length));
     if (__open && !$isRegular(list)) list = itemsOnce(list);
     let total = 0;
     for (let i = 0; i < list.length; i++) {
@@ -248,7 +254,7 @@ function repeatInto(bytes, value, a, b, c) {
   const [from, to] = [isWhole ? 0 : a, isToEnd ? bytes.length : b];
   const encoding = (isWhole ? a : typeof b === "string" ? b : c) ?? "utf8";
   if (!$is(bytes, "typed") || !isBytes(bytes) || !isUpTo(from, bytes.length) || !isUpTo(to, bytes.length)) return false;
-  if (encodingOf(encoding) < 0 || (isWhole && (b ?? c) !== undefined)) return false;
+  if (typeof encoding !== "string" || encodingOf(encoding) < 0 || (isWhole && (b ?? c) !== undefined)) return false;
   const part = isText
     ? value
       ? toBinary(textOnly(value), textOnly(encoding))
@@ -508,6 +514,10 @@ const fromRoot = path => (path.startsWith("/") ? path : `${process.cwd()}/${path
 const absoluteParts = path => normalizedParts(fromRoot(path), false);
 /** Bun takes a String object for a path. */
 const plainPath = x => (__open && typeof x === "object" && typeof primitiveIn(x) === "string" ? `${x}` : x);
+function withPlainPaths(list) {
+  for (let i = 0; i < list.length; i++) if (typeof list[i] === "object") return list.map(plainPath);
+  return list;
+}
 const onPath = (name, f) => ({
   [name]: path => ((path = plainPath(path)), typeof path === "string" ? f(path) : refuse("node:path", name, path)),
 });
@@ -558,19 +568,20 @@ Object.assign(
       }
       return askModule("node:path", "basename", path, suffix);
     },
-    join(...paths) {
+    join(...given) {
+      const paths = __open ? withPlainPaths(given) : given;
       let joined = "";
-      for (const given of paths) {
-        const path = plainPath(given);
+      for (const path of paths) {
         if (typeof path !== "string") refuse("node:path", "join", ...paths);
         else if (path) joined = joined ? `${joined}/${path}` : path;
       }
       return normalizePath(joined);
     },
-    resolve(...paths) {
+    resolve(...given) {
+      const paths = __open ? withPlainPaths(given) : given;
       let joined = "";
       for (let i = paths.length - 1; i >= 0 && !joined.startsWith("/"); i--) {
-        const path = plainPath(paths[i]);
+        const path = paths[i];
         if (typeof path !== "string") refuse("node:path", "resolve", ...paths);
         else if (path) joined = `${path}/${joined}`;
       }

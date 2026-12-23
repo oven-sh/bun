@@ -190,7 +190,7 @@ implement(TypedArray.prototype, {
 __native(DataView, function (buffer, start, length) {
   "use shared";
   "use new";
-  if (!(buffer instanceof ArrayBuffer) && !(__open && isSharedBuffer(buffer)))
+  if (!(buffer instanceof ArrayBuffer) && !(__open && isAnyBuffer(buffer)))
     return throwTypeError("Expected ArrayBuffer for the first argument.");
   const offset = toIndex(start, "byteOffset");
   if (__mentions.transfer && $is(length, "object") && buffer.$$detached) throwTypeError("Buffer is already detached");
@@ -608,9 +608,13 @@ function weakKey(key, what) {
   if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return key;
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }
+let isWeakMap, isWeakSet;
 class WeakMap {
   #entries = new Map();
   #limit = 8;
+  static {
+    isWeakMap = o => #limit in o;
+  }
   constructor(entries) {
     if (entries != null) addEntries(this, entries, "WeakMap");
   }
@@ -642,6 +646,9 @@ class WeakMap {
 }
 class WeakSet {
   #map = new WeakMap();
+  static {
+    isWeakSet = o => #map in o;
+  }
   constructor(items) {
     if (items != null) addItems(this, items, "WeakSet");
   }
@@ -807,7 +814,13 @@ __native(binding, name =>
   __open && name === "util" ? __module("node:util").types : $unsupported("the host API process.binding"),
 );
 for (const key of ["resolve", "cache", "main", "extensions"])
-  Object.defineProperty(__module, key, { get: unsupportedFunction(`require.${key}`) });
+  Object.defineProperty(__module, key, {
+    get: unsupportedFunction(`require.${key}`),
+    set(value) {
+      Object.defineProperty(__module, key, { value, writable: true, enumerable: true });
+    },
+    configurable: true,
+  });
 /** For a name that is no constant. */
 const spelledModule = name => undefined;
 const builtinModule = name => (__isBuiltin(name) ? __module(name) : undefined);
@@ -857,7 +870,7 @@ function bufferSourceOf(o) {
   if (__open && isSharedBuffer(o)) return o;
   const { length } = o;
   if (typeof length === "number") return o;
-  if (length !== undefined || o.buffer instanceof ArrayBuffer || (__open && isSharedBuffer(o.buffer))) return "";
+  if (length !== undefined || o.buffer instanceof ArrayBuffer || (__open && isAnyBuffer(o.buffer))) return "";
   if (__open && $is(o.buffer, "host") && engine("isAnyArrayBuffer", o.buffer)) return "";
   const data = o.type === "Buffer" ? o.data : undefined;
   if (__open || $is(data, "host") ? isArray(data) : $is(data, "array")) return data;
@@ -886,12 +899,13 @@ function bufferOfOther(o, second, third) {
   const source = bufferSourceOf(o);
   if (typeof source === "string") return bufferOfText(source, second);
   if (__open && $is(source, "host")) return forward(Buffer.from, Buffer, source, second, third);
-  if (source instanceof ArrayBuffer || (__open && isSharedBuffer(source))) return bufferOver(source, second, third);
-  return bufferOfItems(source, +source.length);
+  if (__open ? isAnyBuffer(source) : source instanceof ArrayBuffer) return bufferOver(source, second, third);
+  return bufferOfItems(source, __open && $is(source, "array") ? lengthOfList(source) : +source.length);
 }
 const bufferView = () =>
   function view(start, end) {
     if ($is(this, "host")) return forward(view, this, start, end);
+    if (__open && (!$is(this, "typed") || !isBytes(this))) return (onBytes(view, this), badReceiver());
     const from = relative(start, this.length, 0);
     return attach(
       $typed("Buffer", 0),
@@ -936,15 +950,20 @@ const HOST = {
       "use factory";
       $runtimeOnly();
       if (!__mixed) return $unsupported("the host API Buffer.from");
-      if (source instanceof ArrayBuffer || (__open && isSharedBuffer(source)))
-        return bufferOver(source, rest[0], rest[1]);
+      if (__open ? isAnyBuffer(source) : source instanceof ArrayBuffer) return bufferOver(source, rest[0], rest[1]);
       source = localBytes(source);
       if (isEmptied(source)) throw new RangeError("Buffer is detached");
       if ($is(source, "typed") && isBytes(source)) return resized(source, source.length);
       if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
-      if (typeof primitiveIn(source) === "string") source = primitiveIn(source);
+      if (typeof primitiveIn(source) === "string") {
+        if (__open && ($prototypeOf(source) !== String.prototype || $hasOwn(source, "valueOf")))
+          return forward(Buffer.from, Buffer, source, ...rest);
+        source = primitiveIn(source);
+      }
       if (typeof source === "string") return bufferOfText(source, rest[0]);
       if (!$is(source, "object")) return refuse("Buffer", "from", source);
+      if (__open && !$is(source, "typed") && (!$is(source, "array") || source.valueOf !== Object.prototype.valueOf))
+        return bufferOfOther(source, rest[0], rest[1]);
       const items = !$is(source, "indexed") && source.type === "Buffer" ? source.data : source;
       let length;
       if ($is(items, "array")) length = __open ? lengthOfList(items) : items.length;
@@ -954,6 +973,7 @@ const HOST = {
   },
   "Buffer.prototype": {
     toString: function toString(encoding, start, end) {
+      if (__open && !$is(this, "host") && !isBytes(this)) return textOnly(onBytes(toString, this));
       if (!$is(this, "typed"))
         return $is(this, "host") ? textOnly(forward(toString, this, encoding, start, end)) : badReceiver(undefined);
       const length = this.length;
@@ -973,7 +993,10 @@ const HOST = {
     slice: bufferView(),
     subarray: bufferView(),
     toJSON() {
-      return { type: "Buffer", data: [...this] };
+      return {
+        type: "Buffer",
+        data: __open && !($is(this, "typed") && this instanceof Uint8Array) ? Array.from(this) : [...this],
+      };
     },
   },
   performance: { now: () => $c_sys_clock(1) },

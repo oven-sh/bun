@@ -123,14 +123,9 @@ function enforcedSize(x) {
 function bytesIn(x) {
   if (typeof x !== "object" || x === null) return;
   if ($sys.areUsualBytes(x) && x.length) return x;
-  if (ArrayBuffer.isView(x)) {
-    const isOwn = x instanceof Uint8Array && !$prelude.isHost(x);
-    return isOwn || x.buffer.byteLength ? $steadyBytes(x) : new Uint8Array(0);
-  }
-  if (x instanceof ArrayBuffer && !x.byteLength) return new Uint8Array(0);
-  if ($prelude.isHost(x)) return $readableBytes(x);
-  if (x instanceof ArrayBuffer) return new Uint8Array(x);
-  if (require("node:util/types").isSharedArrayBuffer(x)) return copyOf(new Uint8Array(x));
+  if (!$prelude.isHost(x)) return $prelude.isSharedBuffer(x) ? copyOf(new Uint8Array(x)) : $steadyBytes(x);
+  if (ArrayBuffer.isView(x)) return x.buffer.byteLength ? $steadyBytes(x) : new Uint8Array(0);
+  return x instanceof ArrayBuffer && !x.byteLength ? new Uint8Array(0) : $readableBytes(x);
 }
 /** The same, or else the engine's own if only that has room for them. No native can read those. */
 const anyBytesIn = x => bytesIn(x) ?? $hugeBytes(x);
@@ -233,6 +228,7 @@ class ByteBuffer {
 
 /** A view of an ArrayBuffer or of another view. Otherwise undefined. */
 function viewOf(x) {
+  if (!$prelude.isHost(x)) return $readableBytes(x);
   if (x instanceof Uint8Array) return x;
   if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
   if (x instanceof ArrayBuffer) return new Uint8Array(x.byteLength && x);

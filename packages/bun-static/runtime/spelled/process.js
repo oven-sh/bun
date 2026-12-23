@@ -33,16 +33,16 @@ for (const key of ["isMaster", "isPrimary", "isWorker"])
     },
   });
 let [hasGivenWorker, givenWorker] = [false];
-if (__mixed)
-  Object.defineProperty(HOST["node:cluster"], "worker", {
-    get() {
-      return !hasGivenWorker && mayBeWorker() ? hostOnly(engine("get", this, "worker")) : givenWorker;
-    },
-    set(worker) {
-      [hasGivenWorker, givenWorker] = [true, worker];
-    },
-    configurable: true,
-  });
+Object.defineProperty((HOST["node:cluster"] ??= {}), "worker", {
+  get() {
+    if (hasGivenWorker || !mayBeWorker()) return givenWorker;
+    return __mixed ? hostOnly(engine("get", this, "worker")) : $c_sys_trap("being a worker of node:cluster");
+  },
+  set(worker) {
+    [hasGivenWorker, givenWorker] = [true, worker];
+  },
+  configurable: true,
+});
 
 // Bundles call it whether or not they use the result.
 if (__mixed)

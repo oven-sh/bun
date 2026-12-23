@@ -20,7 +20,8 @@ function checkedBytes(name, view, from, count, isForLater) {
   if (!isView && !require("node:util/types").isAnyArrayBuffer(view))
     throw refusal(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be a TypedArray or DataView`);
   let bytes = view;
-  if (!(view instanceof Uint8Array) || $prelude.isHost(view)) {
+  if (!$prelude.isHost(view)) bytes = $readableBytes(view);
+  else {
     const buffer = isView ? view.buffer : view;
     if (isForLater && buffer.resizable) throw resizableError(name);
     if (!buffer.byteLength) bytes = NOTHING;

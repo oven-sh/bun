@@ -143,11 +143,21 @@ provideClass(
         throw new RangeError("Out of memory");
       const isBuffer = $is(input, "host")
         ? engine("isAnyArrayBuffer", input)
-        : !ArrayBuffer.isView(input) && (input instanceof ArrayBuffer || isSharedBuffer(input));
+        : __open
+          ? isAnyBuffer(input)
+          : !ArrayBuffer.isView(input) && (input instanceof ArrayBuffer || isSharedBuffer(input));
       if (!isBuffer && $is(input, "object") && ($is(input, "host") || !ArrayBuffer.isView(input)))
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [
-        unshared(bytesOf(!isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : "")),
+        unshared(
+          bytesOf(
+            !isBuffer
+              ? (input ?? "")
+              : (__open && !$is(input, "host") ? input.$$bytes.length : input.byteLength !== 0)
+                ? new Uint8Array(input)
+                : "",
+          ),
+        ),
         state,
       ];
       if (state.encoding === "latin1") return fromWindows1252(bytes);

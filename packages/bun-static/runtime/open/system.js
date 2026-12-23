@@ -165,7 +165,7 @@ function syncExports() {
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
-/** The engine's version of a module gets what the program stores in these members. It is no twin otherwise. */
+/** The engine's version of a module, or of a prototype in one, gets what the program stores in these members. It is no twin otherwise. */
 function mirror(o, module, keys) {
   [o.$$twinIn, o.$$mirrored] = [module, $create(null)];
   for (const key of keys) o.$$mirrored[key] = o[key];
@@ -999,7 +999,7 @@ function releaseUnused(isForced) {
 /** Whether it is a Uint8Array whose `length` is not up to a property or a subclass. */
 const tellsItsLength = x =>
   $is(x, "typed") &&
-  x.$$size === 1 &&
+  isBytes(x) &&
   ($prototypeOf(x) === Buffer.prototype || $prototypeOf(x) === Uint8Array.prototype) &&
   $c_dyn_flags(x, "length") < 0;
 

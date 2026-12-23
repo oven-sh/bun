@@ -8,7 +8,7 @@ function changed(result, text) {
 function stringWidth(input, options) {
   const text = input === undefined ? "" : `${input}`;
   if (!text || !$isObject(options)) return text ? $sys.textWidth(text) : 0;
-  const { countAnsiEscapeCodes, ambiguousIsNarrow, perCodePoint } = options;
+  const { countAnsiEscapeCodes, ambiguousIsNarrow, perCodePoint } = $optionsIn(options);
   return $sys.textWidth(
     text,
     !!countAnsiEscapeCodes,

@@ -88,6 +88,7 @@ function readableOf(source) {
 
 function bytesOf(data) {
   if (typeof data === "string") return Buffer.from(data);
+  if (!$prelude.isHost(data)) return $readableBytes(data);
   const view =
     data instanceof Uint8Array
       ? data

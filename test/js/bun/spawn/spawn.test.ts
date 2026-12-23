@@ -9,6 +9,7 @@ import {
   isAndroid,
   isDebug,
   isLinux,
+  isMacOS,
   isPosix,
   isRoot,
   isWindows,
@@ -30,6 +31,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
   writeSync,
@@ -1999,6 +2001,214 @@ describe("argv0", () => {
     const output = await proc.stdout.text();
     expect(output.trim()).toBe(bunExe());
     await proc.exited;
+  });
+});
+
+describe("a slice of a file as stdin of the shell, or in another directory", () => {
+  const cat = isWindows ? [bunExe(), "-e", "process.stdin.pipe(process.stdout)"] : ["cat"];
+  const content = "HEADER|payload|TRAILER";
+  const slices: [string, (file: Bun.BunFile) => Blob, string][] = [
+    ["slice(7, 14)", file => file.slice(7, 14), "payload"],
+    ["slice(0, 6)", file => file.slice(0, 6), "HEADER"],
+    ["slice(15)", file => file.slice(15), "TRAILER"],
+    ["slice(-7)", file => file.slice(-7), "TRAILER"],
+    ["slice(1000)", file => file.slice(1000), ""],
+  ];
+
+  describe.each(slices)("%s", (_, slice, expected) => {
+    it.concurrent.each(["path", "descriptor"])("of a %s", async kind => {
+      using dir = tempDir("spawn-stdin-slice", { "src.txt": content });
+      const src = path.join(String(dir), "src.txt");
+      const fd = openSync(src, "r");
+      try {
+        const part = () => slice(Bun.file(kind === "path" ? src : (fd as any)));
+        for (const stdin of [part(), new Response(part())]) {
+          expect(await Bun.$`${cat} < ${stdin}`.env(bunEnv).text()).toBe(expected);
+        }
+      } finally {
+        closeSync(fd);
+      }
+    });
+  });
+
+  it.concurrent.each(["0", "1"])("in the shell is read from its directory (builtins: %s)", async builtins => {
+    using dir = tempDir("spawn-stdin-slice-shell", { "src.txt": "the wrong file", sub: { "src.txt": content } });
+    const script = `
+      const slice = Bun.file("src.txt").slice(7, 14);
+      const missing = Bun.file("missing.txt").slice(7, 14);
+      const inDir = await Bun.$\`cat < \${slice}\`.cwd("sub").text();
+      const afterCd = await Bun.$\`cd sub && cat < \${slice}\`.text();
+      const { exitCode, stderr } = await Bun.$\`cat < \${missing}\`.nothrow().quiet();
+      console.log(JSON.stringify({ inDir, afterCd, exitCode, stderr: stderr.toString().trim() }));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: builtins },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual({
+      inDir: "payload",
+      afterCd: "payload",
+      exitCode: 1,
+      stderr: expect.stringMatching(/^bun: .*missing\.txt$/),
+    });
+    expect(await proc.exited).toBe(0);
+  });
+
+  // The child opens an unsliced file after it has changed its directory, except on Windows, and on macOS without a uid.
+  it.concurrent("is read from the same directory as the whole file", async () => {
+    using dir = tempDir("spawn-stdin-slice-cwd", {
+      "src.txt": "in the parent's",
+      sub: { "src.txt": "in the child's" },
+      other: { "src.txt": "beside the link's target", target: {} },
+    });
+    symlinkSync(path.join(String(dir), "other", "target"), path.join(String(dir), "link"), "junction");
+    const script = `
+      const file = Bun.file("src.txt");
+      const cmd = ${JSON.stringify(cat)};
+      const results = [];
+      const uid = process.getuid?.();
+      for (const options of [{ cwd: "sub" }, { cwd: "link/.." }, ...(uid === undefined ? [] : [{ cwd: "sub", uid }])]) {
+        for (const stdin of [file, file.slice(0, 1000)]) {
+          results.push(await Bun.spawn({ cmd, ...options, stdin }).stdout.text());
+          results.push(Bun.spawnSync({ cmd, ...options, stdin }).stdout.toString());
+        }
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const opensFirst = isMacOS || isWindows;
+    const expected = [
+      opensFirst ? "in the parent's" : "in the child's",
+      opensFirst ? "in the parent's" : "beside the link's target",
+      ...(isWindows ? [] : ["in the child's"]),
+    ];
+    expect(JSON.parse(await proc.stdout.text())).toEqual(expected.flatMap(text => [text, text, text, text]));
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.concurrent("a stream of a file that has grown is the whole file of the same directory", async () => {
+    using dir = tempDir("spawn-stdin-grown-stream", { "src.txt": "parent", sub: { "src.txt": "child" } });
+    const script = `
+      const fs = require("fs");
+      const cmd = ${JSON.stringify(cat)};
+      const results = [];
+      for (const spawn of [
+        async stdin => await Bun.spawn({ cmd, cwd: "sub", stdin }).stdout.text(),
+        async stdin => Bun.spawnSync({ cmd, cwd: "sub", stdin }).stdout.toString(),
+      ]) {
+        const file = Bun.file("src.txt");
+        file.size;
+        const stream = file.stream();
+        fs.appendFileSync("src.txt", "+");
+        results.push(await spawn(stream));
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual(
+      isMacOS || isWindows ? ["parent+", "parent++"] : ["child", "child"],
+    );
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.concurrent("counts from the end of the file in the shell's directory", async () => {
+    using dir = tempDir("spawn-stdin-slice-end", { sub: { "only-in-sub.txt": content } });
+    const script = `
+      const file = Bun.file("only-in-sub.txt");
+      const results = [];
+      for (const slice of [file.slice(-7), file.slice(-7, -2), file.slice(0, -2), file.slice(2).slice(-3), file.slice(7)]) {
+        results.push(await Bun.$\`cat < \${slice}\`.cwd("sub").text());
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual([
+      content.slice(-7),
+      content.slice(-7, -2),
+      content.slice(0, -2),
+      content.slice(-3),
+      content.slice(7),
+    ]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.concurrent("counts from the end of a file that was missing", async () => {
+    using dir = tempDir("spawn-stdin-slice-late", {});
+    const file = path.join(String(dir), "late.txt");
+    const stdin = Bun.file(file).slice(-7);
+    writeFileSync(file, content);
+    await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe" });
+    expect([
+      await proc.stdout.text(),
+      spawnSync({ cmd: cat, env: bunEnv, stdin }).stdout.toString(),
+      await Bun.$`cat < ${stdin}`.text(),
+    ]).toEqual(["TRAILER", "TRAILER", "TRAILER"]);
+  });
+
+  it.concurrent("works in a command substitution", async () => {
+    using dir = tempDir("spawn-stdin-slice-substitution", { "src.txt": content });
+    const slice = Bun.file(path.join(String(dir), "src.txt")).slice(7, 14);
+    expect(await Bun.$`echo $(cat < ${slice})`.text()).toBe("payload\n");
+    expect(await Bun.$`echo "$(cat < ${slice} )" x`.text()).toBe("payload x\n");
+    expect(await Bun.$`echo $(cat < ${new Response("other")} | cat; echo y)`.text()).toBe("othery\n");
+  });
+
+  // The size of a file in /proc is 0.
+  it.concurrent.skipIf(!isLinux)("is sent when the file does not tell its size", async () => {
+    const stdin = Bun.file("/proc/self/status").slice(0, 5);
+    await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe" });
+    expect([
+      await proc.stdout.text(),
+      spawnSync({ cmd: cat, env: bunEnv, stdin }).stdout.toString(),
+      await Bun.$`cat < ${stdin}`.text(),
+    ]).toEqual(["Name:", "Name:", "Name:"]);
+  });
+
+  it.skipIf(isWindows || isRoot)("throws if the file can't be read", () => {
+    using dir = tempDir("spawn-stdin-slice-unreadable", { "src.txt": content });
+    const file = path.join(String(dir), "src.txt");
+    chmodSync(file, 0);
+    const stdin = Bun.file(file).slice(1, 3);
+    expect(() => spawnSync({ cmd: cat, env: bunEnv, stdin })).toThrow(expect.objectContaining({ code: "EACCES" }));
+  });
+
+  it.concurrent("fails the command of the shell for a folder", async () => {
+    using dir = tempDir("spawn-stdin-slice-folder", {});
+    const { exitCode, stdout, stderr } = await Bun.$`${cat} < ${Bun.file(String(dir)).slice(1, 3)}`
+      .env(bunEnv)
+      .nothrow()
+      .quiet();
+    expect(stderr.toString()).toBe(`bun: Is a directory: ${dir}`);
+    expect([exitCode, stdout.toString()]).toEqual([1, ""]);
+  });
+
+  it.concurrent("is sent whole when it does not fit in a pipe", async () => {
+    const bytes = Buffer.alloc(1_000_000, "0123456789abcdef");
+    using dir = tempDir("spawn-stdin-slice-large", { "src.bin": bytes });
+    const part = Bun.file(path.join(String(dir), "src.bin")).slice(10, 900_005);
+    const { stdout } = await Bun.$`${cat} < ${part}`.env(bunEnv).quiet();
+    expect(stdout.equals(bytes.subarray(10, 900_005))).toBe(true);
   });
 });
 

@@ -61,6 +61,9 @@ function isTarget(n: Node) {
   if (p.value === n) return p.parent.type === "ObjectPattern";
   return p.operator === "delete" || /^(UpdateExpression|ArrayPattern|RestElement)$/.test(p.type);
 }
+/** `(0, a.f)()` calls `a.f` too. */
+const calleeOf = ({ callee }: Node): Node =>
+  callee.type === "SequenceExpression" ? callee.expressions.at(-1) : callee;
 const isStatement = ({ parent: p }: Node): boolean =>
   p.type === "ExpressionStatement" || (/^(Await|Chain|Logical|Conditional|Sequence)/.test(p.type) && isStatement(p));
 /** Of a member expression, a property or a method. */
@@ -210,7 +213,7 @@ export function storesOf(
       return hold(call, fn, key === "entries" ? ".*.*" : ".*", path + ".*", out);
     if (key === "then") bind(first, path, out);
     if (!BUILT_IN.has(key)) followResult(call, fn, path + "." + key, out);
-    const hidden: Node | undefined = call.callee.property.private?.functions.method?.v?.value;
+    const hidden: Node | undefined = calleeOf(call).property.private?.functions.method?.v?.value;
     if (hidden) for (const effect of effectsOnThis(hidden.fn)) out(path + effect);
     // A record has no methods to be found by, and does not leave its part.
     for (const method of methods.get(key)?.slice(0, MAX_PATHS) ?? [])
@@ -219,7 +222,7 @@ export function storesOf(
     if (isStatement(call) && !WALKS.includes(key) && !callerOf(fn)) out(path + "?");
   }
   function pass(call: Node, n: Node, fn: Fn, path: string, out: Out): unknown {
-    const { callee } = call;
+    const callee = calleeOf(call);
     const [{ object }, key, at] = [callee, keyOf(callee), call.arguments.slice(0, MAX_PATHS).indexOf(n)];
     if (/^(Object|Reflect)$/.test(object?.name)) {
       if (!at && key === "freeze") return follow(call, fn, path, out);
@@ -268,6 +271,8 @@ export function storesOf(
         if (p.object !== n) return;
         if (isTarget(p)) return out(path);
         if (p.parent.callee === p) return callMethod(p.parent, fn, keyOf(p), path, out);
+        if (p.parent.parent?.callee && calleeOf(p.parent.parent) === p)
+          callMethod(p.parent.parent, fn, keyOf(p), path, out);
         return follow(p, fn, bounded(path + "." + keyOf(p)), out);
       case "CallExpression":
       case "NewExpression":

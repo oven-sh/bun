@@ -4,6 +4,7 @@
 //! [`Host::process`] calls the processor's two functions, and its caller lints the blocks in between. Messages are
 //! passed as ESLint's JSON: [`write_messages`], [`read_messages`].
 
+use super::PluginError;
 use super::engine::Vm;
 use super::host::{Host, number};
 use super::wire::{self, result};
@@ -11,7 +12,7 @@ use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::linter::{
     Data, Extras, LintMessage, NotNumbers, ParseFailure, RuleId, Suggestion, Suppression,
-    SuppressionKind, Utf16Offsets, write_json,
+    SuppressionKind, Thrown, Utf16Offsets, write_json,
 };
 use crate::options::Json;
 use crate::span::Span;
@@ -32,9 +33,6 @@ mod call {
 
 /// A first byte of a call's result, numbered after those in [`wire::result`].
 const NEEDS_PROCESSOR: u8 = b'3';
-
-const PLUGIN_PROTOCOL_ERROR: &[u8] =
-    b"Internal error while running JavaScript plugins. This is a bug in Bun.";
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -227,6 +225,12 @@ pub fn write_messages(
     out.push(b']');
 }
 
+impl From<PluginError> for Box<Thrown> {
+    fn from(error: PluginError) -> Box<Thrown> {
+        Box::new(Thrown::Plugin(error))
+    }
+}
+
 impl Host<'_> {
     /// ESLint's `_verifyWithFlatConfigArrayAndProcessor` for the file at `path`. `lint` gets whether the processor has
     /// `supportsAutofix` and the blocks. It returns JSON with what [`write_messages`] writes for each block, or the
@@ -236,9 +240,9 @@ impl Host<'_> {
         processor: &Processor,
         path: &[u8],
         text: &[u8],
-        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Vec<u8>> + Send),
-    ) -> Result<Json, Vec<u8>> {
-        let mut outcome = Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Box<Thrown>> + Send),
+    ) -> Result<Json, Box<Thrown>> {
+        let mut outcome = Err(PluginError::Protocol.into());
         // Both calls have to go to the same realm, because a processor remembers a file's blocks.
         self.engine.with_vm(text.len(), &mut |vm| {
             outcome = self.process_in(vm, processor, path, text, lint);
@@ -255,7 +259,7 @@ impl Host<'_> {
         processor: &Processor,
         path: &[u8],
         rest: &[u8],
-    ) -> Result<Json, Vec<u8>> {
+    ) -> Result<Json, PluginError> {
         let mut message = Vec::with_capacity(8 + path.len() + rest.len());
         wire::words(&mut message, &[processor.id, path.len() as u32]);
         message.extend_from_slice(path);
@@ -267,20 +271,20 @@ impl Host<'_> {
             let returned = vm.call(kind, &message, &mut serve)?;
             match returned.split_first() {
                 Some((&result::DONE, json)) => {
-                    return crate::json::parse(json).ok_or_else(|| PLUGIN_PROTOCOL_ERROR.to_vec());
+                    return crate::json::parse(json).ok_or(PluginError::Protocol);
                 }
-                Some((&result::FAILED, why)) => return Err(why.to_vec()),
+                Some((&result::FAILED, why)) => return Err(PluginError::Thrown(why.to_vec())),
                 Some((&NEEDS_PROCESSOR, _)) => {}
                 _ => break,
             }
             let loaded = vm.call(call::LOAD_PROCESSOR, &processor.json, &mut serve)?;
             match loaded.split_first() {
                 Some((&result::DONE, _)) => {}
-                Some((&result::FAILED, why)) => return Err(why.to_vec()),
+                Some((&result::FAILED, why)) => return Err(PluginError::Thrown(why.to_vec())),
                 _ => break,
             }
         }
-        Err(PLUGIN_PROTOCOL_ERROR.to_vec())
+        Err(PluginError::Protocol)
     }
 
     fn process_in(
@@ -289,21 +293,21 @@ impl Host<'_> {
         processor: &Processor,
         path: &[u8],
         text: &[u8],
-        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Vec<u8>> + Send),
-    ) -> Result<Json, Vec<u8>> {
+        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Box<Thrown>> + Send),
+    ) -> Result<Json, Box<Thrown>> {
         let returned = self.call_processor(vm, call::PREPROCESS, processor, path, text)?;
         let Some(mut parts) = returned.into_array() else {
-            return Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+            return Err(PluginError::Protocol.into());
         };
         let (Some(found), Some(supports_autofix)) = (parts.pop(), parts.pop()) else {
-            return Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+            return Err(PluginError::Protocol.into());
         };
         // The processor threw, so that error is the file's only message.
         let Some(supports_autofix) = supports_autofix.as_bool() else {
             return Ok(Json::Array(vec![found]));
         };
         let Some(found) = found.into_array() else {
-            return Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+            return Err(PluginError::Protocol.into());
         };
         let mut blocks = Vec::with_capacity(found.len());
         for mut block in found {
@@ -314,12 +318,12 @@ impl Host<'_> {
                         path: std::mem::take(path),
                         text: std::mem::take(text),
                     },
-                    _ => return Err(PLUGIN_PROTOCOL_ERROR.to_vec()),
+                    _ => return Err(PluginError::Protocol.into()),
                 },
-                _ => return Err(PLUGIN_PROTOCOL_ERROR.to_vec()),
+                _ => return Err(PluginError::Protocol.into()),
             });
         }
         let lists = lint(supports_autofix, blocks)?;
-        self.call_processor(vm, call::POSTPROCESS, processor, path, &lists)
+        Ok(self.call_processor(vm, call::POSTPROCESS, processor, path, &lists)?)
     }
 }

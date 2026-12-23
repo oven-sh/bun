@@ -107,8 +107,8 @@ impl Rule for JsxHandlerNames {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        UpstreamOptions::new(options.object(0)).map(|_| ()).map_err(|error| error.to_string().into_bytes())
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        UpstreamOptions::new(options.object(0)).map(|_| ()).map_err(OptionsError::from)
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<TextSearchCache> {

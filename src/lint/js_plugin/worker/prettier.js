@@ -7,6 +7,7 @@ const FORMAT_WITH_PRETTIER = 30;
 
 // `error.message` of what `prettier.format` has thrown.
 const MESSAGE_OF_PRETTIER = "7";
+const CONFIG_ERROR_OF_PRETTIER = "9";
 
 // By the directory that it is looked for from: the package, or `null` if it is not installed.
 const prettierPackages = new Map();
@@ -56,6 +57,10 @@ async function formatWithPrettier() {
 
 // What `handle` does with the kinds of calls from `FORMAT_WITH_PRETTIER` on.
 function handleForPrettier() {
-  // As `handleError` of Prettier's command line shows it.
-  return formatWithPrettier().catch(error => FAILED + messageOf(error, it => (it?.loc ? it : (it?.stack ?? it))));
+  return formatWithPrettier().catch(error => {
+    // As `handleError` of Prettier's command line shows it.
+    const thrown = messageOf(error, it => (it?.loc ? it : (it?.stack ?? it)));
+    if (messageOf(error, it => it?.name) !== "ConfigError") return FAILED + thrown;
+    return CONFIG_ERROR_OF_PRETTIER + JSON.stringify([messageOf(error), thrown]);
+  });
 }

@@ -15,14 +15,15 @@ pub enum EntryPart {
 }
 
 /// Returned by [`mistake_in_options`](super::mistake_in_options).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct OptionMistake {
     /// Path from the options array (without the severity) to the invalid value. The value may not exist.
     pub path: Vec<Step>,
     /// Whether the last key in `path` or its value is the problem.
     pub part: EntryPart,
-    /// The error, plus a second line with the expected values if they're known.
-    pub message: Vec<u8>,
+    /// The rule name as the user wrote it.
+    rule: Vec<u8>,
+    errors: Vec<SchemaError>,
 }
 
 fn printed(value: &Json) -> Vec<u8> {
@@ -96,6 +97,7 @@ fn expected_by(why: &Why, into: &mut Vec<Vec<u8>>) {
     };
     let all: Vec<Vec<u8>> = match why {
         Why::Allowed(values) => values.iter().map(printed).collect(),
+        Why::Constant(value) => vec![printed(value)],
         Why::Type(names) => (names.iter())
             .map(|name| match &name[..] {
                 b"string" => b"a string".to_vec(),
@@ -110,8 +112,10 @@ fn expected_by(why: &Why, into: &mut Vec<Vec<u8>>) {
         Why::Most(most, of) => vec![limit("at most", *most, *of)],
         Why::Least(least, of) => vec![limit("at least", *least, *of)],
         Why::Pattern(pattern) => vec![[b"a string that matches /", &pattern[..], b"/"].concat()],
-        Why::Duplicates => vec![b"no item twice".to_vec()],
-        Why::Missing(_) | Why::Unknown(..) | Why::Composite => Vec::new(),
+        Why::Duplicates(..) => vec![b"no item twice".to_vec()],
+        Why::Missing(_) | Why::MissingWithoutSchema(_) | Why::Unknown(..) | Why::Composite(_) => {
+            Vec::new()
+        }
     };
     for it in all {
         if !into.contains(&it) {
@@ -120,72 +124,86 @@ fn expected_by(why: &Why, into: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// Picks the most useful of `errors` and describes it. `rule` is the rule name as the user wrote it.
-pub(super) fn explain(rule: &[u8], errors: &[SchemaError]) -> OptionMistake {
-    let mut specific = errors.iter().filter(|it| !matches!(it.why, Why::Composite));
-    let Some(first) = specific.next() else {
-        return OptionMistake {
-            path: Vec::new(),
-            part: EntryPart::Value,
-            message: [b"Invalid options for ", rule].concat(),
-        };
-    };
-    let best = specific.fold(first, |best, it| {
-        match compare(&error_location(it).0, &error_location(best).0) {
+fn most_useful(errors: &[SchemaError]) -> Option<&SchemaError> {
+    let specific = errors
+        .iter()
+        .filter(|it| !matches!(it.why, Why::Composite(_)));
+    specific.reduce(
+        |best, it| match compare(&error_location(it).0, &error_location(best).0) {
             Ordering::Greater => it,
             Ordering::Less | Ordering::Equal => best,
-        }
-    });
-    let (path, part) = error_location(best);
-    let key = path.iter().rev().find_map(|it| match it {
-        Step::Key(key) => Some(string(key)),
-        Step::Index(_) => None,
-    });
-    let mut expected = Vec::new();
-    for error in errors.iter().filter(|it| error_location(it).0 == path) {
-        expected_by(&error.why, &mut expected);
-    }
-    let expected = match expected.is_empty() {
-        true => Vec::new(),
-        false => [b"\n  Expected ", &one_of(&expected)[..]].concat(),
-    };
-    let message = match (&best.why, &key) {
-        (Why::Unknown(name, known), _) => {
-            let most = name.len().max(3) / 3;
-            let distance = |it: &&Vec<u8>| strings::edit_distance(name.iter().copied(), &it[..]);
-            let close = known.iter().min_by_key(distance);
-            let names: Vec<Vec<u8>> = known.iter().map(|it| string(it)).collect();
-            let hint = match close.filter(|it| distance(it) <= most) {
-                Some(close) => [b"\n  Did you mean ", &string(close)[..], b"?"].concat(),
-                None if names.is_empty() => Vec::new(),
-                None => [b"\n  Expected ", &one_of(&names)[..]].concat(),
-            };
-            [b"Unknown option ", &string(name)[..], b" for ", rule, &hint].concat()
-        }
-        (Why::Missing(name), _) => [rule, b" needs the option ", &string(name)].concat(),
-        (Why::Most(most, Of::Items), None) if *most == 0.0 => [rule, b" takes no options"].concat(),
-        (Why::Most(most, Of::Items), None) => {
-            [rule, b" takes at most ", &counted(*most, "option")].concat()
-        }
-        (Why::Least(least, Of::Items), None) if path.is_empty() => {
-            [rule, b" needs at least ", &counted(*least, "option")].concat()
-        }
-        (Why::Most(_, Of::Items), Some(key)) => {
-            [b"Too many items in ", &key[..], b" for ", rule, &expected].concat()
-        }
-        (_, None) => {
-            let value = printed(&best.data);
-            [&value[..], b" is not a valid option for ", rule, &expected].concat()
-        }
-        (_, Some(key)) => {
-            let value = printed(&best.data);
-            let parts: [&[u8]; 6] = [&value, b" is not valid for ", key, b" of ", rule, &expected];
-            parts.concat()
-        }
-    };
+        },
+    )
+}
+
+pub(super) fn explain(rule: &[u8], errors: Vec<SchemaError>) -> OptionMistake {
+    let (path, part) = most_useful(&errors).map_or((Vec::new(), EntryPart::Value), error_location);
     OptionMistake {
         path,
         part,
-        message,
+        rule: rule.to_vec(),
+        errors,
+    }
+}
+
+impl OptionMistake {
+    /// The error, plus a second line with the expected values if they're known.
+    pub fn message(&self) -> Vec<u8> {
+        let (path, rule, errors) = (&self.path, &self.rule[..], &self.errors);
+        let Some(best) = most_useful(errors) else {
+            return [b"Invalid options for ", rule].concat();
+        };
+        let key = path.iter().rev().find_map(|it| match it {
+            Step::Key(key) => Some(string(key)),
+            Step::Index(_) => None,
+        });
+        let mut expected = Vec::new();
+        for error in errors.iter().filter(|it| error_location(it).0 == *path) {
+            expected_by(&error.why, &mut expected);
+        }
+        let expected = match expected.is_empty() {
+            true => Vec::new(),
+            false => [b"\n  Expected ", &one_of(&expected)[..]].concat(),
+        };
+        match (&best.why, &key) {
+            (Why::Unknown(name, known), _) => {
+                let most = name.len().max(3) / 3;
+                let distance =
+                    |it: &&Vec<u8>| strings::edit_distance(name.iter().copied(), &it[..]);
+                let close = known.iter().min_by_key(distance);
+                let names: Vec<Vec<u8>> = known.iter().map(|it| string(it)).collect();
+                let hint = match close.filter(|it| distance(it) <= most) {
+                    Some(close) => [b"\n  Did you mean ", &string(close)[..], b"?"].concat(),
+                    None if names.is_empty() => Vec::new(),
+                    None => [b"\n  Expected ", &one_of(&names)[..]].concat(),
+                };
+                [b"Unknown option ", &string(name)[..], b" for ", rule, &hint].concat()
+            }
+            (Why::Missing(name) | Why::MissingWithoutSchema(name), _) => {
+                [rule, b" needs the option ", &string(name)].concat()
+            }
+            (Why::Most(most, Of::Items), None) if *most == 0.0 => {
+                [rule, b" takes no options"].concat()
+            }
+            (Why::Most(most, Of::Items), None) => {
+                [rule, b" takes at most ", &counted(*most, "option")].concat()
+            }
+            (Why::Least(least, Of::Items), None) if path.is_empty() => {
+                [rule, b" needs at least ", &counted(*least, "option")].concat()
+            }
+            (Why::Most(_, Of::Items), Some(key)) => {
+                [b"Too many items in ", &key[..], b" for ", rule, &expected].concat()
+            }
+            (_, None) => {
+                let value = printed(&best.data);
+                [&value[..], b" is not a valid option for ", rule, &expected].concat()
+            }
+            (_, Some(key)) => {
+                let value = printed(&best.data);
+                let parts: [&[u8]; 6] =
+                    [&value, b" is not valid for ", key, b" of ", rule, &expected];
+                parts.concat()
+            }
+        }
     }
 }

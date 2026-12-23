@@ -315,9 +315,8 @@ fn facts(
     line
 }
 
-/// Looks up a rule by any of its names, with or without the plugin prefix. `Err` has the message to print if no rule
-/// matches, or more than one.
-fn find(registry: &Registry, name: &[u8]) -> Result<&'static Meta, Vec<u8>> {
+/// Looks up a rule by any of its names, with or without the plugin prefix. `Err` if no rule matches, or more than one.
+fn find(registry: &Registry, name: &[u8]) -> Result<&'static Meta, native::Problem> {
     // A rule for another language can only be looked up by its ESLint name.
     let language_rule = |id: &[u8]| registry.find(id).filter(|it| !it.meta.languages.is_empty());
     let by_name = |id: &[u8]| registry.find_by_any_name(id).or_else(|| language_rule(id));
@@ -331,29 +330,22 @@ fn find(registry: &Registry, name: &[u8]) -> Result<&'static Meta, Vec<u8>> {
     match &ids[..] {
         [id] => by_name(id).map(|it| it.meta),
         [] => None,
-        ids => {
-            let count = ids.len().to_string();
-            return Err([
-                count.as_bytes(),
-                b" rules are called \"",
-                name,
-                b"\"\n  Choose one: ",
-                &ids.join(&b", "[..]),
-            ]
-            .concat());
+        _ => {
+            let name = name.to_vec();
+            return Err(native::Problem::AmbiguousRule { name, ids });
         }
     }
     .ok_or_else(|| native::unknown_rule(registry, name, native::NameSource::Explain))
 }
 
-/// `--explain <rule>`. Returns the rendered docs page for `name`, or the error message to print.
+/// `--explain <rule>`. Returns the rendered docs page for `name`.
 #[optimize(size)]
 pub(crate) fn explain(
     registry: &Registry,
     name: &[u8],
     environment: &Environment,
     colors: Option<bool>,
-) -> Result<Vec<u8>, Vec<u8>> {
+) -> Result<Vec<u8>, native::Problem> {
     let meta = find(registry, name)?;
     let names = registry.names_of(meta);
     let namesakes: Vec<Vec<u8>> = (listed(registry).into_iter())

@@ -442,8 +442,8 @@ impl Parser<'_, '_> {
     // already derives `enum_map::Enum`, which conflicts). Monomorphising over
     fn read_for_tool(&mut self, json: &Expr) -> crate::Result<()> {
         if let Some(read) = self.tool.as_deref_mut() {
-            if let Err((loc, message)) = read(json) {
-                return self.add_error_format(loc, format_args!("{}", bstr::BStr::new(&message)));
+            if let Err((loc, error)) = read(json) {
+                return self.add_error_format(loc, format_args!("{error}"));
             }
         }
         Ok(())

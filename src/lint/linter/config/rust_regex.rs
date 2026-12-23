@@ -1083,7 +1083,7 @@ fn describe(pattern: &[u8], error: &Error) -> Vec<u8> {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) struct SyntaxError {
+pub struct SyntaxError {
     pattern: Box<[u8]>,
     error: Error,
 }

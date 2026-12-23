@@ -20,7 +20,7 @@ impl Rule for HeadingIncrement {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Self::new(options).title.map(|_| ())
     }
 }

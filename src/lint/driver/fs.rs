@@ -144,12 +144,27 @@ pub(crate) fn read(path: &[u8]) -> bun_sys::Result<Vec<u8>> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NamedPipes(Vec<(Vec<u8>, Vec<u8>)>);
 
+/// Why a named pipe can't be read, with its path as the user typed it.
+pub(crate) enum PipeError {
+    NoWriter(Vec<u8>),
+    Read(Vec<u8>, bun_sys::Error),
+}
+
+impl PipeError {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let (argument, why): (_, &[u8]) = match self {
+            PipeError::NoWriter(argument) => (argument, b"nothing is writing to this pipe"),
+            PipeError::Read(argument, error) => (argument, &describe(error)),
+        };
+        [b"cannot read ", &argument[..], b": ", why].concat()
+    }
+}
+
 impl NamedPipes {
     /// Reads and caches every path in `arguments` that is a pipe. The paths are as the user typed them, relative to
-    /// `cwd`. `Err` is the message to show the user. A pipe with no writer is an error. Treating it as empty would make
-    /// `--ignore-path` ignore nothing. Waiting for a writer would let a pipe in a checkout hang any CI job that passes
-    /// its path.
-    pub(crate) fn load(&mut self, cwd: &[u8], arguments: &[Vec<u8>]) -> Result<(), Vec<u8>> {
+    /// `cwd`. A pipe with no writer is an error. Treating it as empty would make `--ignore-path` ignore nothing.
+    /// Waiting for a writer would let a pipe in a checkout hang any CI job that passes its path.
+    pub(crate) fn load(&mut self, cwd: &[u8], arguments: &[Vec<u8>]) -> Result<(), PipeError> {
         for argument in arguments.iter().filter(|_| cfg!(unix)) {
             let path = paths::resolve(cwd, &paths::from_native(argument));
             if self.0.iter().any(|it| it.0 == path) {
@@ -165,15 +180,14 @@ impl NamedPipes {
             if !is_pipe {
                 continue;
             }
-            let cannot_read = |why: &[u8]| [b"cannot read ", &argument[..], b": ", why].concat();
             // A pipe whose writer has closed it polls as hung up, so `<(true)` is an empty file and not an error.
             let had_writer = || bun_core::is_readable(file.handle()) == bun_core::Pollable::Hup;
             match read_stream(&file) {
                 Ok(text) if text.is_empty() && !had_writer() => {
-                    return Err(cannot_read(b"nothing is writing to this pipe"));
+                    return Err(PipeError::NoWriter(argument.clone()));
                 }
                 Ok(text) => self.0.push((path, text)),
-                Err(error) => return Err(cannot_read(&describe(&error))),
+                Err(error) => return Err(PipeError::Read(argument.clone(), error)),
             }
         }
         Ok(())
@@ -381,13 +395,47 @@ fn write_at_start(file: &File, text: &[u8]) -> Result<(), (bun_sys::Error, usize
     Ok(())
 }
 
+/// Why a file wasn't written.
+#[derive(Clone, Debug)]
+pub(crate) enum WriteError {
+    Sys(bun_sys::Error),
+    /// The write failed partway, and so did restoring the old text.
+    Damaged(bun_sys::Error),
+    EscapesRepository,
+    ReplacedWhileOpened,
+    FixedCodeLost,
+}
+
+impl From<bun_sys::Error> for WriteError {
+    fn from(error: bun_sys::Error) -> WriteError {
+        WriteError::Sys(error)
+    }
+}
+
+impl WriteError {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        match self {
+            WriteError::Sys(error) => describe(error),
+            WriteError::Damaged(error) => [
+                &describe(error)[..],
+                b". The file may be damaged: its old text could not be put back",
+            ]
+            .concat(),
+            WriteError::EscapesRepository => {
+                b"it is a symlink to a file outside the repository".to_vec()
+            }
+            WriteError::ReplacedWhileOpened => b"it was replaced while it was opened".to_vec(),
+            WriteError::FixedCodeLost => b"the fixed code was lost. This is a bug in Bun.".to_vec(),
+        }
+    }
+}
+
 /// Overwrites the file at `real` with `text`. Truncates it to the new length only after all of `text` is written. If
 /// the write fails partway (disk full, quota, file size limit), restores the old text.
-fn overwrite(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
+fn overwrite(real: &[u8], text: &[u8]) -> Result<(), WriteError> {
     let flags = O::RDWR | O::CLOEXEC | O::NOFOLLOW;
     let (file, old) = File::openat(Fd::cwd(), real, flags, 0)
-        .and_then(|file| file.read_to_end().map(|old| (file, old)))
-        .map_err(|error| describe(&error))?;
+        .and_then(|file| file.read_to_end().map(|old| (file, old)))?;
     let truncate_to = |length: usize| bun_sys::ftruncate(file.handle(), length as i64);
     let (error, bytes_written) = match write_at_start(&file, text) {
         Ok(()) => match truncate_to(text.len()) {
@@ -404,17 +452,16 @@ fn overwrite(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
             true => truncate_to(old.len()),
             false => Ok(()),
         });
-    let mut why = describe(&error);
-    if restored.is_err() {
-        why.extend_from_slice(b". The file may be damaged: its old text could not be put back");
-    }
-    Err(why)
+    Err(match restored {
+        Ok(()) => WriteError::Sys(error),
+        Err(_) => WriteError::Damaged(error),
+    })
 }
 
 /// Replaces the text of the file at `real`, a native path with symlinks resolved. Renames a new file over it, so no
 /// reader sees partial text, if that preserves everything else about the file. Otherwise overwrites it in place, like
 /// ESLint and Prettier always do.
-fn write_through(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
+fn write_through(real: &[u8], text: &[u8]) -> Result<(), WriteError> {
     let is_replaced = || -> bun_sys::Result<bool> {
         // If you can't write a file, you shouldn't be able to replace it either.
         let file = File::openat(Fd::cwd(), real, O::RDWR | O::CLOEXEC | O::NOFOLLOW, 0)?;
@@ -428,10 +475,9 @@ fn write_through(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
         // Renaming over one hard link would detach it from the others.
         Ok(before.stat.st_nlink <= 1 && replace(real, text, &before)?)
     };
-    match is_replaced() {
-        Ok(true) => Ok(()),
-        Ok(false) => overwrite(real, text),
-        Err(error) => Err(describe(&error)),
+    match is_replaced()? {
+        true => Ok(()),
+        false => overwrite(real, text),
     }
 }
 
@@ -452,8 +498,6 @@ fn repository(cwd: &[u8]) -> Option<Vec<u8>> {
     let found = find_repository_root(&cwd).map(<[u8]>::to_vec);
     Some(found.unwrap_or(cwd))
 }
-
-const ESCAPES_REPOSITORY: &[u8] = b"it is a symlink to a file outside the repository";
 
 /// True if `path` is inside `cwd` but its symlinks lead outside the repository. `real` is the real path of `path`.
 fn escapes_repository(cwd: &[u8], path: &[u8], real: &[u8]) -> bool {
@@ -478,12 +522,10 @@ pub(crate) fn write_atomically(
     cwd: &[u8],
     path: &[u8],
     text: &[u8],
-) -> Result<(), Vec<u8>> {
+) -> Result<(), WriteError> {
     let resolve = || {
         let mut buffer = path_buffer_pool::get();
-        bun_sys::realpath(&to_syscall_path(path), &mut buffer)
-            .map(<[u8]>::to_vec)
-            .map_err(|error| describe(&error))
+        bun_sys::realpath(&to_syscall_path(path), &mut buffer).map(<[u8]>::to_vec)
     };
     let mut real = resolve();
     let escapes = |real: &Vec<u8>| escapes_repository(cwd, path, real);
@@ -495,7 +537,7 @@ pub(crate) fn write_atomically(
     }
     let real = real?;
     if escapes(&real) {
-        return Err(ESCAPES_REPOSITORY.to_vec());
+        return Err(WriteError::EscapesRepository);
     }
     if !already_written.0.lock().insert(real.clone()) {
         return Ok(());
@@ -541,7 +583,12 @@ fn identity_if_stream(found: &bun_sys::Stat) -> Option<Identity> {
 }
 
 /// Writes `text` to `stream`, which is what `path` resolved to. Doesn't create, replace or truncate anything.
-fn write_to_stream(cwd: &[u8], path: &[u8], stream: Identity, text: &[u8]) -> Result<(), Vec<u8>> {
+fn write_to_stream(
+    cwd: &[u8],
+    path: &[u8],
+    stream: Identity,
+    text: &[u8],
+) -> Result<(), WriteError> {
     // `/dev/stdout` has no real path when it's a pipe, but everything in a repository has one. So a path inside `cwd`
     // with no real path is rejected only if `cwd` is in a repository. `/dev/stdout` still works from `/` and `/dev`.
     let real = real_path(path);
@@ -553,41 +600,38 @@ fn write_to_stream(cwd: &[u8], path: &[u8], stream: Identity, text: &[u8]) -> Re
         }
     };
     if is_rejected {
-        return Err(ESCAPES_REPOSITORY.to_vec());
+        return Err(WriteError::EscapesRepository);
     }
     let (checked, last_link) = match &real {
         Some(real) => (&real[..], O::NOFOLLOW),
         None => (path, 0),
     };
-    let file = File::openat(Fd::cwd(), checked, O::WRONLY | O::CLOEXEC | last_link, 0)
-        .map_err(|error| describe(&error))?;
-    let opened = file.stat().map_err(|error| describe(&error))?;
+    let file = File::openat(Fd::cwd(), checked, O::WRONLY | O::CLOEXEC | last_link, 0)?;
+    let opened = file.stat()?;
     // Something else may be at that path by now. A regular file isn't truncated here, so it would keep the tail of its
     // old text. If `path` itself was opened, its symlinks may point elsewhere too, so the identity has to match.
     let is_as_checked = |opened: Identity| real.is_some() || opened == stream;
     match identity_if_stream(&opened).is_some_and(is_as_checked) {
-        true => file.write_all(text).map_err(|error| describe(&error)),
-        false => Err(b"it was replaced while it was opened".to_vec()),
+        true => Ok(file.write_all(text)?),
+        false => Err(WriteError::ReplacedWhileOpened),
     }
 }
 
 /// Writes a file that may not exist yet, and creates its parent directories. `Err` is the reason it wasn't written.
 /// Like [`write_atomically`], doesn't follow a symlink inside `cwd` out of the repository. A pipe or a device, such as
 /// `/dev/stdout`, is written to directly.
-pub(crate) fn write_new(cwd: &[u8], path: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
+pub(crate) fn write_new(cwd: &[u8], path: &[u8], text: &[u8]) -> Result<(), WriteError> {
     if cfg!(unix)
         && let Ok(found) = bun_sys::stat(&to_syscall_path(path))
         && let Some(stream) = identity_if_stream(&found)
     {
         return write_to_stream(cwd, path, stream, text);
     }
-    let real = real_path_of_new(path).map_err(|error| describe(&error))?;
+    let real = real_path_of_new(path)?;
     if escapes_repository(cwd, path, &real) {
-        return Err(ESCAPES_REPOSITORY.to_vec());
+        return Err(WriteError::EscapesRepository);
     }
     // Open the path that was checked, not `path`, and don't follow a symlink that was created there since the check.
     let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC | O::NOFOLLOW;
-    File::make_open(&real, flags, 0o666)
-        .and_then(|file| file.write_all(text))
-        .map_err(|error| describe(&error))
+    Ok(File::make_open(&real, flags, 0o666)?.write_all(text)?)
 }

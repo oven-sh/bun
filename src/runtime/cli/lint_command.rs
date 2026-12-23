@@ -7,7 +7,7 @@ use bstr::BStr;
 use bun_core::{Global, Output, ZStr};
 use bun_lint_driver::bunfig::{BunfigError, BunfigOrigin};
 use bun_lint_driver::cli::{Options, UsageError};
-use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
+use bun_lint_driver::{Environment, Outcome, Script, ScriptError, SpawnError, Stream, bunfig, git};
 use bun_sys::{Fd, File};
 
 use super::check_command::working_directory;
@@ -80,7 +80,7 @@ pub(crate) fn read_bunfigs(
         None => BunfigOrigin::Lookup,
     };
     let mut read = |file: &bun_ast::Expr, path: &[u8]| {
-        read(file, path, origin).map_err(|rejection| (rejection.at, rejection.message))
+        read(file, path, origin).map_err(|rejection| (rejection.at, Box::new(rejection) as _))
     };
     let mut above = Above::Needed;
     let here = &mut |file: &bun_ast::Expr| {
@@ -123,9 +123,9 @@ pub(crate) fn read_program_from_stdin(ctx: &mut ContextData) {
 }
 
 /// Runs `script` with this executable and waits for it to exit.
-fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
+fn run_script(script: &Script) -> Result<Vec<u8>, ScriptError> {
     let Ok(exe) = bun_core::self_exe_path() else {
-        return Err(b"Could not find the path of the running executable.".to_vec());
+        return Err(ScriptError::NoExecutablePath);
     };
     let mut argv: Vec<Box<[u8]>> = vec![
         Box::from(exe.as_bytes()),
@@ -169,7 +169,7 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
                 variables.put(b"BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", b"1");
             }
         };
-        run_to_end(argv.clone(), script.cwd, &adapt, &input)
+        run_to_end(argv.clone(), script.cwd, &adapt, &input).map_err(ScriptError::NotStarted)
     };
     let mut result = run(script.loads_all)?;
     // It may have failed for want of what loading a module does.
@@ -183,7 +183,7 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
     }
     match result {
         result if result.is_ok() => Ok(result.stdout),
-        result => Err(result.stderr),
+        result => Err(ScriptError::Stderr(result.stderr)),
     }
 }
 
@@ -219,7 +219,7 @@ fn run_to_end(
     cwd: &[u8],
     adapt: &dyn Fn(&mut bun_dotenv::Map),
     input: &[&[u8]],
-) -> Result<crate::api::bun::process::sync::Result, Vec<u8>> {
+) -> Result<crate::api::bun::process::sync::Result, SpawnError> {
     use crate::api::bun::process::sync::{Options as SpawnOptions, SyncStdio, spawn};
     let mut variables = bun_dotenv::Loader::init();
     variables.load_process();
@@ -227,7 +227,7 @@ fn run_to_end(
     let envp = variables.map.to_envp();
     let [read_end, write_end] = match bun_sys::pipe() {
         Ok(ends) => ends.map(File::from_fd),
-        Err(err) => return Err([&b"Could not start a process: "[..], err.name()].concat()),
+        Err(err) => return Err(SpawnError::new(err)),
     };
     // The child must not inherit the write end, or it would wait for itself to close it.
     #[cfg(unix)]
@@ -253,14 +253,14 @@ fn run_to_end(
     });
     match spawned {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(err)) => Err([&b"Could not start a process: "[..], err.name()].concat()),
-        Err(err) => Err([&b"Could not start a process: "[..], err.name().as_bytes()].concat()),
+        Ok(Err(err)) => Err(SpawnError::new(err)),
+        Err(err) => Err(SpawnError::new(err)),
     }
 }
 
 /// Reports an invalid `bun <command>` command line.
-pub(crate) fn usage_error(command: &str, message: &[u8]) -> ! {
-    Output::err_generic("{}", (BStr::new(message),));
+pub(crate) fn usage_error(command: &str, error: &UsageError) -> ! {
+    Output::err_generic("{}", (BStr::new(&error.message()),));
     bun_core::note!("run 'bun {} --help' for more information", command);
     // Like ESLint.
     Global::exit(2);
@@ -407,8 +407,8 @@ impl LintCommand {
         }
         let options = match Options::parse(&args) {
             Ok(options) => options,
-            Err(UsageError(message)) => run_and_exit(b"lint", None, |environment, _| {
-                bun_lint_driver::reject_command_line(&message, environment)
+            Err(error) => run_and_exit(b"lint", None, |environment, _| {
+                bun_lint_driver::reject_command_line(&error, environment)
             }),
         };
         if options.help {
@@ -449,9 +449,7 @@ impl LintCommand {
             match defaults.map(|defaults| Options::parse_with_defaults(defaults, &args)) {
                 None => bun_lint_driver::run(&options, environment),
                 Some(Ok(options)) => bun_lint_driver::run(&options, environment),
-                Some(Err(UsageError(message))) => {
-                    bun_lint_driver::reject_command_line(&message, environment)
-                }
+                Some(Err(error)) => bun_lint_driver::reject_command_line(&error, environment),
             }
         })
     }

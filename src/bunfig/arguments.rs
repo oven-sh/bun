@@ -17,8 +17,10 @@ use bun_standalone_graph::StandaloneModuleGraph::StandaloneModuleGraph;
 use crate::bunfig::{Bunfig, Counts};
 
 /// Reads what a bunfig has for `bun lint` or `bun fmt`, which know their flags. It is called with the whole file.
-/// `Err`: what is wrong, and where.
-pub type ToolReader<'a> = dyn FnMut(&bun_ast::Expr) -> Result<(), (bun_ast::Loc, Vec<u8>)> + 'a;
+pub type ToolReader<'a> = dyn FnMut(&bun_ast::Expr) -> Result<(), ToolError> + 'a;
+
+/// What is wrong, and where.
+type ToolError = (bun_ast::Loc, Box<dyn core::fmt::Display>);
 
 /// What the process ends with if its bunfig cannot be used. For `bun lint` and `bun fmt` that is what ESLint and
 /// Prettier end with if their configuration cannot.
@@ -327,7 +329,7 @@ pub fn load_config_above_for_tool(
     cmd: CommandTag,
     ctx: Context<'_>,
     mut above: Above,
-    tool: &mut dyn FnMut(&bun_ast::Expr, &[u8]) -> Result<Above, (bun_ast::Loc, Vec<u8>)>,
+    tool: &mut dyn FnMut(&bun_ast::Expr, &[u8]) -> Result<Above, ToolError>,
 ) -> Option<()> {
     let cwd = ctx.args.absolute_working_dir.clone()?;
     let mut shown = b"bunfig.toml".to_vec();

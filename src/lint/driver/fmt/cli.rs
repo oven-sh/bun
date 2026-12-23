@@ -1,10 +1,11 @@
 //! `bun fmt`'s command line: Prettier's flags, except that files are written unless a flag says otherwise, plus the
 //! ones shared with `bun check` (`--threads`, `--timing`, `--cwd`).
 
-use crate::args::{Argument, Group, Param, error};
+use crate::args::{Argument, Group, Param};
 pub use crate::args::{Help, UsageError};
 use crate::bunfig::BunfigOrigin;
 use crate::fmt::config::Flavor;
+use crate::fmt::error::Error;
 use crate::{fs, paths};
 use bun_clap as clap;
 use bun_core::strings;
@@ -456,6 +457,53 @@ pub(crate) fn option_of(flag: &[u8]) -> Option<&'static [u8]> {
     })
 }
 
+/// A `Vec<u8>` is the flag's value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum InvalidFlag {
+    Format(Vec<u8>),
+    Flavor(Vec<u8>),
+    ConfigPrecedence(Vec<u8>),
+    LogLevel(Vec<u8>),
+    Threads(Vec<u8>),
+    Unsupported(&'static [u8]),
+    AllWithoutHelp,
+}
+
+impl InvalidFlag {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            InvalidFlag::Format(value) => &[b"--format takes json, not \"", value, b"\""],
+            InvalidFlag::Flavor(value) => &[
+                b"Invalid --flavor value. Expected \"oxfmt\" or \"prettier\", but received \"",
+                value,
+                b"\".",
+            ],
+            InvalidFlag::ConfigPrecedence(value) => &[
+                b"Invalid --config-precedence value. Expected \"cli-override\", \"file-override\" or \"prefer-file\", but received \"",
+                value,
+                b"\".",
+            ],
+            InvalidFlag::LogLevel(value) => &[
+                b"Invalid --log-level value. Expected \"debug\", \"error\", \"log\", \"silent\" or \"warn\", but received \"",
+                value,
+                b"\".",
+            ],
+            InvalidFlag::Threads(value) => {
+                &[b"--threads takes a number above zero, not \"", value, b"\""]
+            }
+            InvalidFlag::Unsupported(name) => &[b"bun fmt does not support --", name],
+            InvalidFlag::AllWithoutHelp => &[b"--all has no effect without --help"],
+        };
+        parts.concat()
+    }
+}
+
+impl From<InvalidFlag> for UsageError {
+    fn from(error: InvalidFlag) -> UsageError {
+        UsageError::Fmt(error)
+    }
+}
+
 impl Options {
     /// Applies the flag `name`. `value` is `None` for a flag that doesn't take one. `is_on` is false if it's written
     /// `--no-..`.
@@ -490,38 +538,22 @@ impl Options {
             b"init" => self.init = is_on,
             b"doctor" => self.doctor = is_on,
             b"format" if text == b"json" => self.as_json = true,
-            b"format" => {
-                return error(&[b"--format takes json, not \"", text, b"\""]);
-            }
+            b"format" => Err(InvalidFlag::Format(text.to_vec()))?,
             b"flavor" => {
                 self.flavor = match text {
                     b"oxfmt" => Some(Flavor::Oxfmt),
                     b"prettier" => Some(Flavor::Prettier),
-                    _ => {
-                        return error(&[
-                            b"Invalid --flavor value. Expected \"oxfmt\" or \"prettier\", but received \"",
-                            text,
-                            b"\".",
-                        ]);
-                    }
+                    _ => Err(InvalidFlag::Flavor(text.to_vec()))?,
                 };
             }
-            b"migrate" | b"lsp" => {
-                return error(&[b"bun fmt does not support --", name]);
-            }
+            b"migrate" | b"lsp" => Err(InvalidFlag::Unsupported(name))?,
             b"editorconfig" => self.editorconfig = is_on,
             b"config-precedence" => {
                 self.config_precedence = match text {
                     b"cli-override" => Precedence::CliOverride,
                     b"file-override" => Precedence::FileOverride,
                     b"prefer-file" => Precedence::PreferFile,
-                    _ => {
-                        return error(&[
-                            b"Invalid --config-precedence value. Expected \"cli-override\", \"file-override\" or \"prefer-file\", but received \"",
-                            text,
-                            b"\".",
-                        ]);
-                    }
+                    _ => Err(InvalidFlag::ConfigPrecedence(text.to_vec()))?,
                 };
             }
             b"ignore-path" => self.ignore_path.get_or_insert_default().push(text.to_vec()),
@@ -539,13 +571,7 @@ impl Options {
                     b"warn" => LogLevel::Warn,
                     b"log" => LogLevel::Log,
                     b"debug" => LogLevel::Debug,
-                    _ => {
-                        return error(&[
-                            b"Invalid --log-level value. Expected \"debug\", \"error\", \"log\", \"silent\" or \"warn\", but received \"",
-                            text,
-                            b"\".",
-                        ]);
-                    }
+                    _ => Err(InvalidFlag::LogLevel(text.to_vec()))?,
                 };
             }
             b"plugin" => self.plugins.push(text.to_vec()),
@@ -556,7 +582,7 @@ impl Options {
             b"help-all" => (self.help, self.all) = (is_on, is_on),
             b"threads" => match bun_core::fmt::parse_decimal::<usize>(text) {
                 Some(count) if count > 0 => self.threads = count,
-                _ => return error(&[b"--threads takes a number above zero, not \"", text, b"\""]),
+                _ => Err(InvalidFlag::Threads(text.to_vec()))?,
             },
             b"timing" => self.timing = is_on,
             b"cwd" => self.cwd = owned(),
@@ -594,15 +620,14 @@ impl Options {
         Some(options)
     }
 
-    /// The tool's own error message if it rejects this combination of mode flags.
-    pub(crate) fn mode_conflict_error(&self, flavor: Flavor) -> Option<Vec<u8>> {
+    /// The tool's own error if it rejects this combination of mode flags.
+    pub(crate) fn mode_conflict_error(&self, flavor: Flavor) -> Option<Error> {
         let debug_check_conflict = || {
-            (self.write && self.debug_check)
-                .then(|| b"Cannot use --write and --debug-check together.".to_vec())
+            (self.write && self.debug_check).then_some(Error::Conflict(b"write", b"debug-check"))
         };
         if flavor == Flavor::Prettier {
             return (self.check && self.list_different)
-                .then(|| b"Cannot use --check and --list-different together.".to_vec())
+                .then_some(Error::Conflict(b"check", b"list-different"))
                 .or_else(debug_check_conflict);
         }
         // oxfmt stops at the second one, whatever follows.
@@ -610,20 +635,8 @@ impl Options {
             return debug_check_conflict();
         };
         Some(match first == second {
-            true => [
-                &b"argument `--"[..],
-                second,
-                b"` cannot be used multiple times in this context",
-            ]
-            .concat(),
-            false => [
-                &b"`--"[..],
-                second,
-                b"` cannot be used at the same time as `--",
-                first,
-                b"`",
-            ]
-            .concat(),
+            true => Error::RepeatedMode(second),
+            false => Error::SecondMode { first, second },
         })
     }
 
@@ -654,7 +667,7 @@ impl Options {
     }
 
     /// Reads any named pipes passed to `--config` and `--ignore-path`. See [`fs::NamedPipes::load`].
-    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), Vec<u8>> {
+    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), fs::PipeError> {
         let mut named = Vec::new();
         if !self.config_is_from_bunfig {
             named.extend(self.config.clone());
@@ -744,7 +757,7 @@ impl Options {
             }
         })?;
         if options.all && !options.help {
-            return error(&[b"--all has no effect without --help"]);
+            Err(InvalidFlag::AllWithoutHelp)?;
         }
         Ok(options)
     }

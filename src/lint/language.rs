@@ -315,6 +315,69 @@ fn source_type_of(value: Option<&Json>) -> Option<SourceType> {
     })
 }
 
+/// What a language's `validateLanguageOptions` throws.
+#[derive(Clone, Debug)]
+pub enum InvalidLanguageOptions {
+    EcmaVersion,
+    SourceType,
+    Globals,
+    NameOfGlobal(Vec<u8>),
+    /// With the global's name.
+    ValueOfGlobal(Vec<u8>),
+    ParserOptions,
+    ParserSourceType,
+    UnexpectedKey(Vec<u8>),
+    AllowTrailingCommas,
+    AllowTrailingCommasOutsideJsonc,
+    FrontMatter(Json),
+    Math(Json),
+}
+
+impl InvalidLanguageOptions {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let string = |value: &Json| {
+            let mut text = Vec::new();
+            crate::linter::write_js_string(&mut text, value);
+            text
+        };
+        let parts: &[&[u8]] = match self {
+            Self::EcmaVersion => &[b"Key \"ecmaVersion\": Expected a number or \"latest\"."],
+            Self::SourceType => {
+                &[b"Key \"sourceType\": Expected \"script\", \"module\", or \"commonjs\"."]
+            }
+            Self::Globals => &[b"Key \"globals\": Expected an object."],
+            Self::NameOfGlobal(name) => &[
+                b"Key \"globals\": Global \"",
+                name,
+                b"\" has leading or trailing whitespace.",
+            ],
+            Self::ValueOfGlobal(name) => &[
+                b"Key \"globals\": Key \"",
+                name,
+                b"\": Expected \"readonly\", \"writable\", or \"off\".",
+            ],
+            Self::ParserOptions => &[b"Key \"parserOptions\": Expected an object."],
+            Self::ParserSourceType => &[b"Key \"parserOptions\": ", &Self::SourceType.message()],
+            Self::UnexpectedKey(key) => &[b"Unexpected key \"", key, b"\" found."],
+            Self::AllowTrailingCommas => &[b"allowTrailingCommas must be a boolean if provided."],
+            Self::AllowTrailingCommasOutsideJsonc => {
+                &[b"allowTrailingCommas option is only available in JSONC."]
+            }
+            Self::FrontMatter(value) => &[
+                b"Invalid language option value `",
+                &string(value),
+                b"` for frontmatter. Expected one of `false`, `\"yaml\"`, `\"toml\"`, or `\"json\"`.",
+            ],
+            Self::Math(value) => &[
+                b"Invalid language option value `",
+                &string(value),
+                b"` for math. Expected a boolean.",
+            ],
+        };
+        parts.concat()
+    }
+}
+
 impl LanguageOptions {
     #[inline]
     pub fn tool(&self) -> Tool {
@@ -376,43 +439,28 @@ impl LanguageOptions {
         }
     }
 
-    /// ESLint's `validateLanguageOptions`. `Err` holds the message, which ESLint prefixes with
-    /// `Key "languageOptions": `.
-    pub fn validate_json(language_options: &Json) -> Result<(), Vec<u8>> {
+    /// ESLint's `validateLanguageOptions`.
+    pub fn validate_json(language_options: &Json) -> Result<(), InvalidLanguageOptions> {
         match language_options.get(b"ecmaVersion") {
             None | Some(Json::Number(_)) => {}
             Some(Json::String(version)) if version == b"latest" => {}
-            Some(_) => {
-                return Err(b"Key \"ecmaVersion\": Expected a number or \"latest\".".to_vec());
-            }
+            Some(_) => return Err(InvalidLanguageOptions::EcmaVersion),
         }
         if let Some(source_type) = language_options.get(b"sourceType")
             && source_type_of(Some(source_type)).is_none()
         {
-            return Err(
-                b"Key \"sourceType\": Expected \"script\", \"module\", or \"commonjs\".".to_vec(),
-            );
+            return Err(InvalidLanguageOptions::SourceType);
         }
         if let Some(globals) = language_options.get(b"globals") {
             let Some(globals) = globals.as_object() else {
-                return Err(b"Key \"globals\": Expected an object.".to_vec());
+                return Err(InvalidLanguageOptions::Globals);
             };
             for (name, value) in globals.iter().filter(|it| it.0 != b"__proto__") {
                 if bun_core::strings::trim_js_whitespace(name) != &name[..] {
-                    return Err([
-                        b"Key \"globals\": Global \"",
-                        &name[..],
-                        b"\" has leading or trailing whitespace.",
-                    ]
-                    .concat());
+                    return Err(InvalidLanguageOptions::NameOfGlobal(name.clone()));
                 }
                 if Global::from_config_value(value).is_none() {
-                    return Err([
-                        b"Key \"globals\": Key \"",
-                        &name[..],
-                        b"\": Expected \"readonly\", \"writable\", or \"off\".",
-                    ]
-                    .concat());
+                    return Err(InvalidLanguageOptions::ValueOfGlobal(name.clone()));
                 }
             }
         }
@@ -420,7 +468,7 @@ impl LanguageOptions {
             .get(b"parserOptions")
             .is_some_and(|it| it.as_object().is_none())
         {
-            return Err(b"Key \"parserOptions\": Expected an object.".to_vec());
+            return Err(InvalidLanguageOptions::ParserOptions);
         }
         let known: [&[u8]; 8] = [
             b"ecmaVersion",
@@ -438,7 +486,7 @@ impl LanguageOptions {
             .iter()
             .find(|it| !known.contains(&&it.0[..]))
         {
-            Some((key, _)) => Err([b"Unexpected key \"", &key[..], b"\" found."].concat()),
+            Some((key, _)) => Err(InvalidLanguageOptions::UnexpectedKey(key.clone())),
             None => Ok(()),
         }
     }
@@ -601,15 +649,18 @@ impl LanguageOptions {
     ///    a module, and that's how TypeScript and bundled projects are written.
     ///
     /// Returns `true` in case 4. The caller must then call [`LanguageOptions::decide_by_syntax`], which clones these
-    /// options, after its last change to them. `Err` describes an invalid `parserOptions.sourceType`.
-    pub(crate) fn resolve_source_type(&mut self, language_options: &Json) -> Result<bool, Vec<u8>> {
+    /// options, after its last change to them.
+    pub(crate) fn resolve_source_type(
+        &mut self,
+        language_options: &Json,
+    ) -> Result<bool, InvalidLanguageOptions> {
         let is_set = |key: &[u8]| language_options.get(key).and_then(Json::as_bool) == Some(true);
         if let Some(explicit_source_type) = self.parser_source_type {
             self.set_source_type(explicit_source_type);
             return Ok(false);
         }
         if self.parser_options.get(b"sourceType").is_some() {
-            return Err(b"Key \"languageOptions\": Key \"parserOptions\": Key \"sourceType\": Expected \"script\", \"module\", or \"commonjs\".".to_vec());
+            return Err(InvalidLanguageOptions::ParserSourceType);
         }
         Ok(is_set(b"$sourceTypeBySyntax")
             && (!is_set(b"$packageIsModule") || wants_global_return(&self.parser_options)))

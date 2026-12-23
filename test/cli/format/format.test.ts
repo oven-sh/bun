@@ -6019,6 +6019,7 @@ exports.format = async text => "by Prettier";
     ['{ "semi": null }', "Invalid semi value: null."],
     ['{ "semi": "true" }', 'Invalid semi value: "true".'],
     ['{ "endOfLine": null }', "Invalid endOfLine value: null."],
+    ['{ "endOfLine": "a value. Expected b" }', "Invalid endOfLine value: a value. Expected b."],
     ['{ "plugins": "x" }', '"plugins" must be an array'],
     ['{ "overrides": 1 }', '"overrides" must be an array of objects, each with "files"'],
     ['{ "overrides": [{ "options": {} }] }', '"overrides" must be an array of objects, each with "files"'],

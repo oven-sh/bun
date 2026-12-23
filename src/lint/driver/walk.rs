@@ -11,7 +11,7 @@ struct Level<T> {
     unfinished: usize,
 }
 
-struct State<T, F> {
+struct State<T, F, E> {
     /// By depth.
     levels: Vec<Level<T>>,
     /// No level above it has a directory that waits.
@@ -20,7 +20,7 @@ struct State<T, F> {
     first_unfinished: usize,
     waiting: usize,
     /// The highest, with its depth. Nothing below it is visited.
-    failure: Option<(usize, Fatal)>,
+    failure: Option<(usize, E)>,
     /// By the number of bits in their size, in short lists, none empty. A long one would be half unused, and stay that long.
     files: [Vec<Vec<F>>; 64],
     /// One bit for each of `files` that isn't empty.
@@ -31,7 +31,7 @@ struct State<T, F> {
     workers: usize,
 }
 
-impl<T, F> State<T, F> {
+impl<T, F, E> State<T, F, E> {
     fn add_file(&mut self, file: F, size: u64) {
         let bit = size.max(1).ilog2();
         let lists = &mut self.files[bit as usize];
@@ -102,8 +102,8 @@ impl<T, F> State<T, F> {
     }
 }
 
-struct Walk<T, F> {
-    state: Guarded<State<T, F>>,
+struct Walk<T, F, E> {
+    state: Guarded<State<T, F, E>>,
     has_waiting: Condvar,
     has_finished_level: Condvar,
 }
@@ -114,12 +114,12 @@ pub(crate) type AwaitTurn<'a> = &'a dyn Fn() -> bool;
 /// The directories in a directory, and the files to work on with their sizes.
 pub(crate) type Found<T, F> = (Vec<T>, Vec<(F, u64)>);
 
-type Visit<'a, T, R> = &'a (dyn Fn(&T, AwaitTurn<'_>) -> Result<R, Fatal> + Sync);
+type Visit<'a, T, R, E> = &'a (dyn Fn(&T, AwaitTurn<'_>) -> Result<R, E> + Sync);
 
 /// Works on the files that one thread takes. It's told whether all directories have been visited, and none has failed.
 pub(crate) type Worker<'a, F> = Box<dyn FnMut(F, bool) + 'a>;
 
-impl<T, F> Walk<T, F> {
+impl<T, F, E> Walk<T, F, E> {
     fn await_turn(&self, depth: usize) -> bool {
         let mut state = self.state.lock();
         while state.first_unfinished < depth {
@@ -132,7 +132,7 @@ impl<T, F> Walk<T, F> {
     fn work<'w>(
         &self,
         pool: &Pool,
-        visit: Visit<'_, T, Found<T, F>>,
+        visit: Visit<'_, T, Found<T, F>, E>,
         start_worker: Option<&dyn Fn() -> Worker<'w, F>>,
         most: usize,
     ) {
@@ -197,19 +197,19 @@ impl<T, F> Walk<T, F> {
 pub(crate) fn walk<T: Send>(
     pool: &Pool,
     root: T,
-    visit: Visit<'_, T, Vec<T>>,
+    visit: Visit<'_, T, Vec<T>, Fatal>,
 ) -> Result<(), Fatal> {
     let visit = |it: &T, await_turn: AwaitTurn<'_>| Ok((visit(it, await_turn)?, Vec::new()));
     walk_and_work(pool, root, &visit, &|| Box::new(|(), _| {})).map(drop)
 }
 
 /// Like [`walk`]. Returns the files that weren't given to a worker.
-pub(crate) fn walk_and_work<'w, T: Send, F: Send>(
+pub(crate) fn walk_and_work<'w, T: Send, F: Send, E: Send>(
     pool: &Pool,
     root: T,
-    visit: Visit<'_, T, Found<T, F>>,
+    visit: Visit<'_, T, Found<T, F>, E>,
     start_worker: &(dyn Fn() -> Worker<'w, F> + Sync),
-) -> Result<Vec<F>, Fatal> {
+) -> Result<Vec<F>, E> {
     /// So few are listed in the time it takes to start threads.
     const FEW: usize = 8;
     let mut walk = Walk {

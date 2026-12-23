@@ -418,7 +418,7 @@ impl Context<'_, '_> {
             ..How::default()
         };
         Some(self.verify_as(path, text, config, &how))
-            .filter(|it| it.status != LintStatus::NeedsAnotherLinter)
+            .filter(|it| !matches!(it.status, LintStatus::NeedsAnotherLinter))
     }
 
     /// Like [`Self::verify`], for text in `dialect`, which isn't JavaScript. `physical_path_len` is set if the text is
@@ -495,9 +495,8 @@ impl Context<'_, '_> {
         let path = paths::from_native(&result.path);
         let text = match result.text.take() {
             Some(text) => text,
-            None => git::read(self.only, &path).map_err(|error| {
-                Fatal([b"Cannot read ", &path[..], b": ", &fs::describe(&error)].concat())
-            })?,
+            None => git::read(self.only, &path)
+                .map_err(|error| Fatal::CannotRead(path.clone(), error))?,
         };
         // Type errors don't come from a rule, so the second pass can't carry them over. No comment disables them either.
         let (type_errors, messages): (Vec<LintMessage>, Vec<LintMessage>) =
@@ -763,7 +762,7 @@ impl Context<'_, '_> {
                     ..How::default()
                 };
                 let result = self.verify_as(path_to_verify, text, config, &how);
-                needs_types |= result.status == LintStatus::NeedsTypes;
+                needs_types |= matches!(result.status, LintStatus::NeedsTypes);
                 result
             },
         );
@@ -833,7 +832,7 @@ impl Context<'_, '_> {
         let is_reported = !result.messages.is_empty() || !result.suppressed.is_empty();
         if config.may_hand_back()
             && text.len() < bun_lint::js_plugin::HEAVY
-            && result.status != LintStatus::NeedsTypes
+            && !matches!(result.status, LintStatus::NeedsTypes)
         {
             let is_handed_back = matches!(result.status, LintStatus::HandedBack(_));
             (self.js_plugins).report_realm_need(text.len() as u64, is_handed_back);
@@ -903,27 +902,15 @@ impl Context<'_, '_> {
                 if fs::kind(&target.path).is_none() {
                     return Ok(None);
                 }
-                let number = format!(" (os error {})", error.errno);
-                let printed = [error.msg().unwrap_or(b"unknown error"), number.as_bytes()].concat();
                 let display_path = paths::to_native(target.path.clone());
                 let belongs_to_file = target.loaded.flavor != Flavor::Oxlint;
                 return Ok(Some(FileResult::unopened(
                     display_path,
-                    &printed,
+                    &error,
                     belongs_to_file,
                 )));
             }
-            Err(error) => {
-                return Err(Fatal(
-                    [
-                        b"Cannot read ",
-                        &target.path[..],
-                        b": ",
-                        &fs::describe(&error),
-                    ]
-                    .concat(),
-                ));
-            }
+            Err(error) => return Err(Fatal::CannotRead(target.path.clone(), error)),
         };
         self.timing.add(&self.timing.read, started);
         let display_path = paths::to_native(target.path.clone());

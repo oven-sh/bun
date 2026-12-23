@@ -6,6 +6,7 @@
 
 use super::cli::{Options, Precedence};
 use super::config::is_prettier_option;
+use super::error::Error;
 use crate::run::Environment;
 use crate::{fs, git, paths};
 use bun_lint::js_plugin::{Host, Unformatted};
@@ -85,27 +86,24 @@ impl<'e> Prettier<'e> {
         self.host.for_each(count, is_heavy, work);
     }
 
-    /// Formats the file at `path`. With `writes`, the file is written if it changes. Returns whether it changed. `Err`
-    /// is the message to print.
+    /// Formats the file at `path`. With `writes`, the file is written if it changes. Returns whether it changed.
     pub(crate) fn format_file(
         &self,
         (path, display_name): (&[u8], &[u8]),
         config: Option<&[u8]>,
         writes: bool,
         only: Option<&git::Files>,
-    ) -> Result<bool, Vec<u8>> {
-        let fail =
-            |what: &[u8], why: &[u8]| [what, b" file \"", display_name, b"\":\n", why].concat();
-        let text = git::read(only, path)
-            .map_err(|error| fail(b"Unable to read", &fs::describe(&error)))?;
-        let formatted = (self.format(Some(path), config, &text))
-            .map_err(|why| [display_name, b": ", &describe(why)].concat())?;
+    ) -> Result<bool, Error> {
+        let name = || display_name.to_vec();
+        let text = git::read(only, path).map_err(|error| Error::CannotRead(name(), error))?;
+        let formatted =
+            (self.format(Some(path), config, &text)).map_err(|why| Error::Prettier(name(), why))?;
         if formatted == text {
             return Ok(false);
         }
         if writes {
             fs::write_atomically(&self.written_files, &self.cwd, path, &formatted)
-                .map_err(|why| fail(b"Unable to write", &why))?;
+                .map_err(|why| Error::CannotWrite(name(), why))?;
         }
         Ok(true)
     }
@@ -139,6 +137,7 @@ impl<'e> Prettier<'e> {
 pub(crate) fn describe(why: Unformatted) -> Vec<u8> {
     match why {
         Unformatted::NotInstalled => b"prettier is not installed".to_vec(),
-        Unformatted::Message(why) | Unformatted::Thrown(why) => why,
+        Unformatted::Message(why) | Unformatted::Config { thrown: why, .. } => why,
+        Unformatted::Plugin(why) => why.message(),
     }
 }

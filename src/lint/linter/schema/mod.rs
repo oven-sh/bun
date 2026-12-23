@@ -139,14 +139,13 @@ pub fn schema_and_defaults(meta: &'static Meta, options: &[Json]) -> Option<(Jso
     Some((schema.clone(), merged))
 }
 
-/// Validates `options` (without the severity) like ESLint's `validateRulesConfig`. Returns `Err` with the lines of
-/// ESLint's message that follow `Key "rules": Key "<rule>":`. With [`ConfigFlavor::BuiltIn`], [`BUN_ONLY_OPTIONS`]
-/// are valid too.
+/// Validates `options` (without the severity) like ESLint's `validateRulesConfig`. With [`ConfigFlavor::BuiltIn`],
+/// [`BUN_ONLY_OPTIONS`] are valid too.
 pub(crate) fn validate(
     meta: &'static Meta,
     options: &[Json],
     flavor: ConfigFlavor,
-) -> Result<(), Vec<u8>> {
+) -> Result<(), InvalidOptions> {
     // Rules ported from oxlint have no schema. They ignore options they don't know.
     if meta.follows_oxlint {
         return Ok(());
@@ -174,8 +173,11 @@ pub fn mistake_in_options(
     let found = find_with_bun_options(&id);
     let parts = found.as_ref().and_then(Json::as_array).unwrap_or_default();
     let defaults = parts.get(1).and_then(Json::as_array).unwrap_or_default();
-    let errors = errors_of(parts.first(), defaults, options).err()?;
-    Some(plain::explain(rule, &errors))
+    let errors = match validate_with(parts.first(), defaults, options).err()? {
+        InvalidOptions::NestedTooDeeply => Vec::new(),
+        InvalidOptions::Schema(errors) => errors,
+    };
+    Some(plain::explain(rule, errors))
 }
 
 /// Finds the first placeholder in `json` for a config value that JSON can't represent, other than a regular expression.
@@ -214,7 +216,7 @@ fn without_placeholders(json: &Json) -> Json {
 }
 
 /// Like [`validate`], for the rule ESLint calls `id`, whether or not it's built in.
-pub(crate) fn validate_by_id(id: &[u8], options: &[Json]) -> Result<(), Vec<u8>> {
+pub(crate) fn validate_by_id(id: &[u8], options: &[Json]) -> Result<(), InvalidOptions> {
     validate_found(id, options, find)
 }
 
@@ -222,7 +224,7 @@ fn validate_found(
     id: &[u8],
     options: &[Json],
     find: fn(&[u8]) -> Option<Json>,
-) -> Result<(), Vec<u8>> {
+) -> Result<(), InvalidOptions> {
     // Almost no rule requires options. `generate-schemas.mjs` lists the ones that do.
     if options.is_empty() && !data::NEED_OPTIONS.iter().any(|it| it.as_bytes() == id) {
         return Ok(());
@@ -244,14 +246,20 @@ pub(crate) fn schema_of(id: &[u8]) -> Option<Json> {
 }
 
 /// Validates `options` against `schema` (`meta.schema`) like ESLint 8, which has no `meta.defaultOptions`.
-pub(crate) fn validate_as_eslint_8(schema: Option<&Json>, options: &[Json]) -> Result<(), Vec<u8>> {
+pub(crate) fn validate_as_eslint_8(
+    schema: Option<&Json>,
+    options: &[Json],
+) -> Result<(), InvalidOptions> {
     let options = &options.iter().map(without_placeholders).collect::<Vec<_>>()[..];
     validate_with(schema, &[], options).map(drop)
 }
 
 /// Like [`validate`], for a JavaScript plugin's rule. Returns `Ok` with ESLint's `context.options`: `options` merged
 /// with the rule's default options and the schema's defaults.
-pub(crate) fn validate_js(rule: &js_plugin::Rule, options: &[Json]) -> Result<Vec<Json>, Vec<u8>> {
+pub(crate) fn validate_js(
+    rule: &js_plugin::Rule,
+    options: &[Json],
+) -> Result<Vec<Json>, InvalidOptions> {
     match &rule.about().schema {
         js_plugin::Schema::Any => Ok(with_js_defaults(rule, options)),
         js_plugin::Schema::None => validate_with(None, &rule.about().default_options, options),
@@ -262,8 +270,8 @@ pub(crate) fn validate_js(rule: &js_plugin::Rule, options: &[Json]) -> Result<Ve
 }
 
 impl js_plugin::Rule {
-    /// Checks `options` against `meta.schema` like ESLint. Returns `Err` with the lines of ESLint's error message.
-    pub fn validate(&self, options: &[Json]) -> Result<(), Vec<u8>> {
+    /// Checks `options` against `meta.schema` like ESLint.
+    pub fn validate(&self, options: &[Json]) -> Result<(), InvalidOptions> {
         validate_js(self, options).map(drop)
     }
 }
@@ -274,54 +282,64 @@ pub(crate) fn with_js_defaults(rule: &js_plugin::Rule, options: &[Json]) -> Vec<
     deep_merge_arrays(&rule.about().default_options, options)
 }
 
+/// Why a rule's schema rejects its options.
+#[derive(Clone, Debug)]
+pub enum InvalidOptions {
+    /// Ajv's generated functions recurse once per nesting level of the options. ESLint reports the `RangeError` like any
+    /// other error.
+    NestedTooDeeply,
+    Schema(Vec<SchemaError>),
+}
+
+impl InvalidOptions {
+    /// ESLint 8's message doesn't include the unexpected property.
+    pub(crate) fn without_unexpected_properties(mut self) -> InvalidOptions {
+        if let InvalidOptions::Schema(errors) = &mut self {
+            for error in errors {
+                error.additional_property = None;
+            }
+        }
+        self
+    }
+
+    /// The lines of ESLint's message that follow `Key "rules": Key "<rule>":`.
+    pub fn message(&self) -> Vec<u8> {
+        let InvalidOptions::Schema(errors) = self else {
+            return b"\tMaximum call stack size exceeded\n".to_vec();
+        };
+        let mut message = Vec::new();
+        for error in errors {
+            message.extend_from_slice(b"\tValue ");
+            write_json(&mut message, &error.data);
+            message.push(b' ');
+            message.extend_from_slice(&error.why.message());
+            message.extend_from_slice(b".\n");
+            if let Some((property, expected)) = &error.additional_property {
+                message.extend_from_slice(b"\t\tUnexpected property \"");
+                message.extend_from_slice(property);
+                message.extend_from_slice(b"\". Expected properties: ");
+                for (i, name) in expected.iter().enumerate() {
+                    if i > 0 {
+                        message.extend_from_slice(b", ");
+                    }
+                    message.push(b'"');
+                    message.extend_from_slice(name);
+                    message.push(b'"');
+                }
+                message.extend_from_slice(b".\n");
+            }
+        }
+        message
+    }
+}
+
 /// `schema` is `meta.schema`, if the rule has one, and `defaults` is `meta.defaultOptions`. Returns `Ok` with the
 /// options after validation, which fills in the schema's defaults.
 fn validate_with(
     schema: Option<&Json>,
     defaults: &[Json],
     options: &[Json],
-) -> Result<Vec<Json>, Vec<u8>> {
-    let errors = match errors_of(schema, defaults, options) {
-        Ok(options) => return Ok(options),
-        Err(errors) => errors,
-    };
-    // Ajv's generated functions recurse once per nesting level of the options. ESLint reports the `RangeError` like any
-    // other error.
-    if errors.is_empty() {
-        return Err(b"\tMaximum call stack size exceeded\n".to_vec());
-    }
-    let mut message = Vec::new();
-    for error in &errors {
-        message.extend_from_slice(b"\tValue ");
-        write_json(&mut message, &error.data);
-        message.push(b' ');
-        message.extend_from_slice(&error.message);
-        message.extend_from_slice(b".\n");
-        if let Some((property, expected)) = &error.additional_property {
-            message.extend_from_slice(b"\t\tUnexpected property \"");
-            message.extend_from_slice(property);
-            message.extend_from_slice(b"\". Expected properties: ");
-            for (i, name) in expected.iter().enumerate() {
-                if i > 0 {
-                    message.extend_from_slice(b", ");
-                }
-                message.push(b'"');
-                message.extend_from_slice(name);
-                message.push(b'"');
-            }
-            message.extend_from_slice(b".\n");
-        }
-    }
-    Err(message)
-}
-
-/// Same as [`validate_with`], but returns the raw Ajv errors. An empty list means the options were nested too deeply
-/// for the stack.
-fn errors_of(
-    schema: Option<&Json>,
-    defaults: &[Json],
-    options: &[Json],
-) -> Result<Vec<Json>, Vec<SchemaError>> {
+) -> Result<Vec<Json>, InvalidOptions> {
     let options = deep_merge_arrays(defaults, options);
     if options.is_empty() && !matches!(schema, Some(Json::Object(_))) {
         return Ok(options);
@@ -350,10 +368,10 @@ fn errors_of(
     let mut options = Json::Array(options);
     let is_valid = validator.validate(&schema, &mut options);
     if validator.is_out_of_stack {
-        return Err(Vec::new());
+        return Err(InvalidOptions::NestedTooDeeply);
     }
     if is_valid {
         return Ok(options.into_array().unwrap_or_default());
     }
-    Err(validator.errors)
+    Err(InvalidOptions::Schema(validator.errors))
 }

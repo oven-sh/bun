@@ -3,7 +3,7 @@
 
 use bun_core::{Global, ZStr};
 use bun_format_conformance::{Bundle, Flags, Format, run_from_command_line, settled};
-use bun_lint_driver::fmt::cli::{Options, UsageError};
+use bun_lint_driver::fmt::cli::Options;
 
 use super::command::{ContextData, Tag};
 use super::lint_command::{read_bunfigs, run_and_exit, usage_error};
@@ -124,7 +124,7 @@ impl FormatCommand {
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
         let options = match Options::parse(&args) {
             Ok(options) => options,
-            Err(UsageError(message)) => usage_error("fmt", &message),
+            Err(error) => usage_error("fmt", &error),
         };
         if options.help {
             crate::cli::command::tag_print_help(Tag::FormatCommand, options.all);
@@ -151,7 +151,7 @@ impl FormatCommand {
                 match defaults.map(|defaults| Options::parse_with_defaults(defaults, &args)) {
                     None => options,
                     Some(Ok(options)) => options,
-                    Some(Err(UsageError(message))) => usage_error("fmt", &message),
+                    Some(Err(error)) => usage_error("fmt", &error),
                 };
             bun_lint_driver::fmt::run(&options, environment)
         })

@@ -18,7 +18,7 @@ mod sort;
 mod trivago;
 
 pub(crate) use oxfmt::{ImportRun, PrintedImport, UnchangedImports};
-pub use settings::Settings;
+pub use settings::{InvalidSettings, Settings};
 
 use bun_lint::ast::File;
 

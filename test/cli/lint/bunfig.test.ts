@@ -2069,6 +2069,7 @@ module.exports = {
       "2:12",
     ],
     [`plugins = ["eslint-plugin-nope"]`, `Cannot load the plugin "eslint-plugin-nope"\n  Cannot find module`, "2:12"],
+    [`plugins = ["file:///C:/nope.js"]`, `Cannot load the plugin "file:///C:/nope.js"\n  Cannot find module`, "2:12"],
     // The package is installed but throws. The error has to say that, not that there's no package "boom".
     [`plugins = ["boom"]`, `Cannot load the plugin "boom"\n  Error: inside the plugin`, "2:12"],
     [
@@ -2089,6 +2090,7 @@ module.exports = {
     [`plugins = ["./lint/ünï✓.js", "nope"]`, `Cannot load the plugin "nope"`, "2:30"],
     // The same goes for a missing package that the plugin requires, because it isn't the plugin that's missing.
     [`plugins = ["needs"]`, `Cannot load the plugin "needs"\n  Cannot find module 'not-installed'`, "2:12"],
+    [`plugins = ["says"]`, `Cannot load the plugin "says"\n  Error: Cannot find module 'eslint-plugin-says'`, "2:12"],
     [
       `plugins = ["./lint/plugin.js", "./lint/same-name.js"]`,
       `Two plugins are called "local"\n  Give this one another name: { name = "local-2", specifier = "./lint/same-name.js" }\n`,
@@ -2167,6 +2169,8 @@ module.exports = {
       "node_modules/eslint-plugin-boom/index.js": `throw new Error("inside the plugin");\n`,
       "node_modules/eslint-plugin-needs/package.json": `{ "name": "eslint-plugin-needs", "main": "index.js" }`,
       "node_modules/eslint-plugin-needs/index.js": `require("not-installed");\n`,
+      "node_modules/eslint-plugin-says/package.json": `{ "name": "eslint-plugin-says", "main": "index.js" }`,
+      "node_modules/eslint-plugin-says/index.js": `throw new Error("Cannot find module 'eslint-plugin-says'");\n`,
       "lint/nameless.js": `export default { rules: {} };\n`,
       "lint/react.js": `export default { meta: { name: "eslint-plugin-react" }, rules: {} };\n`,
       "bunfig.toml": `[lint]\n${lines}\n`,

@@ -88,9 +88,7 @@ impl Suppressions {
         };
         let parsed = text.and_then(|text| bun_lint::json::parse(&text));
         let Some(files) = parsed.and_then(Json::into_object) else {
-            return Err(Fatal(
-                [b"Failed to parse suppressions file at ", path].concat(),
-            ));
+            return Err(Fatal::CannotParseSuppressions(path.to_vec()));
         };
         let count = |value: &Json| match value.get(b"count") {
             Some(Json::Number(count)) => Some(*count as u64),
@@ -105,7 +103,7 @@ impl Suppressions {
             .map(|(file, rules)| Some((file.clone(), by_rule(rules)?)))
             .collect::<Option<_>>()
             .map(Suppressions)
-            .ok_or_else(|| Fatal([b"Not a suppressions file: ", path].concat()))
+            .ok_or_else(|| Fatal::NotSuppressions(path.to_vec()))
     }
 
     /// `save`. The output matches `stringify(suppressions, { space: 2 })` from `json-stable-stringify`. See
@@ -127,8 +125,7 @@ impl Suppressions {
             out.extend_from_slice(if rules.is_empty() { b"}" } else { b"\n  }" });
         }
         out.extend_from_slice(if self.0.is_empty() { b"}" } else { b"\n}" });
-        fs::write_new(cwd, path, &out)
-            .map_err(|why| Fatal([b"Cannot write ", path, b": ", &why].concat()))
+        fs::write_new(cwd, path, &out).map_err(|why| Fatal::CannotWrite(path.to_vec(), why))
     }
 
     /// `suppress`. `rules` limits it to these rules. `None` means all.

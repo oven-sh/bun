@@ -1,8 +1,12 @@
 //! Parses a command line the way optionator, ESLint's option parser, does. The flags are a
 //! `bun_clap` table, which also prints the help.
 
+use crate::fmt::cli::InvalidFlag;
+use crate::format::Format;
+use crate::paths;
 use bun_clap as clap;
 use bun_core::strings;
+use bun_lint::linter::NativePlugins;
 
 pub type Param = clap::Param<clap::Help>;
 
@@ -46,13 +50,217 @@ impl Help {
     }
 }
 
-/// A one-line message telling the user why the command line is invalid. The exit code is 2, like
-/// ESLint's.
+/// Why the command line is invalid. The exit code is 2, like ESLint's.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct UsageError(pub Vec<u8>);
+pub enum UsageError {
+    UnknownOption {
+        option: Vec<u8>,
+        closest: Option<&'static [u8]>,
+    },
+    NotBoolean {
+        name: Vec<u8>,
+        value: Vec<u8>,
+    },
+    NotObject {
+        name: &'static [u8],
+        value: Vec<u8>,
+    },
+    NotSeverity {
+        name: &'static [u8],
+        value: Vec<u8>,
+    },
+    ValueRequired {
+        name: &'static [u8],
+        value_type: &'static [u8],
+    },
+    /// A short flag that takes a value, like the `c` of `-cv`.
+    NotLastInGroup(u8),
+    NegatedNonBoolean(Vec<u8>),
+    NegativeNumber,
+    UnknownFlavor(Vec<u8>),
+    /// A wildcard is set to `"warn"` or `"error"`.
+    WildcardNotOff(Vec<u8>),
+    InvalidFixType,
+    InvalidMaxWarnings(Vec<u8>),
+    InvalidConcurrency(Vec<u8>),
+    InvalidThreads(Vec<u8>),
+    UnknownNativePlugin(Vec<u8>),
+    InvalidCacheStrategy(Vec<u8>),
+    /// Has everything after `--debug=`.
+    DebugFilesCombined(Vec<u8>),
+    UnknownDebugOption {
+        options: Vec<u8>,
+        option: Vec<u8>,
+    },
+    StagedAndChanged,
+    InvalidFormatOption {
+        name: &'static [u8],
+        value: Vec<u8>,
+    },
+    UnknownFormat(Vec<u8>),
+    /// Two flags that can't be used together.
+    Conflict(&'static [u8], &'static [u8]),
+    PrintConfigWithPatterns,
+    PrintConfigWithStdin,
+    FixWithStdin,
+    FixTypeWithoutFix,
+    SuppressionsWithStdin,
+    NoExtensions,
+    /// Has its index in `--ext`.
+    EmptyExtension(usize),
+    TsconfigMissing(Vec<u8>),
+    UnsupportedFlag(&'static [u8]),
+    Fmt(InvalidFlag),
+}
 
-pub(crate) fn error<T>(parts: &[&[u8]]) -> Result<T, UsageError> {
-    Err(UsageError(parts.concat()))
+impl UsageError {
+    pub fn message(&self) -> Vec<u8> {
+        let cannot_parse = |options: &[u8]| [b"couldn't parse `", options, b"`: "].concat();
+        let native_plugins = || NativePlugins::names().collect::<Vec<_>>().join(", ");
+        let parts: &[&[u8]] = match self {
+            UsageError::UnknownOption {
+                option,
+                closest: Some(closest),
+            } => &[
+                b"Invalid option '",
+                option,
+                b"' - perhaps you meant '--",
+                closest,
+                b"'?",
+            ],
+            UsageError::UnknownOption { option, .. } => &[b"Invalid option '", option, b"'."],
+            UsageError::NotBoolean { name, value } => &[
+                b"Invalid value for option '",
+                name,
+                b"' - expected type Boolean, received value: ",
+                value,
+                b".",
+            ],
+            UsageError::NotObject { name, value } => &[
+                b"Invalid value for option '",
+                name,
+                b"' - expected type Object, received value: ",
+                value,
+                b".",
+            ],
+            UsageError::NotSeverity { name, value } => &[
+                b"Option ",
+                name,
+                b": '",
+                value,
+                b"' not one of off, warn, error, 0, 1, or 2.",
+            ],
+            UsageError::ValueRequired { name, value_type } => &[
+                b"Value for '",
+                name,
+                b"' of type '",
+                value_type,
+                b"' required.",
+            ],
+            UsageError::NotLastInGroup(short) => &[
+                b"Can't set argument '",
+                &[*short],
+                b"' when not last flag in a group of short flags.",
+            ],
+            UsageError::NegatedNonBoolean(name) => &[
+                b"Only use 'no-' prefix for Boolean options, not with '",
+                name,
+                b"'.",
+            ],
+            UsageError::NegativeNumber => &[b"No -NUM option defined."],
+            UsageError::UnknownFlavor(value) => {
+                &[b"--flavor must be eslint or oxlint, not \"", value, b"\""]
+            }
+            UsageError::WildcardNotOff(id) => &[
+                b"\"",
+                id,
+                b"\" can only be \"off\"\n  ",
+                b"To turn rules on, name them or use [lint.categories]",
+            ],
+            UsageError::InvalidFixType => &[
+                b"Invalid Options:\n- 'fixTypes' must be an array of any of \"directive\", \"problem\", \"suggestion\", and \"layout\".",
+            ],
+            UsageError::InvalidMaxWarnings(value) => &[
+                b"Invalid value for option 'max-warnings' - expected type Int, received value: ",
+                value,
+                b".",
+            ],
+            UsageError::InvalidConcurrency(value) => &[
+                b"Option concurrency: '",
+                value,
+                b"' is not a positive integer, 'auto' or 'off'.",
+            ],
+            UsageError::InvalidThreads(value) => {
+                &[b"--threads takes a number, not \"", value, b"\""]
+            }
+            UsageError::UnknownNativePlugin(name) => &[
+                b"Unknown plugin \"",
+                name,
+                b"\" in --native-plugin-rules\n  Available plugins: ",
+                &native_plugins().into_bytes(),
+            ],
+            UsageError::InvalidCacheStrategy(value) => &[
+                b"Option cache-strategy: '",
+                value,
+                b"' not one of metadata or content.",
+            ],
+            UsageError::DebugFilesCombined(options) => &[
+                &cannot_parse(options),
+                b"debug option 'files' cannot be combined with other debug options",
+            ],
+            UsageError::UnknownDebugOption { options, option } => &[
+                &cannot_parse(options),
+                b"'",
+                option,
+                b"' is not a known debug option",
+            ],
+            UsageError::StagedAndChanged => &[b"--staged and --changed cannot be used together"],
+            UsageError::InvalidFormatOption { name, value } => {
+                &[b"Invalid ", name, b" value: ", value, b"."]
+            }
+            UsageError::UnknownFormat(name) => &[
+                b"Unknown format \"",
+                name,
+                b"\"\n  Available formats: ",
+                Format::NAMES.as_bytes(),
+            ],
+            UsageError::Conflict(first, second) => &[
+                b"The --",
+                first,
+                b" option and the --",
+                second,
+                b" option cannot be used together.",
+            ],
+            UsageError::PrintConfigWithPatterns => {
+                &[b"The --print-config option must be used with exactly one file name."]
+            }
+            UsageError::PrintConfigWithStdin => {
+                &[b"The --print-config option is not available for piped-in code."]
+            }
+            UsageError::FixWithStdin => &[
+                b"The --fix option is not available for piped-in code; use --fix-dry-run instead.",
+            ],
+            UsageError::FixTypeWithoutFix => {
+                &[b"The --fix-type option requires either --fix or --fix-dry-run."]
+            }
+            UsageError::SuppressionsWithStdin => &[
+                b"The --suppress-all, --suppress-rule, and --prune-suppressions options cannot be used with piped-in code.",
+            ],
+            UsageError::NoExtensions => &[b"The --ext option value cannot be empty."],
+            UsageError::EmptyExtension(index) => &[
+                &format!("The --ext option arguments cannot be empty strings. Found an empty string at index {index}.")
+                    .into_bytes(),
+            ],
+            UsageError::TsconfigMissing(path) => &[
+                b"The tsconfig file \"",
+                &paths::to_native(path.clone()),
+                b"\" does not exist, Please provide a valid tsconfig file.",
+            ],
+            UsageError::UnsupportedFlag(flag) => &[b"bun lint does not support --", flag],
+            UsageError::Fmt(error) => &[&error.message()],
+        };
+        parts.concat()
+    }
 }
 
 /// One parsed command-line argument.
@@ -83,16 +291,8 @@ pub(crate) fn parse<'a>(
     let unknown = |option_text: &[u8], name: &[u8]| {
         let closest = (params.iter().filter_map(|param| param.names.long))
             .min_by_key(|long| strings::edit_distance(name.iter().copied(), *long));
-        match closest {
-            Some(closest) => error(&[
-                b"Invalid option '",
-                option_text,
-                b"' - perhaps you meant '--",
-                closest,
-                b"'?",
-            ]),
-            None => error(&[b"Invalid option '", option_text, b"'."]),
-        }
+        let option = option_text.to_vec();
+        Err(UsageError::UnknownOption { option, closest })
     };
     // The flag whose value is the next argument.
     let mut awaited: Option<&'static Param> = None;
@@ -101,13 +301,14 @@ pub(crate) fn parse<'a>(
     let boolean = |name: &[u8], value: &[u8]| match value {
         b"true" => Ok(true),
         b"false" => Ok(false),
-        _ => error(&[
-            b"Invalid value for option '",
-            name,
-            b"' - expected type Boolean, received value: ",
-            value,
-            b".",
-        ]),
+        _ => Err(UsageError::NotBoolean {
+            name: name.to_vec(),
+            value: value.to_vec(),
+        }),
+    };
+    let value_required = |param: &'static Param| UsageError::ValueRequired {
+        name: name_of(param),
+        value_type: param.id.value,
     };
     let flag = |param: &'static Param, value: Option<&'a [u8]>, is_on: bool| Argument::Flag {
         name: name_of(param),
@@ -130,13 +331,7 @@ pub(crate) fn parse<'a>(
             .count();
         if dashes > 0 && rest.first().is_some_and(u8::is_ascii_alphabetic) {
             if let Some(param) = awaited {
-                return error(&[
-                    b"Value for '",
-                    name_of(param),
-                    b"' of type '",
-                    param.id.value,
-                    b"' required.",
-                ]);
+                return Err(value_required(param));
             }
             let (name, value) = (&rest[..name_len], rest[name_len..].strip_prefix(b"="));
             if dashes == 1 {
@@ -151,13 +346,7 @@ pub(crate) fn parse<'a>(
                         (true, false, Some(value)) => take(flag(param, Some(value), true))?,
                         (true, false, None) => awaited = Some(param),
                         (_, true, _) => take(flag(param, None, true))?,
-                        (false, false, _) => {
-                            return error(&[
-                                b"Can't set argument '",
-                                &name[at..=at],
-                                b"' when not last flag in a group of short flags.",
-                            ]);
-                        }
+                        (false, false, _) => return Err(UsageError::NotLastInGroup(*short)),
                     }
                 }
                 continue;
@@ -175,11 +364,7 @@ pub(crate) fn parse<'a>(
                 }
                 (true, None) => take(flag(param, None, !is_negated))?,
                 (false, _) if is_negated => {
-                    return error(&[
-                        b"Only use 'no-' prefix for Boolean options, not with '",
-                        positive,
-                        b"'.",
-                    ]);
+                    return Err(UsageError::NegatedNonBoolean(positive.to_vec()));
                 }
                 (false, Some(value)) => take(flag(param, Some(value), true))?,
                 (false, None) if param.takes_value == clap::Values::OneOptional => {
@@ -195,7 +380,7 @@ pub(crate) fn parse<'a>(
                 .all(|byte| byte.is_ascii_digit() || *byte == b'.')
             && strings::count_char(number, b'.') <= 1
         {
-            return error(&[b"No -NUM option defined."]);
+            return Err(UsageError::NegativeNumber);
         } else if let Some(param) = awaited.take() {
             take(flag(param, Some(arg), true))?;
         } else {
@@ -203,13 +388,7 @@ pub(crate) fn parse<'a>(
         }
     }
     if let Some(param) = awaited {
-        return error(&[
-            b"Value for '",
-            name_of(param),
-            b"' of type '",
-            param.id.value,
-            b"' required.",
-        ]);
+        return Err(value_required(param));
     }
     rest_is_positional
         .into_iter()

@@ -17,14 +17,17 @@ pub(super) mod call {
 /// The first byte of a call's result.
 pub(super) mod result {
     pub(crate) const DONE: u8 = b'0';
-    /// Followed by text for [`LOAD`](super::call::LOAD), and by the JSON `[rule, message, line]` for
-    /// [`LINT`](super::call::LINT), with three more for each further rule: [`Failure::others`](super::Failure::others).
+    /// Followed by text for [`LOAD`](super::call::LOAD), and by the JSON `[rule, message, line, wanted]` for
+    /// [`LINT`](super::call::LINT), with four more for each further rule: [`Failure::others`](super::Failure::others).
+    /// `wanted` is `true` if the rule needs types, or what it read from them that isn't known.
     pub(crate) const FAILED: u8 = b'1';
     /// JSON: the indices of the plugins that have to be loaded before the file can be linted.
     pub(crate) const NEEDS_PLUGINS: u8 = b'2';
     /// The file's settings have to be loaded before it can be linted. See
     /// [`LOAD_SETTINGS`](super::call::LOAD_SETTINGS).
     pub(crate) const NEEDS_SETTINGS: u8 = b'6';
+    /// Like [`FAILED`] for [`LOAD`](super::call::LOAD), if the plugin itself is missing.
+    pub(crate) const NOT_FOUND: u8 = b'8';
 }
 
 /// The program's requests.

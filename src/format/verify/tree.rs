@@ -14,7 +14,7 @@
 //! child's ids are compared. If everything matches, the trees are the same. If not, that proves nothing, and
 //! the trees are walked.
 
-use super::Difference;
+use super::{Difference, What};
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::FormatOptions;
 use bun_lint::ast::{Expr as ExprHandle, File, Handle};
@@ -281,7 +281,7 @@ struct Walk<'a, 'f> {
     imports_can_move: bool,
     /// The formatter sorts Tailwind CSS classes.
     classes_can_move: bool,
-    difference: Option<(&'static str, u32, u32)>,
+    difference: Option<(What, u32, u32)>,
 }
 
 /// True if `a` and `b` contain the same set of words, regardless of order and repetition.
@@ -313,7 +313,7 @@ pub fn compare<'f>(
     if after.has_syntax_errors {
         let at = after.diagnostics.first().map_or(0, |it| it.start);
         return Err(Difference::new(
-            "a syntax error",
+            What::SyntaxError,
             (before.text, 0),
             (after.text, at),
         ));
@@ -365,8 +365,7 @@ pub fn compare<'f>(
             options.jsdoc.is_some(),
         ),
         Err(()) => {
-            let (what, at_before, at_after) =
-                walk.difference.unwrap_or(("the programs differ", 0, 0));
+            let (what, at_before, at_after) = walk.difference.unwrap_or((What::Programs, 0, 0));
             Err(Difference::new(
                 what,
                 (before.text, at_before),
@@ -378,7 +377,7 @@ pub fn compare<'f>(
 
 macro_rules! both {
     // Evaluates to the two nodes if both exist. Returns from the function if one or both are missing.
-    ($self:ident, $list:ident, $a:expr, $b:expr, $what:literal) => {
+    ($self:ident, $list:ident, $a:expr, $b:expr, $what:expr) => {
         match ($self.a.$list.get($a.idx()), $self.b.$list.get($b.idx())) {
             (Some(x), Some(y)) => (*x, *y),
             (None, None) => return Ok(()),
@@ -401,7 +400,7 @@ impl Walk<'_, '_> {
                 it.pats.len(),
             ]
         };
-        self.check(lengths(a) == lengths(b) && a.ids == b.ids, "")?;
+        self.check(lengths(a) == lengths(b) && a.ids == b.ids, What::Programs)?;
         for (id, (x, y)) in (0..).map(ExprId).zip(a.exprs.iter().zip(b.exprs)) {
             self.expr_kind((id, x), (id, y))?;
         }
@@ -425,7 +424,7 @@ impl Walk<'_, '_> {
 impl Walk<'_, '_> {
     #[cold]
     #[optimize(size)]
-    fn differ(&mut self, what: &'static str, before: u32, after: u32) -> Same {
+    fn differ(&mut self, what: What, before: u32, after: u32) -> Same {
         self.difference = Some((what, before, after));
         Err(())
     }
@@ -450,7 +449,7 @@ impl Walk<'_, '_> {
     /// Reports a difference whose position isn't known here. A caller that knows it fills it in.
     #[cold]
     #[optimize(size)]
-    fn differ_somewhere(&mut self, what: &'static str) -> Same {
+    fn differ_somewhere(&mut self, what: What) -> Same {
         self.differ(what, u32::MAX, u32::MAX)
     }
 
@@ -479,7 +478,7 @@ impl Walk<'_, '_> {
 
     #[inline]
     #[optimize(size)]
-    fn check(&mut self, is_same: bool, what: &'static str) -> Same {
+    fn check(&mut self, is_same: bool, what: What) -> Same {
         match is_same {
             true => Ok(()),
             false => self.differ_somewhere(what),
@@ -534,7 +533,7 @@ impl Walk<'_, '_> {
 
     #[inline]
     #[optimize(size)]
-    fn atom(&mut self, a: Atom, b: Atom, what: &'static str) -> Same {
+    fn atom(&mut self, a: Atom, b: Atom, what: What) -> Same {
         match self.is_same_atom(a, b) {
             true => Ok(()),
             false => self.differ_somewhere(what),
@@ -547,10 +546,10 @@ impl Walk<'_, '_> {
             self.a.names.get(a.range()).unwrap_or_default(),
             self.b.names.get(b.range()).unwrap_or_default(),
         );
-        self.check(xs.len() == ys.len(), "the number of names")?;
+        self.check(xs.len() == ys.len(), What::NumberOfNames)?;
         for (x, y) in xs.iter().zip(ys) {
             if !self.is_same_atom(x.text, y.text) {
-                return self.differ("a name", x.pos(), y.pos());
+                return self.differ(What::Name, x.pos(), y.pos());
             }
         }
         Ok(())
@@ -566,7 +565,7 @@ impl Walk<'_, '_> {
                 NameKind::Identifier | NameKind::StringLiteral | NameKind::NumericLiteral
             )
         };
-        self.check(a == b || (is_plain(a) && is_plain(b)), "the kind of a name")
+        self.check(a == b || (is_plain(a) && is_plain(b)), What::KindOfName)
     }
 
     /// `at` holds the positions of the two keys.
@@ -587,19 +586,19 @@ impl Walk<'_, '_> {
                 let is_number = |text: &[u8]| text.first().is_some_and(u8::is_ascii_digit);
                 self.check(
                     (!is_number(x) && !is_number(y)) || word(x).eq_ignore_ascii_case(word(y)),
-                    "a key",
+                    What::Key,
                 )
             }
             (PropKey::Name(x), PropKey::Name(y)) => {
-                self.atom(x, y, "a key")?;
+                self.atom(x, y, What::Key)?;
                 match self.is_sorted(x, y) {
                     true => Ok(()),
                     false => self.name_spelling(at),
                 }
             }
-            (PropKey::Private(x), PropKey::Private(y)) => self.atom(x, y, "a key"),
+            (PropKey::Private(x), PropKey::Private(y)) => self.atom(x, y, What::Key),
             (PropKey::Computed(x), PropKey::Computed(y)) => self.expr(x, y),
-            _ => self.differ_somewhere("the kind of a key"),
+            _ => self.differ_somewhere(What::KindOfKey),
         }
     }
 
@@ -619,7 +618,7 @@ impl Walk<'_, '_> {
             true => Ok(()),
             false => self.check(
                 is_literal_name_same((self.a, at.0), (self.b, at.1)),
-                "how a key is written",
+                What::SpellingOfKey,
             ),
         }
     }
@@ -655,11 +654,11 @@ impl Walk<'_, '_> {
         }
         let mut xs = self.a.modifiers.get(a.range()).unwrap_or_default();
         let mut ys = self.b.modifiers.get(b.range()).unwrap_or_default();
-        self.check(xs.len() == ys.len(), "the number of modifiers")?;
+        self.check(xs.len() == ys.len(), What::NumberOfModifiers)?;
         loop {
             self.check(
                 take_keywords(&mut xs) == take_keywords(&mut ys),
-                "the modifiers",
+                What::Modifiers,
             )?;
             match (xs.split_first(), ys.split_first()) {
                 (Some((x, rest)), Some((y, rest2))) => {
@@ -667,12 +666,12 @@ impl Walk<'_, '_> {
                         (ModifierKind::Decorator(x), ModifierKind::Decorator(y)) => {
                             self.expr(x, y)?
                         }
-                        (x, y) => self.check(x == y, "the modifiers")?,
+                        (x, y) => self.check(x == y, What::Modifiers)?,
                     }
                     (xs, ys) = (rest, rest2);
                 }
                 (None, None) => return Ok(()),
-                _ => return self.differ_somewhere("the modifiers"),
+                _ => return self.differ_somewhere(What::Modifiers),
             }
         }
     }
@@ -686,7 +685,7 @@ impl Walk<'_, '_> {
         self.body(a.body, b.body)?;
         self.check(
             a.with_bodies.len() == b.with_bodies.len(),
-            "the number of `with` statements",
+            What::NumberOfWithStatements,
         )?;
         self.module_specifiers()?;
         if self.imports_can_move {
@@ -694,7 +693,7 @@ impl Walk<'_, '_> {
         }
         self.check(
             a.import_attributes.len() == b.import_attributes.len(),
-            "the number of import attributes",
+            What::NumberOfImportAttributes,
         )?;
         for (x, y) in a.import_attributes.iter().zip(b.import_attributes) {
             self.import_attributes(*x, *y)?;
@@ -726,7 +725,7 @@ impl Walk<'_, '_> {
                 Some(at) => _ = before.swap_remove(at),
                 None if diagnostic.code == TRAILING_COMMA_NOT_ALLOWED
                     && is_before_closing_bracket(diagnostic.start) => {}
-                None => return self.differ("what the parser says", 0, diagnostic.start),
+                None => return self.differ(What::Diagnostics, 0, diagnostic.start),
             }
         }
         Ok(())
@@ -751,7 +750,7 @@ impl Walk<'_, '_> {
                 string_at_start(self.b.from(y)),
             ) && !is_same_string(p, q)
             {
-                return self.differ("how a string is written", x, y);
+                return self.differ(What::SpellingOfString, x, y);
             }
         }
         Ok(())
@@ -771,7 +770,7 @@ impl Walk<'_, '_> {
             .unwrap_or_default()
         }
         if keyword(self.a.from(a.0)) != keyword(self.b.from(b.0)) {
-            return self.differ("the keyword of import attributes", a.0, b.0);
+            return self.differ(What::KeywordOfImportAttributes, a.0, b.0);
         }
         self.expr(a.1, b.1)
     }
@@ -789,7 +788,7 @@ impl Walk<'_, '_> {
             sorted(self.b, &self.scratch.imports.1),
         );
         if !xs.iter().map(|it| &it.0).eq(ys.iter().map(|it| &it.0)) {
-            return self.differ("the imports", 0, 0);
+            return self.differ(What::Imports, 0, 0);
         }
         // The attributes of exports and of import types stay in place.
         let others = |program: &Program<'_>,
@@ -800,7 +799,7 @@ impl Walk<'_, '_> {
                 .collect()
         };
         let (more, more2) = (others(self.a, &xs), others(self.b, &ys));
-        self.check(more.len() == more2.len(), "the number of import attributes")?;
+        self.check(more.len() == more2.len(), What::NumberOfImportAttributes)?;
         for pair in xs
             .iter()
             .map(|it| it.1)
@@ -810,7 +809,7 @@ impl Walk<'_, '_> {
             match pair {
                 (Some(x), Some(y)) => self.import_attributes(x, y)?,
                 (None, None) => {}
-                _ => return self.differ("the attributes of an import", 0, 0),
+                _ => return self.differ(What::AttributesOfImport, 0, 0),
             }
         }
         Ok(())
@@ -830,7 +829,7 @@ impl Walk<'_, '_> {
         };
         self.check(
             directives(self.a, a) == directives(self.b, b),
-            "the number of directives",
+            What::NumberOfDirectives,
         )?;
         self.stmt_list(a, b)
     }
@@ -875,7 +874,7 @@ impl Walk<'_, '_> {
                             .map_or(program.text.len() as u32, |it| it.start)
                     };
                     let (before, after) = (start(self.a, x), start(self.b, y));
-                    return self.differ("the number of statements", before, after);
+                    return self.differ(What::NumberOfStatements, before, after);
                 }
             }
             i += 1;
@@ -894,13 +893,9 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn stmt_in_depth(&mut self, a: StmtId, b: StmtId) -> Same {
-        let (x, y) = both!(self, stmts, a, b, "a statement is missing");
+        let (x, y) = both!(self, stmts, a, b, What::MissingStatement);
         if !self.stack.is_safe_to_recurse() {
-            return self.differ(
-                "the code is nested too deeply to compare it",
-                x.start,
-                y.start,
-            );
+            return self.differ(What::NestedTooDeeply, x.start, y.start);
         }
         let result = self
             .modifiers(
@@ -923,9 +918,9 @@ impl Walk<'_, '_> {
             | (ExportDefault(x), ExportDefault(y))
             | (ExportAssign(x), ExportAssign(y)) => self.expr(x, y),
             (Var(x), Var(y)) => {
-                self.check(x.len() == y.len(), "the number of declarations")?;
+                self.check(x.len() == y.len(), What::NumberOfDeclarations)?;
                 // The keyword is stored on the declarators, so it can't be compared without one.
-                self.check(!x.is_empty(), "a declaration of nothing")?;
+                self.check(!x.is_empty(), What::EmptyDeclaration)?;
                 x.iter()
                     .zip(y.iter())
                     .try_for_each(|(x, y)| self.var_decl(x, y))?;
@@ -938,9 +933,9 @@ impl Walk<'_, '_> {
             (Fn(x), Fn(y)) => self.func(x, y),
             (Class(x), Class(y)) => self.class(x, y),
             (Interface(x), Interface(y)) => {
-                let (i, j) = both!(self, interfaces, x, y, "an interface is missing");
-                self.atom(i.name, j.name, "the name of an interface")?;
-                self.check(i.flags == j.flags, "the modifiers of an interface")?;
+                let (i, j) = both!(self, interfaces, x, y, What::MissingInterface);
+                self.atom(i.name, j.name, What::NameOfInterface)?;
+                self.check(i.flags == j.flags, What::ModifiersOfInterface)?;
                 self.type_params(i.type_params, j.type_params)?;
                 self.type_list(i.extends, j.extends)?;
                 self.type_list(i.other_heritage, j.other_heritage)?;
@@ -948,23 +943,23 @@ impl Walk<'_, '_> {
                 self.members(i.members, j.members)
             }
             (TypeAlias(x), TypeAlias(y)) => {
-                let (i, j) = both!(self, aliases, x, y, "a type alias is missing");
-                self.atom(i.name, j.name, "the name of a type alias")?;
-                self.check(i.flags == j.flags, "the modifiers of a type alias")?;
+                let (i, j) = both!(self, aliases, x, y, What::MissingTypeAlias);
+                self.atom(i.name, j.name, What::NameOfTypeAlias)?;
+                self.check(i.flags == j.flags, What::ModifiersOfTypeAlias)?;
                 self.type_params(i.type_params, j.type_params)?;
                 self.ty(i.ty, j.ty)
             }
             (Enum(x), Enum(y)) => {
-                let (i, j) = both!(self, enums, x, y, "an enum is missing");
-                self.atom(i.name, j.name, "the name of an enum")?;
-                self.check(i.flags == j.flags, "the modifiers of an enum")?;
+                let (i, j) = both!(self, enums, x, y, What::MissingEnum);
+                self.atom(i.name, j.name, What::NameOfEnum)?;
+                self.check(i.flags == j.flags, What::ModifiersOfEnum)?;
                 self.check(
                     i.members.len() == j.members.len(),
-                    "the number of members of an enum",
+                    What::NumberOfMembersOfEnum,
                 )?;
                 for (m, n) in i.members.iter().zip(j.members.iter()) {
-                    let (m, n) = both!(self, enum_members, m, n, "a member of an enum is missing");
-                    let result = (self.atom(m.name, n.name, "the name of a member of an enum"))
+                    let (m, n) = both!(self, enum_members, m, n, What::MissingMemberOfEnum);
+                    let result = (self.atom(m.name, n.name, What::NameOfMemberOfEnum))
                         .and_then(|()| self.name_spelling((m.pos, n.pos)))
                         .and_then(|()| self.name_kind(m.name_kind, n.name_kind))
                         .and_then(|()| self.expr(m.computed_name, n.computed_name))
@@ -974,19 +969,19 @@ impl Walk<'_, '_> {
                 Ok(())
             }
             (Module(x), Module(y)) => {
-                let (i, j) = both!(self, modules, x, y, "a namespace is missing");
+                let (i, j) = both!(self, modules, x, y, What::MissingNamespace);
                 match (i.name, j.name) {
                     (ModuleName::Ident(x), ModuleName::Ident(y))
                     | (ModuleName::String(x), ModuleName::String(y)) => {
-                        self.atom(x, y, "the name of a namespace")?;
+                        self.atom(x, y, What::NameOfNamespace)?;
                         self.name_spelling((i.name_pos, j.name_pos))?;
                     }
                     (ModuleName::Global, ModuleName::Global) => {}
-                    _ => return self.differ_somewhere("the kind of a namespace"),
+                    _ => return self.differ_somewhere(What::KindOfNamespace),
                 }
                 let is_same = (i.flags, i.has_body, i.specifies_module)
                     == (j.flags, j.has_body, j.specifies_module);
-                self.check(is_same, "the keywords of a namespace")?;
+                self.check(is_same, What::KeywordsOfNamespace)?;
                 self.ty(i.attributes, j.attributes)?;
                 self.stmt_list(i.body, j.body)
             }
@@ -1047,14 +1042,11 @@ impl Walk<'_, '_> {
                     is_await: is_await2,
                 },
             ) => {
-                self.check(is_await == is_await2, "`await` after `for`")?;
+                self.check(is_await == is_await2, What::AwaitAfterFor)?;
                 // The parser doesn't report `for (async of a)`, which needs parentheses around the name.
                 let is_bare_async = matches!(self.b.stmts.get(left2.idx()), Some(Stmt { kind: Expr(e), .. })
                     if matches!(self.b.exprs.get(e.idx()), Some(it) if self.b.slice(it.pos, it.end) == b"async") && !self.b.is_parenthesized(*e));
-                self.check(
-                    is_await2 || !is_bare_async,
-                    "the parentheses around `async`",
-                )?;
+                self.check(is_await2 || !is_bare_async, What::ParenthesesAroundAsync)?;
                 self.stmt(left, left2)?;
                 self.expr(expr, expr2)?;
                 self.stmt(body, body2)
@@ -1095,9 +1087,9 @@ impl Walk<'_, '_> {
                 },
             ) => {
                 self.expr(expr, expr2)?;
-                self.check(cases.len() == cases2.len(), "the number of cases")?;
+                self.check(cases.len() == cases2.len(), What::NumberOfCases)?;
                 for (c, d) in cases.iter().zip(cases2.iter()) {
-                    let (c, d) = both!(self, cases, c, d, "a case is missing");
+                    let (c, d) = both!(self, cases, c, d, What::MissingCase);
                     let result = self
                         .expr(c.test, d.test)
                         .and_then(|()| self.stmt_list(c.body, d.body));
@@ -1124,10 +1116,8 @@ impl Walk<'_, '_> {
                 self.stmt(handler, handler2)?;
                 self.stmt(finalizer, finalizer2)
             }
-            (Break(x), Break(y)) | (Continue(x), Continue(y)) => self.atom(x, y, "a label"),
-            (ExportAsNamespace(x), ExportAsNamespace(y)) => {
-                self.atom(x, y, "the name of a namespace")
-            }
+            (Break(x), Break(y)) | (Continue(x), Continue(y)) => self.atom(x, y, What::Label),
+            (ExportAsNamespace(x), ExportAsNamespace(y)) => self.atom(x, y, What::NameOfNamespace),
             (
                 Labeled { label, body },
                 Labeled {
@@ -1135,71 +1125,71 @@ impl Walk<'_, '_> {
                     body: body2,
                 },
             ) => {
-                self.atom(label, label2, "a label")?;
+                self.atom(label, label2, What::Label)?;
                 self.stmt(body, body2)
             }
             (Import(x), Import(y)) => {
-                let (i, j) = both!(self, imports, x, y, "an import is missing");
-                self.atom(i.spec, j.spec, "a module specifier")?;
-                self.atom(i.default, j.default, "the name of a default import")?;
-                self.atom(i.namespace, j.namespace, "the name of a namespace import")?;
+                let (i, j) = both!(self, imports, x, y, What::MissingImport);
+                self.atom(i.spec, j.spec, What::ModuleSpecifier)?;
+                self.atom(i.default, j.default, What::NameOfDefaultImport)?;
+                self.atom(i.namespace, j.namespace, What::NameOfNamespaceImport)?;
                 let is_same = (i.type_only, i.phase, i.mode) == (j.type_only, j.phase, j.mode);
-                self.check(is_same, "the keywords of an import")?;
+                self.check(is_same, What::KeywordsOfImport)?;
                 // Allowed: `import a, {} from "a"` becomes `import a from "a"`.
                 let has_braces = |it: &bun_sema::hir::Import| {
                     it.has_named_imports
                         && !(it.named.is_empty()
                             && (it.default.is_some() || it.namespace.is_some()))
                 };
-                self.check(has_braces(&i) == has_braces(&j), "the braces of an import")?;
+                self.check(has_braces(&i) == has_braces(&j), What::BracesOfImport)?;
                 self.check(
                     i.named.len() == j.named.len(),
-                    "the number of names of an import",
+                    What::NumberOfImportSpecifiers,
                 )?;
                 for (s, t) in i.named.iter().zip(j.named.iter()) {
-                    let (s, t) = both!(self, import_specs, s, t, "a name of an import is missing");
+                    let (s, t) = both!(self, import_specs, s, t, What::MissingImportSpecifier);
                     let is_same = self.is_same_atom(s.imported, t.imported)
                         && self.is_same_atom(s.local, t.local)
                         && s.type_only == t.type_only;
                     if !is_same {
-                        return self.differ("a name of an import", s.start, t.start);
+                        return self.differ(What::ImportSpecifier, s.start, t.start);
                     }
                     self.name_spelling((s.imported_pos, t.imported_pos))?;
                 }
                 Ok(())
             }
             (ImportEquals(x), ImportEquals(y)) => {
-                let (i, j) = both!(self, import_equals, x, y, "an import is missing");
-                self.atom(i.name, j.name, "the name of an import")?;
-                self.check(i.flags == j.flags, "the modifiers of an import")?;
+                let (i, j) = both!(self, import_equals, x, y, What::MissingImport);
+                self.atom(i.name, j.name, What::NameOfImport)?;
+                self.check(i.flags == j.flags, What::ModifiersOfImport)?;
                 self.expr(i.expression, j.expression)?;
                 match (i.target, j.target) {
                     (ImportEqualsTarget::Require(x), ImportEqualsTarget::Require(y)) => {
-                        self.atom(x, y, "a module specifier")
+                        self.atom(x, y, What::ModuleSpecifier)
                     }
                     (ImportEqualsTarget::Entity(x), ImportEqualsTarget::Entity(y)) => {
                         self.entity_name(x, y)
                     }
-                    _ => self.differ_somewhere("what is imported"),
+                    _ => self.differ_somewhere(What::WhatIsImported),
                 }
             }
             (ExportNamed(x), ExportNamed(y)) => {
-                let (i, j) = both!(self, exports, x, y, "an export is missing");
-                self.atom(i.spec, j.spec, "a module specifier")?;
+                let (i, j) = both!(self, exports, x, y, What::MissingExport);
+                self.atom(i.spec, j.spec, What::ModuleSpecifier)?;
                 let is_same = (i.has_module_specifier, i.type_only, i.mode)
                     == (j.has_module_specifier, j.type_only, j.mode);
-                self.check(is_same, "the keywords of an export")?;
+                self.check(is_same, What::KeywordsOfExport)?;
                 self.check(
                     i.items.len() == j.items.len(),
-                    "the number of names of an export",
+                    What::NumberOfExportSpecifiers,
                 )?;
                 for (s, t) in i.items.iter().zip(j.items.iter()) {
-                    let (s, t) = both!(self, export_specs, s, t, "a name of an export is missing");
+                    let (s, t) = both!(self, export_specs, s, t, What::MissingExportSpecifier);
                     let is_same = self.is_same_atom(s.local, t.local)
                         && self.is_same_atom(s.exported, t.exported)
                         && s.type_only == t.type_only;
                     if !is_same {
-                        return self.differ("a name of an export", s.start, t.start);
+                        return self.differ(What::ExportSpecifier, s.start, t.start);
                     }
                     self.name_spelling((s.local_pos, t.local_pos))?;
                     self.name_spelling((s.pos, t.pos))?;
@@ -1224,17 +1214,17 @@ impl Walk<'_, '_> {
                     ..
                 },
             ) => {
-                self.atom(spec, spec2, "a module specifier")?;
-                self.atom(alias, alias2, "the name of an export")?;
+                self.atom(spec, spec2, What::ModuleSpecifier)?;
+                self.atom(alias, alias2, What::NameOfExport)?;
                 if alias.is_some() {
                     self.name_spelling((alias_pos, alias_pos2))?;
                 }
                 self.check(
                     (type_only, mode) == (type_only2, mode2),
-                    "the keywords of an export",
+                    What::KeywordsOfExport,
                 )
             }
-            _ => self.differ_somewhere("the kind of a statement"),
+            _ => self.differ_somewhere(What::KindOfStatement),
         }
     }
 
@@ -1244,7 +1234,7 @@ impl Walk<'_, '_> {
     fn no_comma_follows(&mut self, end: Option<u32>) -> Same {
         match end.map(|end| skip_trivia(self.b.text, end)) {
             Some(next) if self.b.text.get(next as usize) == Some(&b',') => {
-                self.differ("a comma", u32::MAX, next)
+                self.differ(What::Comma, u32::MAX, next)
             }
             _ => Ok(()),
         }
@@ -1252,10 +1242,10 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn var_decl(&mut self, a: VarDeclId, b: VarDeclId) -> Same {
-        let (x, y) = both!(self, var_decls, a, b, "a declaration is missing");
+        let (x, y) = both!(self, var_decls, a, b, What::MissingDeclaration);
         self.check(
             (x.kind, x.flags) == (y.kind, y.flags),
-            "the keyword of a declaration",
+            What::KeywordOfDeclaration,
         )?;
         self.pat(x.pat, y.pat)?;
         self.ty(x.ty, y.ty)?;
@@ -1275,7 +1265,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn pat_in_depth(&mut self, a: PatId, b: PatId) -> Same {
-        let (x, y) = both!(self, pats, a, b, "a pattern is missing");
+        let (x, y) = both!(self, pats, a, b, What::MissingPattern);
         let result = self.pat_kind(x.kind, y.kind);
         self.at(result, x.pos, y.pos)
     }
@@ -1284,18 +1274,18 @@ impl Walk<'_, '_> {
     fn pat_kind(&mut self, x: PatKind, y: PatKind) -> Same {
         match (x, y) {
             (PatKind::Missing, PatKind::Missing) => Ok(()),
-            (PatKind::Ident(x), PatKind::Ident(y)) => self.atom(x, y, "a name"),
+            (PatKind::Ident(x), PatKind::Ident(y)) => self.atom(x, y, What::Name),
             (PatKind::Object(x), PatKind::Object(y)) => self.pat_props(x, y),
             (PatKind::Array(x), PatKind::Array(y)) => self.pat_elems(x, y),
-            _ => self.differ_somewhere("the kind of a pattern"),
+            _ => self.differ_somewhere(What::KindOfPattern),
         }
     }
 
     #[optimize(size)]
     fn pat_props(&mut self, a: Span<PatPropId>, b: Span<PatPropId>) -> Same {
-        self.check(a.len() == b.len(), "the number of properties of a pattern")?;
+        self.check(a.len() == b.len(), What::NumberOfPropertiesOfPattern)?;
         for (p, q) in a.iter().zip(b.iter()) {
-            let (p, q) = both!(self, pat_props, p, q, "a property of a pattern is missing");
+            let (p, q) = both!(self, pat_props, p, q, What::MissingPropertyOfPattern);
             // `{ a }` and `{ a: a }` are the same tree.
             let is_shorthand = |program: &Program<'_>, it: &PatProp| {
                 program
@@ -1305,7 +1295,7 @@ impl Walk<'_, '_> {
             };
             let is_same =
                 p.is_rest == q.is_rest && is_shorthand(self.a, &p) == is_shorthand(self.b, &q);
-            let result = (self.check(is_same, "the form of a property of a pattern"))
+            let result = (self.check(is_same, What::FormOfPropertyOfPattern))
                 .and_then(|()| self.name_kind(p.name_kind, q.name_kind))
                 .and_then(|()| self.key(p.key, q.key, (p.key_pos, q.key_pos)))
                 .and_then(|()| self.pat(p.value, q.value))
@@ -1317,13 +1307,10 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn pat_elems(&mut self, a: Span<PatElemId>, b: Span<PatElemId>) -> Same {
-        self.check(a.len() == b.len(), "the number of elements of a pattern")?;
+        self.check(a.len() == b.len(), What::NumberOfElementsOfPattern)?;
         for (p, q) in a.iter().zip(b.iter()) {
-            let (p, q) = both!(self, pat_elems, p, q, "an element of a pattern is missing");
-            self.check(
-                p.is_rest == q.is_rest,
-                "the `...` of an element of a pattern",
-            )?;
+            let (p, q) = both!(self, pat_elems, p, q, What::MissingElementOfPattern);
+            self.check(p.is_rest == q.is_rest, What::RestOfPattern)?;
             self.pat(p.pat, q.pat)?;
             self.expr(p.default, q.default)?;
         }
@@ -1334,7 +1321,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn type_params(&mut self, a: Span<TypeParamId>, b: Span<TypeParamId>) -> Same {
-        self.check(a.len() == b.len(), "the number of type parameters")?;
+        self.check(a.len() == b.len(), What::NumberOfTypeParameters)?;
         a.iter()
             .zip(b.iter())
             .try_for_each(|(x, y)| self.type_param(x, y))
@@ -1342,9 +1329,9 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn type_param(&mut self, a: TypeParamId, b: TypeParamId) -> Same {
-        let (x, y) = both!(self, type_params, a, b, "a type parameter is missing");
-        let result = (self.atom(x.name, y.name, "the name of a type parameter"))
-            .and_then(|()| self.check(x.flags == y.flags, "the modifiers of a type parameter"))
+        let (x, y) = both!(self, type_params, a, b, What::MissingTypeParameter);
+        let result = (self.atom(x.name, y.name, What::NameOfTypeParameter))
+            .and_then(|()| self.check(x.flags == y.flags, What::ModifiersOfTypeParameter))
             .and_then(|()| self.modifiers(x.modifiers, y.modifiers))
             .and_then(|()| self.ty(x.constraint, y.constraint))
             .and_then(|()| self.ty(x.default, y.default));
@@ -1353,8 +1340,8 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn param(&mut self, a: ParamId, b: ParamId) -> Same {
-        let (x, y) = both!(self, params, a, b, "a parameter is missing");
-        let result = (self.check(x.flags == y.flags, "the modifiers of a parameter"))
+        let (x, y) = both!(self, params, a, b, What::MissingParameter);
+        let result = (self.check(x.flags == y.flags, What::ModifiersOfParameter))
             .and_then(|()| self.modifiers(self.a.param_modifiers(a), self.b.param_modifiers(b)))
             .and_then(|()| self.pat(x.pat, y.pat))
             .and_then(|()| self.ty(x.ty, y.ty))
@@ -1364,7 +1351,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn func(&mut self, a: FnId, b: FnId) -> Same {
-        let (x, y) = both!(self, fns, a, b, "a function is missing");
+        let (x, y) = both!(self, fns, a, b, What::MissingFunction);
         let result = self.func_parts(&x, &y);
         self.at(result, x.start, y.start)
     }
@@ -1374,25 +1361,25 @@ impl Walk<'_, '_> {
         self.check(
             (function_kind(x), without_name_kind(x.flags))
                 == (function_kind(y), without_name_kind(y.flags)),
-            "the kind of a function",
+            What::KindOfFunction,
         )?;
-        self.atom(x.name, y.name, "the name of a function")?;
+        self.atom(x.name, y.name, What::NameOfFunction)?;
         self.type_params(x.type_params, y.type_params)?;
         self.param(x.this_param, y.this_param)?;
-        self.check(x.params.len() == y.params.len(), "the number of parameters")?;
+        self.check(x.params.len() == y.params.len(), What::NumberOfParameters)?;
         (x.params.iter().zip(y.params.iter())).try_for_each(|(x, y)| self.param(x, y))?;
         self.ty(x.ret, y.ret)?;
         match (x.body, y.body) {
             (FnBody::None, FnBody::None) => Ok(()),
             (FnBody::Block(x), FnBody::Block(y)) => self.body(x, y),
             (FnBody::Expr(x), FnBody::Expr(y)) => self.expr(x, y),
-            _ => self.differ_somewhere("the kind of the body of a function"),
+            _ => self.differ_somewhere(What::KindOfBodyOfFunction),
         }
     }
 
     #[optimize(size)]
     fn members(&mut self, a: Span<MemberId>, b: Span<MemberId>) -> Same {
-        self.check(a.len() == b.len(), "the number of members")?;
+        self.check(a.len() == b.len(), What::NumberOfMembers)?;
         a.iter()
             .zip(b.iter())
             .try_for_each(|(x, y)| self.member(x, y))
@@ -1400,7 +1387,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn member(&mut self, a: MemberId, b: MemberId) -> Same {
-        let (x, y) = both!(self, members, a, b, "a member is missing");
+        let (x, y) = both!(self, members, a, b, What::MissingMember);
         let form = |it: &Member, program: &Program<'_>| {
             let is_constructor = it.kind == MemberKind::Constructor
                 || (it.kind == MemberKind::Method
@@ -1417,7 +1404,7 @@ impl Walk<'_, '_> {
                 without_name_kind(it.flags),
             )
         };
-        let result = (self.check(form(&x, self.a) == form(&y, self.b), "the kind of a member"))
+        let result = (self.check(form(&x, self.a) == form(&y, self.b), What::KindOfMember))
             .and_then(|()| self.key(x.key, y.key, (x.name_pos, y.name_pos)))
             .and_then(|()| self.modifiers(x.modifiers, y.modifiers))
             .and_then(|()| self.func(x.func, y.func))
@@ -1432,9 +1419,9 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn class(&mut self, a: ClassId, b: ClassId) -> Same {
-        let (x, y) = both!(self, classes, a, b, "a class is missing");
-        let result = (self.atom(x.name, y.name, "the name of a class"))
-            .and_then(|()| self.check(x.flags == y.flags, "the modifiers of a class"))
+        let (x, y) = both!(self, classes, a, b, What::MissingClass);
+        let result = (self.atom(x.name, y.name, What::NameOfClass))
+            .and_then(|()| self.check(x.flags == y.flags, What::ModifiersOfClass))
             .and_then(|()| self.modifiers(x.modifiers, y.modifiers))
             .and_then(|()| self.type_params(x.type_params, y.type_params))
             .and_then(|()| self.expr(x.extends, y.extends))
@@ -1470,7 +1457,7 @@ impl Walk<'_, '_> {
             .iter()
             .find(ends_with_a_comma)
         {
-            Some(member) => self.differ("a comma", u32::MAX, member.loc.end - 1),
+            Some(member) => self.differ(What::Comma, u32::MAX, member.loc.end - 1),
             None => Ok(()),
         }
     }
@@ -1489,7 +1476,7 @@ impl Walk<'_, '_> {
     #[optimize(size)]
     fn expr_list_in_depth(&mut self, a: IdList<ExprId>, b: IdList<ExprId>) -> Same {
         let (xs, ys) = (self.a.ids_of(a), self.b.ids_of(b));
-        self.check(xs.len() == ys.len(), "the number of expressions in a list")?;
+        self.check(xs.len() == ys.len(), What::NumberOfExpressionsInList)?;
         xs.iter()
             .zip(ys)
             .try_for_each(|(&x, &y)| self.expr(ExprId(x), ExprId(y)))
@@ -1497,11 +1484,11 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn props(&mut self, a: Span<PropId>, b: Span<PropId>) -> Same {
-        self.check(a.len() == b.len(), "the number of properties")?;
+        self.check(a.len() == b.len(), What::NumberOfProperties)?;
         for (p, q) in a.iter().zip(b.iter()) {
-            let (x, y) = both!(self, props, p, q, "a property is missing");
+            let (x, y) = both!(self, props, p, q, What::MissingProperty);
             let is_same = x.kind == y.kind && (x.postfix_token == 0) == (y.postfix_token == 0);
-            let result = (self.check(is_same, "the kind of a property"))
+            let result = (self.check(is_same, What::KindOfProperty))
                 .and_then(|()| self.name_kind(x.name_kind, y.name_kind))
                 .and_then(|()| match x.kind {
                     PropKind::Spread => Ok(()),
@@ -1519,8 +1506,8 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn call(&mut self, a: CallId, b: CallId) -> Same {
-        let (x, y) = both!(self, calls, a, b, "a call is missing");
-        self.check(x.chain == y.chain, "the `?.` of a call")?;
+        let (x, y) = both!(self, calls, a, b, What::MissingCall);
+        self.check(x.chain == y.chain, What::ChainOfCall)?;
         self.expr(x.callee, y.callee)?;
         self.type_list(x.type_args.of(self.a.ids), y.type_args.of(self.b.ids))?;
         // Allowed: `new A` becomes `new A()`.
@@ -1538,7 +1525,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn expr_in_depth(&mut self, a: ExprId, b: ExprId) -> Same {
-        let (x, y) = both!(self, exprs, a, b, "an expression is missing");
+        let (x, y) = both!(self, exprs, a, b, What::MissingExpression);
         let result = self.expr_kind((a, &x), (b, &y));
         self.at(result, x.pos, y.pos)
     }
@@ -1550,7 +1537,7 @@ impl Walk<'_, '_> {
         match (x.kind, y.kind) {
             (Ident(x), Ident(y))
             | (PrivateIdentifier(x), PrivateIdentifier(y))
-            | (NewTarget(x), NewTarget(y)) => self.atom(x, y, "a name"),
+            | (NewTarget(x), NewTarget(y)) => self.atom(x, y, What::Name),
             (
                 Dot {
                     obj, name, chain, ..
@@ -1562,8 +1549,8 @@ impl Walk<'_, '_> {
                     ..
                 },
             ) => {
-                self.check(chain == chain2, "the `?.` of a member access")?;
-                self.atom(name, name2, "the name of a member")?;
+                self.check(chain == chain2, What::ChainOfMemberAccess)?;
+                self.atom(name, name2, What::NameOfMember)?;
                 self.nested(obj, obj2)
             }
             (Call(x), Call(y)) | (New(x), New(y)) => {
@@ -1584,20 +1571,20 @@ impl Walk<'_, '_> {
                 let is_a_template = is_template(self.a, x.pos);
                 self.check(
                     is_a_template == is_template(self.b, y.pos),
-                    "the quotes of a template",
+                    What::QuotesOfTemplate,
                 )?;
                 match is_a_template {
                     // It can also be JSX text that starts with a `` ` ``.
                     true if self.by_id => self
-                        .atom(p, q, "a string")
+                        .atom(p, q, What::String)
                         .and_then(|()| self.template((a, x, IdList::EMPTY), (y, IdList::EMPTY))),
                     true => self.template((a, x, IdList::EMPTY), (y, IdList::EMPTY)),
                     false => {
-                        self.atom(p, q, "a string")?;
+                        self.atom(p, q, What::String)?;
                         self.check(
                             is_same_string(self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end))
                                 || self.is_sorted(p, q),
-                            "how a string is written",
+                            What::SpellingOfString,
                         )
                     }
                 }
@@ -1607,7 +1594,7 @@ impl Walk<'_, '_> {
                 self.number(p, q)?;
                 self.check(
                     is_same_number(self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end)),
-                    "how a number is written",
+                    What::SpellingOfNumber,
                 )
             }
             // Allowed: it's lowercased.
@@ -1617,7 +1604,7 @@ impl Walk<'_, '_> {
             }
             (Template { exprs: p }, Template { exprs: q }) => self.template((a, x, p), (y, q)),
             (TaggedTemplate(a), TaggedTemplate(b)) => {
-                let (x, y) = both!(self, calls, a, b, "a call is missing");
+                let (x, y) = both!(self, calls, a, b, What::MissingCall);
                 self.expr(x.callee, y.callee)?;
                 self.type_list(x.type_args.of(self.a.ids), y.type_args.of(self.b.ids))?;
                 // Its substitutions are the arguments.
@@ -1642,7 +1629,7 @@ impl Walk<'_, '_> {
                     chain: chain2,
                 },
             ) => {
-                self.check(chain == chain2, "the `?.` of a member access")?;
+                self.check(chain == chain2, What::ChainOfMemberAccess)?;
                 self.nested(obj, obj2)?;
                 self.expr(index, index2)
             }
@@ -1653,7 +1640,7 @@ impl Walk<'_, '_> {
                     operand: operand2,
                 },
             ) => {
-                self.check(op == op2, "an operator")?;
+                self.check(op == op2, What::Operator)?;
                 self.nested(operand, operand2)
             }
             (
@@ -1664,7 +1651,7 @@ impl Walk<'_, '_> {
                     right: right2,
                 },
             ) => {
-                self.check(op == op2, "an operator")?;
+                self.check(op == op2, What::Operator)?;
                 if !self.by_id
                     && (self.a.logical_operator(right) == Some(op)
                         || self.b.logical_operator(right2) == Some(op))
@@ -1682,7 +1669,7 @@ impl Walk<'_, '_> {
                     value: value2,
                 },
             ) => {
-                self.check(op == op2, "an operator")?;
+                self.check(op == op2, What::Operator)?;
                 self.expr(target, target2)?;
                 self.nested(value, value2)
             }
@@ -1708,7 +1695,7 @@ impl Walk<'_, '_> {
                     };
                     self.check(
                         count(self.a.non_null_ends, a) == count(self.b.non_null_ends, b),
-                        "the number of `!`",
+                        What::NumberOfNonNullAssertions,
                     )?;
                 }
                 self.nested(x, y)
@@ -1720,7 +1707,7 @@ impl Walk<'_, '_> {
                     star: star2,
                 },
             ) => {
-                self.check(star == star2, "the `*` of `yield`")?;
+                self.check(star == star2, What::StarOfYield)?;
                 self.nested(value, value2)
             }
             (
@@ -1765,7 +1752,7 @@ impl Walk<'_, '_> {
                     program.ids_of(list).first().map(|&it| ExprId(it))
                 };
                 let (specifier, specifier2) = (first(self.a, p), first(self.b, q));
-                self.check(phase == phase2, "the phase of an import")?;
+                self.check(phase == phase2, What::PhaseOfImport)?;
                 let type_args = |program: &Program<'_>, e| {
                     program
                         .import_call_type_args
@@ -1776,7 +1763,7 @@ impl Walk<'_, '_> {
                 self.type_list(type_args(self.a, specifier), type_args(self.b, specifier2))?;
                 self.expr_list(p, q)
             }
-            _ => self.differ_somewhere("the kind of an expression"),
+            _ => self.differ_somewhere(What::KindOfExpression),
         }
     }
 
@@ -1785,7 +1772,7 @@ impl Walk<'_, '_> {
     fn has_stack_left(&mut self) -> Same {
         match self.by_id || self.stack.is_safe_to_recurse() {
             true => Ok(()),
-            false => self.differ_somewhere("the code is nested too deeply to compare it"),
+            false => self.differ_somewhere(What::NestedTooDeeply),
         }
     }
 
@@ -1808,7 +1795,7 @@ impl Walk<'_, '_> {
         let count = self.scratch.operands.0.len() - first;
         let mut result = self.check(
             count == self.scratch.operands.1.len() - first2,
-            "the number of operands",
+            What::NumberOfOperands,
         );
         for i in 0..count {
             let (Some(&x), Some(&y)) = (
@@ -1829,7 +1816,7 @@ impl Walk<'_, '_> {
         let bits = |program: &Program<'_>, at: u32| {
             program.numbers.get(at as usize).map(|it| it.to_bits())
         };
-        self.check(bits(self.a, a) == bits(self.b, b), "a number")
+        self.check(bits(self.a, a) == bits(self.b, b), What::Number)
     }
 
     #[optimize(size)]
@@ -1842,7 +1829,7 @@ impl Walk<'_, '_> {
                     .atoms
                     .bytes(a)
                     .eq_ignore_ascii_case(self.b.atoms.bytes(b)));
-        self.check(is_same, "a bigint")
+        self.check(is_same, What::Bigint)
     }
 
     /// Allowed: the flags are sorted.
@@ -1859,7 +1846,7 @@ impl Walk<'_, '_> {
             crate::sort::sort(&mut flags[..]);
             (pattern.to_vec(), flags)
         };
-        self.check(parts(a) == parts(b), "a regular expression")
+        self.check(parts(a) == parts(b), What::RegularExpression)
     }
 
     // ───────────────────────────── templates ─────────────────────────────
@@ -1928,7 +1915,7 @@ impl Walk<'_, '_> {
         }
         self.check(
             !self.by_id && self.can_template_change(a, texts(), texts2()),
-            "the text of a template",
+            What::TextOfTemplate,
         )
     }
 
@@ -1959,10 +1946,10 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn jsx(&mut self, a: JsxId, b: JsxId) -> Same {
-        let (x, y) = both!(self, jsx, a, b, "an element is missing");
+        let (x, y) = both!(self, jsx, a, b, What::MissingElement);
         self.check(
             (x.close_pos == u32::MAX) == (y.close_pos == u32::MAX),
-            "the closing tag of an element",
+            What::ClosingTagOfElement,
         )?;
         self.expr(x.tag, y.tag)?;
         self.expr(x.close_tag, y.close_tag)?;
@@ -1976,7 +1963,7 @@ impl Walk<'_, '_> {
         let (Some(x), Some(y)) = (jsx_string(self.a, a), jsx_string(self.b, b)) else {
             self.check(
                 self.a.is_in_braces(a) == self.b.is_in_braces(b),
-                "the braces of the value of an attribute",
+                What::BracesOfValueOfAttribute,
             )?;
             return self.expr(a, b);
         };
@@ -1997,7 +1984,7 @@ impl Walk<'_, '_> {
         // Allowed: classes are sorted.
         self.check(
             x == y || (self.classes_can_move && has_same_words(&x, &y)),
-            "the value of an attribute",
+            What::ValueOfAttribute,
         )
     }
 
@@ -2008,17 +1995,17 @@ impl Walk<'_, '_> {
         loop {
             match (xs.next(), ys.next()) {
                 (Some(JsxChild::Word(x)), Some(JsxChild::Word(y))) => {
-                    self.check(x == y, "a word of the text of an element")?
+                    self.check(x == y, What::WordOfTextOfElement)?
                 }
                 (Some(JsxChild::Node(x)), Some(JsxChild::Node(y))) => {
                     self.check(
                         self.a.is_in_braces(x) == self.b.is_in_braces(y),
-                        "the braces of a child of an element",
+                        What::BracesOfChildOfElement,
                     )?;
                     self.expr(x, y)?;
                 }
                 (None, None) => return Ok(()),
-                _ => return self.differ_somewhere("the children of an element"),
+                _ => return self.differ_somewhere(What::ChildrenOfElement),
             }
         }
     }
@@ -2037,7 +2024,7 @@ impl Walk<'_, '_> {
     #[optimize(size)]
     fn type_list_in_depth(&mut self, a: IdList<TypeNodeId>, b: IdList<TypeNodeId>) -> Same {
         let (xs, ys) = (self.a.ids_of(a), self.b.ids_of(b));
-        self.check(xs.len() == ys.len(), "the number of types in a list")?;
+        self.check(xs.len() == ys.len(), What::NumberOfTypesInList)?;
         xs.iter()
             .zip(ys)
             .try_for_each(|(&x, &y)| self.ty(TypeNodeId(x), TypeNodeId(y)))
@@ -2054,7 +2041,7 @@ impl Walk<'_, '_> {
 
     #[optimize(size)]
     fn ty_in_depth(&mut self, a: TypeNodeId, b: TypeNodeId) -> Same {
-        let (x, y) = both!(self, types, a, b, "a type is missing");
+        let (x, y) = both!(self, types, a, b, What::MissingType);
         let result = self.type_kind((a, x.kind), (b, y.kind));
         self.at(result, x.pos, y.pos)
     }
@@ -2067,7 +2054,7 @@ impl Walk<'_, '_> {
     ) -> Same {
         use TypeNodeKind::*;
         match (x, y) {
-            (Keyword(x), Keyword(y)) => self.check(x == y, "a type"),
+            (Keyword(x), Keyword(y)) => self.check(x == y, What::Type),
             (
                 Ref { name, args },
                 Ref {
@@ -2080,17 +2067,17 @@ impl Walk<'_, '_> {
             }
             (Error, Error) | (UniqueSymbol, UniqueSymbol) => Ok(()),
             (StringLit(x), StringLit(y)) => {
-                self.atom(x, y, "a string")?;
-                let (x, y) = both!(self, types, a, b, "a type is missing");
+                self.atom(x, y, What::String)?;
+                let (x, y) = both!(self, types, a, b, What::MissingType);
                 self.check(
                     is_same_string(self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end)),
-                    "how a string is written",
+                    What::SpellingOfString,
                 )
             }
-            (BoolLit(x), BoolLit(y)) => self.check(x == y, "a type"),
+            (BoolLit(x), BoolLit(y)) => self.check(x == y, What::Type),
             (NumberLit(x), NumberLit(y)) => {
                 self.number(x, y)?;
-                let (x, y) = both!(self, types, a, b, "a type is missing");
+                let (x, y) = both!(self, types, a, b, What::MissingType);
                 let digits = |text: &'_ [u8]| -> Vec<u8> {
                     text.iter()
                         .copied()
@@ -2100,7 +2087,7 @@ impl Walk<'_, '_> {
                 let (x, y) = (self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end));
                 self.check(
                     x == y || is_same_number(&digits(x), &digits(y)),
-                    "how a number is written",
+                    What::SpellingOfNumber,
                 )
             }
             (
@@ -2110,7 +2097,7 @@ impl Walk<'_, '_> {
                     negative: negative2,
                 },
             ) => {
-                self.check(negative == negative2, "the sign of a bigint")?;
+                self.check(negative == negative2, What::SignOfBigint)?;
                 self.bigint(text, text2)
             }
             (
@@ -2132,10 +2119,10 @@ impl Walk<'_, '_> {
             ) => {
                 self.type_list(types, types2)?;
                 let (xs, ys) = (self.a.ids_of(texts), self.b.ids_of(texts2));
-                self.check(xs.len() == ys.len(), "the text of a template")?;
+                self.check(xs.len() == ys.len(), What::TextOfTemplate)?;
                 xs.iter()
                     .zip(ys)
-                    .try_for_each(|(&x, &y)| self.atom(Atom(x), Atom(y), "the text of a template"))
+                    .try_for_each(|(&x, &y)| self.atom(Atom(x), Atom(y), What::TextOfTemplate))
             }
             (Array(x), Array(y))
             | (Keyof(x), Keyof(y))
@@ -2146,12 +2133,12 @@ impl Walk<'_, '_> {
             }
             (Tuple(x), Tuple(y)) => {
                 self.has_stack_left()?;
-                self.check(x.len() == y.len(), "the number of elements of a tuple")?;
+                self.check(x.len() == y.len(), What::NumberOfElementsOfTuple)?;
                 for (e, g) in x.iter().zip(y.iter()) {
-                    let (e, g) = both!(self, tuple_elems, e, g, "an element of a tuple is missing");
+                    let (e, g) = both!(self, tuple_elems, e, g, What::MissingElementOfTuple);
                     let form = |it: &TupleElem| (it.member_type, it.form, it.written == it.ty);
-                    self.check(form(&e) == form(&g), "the form of an element of a tuple")?;
-                    self.atom(e.name, g.name, "the name of an element of a tuple")?;
+                    self.check(form(&e) == form(&g), What::FormOfElementOfTuple)?;
+                    self.atom(e.name, g.name, What::NameOfElementOfTuple)?;
                     self.ty(e.written, g.written)?;
                 }
                 Ok(())
@@ -2190,9 +2177,9 @@ impl Walk<'_, '_> {
             }
             (Infer(x), Infer(y)) => self.type_param(x, y),
             (Mapped(x), Mapped(y)) => {
-                let (i, j) = both!(self, mapped, x, y, "a mapped type is missing");
+                let (i, j) = both!(self, mapped, x, y, What::MissingMappedType);
                 let marks = |it: &bun_sema::hir::Mapped| (it.readonly_token, it.question_token);
-                self.check(marks(&i) == marks(&j), "the modifiers of a mapped type")?;
+                self.check(marks(&i) == marks(&j), What::ModifiersOfMappedType)?;
                 self.type_param(i.param, j.param)?;
                 self.ty(i.name_ty, j.name_ty)?;
                 self.ty(i.ty, j.ty)?;
@@ -2217,7 +2204,7 @@ impl Walk<'_, '_> {
                     fixity: fixity2,
                 },
             ) => {
-                self.check((kind, fixity) == (kind2, fixity2), "the kind of a type")?;
+                self.check((kind, fixity) == (kind2, fixity2), What::KindOfType)?;
                 self.has_stack_left()?;
                 self.ty(ty, ty2)
             }
@@ -2237,7 +2224,7 @@ impl Walk<'_, '_> {
             ) => {
                 self.check(
                     has_type_arguments == has_type_arguments2,
-                    "the type arguments of `typeof`",
+                    What::TypeArgumentsOfTypeof,
                 )?;
                 self.type_list(args, args2)?;
                 self.expr(expr, expr2)
@@ -2262,9 +2249,9 @@ impl Walk<'_, '_> {
             ) => {
                 self.check(
                     (is_typeof, mode, attributes) == (is_typeof2, mode2, attributes2),
-                    "the form of an import type",
+                    What::FormOfImportType,
                 )?;
-                self.atom(spec, spec2, "a module specifier")?;
+                self.atom(spec, spec2, What::ModuleSpecifier)?;
                 self.entity_name(name, name2)?;
                 self.type_list(args, args2)
             }
@@ -2276,8 +2263,8 @@ impl Walk<'_, '_> {
                     asserts: asserts2,
                 },
             ) => {
-                self.check(asserts == asserts2, "`asserts`")?;
-                self.atom(param, param2, "the name in a type predicate")?;
+                self.check(asserts == asserts2, What::Asserts)?;
+                self.atom(param, param2, What::NameInTypePredicate)?;
                 self.ty(ty, ty2)
             }
             _ => {
@@ -2287,7 +2274,7 @@ impl Walk<'_, '_> {
                     self.b.without_lone_operator(b),
                 );
                 match self.by_id || (inner, inner2) == (a, b) {
-                    true => self.differ_somewhere("the kind of a type"),
+                    true => self.differ_somewhere(What::KindOfType),
                     false => self.ty(inner, inner2),
                 }
             }

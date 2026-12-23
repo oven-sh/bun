@@ -4,7 +4,7 @@ use super::engine::{Engine, Vm, Work};
 use super::rules::{About, Configured, FileSettings, Plugin, Rule, Schema};
 use super::types::{NodeKind, Types};
 use super::wire::{self, ask, call, result};
-use super::{ast, calls, directives, layouts, reports, schema, scopes, tokens};
+use super::{PluginError, ast, calls, directives, layouts, reports, schema, scopes, tokens};
 use crate::ast::File;
 use crate::code_path;
 use crate::estree::{Dialect, is_typescript_estree};
@@ -58,7 +58,7 @@ pub struct Failure {
     /// The index of the rule that threw, among the rules that were run.
     pub rule: Option<u32>,
     pub at: ThrownAt,
-    pub message: Vec<u8>,
+    pub error: PluginError,
     /// The other rules that read something from the types that isn't known, if that's what this rule did.
     pub others: Vec<Failure>,
 }
@@ -74,12 +74,12 @@ pub enum ThrownAt {
     Unknown,
 }
 
-impl From<Vec<u8>> for Failure {
-    fn from(message: Vec<u8>) -> Failure {
+impl From<PluginError> for Failure {
+    fn from(error: PluginError) -> Failure {
         Failure {
             rule: None,
             at: ThrownAt::Unknown,
-            message,
+            error,
             others: Vec::new(),
         }
     }
@@ -171,6 +171,7 @@ struct Refusal {
 }
 
 /// A rule that didn't run on some file because of what it read from the types.
+#[derive(PartialEq, Eq)]
 pub struct Refused {
     pub id: Box<[u8]>,
     /// What it read that isn't known, in all files. It's sorted.
@@ -178,23 +179,12 @@ pub struct Refused {
 }
 
 /// [`Host::refusals`]
+#[derive(PartialEq, Eq)]
 pub struct Refusals {
     /// Sorted by name.
     pub rules: Vec<Refused>,
     /// On how many files any of them didn't run.
     pub files: usize,
-}
-
-/// The start of the error that `getParserServices` in `@typescript-eslint/utils` throws, in every version.
-const NEEDS_TYPES_ERROR_PREFIX: &[u8] = b"You have used a rule which requires ";
-/// What follows it in the error of `refuse` in `worker/main.js`. Then comes what the rule read.
-const UNKNOWN_TYPE_INFORMATION: &[u8] = b"type information that bun lint does not have: ";
-
-/// What follows [`NEEDS_TYPES_ERROR_PREFIX`] in `thrown`, the message of an error.
-fn type_request(thrown: &[u8]) -> Option<&[u8]> {
-    // With an oxlint config, the error's class precedes the message.
-    let message = thrown.strip_prefix(b"Error: ").unwrap_or(thrown);
-    message.strip_prefix(NEEDS_TYPES_ERROR_PREFIX)
 }
 
 /// A run's plugins, shared by all threads.
@@ -273,9 +263,6 @@ struct RunOptions<'h> {
     /// What [`ask::WANTED_TYPE`] says is added to it.
     kinds_without_types: &'h Guarded<Vec<NodeKind>>,
 }
-
-const PLUGIN_PROTOCOL_ERROR: &[u8] =
-    b"Internal error while running JavaScript plugins. This is a bug in Bun.";
 
 impl<'e> Host<'e> {
     /// `cwd` is ESLint's `context.cwd`.
@@ -400,7 +387,11 @@ impl<'e> Host<'e> {
     }
 
     /// [`Engine::work_off`]
-    pub fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), Vec<u8>> {
+    pub fn work_off(
+        &self,
+        work: &dyn Work,
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<(), PluginError> {
         self.engine.work_off(work, meanwhile)
     }
 
@@ -445,10 +436,12 @@ impl<'e> Host<'e> {
         is_typescript_estree(file)
     }
 
-    /// True if `thrown`, the message of an error that `rule` threw, means the rule needs types. From then on the rule
-    /// [has asked](Host::has_asked_for_types).
-    pub fn asks_for_types(&self, rule: &Arc<Rule>, thrown: &[u8]) -> bool {
-        if type_request(thrown).is_none() {
+    /// True if `rule` threw because it needs types. From then on the rule [has asked](Host::has_asked_for_types).
+    pub fn asks_for_types(&self, rule: &Arc<Rule>, error: &PluginError) -> bool {
+        if !matches!(
+            error,
+            PluginError::NeedsTypes(_) | PluginError::UnknownType { .. }
+        ) {
             return false;
         }
         let mut state = self.state.lock();
@@ -462,9 +455,12 @@ impl<'e> Host<'e> {
         true
     }
 
-    /// What a rule read from the types that isn't known, if that's why it threw the error with the message `thrown`.
-    pub fn unknown_type_information(thrown: &[u8]) -> Option<&[u8]> {
-        type_request(thrown)?.strip_prefix(UNKNOWN_TYPE_INFORMATION)
+    /// What a rule read from the types that isn't known, if that's why it threw.
+    pub fn unknown_type_information(error: &PluginError) -> Option<&[u8]> {
+        match error {
+            PluginError::UnknownType { unknown, .. } => Some(unknown),
+            _ => None,
+        }
     }
 
     /// `rule`, which [has asked for types](Host::has_asked_for_types), didn't run on a file that has none.
@@ -581,7 +577,7 @@ impl<'e> Host<'e> {
         directory: &[u8],
         specifier: &[u8],
         alias: Option<&[u8]>,
-    ) -> Result<Arc<Plugin>, Vec<u8>> {
+    ) -> Result<Arc<Plugin>, PluginError> {
         let mut location = b"[".to_vec();
         for part in [Some(directory), Some(specifier), alias] {
             match part {
@@ -596,26 +592,25 @@ impl<'e> Host<'e> {
     }
 
     /// Returns the file that [`Host::load`] would load, with the path as Node.js writes it. Doesn't load anything.
-    pub fn resolve(&self, directory: &[u8], specifier: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    pub fn resolve(&self, directory: &[u8], specifier: &[u8]) -> Result<Vec<u8>, PluginError> {
         let mut message = b"[[".to_vec();
         json_stringify(directory, &mut message);
         message.push(b',');
         json_stringify(specifier, &mut message);
         // `ONLY_RESOLVE`
         message.extend_from_slice(b",null],-1,null]");
-        let mut found = Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+        let mut found = Err(PluginError::Protocol);
         self.engine
             .with_vm(0, &mut |vm| found = self.ask_to_load(vm, &message))?;
         let found = crate::json::parse(&found?);
         let file = found.as_ref().and_then(|it| it.get(b"file")?.as_str());
-        file.map(<[u8]>::to_vec)
-            .ok_or_else(|| PLUGIN_PROTOCOL_ERROR.to_vec())
+        file.map(<[u8]>::to_vec).ok_or(PluginError::Protocol)
     }
 
     /// Loads a plugin that an `eslint.config.js` has under `prefix`. `location` is its entry in `$jsPlugins`, where the
     /// script that evaluates such a file records where the plugin is. If it has `described`, a string with JSON that
     /// describes the plugin's contents, nothing is loaded yet.
-    pub fn load_located(&self, location: &Json, prefix: &[u8]) -> Result<Arc<Plugin>, Vec<u8>> {
+    pub fn load_located(&self, location: &Json, prefix: &[u8]) -> Result<Arc<Plugin>, PluginError> {
         let entries = location.as_object().unwrap_or_default().iter();
         let location_entries = entries.filter(|it| it.0 != b"described").cloned().collect();
         let mut location_json = b"[".to_vec();
@@ -660,7 +655,7 @@ impl<'e> Host<'e> {
         plugin
     }
 
-    fn load_from(&self, location: Vec<u8>) -> Result<Arc<Plugin>, Vec<u8>> {
+    fn load_from(&self, location: Vec<u8>) -> Result<Arc<Plugin>, PluginError> {
         let known = |state: &State| {
             state
                 .plugins
@@ -671,10 +666,10 @@ impl<'e> Host<'e> {
         if let Some(plugin) = known(&self.state.lock()) {
             return Ok(plugin);
         }
-        let mut loaded = Err(PLUGIN_PROTOCOL_ERROR.to_vec());
+        let mut loaded = Err(PluginError::Protocol);
         self.engine
             .with_vm(0, &mut |vm| loaded = self.load_in(vm, &location, None))?;
-        let described = crate::json::parse(&loaded?).ok_or(PLUGIN_PROTOCOL_ERROR)?;
+        let described = crate::json::parse(&loaded?).ok_or(PluginError::Protocol)?;
         Ok(self.register(location, &described, false))
     }
 
@@ -718,7 +713,7 @@ impl<'e> Host<'e> {
         vm: &mut dyn Vm,
         location: &[u8],
         numbering: Option<(usize, u32)>,
-    ) -> Result<Vec<u8>, Vec<u8>> {
+    ) -> Result<Vec<u8>, PluginError> {
         let numbering_json = numbering.map_or_else(
             || "null,null".to_owned(),
             |(position, first_rule)| format!("{position},{first_rule}"),
@@ -729,14 +724,15 @@ impl<'e> Host<'e> {
         )
     }
 
-    fn ask_to_load(&self, vm: &mut dyn Vm, message: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    fn ask_to_load(&self, vm: &mut dyn Vm, message: &[u8]) -> Result<Vec<u8>, PluginError> {
         let returned = vm.call(call::LOAD, message, &mut |request, details, out| {
             self.serve_common(request, details, out);
         })?;
         match returned.split_first() {
             Some((&result::DONE, described)) => Ok(described.to_vec()),
-            Some((&result::FAILED, why)) => Err(why.to_vec()),
-            _ => Err(PLUGIN_PROTOCOL_ERROR.to_vec()),
+            Some((&result::FAILED, why)) => Err(PluginError::Thrown(why.to_vec())),
+            Some((&result::NOT_FOUND, why)) => Err(PluginError::NotFound(why.to_vec())),
+            _ => Err(PluginError::Protocol),
         }
     }
 
@@ -824,7 +820,7 @@ impl<'e> Host<'e> {
                 kinds_without_types: &kinds_without_types,
             };
             let size = file.text().len();
-            let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
+            let mut outcome = Err(Failure::from(PluginError::Protocol));
             if self.engine.thread_has_realm() {
                 (self.engine).with_vm_here(size, &mut |vm| {
                     outcome = self.run_in(vm, file, &run_options)
@@ -836,7 +832,7 @@ impl<'e> Host<'e> {
             }
             outcome
         };
-        let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
+        let mut outcome = Err(Failure::from(PluginError::Protocol));
         // A rule that wants the type of a new kind of node gets a stand-in, and what the rules did doesn't count: they
         // run again. With all kinds there are no new ones.
         for all_kinds in [AllKinds::No, AllKinds::No, AllKinds::Yes] {
@@ -995,13 +991,13 @@ impl<'e> Host<'e> {
         loop {
             let returned = vm.call(call::LINT, &message, &mut serve)?;
             let Some((&kind, content)) = returned.split_first() else {
-                return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+                return Err(PluginError::Protocol.into());
             };
             if kind == result::DONE && content.is_empty() {
                 return Ok((reported.take(), Vec::new()));
             }
             let Some(parts) = crate::json::parse(content).and_then(Json::into_array) else {
-                return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+                return Err(PluginError::Protocol.into());
             };
             match kind {
                 result::DONE => {
@@ -1009,22 +1005,18 @@ impl<'e> Host<'e> {
                     return Ok((reported.take(), used.collect()));
                 }
                 result::FAILED => {
-                    let mut failures = parts.chunks(3).map(|parts| Failure {
+                    let mut failures = parts.chunks(4).map(|parts| Failure {
                         rule: number(parts.first()),
                         at: match (parts.get(2), number(parts.get(2))) {
                             (Some(Json::String(_)), _) => ThrownAt::Create,
                             (_, Some(line)) => ThrownAt::Line(line),
                             _ => ThrownAt::Unknown,
                         },
-                        message: parts
-                            .get(1)
-                            .and_then(Json::as_str)
-                            .unwrap_or_default()
-                            .to_vec(),
+                        error: error_of_rule(parts.get(1), parts.get(3)),
                         others: Vec::new(),
                     });
                     let Some(first) = failures.next() else {
-                        return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+                        return Err(PluginError::Protocol.into());
                     };
                     return Err(Failure {
                         others: failures.collect(),
@@ -1035,7 +1027,7 @@ impl<'e> Host<'e> {
                     for position in parts.iter().filter_map(|it| number(Some(it))) {
                         let mut state = self.state.lock();
                         let Some(plugin) = state.plugins.get(position as usize) else {
-                            return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+                            return Err(PluginError::Protocol.into());
                         };
                         let (location, first_rule) = (plugin.location.clone(), plugin.first_rule);
                         if plugin.needs_config_file {
@@ -1048,7 +1040,7 @@ impl<'e> Host<'e> {
                 }
                 result::NEEDS_SETTINGS => {
                     let Some(sources) = &settings.sources else {
-                        return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into());
+                        return Err(PluginError::Protocol.into());
                     };
                     let id = settings.id.to_string();
                     let parts: [&[u8]; 7] = [
@@ -1063,15 +1055,30 @@ impl<'e> Host<'e> {
                     let loaded = vm.call(call::LOAD_SETTINGS, &parts.concat(), &mut serve)?;
                     match loaded.split_first() {
                         Some((&result::DONE, _)) => {}
-                        Some((&result::FAILED, why)) => return Err(why.to_vec().into()),
-                        _ => return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into()),
+                        Some((&result::FAILED, why)) => {
+                            return Err(PluginError::Thrown(why.to_vec()).into());
+                        }
+                        _ => return Err(PluginError::Protocol.into()),
                     }
                     let loading = &mut self.state.lock().loading;
                     loading.needs_config_file_for(b"\"settings\"");
                 }
-                _ => return Err(PLUGIN_PROTOCOL_ERROR.to_vec().into()),
+                _ => return Err(PluginError::Protocol.into()),
             }
         }
+    }
+}
+
+/// See [`result::FAILED`]
+fn error_of_rule(message: Option<&Json>, wanted: Option<&Json>) -> PluginError {
+    let thrown = message.and_then(Json::as_str).unwrap_or_default().to_vec();
+    match wanted {
+        Some(Json::Bool(true)) => PluginError::NeedsTypes(thrown),
+        Some(Json::String(unknown)) => PluginError::UnknownType {
+            unknown: unknown.clone(),
+            thrown,
+        },
+        _ => PluginError::Thrown(thrown),
     }
 }
 

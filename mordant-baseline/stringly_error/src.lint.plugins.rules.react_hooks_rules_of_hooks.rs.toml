@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/rules/react_hooks_rules_of_hooks.rs" = 1

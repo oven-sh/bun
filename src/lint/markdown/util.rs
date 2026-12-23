@@ -3,7 +3,7 @@
 use bun_core::strings;
 use bun_lint::options::Object;
 use bun_lint::regex::Regex;
-use bun_lint::rule::Meta;
+use bun_lint::rule::{Meta, OptionsError};
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -274,21 +274,19 @@ pub(crate) fn lines(value: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// A regex from a rule's options, or `None` for `""`. Upstream compiles it in `create()`, so an invalid pattern ends the run.
-/// `Err` is the error ESLint prints then. The rule returns it from `validate`, and never sees a file.
-pub(crate) type PatternOption = Result<Option<Regex>, Vec<u8>>;
+/// The rule returns the `Err` from `validate`, and never sees a file.
+pub(crate) type PatternOption = Result<Option<Regex>, OptionsError>;
 
 /// `pattern === "" ? null : new RegExp(pattern, flags)`
-pub(crate) fn pattern_option(rule: &Meta, pattern: &str, flags: &str) -> PatternOption {
+pub(crate) fn pattern_option(rule: &Meta, pattern: &str, flags: &'static str) -> PatternOption {
     if pattern.is_empty() {
         return Ok(None);
     }
-    Regex::new(pattern, flags).map(Some).map_err(|error| {
-        format!(
-            "SyntaxError: Error while loading rule 'markdown/{}': Invalid regular expression: /{pattern}/{flags}: {}",
-            rule.name,
-            error.reason
-        )
-        .into_bytes()
+    (Regex::new(pattern, flags).map(Some)).map_err(|error| OptionsError::MarkdownPattern {
+        rule: rule.name,
+        pattern: pattern.into(),
+        flags,
+        error: Box::new(error),
     })
 }
 

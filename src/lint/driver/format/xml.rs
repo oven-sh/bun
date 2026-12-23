@@ -8,6 +8,7 @@ use bun_lint::language::Tool;
 use std::io::Write;
 
 /// The parts of a problem that get printed.
+#[cfg_attr(mordant, allow(stringly_error))] // A lint message on its way to the report.
 struct Problem<'a> {
     line: usize,
     column: usize,

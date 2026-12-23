@@ -30,6 +30,7 @@
 //! [`Report::when`](crate::context::Report::when) record which node the upstream rule listens on.
 
 use crate::ast::File;
+use crate::language::InvalidLanguageOptions;
 use crate::options::Json;
 use crate::rule::Plugin;
 pub use crate::source::LineBreaks;
@@ -60,8 +61,8 @@ pub type Configured = Arc<dyn Any + Send + Sync>;
 
 /// Why a language rejected its `languageOptions`.
 pub enum Rejection {
-    /// The message of the error that `validateLanguageOptions` throws. It ends the run.
-    Invalid(Vec<u8>),
+    /// It ends the run.
+    Invalid(InvalidLanguageOptions),
     /// The options need something that only the package supports, so these files are handed to `eslint`.
     NeedsPackage,
 }

@@ -213,6 +213,7 @@ bun_core::oom_from_alloc!(ParseError);
 pub enum Error {
     Oom,
     StackOverflow,
+    TooLarge,
     UnexpectedCharacter { pos: usize },
     UnexpectedToken { pos: usize },
     UnexpectedEof { pos: usize },
@@ -247,6 +248,7 @@ impl Error {
     pub fn describe(&self) -> Option<(usize, &'static [u8])> {
         let pos = match *self {
             Error::Oom | Error::StackOverflow => return None,
+            Error::TooLarge => 0,
             Error::UnexpectedCharacter { pos }
             | Error::UnexpectedToken { pos }
             | Error::UnexpectedEof { pos }
@@ -270,6 +272,7 @@ impl Error {
         };
         let msg: &'static [u8] = match *self {
             Error::Oom | Error::StackOverflow => return None,
+            Error::TooLarge => b"JSON5 document is too large to parse (2 GiB maximum)",
             Error::UnexpectedCharacter { .. } => b"Unexpected character",
             Error::UnexpectedToken { .. } => b"Unexpected token",
             Error::UnexpectedEof { .. } => b"Unexpected end of input",
@@ -372,6 +375,22 @@ impl<'a> JSON5Parser<'a> {
 
     pub fn parse(source: &'a Source<'a>, log: &Log, bump: &'a Bump) -> Result<Expr, ExternalError> {
         source.check_parseable_len(log, "JSON5 document")?;
+        match Self::parse_without_log(source, bump) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                e.add_to_log(source, log).map_err(|e| match e {
+                    AddToLogError::OutOfMemory => ExternalError::OutOfMemory,
+                    AddToLogError::StackOverflow => ExternalError::StackOverflow,
+                })?;
+                Err(ExternalError::SyntaxError)
+            }
+        }
+    }
+
+    pub fn parse_without_log(source: &'a Source<'a>, bump: &'a Bump) -> Result<Expr, Error> {
+        if source.contents.len() > Source::MAX_PARSEABLE_LEN {
+            return Err(Error::TooLarge);
+        }
         let mut parser = JSON5Parser {
             source: source.contents.as_ref(),
             pos: 0,
@@ -385,17 +404,7 @@ impl<'a> JSON5Parser<'a> {
             dialect: Dialect::Json5,
             not_in_json: None,
         };
-        match parser.parse_root() {
-            Ok(result) => Ok(result),
-            Err(err) => {
-                let e = Self::to_error(err, &parser);
-                e.add_to_log(source, log).map_err(|e| match e {
-                    AddToLogError::OutOfMemory => ExternalError::OutOfMemory,
-                    AddToLogError::StackOverflow => ExternalError::StackOverflow,
-                })?;
-                Err(ExternalError::SyntaxError)
-            }
-        }
+        (parser.parse_root()).map_err(|err| Self::to_error(err, &parser))
     }
 
     // ── Scanner ──

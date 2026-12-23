@@ -173,6 +173,22 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     );
 });
 
+for (const without of ["parts", "closed,parts"])
+  check(
+    "the engine copies a long array in portions, without " + without,
+    `const { port1, port2 } = new MessageChannel();
+    for (const length of [2 ** 20, 2 ** 21 + 1, 7e6]) {
+      const all = [];
+      for (let n = zero; n < length; n++) all.push(n);
+      port1.postMessage(all);
+      const copy = await new Promise(resolve => void (port2.onmessage = event => resolve(event.data)));
+      console.log(copy.length, copy[2 ** 20 - 1], copy[2 ** 20], copy[length - 1]);
+    }
+    console.log(${isASAN} || process.resourceUsage().maxRSS < 550e3);
+    port2.close();`,
+    ["--without", without],
+  );
+
 check(
   "what the engine has seen is read and sorted without a copy",
   `import fs from "node:fs";

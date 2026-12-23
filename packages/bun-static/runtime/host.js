@@ -1022,8 +1022,8 @@ const literalSender = (narrow, isShown) => (root, how) => {
     const o = narrow(x);
     if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o))) return false;
     const length = how === Copy.PRINTED && $is(o, "array") && !$isSparse(o) ? o.length : 0;
-    const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : 2 ** 28;
-    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most)) return false;
+    const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : isWhole ? 2 ** 28 : COPIED_ELEMENTS;
+    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most, how < 0 ? -how & 0x7fffffff : 0)) return false;
     widest = $max(widest, $max(length, items.length - from));
     if (items.length > 256 + (widest < 64 ? 4 : how === Copy.TREE ? 4096 : 32) * widest) return false;
     if (addresses && addresses.size === addresses.add($c_address_of(o)).size) return false;
@@ -1050,15 +1050,15 @@ const isBareLiteral = o =>
   $prototypeOf(o) === ($is(o, "list") ? Array.prototype : Object.prototype) &&
   (!__open || !$c_dyn_has_slots(o));
 /** Appends the elements, or the keys and values, with `false` in front of an unlisted key. */
-function pushMembers(o, items, room, most) {
+function pushMembers(o, items, room, most, first) {
   const keys = keysToSend(o);
   if (!keys || keys.length > room) return false;
   if ($is(o, "list")) {
     if (!$is(o, "array") || $isSparse(o) || keys.length) return false;
-    const count = $min(o.length, most);
+    const count = $min(o.length - first, most);
     if (count > room) return false;
     if (count > HUGE / 8) needRoomToGrow(40 * count);
-    for (let n = 0; n < count; n++)
+    for (let n = first; n < first + count; n++)
       if ($hasOwn(o, n)) $push(items, o[n]);
       else return false;
     return true;

@@ -1017,8 +1017,17 @@ function bridge(roots, units, open) {
   }
   const taken = [];
   /** A copy of a plain object or array, and its prototype. */
-  const copyAtOnce = (o, how = Copy.SHALLOW) =>
-    typeof o === "object" && (lastCopy = request(Op.COPY, o, how)) ? taken.pop() : undefined;
+  function copyAtOnce(o, how = Copy.SHALLOW) {
+    if (typeof o !== "object" || !(lastCopy = request(Op.COPY, o, how))) return;
+    const whole = taken.pop();
+    if (lastCopy !== Copy.SHALLOW || !Array.isArray(whole[0])) return whole;
+    for (let all = whole[0], portion = all; portion.length === COPIED_ELEMENTS; ) {
+      if (!request(Op.COPY, o, -all.length)) return;
+      portion = taken.pop()[0];
+      for (let n = 0; n < portion.length; n++) all[all.length] = portion[n];
+    }
+    return whole;
+  }
   let lastCopy;
   /** For a function that only reads it, and shows it to no code. A wrapper for each object in it would take far longer. */
   function dataOf(o, how) {

@@ -4874,6 +4874,213 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
     }
 }
 
+/// What `Bun__loadEmbeddedSQLiteExtension` did with a path.
+#[repr(u8)]
+pub(crate) enum EmbeddedSQLiteExtension {
+    /// No file of the executable has this path, and `load` was not called.
+    IsNotEmbedded = 0,
+    WasGivenToSQLite = 1,
+    /// `failure` has the reason, and `load` was not called.
+    CouldNotBeLoaded = 2,
+}
+
+/// `sqlite3_load_extension()` on the connection of `context`.
+type LoadSQLiteExtension = unsafe extern "C" fn(
+    context: *mut c_void,
+    path: *const core::ffi::c_char,
+    entry_point: *const core::ffi::c_char,
+);
+
+/// `loadExtension()` of `bun:sqlite` and `node:sqlite` for a file of the executable, which the loader of the system can't
+/// see: `load` gets the path of a copy on the disk. That copy has another name, and SQLite makes the entry point from the
+/// name, so without an `entry_point` `load` gets the one that SQLite would find for `path`.
+///
+/// SAFETY: `path` is NUL-terminated, `entry_point` is that or null, and `load` takes `context`.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn Bun__loadEmbeddedSQLiteExtension(
+    path: *const core::ffi::c_char,
+    entry_point: *const core::ffi::c_char,
+    load: LoadSQLiteExtension,
+    context: *mut c_void,
+    failure: &mut bun_core::String,
+) -> EmbeddedSQLiteExtension {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return EmbeddedSQLiteExtension::IsNotEmbedded;
+    };
+    // SAFETY: the caller's contract.
+    unsafe {
+        bun_removable_features::call_removable_or!(
+            SqliteExtensions,
+            ReturnDefault,
+            { EmbeddedSQLiteExtension::IsNotEmbedded },
+            load_embedded_sqlite_extension,
+            graph,
+            path,
+            entry_point,
+            load,
+            context,
+            failure
+        )
+    }
+}
+
+/// SAFETY: as `Bun__loadEmbeddedSQLiteExtension`.
+unsafe fn load_embedded_sqlite_extension(
+    graph: &bun_standalone_graph::Graph,
+    path: *const core::ffi::c_char,
+    entry_point: *const core::ffi::c_char,
+    load: LoadSQLiteExtension,
+    context: *mut c_void,
+    failure: &mut bun_core::String,
+) -> EmbeddedSQLiteExtension {
+    // SAFETY: the caller's contract.
+    let path = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
+    let written = match write_embedded_sqlite_extension(graph, path) {
+        Ok(Some(written)) => written,
+        Ok(None) => return EmbeddedSQLiteExtension::IsNotEmbedded,
+        Err(err) => {
+            *failure = bun_core::String::clone_utf8(describe_unwritten_library(&err).as_bytes());
+            return EmbeddedSQLiteExtension::CouldNotBeLoaded;
+        }
+    };
+    // Held while SQLite loads it. SQLite then gets this library, whose constructors have run once. Where SQLite can't load
+    // a path it adds the suffix to it, and beside the copy that is a name that another user can take.
+    // SAFETY: the program brings the extension and asks for it to be loaded.
+    let library = unsafe { bun_sys::DynLib::open_with_flags(&written, SQLITE_DLOPEN_FLAGS) };
+    let Some(library) = library else {
+        let reason = crate::ffi::get_dl_error();
+        *failure = describe_unloaded_sqlite_extension(path, &reason);
+        return EmbeddedSQLiteExtension::CouldNotBeLoaded;
+    };
+    let entry_points;
+    let entry_point = if entry_point.is_null() {
+        entry_points = sqlite_extension_entry_points(path);
+        let is_exported = |name: &&bun_core::ZBox| library.lookup(name).is_some();
+        // As in SQLite, the error names the last one.
+        let found = (entry_points.iter().find(is_exported)).unwrap_or(&entry_points[2]);
+        found.as_ptr()
+    } else {
+        entry_point
+    };
+    // SAFETY: the caller's contract.
+    unsafe { load(context, written.as_ptr(), entry_point) };
+    library.unload();
+    EmbeddedSQLiteExtension::WasGivenToSQLite
+}
+
+/// `reason`: what the loader of the system says of the copy on the disk.
+#[cold]
+fn describe_unloaded_sqlite_extension(path: &[u8], reason: &[u8]) -> bun_core::String {
+    use bstr::BStr;
+
+    #[cfg(unix)]
+    let is_noexec = is_tmpdir_mounted_noexec();
+    #[cfg(windows)]
+    let is_noexec = false;
+    let advice = match is_noexec {
+        true => format!(
+            ". Bun writes the libraries of an executable to {} before it loads them, and this folder is mounted noexec. Set BUN_TMPDIR or TMPDIR to another one",
+            BStr::new(Fs::RealFS::tmpdir_path())
+        ),
+        false => String::new(),
+    };
+    let text = format!(
+        "unable to open shared library [{}]: {}{advice}",
+        BStr::new(path),
+        BStr::new(reason)
+    );
+    bun_core::String::clone_utf8(text.as_bytes())
+}
+
+/// What `unixDlOpen` of SQLite passes.
+#[cfg(unix)]
+const SQLITE_DLOPEN_FLAGS: i32 = libc::RTLD_NOW | libc::RTLD_GLOBAL;
+#[cfg(windows)]
+const SQLITE_DLOPEN_FLAGS: i32 = bun_sys::RTLD::LAZY;
+
+/// Where the disk has the file of the executable that `sqlite3_load_extension(path)` is to load.
+fn write_embedded_sqlite_extension(
+    graph: &bun_standalone_graph::Graph,
+    path: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
+    const SUFFIX: &[u8] = if cfg!(windows) {
+        b"dll"
+    } else if cfg!(target_os = "macos") {
+        b"dylib"
+    } else {
+        b"so"
+    };
+    let is_under_root = bun_standalone_graph::is_bun_standalone_file_path(path);
+    // Outside of its root an executable has files only if it keeps its source paths.
+    if !is_under_root && graph.compiled_program.is_none() {
+        return Ok(None);
+    }
+    if let Some(written) = resolve_embedded_file(path, SUFFIX)? {
+        return Ok(Some(written));
+    }
+    // SQLite adds the suffix to a path that it can't open.
+    let mut with_suffix = bun_paths::Path::from(path);
+    with_suffix.extend_from_slice(b".");
+    with_suffix.extend_from_slice(SUFFIX);
+    let Ok(with_suffix) = with_suffix.check_len() else {
+        return Ok(None);
+    };
+    let is_embedded = bun_standalone_graph::find_written_code(&with_suffix).is_some()
+        || graph.find_library(&with_suffix).is_some();
+    if !is_embedded || (!is_under_root && sqlite_loads_from_disk(path)) {
+        return Ok(None);
+    }
+    resolve_embedded_file(&with_suffix, SUFFIX)
+}
+
+/// Whether the loader of the system has a file to open at `path` as it is, which SQLite tries before it adds the suffix.
+/// The disk can have one at a source path. A name without a separator is looked for in the folders of the loader, and
+/// only Windows and macOS have the working directory among them. `LoadLibraryW` adds `.dll` to a name without a `.`, so
+/// it opens no such file.
+fn sqlite_loads_from_disk(path: &[u8]) -> bool {
+    use bun_core::strings;
+
+    let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+    let name_start = strings::last_index_of_any(path, separators).map(|at| at + 1);
+    let is_opened_as_it_is = if cfg!(windows) {
+        strings::contains_char(&path[name_start.unwrap_or(0)..], b'.')
+    } else {
+        cfg!(target_os = "macos") || name_start.is_some()
+    };
+    is_opened_as_it_is
+        && bun_sys::stat(&bun_paths::Path::from(path))
+            .is_ok_and(|found| bun_sys::is_regular_file(found.st_mode as bun_sys::Mode))
+}
+
+/// The entry points that `sqlite3_load_extension()` looks for when it is given none, in its order: a fixed one, then
+/// `sqlite3_X_init` where X is the letters of the file name up to its first `.`, in lower case and without a leading `lib`,
+/// then the same with the digits kept. As `sqlite3LoadExtension` in sqlite3.c.
+fn sqlite_extension_entry_points(path: &[u8]) -> [bun_core::ZBox; 3] {
+    use bun_core::strings;
+
+    let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+    let name = strings::last_index_of_any(path, separators).map_or(path, |at| &path[at + 1..]);
+    let has_lib = name
+        .get(..3)
+        .is_some_and(|it| it.eq_ignore_ascii_case(b"lib"));
+    let name = if has_lib { &name[3..] } else { name };
+    let stem = strings::index_of_char_usize(name, b'.').map_or(name, |at| &name[..at]);
+    let entry_point_of = |keeps_digits: bool| {
+        let is_kept = |it: &&u8| it.is_ascii_alphabetic() || (keeps_digits && it.is_ascii_digit());
+        let kept = stem.iter().filter(is_kept).map(u8::to_ascii_lowercase);
+        let text: Vec<u8> = (b"sqlite3_".iter().copied())
+            .chain(kept)
+            .chain(b"_init".iter().copied())
+            .collect();
+        bun_core::ZBox::from_vec(text)
+    };
+    [
+        bun_core::ZBox::from_bytes(b"sqlite3_extension_init"),
+        entry_point_of(false),
+        entry_point_of(true),
+    ]
+}
+
 /// Loads the libraries that `write_next_to_libraries` wrote beside an addon, which then finds them by name. It may look for
 /// one through a symbolic link, as in pnpm's `node_modules`, and an executable has no links. Returns whether there are any.
 #[cfg(unix)]

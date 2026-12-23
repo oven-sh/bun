@@ -5166,6 +5166,14 @@ impl DynLib {
     pub fn leak(self) -> core::mem::ManuallyDrop<Self> {
         core::mem::ManuallyDrop::new(self)
     }
+    /// Gives up this handle of the library, on Windows too, where a drop keeps it loaded.
+    pub fn unload(self) {
+        // SAFETY: the handle is from `LoadLibraryExW`, and `self` is the only owner of it.
+        #[cfg(windows)]
+        unsafe {
+            bun_windows_sys::externs::FreeLibrary(self.handle)
+        };
+    }
     /// The address of a symbol.
     pub fn lookup(&self, name: &ZStr) -> Option<*mut c_void> {
         #[cfg(windows)]

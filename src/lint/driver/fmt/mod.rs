@@ -350,9 +350,8 @@ impl<'h> How<'h> {
         let is_oxfmt = self.resolved.options.flavor.is_oxfmt();
         let is_read_by_oxfmt = is_oxfmt && !parser.is_flow();
         let named = (self.resolved.options.parser.as_deref()).and_then(PrettierParser::from_name);
-        // The language of a code block is passed on as `parser`.
-        let parser_choice = match named == Some(parser) && !self.resolved.options.is_in_markdown {
-            true => ParserChoice::Named,
+        let parser_choice = match named == Some(parser) {
+            true => self.resolved.parser_choice,
             false => ParserChoice::Inferred,
         };
         let is_read_like_oxc = is_oxfmt
@@ -1094,7 +1093,7 @@ pub fn format_for_tests(
     text: &[u8],
     options: &FormatOptions,
 ) -> Result<(Vec<u8>, Option<u32>), FormatFailure> {
-    let run = |text: &[u8], options: &FormatOptions, ignores_settled: bool| {
+    let run = |path: &[u8], text: &[u8], options: &FormatOptions, ignores_settled: bool| {
         let resolved = Resolved {
             options: FormatOptions {
                 format_javascript: Some(format_block),
@@ -1102,6 +1101,7 @@ pub fn format_for_tests(
                 parse_parts: Some(parse_parts),
                 ..options.clone()
             },
+            parser_choice: ParserChoice::Named,
             frontend: Frontend::FormatterTests,
         };
         let names = Session::new();
@@ -1112,15 +1112,20 @@ pub fn format_for_tests(
         let atoms = Interner::new_in(&names);
         format(path, text, &resolved, (&atoms, &names), &mut scratch, false)
     };
-    let formatted = run(text, options, true).map_err(|failure| match failure {
+    let formatted = run(path, text, options, true).map_err(|failure| match failure {
         Failure::Syntax(_) | Failure::Unread(_) => FormatFailure::Syntax,
         Failure::Bug | Failure::Changed(_) => FormatFailure::Bug,
     });
-    // `bun_format::settled` has the printers' rules a second time.
+    // `bun_format::settled` has the printers' rules a second time. It goes by the name, which a snippet lacks.
+    let path: &[u8] = match (path, options.parser.as_deref()) {
+        (b"", Some(b"babel")) => b"a.js",
+        (b"", Some(b"typescript")) => b"a.ts",
+        _ => path,
+    };
     let mut settled = bun_format::settled::Scratch::default();
     let mut agrees = |text: &[u8], options: &FormatOptions| {
         bun_format::settled::check(path, text, options, &mut settled) == Verdict::Unknown
-            || run(text, options, false).ok() == run(text, options, true).ok()
+            || run(path, text, options, false).ok() == run(path, text, options, true).ok()
     };
     let output = formatted.as_ref().map_or(text, |it| &it.0);
     let width = options.line_width.value();
@@ -1130,9 +1135,9 @@ pub fn format_for_tests(
         width.saturating_add(9),
         width / 2,
     ];
-    // The checks that name a parser have the output of the one that doesn't.
+    // Of the checks that name a parser, one formats the output again. The others have the same output.
     let does_agree = agrees(text, options)
-        && (options.parser.is_some()
+        && (options.parser.is_some() && text != output
             || widths.into_iter().all(|width| {
                 let mut options = options.clone();
                 let width = format!("{width}");
@@ -1163,6 +1168,7 @@ impl BothWaysForTests {
                 parse_parts: Some(parse_parts),
                 ..options.clone()
             },
+            parser_choice: ParserChoice::Named,
             ..Resolved::default()
         };
         let names = Session::new();

@@ -561,12 +561,8 @@ impl FormatOptions {
         Ok(())
     }
 
-    /// oxfmt doesn't have `jsxBracketSameLine`.
     pub(crate) fn has_jsx_bracket_on_same_line(&self) -> bool {
-        self.bracket_same_line.value()
-            || self.jsx_bracket_same_line.value()
-                && !self.flavor.is_oxfmt()
-                && !self.html_flavor.is_oxfmt()
+        self.bracket_same_line.value() || self.jsx_bracket_same_line.value()
     }
 }
 

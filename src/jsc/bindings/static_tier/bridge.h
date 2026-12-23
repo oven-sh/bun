@@ -793,11 +793,11 @@ INLINE P original_of_long(StringImpl* text) {
   return nullptr;
 }
 OUTLINE P long_without_copy(const String& text) { return original_of_long(text.impl()) ?: is_much(text.sizeInBytes()) ? twin_of(text) : nullptr; }
-static void put_text(const String& text) {
+static void put_text(const String& text, B may_recur = is_frugal) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
   P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() >= 1024 ? long_without_copy(text) : nullptr;
-  if (!s && (s = is_frugal && text.length() - 2 < 15 && text.is8Bit() && text.impl()->isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
+  if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.impl()->isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });
 }

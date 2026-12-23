@@ -7,7 +7,7 @@ enum class Gift { List, Record, Fulfilled, Promise, Buffer, Bytes, ArrayBuffer, 
 constexpr u64 GIFT_TAG = 31, MAX_GIFT_BYTES = 64 << 20;
 // The program reads so many items at a time, and so many levels by recursion.
 constexpr u64 GIFT_PORTION = 1 << 16, GIFT_LEVELS = 16;
-// Behind that many items, objects stay in the engine if the program's heap is larger than this.
+// Behind that many items, objects stay in the engine if the program's heap is larger than this, and could get full.
 constexpr u64 USUAL_GIFT_ITEMS = 4 << 20, MAX_HEAP_FOR_GIFTS = 1 << 30;
 
 // Generous, in bytes of the program's heap. That of an object is without its members, and also does for a handle.
@@ -51,9 +51,10 @@ struct GiftWriter {
 
   ALWAYS_INLINE static void start(Gift kind) { put(GIFT_TAG), put(kind); }
   ALWAYS_INLINE B start_holder(Gift kind, JSObject* list, u32 count) {
-    if (UNLIKELY(holders.size() >= GIFT_LEVELS)) start(holders.size() == GIFT_LEVELS ? Gift::Deep : Gift::Started), put(kind), put(0);
-    else start(kind);
-    return put(count), holders.append(Holder { list, count, count }), true;
+    Bridge::Item items[] = { { GIFT_TAG, 0 }, { (f64)kind, 0 }, { (f64)count, 0 } };
+    if (UNLIKELY(holders.size() >= GIFT_LEVELS)) start(holders.size() == GIFT_LEVELS ? Gift::Deep : Gift::Started), put(kind), put(0), put(count);
+    else BRIDGE.incoming.append(std::span<const Bridge::Item, 3>(items));
+    return holders.append(Holder { list, count, count }), true;
   }
   ALWAYS_INLINE B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
     if (UNLIKELY(members.size() % GIFT_PORTION == GIFT_PORTION - 1) && !has_memory_for(2 * room)) return false;
@@ -99,7 +100,7 @@ struct GiftWriter {
   B is_short = false, is_stuck = false;
   ALWAYS_INLINE B is_enough(void) const {
     if (UNLIKELY(is_short) && (may_come_back || is_stuck || holders.size() > 1 << 14)) return true;
-    return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS;
+    return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS && !memory_ends_first;
   }
   void add(JSValue x) {
     JSObject* o = x.getObject();
@@ -131,6 +132,8 @@ struct GiftWriter {
   }
   // Returns the value that the next portion starts with, if there is one.
   JSValue add_portion(JSValue x) {
+    // The root and the message keep these alive.
+    struct { StringImpl* key; P text; } recent[16] {};
     do {
       if (x.isObject() ? add(x) : put_value(x); UNLIKELY(sent)) budget.spent += room_for_member(x);
       while (holders.size() && !holders.last().left) holders.removeLast();
@@ -139,7 +142,9 @@ struct GiftWriter {
       if (u32 n = holder.length - holder.left--; holder.list) x = holder.list->getIndexQuickly(n);
       else {
         Member member = members.takeLast();
-        budget.spent += 96, put_text(member.key ? String(member.key) : String::number(member.index)), x = member.value;
+        if (auto& last = recent[(n + 5 * holders.size()) % std::size(recent)]; member.key && last.key == member.key) BRIDGE.incoming.append(Bridge::Item { 0, last.text });
+        else put_text(member.key ? String(member.key) : String::number(member.index), true), last = { member.key, BRIDGE.incoming.last().pointer };
+        budget.spent += 96, x = member.value;
       }
     } while (BRIDGE.incoming.size() < (STRESSING ? 64 : GIFT_PORTION));
     return sent += BRIDGE.incoming.size(), start(Gift::More), x;

@@ -42,6 +42,7 @@ bun_bundler::link_impl_DevServerHandle! {
                         FileKind::Asset => CacheKind::Asset,
                         FileKind::Css => CacheKind::Css,
                     },
+                    is_typescript: e.is_typescript,
                 }
             })
         },

@@ -460,6 +460,8 @@ pub mod bv2_impl {
         #[derive(Copy, Clone)]
         pub struct CacheEntry {
             pub kind: CacheKind,
+            /// Whether the loader of the file is TypeScript.
+            pub is_typescript: bool,
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";
@@ -6634,6 +6636,11 @@ pub mod bv2_impl {
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
                         {
+                            if entry.is_typescript {
+                                import_record
+                                    .flags
+                                    .insert(bun_ast::ImportRecordFlags::IMPORTS_CACHED_TYPESCRIPT);
+                            }
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),
                                 path.text,

@@ -20,6 +20,7 @@ import {
   emitEvent,
   fullReload,
   loadModuleAsync,
+  loadRoot,
   onEvent,
   onServerSideReload,
   replaceModules,
@@ -380,7 +381,7 @@ try {
   const compiling = waitForSourcesOf(config.main);
   if (compiling) await compiling;
 
-  await loadModuleAsync(config.main, false, null);
+  await loadRoot(config.main);
 
   emitEvent("bun:ready", null);
 } catch (e) {

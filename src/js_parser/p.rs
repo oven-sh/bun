@@ -7903,6 +7903,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 exports: Vec::new(),
                 stmts: Vec::new(),
                 namespace_ref: Ref::NONE,
+                clause_exports: Vec::new(),
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be
@@ -7931,6 +7932,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     wrap_mode != WrapMode::None,
                     Some(&mut hmr_transform_ctx),
                 )?;
+            }
+
+            // As the second pass below, for the other formats.
+            for ref_ in &hmr_transform_ctx.clause_exports {
+                if let Some(import) = self.named_imports.get_ptr_mut(ref_) {
+                    import.is_exported = true;
+                }
             }
 
             hmr_transform_ctx.finalize(self, head_parts)?;

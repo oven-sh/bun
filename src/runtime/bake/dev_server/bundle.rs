@@ -79,6 +79,7 @@ impl DevServer {
 #[derive(Copy, Clone)]
 pub(crate) struct CacheEntry {
     pub(crate) kind: FileKind,
+    pub(crate) is_typescript: bool,
 }
 
 impl DevServer {
@@ -102,6 +103,7 @@ impl DevServer {
         };
         (!file.is_stale() && bundled_for_side).then(|| CacheEntry {
             kind: file.file_kind(),
+            is_typescript: file.is_typescript,
         })
     }
 

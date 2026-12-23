@@ -3027,6 +3027,7 @@ devTest("cannot require a module with top level await", {
     `,
     "dir/index.ts": `
       import './async';
+      export const hello = 1;
     `,
     "dir/async.ts": `
       console.log("FAIL");
@@ -3324,5 +3325,443 @@ devTest("html routes accept a numeric host header and reject one that no resolve
       "rebound-host.example",
     ];
     expect(await statuses(unread)).toEqual(Object.fromEntries(unread.map(host => [host, 403])));
+  },
+});
+
+// https://github.com/oven-sh/bun/issues/51664
+// `bun build` links the whole bundle. The dev server builds each file alone, so its module loader links the imports.
+// Each case is a page, and `bun build` of the same files says what the page does.
+const lib = `export const a = "Apple"; export const b = "Banana";`;
+const linkCases: Record<
+  string,
+  {
+    entry: string;
+    files: Record<string, string>;
+    /** [the module without the export, the name, the importer] */
+    missing?: [string, string, string];
+    logs?: string;
+    /** The error of `bun build` for a page that the dev server runs. The loader has too little to tell. */
+    onlyBuildFails?: string;
+  }
+> = {
+  "ts": {
+    entry: "app.ts",
+    files: {
+      "lib.ts": `console.log("FAIL: lib ran"); ${lib}`,
+      "app.ts": `import { a, missing } from "./lib"; console.log(a + missing);`,
+    },
+    missing: ["lib.ts", "missing", "app.ts"],
+  },
+  "js": {
+    entry: "app.js",
+    files: { "lib.js": lib, "app.js": `import { a, missing } from "./lib.js"; console.log(a + missing);` },
+    missing: ["lib.js", "missing", "app.js"],
+  },
+  "unused": {
+    entry: "app.js",
+    files: { "lib.js": lib, "app.js": `import { missing } from "./lib.js"; console.log("ran");` },
+    missing: ["lib.js", "missing", "app.js"],
+  },
+  "default": {
+    entry: "app.js",
+    files: { "lib.js": lib, "app.js": `import lib from "./lib.js"; console.log(lib);` },
+    missing: ["lib.js", "default", "app.js"],
+  },
+  "export-from": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "mid.js": `export { a, missing } from "./lib.js";`,
+      "app.js": `import * as mid from "./mid.js"; console.log(Object.keys(mid));`,
+    },
+    missing: ["lib.js", "missing", "mid.js"],
+  },
+  "export-star": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "barrel.js": `export * from "./lib.js"; export const own = 1;`,
+      "app.js": `import { a, own, missing } from "./barrel.js"; console.log(a + own + missing);`,
+    },
+    missing: ["barrel.js", "missing", "app.js"],
+  },
+  "cycle": {
+    entry: "app.js",
+    files: {
+      "a.js": `import { b } from "./b.js"; export const a = 1; console.log("FAIL: a ran");`,
+      "b.js": `import { missing } from "./a.js"; export const b = 2; console.log("FAIL: b ran");`,
+      "app.js": `import { a } from "./a.js"; console.log(a);`,
+    },
+    missing: ["a.js", "missing", "b.js"],
+  },
+  "top-level-await": {
+    entry: "app.js",
+    files: {
+      "lib.js": `await 0; export const a = 1;`,
+      "app.js": `import { a, missing } from "./lib.js"; console.log(a + missing);`,
+    },
+    missing: ["lib.js", "missing", "app.js"],
+  },
+  "require": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "esm.js": `import { missing } from "./lib.js"; export const x = missing;`,
+      "app.js": `console.log(require("./esm.js").x);`,
+    },
+    missing: ["lib.js", "missing", "esm.js"],
+  },
+  "ts-export-read": {
+    entry: "app.ts",
+    files: {
+      "lib.js": lib,
+      "mid.ts": `import { a, missing } from "./lib.js"; export { a, missing }; console.log(missing);`,
+      "app.ts": `import { a } from "./mid"; console.log(a);`,
+    },
+    missing: ["lib.js", "missing", "mid.ts"],
+  },
+
+  // More names than `smallExportList` of the loader.
+  "many-exports": {
+    entry: "app.js",
+    files: {
+      "lib.js": `export const ${Array.from({ length: 17 }, (_, i) => `n${i} = ${i}`)};`,
+      "app.js": `import { n0, n16, missing } from "./lib.js"; console.log(n0 + n16 + missing);`,
+    },
+    missing: ["lib.js", "missing", "app.js"],
+  },
+  "many-exports-star": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "barrel.js": `export * from "./lib.js"; export const ${Array.from({ length: 17 }, (_, i) => `n${i} = ${i}`)};`,
+      "app.js": `import { a, n16, missing } from "./barrel.js"; console.log(a + n16 + missing);`,
+    },
+    missing: ["barrel.js", "missing", "app.js"],
+  },
+  // An `export { }` statement before the import of its names.
+  "js-export-first": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "mid.js": `export { a, missing }; import { a, missing } from "./lib.js";`,
+      "app.js": `import { a } from "./mid.js"; console.log(a);`,
+    },
+    missing: ["lib.js", "missing", "mid.js"],
+  },
+
+  // A name that a TypeScript file exports again can be a type.
+  "ts-export-from-type": {
+    entry: "app.ts",
+    files: {
+      "lib.ts": `${lib} export interface T {}`,
+      "mid.ts": `export { a, T } from "./lib"; export { default as D } from "./lib";`,
+      "app.ts": `import { a } from "./mid"; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  "ts-export-type": {
+    entry: "app.ts",
+    files: {
+      "lib.ts": `${lib} export interface T {}`,
+      "mid.ts": `import D, { a, T } from "./lib"; export { a, T as U, D };`,
+      "app.ts": `import { a } from "./mid"; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  "js-export-from-ts": {
+    entry: "app.js",
+    files: {
+      "lib.ts": `${lib} export interface T {}`,
+      "mid.js": `export { a, T } from "./lib.ts";`,
+      "app.js": `import { a } from "./mid.js"; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  "ts-types": {
+    entry: "app.ts",
+    files: {
+      "lib.ts": `${lib} export type T = number; export interface I {} export enum E { A = 1 } export namespace N { export const x = 2; }`,
+      "app.ts": `import { a, T, type I, E, N } from "./lib"; const x: T = 1; class C implements I {} console.log(a + x + E.A + N.x);`,
+    },
+    logs: "Apple112",
+  },
+  "decorator-metadata": {
+    entry: "app.ts",
+    files: {
+      "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+      "lib.ts": `export class Dep {} export interface T {}`,
+      "app.ts": `
+        import { Dep, T } from "./lib";
+        const decorate = (target: any) => target;
+        @decorate class Service { constructor(public a: T, public b: Dep) {} }
+        console.log(typeof Service);
+      `,
+    },
+    logs: "function",
+  },
+  "ts-export-first": {
+    entry: "app.ts",
+    files: {
+      "lib.ts": `${lib} export interface T {}`,
+      "mid.ts": `export { a, T as U }; export { T as default }; import { a, T } from "./lib";`,
+      "app.ts": `import { a } from "./mid"; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  "js-export-first-from-ts": {
+    entry: "app.js",
+    files: {
+      "lib.ts": `${lib} export interface T {}`,
+      "mid.js": `export { a, T }; import { a, T } from "./lib.ts";`,
+      "app.js": `import { a } from "./mid.js"; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  // A package of JavaScript with its types in a `.d.ts` file.
+  "ts-export-type-from-js": {
+    entry: "app.ts",
+    files: {
+      "node_modules/typed/package.json": `{ "name": "typed", "version": "1.0.0", "main": "index.js", "types": "index.d.ts" }`,
+      "node_modules/typed/index.js": `export const make = () => "made";`,
+      "node_modules/typed/index.d.ts": `export declare const make: () => string; export interface Options {} export type Id = string;`,
+      "barrel.ts": `export { make, Options, Id as Ident } from "typed";`,
+      "types.ts": `import { make, Options, Id } from "typed"; export { make as create, Options as Config, Id };`,
+      "app.ts": `import { make } from "./barrel"; import { create } from "./types"; console.log(make() + create());`,
+    },
+    logs: "mademade",
+  },
+  "many-exports-star-commonjs": {
+    entry: "app.js",
+    files: {
+      "lib.cjs": `module.exports = { a: "Apple" };`,
+      "barrel.js": `export * from "./lib.cjs"; export const ${Array.from({ length: 17 }, (_, i) => `n${i} = ${i}`)};`,
+      "app.js": `import { a, n16 } from "./barrel.js"; console.log(a + n16);`,
+    },
+    logs: "Apple16",
+  },
+  // The dev server makes one import of the statements of a path. The barrel optimization defers each statement
+  // whose names no file asks for, so `bun build` does not link them.
+  "barrel-merged": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./a.js"; export { B } from "./b.js"; export { missing } from "./a.js"; export { other as C } from "./a.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export const B = "Banana";`,
+      "app.js": `import { A } from "pkg"; console.log(A);`,
+    },
+    logs: "Apple",
+  },
+  "barrel-default-as": {
+    entry: "app.js",
+    files: {
+      "node_modules/icons/package.json": `{ "name": "icons", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/icons/index.js": `export { default as Camera } from "./camera.js"; export { default as Home, default as House } from "./home.js"; export { default as Gone } from "./gone.js"; export * from "./more.js";`,
+      "node_modules/icons/camera.js": `export default "camera";`,
+      "node_modules/icons/home.js": `export default "home";`,
+      "node_modules/icons/gone.js": `export const notDefault = 1;`,
+      "node_modules/icons/more.js": `export const more = "more";`,
+      "app.js": `import { Camera, House, more } from "icons"; console.log(Camera + House + more);`,
+    },
+    logs: "camerahomemore",
+  },
+  "barrel-merged-first": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { missing } from "./a.js"; export { A } from "./a.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "app.js": `import { A } from "pkg"; console.log(A);`,
+    },
+    logs: "Apple",
+  },
+  // The lowering gives the import of a path one list of names.
+  "merged": {
+    entry: "app.js",
+    files: {
+      "lib.js": `${lib} export default "Cherry";`,
+      "mid.js": `import c from "./lib.js"; export { a as A } from "./lib.js"; export { b as B, default as C } from "./lib.js"; export { c };`,
+      "app.js": `import { A, B, C, c } from "./mid.js"; console.log(A + B + C + c);`,
+    },
+    logs: "AppleBananaCherryCherry",
+  },
+  "exports": {
+    entry: "app.js",
+    files: {
+      "lib.js": `const x = 1; export { x as default, x as "a-b" }; export * as ns from "./other.js"; export function f() {} export class K {}`,
+      "other.js": lib,
+      "app.js": `import x, { "a-b" as y, ns, f, K } from "./lib.js"; console.log(x + y + ns.a + typeof f + typeof K);`,
+    },
+    logs: "2Applefunctionfunction",
+  },
+  "export-star-chain": {
+    entry: "app.js",
+    files: {
+      "x.js": `export * from "./y.js"; export const x = 1;`,
+      "y.js": `export * from "./x.js"; export * from "./z.js"; export const y = 2;`,
+      "z.js": `export const z = 3;`,
+      "app.js": `import { x, y, z } from "./x.js"; console.log("" + x + y + z);`,
+    },
+    logs: "123",
+  },
+  // The dev server has one module for a file. `bun build` has one for each loader that an import asks for.
+  "two-loaders": {
+    entry: "app.js",
+    files: {
+      "lib.js": lib,
+      "app.js": `import { a } from "./lib.js"; import text from "./lib.js" with { type: "text" }; console.log(a);`,
+    },
+    logs: "Apple",
+  },
+  // The names of a CommonJS module are not known before it runs.
+  "commonjs": {
+    entry: "app.js",
+    files: {
+      "lib.cjs": `module.exports = { a: "Apple" };`,
+      "app.js": `import lib, { a, missing } from "./lib.cjs"; console.log(a + missing + typeof lib);`,
+    },
+    logs: "Appleundefinedobject",
+  },
+  "export-star-commonjs": {
+    entry: "app.js",
+    files: {
+      "lib.cjs": `module.exports = { a: "Apple" };`,
+      "barrel.js": `export * from "./lib.cjs"; export const own = 1;`,
+      "app.js": `import { a, own } from "./barrel.js"; console.log(a + own);`,
+    },
+    logs: "Apple1",
+  },
+  // The barrel optimization leaves out the import that no file uses.
+  "barrel": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./a.js"; export { missing } from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export const B = "Banana";`,
+      "app.js": `import { A } from "pkg"; console.log(A);`,
+    },
+    logs: "Apple",
+  },
+  "namespace": {
+    entry: "app.js",
+    files: { "lib.js": lib, "app.js": `import * as ns from "./lib.js"; console.log(ns.a + ns.missing);` },
+    logs: "Appleundefined",
+  },
+
+  // `mid.ts` does not read the name, and only the linker of `bun build` sees that `app.ts` does.
+  "ts-export-from-read": {
+    entry: "app.ts",
+    files: {
+      "lib.js": lib,
+      "mid.ts": `export { a, missing } from "./lib.js";`,
+      "app.ts": `import { a, missing } from "./mid"; console.log(a + missing);`,
+    },
+    logs: "Appleundefined",
+    onlyBuildFails: `No matching export in "lib.js" for import "missing"`,
+  },
+  // The module of a file without statements, or of JSON, has no list of names.
+  "empty": {
+    entry: "app.js",
+    files: { "lib.js": ``, "app.js": `import { missing } from "./lib.js"; console.log("" + missing);` },
+    logs: "undefined",
+    onlyBuildFails: `No matching export in "lib.js" for import "missing"`,
+  },
+  "json": {
+    entry: "app.js",
+    files: {
+      "data.json": `{ "a": "Apple" }`,
+      "app.js": `import { a, missing } from "./data.json"; console.log(a + missing);`,
+    },
+    logs: "Appleundefined",
+    onlyBuildFails: `No matching export in "data.json" for import "missing"`,
+  },
+  // `bun build` reads the names of this CommonJS module from its statements.
+  "export-star-commonjs-missing": {
+    entry: "app.js",
+    files: {
+      "lib.cjs": `exports.a = "Apple";`,
+      "barrel.js": `export * from "./lib.cjs";`,
+      "app.js": `import { a, missing } from "./barrel.js"; console.log(a + missing);`,
+    },
+    logs: "Appleundefined",
+    onlyBuildFails: `No matching export in "barrel.js" for import "missing"`,
+  },
+  // The loader gives `export *` the default export too.
+  "export-star-default": {
+    entry: "app.js",
+    files: {
+      "lib.js": `export default "Apple";`,
+      "barrel.js": `export * from "./lib.js";`,
+      "app.js": `import a from "./barrel.js"; console.log(a);`,
+    },
+    logs: "Apple",
+    onlyBuildFails: `No matching export in "barrel.js" for import "default"`,
+  },
+  "export-star-ambiguous": {
+    entry: "app.js",
+    files: {
+      "a.js": `export const x = "a";`,
+      "b.js": `export const x = "b";`,
+      "barrel.js": `export * from "./a.js"; export * from "./b.js";`,
+      "app.js": `import { x } from "./barrel.js"; console.log(x);`,
+    },
+    logs: "b",
+    onlyBuildFails: `Ambiguous import "x" has multiple matching exports`,
+  },
+};
+for (const [title, kind] of [
+  ["a named import without an export is an error, as `bun build` says", "missing"],
+  ["an import that `bun build` links has no error", "links"],
+  ["an import that only `bun build` can tell has no export has no error", "onlyBuildFails"],
+] as const) {
+  const kindOf = (it: (typeof linkCases)[string]) =>
+    it.missing ? "missing" : it.onlyBuildFails ? "onlyBuildFails" : "links";
+  const cases = Object.entries(linkCases).filter(([, it]) => kindOf(it) === kind);
+  devTest(title, {
+    files: Object.fromEntries(
+      cases.flatMap(([name, { entry, files }]) => [
+        [`${name}/index.html`, emptyHtmlFile({ scripts: [entry] })],
+        ...Object.entries(files).map(([file, text]) => [`${name}/${file}`, text]),
+      ]),
+    ),
+    async test(dev) {
+      for (const [name, { entry, missing, logs, onlyBuildFails }] of cases) {
+        const build = await Bun.build({ entrypoints: [dev.join(`${name}/${entry}`)], target: "browser", throw: false });
+        // The message has the path of the file from the working directory.
+        const errors = build.logs.filter(log => log.level === "error");
+        const buildErrors = errors.map(log => log.message.replace(/"[^"]*[\\/]/, '"'));
+        if (!missing) {
+          expect({ name, buildErrors }).toEqual({ name, buildErrors: onlyBuildFails ? [onlyBuildFails] : [] });
+          await using c = await dev.client("/" + name);
+          await c.expectMessage(logs);
+          continue;
+        }
+        const [dep, exportName, importer] = missing;
+        expect({ name, buildErrors }).toEqual({
+          name,
+          buildErrors: [`No matching export in "${dep}" for import "${exportName}"`],
+        });
+        const message = `No matching export in "${name}/${dep}" for import "${exportName}" (imported by "${name}/${importer}")`;
+        // No module of the page runs: the client fails the test for a message that nothing reads.
+        await using c = await dev.client("/" + name, { errors: [`SyntaxError: ${message}`] });
+        // The page reports the error to the terminal of the server.
+        await dev.output.waitForLine(new RegExp(RegExp.escape(message)));
+      }
+    },
+  });
+}
+
+devTest("BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK turns the error for an import without an export off", {
+  env: { BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK: "1" },
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": lib,
+    "app.js": `import { a, missing } from "./lib.js"; console.log(a + missing);`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("Appleundefined");
   },
 });

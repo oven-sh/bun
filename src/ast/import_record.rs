@@ -141,6 +141,10 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
+        /// Dev server: no file asked for an export of this record of a barrel file. The barrel
+        /// optimization would defer it, but the HMR lowering merged it with an import that is needed.
+        const IS_BARREL_UNREQUESTED = 1 << 14;
+
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;
@@ -198,6 +202,9 @@ bitflags::bitflags! {
 
         /// An `import()` of a CommonJS module that `require()` runs again after it threw.
         const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
+
+        /// Dev server: the file is in the incremental graph from an earlier bundle, and its loader is TypeScript.
+        const IMPORTS_CACHED_TYPESCRIPT = 1 << 31;
     }
 }
 

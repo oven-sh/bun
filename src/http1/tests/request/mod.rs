@@ -1081,6 +1081,17 @@ fn parked() {
     };
     let log = early.parse(&post("Content-Length: 2\r\n", b"abc"));
     assert_eq!(log, "(POST / 1.1 [Content-Length=2] {ab})|c");
+
+    // The connection starts to park between the reads of one head.
+    let mut server = SERVE.server();
+    assert_eq!(SERVE.read(&mut server, b"GET / HT"), Outcome::Consumed);
+    server.parser.as_mut().unwrap().parks_next_request = true;
+    let rest = b"TP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n";
+    let parked = Outcome::Parked { consumed: 0 };
+    assert_eq!((SERVE.read(&mut server, rest), &*server.log), (parked, ""));
+    server.parser.as_mut().unwrap().parks_next_request = false;
+    assert_eq!(SERVE.read(&mut server, rest), Outcome::Consumed);
+    assert_eq!(server.log, "(GET / 1.1 [])(GET /b 1.1 [])");
 }
 
 #[test]

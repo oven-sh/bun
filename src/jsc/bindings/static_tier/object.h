@@ -1,10 +1,11 @@
 // clang-format off
 // Properties that are found by key at run time.
 
-// A key is an integer n as 2n + 1, a string or symbol of the image, or a heap string that equals none of those.
+// A key is an integer n as 2n + 1, a symbol, a string of the image, or a heap string that equals none of those.
 // Every name that the program mentions is in the image, so it compares by address.
 typedef u32 Key;
-INLINE B key_on_heap(Key key) { return !(key & 1) && key >= HEAP; }
+// Whether it is such a string. A symbol may be there too: see symbols.h.
+INLINE B key_on_heap(Key key) { return !(key & 1) && key >= HEAP && LIKELY(TAG(R_P(key)) == STRING_TAG); }
 INLINE B fits_key(i64 n) { return (u64)n + (1 << 30) < 1u << 31; }
 // The integer of at most ten digits that prints as `s`, or INT64_MIN.
 // Of up to eight digits in Latin-1, all at once. Otherwise -1.

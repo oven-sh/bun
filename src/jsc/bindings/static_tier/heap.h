@@ -192,7 +192,7 @@ static B is_collecting, is_flattening;
 // The second of each is from the build.
 static Vector permanent_cells[2], unique_bodies[2];
 // How many of each have been there since one epoch has ended, and since two have.
-static struct Survivors { u64 bodies, permanent; } survived_once, survived_twice;
+static struct Survivors { u64 bodies, permanent, symbols; } survived_once, survived_twice;
 static Vector cards_of_build, shapes_of_owned;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.

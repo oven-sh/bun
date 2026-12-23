@@ -1064,8 +1064,7 @@ impl ShellInterpreter {
         idx: u32,
     ) -> crate::jsc::JsResult<(&crate::jsc::JSGlobalObject, crate::jsc::JSValue)> {
         let Some(global) = self.global_this_ref() else {
-            let message = b"Invalid JS object reference in shell";
-            ShellErr::Custom(message[..].into()).throw_mini();
+            ShellErr::InvalidJsObjectReference.throw_mini();
         };
         let jsobj = match self.this_value.try_get().and_then(js::jsobjs_get_cached) {
             Some(jsobjs) => jsobjs.get_direct_index(global, idx)?,

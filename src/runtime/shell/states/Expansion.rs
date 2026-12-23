@@ -266,8 +266,9 @@ impl<'a> Expansion<'a> {
         // to `u32::MAX`, so a tiny nested input can otherwise request a huge `Vec`.
         const MAX_BRACE_EXPANSIONS: u32 = 65536;
         if count > MAX_BRACE_EXPANSIONS {
-            let msg = format!("too many brace expansions ({count} > {MAX_BRACE_EXPANSIONS})");
-            me.state = ExpansionState::Err(Box::new(ShellErr::Custom(msg.into_bytes().into())));
+            let max = MAX_BRACE_EXPANSIONS;
+            me.state =
+                ExpansionState::Err(Box::new(ShellErr::TooManyBraceExpansions { count, max }));
             return;
         }
         let count = count as usize;
@@ -285,14 +286,7 @@ impl<'a> Expansion<'a> {
                 &mut expanded[..],
                 lexer_output.contains_nested,
             ) {
-                let msg = match e {
-                    braces::ParserError::TooManyBraces => "too many braces in brace expansion",
-                    // The word has more than `u16::MAX` brace tokens.
-                    braces::ParserError::UnexpectedToken => {
-                        "unexpected token while expanding braces"
-                    }
-                };
-                me.state = ExpansionState::Err(Box::new(ShellErr::Custom(msg.as_bytes().into())));
+                me.state = ExpansionState::Err(Box::new(ShellErr::Braces(e)));
                 return;
             }
             drop(arena);
@@ -639,12 +633,12 @@ impl<'a> Expansion<'a> {
             } else if let Some(err) = walk_err {
                 let shell_err = match err {
                     ShellGlobErr::Syscall(e) => ShellErr::new_sys(&e),
-                    ShellGlobErr::Unknown(e) => ShellErr::Custom(e.to_string().into_bytes().into()),
+                    ShellGlobErr::Unknown(e) => ShellErr::Glob(e),
                 };
                 me.state = ExpansionState::Err(Box::new(shell_err));
             } else {
-                let msg = format!("no matches found: {}", bstr::BStr::new(&me.current_out));
-                me.state = ExpansionState::Err(Box::new(ShellErr::Custom(msg.into_bytes().into())));
+                let pattern = me.current_out[..].into();
+                me.state = ExpansionState::Err(Box::new(ShellErr::NoMatches(pattern)));
             }
             return Yield::Next(this);
         }

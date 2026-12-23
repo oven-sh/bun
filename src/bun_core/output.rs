@@ -1927,6 +1927,24 @@ pub struct SysErrInfo {
     pub syscall: &'static str,
 }
 
+/// What an error comes down to, however many crates' errors wrap it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrKind {
+    OutOfMemory,
+    /// The code that returned it has printed why.
+    AlreadyReported,
+    SyntaxError,
+    CurrentWorkingDirectoryUnlinked,
+    SystemFdQuotaExceeded,
+    ProcessFdQuotaExceeded,
+    Unexpected,
+    FileNotFound,
+    MissingPackageJSON,
+    ModuleNotFound,
+    JSError,
+    Other,
+}
+
 /// Trait abstracting the error-name shapes accepted by `err()`.
 ///
 /// `as_sys_err_info()` replaces the former `as_sys_error() -> Option<&bun_sys::Error>`:
@@ -1934,6 +1952,9 @@ pub struct SysErrInfo {
 /// its own error type (move-in pass) and returns the projected info here.
 pub trait ErrName {
     fn name(&self) -> &[u8];
+    fn kind(&self) -> ErrKind {
+        ErrKind::Other
+    }
     fn as_sys_err_info(&self) -> Option<SysErrInfo> {
         None
     }
@@ -1951,6 +1972,15 @@ impl ErrName for &[u8] {
 impl ErrName for crate::CrateError {
     fn name(&self) -> &[u8] {
         (*self).name().as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::Unexpected => ErrKind::Unexpected,
+            Self::FileNotFound => ErrKind::FileNotFound,
+            Self::CurrentWorkingDirectoryUnlinked => ErrKind::CurrentWorkingDirectoryUnlinked,
+            Self::Alloc(_) => ErrKind::OutOfMemory,
+            _ => ErrKind::Other,
+        }
     }
 }
 // Higher-tier impls live with their types (orphan rule allows it):

@@ -1,3 +1,5 @@
+use bun_core::output::ErrKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("FileNotFound")]
@@ -10,8 +12,6 @@ pub enum Error {
     NameTooLong,
     #[error("SymLinkLoop")]
     SymLinkLoop,
-    #[error("SystemFdQuotaExceeded")]
-    SystemFdQuotaExceeded,
     #[error("SystemResources")]
     SystemResources,
     #[error("TarballHTTP400")]
@@ -234,7 +234,6 @@ impl Error {
             Self::NotDir => "NotDir",
             Self::NameTooLong => "NameTooLong",
             Self::SymLinkLoop => "SymLinkLoop",
-            Self::SystemFdQuotaExceeded => "SystemFdQuotaExceeded",
             Self::SystemResources => "SystemResources",
             Self::TarballHTTP400 => "TarballHTTP400",
             Self::TarballHTTP401 => "TarballHTTP401",
@@ -369,6 +368,25 @@ impl Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         Error::name(self).as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::FileNotFound => ErrKind::FileNotFound,
+            Self::MissingPackageJSON => ErrKind::MissingPackageJSON,
+            Self::InstallFailed => ErrKind::AlreadyReported,
+            Self::Unexpected => ErrKind::Unexpected,
+            Self::Sys(e) => e.kind(),
+            Self::Alloc(_) => ErrKind::OutOfMemory,
+            Self::Core(e) => e.kind(),
+            Self::Resolver(e) => e.kind(),
+            Self::Spawn(e) => e.kind(),
+            Self::Http(e) => e.kind(),
+            Self::Dotenv(e) => e.kind(),
+            Self::Parsers(e) => e.kind(),
+            Self::JsPrinter(e) => e.kind(),
+            Self::Bunfig(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

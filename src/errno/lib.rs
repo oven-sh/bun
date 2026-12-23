@@ -323,6 +323,15 @@ impl bun_core::output::ErrName for SystemErrno {
     fn name(&self) -> &[u8] {
         <&'static str>::from(*self).as_bytes()
     }
+    fn kind(&self) -> bun_core::output::ErrKind {
+        use bun_core::output::ErrKind;
+        match self {
+            Self::ENOENT => ErrKind::FileNotFound,
+            Self::ENFILE => ErrKind::SystemFdQuotaExceeded,
+            Self::EMFILE => ErrKind::ProcessFdQuotaExceeded,
+            _ => ErrKind::Other,
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -83,11 +83,15 @@ impl<'a> Pragmas<'a> {
 }
 
 pub(crate) struct Environment {
-    /// The environment a pragma names. `Err` holds a name `bun test` doesn't support.
-    comment: Option<Result<TestEnvironment, Box<[u8]>>>,
+    /// The environment a pragma names.
+    comment: Option<Result<TestEnvironment, Unsupported>>,
     options: Option<Box<[u8]>>,
     project: TestEnvironment,
     stage: Stage,
+}
+
+struct Unsupported {
+    name: Box<[u8]>,
 }
 
 enum Stage {
@@ -104,7 +108,7 @@ impl Environment {
         Self {
             comment: pragmas
                 .environment
-                .map(|name| TestEnvironment::from_name(name).ok_or_else(|| name.into())),
+                .map(|name| TestEnvironment::from_name(name).ok_or_else(|| Unsupported { name: name.into() })),
             // Vitest does `JSON.parse(text || "null")`.
             options: pragmas
                 .options
@@ -162,7 +166,7 @@ impl Environment {
         let kind = match &self.comment {
             None => self.project,
             Some(Ok(kind)) => *kind,
-            Some(Err(name)) => {
+            Some(Err(Unsupported { name })) => {
                 print_file_name();
                 bun_core::warn!(
                     "The {} test environment requested by {} is not supported",

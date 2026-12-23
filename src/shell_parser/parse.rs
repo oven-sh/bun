@@ -3,8 +3,6 @@
 //! `bun_shell_parser` crate (no `bun_jsc` dependency). `Interpreter::parse`
 //! in `bun_runtime` consumes these via `bun_shell_parser::*`.
 
-use core::fmt;
-
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
 use bun_core::{StackCheck, String as BunString, strings};
@@ -76,9 +74,9 @@ pub mod ast {
 
     #[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
     // The snake_case tag names are used in
-    // user-visible parser errors (see add_error_expected_pipeline_item).
+    // user-visible parser errors (see ParserError::ExpectedPipelineItem).
     #[strum(serialize_all = "snake_case")]
-    pub(crate) enum ExprTag {
+    pub enum ExprTag {
         Assign,
         Binary,
         Pipeline,
@@ -685,7 +683,7 @@ pub struct Parser<'bump> {
     pub(crate) js_string_ranges: &'bump [TextRange],
     pub(crate) alloc: &'bump Bump,
     pub(crate) current: u32,
-    pub errors: bun_alloc::ArenaVec<'bump, ParserError<'bump>>,
+    pub errors: bun_alloc::ArenaVec<'bump, ParserError>,
     pub(crate) inside_subshell: Option<SubshellKind>,
     /// `if`, subshell and command substitution all recurse through `parse_stmt`, which checks this.
     stack_check: StackCheck,
@@ -707,8 +705,54 @@ impl SubshellKind {
 }
 
 // FIXME error location
-pub struct ParserError<'bump> {
-    pub(crate) msg: &'bump [u8],
+#[derive(Clone, Copy)]
+pub enum ParserError {
+    NestingTooDeep,
+    BackgroundCommand,
+    SubshellRedirect,
+    RedirectWithoutFile,
+    MissingCommand,
+    ExpectedCommand(Token),
+    ExpectedPipelineItem(ast::ExprTag),
+    ExpectedAtom,
+    ExpectedWord(Token),
+    ExpectedSimpleWord,
+    ExpectedCondOperand(Token),
+    ExpectedCondOperator(Token),
+    ExpectedCondEnd(Token),
+    UnknownCondOp(TextRange),
+    UnsupportedCondOp(ast::CondExprOp),
+    ExpectedThen(TokenTag),
+    ExpectedElseOrFi(TokenTag),
+    ExpectedFi(TokenTag),
+    UnexpectedToken(Token),
+}
+
+impl ParserError {
+    fn message(self, strpool: &[u8]) -> String {
+        let text = |token: Token| bstr::BStr::new(token.as_human_readable(strpool));
+        match self {
+            Self::NestingTooDeep => "Nesting depth exceeded".into(),
+            Self::BackgroundCommand => "Background commands \"&\" are not supported yet.".into(),
+            Self::SubshellRedirect => "Subshells with redirections are currently not supported. Please open a GitHub issue.".into(),
+            Self::RedirectWithoutFile => "Redirection with no file".into(),
+            Self::MissingCommand => "expected a command or assignment".into(),
+            Self::ExpectedCommand(got) => format!("expected a command or assignment but got: {}", text(got)),
+            Self::ExpectedPipelineItem(got) => format!("Expected a command, assignment, or subshell but got: {}", <&str>::from(got)),
+            Self::ExpectedAtom => "Expected an atom".into(),
+            Self::ExpectedWord(got) => format!("Expected a word, but got: {}", text(got)),
+            Self::ExpectedSimpleWord => "Expected a single, simple word".into(),
+            Self::ExpectedCondOperand(got) => format!("Expected a conditional expression operand, but got: {}", text(got)),
+            Self::ExpectedCondOperator(got) => format!("Expected a conditional expression operator, but got: {}", text(got)),
+            Self::ExpectedCondEnd(got) => format!("Expected \"]]\" but got: {}", text(got)),
+            Self::UnknownCondOp(op) => format!("Unknown conditional expression operation: {}", bstr::BStr::new(op.slice(strpool))),
+            Self::UnsupportedCondOp(op) => format!("Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.", <&str>::from(op)),
+            Self::ExpectedThen(got) => format!("Expected \"then\" but got: {}", <&str>::from(got)),
+            Self::ExpectedElseOrFi(got) => format!("Expected \"else\", \"elif\", or \"fi\" but got: {}", <&str>::from(got)),
+            Self::ExpectedFi(got) => format!("Expected \"fi\" but got: {}", <&str>::from(got)),
+            Self::UnexpectedToken(got) => format!("Unexpected token: {}", text(got)),
+        }
+    }
 }
 
 type ParseResult<T> = crate::Result<T>;
@@ -795,7 +839,7 @@ impl<'bump> Parser<'bump> {
 
     pub(crate) fn parse_stmt(&mut self) -> ParseResult<ast::Stmt<'bump>> {
         if !self.stack_check.is_safe_to_recurse() {
-            self.add_error(format_args!("Nesting depth exceeded"));
+            self.errors.push(ParserError::NestingTooDeep);
             return Err(ParseError::NestingTooDeep.into());
         }
 
@@ -812,9 +856,7 @@ impl<'bump> Parser<'bump> {
         } {
             let expr = self.parse_expr()?;
             if self.r#match(TokenTag::Ampersand) {
-                self.add_error(format_args!(
-                    "Background commands \"&\" are not supported yet."
-                ));
+                self.errors.push(ParserError::BackgroundCommand);
                 return Err(ParseError::Unsupported.into());
             }
             exprs.push(expr);
@@ -854,7 +896,8 @@ impl<'bump> Parser<'bump> {
             let item = match expr.as_pipeline_item() {
                 Some(i) => i,
                 None => {
-                    self.add_error_expected_pipeline_item(expr.tag());
+                    self.errors
+                        .push(ParserError::ExpectedPipelineItem(expr.tag()));
                     return Err(ParseError::Expected.into());
                 }
             };
@@ -865,7 +908,8 @@ impl<'bump> Parser<'bump> {
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
                     None => {
-                        self.add_error_expected_pipeline_item(expr.tag());
+                        self.errors
+                            .push(ParserError::ExpectedPipelineItem(expr.tag()));
                         return Err(ParseError::Expected.into());
                     }
                 };
@@ -926,9 +970,7 @@ impl<'bump> Parser<'bump> {
         if self.peek().tag() == TokenTag::OpenParen {
             let subshell = self.parse_subshell()?;
             if !subshell.redirect_flags.is_empty() {
-                self.add_error(format_args!(
-                    "Subshells with redirections are currently not supported. Please open a GitHub issue."
-                ));
+                self.errors.push(ParserError::SubshellRedirect);
                 return Err(ParseError::Unsupported.into());
             }
 
@@ -985,35 +1027,26 @@ impl<'bump> Parser<'bump> {
                     if txt == name.as_bytes() {
                         let is_supported = ast::CondExprOp::is_supported(op);
                         if !is_supported {
-                            self.add_error(format_args!(
-                                "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
-                                name
-                            ));
+                            self.errors.push(ParserError::UnsupportedCondOp(op));
                             return Err(ParseError::Unsupported.into());
                         }
 
                         let _ = self.expect(TokenTag::Text);
                         if !self.r#match(TokenTag::Delimit) {
-                            self.add_error(format_args!("Expected a single, simple word"));
+                            self.errors.push(ParserError::ExpectedSimpleWord);
                             return Err(ParseError::Expected.into());
                         }
 
                         let arg = match self.parse_atom()? {
                             Some(a) => a,
                             None => {
-                                self.add_error(format_args!(
-                                    "Expected a word, but got: {}",
-                                    bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                                ));
+                                self.errors.push(ParserError::ExpectedWord(self.peek()));
                                 return Err(ParseError::Expected.into());
                             }
                         };
 
                         if !self.r#match(TokenTag::DoubleBracketClose) {
-                            self.add_error(format_args!(
-                                "Expected \"]]\" but got: {}",
-                                bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                            ));
+                            self.errors.push(ParserError::ExpectedCondEnd(self.peek()));
                             return Err(ParseError::Expected.into());
                         }
 
@@ -1024,10 +1057,7 @@ impl<'bump> Parser<'bump> {
                     }
                 }
 
-                self.add_error(format_args!(
-                    "Unknown conditional expression operation: {}",
-                    bstr::BStr::new(txt)
-                ));
+                self.errors.push(ParserError::UnknownCondOp(range));
                 return Err(ParseError::Unknown.into());
             }
         }
@@ -1039,26 +1069,22 @@ impl<'bump> Parser<'bump> {
         let arg1 = match self.parse_atom()? {
             Some(a) => a,
             None => {
-                self.add_error(format_args!(
-                    "Expected a conditional expression operand, but got: {}",
-                    bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                ));
+                self.errors
+                    .push(ParserError::ExpectedCondOperand(self.peek()));
                 return Err(ParseError::Expected.into());
             }
         };
 
         // Operator must be a regular text token
         let Token::Text(range) = self.peek() else {
-            self.add_error(format_args!(
-                "Expected a conditional expression operator, but got: {}",
-                bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-            ));
+            self.errors
+                .push(ParserError::ExpectedCondOperator(self.peek()));
             return Err(ParseError::Expected.into());
         };
 
         let _ = self.advance();
         if !self.r#match(TokenTag::Delimit) {
-            self.add_error(format_args!("Expected a single, simple word"));
+            self.errors.push(ParserError::ExpectedSimpleWord);
             return Err(ParseError::Expected.into());
         }
         let txt = self.text(range);
@@ -1067,29 +1093,20 @@ impl<'bump> Parser<'bump> {
             if txt == name.as_bytes() {
                 let is_supported = ast::CondExprOp::is_supported(op);
                 if !is_supported {
-                    self.add_error(format_args!(
-                        "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
-                        name
-                    ));
+                    self.errors.push(ParserError::UnsupportedCondOp(op));
                     return Err(ParseError::Unsupported.into());
                 }
 
                 let arg2 = match self.parse_atom()? {
                     Some(a) => a,
                     None => {
-                        self.add_error(format_args!(
-                            "Expected a word, but got: {}",
-                            bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                        ));
+                        self.errors.push(ParserError::ExpectedWord(self.peek()));
                         return Err(ParseError::Expected.into());
                     }
                 };
 
                 if !self.r#match(TokenTag::DoubleBracketClose) {
-                    self.add_error(format_args!(
-                        "Expected \"]]\" but got: {}",
-                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ));
+                    self.errors.push(ParserError::ExpectedCondEnd(self.peek()));
                     return Err(ParseError::Expected.into());
                 }
 
@@ -1100,10 +1117,7 @@ impl<'bump> Parser<'bump> {
             }
         }
 
-        self.add_error(format_args!(
-            "Unknown conditional expression operation: {}",
-            bstr::BStr::new(txt)
-        ));
+        self.errors.push(ParserError::UnknownCondOp(range));
         Err(ParseError::Unknown.into())
     }
 
@@ -1137,10 +1151,8 @@ impl<'bump> Parser<'bump> {
         let cond = self.parse_if_body(&[IfClauseTok::Then])?;
 
         if !self.match_if_clausetok(IfClauseTok::Then) {
-            self.add_error(format_args!(
-                "Expected \"then\" but got: {}",
-                <&'static str>::from(self.peek().tag())
-            ));
+            self.errors
+                .push(ParserError::ExpectedThen(self.peek().tag()));
             return Err(ParseError::Expected.into());
         }
 
@@ -1151,30 +1163,23 @@ impl<'bump> Parser<'bump> {
         let if_clause_tok = match IfClauseTok::from_tok(self, self.peek()) {
             Some(t) => t,
             None => {
-                self.add_error(format_args!(
-                    "Expected \"else\", \"elif\", or \"fi\" but got: {}",
-                    <&'static str>::from(self.peek().tag())
-                ));
+                self.errors
+                    .push(ParserError::ExpectedElseOrFi(self.peek().tag()));
                 return Err(ParseError::Expected.into());
             }
         };
 
         match if_clause_tok {
             IfClauseTok::If | IfClauseTok::Then => {
-                self.add_error(format_args!(
-                    "Expected \"else\", \"elif\", or \"fi\" but got: {}",
-                    <&'static str>::from(self.peek().tag())
-                ));
+                self.errors
+                    .push(ParserError::ExpectedElseOrFi(self.peek().tag()));
                 Err(ParseError::Expected.into())
             }
             IfClauseTok::Else => {
                 let _ = self.expect_if_clause_text_token(IfClauseTok::Else);
                 let else_ = self.parse_if_body(&[IfClauseTok::Fi])?;
                 if !self.match_if_clausetok(IfClauseTok::Fi) {
-                    self.add_error(format_args!(
-                        "Expected \"fi\" but got: {}",
-                        <&'static str>::from(self.peek().tag())
-                    ));
+                    self.errors.push(ParserError::ExpectedFi(self.peek().tag()));
                     return Err(ParseError::Expected.into());
                 }
                 else_parts.append(else_, self.alloc);
@@ -1189,10 +1194,8 @@ impl<'bump> Parser<'bump> {
                     let _ = self.expect_if_clause_text_token(IfClauseTok::Elif);
                     let elif_cond = self.parse_if_body(&[IfClauseTok::Then])?;
                     if !self.match_if_clausetok(IfClauseTok::Then) {
-                        self.add_error(format_args!(
-                            "Expected \"then\" but got: {}",
-                            <&'static str>::from(self.peek().tag())
-                        ));
+                        self.errors
+                            .push(ParserError::ExpectedThen(self.peek().tag()));
                         return Err(ParseError::Expected.into());
                     }
                     let then_part = self.parse_if_body(&[
@@ -1216,10 +1219,7 @@ impl<'bump> Parser<'bump> {
                     }
                 }
                 if !self.match_if_clausetok(IfClauseTok::Fi) {
-                    self.add_error(format_args!(
-                        "Expected \"fi\" but got: {}",
-                        <&'static str>::from(self.peek().tag())
-                    ));
+                    self.errors.push(ParserError::ExpectedFi(self.peek().tag()));
                     return Err(ParseError::Expected.into());
                 }
                 Ok(ast::If {
@@ -1272,7 +1272,7 @@ impl<'bump> Parser<'bump> {
         };
         if at_end {
             if assigns.is_empty() {
-                self.add_error(format_args!("expected a command or assignment"));
+                self.errors.push(ParserError::MissingCommand);
                 return Err(ParseError::Expected.into());
             }
             return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1282,10 +1282,7 @@ impl<'bump> Parser<'bump> {
             Some(n) => n,
             None => {
                 if assigns.is_empty() {
-                    self.add_error(format_args!(
-                        "expected a command or assignment but got: {}",
-                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ));
+                    self.errors.push(ParserError::ExpectedCommand(self.peek()));
                     return Err(ParseError::Expected.into());
                 }
                 return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1323,7 +1320,7 @@ impl<'bump> Parser<'bump> {
                 Some(file) => Some(ast::Redirect::Atom(file)),
                 None if redirect.duplicate_out() => None,
                 None => {
-                    self.add_error(format_args!("Redirection with no file"));
+                    self.errors.push(ParserError::RedirectWithoutFile);
                     return Err(ParseError::Expected.into());
                 }
             }
@@ -1362,7 +1359,7 @@ impl<'bump> Parser<'bump> {
             return Ok(left);
         }
         let Some(right) = self.parse_atom()? else {
-            self.add_error(format_args!("Expected an atom"));
+            self.errors.push(ParserError::ExpectedAtom);
             return Err(ParseError::Expected.into());
         };
         Ok(match txt_value {
@@ -1512,14 +1509,7 @@ impl<'bump> Parser<'bump> {
                         }
                     }
                     Token::OpenParen | Token::CloseParen => {
-                        self.add_error(format_args!(
-                            "Unexpected token: `{}`",
-                            if peeked.tag() == TokenTag::OpenParen {
-                                "("
-                            } else {
-                                ")"
-                            }
-                        ));
+                        self.errors.push(ParserError::UnexpectedToken(peeked));
                         return Err(ParseError::Unexpected.into());
                     }
                     Token::Pipe
@@ -1726,44 +1716,17 @@ impl<'bump> Parser<'bump> {
     }
 
     pub fn combine_errors(&self) -> &'bump [u8] {
-        join_error_msgs(self.alloc, self.errors[..].iter().map(|e| e.msg))
-    }
-
-    fn add_error(&mut self, args: fmt::Arguments<'_>) {
-        // bumpalo::collections::Vec<u8> doesn't impl io::Write.
-        // Format into a stack String, then bump-copy. TODO: collapse to
-        // a bumpalo `String` writer once available.
-        let s = bun_alloc::ArenaString::from_str_in(&std::fmt::format(args), self.alloc);
-        let msg = s.into_bump_str().as_bytes();
-        self.errors.push(ParserError { msg });
-    }
-
-    fn add_error_expected_pipeline_item(&mut self, kind: ast::ExprTag) {
-        self.add_error(format_args!(
-            "Expected a command, assignment, or subshell but got: {}",
-            <&'static str>::from(kind)
-        ))
+        join_error_msgs(
+            self.alloc,
+            self.errors.iter().map(|e| e.message(self.strpool)),
+        )
     }
 }
 
 /// Join error messages with a newline so each one renders on its own line in
 /// `ShellError.message` and in the CLI error output.
-fn join_error_msgs<'bump>(
-    bump: &'bump Bump,
-    msgs: impl ExactSizeIterator<Item = &'bump [u8]> + Clone,
-) -> &'bump [u8] {
-    let size = msgs.clone().map(|m| m.len()).sum::<usize>() + msgs.len().saturating_sub(1);
-    let buf = bump.alloc_slice_fill_copy(size, 0u8);
-    let mut i = 0usize;
-    for (n, msg) in msgs.enumerate() {
-        if n > 0 {
-            buf[i] = b'\n';
-            i += 1;
-        }
-        buf[i..i + msg.len()].copy_from_slice(msg);
-        i += msg.len();
-    }
-    buf
+fn join_error_msgs(bump: &Bump, msgs: impl Iterator<Item = String>) -> &[u8] {
+    bump.alloc_slice_copy(msgs.collect::<Vec<_>>().join("\n").as_bytes())
 }
 
 #[derive(Default)]
@@ -1984,15 +1947,48 @@ pub struct LexResult<'bump> {
 
 impl<'bump> LexResult<'bump> {
     pub fn combine_errors(&self, bump: &'bump Bump) -> &'bump [u8] {
-        let strpool = self.strpool;
-        join_error_msgs(bump, self.errors.iter().map(move |e| e.msg.slice(strpool)))
+        join_error_msgs(bump, self.errors.iter().map(LexError::to_string))
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct LexError {
-    /// Allocated with lexer arena
-    pub(crate) msg: TextRange,
+#[derive(thiserror::Error, Debug, Clone, Copy)]
+pub enum LexError {
+    #[error("Unclosed single quote")]
+    UnclosedSingleQuote,
+    #[error("Unclosed double quote")]
+    UnclosedDoubleQuote,
+    #[error("Unclosed command substitution")]
+    UnclosedCmdSubst,
+    #[error("Unclosed subshell")]
+    UnclosedSubshell,
+    #[error("Unexpected ')'")]
+    UnexpectedCloseParen,
+    #[error("Unexpected EOF")]
+    UnexpectedEof,
+    #[error(
+        "Piping stdout and stderr (`|&`) is not supported yet. Please file an issue on GitHub."
+    )]
+    PipeWithStderr,
+    #[error("JS object reference not allowed in double quotes")]
+    JsObjectInDoubleQuotes,
+    #[error("Invalid {0} (number too high):  {digits}{2}", digits = bstr::BStr::new(.1))]
+    JsRefTooManyDigits(JsRef, [u8; 32], char),
+    #[error("Invalid {0} (no idx)")]
+    JsRefWithoutIndex(JsRef),
+    #[error("Invalid {0} (unterminated)")]
+    JsRefUnterminated(JsRef),
+    #[error("Invalid {0} ref ")]
+    JsRefIndexOverflow(JsRef),
+    #[error("Invalid {0} (out of bounds)")]
+    JsRefOutOfBounds(JsRef),
+}
+
+#[derive(Debug, Clone, Copy, strum::Display)]
+pub enum JsRef {
+    #[strum(serialize = "JS string ref")]
+    String,
+    #[strum(serialize = "JS object ref")]
+    Object,
 }
 
 /// A special char used to denote the beginning of a special token
@@ -2117,18 +2113,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         }
     }
 
-    pub(crate) fn add_error(&mut self, msg: &[u8]) {
-        let start = self.strpool.len();
-        self.strpool.extend_from_slice(msg);
-        let end = self.strpool.len();
-        self.errors.push(LexError {
-            msg: TextRange {
-                start: u32::try_from(start).expect("int cast"),
-                end: u32::try_from(end).expect("int cast"),
-            },
-        });
-    }
-
     fn make_sublexer(&mut self, kind: SubShellKind) -> Self {
         log!("[lex] make sublexer");
         // reshaped for borrowck — move the lists out via mem::take and restore in
@@ -2204,14 +2188,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     }
 
     fn report_unclosed_quote(&mut self) {
-        let msg: &[u8] = match self.chars.state {
+        let error = match self.chars.state {
             CharState::Normal => return,
-            CharState::Single => b"Unclosed single quote",
-            CharState::Double => b"Unclosed double quote",
+            CharState::Single => LexError::UnclosedSingleQuote,
+            CharState::Double => LexError::UnclosedDoubleQuote,
         };
         // A lexer error makes this state unreliable: `echo "$(cmd |& tr -d '"')"` ends in Single.
         if self.errors.is_empty() {
-            self.add_error(msg);
+            self.errors.push(error);
         }
     }
 
@@ -2290,7 +2274,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 } else if self.looks_like_js_obj_ref() {
                     if let Some(tok) = self.eat_js_obj_ref() {
                         if self.chars.state == CharState::Double {
-                            self.add_error(b"JS object reference not allowed in double quotes");
+                            self.errors.push(LexError::JsObjectInDoubleQuotes);
                             return Ok(());
                         }
                         self.break_word(AddDelimiter::No);
@@ -2582,7 +2566,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if self.in_subshell != Some(SubShellKind::Dollar)
                                 && self.in_subshell != Some(SubShellKind::Normal)
                             {
-                                self.add_error(b"Unexpected ')'");
+                                self.errors.push(LexError::UnexpectedCloseParen);
                                 fell_through = true;
                                 break 'escaped;
                             }
@@ -2637,12 +2621,12 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             let next = match self.peek() {
                                 Some(n) => n,
                                 None => {
-                                    self.add_error(b"Unexpected EOF");
+                                    self.errors.push(LexError::UnexpectedEof);
                                     return Ok(());
                                 }
                             };
                             if !next.escaped && next.char == u32::from(b'&') {
-                                self.add_error(b"Piping stdout and stderr (`|&`) is not supported yet. Please file an issue on GitHub.");
+                                self.errors.push(LexError::PipeWithStderr);
                                 return Ok(());
                             }
                             if next.escaped || next.char != u32::from(b'|') {
@@ -2775,12 +2759,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         }
 
         if let Some(subshell_kind) = self.in_subshell {
-            match subshell_kind {
-                SubShellKind::Dollar | SubShellKind::Backtick => {
-                    self.add_error(b"Unclosed command substitution")
-                }
-                SubShellKind::Normal => self.add_error(b"Unclosed subshell"),
-            }
+            self.errors.push(match subshell_kind {
+                SubShellKind::Dollar | SubShellKind::Backtick => LexError::UnclosedCmdSubst,
+                SubShellKind::Normal => LexError::UnclosedSubshell,
+            });
             return Ok(());
         }
 
@@ -2999,7 +2981,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn eat_subshell(&mut self, kind: SubShellKind) -> Result<(), LexerError> {
         if self.subshell_depth >= MAX_SUBSHELL_DEPTH {
-            self.add_error(b"Subshell nesting depth exceeded");
             return Err(LexerError::SubshellDepthExceeded);
         }
 
@@ -3158,7 +3139,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     fn eat_js_substitution_idx(
         &mut self,
         literal: &'static [u8],
-        name: &'static str,
+        kind: JsRef,
         validate: fn(&mut Self, usize) -> bool,
     ) -> Option<usize> {
         if self.matches_ascii_literal(&literal[1..]) {
@@ -3173,13 +3154,9 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 match bytes[i] {
                     b'0'..=b'9' => {
                         if digit_buf_count as usize >= digit_buf.len() {
-                            let error_buf = format!(
-                                "Invalid {} (number too high):  {}{}",
-                                name,
-                                bstr::BStr::new(&digit_buf[..digit_buf_count as usize]),
-                                bytes[i] as char
-                            );
-                            self.add_error(error_buf.as_bytes());
+                            let error =
+                                LexError::JsRefTooManyDigits(kind, digit_buf, bytes[i] as char);
+                            self.errors.push(error);
                             return None;
                         }
                         digit_buf[digit_buf_count as usize] = bytes[i];
@@ -3191,14 +3168,12 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             }
 
             if digit_buf_count == 0 {
-                let e = format!("Invalid {} (no idx)", name);
-                self.add_error(e.as_bytes());
+                self.errors.push(LexError::JsRefWithoutIndex(kind));
                 return None;
             }
 
             if i >= bytes.len() || bytes[i] != LEX_JS_REF_TERMINATOR {
-                let e = format!("Invalid {} (unterminated)", name);
-                self.add_error(e.as_bytes());
+                self.errors.push(LexError::JsRefUnterminated(kind));
                 return None;
             }
             i += 1;
@@ -3207,8 +3182,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             {
                 Ok(n) => n,
                 Err(_) => {
-                    let e = format!("Invalid {} ref ", name);
-                    self.add_error(e.as_bytes());
+                    self.errors.push(LexError::JsRefIndexOverflow(kind));
                     return None;
                 }
             };
@@ -3231,7 +3205,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     fn eat_js_string_ref(&mut self) -> Option<&'src BunString> {
         if let Some(idx) = self.eat_js_substitution_idx(
             LEX_JS_STRING_PREFIX,
-            "JS string ref",
+            JsRef::String,
             Self::validate_js_string_ref_idx,
         ) {
             return Some(&self.string_refs[idx]);
@@ -3241,7 +3215,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn validate_js_string_ref_idx(&mut self, idx: usize) -> bool {
         if idx >= self.string_refs.len() {
-            self.add_error(b"Invalid JS string ref (out of bounds)");
+            self.errors.push(LexError::JsRefOutOfBounds(JsRef::String));
             return false;
         }
         true
@@ -3250,7 +3224,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     fn eat_js_obj_ref(&mut self) -> Option<Token> {
         if let Some(idx) = self.eat_js_substitution_idx(
             LEX_JS_OBJREF_PREFIX,
-            "JS object ref",
+            JsRef::Object,
             Self::validate_js_obj_ref_idx,
         ) {
             return Some(Token::JSObjRef(u32::try_from(idx).expect("int cast")));
@@ -3260,7 +3234,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn validate_js_obj_ref_idx(&mut self, idx: usize) -> bool {
         if idx >= self.jsobjs_len as usize {
-            self.add_error(b"Invalid JS object ref (out of bounds)");
+            self.errors.push(LexError::JsRefOutOfBounds(JsRef::Object));
             return false;
         }
         true

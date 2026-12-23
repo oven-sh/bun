@@ -66,7 +66,7 @@ pub(crate) enum ResultT<T> {
 
 pub(crate) type Result = ResultT<SpawnOptionsStdio>;
 
-pub(crate) enum ToSpawnOptsError {
+pub enum ToSpawnOptsError {
     StdinUsedAsOut,
     OutUsedAsStdin,
     BlobUsedAsOut,

@@ -1,3 +1,5 @@
+use bun_core::output::ErrKind;
+
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -319,6 +321,16 @@ impl Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         (*self).name().as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::Alloc(_)
+            | Self::Brotli(bun_brotli::Error::OutOfMemory)
+            | Self::Zstd(bun_zstd::ZstdError::OutOfMemory) => ErrKind::OutOfMemory,
+            Self::Core(e) => e.kind(),
+            Self::Sys(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

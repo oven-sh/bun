@@ -811,6 +811,7 @@ fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: boo
 /// currently failing, captured as they are printed so structured reporters
 /// get them without re-running the exception formatter.
 #[derive(Default)]
+#[cfg_attr(mordant, allow(stringly_error))] // The attributes and the text of JUnit's `<failure>`.
 pub(crate) struct TestFailure {
     pub name: Vec<u8>,
     pub(crate) message: Vec<u8>,

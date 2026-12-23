@@ -13,6 +13,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer,
 };
+use bun_shell_parser::braces;
 use bun_simdutf_sys::simdutf;
 use bun_sys::{self as sys, SystemError};
 
@@ -40,7 +41,14 @@ pub(crate) use bun_shell_parser::parse::{
 #[allow(clippy::large_enum_variant)]
 pub enum ShellErr {
     Sys(SystemError),
-    Custom(Box<[u8]>),
+    InvalidJsObjectReference,
+    TooManyBraceExpansions { count: u32, max: u32 },
+    Braces(braces::ParserError),
+    Glob(crate::Error),
+    NoMatches(Box<[u8]>),
+    Stdio(crate::api::bun_spawn::stdio::ToSpawnOptsError),
+    Spawn(bun_spawn::Error),
+    Cp(super::builtins::cp::CpError),
 }
 
 impl ShellErr {
@@ -61,8 +69,9 @@ impl ShellErr {
                 let err = bun_jsc::SystemError::from(sys).to_error_instance(global);
                 global.throw_value(err)
             }
-            ShellErr::Custom(custom) => {
-                global.throw_value(EncodedSlice::utf8(&custom).to_error_instance(global))
+            other => {
+                let message = other.message();
+                global.throw_value(EncodedSlice::utf8(message.as_bytes()).to_error_instance(global))
             }
         }
     }
@@ -77,20 +86,39 @@ impl ShellErr {
                     err.path
                 );
             }
-            ShellErr::Custom(custom) => {
-                bun_core::pretty_errorln!("<r><red>error<r>: <b>{}<r>", bstr::BStr::new(&*custom));
-            }
+            other => bun_core::pretty_errorln!("<r><red>error<r>: <b>{}<r>", other.message()),
         }
         bun_core::Global::exit(1)
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            ShellErr::Sys(e) => format!("{}: {}", e.message, e.path),
+            ShellErr::InvalidJsObjectReference => "Invalid JS object reference in shell".into(),
+            ShellErr::TooManyBraceExpansions { count, max } => {
+                format!("too many brace expansions ({count} > {max})")
+            }
+            ShellErr::Braces(braces::ParserError::TooManyBraces) => {
+                "too many braces in brace expansion".into()
+            }
+            // The word has more than `u16::MAX` brace tokens.
+            ShellErr::Braces(braces::ParserError::UnexpectedToken) => {
+                "unexpected token while expanding braces".into()
+            }
+            ShellErr::Glob(e) => e.to_string(),
+            ShellErr::NoMatches(pattern) => {
+                format!("no matches found: {}", bstr::BStr::new(pattern))
+            }
+            ShellErr::Stdio(e) => bstr::BStr::new(e.to_str()).to_string(),
+            ShellErr::Spawn(e) => format!("Failed to spawn process: {}", e.name()),
+            ShellErr::Cp(e) => e.to_string(),
+        }
     }
 }
 
 impl fmt::Display for ShellErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ShellErr::Sys(e) => write!(f, "bun: {}: {}", e.message, e.path),
-            ShellErr::Custom(msg) => write!(f, "bun: {}", bstr::BStr::new(msg)),
-        }
+        write!(f, "bun: {}", self.message())
     }
 }
 

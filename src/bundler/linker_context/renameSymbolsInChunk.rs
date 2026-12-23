@@ -44,6 +44,15 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     let nested_slot_counts_col = ast.items_nested_scope_slot_counts();
     let all_flags = c.graph.meta.items_flags();
     let cjs_export_copies_col = c.graph.meta.items_cjs_export_copies();
+    let css_copies = c.css_stubs_copied_into(chunk);
+    let parts_in_chunk = |file: u32| {
+        if c.is_copied_css_stub(file)
+            && let Some(parts) = css_copies.get(&file)
+        {
+            return parts;
+        }
+        &c.graph.parts_live[file as usize]
+    };
 
     // An entry point chunk ends with `generate_entry_point_tail_js`, which
     // declares a copy binding (`var export_foo = import_cjs.foo`) for each
@@ -154,7 +163,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 );
             }
 
-            let parts_live = &c.graph.parts_live[source_index as usize];
+            let parts_live = parts_in_chunk(source_index);
             for (part_index, part) in parts.as_slice().iter().enumerate() {
                 if !parts_live.is_set(part_index) {
                     continue;
@@ -349,7 +358,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             WrapKind::None => {}
         }
 
-        let parts_live = &c.graph.parts_live[source_index as usize];
+        let parts_live = parts_in_chunk(source_index);
         for (part_index, part) in parts.iter().enumerate() {
             if !parts_live.is_set(part_index) {
                 continue;

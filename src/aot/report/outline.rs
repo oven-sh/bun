@@ -163,6 +163,7 @@ pub struct Outline {
     /// The start of a class, and where its name is.
     names_of_classes: Vec<(u32, u32)>,
     fields_of_types: Vec<(u32, u32)>,
+    names_of_types: Vec<u32>,
     types_of_fields: Vec<(Atom, NamesInType)>,
     fields_of_literals: Vec<(u32, u32)>,
     changed_fields: Vec<Atom>,

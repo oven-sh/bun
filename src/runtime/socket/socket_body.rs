@@ -24,6 +24,7 @@ use bun_jsc::SysErrorJsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, SystemError};
 // `bun_jsc::VirtualMachine` is the *module* (alias of `virtual_machine`); name the
 // struct directly so `VirtualMachine::get()` resolves as an associated fn.
+use super::fd_pipe::{FdPipe, Mode as FdPipeMode};
 use super::upgraded_duplex::{ServerVerify, UpgradedDuplex};
 use crate::crypto::boringssl_jsc::err_to_js as boringssl_err_to_js;
 use crate::node::{BlobOrStringOrBuffer, StringObjects, StringOrBuffer};
@@ -857,10 +858,21 @@ impl<const SSL: bool> NewSocket<SSL> {
                 )?;
             }
             UnixOrHost::Unix(u) => connect(uws::ConnectTarget::Unix(u), flags)?,
-            UnixOrHost::Fd(f) if !SSL && self.flags.get().contains(Flags::WRITE_ONLY_FD) => {
+            UnixOrHost::Fd(f)
+                if !SSL
+                    && self
+                        .flags
+                        .get()
+                        .intersects(Flags::WRITE_ONLY_FD | Flags::READ_PIPE_FD) =>
+            {
+                let mode = if self.flags.get().contains(Flags::READ_PIPE_FD) {
+                    FdPipeMode::Reads
+                } else {
+                    FdPipeMode::WriteOnly
+                };
                 // SAFETY: `!SSL`, so `Self` is `TCPSocket`.
                 let tcp = unsafe { RefPtr::init_ref(self.as_ptr().cast::<TCPSocket>()) };
-                return Ok(super::fd_pipe::FdPipe::open(tcp, *f, cx.context()));
+                return FdPipe::open(tcp, *f, mode, cx.context());
             }
             UnixOrHost::Fd(f) => {
                 // The fd is connected, so it is registered paused outright; a dial is paused in on_open.
@@ -3593,8 +3605,10 @@ bitflags::bitflags! {
         const ALPN_REFUSED         = 1 << 16;
         /// A send is reading `buffered_data_for_node_net`, so its caller frees the queue if the socket closes.
         const SENDING_QUEUE        = 1 << 17;
-        /// node:net's `fdIsWriteOnly`: `do_connect` gives the descriptor to an `FdPipe`, not to uSockets.
+        /// node:net's `fdPipe` for a descriptor that is only written to: `do_connect` gives it to an `FdPipe`, not to uSockets.
         const WRITE_ONLY_FD        = 1 << 18;
+        /// node:net's `fdPipe` for a pipe that is read too.
+        const READ_PIPE_FD         = 1 << 21;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.

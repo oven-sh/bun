@@ -86,7 +86,7 @@ using namespace JSC;
     macro(fastPath) \
     macro(fatal) \
     macro(fd) \
-    macro(fdIsWriteOnly) \
+    macro(fdPipe) \
     macro(filename) \
     macro(filesThatThrew) \
     macro(flush) \

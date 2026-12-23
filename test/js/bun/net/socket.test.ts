@@ -852,18 +852,18 @@ describe.concurrent("socket", () => {
     [
       "Bun.connect()",
       (fd: number, onData: (chunk: Buffer) => void) =>
-        Bun.connect({ fd, fdIsWriteOnly: true, socket: { data: (_, chunk) => onData(chunk) } } as any).then(
+        Bun.connect({ fd, fdPipe: 1, socket: { data: (_, chunk) => onData(chunk) } } as any).then(
           socket => () => socket.end(),
         ),
     ],
     [
       "net.Socket#connect()",
       (fd: number, onData: (chunk: Buffer) => void) => {
-        const socket = new net.Socket().on("data", onData).connect({ fd, fdIsWriteOnly: true } as any);
+        const socket = new net.Socket().on("data", onData).connect({ fd, fdPipe: 1 } as any);
         return () => socket.destroy();
       },
     ],
-  ] as const)("%s ignores node:net's own fdIsWriteOnly", async (_, adopt) => {
+  ] as const)("%s ignores node:net's own fdPipe", async (_, adopt) => {
     const [fd, peer] = createSocketPair();
     const read = Promise.withResolvers<string>();
     const close = await adopt(fd, chunk => read.resolve(String(chunk)));

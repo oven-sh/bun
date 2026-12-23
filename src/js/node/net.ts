@@ -344,7 +344,10 @@ const kSessionAccepted = Symbol("kSessionAccepted");
 const ksocket = Symbol("ksocket");
 const khandlers = Symbol("khandlers");
 const kConnectReq = Symbol("kConnectReq");
-const kFdIsWriteOnly = Symbol("kFdIsWriteOnly");
+// connect()'s private option for a descriptor that a native FdPipe takes, not usockets: one that is only written to, or a pipe that is read too.
+const kFdPipe = Symbol("kFdPipe");
+const kFdPipeWriteOnly = 1;
+const kFdPipeReads = 2;
 const kclosed = Symbol("closed");
 const kended = Symbol("ended");
 // The handle closed behind the peer's EOF: the peer hung up, and the loop closed the descriptor.
@@ -1829,7 +1832,10 @@ function Socket(options?): void {
   if (stats !== undefined) {
     // isSocket() covers stdio handed to a child as a socketpair, which is how spawn implements pipes on unix.
     const optionsReadable = opts.readable;
-    if (stats.isFIFO() || stats.isCharacterDevice() || (stats.isSocket() && optionsReadable !== true)) {
+    // A pipe above stdio that is read as well is adopted below.
+    const readsPipe =
+      optionsReadable !== false && process.platform !== "win32" && fd > 2 && !this[bunTlsSymbol] && stats.isFIFO();
+    if (!readsPipe && (stats.isFIFO() || stats.isCharacterDevice() || (stats.isSocket() && optionsReadable !== true))) {
       fdIsWriteOnly = true;
       // No native reads on this path: an unspecified `readable` gets EOF here (`false` already ended it in the Duplex).
       if (optionsReadable !== true && optionsReadable !== false) {
@@ -1955,7 +1961,7 @@ function Socket(options?): void {
 
   // usockets can't read a FIFO (recv() fails with ENOTSOCK), and it would close fds 0-2 on destroy, which Node never does.
   if (fdIsWriteOnly) {
-    Socket.prototype.connect.$call(this, { fd, [kFdIsWriteOnly]: true });
+    Socket.prototype.connect.$call(this, { fd, [kFdPipe]: kFdPipeWriteOnly });
     // Nothing is read from this handle. Like a socket whose peer sent FIN, it holds the loop only while a write is pending.
     this[kended] = true;
     this._handle.unref();
@@ -1963,7 +1969,19 @@ function Socket(options?): void {
     try {
       stats ??= require("node:fs").fstatSync(fd);
     } catch {}
-    if (stats?.isSocket()) Socket.prototype.connect.$call(this, { fd });
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L494-L498
+    const pauseOnConnect = opts.pauseOnCreate;
+    if (stats?.isSocket()) Socket.prototype.connect.$call(this, { fd, pauseOnConnect });
+    else if (stats?.isFIFO()) {
+      try {
+        Socket.prototype.connect.$call(this, { fd, pauseOnConnect, [kFdPipe]: kFdPipeReads });
+      } catch (err) {
+        // A write end. Node destroys the socket, which closes the descriptor: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L773-L778
+        if ((err as NodeJS.ErrnoException)?.errno !== uv().UV_ENOTCONN) throw err;
+        Socket.prototype.connect.$call(this, { fd, [kFdPipe]: kFdPipeWriteOnly });
+        this.destroy(new ErrnoException(uv().UV_ENOTCONN, "read"));
+      }
+    }
   }
 }
 $toClass(Socket, "Socket", Duplex);
@@ -2097,7 +2115,8 @@ Socket.prototype.connect = function connect(...args) {
           allowHalfOpen: true,
           pauseOnConnect,
         };
-        if (options[kFdIsWriteOnly]) $putByIdDirectPrivate(fdOptions, "fdIsWriteOnly", true);
+        const fdPipe = options[kFdPipe];
+        if (fdPipe !== undefined) $putByIdDirectPrivate(fdOptions, "fdPipe", fdPipe);
         const errno = kConnectDispatch(this, { oncomplete: afterOpenFd }, fdOptions);
         // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L568-L569
         if (errno !== 0) throw new ErrnoException(errno, "open");
@@ -2803,6 +2822,8 @@ function createConnection(...args) {
   const normalized = normalizeArgs(args);
   const options = normalized[0];
   const socket = new Socket(options);
+  // The constructor found a descriptor that cannot be read, and has closed it. The socket reports that.
+  if (socket.destroyed) return socket;
 
   const optionsTimeout = options.timeout;
   if (optionsTimeout) {

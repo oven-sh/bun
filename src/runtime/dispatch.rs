@@ -841,6 +841,13 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
                 unsafe { (*pipe).on_poll() }
             })
         }
+        #[cfg(not(windows))]
+        PollTag::FdPipeReader => {
+            in_features!([Sockets], (pipe: *mut FdPipe = owner.ptr().cast(), event: IoEvent = event) {
+                // SAFETY: fn contract. `on_readable` keeps the pipe until it returns.
+                unsafe { (*pipe).on_readable(event) }
+            })
+        }
 
         // A ref is held across the handler, which may release every other one.
         PollTag::FileReader => {

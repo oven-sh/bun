@@ -5,6 +5,7 @@
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include "BunClientData.h"
+#include "FormatStackTraceForJS.h"
 #include "InternalModuleRegistry.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
@@ -72,6 +73,17 @@ extern "C" JSC::EncodedJSValue Bun__SQLError__create(JSC::JSGlobalObject* global
     auto& strings = commonStrings(vm);
     error->putDirect(vm, vm.propertyNames->name, errorClass == SQLErrorClass::MySQL ? strings.mySQLErrorString() : strings.postgresErrorString(), 0);
     return JSValue::encode(error);
+}
+
+extern "C" void Bun__SQLError__putCause(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedError, JSC::EncodedJSValue encodedCause)
+{
+    auto& vm = getVM(globalObject);
+    auto* error = uncheckedDowncast<ErrorInstance>(JSValue::decode(encodedError));
+    auto* cause = uncheckedDowncast<ErrorInstance>(JSValue::decode(encodedCause));
+    // The frames are those of the client.
+    cause->setStackFrames(vm, {});
+    ensureErrorHasStack(vm, cause);
+    error->putDirect(vm, vm.propertyNames->cause, cause, PropertyAttribute::DontEnum | 0);
 }
 
 }

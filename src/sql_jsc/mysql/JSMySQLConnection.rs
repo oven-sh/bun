@@ -6,10 +6,10 @@ use crate::generated_bindgen::js_my_sql_connection::js_MySQLConnection as js;
 use crate::jsc::api::server_config::SSLConfig;
 use crate::jsc::{
     AutoFlush, EventLoopTimerTag, GlobalRef, JSGlobalObject, JSValue, JsCell, JsRef, JsResult,
-    VirtualMachine, VirtualMachineSqlExt as _, run_callback,
+    SQLErrorClass, VirtualMachine, VirtualMachineSqlExt as _, run_callback,
 };
 use crate::shared::cached_structure::{column_name_to_js, transform_name};
-use crate::shared::connect_error;
+use crate::shared::connect_error::ConnectError;
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
 use crate::shared::server_identity;
@@ -57,6 +57,7 @@ pub struct JSMySQLConnection {
     socket: AnySocketCell,
     secure: Option<OwnedSslCtx>,
     tls_config: SSLConfig,
+    shown_address: Box<[u8]>,
 
     session: JsCell<Session>,
     queue: MySQLRequestQueue,
@@ -346,6 +347,8 @@ impl JSMySQLConnection {
         found_rows: bool,
         _: JsLocal<'a>,
         column_transform: Option<JsLocal<'a, Callable>>,
+        _: JsLocal<'a>,
+        shown_address: &[u8],
     ) -> JsResult<JSValue> {
         let global_object = cx.global();
         let vm = global_object.bun_vm();
@@ -394,6 +397,7 @@ impl JSMySQLConnection {
             socket: Default::default(),
             secure,
             tls_config,
+            shown_address: shown_address.into(),
             session: JsCell::new(Session::new(
                 Login {
                     user: username,
@@ -433,11 +437,9 @@ impl JSMySQLConnection {
         // Plain TCP first: STARTTLS adopts into the TLS group after the SSLRequest exchange.
         let group = vm.mysql_socket_group::<false>(context);
         if (group.connect::<_, false>(None, target, 0, this.clone())).is_err() {
-            return Err(global_object.throw_value(mysql_error_to_js(
-                global_object,
-                Some(connect_error::of_call().as_bytes()),
-                AnyMySQLErrorT::ConnectionRefused,
-            )));
+            let cause = ConnectError::of_call();
+            let error = cause.to_js(global_object, SQLErrorClass::MySQL, shown_address)?;
+            return Err(global_object.throw_value(error));
         }
         this.reset_connection_timeout();
         this.poll_ref.r#ref(vm.vm_ctx());
@@ -905,8 +907,10 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
     }
 
     fn on_connect_error(self: RefPtr<Self>, socket: NewSocketHandler<SSL>, code: i32) {
-        let message = connect_error::of_event(socket, code);
-        self.fail(message.as_bytes(), AnyMySQLErrorT::ConnectionRefused);
+        let cause = ConnectError::of_event(socket, code);
+        let global = &self.global_object;
+        let error = cause.to_js(global, SQLErrorClass::MySQL, &self.shown_address);
+        self.fail_with_js_value(error.unwrap_or_else(|err| global.take_error(err)));
     }
 
     fn on_data(self: RefPtr<Self>, _: NewSocketHandler<SSL>, data: &[u8]) {

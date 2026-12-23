@@ -958,15 +958,15 @@ function parseOptions(
 
 /** For the options in which nothing names a server. */
 const whyLocalhost = new WeakMap<object, string | undefined>();
+const WeakMapPrototypeGet = WeakMap.prototype.get;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 
-function describeAddress(options: DefinedPostgresOrMySQLOptions): string {
-  const path = $getByIdDirect(options, "path");
+function describeAddress(options: DefinedPostgresOrMySQLOptions, hostname: string, port: number, path: string): string {
   if (path) return path;
-  const hostname = options.hostname!;
   // A URL or credentials in the place of a host name.
-  const shown = /[@/=]|%40/.test(hostname) ? REDACTED : hostname;
-  const why = whyLocalhost.get(options);
-  return `${shown}:${options.port}${why ? ` (${why})` : ""}`;
+  const shown = RegExpPrototypeExec.$call(/[@/=]|%40/, hostname) ? REDACTED : hostname;
+  const why = hostname === "localhost" && WeakMapPrototypeGet.$call(whyLocalhost, options);
+  return `${shown}:${port}${why ? ` (${why})` : ""}`;
 }
 
 export default {

@@ -5,8 +5,6 @@ pub enum Error {
     ConnectionClosed,
     #[error("Failed to connect")]
     ConnectionFailed,
-    #[error("Connection refused")]
-    ConnectionRefused,
     #[error("Connection timed out")]
     ConnectionTimedOut,
     #[error("Connection closed after exceeding its maximum lifetime")]

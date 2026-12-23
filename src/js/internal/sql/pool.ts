@@ -39,7 +39,7 @@ type NativeConnection = $Bindgen.MySQLConnection;
 
 /// A driver ignores the trailing arguments it does not take.
 export type NativeCreateConnection<ConnectionHandle> = (
-  hostname: string | undefined,
+  hostname: string,
   port: number,
   username: string,
   password: string,
@@ -60,6 +60,7 @@ export type NativeCreateConnection<ConnectionHandle> = (
   channelBinding: 0 | 1 | 2,
   columnTransform: ((name: string) => string) | undefined,
   scramPassword: string,
+  shownAddress: string,
 ) => ConnectionHandle;
 
 export type NativeCreateQuery<QueryHandle> = (
@@ -108,7 +109,7 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
       adapter,
       adapter.connectionInfo,
       adapter.ownerCallback(this.#handleConnected.bind(this)),
-      adapter.ownerCallback(this.#handleNativeClose.bind(this)),
+      adapter.ownerCallback(this.#handleClose.bind(this)),
       adapter.ownerCallback(this.#handleRetire.bind(this)),
       this,
     );
@@ -146,10 +147,6 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
     this.connection = connection;
     this.state = PooledConnectionState.open;
     this.adapter.connectionOpened(this);
-  }
-
-  #handleNativeClose(err: Error | null) {
-    this.#handleClose(this.state === PooledConnectionState.connecting ? this.adapter.withAddress(err) : err);
   }
 
   #handleClose(err: Error | null) {
@@ -437,33 +434,34 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
   const prepared = saslprep(password);
   login.otherPassword ??= options.adapter === "postgres" && prepared !== password;
 
-  try {
-    return adapter.createNativeConnection(
-      hostname,
-      Number(port),
-      username || "",
-      password,
-      database || "",
-      sslMode,
-      (tls || null) as Bun.TLSOptions | null,
-      query || "",
-      path || "",
-      onConnected,
-      onClose,
-      idleTimeout,
-      connectionTimeout,
-      maxLifetime,
-      !prepare,
-      !!allowPublicKeyRetrieval,
-      onRetire,
-      foundRows,
-      channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
-      transform?.column.from,
-      login.saslprep ? prepared : password,
-    );
-  } catch (err) {
-    throw adapter.withAddress(err);
-  }
+  const dialedHost = `${hostname}`;
+  const dialedPort = Number(port);
+  const dialedPath = `${path || ""}`;
+
+  return adapter.createNativeConnection(
+    dialedHost,
+    dialedPort,
+    username || "",
+    password,
+    database || "",
+    sslMode,
+    (tls || null) as Bun.TLSOptions | null,
+    query || "",
+    dialedPath,
+    onConnected,
+    onClose,
+    idleTimeout,
+    connectionTimeout,
+    maxLifetime,
+    !prepare,
+    !!allowPublicKeyRetrieval,
+    onRetire,
+    foundRows,
+    channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
+    transform?.column.from,
+    login.saslprep ? prepared : password,
+    describeAddress(adapter.connectionInfo, dialedHost, dialedPort, dialedPath),
+  );
 }
 
 /// A result of several: CALL <proc>() and a text of several statements.
@@ -546,14 +544,6 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     const graphFrame = this.ownerGraphFrame;
     if (graphFrame === undefined) return callback;
     return AsyncContextFrame.run.bind(undefined, graphFrame, callback, undefined);
-  }
-
-  /// For an error that native code has just made: its `stack` follows the message until it is first read.
-  public withAddress<T>(err: T): T {
-    if (err instanceof this.ErrorClass && (err as any).code === this.codePrefix + "CONNECTION_REFUSED") {
-      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}: ${err.message}`;
-    }
-    return err;
   }
 
   public runUserCallback(callback: ((err: Error | null) => void) | undefined, err: Error | null) {

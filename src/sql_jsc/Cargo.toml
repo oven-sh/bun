@@ -20,6 +20,7 @@ bun_boringssl_sys.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
 bun_dns.workspace = true
+bun_dns_client.workspace = true
 bun_event_loop.workspace = true
 bun_http.workspace = true
 bun_jsc.workspace = true

@@ -171,6 +171,9 @@ declare module "bun" {
        * Bun's error code, such as `"ERR_POSTGRES_SERVER_ERROR"` or
        * `"ERR_POSTGRES_CONNECTION_CLOSED"`. The server's own code is in
        * {@link errno}.
+       *
+       * With `"ERR_POSTGRES_CONNECTION_REFUSED"`, `cause` is a
+       * {@link SystemError} with a `code` such as `"ECONNREFUSED"`.
        */
       public readonly code: string;
       /**
@@ -223,6 +226,9 @@ declare module "bun" {
        * Bun's error code, such as `"ERR_MYSQL_SERVER_ERROR"` or
        * `"ERR_MYSQL_CONNECTION_CLOSED"`. It is not a name like
        * `ER_DUP_ENTRY`: compare {@link errno} for that.
+       *
+       * With `"ERR_MYSQL_CONNECTION_REFUSED"`, `cause` is a
+       * {@link SystemError} with a `code` such as `"ECONNREFUSED"`.
        */
       public readonly code: string;
       /**

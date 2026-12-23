@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
@@ -1734,7 +1734,9 @@ describe("SQL adapter environment variable precedence", () => {
         Object.assign(process.env, row.env);
         await using sql = new SQL(row.url!, { ...row.options, port, max: 1 } as SQL.Options);
         for (const name in row.env) delete process.env[name];
-        return { ...row, to: await sql.connect().catch(error => error.message) };
+        const error = await sql.connect().catch(error => error);
+        expect(Bun.inspect(error)).not.toContain(secret);
+        return { ...row, to: error.message };
       });
       expect(await Promise.all(refused)).toEqual(
         rows.map(row => ({ ...row, to: `Failed to connect to ${row.to}: ${row.cause ?? "ECONNREFUSED"}` })),
@@ -1746,6 +1748,36 @@ describe("SQL adapter environment variable precedence", () => {
       await using sql = new SQL({ port });
       const error = await sql.listen("channel", () => {}).catch(error => error);
       expect(error.message).toBe(`Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED`);
+      expect(error.cause.code).toBe("ECONNREFUSED");
+    });
+
+    test.each(["postgres", "mysql"] as const)("names what %s dialed, from one read of the options", async adapter => {
+      const port = await closedPort();
+      await using sql = new SQL({ adapter, port, max: 1 });
+      const hosts = ["127.0.0.1", "second.invalid"];
+      Object.defineProperty(sql.options, "hostname", { enumerable: true, get: () => hosts.shift() });
+      const error = await sql.connect().catch(error => error);
+      expect(error.message).toBe(`Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`);
+      expect(hosts).toEqual(["second.invalid"]);
+    });
+
+    test("does not depend on methods that the program replaced", async () => {
+      const port = await closedPort();
+      await using named = new SQL({ hostname: `user:${Buffer.alloc(64, "s")}@h.com`, port, max: 1 });
+      await using unnamed = new SQL({ port, max: 1 });
+      const replaced = [
+        spyOn(WeakMap.prototype, "get"),
+        spyOn(RegExp.prototype, "test"),
+        spyOn(RegExp.prototype, "exec"),
+      ];
+      for (const method of replaced) method.mockImplementation(() => null as any);
+      // The dial starts within the call.
+      const dials = [named.connect(), unnamed.connect()];
+      for (const method of replaced) method.mockRestore();
+      expect(await Promise.all(dials.map(dial => dial.catch(error => error.message)))).toEqual([
+        `Failed to connect to [REDACTED]:${port}: getaddrinfo ENOTFOUND`,
+        `Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED`,
+      ]);
     });
 
     test("keeps its address when it comes out of the password function of another client", async () => {

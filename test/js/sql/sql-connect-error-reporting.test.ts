@@ -27,6 +27,7 @@ import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import type net from "node:net";
 import path from "node:path";
+import { getSystemErrorMap } from "node:util";
 import {
   closedPort,
   listeningServer,
@@ -62,6 +63,8 @@ function connectError(url: string, connectionTimeout = long) {
   return errorOfConnect(new SQL({ url, max: 1, connectionTimeout }));
 }
 
+const errnoOf = (code: string) => [...getSystemErrorMap()].find(([, [name]]) => name === code)![0];
+
 function postgresAuthOkAndReady(socket: net.Socket) {
   socket.write(Buffer.concat([pgAuthenticationOk(), pgReadyForQuery()]));
 }
@@ -74,50 +77,80 @@ test("postgres: connection refused is reported distinctly and fails fast", async
   expect(err.code).toBe("ERR_POSTGRES_CONNECTION_REFUSED");
 });
 
-// Native code makes the error with no stack frames, so the print has no source of Bun's own modules.
-test.each([
+describe.concurrent.each([
   ["postgres", "PostgresError", "ERR_POSTGRES_CONNECTION_REFUSED"],
   ["mysql", "MySQLError", "ERR_MYSQL_CONNECTION_REFUSED"],
-])("%s: connection refused prints as the name, the message and the code", async (adapter, name, code) => {
-  const port = await closedPort();
-  const err = await connectError(`${adapter}://user@127.0.0.1:${port}/database`);
-  expect(err).toBeInstanceOf(SQL.SQLError);
-  const message = `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`;
-  expect(err.stack).toBe(`${name}: ${message}`);
-  expect(Bun.inspect(err, { colors: false })).toBe(`${name}: ${message}\n code: "${code}"\n\n`);
-});
+] as const)("%s: a refused connection names its cause", (adapter, name, code) => {
+  const ErrorClass = SQL[name];
+  const client = (options: SQL.Options) =>
+    new SQL({ ...options, adapter, max: 1, connectionTimeout: long } as SQL.Options);
 
-describe.concurrent.each([
-  ["postgres", "ERR_POSTGRES_CONNECTION_REFUSED"],
-  ["mysql", "ERR_MYSQL_CONNECTION_REFUSED"],
-] as const)("%s: the message ends in the cause", (adapter, code) => {
-  async function failure(options: SQL.Options) {
-    const err = await errorOfConnect(new SQL({ ...options, adapter, max: 1, connectionTimeout: long } as SQL.Options));
-    return { code: err.code, errno: err.errno, message: err.message };
+  type Cause = { code: string; errno: number; syscall: string; message: string };
+  async function expectFailure(options: SQL.Options, message: string, cause: Cause) {
+    const onclose = mock();
+    const err = await errorOfConnect(client({ ...options, onclose }));
+    expect(onclose.mock.calls[0][0]).toBe(err);
+    expect(err).toBeInstanceOf(ErrorClass);
+    expect(err.cause).toBeInstanceOf(Error);
+    const header = cause.message.startsWith(cause.code) ? cause.message : `error: ${cause.message}`;
+    // Native code makes both with no stack frames, so the print has no source of Bun's own modules.
+    expect(Bun.inspect(err, { colors: false })).toBe(
+      `${name}: ${message}\n code: "${code}"\n\n\n` +
+        `${header}\n syscall: "${cause.syscall}",\n   errno: ${cause.errno},\n    code: "${cause.code}"\n\n`,
+    );
+    const fields = (it: Error) => ({ ...it, message: it.message, stack: it.stack });
+    expect(fields(err)).toStrictEqual({ name, code, message, stack: `${name}: ${message}` });
+    expect(fields(err.cause)).toStrictEqual({ ...cause, stack: `Error: ${cause.message}` });
   }
+
+  test("a closed port", async () => {
+    const port = await closedPort();
+    const url = `${adapter}://user@127.0.0.1:${port}/database`;
+    await expectFailure({ url }, `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`, {
+      code: "ECONNREFUSED",
+      errno: errnoOf("ECONNREFUSED"),
+      syscall: "connect",
+      message: "ECONNREFUSED: connection refused, connect",
+    });
+  });
 
   test.each([false, true])("a name that does not resolve, tls: %p", async tls => {
     // A label over 63 bytes is refused without asking the network.
     const hostname = Buffer.alloc(64, "a").toString() + ".com";
-    expect(await failure({ hostname, port: 1, tls })).toEqual({
-      code,
-      errno: undefined,
-      message: `Failed to connect to ${hostname}:1: getaddrinfo ENOTFOUND`,
+    await expectFailure({ hostname, port: 1, tls }, `Failed to connect to ${hostname}:1: getaddrinfo ENOTFOUND`, {
+      code: "ENOTFOUND",
+      errno: errnoOf("EAI_NONAME"),
+      syscall: "getaddrinfo",
+      message: "getaddrinfo ENOTFOUND",
     });
   });
 
   // Winsock has other codes for these.
   test.skipIf(isWindows).each([
-    ["missing", "ENOENT"],
-    ["file/socket", "ENOTDIR"],
-  ])("the unix socket %s", async (name, cause) => {
+    ["missing", "ENOENT", "no such file or directory"],
+    ["sök", "ENOENT", "no such file or directory"],
+    ["日本", "ENOENT", "no such file or directory"],
+    ["file/socket", "ENOTDIR", "not a directory"],
+  ])("the unix socket %s", async (name, cause, words) => {
     using dir = tempDir("sql-cause", { file: "" });
     const socket = path.join(String(dir), name);
-    expect(await failure({ path: socket })).toEqual({
-      code,
-      errno: undefined,
-      message: `Failed to connect to ${socket}: ${cause}`,
+    await expectFailure({ path: socket }, `Failed to connect to ${socket}: ${cause}`, {
+      code: cause,
+      errno: errnoOf(cause),
+      syscall: "connect",
+      message: `${cause}: ${words}, connect`,
     });
+  });
+
+  test("an error of the application with this code is passed on as it is", async () => {
+    const thrown = Object.freeze(new ErrorClass("from the application", { code } as any));
+    const db = client({ hostname: "127.0.0.1" });
+    db.options.port = {
+      valueOf() {
+        throw thrown;
+      },
+    } as any;
+    expect(await errorOfConnect(db)).toBe(thrown);
   });
 
   // Windows has no such limit.
@@ -132,7 +165,7 @@ describe.concurrent.each([
       try {
         while (true) held.push(fs.openSync("/dev/null"));
       } catch {}
-      console.log(await connect().catch(err => err.message));
+      console.log(await connect().catch(err => err.message + " " + JSON.stringify(err.cause)));
       for (const fd of held) fs.closeSync(fd);`;
     await using proc = Bun.spawn({
       cmd: ["sh", "-c", 'ulimit -n 200 && exec "$0" "$@"', bunExe(), "-e", program],
@@ -141,7 +174,9 @@ describe.concurrent.each([
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED\nFailed to connect to 127.0.0.1:${port}: EMFILE\n`,
+      stdout:
+        `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED\n` +
+        `Failed to connect to 127.0.0.1:${port}: EMFILE {"code":"EMFILE","syscall":"connect","errno":${errnoOf("EMFILE")}}\n`,
       stderr: "",
       exitCode: 0,
     });

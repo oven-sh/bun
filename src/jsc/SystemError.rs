@@ -74,6 +74,11 @@ impl From<bun_sys::Error> for Box<SystemError> {
     }
 }
 
+/// Without the `DNS_` that only `Bun.dns` has.
+pub fn dns_code(error: bun_dns_client::Error) -> &'static str {
+    &error.code()["DNS_".len()..]
+}
+
 // SAFETY (safe fn): `SystemError` is `#[repr(C)]` and read-only on the C++ side;
 // `JSGlobalObject` is an opaque `UnsafeCell`-backed handle, so `&JSGlobalObject`
 // is ABI-identical to a non-null `JSGlobalObject*` with write provenance.
@@ -90,6 +95,29 @@ unsafe extern "C" {
 }
 
 impl SystemError {
+    pub fn of_dns(
+        error: bun_dns_client::Error,
+        syscall: &'static [u8],
+        hostname: Option<&[u8]>,
+    ) -> Self {
+        let code = dns_code(error);
+        let name = bstr::BStr::new(syscall);
+        Self {
+            errno: match error {
+                bun_dns_client::Error::ENOTFOUND => bun_errno::uv::UV_EAI_NONAME,
+                _ => error as i32,
+            },
+            code: String::static_(code),
+            message: match hostname.map(bstr::BStr::new) {
+                Some(hostname) => String::create_format(format_args!("{name} {code} {hostname}")),
+                None => String::create_format(format_args!("{name} {code}")),
+            },
+            syscall: String::static_(syscall),
+            hostname: String::clone_utf8(hostname.unwrap_or_default()),
+            ..Default::default()
+        }
+    }
+
     /// Converts to a JS `Error`, consuming `self`. C++ only borrows the string
     /// fields; `Drop` releases them when `self` goes out of scope. `.clone()`
     /// first when two `Error`s are genuinely wanted.

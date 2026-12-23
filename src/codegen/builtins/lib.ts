@@ -198,6 +198,7 @@ export const {
   whenOperandOfCallOn,
   whenOperandStartsWith,
   whenProgramStores,
+  whenPropertyOfOperandMayBeTruthy,
   whenPropertyOfOperandStartsWith,
   whenTestsReplaceBuiltins,
   withoutEntryColumns,

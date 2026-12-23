@@ -212,14 +212,12 @@ static i8 sign_of_usual_data;
 static B has_usual_data(void) { return (sign_of_usual_data = sign_of_usual_data ?: getenv("ICU_DATA") ? -1 : 1) > 0; }
 // Only native code can call setlocale(). As for WTF::defaultLanguage(), the first answer stays.
 static i8 sign_of_usual_locale;
-static B sys_has_usual_locale(void) {
-  if (UNLIKELY(!sign_of_usual_locale)) {
-    std::string_view name = setlocale(LC_CTYPE, 0);
-    name = name.substr(0, name.find_first_of(".@"));
-    sign_of_usual_locale = name == "C" || name == "en_US" ? 1 : -1;
-  }
-  return sign_of_usual_locale > 0;
+OUTLINE i8 look_at_locale(void) {
+  std::string_view name = setlocale(LC_CTYPE, 0);
+  name = name.substr(0, name.find_first_of(".@"));
+  return sign_of_usual_locale = sign_of_usual_locale ?: name == "C" || name == "en_US" ? 1 : -1;
 }
+static B sys_has_usual_locale(void) { return LIKELY(sign_of_usual_locale > 0) || look_at_locale() > 0; }
 // In English. The low bits of `options` are the sensitivity: variant, base, accent or case. The next is `numeric`.
 static i64 str_collate(P a, P b, u64 options) {
   static UCollator* collators[8];

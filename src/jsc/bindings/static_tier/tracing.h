@@ -208,8 +208,10 @@ static struct Overflow { Overflow* next; u64 size; }* scratch_overflow;
 struct Scratch {
   static void* malloc(size_t size) {
     if (size = (size + 15) & -16; scratch_used + size <= SCRATCH_SIZE) return scratch + std::exchange(scratch_used, scratch_used + size);
-    return size += sizeof(Overflow), (scratch_overflow = new (map_room(size)) Overflow { scratch_overflow, size }) + 1;
+    return blank(size);
   }
+  // Zeros that take no memory until they are written to.
+  static void* blank(size_t size) { return size += sizeof(Overflow), (scratch_overflow = new (map_room(size)) Overflow { scratch_overflow, size }) + 1; }
   static void release(void) {
     advise((u64)scratch + SEGMENT, (u64)scratch + std::exchange(scratch_used, 0), MADV_DONTNEED);
     while (Overflow* last = scratch_overflow) scratch_overflow = last->next, munmap(last, last->size);
@@ -219,6 +221,11 @@ struct Scratch {
   static void free(void*) {}
   static constexpr size_t nextCapacity(size_t capacity) { return 2 * capacity; }
 };
+// The bits of large cells are mostly in pages that have never been written to.
+OUTLINE void clear_sparingly(u64* from, u64* to) {
+  for (u64* end; from < to; from = end)
+    if (end = std::min(to, (u64*)(((u64)from | 4095) + 1)); *from || memcmp(from, from + 1, 8 * (end - from - 1))) memset(from, 0, 8 * (end - from));
+}
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
 INLINE B is_indexed(P p) { return is_dynamic(p) ? TAG(p) >= ARRAY_TAG : TAG(p) < program.tags && OUTLINE_OF(p).element_size; }
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
@@ -306,9 +313,14 @@ struct Marker {
   // Those of the gap would only take memory.
   u64* cleared(u64* bits) {
     if (low < first_own()) memset((P)bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
-    return memset((P)bits + first_own() / GRANULE / 8, 0, (page_top * PAGE - first_own()) / GRANULE / 8), bits;
+    u64 *from = bits + first_own() / GRANULE / 64, *to = bits + page_top * PAGE / GRANULE / 64;
+    return UNLIKELY(has_little_memory) && to - from > 1 << 17 ? clear_sparingly(from, to) : (void)memset(from, 0, 8 * (to - from)), bits;
   }
-  u64* new_bits(void) { return cleared((u64*)Scratch::malloc((page_top * PAGE - low) / GRANULE / 8) - low / GRANULE / 64); }
+  u64* new_bits(void) {
+    u64 size = (page_top * PAGE - low) / GRANULE / 8, skipped = low / GRANULE / 64;
+    // The collection that is to make room must not be what uses it up.
+    return has_little_memory && size > 1 << 20 ? (u64*)Scratch::blank(size) - skipped : cleared((u64*)Scratch::malloc(size) - skipped);
+  }
 
   B is_young(void) { return !(reason & FULLY); }
   // Whether it takes pains to guess less. A small heap has not leaked much yet.

@@ -213,6 +213,24 @@ it("should support optional catch-all routes", () => {
   }
 });
 
+it.each(["/", "", "/index", "/?a=1", "https://example.com/"])("[[...slug]] at the top matches %j", url => {
+  using dir = tempDir("fsr-top-optional", { "[[...slug]].tsx": "", "[id].tsx": "", "[lang]/[[...rest]].tsx": "" });
+  const match = new FileSystemRouter({ dir: String(dir), style: "nextjs" }).match(url);
+  expect({ name: match?.name, params: match?.params, query: match?.query }).toEqual({
+    name: "/[[...slug]]",
+    params: {},
+    query: url.includes("?") ? { a: "1" } : {},
+  });
+});
+
+it.each([
+  [["index.tsx", "[[...slug]].tsx"], "/"],
+  [["[id].tsx", "[...slug].tsx", "docs/[[...slug]].tsx", "[lang]/[[...slug]].tsx"], undefined],
+])("the route for / among %j is %p", (files, name) => {
+  using dir = tempDir("fsr-top-route", Object.fromEntries(files.map(file => [file, ""])));
+  expect(new FileSystemRouter({ dir: String(dir), style: "nextjs" }).match("/")?.name).toBe(name);
+});
+
 it("should support catch-all routes", () => {
   // set up the test
   const { dir } = make([

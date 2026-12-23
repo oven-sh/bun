@@ -221,19 +221,6 @@ impl Routes {
         }
         let _ = redirect;
 
-        if path.is_empty() {
-            if let Some(index) = &self.index {
-                return Some(Match {
-                    name: index.name,
-                    pathname: url_path.pathname,
-                    file_path: index.abs_path.as_bytes(),
-                    query_string: url_path.query_string,
-                });
-            }
-
-            return None;
-        }
-
         if let Some(route) = self.match_(path, params) {
             return Some(Match {
                 name: route.name,
@@ -265,7 +252,10 @@ impl Routes {
         let pathname = strings::trim_left(pathname_, b"/");
 
         if pathname.is_empty() {
-            return self.index.as_ref();
+            return self.index.as_ref().or_else(|| {
+                let dynamic = &self.list.items_route()[self.dynamic_start?..];
+                dynamic.iter().find(|it| it.name.starts_with(b"/[[..."))
+            });
         }
 
         self.static_

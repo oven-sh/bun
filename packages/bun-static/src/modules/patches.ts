@@ -22,9 +22,10 @@ export function* patchesIn(text: string, modules: Set<string>) {
     const stores = RegExp(`${holder}(?:\\.(\\w+) = |, "(\\w+)", |\\[[\\w$]+\\] = )`, "g");
     const keys = new Set(text.matchAll(stores).map(([, key, quoted]) => key ?? quoted ?? ""));
     if (keys.delete("")) for (const [, word] of text.matchAll(/"(\w+)"/g)) keys.add(word);
+    // "sqlite" needs the prefix, and "ws" cannot be loaded with it.
+    const id = isBuiltin(module) ? module : `node:${module}`;
     for (const key of keys)
-      if (typeof Object.getOwnPropertyDescriptor(require(`node:${module}`), key)?.value === "function")
-        yield [module, key];
+      if (typeof Object.getOwnPropertyDescriptor(require(id), key)?.value === "function") yield [module, key];
   }
 }
 

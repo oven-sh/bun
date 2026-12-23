@@ -31,25 +31,31 @@ struct Holes {
     if (next != sizes.end() && next->first == to) to += remove(next++);
     return sizes.emplace_hint(next, from, to - from), by_size.emplace(to - from, from), bytes += to - from, std::pair(from, to);
   }
-  // From the smallest that has so much, or else 0.
-  [[gnu::noinline]] u64 take(u64 size) {
+  // From the smallest that has "size", or else 0. That becomes what has been taken, which is "most" if there is so much.
+  [[gnu::noinline]] u64 take(u64& size, u64 most) {
     auto found = by_size.lower_bound({ size, 0 });
     if (found == by_size.end()) return 0;
     auto [room, start] = *found;
-    if (remove(sizes.find(start)); room > size) add(start + size, start + room);
+    if (size = std::min(room, most), remove(sizes.find(start)); room > size) add(start + size, start + room);
     return start;
   }
 };
 
 // Positions count from "base". It is mapped as it grows, so that a limit on addresses only counts what is used.
 struct Outside {
-  static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 128 << 10;
+  static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 128 << 10, RUN = 1 << 20;
   // Some loops read a little past either end of their bytes.
   static constexpr u64 MARGIN = SEGMENT;
   P base = 0;
   u64 extent = 0;
   // The second are all zero.
   Holes dirty, clean;
+  // Two more, which spare most blocks the trees: what short ones are cut from, and the neighbors that have been freed last.
+  struct Range { u64 from = 0, to = 0; } run, freed;
+  B is_run_clean = false;
+  u64 dirty_bytes(void) { return dirty.bytes + (freed.to - freed.from) + !is_run_clean * (run.to - run.from); }
+  static void put_back(Range& range, Holes& holes) { if (auto [from, to] = std::exchange(range, {}); from < to) holes.add(from, to); }
+  void put_all_back(void) { put_back(freed, dirty), put_back(run, is_run_clean ? clean : dirty); }
   // Only a full collection looks at the first so many.
   Vector keepers {};
   u64 old_keepers = 0;
@@ -96,6 +102,7 @@ struct Outside {
     return false;
   }
   [[gnu::noinline]] void purge(void) {
+    put_all_back();
     u64 page = getpagesize();
     auto wipe = [&](u64 from, u64 to) { if (from < to) memset(base + from, 0, to - from); };
     for (int error = errno; auto [start, size] : std::exchange(dirty, {}).sizes) {
@@ -107,29 +114,42 @@ struct Outside {
       errno = error;
     }
   }
-  void purge_surplus(void) { if ((i64)dirty.bytes > most_dirty_bytes()) purge(); }
+  void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes()) purge(); }
   // Or 0.
   u64 take(u64 size, B zeroed) {
+    if (run.to - run.from < size && !start_run(size, zeroed)) return 0;
+    if (zeroed && !is_run_clean) memset(base + run.from, 0, size);
+    return (run.from += size) - size;
+  }
+  [[gnu::noinline]] B start_run(u64 size, B zeroed) {
+    put_all_back();
     // Much of a long one may stay untouched.
-    if (u64 start = zeroed && size > 32 << 20 ? 0 : dirty.take(size)) return zeroed && memset(base + start, 0, size), start;
-    if (dirty.bytes > state.outside_bytes / 32 + (2 << 20)) purge();
-    return clean.take(size) ?: grow(size) ? clean.take(size) : 0;
+    u64 most = size > RUN / 16 ? size : RUN, start = zeroed && size > 32 << 20 ? 0 : dirty.take(size, most);
+    if ((is_run_clean = !start)) {
+      if (dirty.bytes > state.outside_bytes / 32 + (2 << 20)) purge();
+      start = clean.take(size, most) ?: grow(size) ? clean.take(size, most) : 0;
+    }
+    return start && (run = { start, start + size }, true);
   }
   void advise(const Keeper& block, int advice) {
     // It splits the mapping, and a process may only have so many.
-    if (block.start >= 64ul << 30) return;
+    if (block.size() < 8 * HUGE_PAGE || block.start >= 64ul << 30) return;
     u64 from = (block.start + HUGE_PAGE - 1) & -HUGE_PAGE, to = (block.start + block.size()) & -HUGE_PAGE;
-    if (int error = errno; block.size() >= 8 * HUGE_PAGE && madvise(base + from, to - from, advice)) errno = error;
+    if (int error = errno; madvise(base + from, to - from, advice)) errno = error;
   }
   [[gnu::noinline]] void release(Keeper& block) {
     if (STRESSING) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
-    advise(block, MADV_NOHUGEPAGE), enter(block, 0), dirty.add(block.start, block.start + block.size());
+    advise(block, MADV_NOHUGEPAGE), enter(block, 0);
+    u64 from = block.start, to = from + block.size();
+    if (to == run.from && run.to - from <= RUN) run.from = from, is_run_clean = false;
+    else if (from == freed.to) freed.to = to;
+    else put_back(freed, dirty), freed = { from, to };
     state.outside_bytes -= block.size(), block.units = 0;
   }
 };
 NO_ROOT Outside* outside;
 INLINE B is_outside(const void* p) { return UNLIKELY(outside) && outside->has(p); }
-INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty.bytes / PAGE : 0; }
+INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty_bytes() / PAGE : 0; }
 
 // A cell is quicker to get than a block, so short ones wait until the heap is larger still.
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;

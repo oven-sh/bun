@@ -3371,7 +3371,11 @@ pub(crate) mod __gated_printer {
 
             // Allow it to fail at runtime, if it should
             if module_type != bundle_opts::Format::InternalBakeDev {
-                self.print_import_call_start(record.phase);
+                if (record.flags).contains(ImportRecordFlags::WAS_ORIGINALLY_STATEMENT) {
+                    self.print(b"import.statement(");
+                } else {
+                    self.print_import_call_start(record.phase);
+                }
                 self.print_expr_comments(leading_interior_comments);
                 self.print_import_record_path(record);
             } else {

@@ -59,6 +59,7 @@ inline ASCIILiteral importPhaseName(JSC::ModulePhase phase)
     case JSC::ModulePhase::Defer:
         return "defer"_s;
     case JSC::ModulePhase::Evaluation:
+    case JSC::ModulePhase::Statement:
         break;
     }
     return "evaluation"_s;

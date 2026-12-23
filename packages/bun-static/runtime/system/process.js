@@ -242,6 +242,7 @@ function whileHandling(...args) {
     isHandling = false;
   }
 }
+hooks.isHandling = () => isHandling;
 const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
 /** As `Bun__Process__exit`. */
 const quit = code => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));

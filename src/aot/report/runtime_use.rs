@@ -6,9 +6,10 @@ use bun_trim::{
 };
 
 use super::format::write_parts;
-use super::positions::{PathStyle, Positions, write_shown_position};
+use super::names::Names;
+use super::positions::{PathStyle, Positions, resolve_ascending, write_shown_position};
 use super::wording::{trim_blocker_code, unseen_code_sentence};
-use super::{ReportEntry, ReportInput};
+use super::{ModuleOrigin, ReportEntry, ReportInput};
 use crate::builtins::BuiltinId;
 use crate::builtins::table::{self, BuiltinKind};
 use crate::engine::{
@@ -40,8 +41,7 @@ pub(super) fn collect(input: &ReportInput<'_>, out: &mut Vec<ReportEntry>) {
         ]);
         out.push(entry_at(line, None));
     }
-    let items = item_lines(input.engine.builtins_used());
-    out.extend(items.into_iter().map(|line| entry_at(line, None)));
+    item_entries(input, &mut positions, out);
     out.push(locale_line(input, &mut positions));
     match input.decision {
         Some(decision) => feature_lines(input, decision, &reachable, &mut positions, out),
@@ -195,8 +195,35 @@ fn cause_lines(
     run_time_name_lines(reachable, positions, out);
 }
 
-fn item_lines(records: &[BuiltinUseRecord]) -> Vec<Vec<u8>> {
-    let mut items = Vec::new();
+/// A line of the list of what the program uses, and a place where the engine found what the line says.
+type Item = (Vec<u8>, Option<Position>);
+
+fn item_entries(
+    input: &ReportInput<'_>,
+    positions: &mut Positions<'_>,
+    out: &mut Vec<ReportEntry>,
+) {
+    let names = Names::new(input);
+    let is_in_bun =
+        |position: Position| names.module_origin(position.module) == ModuleOrigin::Runtime;
+    let items = item_lines(input.engine.builtins_used(), is_in_bun);
+    let wanted: Vec<Option<Position>> = items.iter().map(|&(_, position)| position).collect();
+    let shown = resolve_ascending(&wanted, |position| positions.resolve(position));
+    for ((mut line, position), shown) in items.into_iter().zip(shown) {
+        if let Some(shown) = &shown {
+            line.extend_from_slice(b" at ");
+            write_shown_position(&mut line, Some(shown));
+        }
+        out.push(entry_at(line, position));
+    }
+}
+
+/// One line for each item, in the order of their texts. An item that several records list has the lowest of their positions.
+/// The engine keeps one place for an item: the lowest of where code names it and, for a member, where its holder escapes.
+/// In one of Bun's own modules the second is the rule, and the place names no member. So a member that escapes has a place only in
+/// the program.
+fn item_lines(records: &[BuiltinUseRecord], is_in_bun: impl Fn(Position) -> bool) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
     for record in records {
         let Some(id) = builtin_of(record.builtin) else {
             continue;
@@ -205,23 +232,32 @@ fn item_lines(records: &[BuiltinUseRecord]) -> Vec<Vec<u8>> {
         if !counts || record.uses.without(BuiltinUse::TESTED).is_empty() {
             continue;
         }
-        push_item(&mut items, id);
-        push_item(&mut items, table::root_of(id));
-        if record.uses.contains(BuiltinUse::ESCAPED) {
+        let has_escaped = record.uses.contains(BuiltinUse::ESCAPED);
+        let is_member = !matches!(table::entry(id).holder, None | Some(BuiltinId::GlobalThis));
+        let position = position_of(record.witness.location)
+            .filter(|&position| !(is_member && has_escaped && is_in_bun(position)));
+        push_item(&mut items, id, position);
+        push_item(&mut items, table::root_of(id), None);
+        if has_escaped {
             let holder = table::text_of(id);
             let note = b" (escapes, so any member may be used)";
-            items.push(line_from(&[b"uses ", holder.as_bytes(), note]));
+            items.push((line_from(&[b"uses ", holder.as_bytes(), note]), None));
         }
     }
-    items.shared_sort_unstable();
-    items.dedup();
+    // A line without a position sorts behind the same line with one.
+    items.shared_sort_unstable_by(|(line, position), (other_line, other_position)| {
+        let place = |position: &Option<Position>| (position.is_none(), *position);
+        line.cmp(other_line)
+            .then_with(|| place(position).cmp(&place(other_position)))
+    });
+    items.dedup_by(|(line, _), (kept_line, _)| line == kept_line);
     items
 }
 
-fn push_item(items: &mut Vec<Vec<u8>>, id: BuiltinId) {
+fn push_item(items: &mut Vec<Item>, id: BuiltinId, position: Option<Position>) {
     let mut line = PREFIX.to_vec();
     if write_item(&mut line, id) {
-        items.push(line);
+        items.push((line, position));
     }
 }
 

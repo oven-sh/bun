@@ -16,7 +16,9 @@ export async function runtimeUse(files: Record<string, string>, command = ["chec
   const lines = stderr
     .split("\n")
     .filter(line => line.startsWith(prefix))
-    .map(line => line.slice(prefix.length).replace(/^uses /, ""));
+    // A `uses` line is listed without its place: `Bun serve` for `uses Bun serve at main.ts:2:5`.
+    .map(line => line.slice(prefix.length))
+    .map(line => (line.startsWith("uses ") ? line.slice("uses ".length).replace(/ at \S+:\d+:\d+$/, "") : line));
   const whyOpen = lines.filter(line => line.startsWith("blocked by ")).map(line => line.slice("blocked by ".length));
   return { lines, whyOpen, stdout, stderr, exitCode, answer };
 }

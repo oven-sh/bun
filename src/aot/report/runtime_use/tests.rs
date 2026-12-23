@@ -8,7 +8,7 @@ use super::*;
 use crate::engine::testing::ResultRecords;
 use crate::engine::{FeatureUseRecord, LocaleUseRecord, TextRange, UnseenCodeRecord};
 use crate::ir::generated::{FeatureUseKind, LocaleUseKind, UnseenCodeCause as EngineCause};
-use crate::ir::ids::ABSENT_WORD;
+use crate::ir::ids::{ABSENT_WORD, ModuleId};
 use crate::report::testing::{
     DEPENDENCY, LINE_1_COLUMN_5, LINE_2_COLUMN_14, NO_LOCATION, PROGRAM, RUNTIME, ReportFixture,
     at, location, witness,
@@ -28,12 +28,28 @@ fn use_of(builtin: BuiltinId, uses: BuiltinUse) -> BuiltinUseRecord {
     use_of_word(builtin.to_wire(), uses)
 }
 
+fn use_at(builtin: BuiltinId, uses: BuiltinUse, location: SourceLocation) -> BuiltinUseRecord {
+    BuiltinUseRecord {
+        witness: witness(ABSENT_WORD, location),
+        ..use_of(builtin, uses)
+    }
+}
+
+fn items_and_positions(records: &[BuiltinUseRecord]) -> Vec<(BString, Option<Position>)> {
+    let is_in_bun = |position: Position| position.module == ModuleId::from_word(RUNTIME);
+    let described = item_lines(records, is_in_bun)
+        .into_iter()
+        .map(|(line, position)| {
+            let item = line.strip_prefix(PREFIX);
+            let item = item.expect("a line starts with the prefix");
+            (BString::from(item), position)
+        });
+    described.collect()
+}
+
 fn items(records: &[BuiltinUseRecord]) -> Vec<BString> {
-    let lines = item_lines(records);
-    let items = lines.iter().map(|line| line.strip_prefix(PREFIX));
-    items
-        .map(|item| BString::from(item.expect("a line starts with the prefix")))
-        .collect()
+    let items = items_and_positions(records).into_iter();
+    items.map(|(item, _)| item).collect()
 }
 
 fn item(id: BuiltinId) -> Option<String> {
@@ -250,6 +266,129 @@ fn no_line_occurs_twice() {
             "uses console warn",
             "uses global Bun",
             "uses global console",
+        ]
+    );
+}
+
+#[test]
+fn item_has_lowest_position_of_its_records() {
+    let records = [
+        use_at(
+            BuiltinId::ConsoleLog,
+            BuiltinUse::CALLED,
+            location(PROGRAM, LINE_2_COLUMN_14),
+        ),
+        use_of(BuiltinId::ConsoleLog, BuiltinUse::READ),
+        use_at(
+            BuiltinId::ConsoleLog,
+            BuiltinUse::CALLED,
+            location(PROGRAM, LINE_1_COLUMN_5),
+        ),
+        use_of(BuiltinId::BunServe, BuiltinUse::CALLED),
+    ];
+    assert_eq!(
+        items_and_positions(&records),
+        [
+            line("uses Bun serve", None),
+            line("uses console log", at(PROGRAM, LINE_1_COLUMN_5)),
+            line("uses global Bun", None),
+            line("uses global console", None),
+        ]
+    );
+}
+
+#[test]
+fn root_has_position_of_its_own_record_only() {
+    let member = use_at(
+        BuiltinId::ConsoleLog,
+        BuiltinUse::CALLED,
+        location(PROGRAM, LINE_1_COLUMN_5),
+    );
+    let root = use_at(
+        BuiltinId::Console,
+        BuiltinUse::READ,
+        location(PROGRAM, LINE_2_COLUMN_14),
+    );
+    assert_eq!(
+        items_and_positions(&[member, root]),
+        [
+            line("uses console log", at(PROGRAM, LINE_1_COLUMN_5)),
+            line("uses global console", at(PROGRAM, LINE_2_COLUMN_14)),
+        ]
+    );
+}
+
+#[test]
+fn member_that_escapes_has_a_position_in_the_program_only() {
+    let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
+    let records = [
+        use_at(BuiltinId::ConsoleLog, escaped, location(RUNTIME, 3)),
+        use_at(
+            BuiltinId::ConsoleWarn,
+            BuiltinUse::CALLED,
+            location(RUNTIME, 3),
+        ),
+        use_at(BuiltinId::BunServe, escaped, location(DEPENDENCY, 7)),
+        use_at(BuiltinId::Console, escaped, location(RUNTIME, 9)),
+    ];
+    let every_member = |holder: &str| format!("uses {holder} (escapes, so any member may be used)");
+    assert_eq!(
+        items_and_positions(&records),
+        [
+            line("uses Bun serve", at(DEPENDENCY, 7)),
+            line(&every_member("Bun.serve"), None),
+            line(&every_member("console"), None),
+            line("uses console log", None),
+            line("uses console warn", at(RUNTIME, 3)),
+            line(&every_member("console.log"), None),
+            line("uses global Bun", None),
+            line("uses global console", at(RUNTIME, 9)),
+        ]
+    );
+}
+
+#[test]
+fn item_line_ends_with_shown_position() {
+    let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
+    let records = [
+        use_at(
+            BuiltinId::ConsoleLog,
+            BuiltinUse::CALLED,
+            location(PROGRAM, LINE_2_COLUMN_14),
+        ),
+        // Bun's own module escapes the holder: the place names no member.
+        use_at(BuiltinId::ConsoleWarn, escaped, location(RUNTIME, 0)),
+        // A module without a text has no line to show.
+        use_at(
+            BuiltinId::BunServe,
+            BuiltinUse::CALLED,
+            location(MODULE_WITHOUT_TEXT, 3),
+        ),
+    ];
+    let fixture = ReportFixture::new(ResultRecords {
+        builtins_used: &records,
+        ..ResultRecords::default()
+    });
+    let entries = with_positions(&fixture, |input, positions| {
+        let mut entries = Vec::new();
+        item_entries(input, positions, &mut entries);
+        entries
+    });
+    assert_eq!(
+        lines_and_positions(&entries),
+        [
+            line("uses Bun serve", at(MODULE_WITHOUT_TEXT, 3)),
+            line(
+                "uses console log at src/a.ts:2:14",
+                at(PROGRAM, LINE_2_COLUMN_14)
+            ),
+            line("uses console warn", None),
+            line(
+                "uses console.warn (escapes, so any member may be used)",
+                None
+            ),
+            line("uses global Bun", None),
+            line("uses global console", None),
         ]
     );
 }

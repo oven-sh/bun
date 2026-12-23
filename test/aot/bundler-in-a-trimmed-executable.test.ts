@@ -89,7 +89,7 @@ function builtinsThatRunUnseenCode(report: string): string[] {
 
 // No program here names this member of Date.prototype, so the report lists it only when it lists every member of every built-in class.
 function usesEveryMember(report: string): boolean {
-  return /^aot: trim: uses property toTemporalInstant$/m.test(report);
+  return /^aot: trim: uses property toTemporalInstant(?: at \S+:\d+:\d+)?$/m.test(report);
 }
 
 // The parts that call Bun.build are one program, and the others another.

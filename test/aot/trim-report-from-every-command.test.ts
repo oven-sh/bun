@@ -11,6 +11,7 @@ const files = {
 };
 const prefix = "aot: trim: ";
 const notBlocked = "the compiler can see every API this program uses";
+const usesServe = (lines: string[]) => lines.filter(line => line.startsWith("uses Bun serve"));
 
 const commands: [spelling: string, cmd: string[], env?: Record<string, string>][] = [
   [
@@ -39,8 +40,8 @@ describe.skipIf(!!unsupported)("the trim report", () => {
       .filter(line => line.startsWith(prefix))
       .map(line => line.slice(prefix.length));
     expect(lines[0]).toBe(notBlocked);
-    expect(lines).toContain("uses Bun Glob");
-    expect(lines).not.toContain("uses Bun serve");
+    expect(lines).toContain("uses Bun Glob at main.ts:2:17");
+    expect(usesServe(lines)).toEqual([]);
     expect(stdout).not.toContain(prefix);
     expect(exitCode).toBe(0);
   });
@@ -55,7 +56,8 @@ describe.skipIf(!!unsupported)("the trim report", () => {
       .filter(log => log.message.startsWith("trim: "))
       .map(log => log.message.slice("trim: ".length));
     expect(lines[0]).toBe(notBlocked);
-    expect(lines).toContain("uses Bun Glob");
-    expect(lines).not.toContain("uses Bun serve");
+    // The build was handed an absolute path, and the place is shown from the folder of the test run.
+    expect(lines.filter(line => /^uses Bun Glob at \S*main\.ts:2:17$/.test(line))).toHaveLength(1);
+    expect(usesServe(lines)).toEqual([]);
   });
 });

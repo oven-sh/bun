@@ -189,7 +189,7 @@ async function membersUsed(program: string) {
   return stderr
     .split("\n")
     .filter(line => line.startsWith(prefix))
-    .map(line => line.slice(prefix.length));
+    .map(line => line.slice(prefix.length).replace(/ at \S+:\d+:\d+$/, ""));
 }
 
 const calls = 14;

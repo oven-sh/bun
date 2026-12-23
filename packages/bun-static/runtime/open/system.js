@@ -1097,7 +1097,8 @@ function afterHandOver(began) {
   joinEngine();
   SYSTEM_HOOKS.mail?.handOver();
   if (!keepsImmediates()) ((dueImmediates = 0), (awaitedImmediate = undefined));
-  else if (hasBegunImmediates || dueImmediates > 0) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
+  else if (hasBegunImmediates || dueImmediates > 0)
+    ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
   for (let n = 0; n < timeouts.length; n++)

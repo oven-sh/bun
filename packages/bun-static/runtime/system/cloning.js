@@ -63,9 +63,7 @@ const isOpaque = x =>
   $prelude.isWasmInstance(x);
 /** Of an object that looks ordinary. */
 const hasLostPrototype = x =>
-  isOpaque(x) ||
-  !["Object", "Proxy"].includes($prelude.kindToPrint(x)) ||
-  require("./interfaces").isOfInterface(x);
+  isOpaque(x) || !["Object", "Proxy"].includes($prelude.kindToPrint(x)) || require("./interfaces").isOfInterface(x);
 const RECORDS = ["Dirent", "Stats", "BigIntStats", "StatFs", "BigIntStatFs"];
 /** Whether a class of the library has made it, in place of one whose objects are more than their properties. */
 function isOfNativeClass(x) {

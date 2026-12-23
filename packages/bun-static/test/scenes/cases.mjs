@@ -149,7 +149,11 @@ const cases = {
     const shared = {};
     const both = new Function("x", "/* bun:jsc */ return [{ x }, new (class { x = x })()]")(shared);
     const [plain, instance] = both;
-    const copy = structuredClone([Object.defineProperty({}, "x", { get: () => shared, enumerable: true }), plain, instance]);
+    const copy = structuredClone([
+      Object.defineProperty({}, "x", { get: () => shared, enumerable: true }),
+      plain,
+      instance,
+    ]);
     log(copy.map(({ x }) => x === copy[0].x));
   },
   "a rejection that a message handles"() {

@@ -746,7 +746,7 @@ Known bugs:
 - A computed `require` ignores a slash at the end, so it takes `name.json` before `name/`. A computed name may miss the own `exports` of the program's `package.json`. It may miss the `imports` unless its file spells the name or a start like `"#locales/"`, and `import` and `require` get the same module, which is not data that a statement imports. As in AOT, such a start does not bring in all of its directory, so use a relative path for that. A replaced `require.resolve`, and a mock of `bun:test`, may be passed over.
 - **In a package, `require.resolve` of a constant name gives the file that `import` would load,** such as `x.mjs` where there is also `x.js`, or the `import` entry of another package. `import()` of the result loads that file too.
 - **`import defer` runs its module at once,** like any other import.
-- **`readdirSync` below `import.meta.dir` lists only the files that are embedded.** Add the others with `--asset`.
+- **`readdirSync` and `existsSync` below `import.meta.dir` see only the files that are embedded.** Add the others with `--asset`. The build only warns of a partial listing if the file that asks for it has no filter or condition.
 - A computed `import()` finds no Markdown file. `require.cache[eval("__filename")]`, which ncc writes, may throw a `ReferenceError`.
 - A `.cjs` file with no sign of CommonJS may run twice if it is both required and imported, or else its namespace has a `default`. After a failed `import()`, `require` may throw the same error where Bun runs the file again. A file that runs again keeps its template objects.
 - In a cycle of modules, a class or a default export that Bun moves to the top of its file may still be in its dead zone. A read of a member of an enum may miss a store through an alias.

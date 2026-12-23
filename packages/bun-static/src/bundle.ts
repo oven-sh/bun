@@ -77,6 +77,8 @@ export interface Bundle {
   assets: (Blob & { path: string; isOfPage?: boolean })[];
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
+  /** Directories whose whole listings it uses. */
+  listed?: string[];
   /** Those that no file names. They are loaded by their paths. */
   addons?: string[];
   /** The shared libraries that addons may need. */
@@ -362,6 +364,7 @@ class Revealer {
   data = new Map<string, boolean>();
   /** Those of the data that a file is seen to read. */
   read = new Set<string>();
+  listed = new Set<string>();
   guessed = new Set<string>();
   /** What only AOT can say may be in the executable, and whether that was assumed. */
   doubts = new Map<string, boolean>();
@@ -419,6 +422,7 @@ class Revealer {
       admitsAddon: file => ((this.needsNames = true), !!this.lessons.contents?.get(path)?.some(i => i.file === file)),
       addWorker: this.addWorker,
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
+      listed: this.listed,
       named: () => this.#named(path),
       admitsData: (file, isLikely) => {
         this.hasData = true;
@@ -683,7 +687,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     const libraries = [...(lessons.contents?.data ?? [])].filter(path => hasLibraries && /\.so[.\d]*$/.test(path));
     for (const path of libraries)
       if (!revealer.read.has(path) && linked.some(addon => addon.includes(basename(path)))) data.delete(path);
-    return { source, workers, assets, data, addons: lessons.addons, libraries, origins, metafile };
+    const listed = [...revealer.listed];
+    return { source, workers, assets, data, listed, addons: lessons.addons, libraries, origins, metafile };
   }
   failOnMacro(logs);
   const failure = new AggregateError(logs, logs.map(log => log.message).join("\n"));
@@ -927,6 +932,7 @@ async function link(
     source: origins.text,
     workers: revealer.workers,
     data: revealer.data,
+    listed: [...revealer.listed],
     addons: lessons.addons,
     assets,
     origins,

@@ -1,9 +1,10 @@
 // A file that computes what it loads gets a table of the files that it may mean. AOT has the last word on which those are.
 
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, relative, resolve } from "node:path";
+import type { Bundle } from "./bundle";
 import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
 import { exportsOf, homeOf, isInModulePackage, metaOf, packageOf, virtualPath } from "./loader";
 import { reach, resolveName } from "./modules/graph";
@@ -20,6 +21,9 @@ const CODE = /(?<!\.d)\.([cm]?[jt]sx?|json)$/;
 const DATA = /\.(json[5c]?|toml|ya?ml|txt)$/;
 export const READS = /readFile|readdir|createReadStream|\bBun\.file\(|(exists|stat)Sync/;
 const LISTS = /readdir|(exists|stat)Sync/;
+/** A file with one of these may pass over some of what it lists, or have another file do so. */
+const PICKS =
+  /\b(if|switch) ?\(|\.(filter|find\w*|some|includes|has|match|test|(starts|ends)With|at|pop|shift)\(|[=!]=|(from ?|require\()["']\.[^"']*["'](?! ?\+)/;
 const READER = /^(file|createReadStream|(readFile|readJ[sS][oO][nN]|copyFile|copy|cp)(Sync)?)$/;
 const LISTER = /^(readdir|exists|l?stat|access)(Sync)?$/;
 const WRITER =
@@ -195,6 +199,8 @@ export interface Guesses {
   admitsAddon(file: string): boolean;
   /** Of a compiled file, only the name is needed. */
   embed(file: string, hasContents: boolean): void;
+  /** The directories of the executable whose whole listings the program's own files use. */
+  listed: Set<string>;
 }
 
 export function revealComputed(path: string, source: string, guesses: Guesses) {
@@ -340,6 +346,11 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     }
     if (isOnDisk && n.name === "__dirname" && /^readdir/.test((p.callee?.property ?? p.callee)?.name))
       paths.set(rangeOf(n), `${BESIDE}/*`);
+    if (hasMeta && !isOnDisk && !home && /^readdir(Sync)?$/.test(nameOfCall(n)) && !PICKS.test(source)) {
+      const wanted = pattern(n.arguments[0]);
+      const directory = resolve(real, wanted);
+      if (wanted.startsWith(BESIDE + "/") && !path.startsWith(join(directory, "/"))) guesses.listed.add(directory);
+    }
     // What gets a directory of the package may search it for an addon.
     if (addons.length && isOnDisk && p?.arguments?.[0] === n && /^\.\/\.(\/\.\.)*\/?$/.test(pattern(n)))
       if (!ON_PATHS.test(nameOfCall(p))) paths.set(rangeOf(n), pattern(n) + "/*");
@@ -579,6 +590,26 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     added += fallbackFunction(pairs, writes && path, process);
   }
   return applyEdits(source, edits) + (added && `\n;${added}`);
+}
+
+/** Listing a directory of which nothing is embedded throws, but nothing would tell of one that is there in part. */
+export function caveatsOfListings({ listed = [], data }: Pick<Bundle, "listed" | "data">, given: string[] = []) {
+  const isIn = (path: string, directory: string) => `${path}/`.startsWith(`${directory}/`);
+  return listed.flatMap(directory => {
+    const files = [...data!.keys()].filter(file => isIn(dirname(file), directory));
+    const assets = given.map(path => realpathSync(path));
+    if (!files.length || assets.some(asset => isIn(directory, asset))) return [];
+    const names = new Set([...files, ...assets].map(file => relative(directory, file).split("/")[0]));
+    let all: string[] = [];
+    // The build may only be allowed to open what it knows by name.
+    try {
+      all = readdirSync(directory);
+    } catch {}
+    const missing = all.sort().filter(name => name[0] !== "." && !names.has(name));
+    if (!missing.length) return [];
+    const more = missing.length > 1 ? ` and ${missing.length - 1} more` : "";
+    return `a listing of "${relative("", directory)}" will lack "${missing[0]}"${more}. Add what the program needs with --asset`;
+  });
 }
 
 /** Whether a file reads Bun's or Node's `isMainThread`, and not just something of its own by that name. */

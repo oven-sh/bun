@@ -605,3 +605,39 @@ describe.concurrent.skipIf(!hasTier)("without the sources", () => {
     expect(readFileSync(program).includes(SECRET)).toBe(false);
   });
 });
+
+describe.concurrent.skipIf(!hasTier)("a directory that is listed", () => {
+  const WARNING = 'warning: a listing of "pages" will lack "b.html". Add what the program needs with --asset\n';
+  test.each([
+    ["gets a warning if it is embedded in part", "b.html", "", [], WARNING],
+    ["gets it from the bundler too", "b.html", "", ["--without", "linker,inference"], WARNING],
+    ["gets none if it is an asset", "b.html", "", ["--asset", "pages"], ""],
+    ["gets none if the rest is one", "more/b.html", "", ["--asset", "pages/more/b.html"], ""],
+    ["gets none if it is whole", "b.json", "", [], ""],
+    ["gets none if the program picks from it", "b.html", '.filter(name => name.endsWith(".json"))', [], ""],
+  ])(
+    "%s",
+    async (_, other, choice, flags, stderr) => {
+      using cwd = tempDir("static-listed", {
+        "main.mjs": `import { readdirSync } from "node:fs"; import { join } from "node:path";
+        const pages = join(import.meta.dir, "pages");
+        console.log(readdirSync(pages)${choice}.sort(), require(join(pages, (process.argv[9] ?? "a") + ".json")));`,
+        "pages/a.json": "[1]",
+        [`pages/${other}`]: "[2]",
+      });
+      const built = await run(
+        `${cwd}`,
+        bunExe(),
+        join(import.meta.dir, "../cli.ts"),
+        "main.mjs",
+        "-o",
+        "main",
+        ...flags,
+      );
+      expect(built).toMatchObject({ stderr, exitCode: 0 });
+      const [actual, expected] = [await run(`${cwd}`, "./main"), await run(`${cwd}`, bunExe(), "main.mjs")];
+      expect(actual.stdout === expected.stdout).toBe(!stderr);
+    },
+    600_000,
+  );
+});

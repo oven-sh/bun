@@ -19,7 +19,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, syncsExports, withNamespaces, workerName, type Bundle } from "./bundle";
 import { GIVEN_FLAGS } from "./bunfig";
-import { asksForThread } from "./computed";
+import { asksForThread, caveatsOfListings } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { product } from "./dist";
 import { Emitter, ENTRIES } from "./emit";
@@ -922,6 +922,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
       progress("evaluated the declarations");
     }
+    result.caveats.push(...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

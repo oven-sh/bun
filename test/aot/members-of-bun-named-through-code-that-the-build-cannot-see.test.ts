@@ -3,6 +3,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
+import { withoutPlace } from "./runtime-use-harness";
 import { test } from "./supported";
 
 async function membersUsed(program: string) {
@@ -16,7 +17,7 @@ async function membersUsed(program: string) {
   return stderr
     .split("\n")
     .filter(line => line.startsWith(prefix))
-    .map(line => line.slice(prefix.length).replace(/ at \S+:\d+:\d+$/, ""));
+    .map(line => withoutPlace(line.slice(prefix.length)));
 }
 
 const launder = `const launder = Function("value", process.argv[9] ?? "return value");\n`;

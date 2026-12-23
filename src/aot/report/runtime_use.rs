@@ -218,10 +218,6 @@ fn item_entries(
     }
 }
 
-/// One line for each item, in the order of their texts. An item that several records list has the lowest of their positions.
-/// The engine keeps one place for an item: the lowest of where code names it and, for a member, where its holder escapes.
-/// In one of Bun's own modules the second is the rule, and the place names no member. So a member that escapes has a place only in
-/// the program.
 fn item_lines(records: &[BuiltinUseRecord], is_in_bun: impl Fn(Position) -> bool) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     for record in records {
@@ -234,6 +230,7 @@ fn item_lines(records: &[BuiltinUseRecord], is_in_bun: impl Fn(Position) -> bool
         }
         let has_escaped = record.uses.contains(BuiltinUse::ESCAPED);
         let is_member = !matches!(table::entry(id).holder, None | Some(BuiltinId::GlobalThis));
+        // In one of Bun's own modules the place of a member that escapes is where its holder escapes: it names no member.
         let position = position_of(record.witness.location)
             .filter(|&position| !(is_member && has_escaped && is_in_bun(position)));
         push_item(&mut items, id, position);

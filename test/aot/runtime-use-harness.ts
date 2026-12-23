@@ -5,6 +5,9 @@ export const tsconfig = JSON.stringify({
   compilerOptions: { lib: ["ESNext"], target: "ESNext", module: "Preserve", moduleResolution: "bundler", strict: true, noEmit: true, skipLibCheck: true, allowJs: true, types: [] },
 });
 
+/** A line of the report without the place that it ends with: `uses Bun serve` for `uses Bun serve at main.ts:2:5`. */
+export const withoutPlace = (line: string) => line.replace(/ at \S+:\d+:\d+$/, "");
+
 const importsUndeclaredModule = /\bfrom "(?:bun|(?:bun|node):[^"]*)"|\b(?:import|require)\("(?:bun|(?:bun|node|http):[^"]*)"\)/;
 
 export async function runtimeUse(files: Record<string, string>, command = ["check", "--aot", "--no-pretty"], entryPoint = "main.ts", env: Record<string, string> = {}, inFolder?: (folder: string) => Promise<unknown>) {
@@ -16,9 +19,9 @@ export async function runtimeUse(files: Record<string, string>, command = ["chec
   const lines = stderr
     .split("\n")
     .filter(line => line.startsWith(prefix))
-    // A `uses` line is listed without its place: `Bun serve` for `uses Bun serve at main.ts:2:5`.
+    // A `uses` line is listed as its item alone: `Bun serve` for `uses Bun serve at main.ts:2:5`.
     .map(line => line.slice(prefix.length))
-    .map(line => (line.startsWith("uses ") ? line.slice("uses ".length).replace(/ at \S+:\d+:\d+$/, "") : line));
+    .map(line => (line.startsWith("uses ") ? withoutPlace(line.slice("uses ".length)) : line));
   const whyOpen = lines.filter(line => line.startsWith("blocked by ")).map(line => line.slice("blocked by ".length));
   return { lines, whyOpen, stdout, stderr, exitCode, answer };
 }

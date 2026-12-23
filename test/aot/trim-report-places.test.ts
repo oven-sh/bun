@@ -4,6 +4,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
+import { withoutPlace } from "./runtime-use-harness";
 import { describe, test } from "./supported";
 
 const build = ["build", "--compile", "--aot", "--outfile", "main"];
@@ -391,9 +392,6 @@ describe.concurrent("what the program uses has a place where the compiler found 
   const usesOf = async () => (await (asked ??= report(text))).lines.filter(line => line.startsWith("uses "));
   const used = (uses: string[], item: string) =>
     uses.filter(line => line === `uses ${item}` || line.startsWith(`uses ${item} at `));
-  const placed = / at (\S+):\d+:\d+$/;
-  const placesOfModules = (uses: string[]) =>
-    uses.filter(line => line.startsWith("uses module ")).flatMap(line => placed.exec(line)?.[1] ?? []);
 
   test("a member, its holder and a module that the program names have the place in the program", async () => {
     const uses = await usesOf();
@@ -415,9 +413,9 @@ describe.concurrent("what the program uses has a place where the compiler found 
   test.failing(
     "a module that only one of Bun's own modules loads has the statement of the program that leads there: not yet: the place is in the module that loads it",
     async () => {
-      const places = placesOfModules(await usesOf());
-      expect(places).not.toBeEmpty();
-      expect(places.filter(place => place !== "main.ts")).toEqual([]);
+      expect(used(await usesOf(), "module internal/url")).toEqual([
+        expect.stringMatching(/^uses module internal\/url at main\.ts:\d+:\d+$/),
+      ]);
     },
   );
   test("a module that only one of Bun's own modules loads: what the report says today", async () => {
@@ -430,9 +428,9 @@ describe.concurrent("what the program uses has a place where the compiler found 
   test("an item has one line, and a line that says that a holder escapes has no place", async () => {
     const uses = await usesOf();
     const seen = new Set<string>();
-    expect(uses.map(line => line.replace(placed, "")).filter(item => seen.size === seen.add(item).size)).toEqual([]);
+    expect(uses.map(withoutPlace).filter(item => seen.size === seen.add(item).size)).toEqual([]);
     const escapes = uses.filter(line => line.includes(" (escapes, so any member may be used)"));
     expect(escapes).not.toBeEmpty();
-    expect(escapes.filter(line => placed.test(line))).toEqual([]);
+    expect(escapes.filter(line => line !== withoutPlace(line))).toEqual([]);
   });
 });

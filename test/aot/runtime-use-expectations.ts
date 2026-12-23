@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { featureNamed } from "../../scripts/build/trim/features";
 import { model } from "../bundler/compile-trim-features";
-import type { runtimeUse } from "./runtime-use-harness";
+import { withoutPlace, type runtimeUse } from "./runtime-use-harness";
 
 export type Use = Awaited<ReturnType<typeof runtimeUse>>;
 
@@ -22,7 +22,6 @@ export const open = (why: string) =>
     ? { ...closed, escaped: expect.arrayContaining(["globalThis"]) }
     : { first: expect.stringMatching(/^blocked by /), whyOpen: expect.arrayContaining([why]), escaped: expect.any(Array) };
 export const escapes = (holder: string) => ({ first: expect.any(String), whyOpen: expect.any(Array), escaped: expect.arrayContaining([holder]) });
-const withoutPlace = (line: string) => line.replace(/ at \S+:\d+:\d+$/, "");
 const withoutBuiltin = (line: string) => line.replace(/ \([^()]*\)$/, "");
 export const completeness = (use: Use) => ({
   first: withoutPlace(use.lines[0] ?? use.stderr),

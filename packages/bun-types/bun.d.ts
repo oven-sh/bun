@@ -917,7 +917,13 @@ declare module "bun" {
      * insert this string at the cut edge(s). The ellipsis is counted against
      * the visible-width budget and is emitted *inside* any active SGR styles
      * (color, bold, etc.) so it inherits them, but *outside* any active OSC 8
-     * hyperlink.
+     * hyperlink. If the ellipsis has a visible width and fits the range, a
+     * wide character that does not fit in the columns left beside the
+     * ellipsis is dropped, so the result can be narrower than the range.
+     * The kept text is counted the way `start` and `end` count it, and the
+     * ellipsis is measured on its own. An ellipsis of width 0 (`""`, or only
+     * zero-width characters or escape codes) is ignored: the call is a plain
+     * slice.
      *
      * This turns `sliceAnsi` into a drop-in `cli-truncate` replacement:
      * - truncate-end: `sliceAnsi(str, 0, max, { ellipsis: "\u2026" })`

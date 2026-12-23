@@ -67,9 +67,11 @@ describe.concurrent("the options of Bun.serve", () => {
     const plain = await kept(`${serve}({ port: 3000, ${handler} });`);
     expect(plain).toContain("Bun.serve");
     expect(plain.filter(feature => [bundler, nodeServers, laterProtocols, information].includes(feature))).toEqual([]);
-    const secure = await kept(`${serve}({ port: 3000, tls: { key: "a", cert: "b" }, development: true, ${handler} });`);
-    expect(secure).toEqual(expect.arrayContaining(["TLS", information]));
-    expect(secure.filter(feature => [bundler, nodeServers, laterProtocols].includes(feature))).toEqual([]);
+    const secure = await kept(
+      `${serve}({ port: 3000, tls: { key: "a", cert: "b" }, http2: true, development: true, ${handler} });`,
+    );
+    expect(secure).toEqual(expect.arrayContaining(["TLS", laterProtocols, information]));
+    expect(secure.filter(feature => [bundler, nodeServers].includes(feature))).toEqual([]);
   });
   // Nothing else shows the options of a call that the compiler does not follow.
   test.each([

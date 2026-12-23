@@ -582,7 +582,7 @@ export class OpenEmitter extends Emitter {
       key === "length" && when(hasLength(this.#any(o)), ret(convert(lengthOf(o), "i64", "V"))),
       way !== "missed" &&
         when(likely(isReference(o)), [
-          when(and(hits(o, site), this.#hasShape(o)), ret(answer(o, site))),
+          when(hits(o, site), ret(answer(o, site))),
           this.hasParts &&
             when(and(this.isKind(this.#any(o), "%indexed"), hits(o, site, 16)), ret(answer(o, site, 16))),
         ]),
@@ -628,16 +628,10 @@ export class OpenEmitter extends Emitter {
     const isCached = and(
       body === 16 ? this.isKind(object, "%indexed") : this.#isReference(object),
       hits(at, site, body),
-      body === 16 ? YES : this.#hasShape(at),
     );
     if (!getters.length) return this.#either(likely(isCached), () => this.#found(answer(at, site, body)), slowly);
     const second = add(site, SITE.size);
-    const isAccessor = and(
-      this.#isReference(object),
-      hits(at, second),
-      this.#hasShape(at),
-      findsGetter(answer(at, second)),
-    );
+    const isAccessor = and(this.#isReference(object), hits(at, second), findsGetter(answer(at, second)));
     const getter: Value = { code: GETTER, rep: "P", type: T.instanceOf(this.inference.dynamic.function) };
     return when(
       isCached,
@@ -656,7 +650,7 @@ export class OpenEmitter extends Emitter {
     const isFound = isOwn ? ne(load(word(site, 8)), 0) : ne(load(word(site, 12)), this.image.undefined);
     const known = this.#modelSlot(this.#any(o), key);
     return when(
-      this.#isCompact ? NO : (known?.[0] ?? likely(and(this.#isReference(object), hits(o, site), this.#hasShape(o)))),
+      this.#isCompact ? NO : (known?.[0] ?? likely(and(this.#isReference(object), hits(boxed(object), site)))),
       this.made(known ? YES : isFound, "B"),
       this.#checked(native("dyn_has_at", o, site, isOwn), "B"),
     );

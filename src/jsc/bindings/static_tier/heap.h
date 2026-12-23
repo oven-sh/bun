@@ -864,7 +864,9 @@ INLINE P typed_bytes(P view) {
 // Of a typed array or a flat string.
 INLINE P start_of_bytes(P p) { return TAG(p) == STRING_TAG ? DATA(p) : BYTES_OF(p); }
 INLINE B owns_bytes(P view) { return HEADER(view) & OWNS_BYTES; }
+RARE void note_long_view(u32 length, P bytes);
 INLINE void set_bytes(P view, u64 length, P bytes, i32 flags) {
+  if (UNLIKELY(length >= IMAGE)) note_long_view(length, bytes);
   HEADER(view) = (HEADER(view) & ~(OWNS_BYTES | KEEPS_BYTES)) | flags, LEN(view) = length, ((Typed*)view)->bytes = bytes;
   if (flags) note_store(view + 8);
 }

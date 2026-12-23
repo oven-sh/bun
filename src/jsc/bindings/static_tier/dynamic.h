@@ -51,7 +51,7 @@ constexpr u64 SHAPE_BLOCK = 2048;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Whether all that follows an index among the keys is greater indices.
 enum { ASCENDING = 1, NOT_ASCENDING };
-// Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference, unless MAX_BYTES is.
+// Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference. But see "note_long_view".
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
 typedef struct Body { R shape, proto, slots; u32 room; } Body;
 // What the functions of parts have in common with many others.
@@ -339,7 +339,20 @@ static void remember(Access access, const Body* b, Key key, u32 where, B is_unus
 INLINE Answer store_answer(const Memo* m) {
   return { m->shape, m->proto, is_own(m) ? 0 : m->where, is_own(m) ? m->where : 8 * ((Shape*)R_P(m->where))->count - 8, m->key & ~UNUSUAL };
 }
+// The length of a long view and the low half of its pointer may spell a layout. No site answers for such a one, so code need not test the tag.
+// This filter goes by the sum of the two, which is the same for all that is left of a buffer.
+constexpr u32 SPELLED_LAYOUTS = 65521;
+NO_ROOT std::bitset<SPELLED_LAYOUTS>* spelled_layouts;
+INLINE auto is_spelled_layout(R shape, R proto) { return (*spelled_layouts)[(R)(shape + proto) % SPELLED_LAYOUTS]; }
+RARE void note_long_view(u32 length, P bytes) {
+  if (!program.realm) return;
+  spelled_layouts = spelled_layouts ?: new std::bitset<SPELLED_LAYOUTS>;
+  auto is_known = is_spelled_layout(length, (R)(u64)bytes);
+  for (u32 n = 0; !is_known && n < BUCKETS; n++) if (buckets[n].sites) clear_bucket(n);
+  is_known = true;
+}
 OUTLINE void refill_site(Site* site, const Memo* m) {
+  if (UNLIKELY(spelled_layouts) && is_spelled_layout(m->shape, m->proto)) return;
   set_answer(&site->answer, m >= memos + MEMOS ? store_answer(m) : Answer { m->shape, m->proto, -is_own(m), m->where, m->key & ~UNUSUAL });
   if (UNLIKELY(!site->next)) site->next = std::exchange(BUCKET(site->answer.key).sites, P_R((P)site)) ?: 1;
 }

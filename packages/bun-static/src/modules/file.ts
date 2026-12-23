@@ -489,9 +489,10 @@ export function loaderFor(path: string, type?: string) {
     LOADERS[name] ?? (type || /^(json[5c]?|toml|yaml|text|xml|md|markdown|css|html|sh)$/.test(name) ? name : "file")
   );
 }
+export const MAX_BLANK_DATA = 32;
 /** Bun asks no parser about such data, and gives an empty object. */
 export const isBlankData = async (data: Bun.BunFile, loader: string) =>
-  /^(json[5c]|toml|yaml|xml)$/.test(loader) && data.size < 33 && /^[ \r\n]*$/.test(await data.text());
+  /^(json[5c]|toml|yaml|xml)$/.test(loader) && data.size <= MAX_BLANK_DATA && /^[ \r\n]*$/.test(await data.text());
 export const PARSERS: Record<string, (text: any) => unknown> = {
   json: JSON.parse,
   jsonc: text => Bun.JSONC.parse(text.trim() || "{}"),

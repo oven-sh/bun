@@ -36,6 +36,7 @@ import {
   isTarget,
   isUnfinished,
   loaderOf,
+  MAX_BLANK_DATA,
   MODE,
   NeedsBundler,
   SOURCE_PHASE,
@@ -477,6 +478,15 @@ function withOneWrapper(source: string) {
   const replace = (all: string) => (hasWrapper ? "" : wrapper) + all.replace(/.+/g, "");
   return helpers.replace(/^var __commonJSRetry = [^]*?^\};/m, replace) + files;
 }
+/** Under `"type": "module"`, the bundler gives blank data the value `undefined`, which no text or path is. The source map stays true. */
+function withBlankData(source: string, { inputs }: Bun.BuildMetafile) {
+  const names = Object.entries(inputs).flatMap(([name, { bytes, format }]) =>
+    format || bytes > MAX_BLANK_DATA || /\.(json|md|markdown|[cm]?[jt]sx?)$/.test(name) ? [] : RegExp.escape(name),
+  );
+  if (!names.length) return source;
+  const before = `\\n// (?:${names.join("|")})\\n(?:[^\`\\n]+\\n)*?[^\`\\n]*(?:default\\d*|module\\.exports) = `;
+  return replaceInCode(source, RegExp(`undefined(?=;\\n)(?<=${before}undefined)`, "g"), () => "{}");
+}
 
 async function bundle(entry: string, assetNaming: string | undefined, lessons: Lessons): Promise<Bundle> {
   const keepMissing = ({ path, importer, kind }: Bun.OnResolveArgs) => {
@@ -580,7 +590,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       lessons.pages = await bundlePages(pages, entry, EMBEDDED);
       return bundle(entry, assetNaming, lessons);
     }
-    const source = withoutSourcePhase(withOneWrapper((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "")));
+    const output = (await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "");
+    const source = withoutSourcePhase(withOneWrapper(withBlankData(output, metafile!)));
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
     const helpers = helpersOf(source);

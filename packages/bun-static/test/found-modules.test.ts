@@ -56,6 +56,28 @@ describe.skipIf(!hasTier)("found by the corpus of AOT", () => {
     "b.json5": " \r\n",
     "c.yaml": "#\n",
   });
+  for (const flags of [[], ["--without", "linker"]])
+    agrees(
+      "blank data in a package of modules",
+      {
+        "main.js": `import bundle from "./bundle.txt"; import a from "./a.toml"; import * as b from "./b.yml";
+          import all from "settings"; import code from "./code.txt";
+          console.log(JSON.stringify([bundle, a, a.port, b, code, await all()]));`,
+        "bundle.txt": "\n// a.toml\nvar a_default = undefined;\n\n// code.txt\nmodule.exports = undefined;\n",
+        "code.txt": "module.exports = undefined;\n",
+        "package.json": '{ "type": "module" }',
+        "a.toml": "",
+        "b.yml": "\n",
+        "node_modules/settings/package.json": '{ "type": "module" }',
+        "node_modules/settings/index.js": `import c from "./c.yaml"; import text from "./c.yaml" with { type: "text" };
+          export default async () => [c, text, (await import("./d.jsonc")).default, (await import("./late.js")).e];`,
+        "node_modules/settings/late.js": 'export { default as e } from "./e.conf" with { type: "toml" };',
+        "node_modules/settings/c.yaml": "\n",
+        "node_modules/settings/d.jsonc": "",
+        "node_modules/settings/e.conf": "",
+      },
+      ...flags,
+    );
   agrees(
     "blank data that is asked for as text or as a file",
     {

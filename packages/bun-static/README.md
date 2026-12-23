@@ -747,7 +747,7 @@ Known bugs:
 - **In a package, `require.resolve` of a constant name gives the file that `import` would load,** such as `x.mjs` where there is also `x.js`, or the `import` entry of another package. `import()` of the result loads that file too.
 - **`import defer` runs its module at once,** like any other import.
 - **`readdirSync` below `import.meta.dir` lists only the files that are embedded.** Add the others with `--asset`.
-- A computed `import()` finds no Markdown file. Under `"type": "module"`, the default import of a blank TOML or YAML file may be `undefined` instead of `{}`. `require.cache[eval("__filename")]`, which ncc writes, may throw a `ReferenceError`.
+- A computed `import()` finds no Markdown file. `require.cache[eval("__filename")]`, which ncc writes, may throw a `ReferenceError`.
 - A `.cjs` file with no sign of CommonJS may run twice if it is both required and imported, or else its namespace has a `default`. After a failed `import()`, `require` may throw the same error where Bun runs the file again. A file that runs again keeps its template objects.
 - In a cycle of modules, a class or a default export that Bun moves to the top of its file may still be in its dead zone. A read of a member of an enum may miss a store through an alias.
 - In a closed program, an `arguments` object that outlives its call does not follow its parameters. In any program, a script of `node:vm` has its own `process.versions`.

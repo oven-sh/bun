@@ -1061,9 +1061,12 @@ INLINE void note_lasting_addition(V v, const Body& before) {
     watch_up_to(V_P(v), 0), remember_for_good(STORES, &before, key, P_R((P)s), false);
 }
 // "v" has the tag of an ordinary object.
-template<auto otherwise> OUTLINE V search_and_set_by_text(V v, V name, V value) {
+template<auto otherwise, B is_shared = false> OUTLINE V search_and_set_by_text(V v, V name, V value) {
   Key atom = 0;
-  if (Body before = *(Body*)(v + 4); set_by_text((Body*)(v + 4), V_P(name), value, false, atom)) return note_lasting_addition(v, before), keep(v), 0;
+  if (Body before = *(Body*)(v + 4); set_by_text((Body*)(v + 4), V_P(name), value, false, atom)) {
+    if (is_shared) note_lasting_addition(v, before);
+    return keep(v), 0;
+  }
   if (atom) TAIL set_element<otherwise>(v, atom, value);
   TAIL counted<otherwise>(v, name, value);
 }
@@ -1079,6 +1082,7 @@ template<auto otherwise> OUTLINE V set_by_heap_text(V v, V name, V value) {
     }
     if (key < HEAP) [[clang::noinline]] TAIL set_element<otherwise>(v, key, value);
     if (i64 n = guess_lasting_key(SHAPE(b), key, name); n >= 0 && LIKELY(n < b->room >> 1)) return part_store(b->slots + 8 * n, value);
+    TAIL search_and_set_by_text<otherwise, true>(v, name, value);
   }
   TAIL search_and_set_by_text<otherwise>(v, name, value);
 }

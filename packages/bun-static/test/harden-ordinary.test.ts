@@ -72,7 +72,7 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
     ).toMatchObject({ code: 0 });
     await using terminal = new Bun.Terminal({ data() {} });
     const { localFlags } = terminal;
-    await using proc = Bun.spawn([exe], { terminal });
+    await using proc = Bun.spawn([exe], { terminal, env: { ...process.env, BUN_STATIC_BYTES_INSIDE: "1" } });
     expect([await proc.exited, terminal.localFlags]).toEqual([70, localFlags]);
   },
   900_000,

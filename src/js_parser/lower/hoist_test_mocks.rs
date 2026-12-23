@@ -7,6 +7,7 @@ use bun_ast::runtime::TestRunRole;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Ref, S, Stmt};
 use bun_collections::VecExt;
+use bun_resolve_builtins::Alias;
 
 use crate::p::P;
 use crate::parser::{Jest, RefMap};
@@ -35,6 +36,10 @@ pub(crate) enum MockHoistOrder {
     Hoisted,
     LoweredImport,
     InPlace,
+}
+
+fn is_bare_import(import: &S::Import) -> bool {
+    import.default_name.is_none() && import.items.is_empty() && import.star_name_loc.is_empty()
 }
 
 impl<'a, const TS: bool> P<'a, '_, TS> {
@@ -245,7 +250,37 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 _ => MockHoistOrder::InPlace,
             });
         }
+        if self.options.features.test_role == TestRunRole::Import {
+            self.keep_bare_imports_before_static_ones(stmts, &mut order);
+        }
         Some(order.into_bump_slice())
+    }
+
+    /// `import "./register"; export { a } from "./a"` runs "./register" first. The second statement has to stay static,
+    /// and static imports run before lowered ones. So a bare import behind a lowered one stays lowered.
+    fn keep_bare_imports_before_static_ones(&self, stmts: &[Stmt], order: &mut [MockHoistOrder]) {
+        let is_static = |(stmt, order): (&Stmt, &MockHoistOrder)| match stmt.data {
+            StmtData::SExportFrom(_) | StmtData::SExportStar(_) => true,
+            StmtData::SImport(import) => {
+                matches!(order, MockHoistOrder::InPlace)
+                    && self.import_records.items()[import.import_record_index as usize].phase
+                        == js_ast::ImportPhase::Evaluation
+            }
+            _ => false,
+        };
+        let Some(last_static) = stmts.iter().zip(order.iter()).rposition(is_static) else {
+            return;
+        };
+        for (stmt, order) in stmts[..last_static].iter().zip(order) {
+            if let (StmtData::SImport(import), MockHoistOrder::LoweredImport) =
+                (&stmt.data, &*order)
+            {
+                if !is_bare_import(import) {
+                    return;
+                }
+                *order = MockHoistOrder::InPlace;
+            }
+        }
     }
 
     /// Aliases a lowered import's names to its namespace, so `a` prints as `ns.a`.
@@ -323,8 +358,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     #[optimize(size)]
     pub(crate) fn lower_import_to_dynamic(&mut self, import: &S::Import, loc: js_ast::Loc) -> Stmt {
         let record = &self.import_records.items()[import.import_record_index as usize];
-        let (path, path_loc) = (record.path.text, record.range.loc);
-        let path = self.new_expr(E::String::init(path), path_loc);
+        let (specifier, path_loc) = (record.path.text, record.range.loc);
+        let path = self.new_expr(E::String::init(specifier), path_loc);
         let namespace = self.new_expr(
             E::Import {
                 expr: path,
@@ -334,7 +369,15 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             },
             loc,
         );
-        let value = self.new_expr(E::Await { value: namespace }, loc);
+        let mut value = self.new_expr(E::Await { value: namespace }, loc);
+        if self.options.features.test_role == TestRunRole::Import {
+            // For "bun:fs", the import record is changed to "fs" after parsing, and this argument isn't.
+            let path = match Alias::bun_prefixed_builtin(specifier) {
+                Some(builtin) => self.new_expr(E::String::init(builtin), path_loc),
+                None => path,
+            };
+            value = self.import_without_waiting_or(path, value, loc);
+        }
 
         if self.top_level_await_keyword.is_empty() {
             self.top_level_await_keyword = js_ast::Range {
@@ -343,10 +386,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             };
         }
 
-        if import.default_name.is_none()
-            && import.items.is_empty()
-            && import.star_name_loc.is_empty()
-        {
+        if is_bare_import(import) {
             return self.s(
                 S::SExpr {
                     value,
@@ -369,6 +409,37 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     value: Some(value),
                 }),
                 ..Default::default()
+            },
+            loc,
+        )
+    }
+
+    /// `import.meta.importWithoutWaiting("./a") ?? await import("./a")`. What imports this file runs after it only if it
+    /// doesn't wait, and a module that is waiting can't be imported back or `require()`d.
+    fn import_without_waiting_or(&mut self, path: Expr, awaited: Expr, loc: js_ast::Loc) -> Expr {
+        let import_meta = self.new_expr(E::ImportMeta {}, loc);
+        let target = self.new_expr(
+            E::Dot {
+                name: b"importWithoutWaiting".into(),
+                name_loc: loc,
+                target: import_meta,
+                ..Default::default()
+            },
+            loc,
+        );
+        let left = self.new_expr(
+            E::Call {
+                target,
+                args: js_ast::ExprNodeList::init_one(path),
+                ..Default::default()
+            },
+            loc,
+        );
+        self.new_expr(
+            E::Binary {
+                op: js_ast::OpCode::BinNullishCoalescing,
+                left,
+                right: awaited,
             },
             loc,
         )

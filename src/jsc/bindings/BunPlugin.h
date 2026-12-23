@@ -180,6 +180,33 @@ public:
         WTF::HashMap<String, unsigned> filesWithEarlierOriginal = {};
         // Files that a preload ran and a test mocked over the mock of the preload's hook, with the last test file that did.
         WTF::HashMap<String, unsigned> filesMockedOverHook = {};
+        // Modules whose running body has called import.meta.importWithoutWaiting().
+        WTF::HashSet<String> modulesImportingWithoutWaiting = {};
+        // Such an import is loading what it imports, so a mock whose factory has to be awaited is left pending instead of throwing.
+        bool isImportingWithoutWaiting = false;
+        // The root of such a load, if its fetch is pending, for example on an onLoad() callback.
+        String keyOfFetchLeftPending;
+        JSC::Strong<JSC::JSObject> fetchLeftPending;
+        void clearFetchLeftPending()
+        {
+            keyOfFetchLeftPending = {};
+            fetchLeftPending.clear();
+        }
+        // Null if the pending fetch is another module's. No fetch is pending afterwards.
+        JSC::JSObject* takeFetchLeftPending(const String& key)
+        {
+            auto* fetch = keyOfFetchLeftPending == key ? fetchLeftPending.get() : nullptr;
+            clearFetchLeftPending();
+            return fetch;
+        }
+        // What import.meta.importWithoutWaiting() returned undefined for. The import() that follows goes on with it, so that no plugin is called twice.
+        struct ImportLeftPending {
+            String specifier;
+            String referrer;
+            String key;
+            JSC::Strong<JSC::JSObject> fetch;
+        };
+        std::optional<ImportLeftPending> importLeftPending = {};
         // Whether vi.resetModules() or jest.resetModules() has been called.
         bool wereModulesReset { false };
         // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.
@@ -275,6 +302,9 @@ public:
             waitingModuleMocks.clear();
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
+            modulesImportingWithoutWaiting.clear();
+            clearFetchLeftPending();
+            importLeftPending.reset();
             loadRoots.clear();
             loadRootsDuringFactories.clear();
             loadRootFetches.clear();

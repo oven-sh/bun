@@ -12,6 +12,7 @@ use bun_paths::Path;
 use bun_paths::fs::Path as FsPath;
 use bun_ptr::CellExt as _;
 use bun_sys as sys;
+use lol_html::errors::RewritingError;
 
 /// The single `lol_html::OutputSink` type every Bun `HtmlRewriter` is built
 /// with (here and in `HTMLRewriter`), so lol_html's rewriter/tokenizer
@@ -166,12 +167,9 @@ impl<'a> HTMLScanner<'a> {
         let _ = bytes; // bytes are not written in scan phase
     }
 
-    fn on_html_parse_error(&self, message: &[u8]) {
-        // Vec/Box allocations abort on OOM; just call. `IntoText for
-        // Vec<u8>` → `Cow::Owned`, so the Log owns and drops the copy.
-        let _ = self
-            .log
-            .add_error(Some(self.source), Loc::EMPTY, message.to_vec());
+    fn on_html_parse_error(&self, err: &RewritingError) {
+        self.log
+            .add_error_fmt(Some(self.source), Loc::EMPTY, format_args!("{err}"));
     }
 
     fn on_tag(
@@ -220,7 +218,7 @@ pub(crate) trait HTMLProcessorHandler {
         kind: ImportKind,
     );
     fn on_write_html(&self, bytes: &[u8]);
-    fn on_html_parse_error(&self, message: &[u8]);
+    fn on_html_parse_error(&self, err: &RewritingError);
 
     // Only required when VISIT_DOCUMENT_TAGS == true; `run` only calls
     // these when visiting document tags, so the defaults are never
@@ -249,8 +247,8 @@ impl<'a> HTMLProcessorHandler for HTMLScanner<'a> {
     fn on_write_html(&self, bytes: &[u8]) {
         HTMLScanner::on_write_html(self, bytes)
     }
-    fn on_html_parse_error(&self, message: &[u8]) {
-        HTMLScanner::on_html_parse_error(self, message)
+    fn on_html_parse_error(&self, err: &RewritingError) {
+        HTMLScanner::on_html_parse_error(self, err)
     }
 }
 
@@ -337,6 +335,11 @@ const TAG_HANDLERS: [TagHandler; 16] = [
 
 const SELECTOR_CAP: usize = TAG_HANDLERS.len() + 3;
 
+/// A handler ended the rewrite.
+#[derive(Debug, thiserror::Error)]
+#[error("The rewriter has been stopped.")]
+pub struct RewriterStopped;
+
 #[inline]
 fn lol_err<E>(_: E) -> Error {
     crate::Error::Fail
@@ -404,9 +407,7 @@ impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
                             _ => this.on_html_tag(element),
                         };
                         if stop {
-                            // The exact text lol-html's C API attached to a
-                            // LOL_HTML_STOP directive (c-api/rewriter_builder.rs).
-                            Err("The rewriter has been stopped.".into())
+                            Err(RewriterStopped.into())
                         } else {
                             Ok(())
                         }
@@ -436,14 +437,14 @@ impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
             }
         }));
 
-        let res: Result<(), lol_html::errors::RewritingError> = (|| {
+        let res: Result<(), RewritingError> = (|| {
             let mut rewriter = lol_html::HtmlRewriter::new(settings, output_sink);
             rewriter.write(input)?;
             rewriter.end()
         })();
 
         if let Err(err) = &res {
-            this.on_html_parse_error(err.to_string().as_bytes());
+            this.on_html_parse_error(err);
         }
         res.map_err(lol_err)
     }

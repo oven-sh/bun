@@ -10,7 +10,7 @@ use bun_jsc::{
     JSPromise, JSValue, JsCell, JsRef, JsResult, SystemError, bun_string_jsc,
 };
 
-use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
+use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink, RewriterStopped};
 use bun_collections::ByteVecExt;
 use bun_collections::smallvec::SmallVec;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
@@ -1659,13 +1659,9 @@ impl Drop for LentUnit {
 }
 
 /// The message reaches JS when no error was recorded.
-#[derive(Debug, thiserror::Error)]
-#[error("The rewriter has been stopped.")]
-struct Stopped;
-
 #[cold]
 fn stopped() -> lol_html::HandlerResult {
-    Err(Stopped.into())
+    Err(RewriterStopped.into())
 }
 
 impl RewriterPipe {

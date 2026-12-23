@@ -367,7 +367,7 @@ mod shim {
             .is_some_and(|s| matches!(s.data, crate::webcore::blob::store::Data::File(_)))
     }
 }
-use crate::server::DevErrorPage;
+use crate::server::{DevErrorPage, dev_error_page};
 
 bun_core::declare_scope!(RequestContext, visible);
 bun_core::declare_scope!(ReadableStream, visible);
@@ -996,7 +996,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         &self,
         log: &bun_ast::Log,
         exceptions: &[jsc::exception_list::JsException],
-        message: &[u8],
     ) {
         Output::flush();
 
@@ -1015,7 +1014,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         let bb = log.msgs.with_taken(|msgs| {
             DevErrorPage {
-                message,
+                failure: dev_error_page::Failure::Request {
+                    method: self.method,
+                    pathname: &self.ensure_pathname(),
+                },
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 exceptions,
                 msgs,
@@ -2653,7 +2655,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             .run_error_handler(err, Some(&mut exception_list));
 
         let bb = DevErrorPage {
-            message: b"Stream error during server-side rendering",
+            failure: dev_error_page::Failure::BodyStream,
             cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
             exceptions: &exception_list,
             msgs: &[],
@@ -3244,8 +3246,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 self.method,
                 self.ensure_pathname()
             );
-            let msg = format!("{:?} - {} failed", self.method, self.ensure_pathname());
-            self.render_default_error(log, &exception_list, msg.as_bytes());
+            self.render_default_error(log, &exception_list);
             log.reset();
             return;
         }

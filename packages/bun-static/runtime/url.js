@@ -149,8 +149,10 @@ function newPairs() {
   return [];
 }
 const pairsOf = query => query.$$pairs ?? badReceiver();
+const hasTooManyPairs = count => false;
 function pushPair(pairs, name, text) {
   "use shared";
+  if (hasTooManyPairs(pairs.length)) throwTooLong();
   $push(pairs, { name, text });
 }
 function addPair(query, name, text) {
@@ -158,6 +160,29 @@ function addPair(query, name, text) {
   const pairs = pairsOf(query);
   if ((pairs.length & 255) === 255 && !canGrowTo(16 * pairs.length)) throwTooLong();
   pushPair(pairs, name, text);
+  query.$$isChanged = true;
+}
+function addRecord(query, record) {
+  for (const key of __open ? ownKeys(record) : namesOf(record, false))
+    // The conversion of an earlier value may have changed that.
+    if (!__open || isListedKey(record, key)) {
+      const [name, text] = [wellFormed(key), wellFormed(ownValue(record, key))];
+      // Keys that only differ in lone surrogates become the same name.
+      name.includes("\ufffd") ? setPair(query, name, text) : addPair(query, name, text);
+    }
+}
+const isListedKey = (o, key) => true;
+function setPair(query, name, text) {
+  "use shared";
+  const pairs = pairsOf(query);
+  let [count, isFound] = [0, false];
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = $at(pairs, i);
+    if (pair.name !== name || !isFound) $swap(pairs, count++, i);
+    if (pair.name === name) [pair.text, isFound] = [text, true];
+  }
+  if (!isFound) return addPair(query, name, text);
+  $truncate(pairs, count);
   query.$$isChanged = true;
 }
 function sequenceOnly(x) {
@@ -239,12 +264,7 @@ provideClass(
     this.$$isChanged = false;
     this.$$pairs = newPairs();
     if (!$is(source, "object")) parseQuery(pairsOf(this), wellFormed(source));
-    else if (source[Symbol.iterator] == null)
-      for (const key of namesOf(source, false)) {
-        const value = ownValue(source, key);
-        // The conversion of an earlier value may have deleted it.
-        if (!__open || value !== undefined || hasOwn(source, key)) addPair(this, wellFormed(key), wellFormed(value));
-      }
+    else if (source[Symbol.iterator] == null) addRecord(this, source);
     else
       for (const entry of source) {
         const pair = arrayFrom($is(entry, "array") ? entry : sequenceOnly(entry), wellFormed);
@@ -273,11 +293,7 @@ provideClass(
       return pairsOf(this).some(pairTest(key, value));
     },
     set(key, value) {
-      const [name, text] = [wellFormed(key), wellFormed(value)];
-      const at = pairsOf(this).findIndex(pair => pair.name === name);
-      if (at < 0) return addPair(this, name, text);
-      pairsOf(this)[at].text = text;
-      keepPairs(this, (pair, i) => i === at || pair.name !== name);
+      setPair(this, wellFormed(key), wellFormed(value));
     },
     sort() {
       pairsOf(this).sort((a, b) => (a.name < b.name ? -1 : 0));

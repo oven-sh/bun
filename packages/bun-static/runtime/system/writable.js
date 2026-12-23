@@ -4,7 +4,7 @@
 const {
   nothing,
   constructInEngine,
-  callInEngine,
+  callInEngine, withOwnProperties,
   readInEngine,
   asInterface,
   asBareInterface,
@@ -307,7 +307,7 @@ function pipe(source, destination, options, throwsAtOnce) {
 function makeRealStream() {
   const sink = $writableStateOf(this);
   const mirror = (sink.mirror = new (require("./mirrors").SinkMirror)(sink));
-  return (mirror.takeQueue(), mirror.real);
+  return (mirror.takeQueue(), withOwnProperties(mirror.real, this));
 }
 class WritableStream {
   #sink;
@@ -590,7 +590,6 @@ function converter(convert, finish) {
     { limit: 1 },
   );
 }
-const { decode } = TextDecoder.prototype;
 const STREAMING = { __proto__: null, stream: true };
 function bytesOnly(chunk) {
   if (ArrayBuffer.isView(chunk) || require("node:util/types").isAnyArrayBuffer(chunk)) return chunk;
@@ -602,8 +601,8 @@ class TextDecoderStream {
   constructor(label = undefined, options) {
     const decoder = (this.#decoder = new TextDecoder(label, options));
     this.#transformer = converter(
-      chunk => decode.call(decoder, bytesOnly(chunk), STREAMING),
-      () => decode.call(decoder),
+      chunk => $prelude.decode(decoder, bytesOnly(chunk), STREAMING),
+      () => $prelude.decode(decoder),
     );
   }
   static {

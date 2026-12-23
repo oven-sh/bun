@@ -4,7 +4,7 @@
 
 // prettier-ignore
 const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
-  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth } = require("./interfaces");
+  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth, withFirstMembers, withOwnProperties } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
 /** The same, if nothing needs the result. */
@@ -382,7 +382,7 @@ const refusal = what => Promise.reject(invalidState(what));
 class EngineSource extends Source {
   #reader;
   constructor(stream) {
-    const reader = callInEngine("ReadableStream", "getReader", stream, []);
+    const reader = withFirstMembers(callInEngine("ReadableStream", "getReader", stream, []));
     super(undefined, async reason => reader.cancel(reason), 0);
     this.#reader = reader;
   }
@@ -470,7 +470,7 @@ function makeRealStream() {
   const real = moved || (source.mirror = new (require("./mirrors").SourceMirror)(source)).real;
   source.hasMoved = !!moved;
   if (source.facts) amended(real, source.facts);
-  return (source.mirror?.takeQueue(), real);
+  return (withOwnProperties(real, this), source.mirror?.takeQueue(), real);
 }
 let mirrorOf;
 

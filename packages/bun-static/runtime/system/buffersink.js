@@ -35,10 +35,11 @@ class Slots extends Given {
 function makeRealSink() {
   const { buffer, asBytes, isStream, isDone, isClosed } = stateOf(this);
   const real = constructInEngine(ArrayBufferSink, ArrayBufferSink, [], "Bun.ArrayBufferSink");
-  real.start({ asUint8Array: asBytes, stream: isStream });
-  if (isDone) real.end();
-  real.write(buffer.take());
-  if (isClosed) real.close();
+  const call = (key, ...args) => callInEngine("Bun.ArrayBufferSink", key, real, args);
+  call("start", { asUint8Array: asBytes, stream: isStream });
+  if (isDone) call("end");
+  call("write", buffer.take());
+  if (isClosed) call("close");
   return (setState(this, undefined), real);
 }
 // It can be called without "new".

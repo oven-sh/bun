@@ -195,6 +195,7 @@ class Body {
       : kind === FAILED
         ? endedSource(this.content, true)
         : sourceOfPart(this.#takePart());
+    if (kind === BYTES && source.feed) source.feed.ownsBytes = true;
     this.#become(STREAM);
     [this.#source, this.#mime, this.#facts] = [source, mime, source.facts];
     return source;
@@ -245,10 +246,10 @@ class Body {
     const [source, facts] = [this.#source, this.#facts];
     this.#hasConsumer = true;
     if (this.#inflow) return this.#gather(how, mime);
-    if (this.isForeign)
-      return newInEngine("Response", this.#stream, { headers: mime?.header ? [["content-type", mime.header]] : [] })[
-        how
-      ]();
+    if (this.isForeign) {
+      const headers = mime?.header ? [["content-type", mime.header]] : [];
+      return callInEngine("Response", how, newInEngine("Response", this.#stream, { __proto__: null, headers }), []);
+    }
     const { consume, converted } = require("./consumers");
     const promise = mayBeNull
       ? converted(consume(source, "text"), text => (text ? jsonOf(text) : null))
@@ -283,7 +284,8 @@ class Body {
   }
   clone() {
     this.showFailure();
-    if (this.kind === STREAM && !this.#source?.feed?.readsOnce?.()) this.lift();
+    const feed = this.#source?.feed;
+    if (this.kind === STREAM && !feed?.readsOnce?.() && !feed?.isOfDirectory?.()) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;
     if (kind === USED) return new Body(EMPTY);

@@ -97,6 +97,8 @@ const [FIRST_CHUNK, USUAL_CHUNK, LARGEST_CHUNK] = [2 ** 14, 2 ** 18, 2 ** 21];
 class MemoryFeed {
   #part;
   #chunkSize;
+  /** Nothing else has them. */
+  ownsBytes = false;
   constructor(part, chunkSize) {
     this.#part = new Part(part.bytes);
     if (part.typeWasSet && part.type) this.#part.typed(part.mime);
@@ -121,7 +123,7 @@ class MemoryFeed {
     return this.#part;
   }
   lift() {
-    return this.#part;
+    return this.ownsBytes ? this.#part.bytes : this.#part;
   }
   read(how) {
     return this.#part.read(how);

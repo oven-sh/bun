@@ -219,6 +219,8 @@ function loadArrivals() {
 }
 SYSTEM.canCross = o => $hasOwn(o, "$$makeReal");
 const otherDecoder = (label, options) => engine("construct", TextDecoder, TextDecoder, label, options);
+const { decode: firstDecode } = HOST["TextDecoder.prototype"];
+SYSTEM.decode = (decoder, input, options) => $call(firstDecode, decoder, input, options);
 // For "crossesAs" of a target and of an event. Both take the library's prototype, which the engine has its own version of.
 SYSTEM.moveListeners = (target, real, prototype) => moveListeners(target, real, prototype);
 SYSTEM.realEvent = (event, C, members, prototype) => {

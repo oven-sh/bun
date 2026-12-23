@@ -1,6 +1,6 @@
 // Bun.Image for bytes in memory, over Bun's own pipeline. A path, a Blob or an unusual option moves the image to the engine.
 
-const { IN_ENGINE, asInterface, constructInEngine } = require("./interfaces");
+const { IN_ENGINE, asInterface, callInEngine, constructInEngine } = require("./interfaces");
 
 const isFlag = x => typeof x === "boolean";
 const isNumber = Number.isFinite;
@@ -61,7 +61,7 @@ class Image {
   }
   #makeReal() {
     const real = constructInEngine(Image, Image, this.#source, "Bun.Image");
-    for (const [name, ...args] of this.#calls) real[name](...args);
+    for (const [name, ...args] of this.#calls) callInEngine("Bun.Image", name, real, args);
     return real;
   }
   #add(call, first, given, tests) {

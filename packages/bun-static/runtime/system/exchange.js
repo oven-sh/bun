@@ -136,6 +136,12 @@ class Deflation {
   }
 }
 
+function inBackground(f, time) {
+  const context = $sys.context();
+  $sys.setContext(undefined);
+  const timer = setTimeout(f, Math.ceil(time)).unref();
+  return ($sys.setContext(context), timer);
+}
 /** A connection, and the handlers of its events. */
 class Link {
   user;
@@ -143,6 +149,8 @@ class Link {
   /** What arrives while a body waits for its reader. */
   missed;
   dozer;
+  /** How many sweeps there have been since the body was last read. */
+  sweeps = 0;
   /** When its request or its rest ends, and when the timer looks at that. Most requests leave the timer as it is. */
   #until = Infinity;
   #alarm = Infinity;
@@ -167,10 +175,8 @@ class Link {
   allow(time) {
     this.#until = time ? $prelude.clock(1) + time : Infinity;
     if (this.#until >= this.#alarm) return;
-    const context = $sys.context();
-    ($sys.setContext(undefined), clearTimeout(this.#timer));
-    [this.#timer, this.#alarm] = [setTimeout(() => this.#checkTime(), Math.ceil(time)).unref(), this.#until];
-    $sys.setContext(context);
+    clearTimeout(this.#timer);
+    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), time), this.#until];
   }
   #checkTime() {
     const left = this.#until - $prelude.clock(1);
@@ -179,7 +185,7 @@ class Link {
     else this.user ? this.user.expire() : this.close();
   }
   rest(pool, lifetime) {
-    [this.user, this.pool] = [undefined, pool];
+    [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
     this.socket.hold(false);
     this.allow(lifetime);
     if (pool.idle.push(this) <= pool.size) return;
@@ -267,6 +273,16 @@ class Trace {
 const links = new Set();
 // The collection may find that nothing wants a body which is still coming.
 $prelude.hooks.loosen = () => links.forEach(link => link.user?.doze());
+const SWEEP_TIME = 5000;
+let sweeper;
+/** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
+function sweep() {
+  const neglected = [...links].filter(link => link.missed || link.user?.isNeglected);
+  const start = $prelude.clock(1);
+  if (neglected.map(link => ++link.sweeps).some(n => n > 1 && !(n & (n - 1)))) $prelude.collect();
+  const time = Math.max(SWEEP_TIME, 200 * ($prelude.clock(1) - start));
+  sweeper = neglected.length ? inBackground(sweep, time) : undefined;
+}
 
 /** Those that have no response yet, and those that wait for their turn. */
 let waiting = 0;
@@ -316,7 +332,7 @@ class Exchange {
   received = 0;
   source;
   decoder;
-  /** What was decoded before there was a reader. The decoder has more. */
+  /** What was decoded before there was a reader. */
   firstPiece;
   failure;
   /** What has the content, if that is for "leaveRoom". */
@@ -335,6 +351,7 @@ class Exchange {
   trace;
   isSent;
   isReused;
+  isPaused;
   isCutShort;
   hasBody;
   hasTurn;
@@ -518,7 +535,12 @@ class Exchange {
   }
   startUpload() {
     const { load, link } = this;
-    const end = hasRoom => ((this.upload = undefined), this.source && load.close(), hasRoom && this.drain());
+    const end = hasRoom => {
+      this.upload = undefined;
+      if (this.source) load.close();
+      if (hasRoom) this.drain();
+      if (this.link && this.isPaused) this.pause();
+    };
     (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
   }
   drain() {
@@ -545,7 +567,18 @@ class Exchange {
     if (this.source) this.deliver();
     // The body could not be decoded.
     if (this.failure && link.pool) link.close();
-    if (this.link?.user && this.unreadSize > MAX_UNREAD) (this.letGo(), link.socket.pause());
+    if (this.upload && this.coding && this.unreadSize && !this.decoder) this.decodeFirstPiece();
+    if (this.link?.user && (this.unreadSize > MAX_UNREAD || (this.upload && this.decoder?.hasMore))) this.pause();
+  }
+  /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
+  pause() {
+    const { link } = this;
+    ((this.isPaused = true), link.socket.pause(), link.allow(0));
+    if (!this.upload) (this.letGo(), link.socket.hold(false));
+  }
+  resume() {
+    const { socket } = this.link;
+    ((this.isPaused = false), socket.hold(true), socket.resume(), this.watchTime());
   }
   /** Only the stream has this now, and the connection is closed if that goes. */
   letGo(needsTrace = this.plan.signal) {
@@ -557,20 +590,26 @@ class Exchange {
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
-    (link.socket.hold(false), link.allow(0));
+    link.allow(0);
   }
-  /** Lets go until more arrives, or a reader. */
+  /** Whether nothing waits for the body. */
+  get isNeglected() {
+    const { source } = this;
+    if (!source || !this.isSent || source.ending.isWatched) return false;
+    return !source.lock || (!source.lock.requests.length && !source.lock.closed.isWatched);
+  }
+  /** Lets go until more arrives, or something waits for that. */
   doze() {
     const { link, source } = this;
-    if (source && this.isSent && !source.lock && !source.ending.isWatched)
-      (this.letGo(true), (link.dozer = this.trace.reference));
+    if (!this.isNeglected) return;
+    (this.letGo(true), (link.dozer = this.trace.reference));
+    if (!source.lock) link.socket.hold(false);
   }
   wake() {
     const { link } = this;
     const { missed, dozer } = link;
     [link.user, link.missed, this.token.release] = [this];
-    dozer ? (link.dozer = undefined) : (link.socket.hold(true), link.socket.resume());
-    this.watchTime();
+    dozer ? ((link.dozer = undefined), this.watchTime()) : this.resume();
     for (const event of missed) link.missed ? link.missed.push(event) : this.hear(...event);
   }
   readHead(bytes, at) {
@@ -676,7 +715,10 @@ class Exchange {
     this.source.feed = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
-    this.source.onWaitForEnd = () => this.link?.user === this && this.link.socket.hold(true);
+    this.source.onWaitForEnd = () => {
+      if (this.link?.dozer) this.wake();
+      if (this.link?.user === this) this.link.socket.hold(true);
+    };
     const hasBody = !isEmpty && !isHead && status !== 205;
     this.result = this.result.resolve(
       receivedResponse(
@@ -780,19 +822,27 @@ class Exchange {
     return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
   }
   /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
-  decodeAhead() {
-    if (this.decoder || this.isCutShort) return false;
-    let bytes = joinOwned(this.unread.splice(0));
+  decodeFirstPiece() {
+    const bytes = joinOwned(this.unread.splice(0));
     this.unreadSize = 0;
     try {
-      bytes = this.decode(bytes);
-      this.decoder.checkRest();
+      this.firstPiece = this.decode(bytes);
+      if (this.stage === DONE) this.decoder.checkRest();
     } catch {
-      return (this.fail(this.decodingError()), false);
+      this.firstPiece = undefined;
+      this.fail(this.decodingError());
     }
-    if (this.decoder.hasMore) return ((this.firstPiece = bytes), false);
-    if (bytes.length) this.unread.push(bytes);
+  }
+  decodeAhead() {
+    if (this.decoder || this.isCutShort) return false;
+    this.decodeFirstPiece();
+    if (this.failure || this.decoder.hasMore) return false;
+    if (this.firstPiece.length) this.unread.push(this.firstPiece);
+    this.firstPiece = undefined;
     return (this.decoder.close(), true);
+  }
+  get hasDecoded() {
+    return !!(this.firstPiece || this.decoder?.hasMore);
   }
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
@@ -801,9 +851,9 @@ class Exchange {
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();
     try {
-      while (source.lock?.requests.length && (this.unreadSize || this.decoder?.hasMore)) {
+      while (source.lock?.requests.length && (this.unreadSize || this.hasDecoded)) {
         let bytes;
-        if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
+        if (!this.hasDecoded) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
         if (this.coding) [bytes, this.firstPiece] = [this.firstPiece ?? this.decode(bytes)];
         if (bytes.length) source.enqueue(bytes);
       }
@@ -811,8 +861,10 @@ class Exchange {
     } catch {
       return this.fail(this.decodingError(), true);
     }
+    if (link) sweeper ??= inBackground(sweep, SWEEP_TIME);
+    if (link && isAsked) link.sweeps = 0;
     if (link?.user === this) link.socket.hold(!!source.lock || !!this.upload);
-    if (this.unreadSize || this.decoder?.hasMore || !source.accepts()) return;
+    if (this.unreadSize || this.hasDecoded || !source.accepts()) return;
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
       if (this.isCutShort && this.decoder?.isFinished === false) return this.fail(this.error("ECONNRESET"), true);
@@ -820,6 +872,7 @@ class Exchange {
       return (this.decoder?.close(), source.close());
     }
     if (link?.missed) this.wake();
+    else if (this.link && this.isPaused) this.resume();
   }
   endSoon() {
     react(SETTLED, () => this.deliver());
@@ -829,7 +882,7 @@ class Exchange {
     return this.plan.keepsAlive && !(this.plan.hasOwnCheck && this.plan.url.protocol === "https:");
   }
   watchTime() {
-    if (this.link?.user === this) this.link.allow(this.plan.timeout);
+    if (this.link?.user === this && !this.isPaused) this.link.allow(this.plan.timeout);
   }
   expire() {
     $sys.setContext(this.context);

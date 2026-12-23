@@ -124,7 +124,7 @@ function sendObject(o) {
   else if (prototype === Object.prototype) $c_host_text("usual object");
   else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
   else if ($hasOwn(o, "$$detached") && o.$$detached) sendCopy("detached");
-  else if ($hasOwn(o, "$$bytes")) ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
+  else if ($hasOwn(o, "$$bytes")) sendBuffer(o, id);
   else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
   else if ($hasOwn(o, "$$time")) sendCopy("date", o.$$time);
@@ -291,6 +291,13 @@ function contentsOf(o) {
   else $call(Set.prototype.forEach, o, value => void $push(items, value));
   return items;
 }
+function sendBuffer(o, id) {
+  "use reserve";
+  const isPinned = staysAttached(o);
+  if (isPinned) ($c_host_text("pinned"), $c_host_number(Tag.STATIC), $c_host_number(id));
+  ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
+  if (isPinned) $c_host_number(Tag.END);
+}
 function sendView(view, name) {
   "use reserve";
   // It cannot have a buffer, and nothing may throw in the middle of a message.
@@ -329,6 +336,7 @@ function sendableOrAsItIs(x) {
 /** The real one would bring its prototype of the main realm, where the program has taken that away. */
 function realUnlessBare(o) {
   "use shared";
+  if ($hasOwn(o, "$$whenSent")) o.$$whenSent();
   return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? (realOf(o) ?? o) : o;
 }
 /** A script may have put another bare object in between. */
@@ -413,8 +421,6 @@ function serveObject(request, o, values) {
       return kindOf(o);
     case Op.CONTENTS:
       return contentsOf(o);
-    case Op.STAYS:
-      return staysAttached(o);
     case Op.DETACH:
       return detach(o, __mentions.wasm && !!o.$$latestOfMemory);
     case Op.SOURCE:

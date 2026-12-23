@@ -87,11 +87,6 @@ export const KNOWN: Known[] = [
     "Bun.serve also closes for Proxy-Connection",
     d => d.ours === "END" && /^>bun.*Proxy-Connection: close/.test(d.before.replaceAll('" "', "")),
   ),
-  ends(
-    "litter",
-    "a dropped reader keeps its connection until that is idle or has much unread",
-    d => d.ours.startsWith("kept endless") && d.before.includes("lock"),
-  ),
   ends("litter", "a signal that lasts keeps a stalled pipe, which would hear of the abort", d =>
     d.before.startsWith(">largeSignal pipe"),
   ),

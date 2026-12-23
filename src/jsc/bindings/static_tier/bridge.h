@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -794,6 +794,11 @@ INLINE void start_message(void) {
 // Taking turns
 
 INLINE Bridge::Member& member_for(JSObject* o, Key key) { return BRIDGE.members[key_hash(o->structureID().bits() + key) >> 16]; }
+// See "replacements" in engine.js.
+INLINE JSObject* replacements_of(JSValue method) {
+  auto* all = uncheckedDowncast<JSC::JSWeakMap>(PART(Replacements));
+  return UNLIKELY(all->size()) && method.isObject() ? all->get(method.getObject()).getObject() : nullptr;
+}
 static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
   auto& vm = BRIDGE.realm->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
@@ -813,7 +818,14 @@ static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
     member.structure.set(vm, o->structure()), member.key = key, member.offset = slot.cachedOffset();
     holder == o ? member.above.clear() : member.above.set(vm, holder->structure());
   }
-  RELEASE_AND_RETURN(scope, slot.getValue(BRIDGE.realm, name));
+  JSValue found = slot.getValue(BRIDGE.realm, name);
+  RETURN_IF_EXCEPTION(scope, {});
+  JSObject* replacements = replacements_of(found);
+  if (LIKELY(!replacements) || slot.slotBase() == o) return found;
+  JSC::PropertySlot other(o, JSC::PropertySlot::InternalMethodType::Get);
+  is_found = replacements->getPropertySlot(BRIDGE.realm, name, other);
+  RETURN_IF_EXCEPTION(scope, {});
+  RELEASE_AND_RETURN(scope, is_found ? other.getValue(BRIDGE.realm, name) : found);
 }
 // One of the two functions given to "then" has to run. So if the value cannot cross, the second gets the error.
 constexpr auto REACTION = JSC::JSFunctionWithFields::Field::ExecutorResolve, FALLBACK = JSC::JSFunctionWithFields::Field::ExecutorReject;
@@ -1424,6 +1436,7 @@ static V host_get_member(P handle, Key key) {
   if (member->above && (o = JSC::asObject(o->getPrototypeDirect()))->structure() != member->above.get()) return HOLE;
   JSValue x = o->getDirect(member->offset);
   if (!x || !x.isObject()) return x ? host_primitive(x) : HOLE;
+  if (replacements_of(x)) return HOLE;
   if (member->method.get() == x.getObject()) return member->handle;
   if (!member->above || !x.isCallable()) return HOLE;
   JSC::Strong<JSObject> method(BRIDGE.realm->vm(), x.getObject());

@@ -1,7 +1,7 @@
 // The engine's streams for static ones. The engine has the locks and the queues, so that its native readers and writers
 // get each chunk when they would without this tier. The sources, the sinks and the timing of their steps stay here.
 
-const { OURS, nothing, constructInEngine, callInEngine } = require("./interfaces");
+const { OURS, nothing, constructInEngine, callInEngine, withFirstMembers } = require("./interfaces");
 const { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, quietly, Lock } = require("./readable");
 
 /** As StaticStreamFlag in WebStreamsExports.cpp. */
@@ -36,7 +36,7 @@ class SourceMirror {
       __proto__: null,
       type: source.isOfBytes ? "bytes" : undefined,
       autoAllocateChunkSize: source.chunkSize,
-      start: controller => ((this.controller = controller), NEVER),
+      start: controller => ((this.controller = withFirstMembers(controller)), NEVER),
       pull: () => void (this.#isOfFeed ? this.#read() : (this.takeQueue(), source.pull())),
       cancel: reason => source.cancel(reason),
     };
@@ -128,7 +128,7 @@ class SinkMirror {
   #controller;
   #writer;
   #sizes = [];
-  /** A promise for each write that was in the queue already. */
+  /** A promise for each write that was in the queue already, and for the close. */
   #earlier = [];
   #started = new Deferred();
   #isAborting = false;
@@ -138,15 +138,15 @@ class SinkMirror {
     this.#sink = sink;
     const steps = {
       __proto__: null,
-      start: controller => ((this.#controller = controller), this.#started.promise),
+      start: controller => ((this.#controller = withFirstMembers(controller)), this.#started.promise),
       write: chunk => this.#earlier.shift() ?? sink.write(chunk),
-      close: () => (sink.closing || sink.hasEnded() ? sink.ending.promise : sink.close()),
+      close: () => this.#earlier.shift() ?? (sink.hasEnded() ? sink.ending.promise : sink.close()),
       abort: () => (this.catchUp(), this.#aborted),
     };
     const strategy = strategyFor(sink.limit, sink.size, this.#sizes);
     this.real = constructInEngine(WritableStream, WritableStream, [steps, strategy]);
     if (sink.hasStarted) $prelude.engine("startWritable", this.real);
-    this.#writer = callInEngine("WritableStream", "getWriter", this.real, []);
+    this.#writer = withFirstMembers(callInEngine("WritableStream", "getWriter", this.real, []));
     const { signal } = this.#controller;
     signal.addEventListener("abort", () => {
       this.catchUp();
@@ -184,21 +184,24 @@ class SinkMirror {
     const sink = this.#sink;
     if (sink.pen || sink.hasMoved) return;
     [sink.hasMoved, sink.size] = [true];
-    const follow = request => {
+    const follow = (request, passesError) => {
       const written = new Deferred();
-      this.#earlier.push(written.promise);
+      (this.#earlier.push(written.promise), quietly(written.promise));
       return {
         resolve: () => (request.resolve(), written.resolve()),
-        reject: error => (request.reject(error), written.resolve()),
+        reject: error => (request.reject(error), passesError ? written.reject(error) : written.resolve()),
       };
     };
-    if (sink.current && sink.current !== sink.closing) sink.current = follow(sink.current);
-    sink.writes = sink.writes.map(follow);
+    if (sink.current && sink.current !== sink.closing) sink.current = follow(sink.current, false);
+    sink.writes = sink.writes.map(request => follow(request, false));
     for (let n = 0, { length } = this.#earlier; n < length; n++) {
       this.#sizes[0] = sink.queue.items[2 * n + 1] ?? 0;
       upon(this.#writer.write(), undefined, nothing);
     }
     this.#sizes.length = 0;
+    const { closing } = sink;
+    if (closing) sink.closing = follow(closing, true);
+    if (closing && sink.current === closing) sink.current = sink.closing;
     this.#showEnding();
     this.#writer = this.#writer.releaseLock();
   }

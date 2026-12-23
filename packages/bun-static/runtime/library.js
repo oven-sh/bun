@@ -111,7 +111,7 @@ function toIndex(given, what) {
   const n = +given;
   const index = indexOf(n);
   if (!(index >>> 29)) return index;
-  return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : $min(n, MAX_BUFFER) >>> 0;
+  return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : n < 2 ** 32 ? n >>> 0 : 2 ** 32 + (n & 7);
 }
 /** Whether a view of that length would be. */
 const isForEngine = (buffer, count) => __inParts && count > MAX_BYTES && buffer.$$bytes.length > MAX_BYTES;

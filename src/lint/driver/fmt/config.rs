@@ -1104,7 +1104,7 @@ enum Lookup {
 pub(crate) struct Configs<'c> {
     options: Cow<'c, Options>,
     environment: &'c Environment<'c>,
-    by_directory: Guarded<FxHashMap<Vec<u8>, Result<Arc<Scope>, Box<Fatal>>>>,
+    by_directory: Guarded<FxHashMap<Vec<u8>, Result<Arc<Scope>, Box<Error>>>>,
     /// `[[fmt.overrides]]`. Globs are relative to `bunfig_base_directory`.
     overrides: Vec<Override>,
     /// [`Options::bunfig_base_directory`]

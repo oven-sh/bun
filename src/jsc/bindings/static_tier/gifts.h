@@ -32,6 +32,8 @@ struct GiftWriter {
   JSValue root;
   GiftBudget budget {};
   u64 sent = 0;
+  // The engine walks its own objects much faster than the program's.
+  B may_come_back = false;
   WTF::Vector<Holder, 16> holders {};
   // What is left of the records among the holders, backwards.
   WTF::Vector<Member, 32> members {};
@@ -79,9 +81,10 @@ struct GiftWriter {
     for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
     return budget.take(room) && start_holder(Gift::List, o, count);
   }
+  B is_enough(void) const { return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS; }
   void add(JSValue x) {
     JSObject* o = x.getObject();
-    if (!o || UNLIKELY(sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS) || static_id(o).isNumber()) return put_value(x);
+    if (!o || UNLIKELY(is_enough()) || static_id(o).isNumber()) return put_value(x);
     if (start_record(o) || start_list(o)) return;
     if (x == root && o->structure() == BRIDGE.realm->promiseStructure()) {
       auto* promise = uncheckedDowncast<JSC::JSPromise>(o);
@@ -117,7 +120,8 @@ static void put_gift(JSValue x) {
   GiftWriter writer { x };
   if (JSValue next = writer.add_portion(x)) drop_rest_of_gift(), JSC::gcProtect(x), rest_of_gift = new RestOfGift { WTF::move(writer), next };
 }
-static void host_take_more(void) {
+static void host_take_more(u64 may_come_back) {
+  rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
     start_message();
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();

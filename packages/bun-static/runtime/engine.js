@@ -1135,10 +1135,19 @@ function bridge(roots, units, open) {
     return true;
   }
   const give = (f, result) =>
-    __givers.includes(f) && f === Bun.YAML.parse && !isTree(result) ? result : binding.give(result);
+    (
+      f === stepInForm
+        ? (formEntries = result.done ? 0 : formEntries + 1) > 2 ** 23
+        : __givers.includes(f) && f === Bun.YAML.parse && !isTree(result)
+    )
+      ? result
+      : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
-  if (__givers) addGivers(new FormData().keys(), "next");
+  const stepInForm = __givers && new FormData().keys().next;
+  if (__givers) addGivers({ stepInForm }, "stepInForm");
+  /** Since the last end of a form. A copy takes more of the program's heap than a handle. */
+  let formEntries = 0;
   /** A copy of their first argument does as well. See static_tier/messages.h. */
   const portMethods = open?.postsMessages ? MessagePort.prototype : undefined;
   const postToPort = portMethods?.postMessage;

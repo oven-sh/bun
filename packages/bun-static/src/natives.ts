@@ -251,7 +251,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_access_as: native("iiddi", DOUBLE),
   host_byte_count: native("i", T.int(-1, 2 ** 31 - 2)),
   host_take_bytes: native("t", VOID),
-  host_take_more: native("", VOID),
+  host_take_more: native("i", VOID),
   host_read_result: native("i", T.make(T.BOOL)),
   host_serializes: native("i", T.make(T.BOOL)),
   host_is_leaf: native("i", T.make(T.BOOL)),

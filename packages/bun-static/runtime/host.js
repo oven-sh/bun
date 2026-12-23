@@ -290,7 +290,7 @@ function receiveGift(kind) {
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
     return promise;
   }
-  if (kind === Gift.MORE) return ($c_host_take_more(), receive());
+  if (kind === Gift.MORE) return ($c_host_take_more(+!!__mentions.writesInEngine), receive());
   if (kind >= Gift.DEEP) {
     const holder = receiveHolder(takeInteger());
     ($push(giftHolders, holder), $push(missingMembers, takeInteger()));

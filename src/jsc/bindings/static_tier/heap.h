@@ -618,7 +618,7 @@ static void array_expect(u64 length) { expected_length = length; }
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
   if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
-  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE < 512 << 20) return false;
+  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE < 512 << 20 && !lacks_pages_for(16 * length)) return false;
   return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
 }
 // As is_far, for one that is sparse. A length that was meant as room shows by being used.

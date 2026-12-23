@@ -209,6 +209,7 @@ const SPELLINGS = {
     // Without looking ahead, this would take quadratic time on a long line of arrays.
     (text.has(".argv;") && text.has(/^(?=.*\.argv;).*\[\w*, \w+\b.*\] = \w+\.argv;/m)),
   gifts: takesGifts,
+  writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,

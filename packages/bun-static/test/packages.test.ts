@@ -302,7 +302,9 @@ agrees(
     console.log(list.toSpliced(4).join(), list.toSpliced(3, list.length - 5, 9).join(), list.toSpliced(3 - list.length).join());
     const other = Array(1e6 * process.argv.length); other[1999999] = 258.5;
     console.log(Buffer.from(other).indexOf(2));
-    if (import.meta.path.includes("$bunfs")) attempt(() => Buffer.from(list).length);`,
+    // To go through all of it takes minutes, as in Bun.
+    const last = Array(list.length); last[2] = { valueOf() { throw new RangeError(); } };
+    if (import.meta.path.includes("$bunfs")) attempt(() => Buffer.from(last).length);`,
   },
   [INFERRED, OPEN, PARTS],
 );

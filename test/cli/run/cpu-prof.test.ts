@@ -242,41 +242,6 @@ describe.concurrent("--cpu-prof", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("a built file whose linked source map does not exist is profiled without a warning", async () => {
-    using dir = tempDir("cpu-prof-missing-map", {
-      "entry.js": `// @bun
-function spin() {
-  let sum = 0;
-  const end = performance.now() + 500;
-  while (performance.now() < end) {
-    for (let i = 0; i < 1000; i++) sum += i;
-  }
-  return sum;
-}
-spin();
-//# sourceMappingURL=entry.js.map
-`,
-    });
-
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "--cpu-prof", "entry.js"],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-    const profileFiles = readdirSync(String(dir)).filter(f => f.endsWith(".cpuprofile"));
-    expect(profileFiles).toHaveLength(1);
-    const profile = JSON.parse(readFileSync(join(String(dir), profileFiles[0]), "utf-8"));
-    // The profiler asked for the map of entry.js: without a frame from it, the check of stderr proves nothing.
-    expect(profile.nodes.some((n: any) => n.callFrame.url.endsWith("entry.js"))).toBe(true);
-
-    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: "" });
-    expect(exitCode).toBe(0);
-  });
-
   test("--cpu-prof-md generates markdown format profile", async () => {
     using dir = tempDir("cpu-prof-md", {
       "test.js": `

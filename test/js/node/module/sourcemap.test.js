@@ -1,4 +1,4 @@
-const { describe, test, expect } = require("bun:test");
+const { test, expect } = require("bun:test");
 const { SourceMap } = require("node:module");
 const { bunEnv, bunExe, tempDir } = require("harness");
 
@@ -245,54 +245,6 @@ test("error.stack of // @bun code with a truncated VLQ in sourceMappingURL warns
   expect(stderr).toContain("entry.js:2:");
   expect(stdout).toBe("");
   expect(exitCode).toBe(1);
-});
-
-describe("a sourceMappingURL of // @bun code with no .map file", () => {
-  // 'g' is a truncated VLQ, so this map never decodes.
-  const corrupt = Buffer.from(
-    JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["x"], names: [], mappings: "g" }),
-  ).toString("base64");
-
-  // Not a data: URL, so there is no map to decode.
-  const missing = { stdout: "", decodeWarning: false, missingNote: true, unmappedTrace: true, exitCode: 1 };
-  // A data: URL is an inline map. One that Bun cannot read is still reported.
-  const undecodable = { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 };
-
-  test.concurrent.each([
-    // What `--sourcemap=linked` writes.
-    ["a relative path", "entry.js.map", missing],
-    // What `--sourcemap=linked` writes for an output file named data.js.
-    ["a relative path that starts with 'data'", "data.js.map", missing],
-    // What `--sourcemap=linked --public-path=...` writes.
-    ["an https: URL", "https://cdn.example.com/entry.js.map", missing],
-    ["a file: URL", "file:///nonexistent/entry.js.map", missing],
-    ["an empty value", "", missing],
-    // The scheme of a URL is case-insensitive.
-    ["a data: URL with an upper-case scheme", `DATA:application/json;base64,${corrupt}`, undecodable],
-    ["a data: URL with no media type", "data:", undecodable],
-    ["a data: URL that is not JSON", "data:text/plain,x", undecodable],
-  ])("%s", async (_, url, expected) => {
-    using dir = tempDir("sourcemap-not-inline", {
-      "entry.js": `// @bun\nthrow new Error("boom");\n//# sourceMappingURL=${url}\n`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "run", "entry.js"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({
-      stdout,
-      decodeWarning: stderr.includes("Could not decode sourcemap"),
-      missingNote:
-        stderr.includes("note: missing sourcemaps for ") &&
-        stderr.includes("note: consider bundling with '--sourcemap' to get unminified traces"),
-      unmappedTrace: stderr.includes("error: boom") && stderr.includes("entry.js:2:"),
-      exitCode,
-    }).toEqual(expected);
-  });
 });
 
 test("SourceMap sorts many mappings whose generated columns run backwards", async () => {

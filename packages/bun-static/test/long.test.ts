@@ -8,6 +8,7 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
+const IS_SANITIZED = isASAN || !!process.env.BUN_STATIC_TARGET?.includes("bun-asan");
 const TIMEOUT = 3_600_000;
 const sourceOf = (name: string) => join(import.meta.dir, `long/${name}.mjs`);
 
@@ -27,18 +28,53 @@ const checksOf = (name: string, few: string) =>
     ? [...readFileSync(sourceOf(name), "utf8").matchAll(/^check\(\s*"(.*?)"/gm)].map(match => match[1])
     : few.split(" ");
 const answers: Record<string, string> = {};
+async function compareOne(cwd: string, name: string, args: (string | number)[], isExact: boolean) {
+  const expected = (answers[name + args] ??= await run(cwd, bunExe(), sourceOf(name), ...args));
+  const actual = await run(cwd, "./main", ...args);
+  // Bun gives up earlier on some.
+  if (isExact || !expected.endsWith("RangeError")) expect(actual).toBe(expected);
+}
 async function compare(cwd: string, name: string, kind: string, length: number, few: string) {
-  for (const check of checksOf(name, few)) {
-    const args = [kind, length, check];
-    const expected = (answers[name + args] ??= await run(cwd, bunExe(), sourceOf(name), ...args));
-    const actual = await run(cwd, "./main", ...args);
-    // Bun gives up earlier on some.
-    if (few.split(" ").includes(check) || !expected.endsWith("RangeError")) expect(actual).toBe(expected);
-  }
+  for (const check of checksOf(name, few))
+    await compareOne(cwd, name, [kind, length, check], few.split(" ").includes(check));
 }
 
+describe.skipIf(!hasTier).each(["parts", "closed,parts", "inference"])("without %s", without => {
+  test.concurrent(
+    "texts are escaped in portions",
+    async () => {
+      using cwd = await build("escapes", without);
+      expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), sourceOf("escapes")));
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(IS_SANITIZED || without === "parts")(
+    "shapes fit a limit on addresses",
+    async () => {
+      using cwd = await build("shapes", without);
+      expect(await run(cwd, "sh", "-c", "ulimit -v 1000000; ./main")).toBe(
+        await run(cwd, bunExe(), sourceOf("shapes")),
+      );
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(IS_SANITIZED)(
+    "a long result is not in memory many times",
+    async () => {
+      using cwd = await build("peaks", without);
+      expect(Number(await run(cwd, "./main", "query"))).toBeLessThan(1.5);
+      expect(Number(await run(cwd, "./main", "filter"))).toBeLessThan(3.5);
+    },
+    TIMEOUT,
+  );
+});
+
+// A container may have less than the machine.
+const MEMORY = Math.min(totalmem(), process.constrainedMemory() || Infinity);
 // The heap is too small under AddressSanitizer.
-describe.skipIf(!hasTier || isASAN || totalmem() < 30 * 2 ** 30)("long strings", () => {
+describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings", () => {
   describe.each(["parts", "closed,parts", "inference"])("without %s", without => {
     const longest = 2 ** 31 - 1 - (without === "inference" ? 0 : 2 ** 16);
 
@@ -66,6 +102,45 @@ describe.skipIf(!hasTier || isASAN || totalmem() < 30 * 2 ** 30)("long strings",
       async () => {
         using cwd = await build("bytes", without);
         await compare(cwd, "bytes", "narrow", 2e9, "index numbers text");
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "lower limits",
+      async () => {
+        using cwd = await build("edges", without);
+        const checks =
+          "descriptor filter sort widen apply blob encode encodeInto gzip cipher wrapper case case-longer compare words list";
+        for (const check of (without === "inference" ? checks + " query" : checks).split(" "))
+          await compareOne(cwd, "edges", ["narrow", 11e8, check], true);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "a program that only writes",
+      async () => {
+        using cwd = await build("writes", without);
+        expect(await run(cwd, "./main", 15e7)).toBe("600000001");
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "one of the engine's has a twin",
+      async () => {
+        using cwd = await build("twins", without);
+        expect(Number.parseInt(await run(cwd, "env", "BUN_STATIC_MEMORY_MB=1000", "./main"))).toBeLessThan(900);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "a borrowed forEach makes no array",
+      async () => {
+        using cwd = await build("visits", without);
+        expect(await run(cwd, "./main", 54e7)).toBe("540000000");
       },
       TIMEOUT,
     );

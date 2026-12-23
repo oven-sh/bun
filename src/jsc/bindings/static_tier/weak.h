@@ -69,7 +69,7 @@ static void drop_loose_targets(std::span<const u8> is_alive) {
 
 // The marker does not see symbols. So it sets aside the entries of those that are not known to be in use, and notes what only their values lead to.
 static struct SymbolSearch {
-  WTF::Vector<B> is_used;
+  SymbolSet is_used;
   WTF::Vector<Waiting> entries {};
   // As "live_bits", from "first_own" on.
   WTF::Vector<u64> aside {};
@@ -82,10 +82,10 @@ static void clear_entry(Waiting w) {
 }
 // A full collection has to follow before any symbol is used again, since a weak reference may still lead to one of the values.
 RARE void drop_symbol_entries(void) {
-  SymbolSearch search { WTF::Vector<B>(symbol_bytes / 16, [](size_t) { return false; }) };
+  SymbolSearch search { no_symbols() };
   // The engine may still have these.
   if (the_bridge) for (R own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
-  auto is_used = [&](Waiting w) { return search.is_used[symbol_number(w.key)]; };
+  auto is_used = [&](Waiting w) -> B { return search.is_used[symbol_number(w.key)]; };
   auto is_searched = [](R cell) {
     u64 n = (cell - first_own()) / GRANULE;
     return is_marked_cell(cell) && !(n / 64 < symbol_search->aside.size() && symbol_search->aside[n / 64] >> n % 64 & 1);
@@ -103,7 +103,7 @@ RARE void drop_symbol_entries(void) {
       for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4) if (R was = UNTYPED(R, word); is_new_symbol(was)) blanked.append({ P_R(word), was }), UNTYPED(R, word) = 0;
     };
     for (Waiting w : search.entries) if (blank(w.keys, w.at); rounds) blank(w.values ?: w.keys, w.at + !w.values);
-    note_used_symbols(search.is_used.mutableSpan(), (P)__builtin_frame_address(0), is_searched);
+    note_used_symbols(search.is_used, (P)__builtin_frame_address(0), is_searched);
     for (auto [word, was] : blanked) UNTYPED(R, R_P(word)) = was;
     if (std::ranges::all_of(search.entries, is_used)) break;
     if (rounds && std::ranges::any_of(search.entries, is_used)) continue;

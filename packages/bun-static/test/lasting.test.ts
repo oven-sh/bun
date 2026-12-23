@@ -159,6 +159,18 @@ describe.concurrent.skipIf(!hasTier)("new symbols", () => {
     count: 2e6,
     end: "kept.every(token => registry.unregister(token))",
   });
+  lasts("for which there is no room behind the image", ALL, 700, {
+    start: `const many = Array.from({ length: 3e6 * process.argv.length }, () => Symbol());
+      const [weak, box, theirs, ours] = [new WeakMap(), new HTMLRewriter(), new HTMLRewriter(), []];`,
+    step: `const [key, registered] = [Symbol("s" + n), Symbol.for("r" + n)];
+      for (let k = 0; k < 20; k++) many[k] = Symbol();
+      sum += weak.set(key, new Array(300).fill(n + 0.5)).get(key)[0] + +(registered === Symbol.for("r" + n));
+      if (n % 10 === 0) sum += +((box.a = key) === box.a);
+      if (n % 1000 === 0) ((theirs[n] = key), (theirs[n + 1] = Symbol("t" + n)), ours.push(registered));`,
+    count: 1e6,
+    end: `typeof many.at(-1), ours.every((s, n) => s === Symbol.for("r" + 1000 * n)),
+      ours.map((_, n) => weak.get(theirs[1000 * n])[0] + theirs[1000 * n + 1].description).join()`,
+  });
   lasts("in a long chain of weak entries", ALL, 40, {
     start: `const [weak, first] = [new WeakMap(), Symbol(process.argv[2])];
       let last = first;

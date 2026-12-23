@@ -297,8 +297,6 @@ pub enum SelectorError<'bump> {
     invalid_qual_name_in_attr(Token<'bump>),
     /// The current token is not allowed in this state.
     invalid_state,
-    /// The selector is required to have the `&` nesting selector at the start.
-    missing_nesting_prefix,
     /// The selector is missing a `&` nesting selector.
     missing_nesting_selector,
     /// No qualified name in attribute selector.
@@ -322,9 +320,6 @@ impl fmt::Display for SelectorError<'_> {
             }
             Self::empty_selector => f.write_str("Empty selector is not allowed"),
             Self::invalid_state => f.write_str("Token is not allowed in this state"),
-            Self::missing_nesting_prefix => {
-                f.write_str("Selector must start with the '&' nesting selector")
-            }
             Self::missing_nesting_selector => f.write_str("Missing '&' nesting selector"),
             Self::invalid_pseudo_class_after_pseudo_element => {
                 f.write_str("Invalid pseudo-class after pseudo-element")

@@ -693,7 +693,7 @@ Known bugs:
   `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
-- A closed program ignores a store to a constructor's `prototype` under a key in a variable that the build does not know.
+- In a closed program, a store to a constructor's `prototype` under a key that the build does not know throws a `TypeError`. It is ignored if the source never has `new F` or `F.prototype` for that function.
 - A closed program may take a function with a name like `hasOwn` for a test of own keys. If that also accepts inherited ones, as `Reflect.has` does, the read that it guards may miss a member of `Object.prototype`.
 - The build refuses a function that keeps more than about 1,000 values across a suspension, or captures that many from the head of a loop.
 - Bun's bundler takes exponential time for modules that all `export *` from each other, and with sixteen the build does not end.

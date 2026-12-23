@@ -252,8 +252,8 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
       ? "(() => { try { return this; } catch {} })()"
       : "this";
   const declares = isSloppy && (mayUse("var") || mayUse("function"));
-  const hasBody = /^(BlockStatement|Program)$/.test(body.type) && body.start < call.start;
-  if (declares && hasBody) bodies.add(body);
+  const hasBody = declares && /^(BlockStatement|Program)$/.test(body.type) && body.start < call.start;
+  if (hasBody) bodies.add(body);
   const shared = [...bodies].findLast(({ start, end }) => start < call.start && call.end < end);
   const context = isSloppy
     ? `, { isSloppy: true, declares: ${declares}, outer: "${declares || shared ? outer : ""}", lexical: "${declares ? [...new Set(lexical)] : ""}" }`
@@ -261,7 +261,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const cache = `__topScope${source.length}_${call.start}`;
   if (lasting.length) caches.push(cache);
   const above = lasting.length ? `(${cache} ??= { __proto__: null, ${lasting.map(accessors)} })` : null;
-  let declared = declares && hasBody ? declaredIn(body) : shared ? declaredIn(shared) : above;
+  let declared = hasBody ? declaredIn(body) : shared ? declaredIn(shared) : above;
   // In a default value or an arrow function without a block, only the text itself sees what it declares.
   if (declares && !hasBody) {
     const later = freeNames(first.fn.node).filter(id => id.start < call.start || id.start >= call.end);

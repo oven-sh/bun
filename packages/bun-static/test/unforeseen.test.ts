@@ -134,15 +134,17 @@ group("scopes", () => {
     "the last of two functions",
     [USUAL, PARTS],
     esm(`${LATE}
-    console.log((function (f) { function f() { return typeof f; } f = f(); function f() { return 2; } return f; })());`),
+    console.log((function (f) { function f() { return typeof f; } const first = f(); var f = 0; function f() { return 2; } return first; })());`),
   );
   agrees("with, and a variable named Symbol", [USUAL], cjs(`with ({ b: 1 }) console.log(b, Symbol); var Symbol = 0;`));
   agrees(
     "with, and a var as the body of a loop",
-    [USUAL],
+    [USUAL, SEALED],
     cjs(`
-    with ({}) for (const o of [{ a: 1, b: 2 }]) var { a, b } = o;
-    console.log(a, b);`),
+    (function () {
+      with ({ b: 1 }) for (const q of [1]) var { p: { c = 2, x: b } } = { p: { x: q } };
+      console.log(c, b);
+    })();`),
   );
   agrees(
     "eval hides a built-in",
@@ -167,6 +169,7 @@ group("scopes", () => {
     (function (b = eval(late("var a = 7"))) {})();
     console.log(a);`),
   );
+  agrees("eval in a field", [USUAL], cjs(`${LATE} console.log(new (class { a = eval(late("var b = 1; b")); })().a);`));
   test("a declaration that the code around cannot see", async () => {
     const { actual } = await outcomes(
       cjs(`${LATE} (function () { eval(late("var ") + "JSON = 1"); console.log(typeof JSON); })();`),
@@ -281,7 +284,7 @@ group("declarations that the build evaluates", () => {
     }),
   );
   agrees("a cycle with two entries", [PREBUILT], {
-    "main.mjs": `(process.argv[9] ? import("./b.mjs") : import("./a.mjs")).then(async () =>
+    "main.mjs": `import(process.argv[9] ? "./b.mjs" : "./a.mjs").then(async () =>
       console.log((await import("./a.mjs")).seen, (await import("./b.mjs")).seen));`,
     "a.mjs": `import { b } from "./b.mjs"; export var a = {}; export var seen = typeof b;`,
     "b.mjs": `import { a } from "./a.mjs"; export var b = {}; export var seen = typeof a;`,
@@ -312,13 +315,14 @@ group("declarations that the build evaluates", () => {
     "what is handed to a callback",
     [PREBUILT],
     lazy({
-      "a.mjs": `import "./load.mjs"; import { store, other } from "./store.mjs";
+      "start.mjs": `import("./load.mjs").then(({ load }) => (load(), import("./a.mjs")));`,
+      "a.mjs": `import { store, other } from "./store.mjs";
       export const color = store.settings().get("color");
       export const size = other.size();
       console.log(color, size);`,
       "load.mjs": `import { store, other } from "./store.mjs";
-      store.update(map => map.set("color", process.argv.length));
-      other.change(list => list.push(process.argv.length));`,
+      export const load = () => (store.update(map => map.set("color", process.argv.length)),
+        other.change(list => list.push(process.argv.length)));`,
       "store.mjs": `class Store { #map = new Map(); update(f) { f(this.#map); } settings() { return this.#map; } }
       export const store = new Store();
       const make = list => ({ change: f => void f(list), size: () => list.length });

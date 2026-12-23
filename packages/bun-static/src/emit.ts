@@ -863,6 +863,7 @@ export class Emitter {
       this.unwind(),
     ];
   }
+  #probesDepth?: boolean;
   #checkLength(i: Instr): Code {
     if (!measuredOperands(i).length) return;
     const operands = measuredOperands(i).map(v => this.value(v));
@@ -879,10 +880,15 @@ export class Emitter {
       );
       const count = lengthOf(as(operands[0], "P"));
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
-      // Other callers stay small enough to be inlined.
-      if (!i.dynamic && !this.plan.recursions.has(i)) return when(unlikely(isTooLong), refuse);
+      // Other callers stay small enough to be inlined, unless a recursion may go on until one of them throws.
+      this.#probesDepth ??=
+        this.plan.inference.snapshot.text.own.has("instanceof RangeError") &&
+        this.plan.recursions
+          .values()
+          .some(({ instance }) => !instance.fn.prelude && instance.blocks.some(b => b.handler));
+      if (!i.dynamic && !this.plan.recursions.has(i) && !this.#probesDepth) return when(unlikely(isTooLong), refuse);
       // As in lacks_room_for, with both sides times 128.
-      const used = sub(int(RUNTIME.HEAP), slot("top", 4));
+      const used = sub(load(state("stack_top")), slot("top", 4));
       const exceeds = (weight: number, limit: number) => gt(add(mul(count, 128), mul(used, weight)), 128 * limit);
       const isTooDeep = and(exceeds(33, RUNTIME.MAX_ARGUMENTS), exceeds(1, (RUNTIME.MAX_ARGUMENTS / 8) * 5));
       return when(unlikely(gt(count, 1024)), when(or(isTooLong, isTooDeep, fillsHeap), refuse));

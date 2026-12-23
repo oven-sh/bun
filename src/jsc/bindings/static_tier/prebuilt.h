@@ -353,7 +353,7 @@ public:
   static BitVector modules_in_cycles(auto counts) {
     auto& b = *prebuild;
     WTF::Vector<u32> variables(b.modules.size(), [](size_t) { return 0; });
-    for (auto& variable : b.variables.values()) if (variable.time && variable.module < variables.size()) variables[variable.module]++;
+    for (auto& variable : b.variables.values()) if ((variable.time || !is_function(variable.value)) && variable.module < variables.size()) variables[variable.module]++;
     WTF::Vector<BitVector> below(b.modules.size());
     auto reached_from = [&](u32 n) -> BitVector& { return add_imports(below[n], n), below[n]; };
     BitVector found;
@@ -389,7 +389,7 @@ private:
     for (R at : step.uses) {
       auto variable = b.variables.get(at);
       if (variable.time && b.is_left(b.history[variable.time].at)) return { "reads", at };
-      if (variable.time && variable.module != step.module && variable.module != NO_MODULE && in_cycles.get(variable.module) && !is_function(variable.value) && leads_to(variable.module, step.module)) return { "cycle", at };
+      if (variable.module != step.module && variable.module != NO_MODULE && in_cycles.get(variable.module) && !is_function(variable.value) && leads_to(variable.module, step.module)) return { "cycle", at };
       if (variable.time == time || !has_state(variable.value)) continue;
       if (b.shared->starts_over && b.is_left(at)) return { "state", at };
       if (variable.module != NO_MODULE && progress[variable.module].is_held_up && !is_function(variable.value)) return { "unfinished", at };

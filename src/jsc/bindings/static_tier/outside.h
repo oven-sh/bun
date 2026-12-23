@@ -114,6 +114,8 @@ struct Outside {
     return clean.take(size) ?: grow(size) ? clean.take(size) : 0;
   }
   void advise(const Keeper& block, int advice) {
+    // It splits the mapping, and a process may only have so many.
+    if (block.start >= 64ul << 30) return;
     u64 from = (block.start + HUGE_PAGE - 1) & -HUGE_PAGE, to = (block.start + block.size()) & -HUGE_PAGE;
     if (int error = errno; block.size() >= 8 * HUGE_PAGE && madvise(base + from, to - from, advice)) errno = error;
   }

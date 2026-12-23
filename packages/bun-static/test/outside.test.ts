@@ -60,6 +60,11 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     300_000,
   );
 
+  test("it goes on when the space has run out", async () => {
+    using cwd = await build("exhausted", MODES.parts);
+    expect(await run(cwd, "./main")).toBe("RangeError true");
+  }, 300_000);
+
   test("a set that cannot grow throws", async () => {
     using cwd = await build("entries", MODES.parts);
     expect(await run(cwd, "./main", 1e8)).toBe("RangeError true 1");

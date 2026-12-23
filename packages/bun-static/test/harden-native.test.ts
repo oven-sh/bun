@@ -261,6 +261,7 @@ if (!isASAN)
     }`,
     ["--without", "closed"],
     "Z_MEM_ERROR 67108864\n",
+    ["env", "BUN_STATIC_BYTES_INSIDE=1"],
   );
 if (!isASAN)
   check(

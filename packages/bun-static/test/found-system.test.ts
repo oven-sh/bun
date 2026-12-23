@@ -50,7 +50,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       const expected = await run(bunExe(), source, name);
       expect({ name, ...expected }).toEqual({ name, stdout: expect.stringMatching(/./), stderr: "", exitCode: 0 });
       // Its connections alone take a fifth of the room that it leaves, and such growth costs clients.
-      const setting = name === "moreThanTheHeapHolds" ? ["env", "BUN_STATIC_KEEP_CLIENTS=1"] : [];
+      const setting = name === "moreThanTheHeapHolds" ? [...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1"] : [];
       expect({ name, ...(await run(...setting, output, name)) }).toEqual({ name, ...expected });
     }
   });

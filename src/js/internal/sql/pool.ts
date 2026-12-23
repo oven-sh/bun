@@ -37,9 +37,9 @@ export type { PooledConnection };
 /// What the native connections of both drivers have.
 type NativeConnection = $Bindgen.MySQLConnection;
 
-/// A driver ignores the trailing arguments it does not take.
+/// Both drivers list each of these, in this order.
 export type NativeCreateConnection<ConnectionHandle> = (
-  hostname: string | undefined,
+  hostname: string,
   port: number,
   username: string,
   password: string,
@@ -60,6 +60,7 @@ export type NativeCreateConnection<ConnectionHandle> = (
   channelBinding: 0 | 1 | 2,
   columnTransform: ((name: string) => string) | undefined,
   scramPassword: string,
+  shownAddress: string,
 ) => ConnectionHandle;
 
 export type NativeCreateQuery<QueryHandle> = (
@@ -108,7 +109,7 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
       adapter,
       adapter.connectionInfo,
       adapter.ownerCallback(this.#handleConnected.bind(this)),
-      adapter.ownerCallback(this.#handleNativeClose.bind(this)),
+      adapter.ownerCallback(this.#handleClose.bind(this)),
       adapter.ownerCallback(this.#handleRetire.bind(this)),
       this,
     );
@@ -117,7 +118,7 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
   /// Connect failures (ERR_*_CONNECTION_FAILED) mean the server accepted the TCP connection but closed it before
   /// the handshake completed, typically because it is still starting up or an intermediary (like a container port
   /// proxy) is up before the database is. Those are retried until connectionTimeout elapses, as long as queries
-  /// are waiting on the pool. Refused connections (ERR_*_CONNECTION_REFUSED) fail fast: nothing is listening, and
+  /// are waiting on the pool. Refused connections (ERR_*_CONNECTION_REFUSED) fail fast: nothing was reached, and
   /// probes/healthchecks rely on the immediate error. Real server errors (authentication, errors during the
   /// handshake) and closes of established connections are not retried here.
   #isConnectFailure(err: Error | null): boolean {
@@ -146,10 +147,6 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
     this.connection = connection;
     this.state = PooledConnectionState.open;
     this.adapter.connectionOpened(this);
-  }
-
-  #handleNativeClose(err: Error | null) {
-    this.#handleClose(this.state === PooledConnectionState.connecting ? this.adapter.withAddress(err) : err);
   }
 
   #handleClose(err: Error | null) {
@@ -437,33 +434,34 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
   const prepared = saslprep(password);
   login.otherPassword ??= options.adapter === "postgres" && prepared !== password;
 
-  try {
-    return adapter.createNativeConnection(
-      hostname,
-      Number(port),
-      username || "",
-      password,
-      database || "",
-      sslMode,
-      (tls || null) as Bun.TLSOptions | null,
-      query || "",
-      path || "",
-      onConnected,
-      onClose,
-      idleTimeout,
-      connectionTimeout,
-      maxLifetime,
-      !prepare,
-      !!allowPublicKeyRetrieval,
-      onRetire,
-      foundRows,
-      channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
-      transform?.column.from,
-      login.saslprep ? prepared : password,
-    );
-  } catch (err) {
-    throw adapter.withAddress(err);
-  }
+  const dialedHost = `${hostname}`;
+  const dialedPort = Number(port);
+  const dialedPath = `${path || ""}`;
+
+  return adapter.createNativeConnection(
+    dialedHost,
+    dialedPort,
+    username || "",
+    password,
+    database || "",
+    sslMode,
+    (tls || null) as Bun.TLSOptions | null,
+    query || "",
+    dialedPath,
+    onConnected,
+    onClose,
+    idleTimeout,
+    connectionTimeout,
+    maxLifetime,
+    !prepare,
+    !!allowPublicKeyRetrieval,
+    onRetire,
+    foundRows,
+    channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
+    transform?.column.from,
+    login.saslprep ? prepared : password,
+    describeAddress(dialedHost, dialedPort, dialedPath, adapter.whyLocalhost),
+  );
 }
 
 /// A result of several: CALL <proc>() and a text of several statements.
@@ -487,6 +485,8 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   implements DatabaseAdapter<PooledConnection, ConnectionHandle, QueryHandle>
 {
   public readonly connectionInfo: DefinedPostgresOrMySQLOptions;
+  /// Set if nothing in the options names a server.
+  public readonly whyLocalhost: string | undefined;
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
@@ -548,14 +548,6 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     return AsyncContextFrame.run.bind(undefined, graphFrame, callback, undefined);
   }
 
-  /// For an error that native code has just made: its `stack` follows the message until it is first read.
-  public withAddress<T>(err: T): T {
-    if (err instanceof this.ErrorClass && (err as any).code === this.codePrefix + "CONNECTION_REFUSED") {
-      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}`;
-    }
-    return err;
-  }
-
   public runUserCallback(callback: ((err: Error | null) => void) | undefined, err: Error | null) {
     if (callback) {
       try {
@@ -566,9 +558,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     }
   }
 
-  constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
+  constructor(connectionInfo: DefinedPostgresOrMySQLOptions, whyLocalhost: string | undefined) {
     super();
     this.connectionInfo = connectionInfo;
+    this.whyLocalhost = whyLocalhost;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
     this.callbackAsyncContext =
       $getByIdDirect(connectionInfo, "onconnect") || $getByIdDirect(connectionInfo, "onclose")

@@ -1,4 +1,6 @@
 use core::mem::size_of;
+use std::borrow::Cow;
+use std::fmt;
 
 use bstr::BStr;
 
@@ -21,6 +23,11 @@ macro_rules! alloc_print {
     ($($arg:tt)*) => {
         format!($($arg)*).into_bytes()
     };
+}
+
+/// Format into `buf`, or on the heap if `buf` is too short.
+fn print_in<'b>(buf: &'b mut [u8], args: fmt::Arguments<'_>) -> Cow<'b, [u8]> {
+    buf_print(buf, args).map_or_else(|_| fmt::format(args).into_bytes().into(), Cow::Borrowed)
 }
 
 use bun_core::fmt::hex_lower as HexLower;
@@ -143,6 +150,14 @@ fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
 // S3Credentials
 // ──────────────────────────────────────────────────────────────────────────
 
+/// How the path of a request is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PathSyntax {
+    Name,
+    /// Its escapes are encoded once more, and S3 takes them for the name.
+    Url,
+}
+
 #[derive(bun_ptr::RefCounted)]
 pub struct S3Credentials {
     ref_count: RefCount<S3Credentials>,
@@ -157,6 +172,7 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    pub path_syntax: PathSyntax,
     /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
     endpoint_has_no_host: bool,
 }
@@ -178,6 +194,7 @@ impl Clone for S3Credentials {
             storage_class: self.storage_class,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            path_syntax: self.path_syntax,
             endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
@@ -196,6 +213,7 @@ impl Default for S3Credentials {
             storage_class: None,
             scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            path_syntax: PathSyntax::Name,
             endpoint_has_no_host: false,
         }
     }
@@ -227,6 +245,7 @@ impl S3Credentials {
             storage_class: None,
             scheme,
             virtual_hosted_style: false,
+            path_syntax: PathSyntax::Name,
             endpoint_has_no_host,
         }
     }
@@ -257,6 +276,7 @@ impl S3Credentials {
             storage_class: None,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            path_syntax: self.path_syntax,
             endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
@@ -364,19 +384,25 @@ impl S3Credentials {
             return Err(SignError::InvalidPath);
         }
 
-        // 1024 max key size and 63 max bucket name
-        let mut normalized_path_buffer = [0u8; 1024 + 63 + 2];
-        let mut path_buffer = [0u8; 1024];
+        // S3 counts the bytes of a key before they are percent-encoded.
+        const MAX_KEY_LEN: usize = 1024;
+        if path.len() > MAX_KEY_LEN {
+            return Err(SignError::InvalidPath);
+        }
+
+        let mut normalized_path_buffer = [0u8; MAX_KEY_LEN + 63 + 2];
+        let mut path_buffer = [0u8; MAX_KEY_LEN];
         let mut bucket_buffer = [0u8; 63];
-        let bucket = encode_uri_component::<false>(bucket, &mut bucket_buffer)
-            .map_err(|_| SignError::InvalidPath)?;
-        let path = encode_uri_component::<false>(path, &mut path_buffer)
-            .map_err(|_| SignError::InvalidPath)?;
+        let bucket: &[u8] = &encode_uri_component::<false>(bucket, &mut bucket_buffer);
+        let path: &[u8] = &encode_uri_component::<false>(path, &mut path_buffer);
+        // This one has to fit as it is sent, so that no longer key gets a wrong name.
+        if self.path_syntax == PathSyntax::Url && path.len() > MAX_KEY_LEN {
+            return Err(SignError::InvalidPath);
+        }
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
         let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
-        let mut endpoint_owned: Option<Vec<u8>> = None;
         let mut extra_path: &[u8] = b"";
         let host: Box<[u8]> = 'brk_host: {
             if !self.endpoint.is_empty() {
@@ -408,32 +434,31 @@ impl S3Credentials {
                     if strings::contains_char(bucket, b'/') {
                         return Err(SignError::InvalidEndpoint);
                     }
+                    if bucket.len() > 63 {
+                        return Err(SignError::InvalidPath);
+                    }
                     // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
                     let v = alloc_print!(
                         "{}.s3.{}.amazonaws.com",
                         BStr::new(bucket),
                         BStr::new(region)
                     );
-                    endpoint_owned = Some(v.clone());
                     break 'brk_host v.into_boxed_slice();
                 }
                 let v = alloc_print!("s3.{}.amazonaws.com", BStr::new(region));
-                endpoint_owned = Some(v.clone());
                 break 'brk_host v.into_boxed_slice();
             }
         };
-        let _ = endpoint_owned; // not read after this point.
         // `host` (Box<[u8]>) drops on `?`.
 
-        let normalized_path: &[u8] = 'brk: {
+        let normalized_path = 'brk: {
             if self.virtual_hosted_style {
-                break 'brk buf_print(
+                break 'brk print_in(
                     &mut normalized_path_buffer,
                     format_args!("{}/{}", BStr::new(extra_path), BStr::new(path)),
-                )
-                .map_err(|_| SignError::InvalidPath)?;
+                );
             } else {
-                break 'brk buf_print(
+                break 'brk print_in(
                     &mut normalized_path_buffer,
                     format_args!(
                         "{}/{}/{}",
@@ -441,10 +466,10 @@ impl S3Credentials {
                         BStr::new(bucket),
                         BStr::new(path)
                     ),
-                )
-                .map_err(|_| SignError::InvalidPath)?;
+                );
             }
         };
+        let normalized_path: &[u8] = &normalized_path;
 
         let date_result = get_amz_date();
         let amz_date: Box<[u8]> = date_result.date;
@@ -495,13 +520,12 @@ impl S3Credentials {
                     break 'brk_sign cached;
                 }
                 // not cached yet lets generate a new one
-                let aws4_key = buf_print(
+                let aws4_key = print_in(
                     &mut tmp_buffer,
                     format_args!("AWS4{}", BStr::new(&self.secret_access_key)),
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
+                );
                 let sig_date = bun_sha_hmac::generate(
-                    aws4_key,
+                    &aws4_key,
                     amz_day,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
@@ -535,49 +559,26 @@ impl S3Credentials {
             };
 
             if sign_query {
-                let mut token_encoded_buffer = [0u8; 2048]; // token is normaly like 600-700 but can be up to 2k
-                let mut encoded_session_token: Option<&[u8]> = None;
-                if let Some(token) = session_token {
-                    encoded_session_token = Some(
-                        encode_uri_component::<true>(token, &mut token_encoded_buffer)
-                            .map_err(|_| SignError::InvalidSessionToken)?,
-                    );
-                }
+                let mut token_encoded_buffer = [0u8; 2048];
+                let encoded_session_token = &session_token
+                    .map(|token| encode_uri_component::<true>(token, &mut token_encoded_buffer));
 
-                // MD5 as base64 (which is required for AWS SigV4) is always 44, when encoded its always 46 (44 + ==)
                 let mut content_md5_encoded_buffer = [0u8; 128];
-                let mut encoded_content_md5: Option<&[u8]> = None;
-                if let Some(content_md5_value) = content_md5.as_deref() {
-                    encoded_content_md5 = Some(
-                        encode_uri_component::<true>(
-                            content_md5_value,
-                            &mut content_md5_encoded_buffer,
-                        )
-                        .map_err(|_| SignError::FailedToGenerateSignature)?,
-                    );
-                }
+                let encoded_content_md5 = &(content_md5.as_deref())
+                    .map(|md5| encode_uri_component::<true>(md5, &mut content_md5_encoded_buffer));
 
                 // Encode response override parameters for presigned URLs
                 let mut content_disposition_encoded_buffer = [0u8; 512];
-                let mut encoded_content_disposition: Option<&[u8]> = None;
-                if let Some(cd) = content_disposition {
-                    encoded_content_disposition = Some(
-                        encode_uri_component::<true>(cd, &mut content_disposition_encoded_buffer)
-                            .map_err(|_| SignError::FailedToGenerateSignature)?,
-                    );
-                }
+                let encoded_content_disposition = &content_disposition.map(|cd| {
+                    encode_uri_component::<true>(cd, &mut content_disposition_encoded_buffer)
+                });
 
                 let mut content_type_encoded_buffer = [0u8; 256];
-                let mut encoded_content_type: Option<&[u8]> = None;
-                if let Some(ct) = content_type {
-                    encoded_content_type = Some(
-                        encode_uri_component::<true>(ct, &mut content_type_encoded_buffer)
-                            .map_err(|_| SignError::FailedToGenerateSignature)?,
-                    );
-                }
+                let encoded_content_type = &content_type
+                    .map(|ct| encode_uri_component::<true>(ct, &mut content_type_encoded_buffer));
 
                 // Build query parameters in alphabetical order for AWS Signature V4 canonical request
-                let canonical: &[u8] = 'brk_canonical: {
+                let canonical = 'brk_canonical: {
                     let mut query_parts: Vec<Vec<u8>> = Vec::with_capacity(13);
 
                     // Add parameters in alphabetical order: Content-MD5, X-Amz-Acl, X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires, X-Amz-Security-Token, X-Amz-SignedHeaders, response-content-disposition, response-content-type, x-amz-request-payer, x-amz-storage-class
@@ -627,7 +628,7 @@ impl S3Credentials {
                         query_string.extend_from_slice(part);
                     }
 
-                    break 'brk_canonical buf_print(
+                    break 'brk_canonical print_in(
                         &mut tmp_buffer,
                         format_args!(
                             "{}\n{}\n{}\nhost:{}\n\nhost\n{}",
@@ -637,13 +638,12 @@ impl S3Credentials {
                             BStr::new(&host),
                             BStr::new(aws_content_hash)
                         ),
-                    )
-                    .map_err(|_| SignError::NoSpaceLeft)?;
+                    );
                 };
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
+                bun_sha_hmac::SHA256::hash(&canonical, &mut sha_digest);
 
-                let sign_value = buf_print(
+                let sign_value = print_in(
                     &mut tmp_buffer,
                     format_args!(
                         "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
@@ -653,12 +653,11 @@ impl S3Credentials {
                         service_name,
                         HexLower(&sha_digest)
                     ),
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
+                );
 
                 let signature = bun_sha_hmac::generate(
                     &sig_date_region_service_req,
-                    sign_value,
+                    &sign_value,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
                 )
@@ -727,28 +726,30 @@ impl S3Credentials {
                 )
                 .into_boxed_slice();
             } else {
-                let canonical = CanonicalRequest::format(
-                    &mut tmp_buffer,
-                    request_payer,
-                    method_name.as_bytes(),
-                    normalized_path,
-                    search_params.map(|p| &p[1..]).unwrap_or(b""),
-                    content_disposition,
-                    content_encoding,
-                    content_md5.as_deref(),
-                    &host,
-                    acl,
-                    aws_content_hash,
-                    &amz_date,
-                    session_token,
-                    storage_class,
-                    signed_headers,
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
+                let canonical = fmt::from_fn(|f| {
+                    CanonicalRequest::format(
+                        f,
+                        request_payer,
+                        method_name.as_bytes(),
+                        normalized_path,
+                        search_params.map(|p| &p[1..]).unwrap_or(b""),
+                        content_disposition,
+                        content_encoding,
+                        content_md5.as_deref(),
+                        &host,
+                        acl,
+                        aws_content_hash,
+                        &amz_date,
+                        session_token,
+                        storage_class,
+                        signed_headers,
+                    )
+                });
+                let canonical = print_in(&mut tmp_buffer, format_args!("{canonical}"));
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
+                bun_sha_hmac::SHA256::hash(&canonical, &mut sha_digest);
 
-                let sign_value = buf_print(
+                let sign_value = print_in(
                     &mut tmp_buffer,
                     format_args!(
                         "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
@@ -758,12 +759,11 @@ impl S3Credentials {
                         service_name,
                         HexLower(&sha_digest)
                     ),
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
+                );
 
                 let signature = bun_sha_hmac::generate(
                     &sig_date_region_service_req,
-                    sign_value,
+                    &sign_value,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
                 )
@@ -1016,17 +1016,21 @@ pub fn guess_region(endpoint: &[u8]) -> &[u8] {
 // URI encoding helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
-pub enum EncodeError {
-    #[error("BufferTooSmall")]
-    BufferTooSmall,
-}
-
+/// Encode into `buffer`, or on the heap if `buffer` is too short.
 pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
     input: &[u8],
     buffer: &'b mut [u8],
-) -> Result<&'b [u8], EncodeError> {
-    // returns a borrow into `buffer`; caller must not reuse buffer while result is live.
+) -> Cow<'b, [u8]> {
+    if let Some(len) = encode_if_fits::<ENCODE_SLASH>(input, buffer) {
+        return Cow::Borrowed(&buffer[..len]);
+    }
+    let mut heap = vec![0u8; input.len() * 3];
+    let len = encode_if_fits::<ENCODE_SLASH>(input, &mut heap);
+    heap.truncate(len.expect("a byte takes at most three"));
+    Cow::Owned(heap)
+}
+
+fn encode_if_fits<const ENCODE_SLASH: bool>(input: &[u8], buffer: &mut [u8]) -> Option<usize> {
     let mut written: usize = 0;
 
     for &c in input {
@@ -1034,7 +1038,7 @@ pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
             // RFC 3986 Unreserved Characters (do not encode)
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 if written >= buffer.len() {
-                    return Err(EncodeError::BufferTooSmall);
+                    return None;
                 }
                 buffer[written] = c;
                 written += 1;
@@ -1043,14 +1047,14 @@ pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
             _ => {
                 if !ENCODE_SLASH && (c == b'/' || c == b'\\') {
                     if written >= buffer.len() {
-                        return Err(EncodeError::BufferTooSmall);
+                        return None;
                     }
                     buffer[written] = if c == b'\\' { b'/' } else { c };
                     written += 1;
                     continue;
                 }
                 if written + 3 > buffer.len() {
-                    return Err(EncodeError::BufferTooSmall);
+                    return None;
                 }
                 buffer[written] = b'%';
                 buffer[written + 1] = bun_core::fmt::hex_char_upper(c >> 4);
@@ -1060,8 +1064,7 @@ pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
         }
     }
 
-    // `written <= buffer.len()` by construction; safe sub-slice of the owning buffer.
-    Ok(&buffer[..written])
+    Some(written)
 }
 
 fn normalize_name(name: &[u8]) -> &[u8] {
@@ -1087,14 +1090,10 @@ pub enum SignError {
     InvalidEndpoint,
     #[error("EndpointHasNoHost")]
     EndpointHasNoHost,
-    #[error("InvalidSessionToken")]
-    InvalidSessionToken,
     #[error("InvalidHeaderValue")]
     InvalidHeaderValue,
     #[error("FailedToGenerateSignature")]
     FailedToGenerateSignature,
-    #[error("NoSpaceLeft")]
-    NoSpaceLeft,
 }
 
 impl<'a> Default for SignOptions<'a> {
@@ -1199,8 +1198,8 @@ struct CanonicalRequest;
 
 impl CanonicalRequest {
     // Builds the canonical request at runtime with conditional writes; profile if hot.
-    fn format<'b>(
-        buf: &'b mut [u8],
+    fn format(
+        f: &mut fmt::Formatter<'_>,
         request_payer: bool,
         method: &[u8],
         path: &[u8],
@@ -1215,10 +1214,9 @@ impl CanonicalRequest {
         session_token: Option<&[u8]>,
         storage_class: Option<&[u8]>,
         signed_headers: &[u8],
-    ) -> Result<&'b [u8], core::fmt::Error> {
-        let mut c = bun_core::fmt::SliceCursor::new(buf);
+    ) -> fmt::Result {
         macro_rules! w {
-            ($($arg:tt)*) => { core::fmt::Write::write_fmt(&mut c, format_args!($($arg)*))? };
+            ($($arg:tt)*) => { write!(f, $($arg)*)? };
         }
         // method, path, query
         w!(
@@ -1256,9 +1254,7 @@ impl CanonicalRequest {
         }
         // signed_headers, hash
         w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));
-
-        let len = c.at;
-        Ok(&c.buf[..len])
+        Ok(())
     }
 }
 

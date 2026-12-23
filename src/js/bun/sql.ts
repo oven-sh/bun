@@ -44,13 +44,13 @@ const arraySlice = Array.prototype.slice;
 
 function noop() {}
 
-function adapterFromOptions(options: DefinedOptions): Pool {
+function adapterFromOptions(options: DefinedOptions, whyLocalhost: string | undefined): Pool {
   switch (options.adapter) {
     case "postgres":
-      return new PostgresAdapter(options);
+      return new PostgresAdapter(options, whyLocalhost);
     case "mysql":
     case "mariadb":
-      return new MySQLAdapter(options);
+      return new MySQLAdapter(options, whyLocalhost);
     case "sqlite":
       return new SQLiteAdapter(options);
     default:
@@ -1050,8 +1050,8 @@ function SQL(
       "Bun.SQL cannot be subclassed. Its methods are own properties of the client, so a subclass cannot override them. Wrap the client instead.",
     );
   }
-  const options = parseOptions(stringOrUrlOrOptions, definitelyOptionsButMaybeEmpty);
-  return makeHandle(new Client(adapterFromOptions(options), options));
+  const { options, whyLocalhost } = parseOptions(stringOrUrlOrOptions, definitelyOptionsButMaybeEmpty);
+  return makeHandle(new Client(adapterFromOptions(options, whyLocalhost), options));
 }
 
 // A builtin function has no `prototype`, and `instanceof` throws without one. A client is a function.

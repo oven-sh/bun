@@ -181,13 +181,7 @@ pub fn render_with_renderer<'a>(
     options: Options,
     renderer: Renderer<'a>,
 ) -> Result<(), parser::ParserError> {
-    parser::render_with_renderer(
-        text,
-        options.to_flags(),
-        options.to_render_options(),
-        renderer,
-        None,
-    )
+    parser::render_with_renderer(text, options.to_flags(), renderer, None)
 }
 
 /// The same with syntax of the consumer's own.
@@ -197,13 +191,7 @@ pub fn render_with_extensions<'a>(
     renderer: Renderer<'a>,
     extensions: crate::types::Extensions<'a>,
 ) -> Result<(), parser::ParserError> {
-    parser::render_with_renderer(
-        text,
-        options.to_flags(),
-        options.to_render_options(),
-        renderer,
-        Some(extensions),
-    )
+    parser::render_with_renderer(text, options.to_flags(), renderer, Some(extensions))
 }
 
 pub use crate::types;

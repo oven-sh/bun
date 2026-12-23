@@ -22,7 +22,7 @@ use bun_ptr::{BackRef, RefPtr};
 use bun_uws as uws;
 use std::rc::Rc;
 
-use crate::jsc::EventLoopTimerTag;
+use crate::jsc::{EventLoopTimerTag, SQLErrorClass};
 use crate::postgres::data_cell as DataCell;
 use crate::postgres::error_jsc::{
     create_postgres_error, postgres_error_to_js, postgres_error_to_js_with_hint,
@@ -34,6 +34,7 @@ use crate::postgres::postgres_sql_statement::{
 };
 use crate::postgres::protocol::error_response_jsc;
 use crate::postgres::{PostgresSQLQuery, PostgresSQLStatement};
+use crate::shared::connect_error::ConnectError;
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{self, ConnectionTimers, TimedConnection};
 use crate::shared::server_identity;
@@ -98,6 +99,7 @@ pub struct PostgresSQLConnection {
     secure: Option<OwnedSslCtx>,
     /// Shared with the connection that carries a CancelRequest for this one.
     tls_config: Rc<SSLConfig>,
+    shown_address: Box<[u8]>,
 
     flags: Cell<ConnectionFlags>,
     timers: ConnectionTimers,
@@ -474,9 +476,12 @@ impl PostgresSQLConnection {
         });
     }
 
-    fn on_connect_error(&self) {
+    fn on_connect_error(&self, cause: ConnectError) {
         self.handle_socket_failure(|this| {
-            this.fail(b"Failed to connect", AnyPostgresError::ConnectionRefused);
+            debug!("failed: {}", cause);
+            let global = this.global();
+            let error = cause.to_js(global, SQLErrorClass::Postgres, &this.shown_address);
+            this.fail_with_js_value(error.unwrap_or_else(|err| global.take_error(err)));
         });
     }
 
@@ -682,6 +687,7 @@ pub(crate) fn create_connection<'a>(
     channel_binding: u8,
     column_transform: Option<JsLocal<'a, Callable>>,
     scram_password: &[u8],
+    shown_address: &[u8],
 ) -> JsResult<JSValue> {
     let global_object = cx.global();
     let vm = global_object.bun_vm();
@@ -728,6 +734,7 @@ pub(crate) fn create_connection<'a>(
         ConnectParams {
             hostname,
             port,
+            shown_address,
             strings: ConnectionStrings::new(
                 username,
                 password,
@@ -752,12 +759,9 @@ pub(crate) fn create_connection<'a>(
             cancel: None,
         },
     )
-    .ok_or_else(|| {
-        global_object.throw_value(postgres_error_to_js(
-            global_object,
-            Some(b"Failed to connect"),
-            AnyPostgresError::ConnectionRefused,
-        ))
+    .or_else(|cause| {
+        let error = cause.to_js(global_object, SQLErrorClass::Postgres, shown_address)?;
+        Err(global_object.throw_value(error))
     })
 }
 
@@ -765,6 +769,7 @@ struct ConnectParams<'a> {
     /// Dialed when the path of `strings` is empty.
     hostname: &'a [u8],
     port: i32,
+    shown_address: &'a [u8],
     strings: ConnectionStrings,
     secure: Option<OwnedSslCtx>,
     tls_config: Rc<SSLConfig>,
@@ -808,7 +813,7 @@ fn open(
     global_object: &JSGlobalObject,
     group: uws::InitializedGroup,
     params: ConnectParams<'_>,
-) -> Option<JSValue> {
+) -> Result<JSValue, ConnectError> {
     let carries_cancel_request = params.cancel.is_some();
 
     let this = RefPtr::new(PostgresSQLConnection {
@@ -835,6 +840,7 @@ fn open(
         cancel_target: JsCell::new(params.cancel),
         secure: params.secure,
         tls_config: params.tls_config,
+        shown_address: params.shown_address.into(),
         flags: Cell::new(if params.use_unnamed_prepared_statements {
             ConnectionFlags::USE_UNNAMED_PREPARED_STATEMENTS
         } else {
@@ -857,7 +863,8 @@ fn open(
         path => uws::ConnectTarget::Unix(path),
     };
     // Plain TCP first: `setup_tls` adopts into `postgres_tls_group` after the server's `S`.
-    (group.connect::<_, false>(None, target, 0, this.clone())).ok()?;
+    (group.connect::<_, false>(None, target, 0, this.clone()))
+        .map_err(|_| ConnectError::of_call())?;
 
     // only call toJS if connectUnixAnon does not fail immediately
     this.reset_connection_timeout();
@@ -879,7 +886,7 @@ fn open(
     if !carries_cancel_request {
         bun_analytics::features::postgres_connections.fetch_add(1, Ordering::Relaxed);
     }
-    Some(js_value)
+    Ok(js_value)
 }
 
 type SocketType<'a, const SSL: bool> = uws::NewSocketHandler<'a, SSL>;
@@ -919,8 +926,8 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for PostgresSQLConnection {
         Self::on_close(&self);
     }
 
-    fn on_connect_error(self: RefPtr<Self>, _: SocketType<SSL>, _: i32) {
-        Self::on_connect_error(&self);
+    fn on_connect_error(self: RefPtr<Self>, socket: SocketType<SSL>, code: i32) {
+        Self::on_connect_error(&self, ConnectError::of_event(socket, code));
     }
 
     fn on_data(self: RefPtr<Self>, _: SocketType<SSL>, data: &[u8]) {
@@ -1087,6 +1094,7 @@ impl PostgresSQLConnection {
             ConnectParams {
                 hostname: &hostname[..hostname_len],
                 port,
+                shown_address: b"",
                 strings: ConnectionStrings::new(b"", b"", b"", b"", b"", handshake.strings.path()),
                 secure: self.secure.clone(),
                 tls_config: Rc::clone(&self.tls_config),
@@ -1115,7 +1123,7 @@ impl PostgresSQLConnection {
                 }),
             },
         )
-        .is_some()
+        .is_ok()
     }
 
     /// `asked`: the CancelRequest for `turn` went out, and the server has dealt with it.

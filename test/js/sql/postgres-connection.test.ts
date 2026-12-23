@@ -266,7 +266,7 @@ test.skipIf(isWindows)("a unix socket that is not there rejects with the code of
   expect(settledError(err)).toEqual({
     code: "ERR_POSTGRES_CONNECTION_REFUSED",
     errno: undefined,
-    message: `Failed to connect to ${socket}`,
+    message: `Failed to connect to ${socket}: ENOENT`,
   });
 });
 

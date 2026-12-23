@@ -49,12 +49,6 @@ pub(crate) fn get_js_sign_error(err: SignError, global_this: &JSGlobalObject) ->
                 format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
             )
             .to_js(),
-        SignError::InvalidSessionToken => global_this
-            .err(
-                ErrorCode::S3_INVALID_SESSION_TOKEN,
-                format_args!("{}", get_sign_error_message(SignError::InvalidSessionToken)),
-            )
-            .to_js(),
         _ => global_this
             .err(
                 ErrorCode::S3_INVALID_SIGNATURE,
@@ -88,12 +82,6 @@ pub(crate) fn throw_sign_error(err: SignError, global_this: &JSGlobalObject) -> 
             .err(
                 ErrorCode::S3_INVALID_ENDPOINT,
                 format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
-            )
-            .throw(),
-        SignError::InvalidSessionToken => global_this
-            .err(
-                ErrorCode::S3_INVALID_SESSION_TOKEN,
-                format_args!("{}", get_sign_error_message(SignError::InvalidSessionToken)),
             )
             .throw(),
         _ => global_this

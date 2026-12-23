@@ -466,6 +466,8 @@ new RedisClient("redis://username:password@localhost:6379");
 
 // With database number
 new RedisClient("redis://localhost:6379/0");
+new RedisClient("redis://localhost:6379?db=3");
+new RedisClient("redis+unix:///path/to/socket?db=3");
 
 // TLS connections
 new RedisClient("rediss://localhost:6379");

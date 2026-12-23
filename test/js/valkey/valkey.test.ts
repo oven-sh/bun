@@ -7428,6 +7428,17 @@ describe("RedisClient URL parsing", () => {
     }
   });
 
+  test.each([
+    ["redis://127.0.0.1:6399?db=notadb", "notadb"],
+    ["redis://127.0.0.1:6399/?db=5abc", "5abc"],
+    ["redis://127.0.0.1:6399?db=-2", "-2"],
+    ["redis://127.0.0.1:6399?db=4294967296", "4294967296"],
+    ["redis://127.0.0.1:6399?db=%E6%96%87", "文"],
+    ["redis+unix:///tmp/not-a-real-redis.sock?db=notadb", "notadb"],
+  ])("rejects the database of %j at construction time", (url, shown) => {
+    expect(() => new RedisClient(url)).toThrow(`Invalid database number in Redis URL: "${shown}"`);
+  });
+
   test("unix socket path is not treated as a database number", () => {
     const client = new RedisClient("redis+unix:///tmp/not-a-real-redis.sock");
     try {

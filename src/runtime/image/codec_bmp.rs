@@ -4,7 +4,7 @@
 //! Linux side) has a decoder; on macOS/Windows the system backend gets first
 //! refusal and handles RLE/JPEG-in-BMP/OS2-header oddities. This static path
 //! covers what clipboards actually emit: BITMAPINFOHEADER (40) and
-//! BITMAPV4/V5HEADER (108/124), uncompressed (BI_RGB) or BI_BITFIELDS, 24/32-
+//! BITMAPV3/V4/V5 (56/108/124), uncompressed (BI_RGB) or BI_BITFIELDS, 24/32-
 //! bit. Anything else → DecodeFailed (caller has already exhausted the system
 //! backend by then).
 
@@ -71,13 +71,13 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
         // and real-world producers (CF_DIB clipboard, GetDIBits, Pillow BGRX)
         // write 0 there; treating it as alpha would make every such image
         // fully transparent. Alpha is only honoured below for BI_BITFIELDS
-        // with an explicit V4+ mask, matching libgd/Pillow/stb_image.
+        // with an explicit mask, matching libgd/Pillow/stb_image.
         r_mask: 0x00FF0000,
         g_mask: 0x0000FF00,
         b_mask: 0x000000FF,
         a_mask: 0,
     };
-    // BI_BITFIELDS: masks live either in the V4/V5 header at +40 or, for a
+    // BI_BITFIELDS: masks live either in a longer header at +40 or, for a
     // plain 40-byte INFOHEADER, immediately after it. Same offset both ways.
     if compression == 3 {
         if b.len() < 14 + 40 + 12 {
@@ -86,28 +86,25 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
         h.r_mask = u32::from_le_bytes(bytes_at(b, 54));
         h.g_mask = u32::from_le_bytes(bytes_at(b, 58));
         h.b_mask = u32::from_le_bytes(bytes_at(b, 62));
-        // Alpha mask is V4+ only (offset 66). V3+BITFIELDS has no alpha.
-        h.a_mask = if ih_size >= 108 && b.len() >= 70 {
-            u32::from_le_bytes(bytes_at(b, 66))
-        } else {
-            0
-        };
-    }
-    // BITFIELDS masks come from the file; reject anything that isn't a
-    // single ≤8-bit-wide aligned run before `shift_width` casts the
-    // popcount into u5 (and `to8` multiplies by 255 in u32). 5/6-bit masks
-    // are real (565 BMPs); >8-bit are nonsense for an 8-bit-per-channel out.
-    for m in [h.r_mask, h.g_mask, h.b_mask, h.a_mask] {
-        if m != 0 {
-            // Contiguous-run check: m >> ctz(m) must be 2^k - 1. The +1 wraps
-            // for the all-ones mask we're rejecting, hence `wrapping_add`.
-            let run = m >> m.trailing_zeros();
-            if (run & run.wrapping_add(1)) != 0 || m.count_ones() > 8 {
-                return Err(codecs::Error::DecodeFailed);
+        // BITMAPV3INFOHEADER (56) is the first header with an alpha mask.
+        if ih_size >= 56 {
+            let bits_of_pixel = u32::MAX >> (32 - bpp);
+            let a_mask = u32::from_le_bytes(bytes_at(b, 66)) & bits_of_pixel;
+            if is_channel(a_mask) {
+                h.a_mask = a_mask;
             }
         }
     }
+    if ![h.r_mask, h.g_mask, h.b_mask].into_iter().all(is_channel) {
+        return Err(codecs::Error::DecodeFailed);
+    }
     Ok(h)
+}
+
+/// One run of at most 8 bits, or none: `to8` multiplies by 255 in a u32.
+fn is_channel(mask: u32) -> bool {
+    let (shift, width) = shift_width(mask);
+    width <= 8 && mask >> shift == (1 << width) - 1
 }
 
 /// One contiguous run of bits in `mask` → (right-shift, bit-width).

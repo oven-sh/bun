@@ -450,16 +450,12 @@ pub(crate) fn render_to_html(
 
 /// Parse and render using a custom renderer. The caller provides its own
 /// Renderer implementation (e.g. for JS callback-based rendering).
-/// `render_options` carries render-only flags (tag_filter, heading_ids,
-/// autolink_headings) so they are not silently dropped by the API.
 pub(crate) fn render_with_renderer<'a>(
     text: &'a [u8],
     flags: Flags,
-    render_options: RenderOptions,
     rend: Renderer<'a>,
     extensions: Option<Extensions<'a>>,
 ) -> Result<(), ParserError> {
-    let _ = render_options; // Available for renderer implementations; parse layer does not use these.
     // Who wants to know where things are is told places in `text`.
     let input = match rend.ptr.wants_source() {
         true => text,

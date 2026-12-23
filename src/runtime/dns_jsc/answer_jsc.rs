@@ -7,6 +7,7 @@ use bun_dns::AddrInfoError;
 use bun_dns_client::{Address, Error, Name, Record, RecordType, Records, Reply};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc::create_utf8_for_js;
+pub(crate) use bun_jsc::system_error::dns_code as code_without_prefix;
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSPromise, JSString, JSType, JSValue, JsResult, StringJsc,
     SystemError,
@@ -260,7 +261,7 @@ pub(crate) fn error_for_promise(
     promise: &JSPromise,
     global: &JSGlobalObject,
 ) -> JsResult<JSValue> {
-    let mut error = system_error(err, syscall, hostname);
+    let mut error = SystemError::of_dns(err, syscall, hostname);
     error.code = bstr::String::static_(err.code());
     error.errno = err as i32;
     let message = error.message.clone();
@@ -283,33 +284,10 @@ pub(crate) fn prefer_async_stack<'a>(
     }
 }
 
-pub(crate) fn code_without_prefix(error: Error) -> &'static str {
-    &error.code()["DNS_".len()..]
-}
-
 fn name_dns_exception(instance: JSValue, global_this: &JSGlobalObject) -> JsResult<JSValue> {
     let name = bstr::String::static_("DNSException").to_js(global_this)?;
     instance.put(global_this, b"name", name);
     Ok(instance)
-}
-
-fn system_error(this: Error, syscall: &'static [u8], hostname: Option<&[u8]>) -> SystemError {
-    let code = code_without_prefix(this);
-    let name = BStr::new(syscall);
-    SystemError {
-        errno: match this {
-            Error::ENOTFOUND => bun_errno::uv::UV_EAI_NONAME,
-            _ => this as i32,
-        },
-        code: bstr::String::static_(code),
-        message: match hostname.map(BStr::new) {
-            Some(hostname) => bstr::String::create_format(format_args!("{name} {code} {hostname}")),
-            None => bstr::String::create_format(format_args!("{name} {code}")),
-        },
-        syscall: bstr::String::static_(syscall),
-        hostname: bstr::String::clone_utf8(hostname.unwrap_or_default()),
-        ..Default::default()
-    }
 }
 
 /// The shape `node:dns` reports, for `fetch()` and `Bun.connect` too.
@@ -318,7 +296,7 @@ pub(crate) fn system_error_with_syscall_and_hostname(
     syscall: &'static [u8],
     hostname: &[u8],
 ) -> SystemError {
-    system_error(this, syscall, Some(hostname))
+    SystemError::of_dns(this, syscall, Some(hostname))
 }
 
 pub(crate) fn error_to_js_with_syscall_and_hostname(
@@ -327,8 +305,8 @@ pub(crate) fn error_to_js_with_syscall_and_hostname(
     syscall: &'static [u8],
     hostname: &[u8],
 ) -> JsResult<JSValue> {
-    let instance = system_error(this, syscall, Some(hostname)).to_error_instance(global_this);
-    name_dns_exception(instance, global_this)
+    let error = SystemError::of_dns(this, syscall, Some(hostname));
+    name_dns_exception(error.to_error_instance(global_this), global_this)
 }
 
 /// The error `lookup()` of `node:dns` has for what getaddrinfo(3) returned. `None` for 0.

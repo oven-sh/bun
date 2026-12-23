@@ -2770,9 +2770,9 @@ describe.concurrent("Valkey: Handshake", () => {
   type Reply = (command: string[], connection: number, socket: net.Socket) => string | null | undefined;
 
   // Answers each command with `reply`'s line, `+OK` for undefined and nothing for null. DROP closes the connection.
-  async function commandServer(reply: Reply = () => undefined) {
+  async function commandServer(reply: Reply = () => undefined, { secure = false, unix = "" } = {}) {
     const seen: string[][] = [];
-    const server = net.createServer(socket => {
+    const onConnection = (socket: net.Socket) => {
       const commands: string[] = [];
       const connection = seen.push(commands);
       const state = { buffer: Buffer.alloc(0) };
@@ -2786,10 +2786,11 @@ describe.concurrent("Valkey: Handshake", () => {
           if (line !== null) socket.write(`${line ?? "+OK"}\r\n`);
         }
       });
-    });
-    server.listen(0, "127.0.0.1");
+    };
+    const server: net.Server = secure ? tls.createServer(tlsCert, onConnection) : net.createServer(onConnection);
+    server.listen(unix ? { path: unix } : { port: 0, host: "127.0.0.1" });
     await once(server, "listening");
-    const host = `127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const host = unix || `127.0.0.1:${(server.address() as net.AddressInfo).port}`;
     return { server, seen, host, [Symbol.dispose]: () => void server.close() };
   }
   const outcome = (promise: Promise<unknown>) =>
@@ -2799,10 +2800,10 @@ describe.concurrent("Valkey: Handshake", () => {
     );
   const drop = (client: RedisClient) => outcome(client.send("DROP", []));
 
-  async function run(program: string) {
+  async function run(program: string, env = {}) {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", program],
-      env: bunEnv,
+      env: { ...bunEnv, ...env },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2820,6 +2821,66 @@ describe.concurrent("Valkey: Handshake", () => {
     await closed;
     expect(onconnect).not.toHaveBeenCalled();
     expect(fake.seen).toEqual([["HELLO 3", "SELECT 99"]]);
+  });
+
+  test.each([
+    ["?db=3", ["SELECT 3"]],
+    ["/?db=3", ["SELECT 3"]],
+    ["?name=%ff&db=3#db=4", ["SELECT 3"]],
+    ["?%64b=%33", ["SELECT 3"]],
+    ["?db=3&db=4", ["SELECT 4"]],
+    ["/5?db=3", ["SELECT 5"]],
+    ["/5?db=notadb", ["SELECT 5"]],
+    ["/0?db=3", []],
+    ["?db=0", []],
+    ["?db=", []],
+    ["?db", []],
+    ["?xdb=3&dbx=3&DB=3", []],
+  ])("redis://host%s sends %j", async (rest, select) => {
+    using fake = await commandServer();
+    const client = new RedisClient(`redis://${fake.host}${rest}`);
+    try {
+      await client.ping();
+      expect(fake.seen).toEqual([["HELLO 3", ...select, "PING"]]);
+    } finally {
+      client.close();
+    }
+  });
+
+  test.each([
+    { scheme: "" },
+    { scheme: "valkey://" },
+    { scheme: "rediss://", secure: true },
+    { scheme: "valkey+tls://", secure: true },
+    // A Windows path does not fit in these URLs.
+    ...(isWindows
+      ? []
+      : [
+          { scheme: "redis+unix://", unix: true },
+          { scheme: "valkey+tls+unix://", unix: true, secure: true },
+        ]),
+  ])("the scheme '$scheme' keeps ?db=3 after a drop and in duplicate()", async ({ scheme, secure, unix }) => {
+    using dir = tempDir("valkey-db", {});
+    using fake = await commandServer(undefined, { secure, unix: unix ? path.join(String(dir), "r.sock") : "" });
+    const client = new RedisClient(`${scheme}${fake.host}?db=3`, { tls: secure && { rejectUnauthorized: false } });
+    try {
+      await drop(client);
+      await client.ping();
+      (await client.duplicate()).close();
+      expect(fake.seen.slice(-2)).toEqual([
+        ["HELLO 3", "SELECT 3", "PING"],
+        ["HELLO 3", "SELECT 3"],
+      ]);
+    } finally {
+      client.close();
+    }
+  });
+
+  test.each(["REDIS_URL", "VALKEY_URL"])("%s with ?db=3", async name => {
+    using fake = await commandServer();
+    const env = { REDIS_URL: undefined, VALKEY_URL: undefined, [name]: `redis://${fake.host}?db=3` };
+    expect(await run(`await Bun.redis.ping()`, env)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(fake.seen).toEqual([["HELLO 3", "SELECT 3", "PING"]]);
   });
 
   test("connectionTimeout covers the reply to SELECT", async () => {

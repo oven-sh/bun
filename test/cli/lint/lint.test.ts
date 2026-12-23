@@ -12048,6 +12048,7 @@ declare const getNumber: () => number;
 declare const takesColor: (color: Color) => void;
 declare const both: ((x: string) => string) & ((x: unknown) => number);
 declare const generic: <T>(x: unknown) => void;
+declare const identity: <T>(x: T) => T;
 declare const plain: (x: unknown) => void;
 declare const takesObject: (a: object) => void;
 declare const createAny: new (a: any) => object;
@@ -12082,6 +12083,8 @@ function withDefault(a: number | undefined = 1): number {
         ["constructSignatures", "create as new (...args: unknown[]) => object", false],
         ["genericToPlain", "generic as (x: unknown) => void", false],
         ["plainToGeneric", "plain as <T>(x: unknown) => void", false],
+        // typescript-eslint doesn't match the type parameters of two generic signatures.
+        ["sameGeneric", "identity as <T>(x: T) => T", false],
         ["parameterCount", "one as (a: string, b?: number) => void", false],
         ["optionalParameter", "orUndefined as (a?: string) => void", false],
         ["returnType", "getLog as () => Rest", false],
@@ -12162,44 +12165,48 @@ export const exactOptionalCallback = optionalCallback as (cb?: (x: string) => vo
         "exact/a.ts": exact,
       };
       const reported = async (config: Record<string, string>) => {
-        const { stdout } = await lint({ ...project, ...config }, ["--type-aware", "-f", "unix"]);
-        return [
+        const { stdout, exitCode } = await lint({ ...project, ...config }, ["--type-aware", "-f", "unix"]);
+        const names = [
           ...stdout.matchAll(
             /^(?:<dir>\/)?(\S+\.ts):(\d+):\d+: This assertion is unnecessary since it does not change/gm,
           ),
         ]
           .map(it => /^export (?:const|function) (\w+)/.exec(project[it[1]].split("\n")[Number(it[2]) - 1])?.[1])
           .sort();
+        return { names, exitCode };
       };
       const names = (...same: (boolean | "not identical")[]) =>
         assertions.filter(it => same.includes(it[2])).map(it => it[0]);
 
       test("with an ESLint config", async () => {
         const config = files["eslint.config.js"].replace(/rules: \{.*\}/, `rules: { "${rule}": "error" }`);
-        expect(await reported({ "eslint.config.js": config })).toEqual(
-          [...names(true, "not identical"), "sameNested", "sameFortyNine"].sort(),
-        );
+        expect(await reported({ "eslint.config.js": config })).toEqual({
+          names: [...names(true, "not identical"), "sameNested", "sameFortyNine"].sort(),
+          exitCode: 1,
+        });
       });
 
       test("with only a bunfig.toml", async () => {
         const all = await reported({ "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` });
         const notIdentical = names("not identical");
-        expect(all.filter(name => !notIdentical.includes(name!))).toEqual(
-          [...names(true), "sameNested", "sameFortyNine"].sort(),
-        );
+        expect({ ...all, names: all.names.filter(name => !notIdentical.includes(name!)) }).toEqual({
+          names: [...names(true), "sameNested", "sameFortyNine"].sort(),
+          exitCode: 1,
+        });
       });
 
       test("with an oxlint config, two types that are assignable to each other are the same", async () => {
         const config = { plugins: ["typescript"], rules: { "typescript/no-unnecessary-type-assertion": "error" } };
-        expect(await reported({ ".oxlintrc.json": JSON.stringify(config) })).toEqual(
-          [
+        expect(await reported({ ".oxlintrc.json": JSON.stringify(config) })).toEqual({
+          names: [
             ...names(true, false, "not identical"),
             "sameNested",
             "sameFortyNine",
             "tooDeep",
             "exactOptionalCallback",
           ].sort(),
-        );
+          exitCode: 1,
+        });
       });
     });
 

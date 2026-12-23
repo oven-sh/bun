@@ -936,6 +936,7 @@ impl<'e> Host<'e> {
             ask::CONFIG_COMMENTS => directives::write(file, &offsets, out),
             ask::TYPES => wire::words(out, types.map_or(&[][..], |it| &it.words)),
             ask::TYPE_NAMES => out.extend_from_slice(types.map_or(&[][..], |it| &it.names)),
+            ask::TYPE_GRAPH => wire::words(out, types.map_or(&[][..], |it| &it.graph)),
             ask::WANTED_TYPE => {
                 let mut kind: NodeKind = [0; 2];
                 let mut at = 0;

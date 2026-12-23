@@ -1,7 +1,9 @@
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isLinux, isWindows, tempDir } from "harness";
+import net from "node:net";
 import { join } from "node:path";
+import nodeTls from "node:tls";
 
 const skip = !fault.available() || isWindows;
 
@@ -183,6 +185,143 @@ describe.skipIf(skip)("Bun.serve under injected syscall faults", () => {
           c.abort();
         }),
       );
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+    }
+    expect(proc.signalCode).toBeNull();
+    expect(proc.exitCode).toBe(0);
+  });
+
+  // Over https the bytes that no send takes are sealed records, which wait in the TLS layer and not in uWS.
+  test.each([
+    ["http", false],
+    ["https", true],
+  ] as const)(
+    "server.timeout() holds until the end of a response that no send takes from the cork buffer is out over %s",
+    async (protocol, secure) => {
+      const { proc, port } = await spawnServer(
+        /* js */ `
+      const { socketFaultInjection: fault, sweepSocketTimers } = require("bun:internal-for-testing");
+      const turn = () => new Promise(setImmediate);
+      let requests = 0;
+      const s = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 1,
+        tls: process.env.KEY ? { key: process.env.KEY, cert: process.env.CERT } : undefined,
+        routes: {
+          // One second ends at the first or the second sweep.
+          "/sweep": async (req, server) => {
+            server.timeout(req, 0);
+            for (let i = 0; i < 2; i++) { await turn(); sweepSocketTimers(1); }
+            return new Response("swept");
+          },
+        },
+        fetch(req, server) {
+          // 16 sweeps.
+          server.timeout(req, 60);
+          if (++requests === 1) {
+            // The response ends with all of its bytes in the cork buffer, and no send moves one of them.
+            fault.set({ syscall: "send", action: "zero", repeat: -1 });
+            fault.set({ syscall: "writev", action: "zero", repeat: -1 });
+            setImmediate(async () => {
+              for (let i = 0; i < 3; i++) { sweepSocketTimers(1); await turn(); }
+              fault.clear();
+            });
+          }
+          return new Response("tail");
+        } });
+      console.log(s.port);
+      process.on("SIGTERM", () => { fault.clear(); s.stop(true); process.exit(0); });
+    `,
+        secure ? { KEY: certs.key, CERT: certs.cert } : { KEY: "", CERT: "" },
+      );
+      const socket = secure
+        ? nodeTls.connect({ port, host: "127.0.0.1", ca: certs.cert })
+        : net.connect(port, "127.0.0.1");
+      try {
+        const request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let wire = "";
+        let isClosed = false;
+        let wake = Promise.withResolvers<void>();
+        socket.on("error", () => {});
+        socket.on("data", chunk => ((wire += chunk), wake.resolve()));
+        socket.on("close", () => ((isClosed = true), wake.resolve()));
+        // Resolves with the wire once it ends with the response, or once the server has closed the connection.
+        async function response() {
+          while (!wire.endsWith("\r\n\r\ntail") && !isClosed) {
+            wake = Promise.withResolvers<void>();
+            await wake.promise;
+          }
+          return wire;
+        }
+        socket.write(request);
+        expect(await response()).toEndWith("\r\n\r\ntail");
+        // The response is out, so the connection is under idleTimeout again.
+        wire = "";
+        const swept = await fetch(`${protocol}://127.0.0.1:${port}/sweep`, { tls: { ca: certs.cert } });
+        expect(await swept.text()).toBe("swept");
+        socket.write(request);
+        expect({ wire: await response(), isClosed }).toEqual({ wire: "", isClosed: true });
+      } finally {
+        socket.destroy();
+        proc.kill("SIGTERM");
+        await proc.exited;
+      }
+      expect(proc.signalCode).toBeNull();
+      expect(proc.exitCode).toBe(0);
+    },
+  );
+
+  test("server.timeout() before server.upgrade() leaves the 101 and the first frame in one send", async () => {
+    const { proc, port } = await spawnServer(/* js */ `
+      const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+      const s = Bun.serve({ port: 0, hostname: "127.0.0.1",
+        websocket: {
+          open(ws) { ws.send("first-frame"); },
+          // The client sends a frame once it has the 101.
+          message(ws) { ws.terminate(); },
+        },
+        fetch(req, server) {
+          server.timeout(req, 60);
+          // Only the first send from here on moves bytes, so a first frame that isn't in it never leaves.
+          fault.set({ syscall: "send", action: "zero", after: 1, repeat: -1 });
+          if (server.upgrade(req)) return;
+          return new Response("no upgrade", { status: 400 });
+        } });
+      console.log(s.port);
+      process.on("SIGTERM", () => { fault.clear(); s.stop(true); process.exit(0); });
+    `);
+    try {
+      // An unmasked text frame of 11 bytes.
+      const frame = "\x81\x0bfirst-frame";
+      // The wire up to the frame, or up to the close if the frame didn't come.
+      const wire = Promise.withResolvers<string>();
+      const socket = net.connect(port, "127.0.0.1");
+      let received = "";
+      let asked = false;
+      socket.on("error", () => {});
+      socket.on("data", chunk => {
+        received += chunk.toString("latin1");
+        if (received.endsWith(frame)) return wire.resolve(received);
+        if (!asked && received.includes("\r\n\r\n")) {
+          asked = true;
+          // A masked text frame "done" with a zero mask.
+          socket.write(Buffer.from([0x81, 0x84, 0, 0, 0, 0, 0x64, 0x6f, 0x6e, 0x65]));
+        }
+      });
+      socket.on("close", () => wire.resolve(received));
+      socket.write(
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+          "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+      );
+      try {
+        const got = await wire.promise;
+        expect({ switched: got.startsWith("HTTP/1.1 101 "), firstFrame: got.endsWith(frame) }).toEqual({
+          switched: true,
+          firstFrame: true,
+        });
+      } finally {
+        socket.destroy();
+      }
     } finally {
       proc.kill("SIGTERM");
       await proc.exited;

@@ -54,6 +54,7 @@
 
 extern "C" BunString BunString__threadIsolatedCopy(const BunString* str);
 extern "C" void BunString__makeThreadShareable(BunString* str);
+extern "C" bool WTFStringImpl__isThreadShareable(const WTF::StringImpl* wtf);
 #if BUSE(HARDENED_MALLOC)
 extern "C" us_loop_t* uws_get_loop();
 #endif
@@ -589,6 +590,29 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableRefCountDelta, 
 
     const unsigned after = original->refCount();
     return JSValue::encode(jsNumber(static_cast<int32_t>(after) - static_cast<int32_t>(before)));
+}
+
+// A string that several threads hold becomes an atom in place when one of them names a property with it. This shares a new string, makes it the atom as a property key does, and reports what it is before and after.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableThenAtomize, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    Ref<WTF::StringImpl> original = WTF::String::fromLatin1("BunString__makeThreadShareable then a property key").releaseImpl().releaseNonNull();
+
+    original->ref();
+    BunString str = { BunStringTag::WTFStringImpl, { .wtf = original.ptr() } };
+    BunString__makeThreadShareable(&str);
+    Ref<WTF::StringImpl> shared = adoptRef(*str.impl.wtf);
+
+    JSObject* result = constructEmptyObject(globalObject);
+    result->putDirect(vm, Identifier::fromString(vm, "sharedInPlace"_s), jsBoolean(shared.ptr() == original.ptr()));
+    result->putDirect(vm, Identifier::fromString(vm, "wasAtom"_s), jsBoolean(shared->isAtom()));
+    result->putDirect(vm, Identifier::fromString(vm, "wasThreadShareable"_s), jsBoolean(WTFStringImpl__isThreadShareable(shared.ptr())));
+
+    RefPtr<WTF::AtomStringImpl> atom = WTF::AtomStringImpl::add(shared.ptr());
+    result->putDirect(vm, Identifier::fromString(vm, "atomizedInPlace"_s), jsBoolean(atom.get() == shared.ptr()));
+    result->putDirect(vm, Identifier::fromString(vm, "isAtom"_s), jsBoolean(shared->isAtom()));
+    result->putDirect(vm, Identifier::fromString(vm, "isThreadShareable"_s), jsBoolean(WTFStringImpl__isThreadShareable(shared.ptr())));
+    return JSValue::encode(result);
 }
 
 extern "C" void Bun__MemoryPressure__emit(JSC::JSGlobalObject* global, int level);

@@ -489,17 +489,29 @@ non-transferring path UAFs at GC.
 ### Cross-thread string hazards
 
 `StringImpl`'s reference count and its hash and flags are one atomic word, and
-the process has one atom table: using a string as a property key
-(`Identifier::fromString`) atomizes a non-atom impl _in place_ into it, and the
-last `deref()` of an atom removes it from there, on whichever thread. Rules:
+the process has one atom table, so any thread may hold, read and drop any
+string. Using a string as a property key (`Identifier::fromString`) makes an
+impl that owns its characters the atom _in place_: a string that several
+threads hold can become an atom at any moment, so never assert that it is not
+one. A substring or an external string is never made the atom: the atom is a
+copy. The last `deref()` of an atom removes it from the table, on whichever
+thread.
 
-- Handing a value to one other thread (work pool, HTTP thread):
-  `String::thread_isolated_copy()`, `ThreadIsolated<T>`, or own bytes
-  (`Box<[u8]>`, `clone_utf8` on arrival).
+A copy of the characters buys two things. An addon's external string
+(`node_api_create_external_string_*`) stays on the addon's thread, where the
+addon takes its characters back. A slice of a longer string stops keeping that
+string alive. Atoms and hashes need no copy. Rules:
+
+- Handing a value to another thread (work pool, HTTP thread):
+  `String::thread_isolated_copy()` (C++ `Bun::copyCharacters`), `ThreadIsolated<T>`,
+  or own bytes (`Box<[u8]>`, `clone_utf8` on arrival). WTF's
+  `String::isolatedCopy()` returns the same string and copies nothing:
+  `test/internal/source-lints/string-isolated-copy.test.ts` rejects a call of it.
 - Letting several VMs reach one impl (process-global registry, one
-  `BroadcastChannel` message with many receivers): `String::make_thread_shareable()`
-  (C++ `Bun::makeThreadShareable`) once — a copy if it was an atom, a symbol or a
-  substring, and pre-hashed — then hand out plain `clone()`s.
+  `BroadcastChannel` message with many receivers): copy an addon's external
+  string, then `String::make_thread_shareable()` (C++ `Bun::makeThreadShareable`)
+  once — a copy if it was a substring (and still if it was an atom or a symbol,
+  which no thread needs), and hashed — then hand out plain `clone()`s.
   Static strings already qualify.
 
 Worked examples: `ObjectURLRegistry`, `StandaloneModuleGraph::File`, the

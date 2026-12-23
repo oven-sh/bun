@@ -306,13 +306,15 @@ JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
     return JSC::Identifier::fromString(vm, bunString.toWTFString());
 }
 
+JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
+{
+    return toIdentifier(vm, bunString, NameIs::Common);
+}
+
 extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__threadIsolatedCopy(const BunString* str)
 {
-    if (str->tag == BunStringTag::WTFStringImpl) {
-        const WTF::StringImpl& impl = *str->impl.wtf;
-        Ref<WTF::StringImpl> copy = impl.is8Bit() ? WTF::StringImpl::create(impl.span8()) : WTF::StringImpl::create(impl.span16());
-        return { BunStringTag::WTFStringImpl, { .wtf = &copy.leakRef() } };
-    }
+    if (str->tag == BunStringTag::WTFStringImpl)
+        return { BunStringTag::WTFStringImpl, { .wtf = &copyCharacters(*str->impl.wtf).leakRef() } };
     return *str;
 }
 
@@ -372,10 +374,20 @@ BunString toStringView(StringView view)
     };
 }
 
+Ref<WTF::StringImpl> copyCharacters(const WTF::StringImpl& impl)
+{
+    return impl.is8Bit() ? WTF::StringImpl::create(impl.span8()) : WTF::StringImpl::create(impl.span16());
+}
+
+WTF::String copyCharacters(const WTF::String& string)
+{
+    return string.isNull() ? WTF::String() : WTF::String(copyCharacters(*string.impl()));
+}
+
 // Pre-hashed like what makeThreadShareable() shares in place. The copy of an empty string is the static one.
 static Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
 {
-    Ref<WTF::StringImpl> copy = impl.is8Bit() ? WTF::StringImpl::create(impl.span8()) : WTF::StringImpl::create(impl.span16());
+    Ref<WTF::StringImpl> copy = copyCharacters(impl);
     if (!copy->isStatic())
         copy->hash();
     return copy;
@@ -1025,11 +1037,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadIsolated(
     return !wtf->isAtom() && !wtf->isSymbol() && !wtf->isSubString();
 }
 
-// What BunString__makeThreadShareable yields: isolated, and its hash already computed.
+// What BunString__makeThreadShareable yields: no base impl, and its hash already computed. A property key of any holder makes it an atom.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadShareable(
     const WTF::StringImpl* wtf)
 {
-    return WTFStringImpl__isThreadIsolated(wtf) && (wtf->isStatic() || wtf->hasHash());
+    return !wtf->isSymbol() && !wtf->isSubString() && (wtf->isStatic() || wtf->hasHash());
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::StringImpl* str)

@@ -435,6 +435,90 @@ describe("bundler", () => {
     outfile: "dist/out",
     run: { stdout: "1 1\n1 1\n1 1", setCwd: true },
   });
+  // The name of an embedded file and the text of an embedded module are one string for every thread of the process.
+  // The first thread that names a property with one makes it the atom of the process, in place, at any moment of
+  // what another thread does with it. Here the other thread makes object URLs for the file, which shares its name.
+  const embeddedAssets = Array.from({ length: 256 }, (_, i) => `asset-${i}.file`);
+  itBundled("compile/EmbeddedNamesAreKeysInTwoThreadsAtOnce", {
+    compile: true,
+    assetNaming: "[name].[ext]",
+    files: {
+      "/entry.ts": /* js */ `
+        import { jscDescribe } from "bun:jsc";
+        import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+        import text from "./t.txt" with { type: "text" };
+        ${embeddedAssets.map(asset => `import "./${asset}";`).join("\n")}
+
+        // The same order in both threads.
+        const files = [...Bun.embeddedFiles].sort((a, b) => (a.name < b.name ? -1 : 1));
+        // turn[0]: the files up to this one are being registered. turn[1]: the names up to this one are property keys.
+        const REGISTERING = 0, NAMED = 1;
+        if (isMainThread) {
+          const turn = new Int32Array(new SharedArrayBuffer(8));
+          const worker = new Worker(new URL(import.meta.url), { workerData: turn });
+          const ready = Promise.withResolvers(), result = Promise.withResolvers();
+          worker.on("error", error => {
+            ready.reject(error);
+            result.reject(error);
+          });
+          worker.on("message", data => (data === "ready" ? ready : result).resolve(data));
+          await ready.promise;
+          const isAtom = string => jscDescribe(string).startsWith("String (atomic)");
+          let atomsBefore = 0, atomsAfter = 0, wrong = 0;
+          const own = {};
+          for (let i = 0; i < files.length; i++) {
+            if (isAtom(files[i].name)) atomsBefore++;
+            // The Worker names a property with the name of the file while this thread makes object URLs for the file.
+            Atomics.store(turn, REGISTERING, i + 1);
+            Atomics.notify(turn, REGISTERING);
+            let url = URL.createObjectURL(files[i]);
+            for (let calls = 1; Atomics.load(turn, NAMED) <= i; calls++) {
+              URL.revokeObjectURL(url);
+              url = URL.createObjectURL(files[i]);
+              // The events of the Worker run now and then, so that an error of it ends this loop.
+              if (calls % 4096 === 0) await Promise.race([result.promise, new Promise(resolve => setImmediate(resolve))]);
+            }
+            URL.revokeObjectURL(url);
+            // Only the Worker has named a property with it, and it is the atom in this thread too.
+            if (isAtom(files[i].name)) atomsAfter++;
+            own[files[i].name] = i;
+            if (own[files[i].name.split("").join("")] !== i) wrong++;
+          }
+          // The Worker waits at the text of the module. Both threads name a property with it at the same moment.
+          while (Atomics.load(turn, NAMED) <= files.length);
+          Atomics.store(turn, REGISTERING, files.length + 1);
+          own[text] = "text";
+          if (own[["embedded", "text", "module"].join("-")] !== "text") wrong++;
+          const { named, wrong: wrongInWorker } = await result.promise;
+          const keys = Object.keys(own).length;
+          console.log(JSON.stringify({ files: files.length, atomsBefore, atomsAfter, keys, named, wrong: wrong + wrongInWorker }));
+        } else {
+          const turn = workerData;
+          const table = {};
+          let wrong = 0;
+          parentPort.postMessage("ready");
+          for (let i = 0; i < files.length; i++) {
+            Atomics.wait(turn, REGISTERING, i);
+            // Another moment of the other thread's call each time.
+            for (let wait = (i % 16) << (i >> 4) % 6; wait > 0; wait--) Atomics.load(turn, REGISTERING);
+            const name = files[i].name;
+            table[name] = i;
+            if (table[name.split("").join("")] !== i) wrong++;
+            Atomics.store(turn, NAMED, i + 1);
+          }
+          Atomics.store(turn, NAMED, files.length + 1);
+          while (Atomics.load(turn, REGISTERING) <= files.length);
+          table[text] = "text";
+          if (table[["embedded", "text", "module"].join("-")] !== "text") wrong++;
+          parentPort.postMessage({ named: Object.keys(table).length, wrong });
+        }
+      `,
+      "/t.txt": "embedded-text-module",
+      ...Object.fromEntries(embeddedAssets.map(asset => ["/" + asset, asset + " is embedded"])),
+    },
+    outfile: "dist/out",
+    run: { stdout: '{"files":256,"atomsBefore":0,"atomsAfter":256,"keys":257,"named":257,"wrong":0}', setCwd: true },
+  });
   itBundled("compile/Bun.isStandaloneExecutable", {
     compile: true,
     assetNaming: "[name].[ext]",

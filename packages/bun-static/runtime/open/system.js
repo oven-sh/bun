@@ -165,11 +165,12 @@ function syncExports() {
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
-/** The engine's version of a module gets what the program stores in these members. It is no twin otherwise. */
-function mirror(o, module, keys) {
-  [o.$$twinIn, o.$$mirrored] = [module, $create(null)];
-  for (const key of keys) o.$$mirrored[key] = o[key];
+/** The engine's version of an object gets what the program stores in these members, or else in any. It is no twin otherwise. */
+function mirror(o, path, keys) {
+  [o.$$twinIn, o.$$mirrored] = [path, keys && $create(null)];
+  if (keys) for (const key of keys) o.$$mirrored[key] = o[key];
   $c_dyn_watch(objectOnly(o));
+  return o.$$mirrored;
 }
 /** The last of the members of prototypes that only the engine finds. Each has the one before. */
 let engineMembers;
@@ -178,10 +179,12 @@ function memberForEngine(o, key) {
     for (let above = member.key === key && o; above; above = $prototypeOf(objectOnly(above)))
       if (above === member.holder) return member.value;
 }
+const takeMirrored = (path, key, value) => void SYSTEM_HOOKS.takeMirrored?.(path, key, value);
 function changeMirrored(o, key, d) {
   if (!$hasOwn(o, "$$mirrored")) return false;
-  const first = o.$$mirrored[key];
-  if (first && d && $hasOwn(d, "value")) tellEngine("mirror", o.$$twinIn, key, d.value === first ? undefined : d.value);
+  const first = o.$$mirrored?.[key];
+  if (o.$$mirrored ? first && hasValue(d) : typeof key === "string" && (!d || hasValue(d)))
+    tellEngine("mirror", o.$$twinIn, key, d?.value === first ? undefined : d.value);
   return true;
 }
 
@@ -1058,12 +1061,12 @@ const SYSTEM = {
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
   shareWithEngine: (o, key, value) => tellEngine("change", o, key, plainly(value), undefined),
-  mirror: (o, module, keys) => mirror(o, module, keys),
+  mirror: (o, path, keys) => mirror(o, path, keys),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */
   hurry: () => $c_sys_hurry(1),
-  setLater: (module, key, value) => tellEngine("setMember", module, key, value),
+  setLater: (path, key, value) => tellEngine("mirror", path, key, value),
   exit: code => $c_sys_exit(numberOnly(code) | 0),
   /** Milliseconds by the wall (0) or by the clock of the timers (1), whatever the program has replaced. */
   clock: kind => $c_sys_clock(numberOnly(kind) | 0),

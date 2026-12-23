@@ -386,6 +386,7 @@ function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
   if (request === Op.TRACE) return o ? holdOwned() : traceTables();
+  if (request === Op.MIRROR) return o === "env" ? takeVariable(textOnly(name), value) : takeMirrored(o, name, value);
 
   if (!$is(o, "object")) return cannot("this request of the engine");
   if (o.$$handler === LONG_WRAPPER) return serveObject(request, withListedCharacters(o.$$target), values);
@@ -592,6 +593,7 @@ const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$fo
 /** Those above the stand-ins for the engine's kinds of streams. */
 const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
+const takeMirrored = (path, key, value) => {};
 const memberForEngine = (o, key) => {};
 const refuseIfSealed = (o, key, d) => {};
 const isSealedHolder = o => false;
@@ -602,10 +604,11 @@ const textOfAllFunctions = () => "";
 let hasAddedNames = false;
 function changeBuiltin(o, key, d, old) {
   "use shared";
+  if (changeMirrored(o, key, d)) return;
   $c_dyn_changes_builtin();
   if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
-  if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
+  if (isOnlySealed(o)) return;
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
   if (standIn && d && $hasOwn(d, "value")) $c_dyn_put(standIn, key, d.value, 0);
   if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
@@ -672,6 +675,11 @@ const watchedEnvironment = variables => (
   $c_dyn_set_prototype(variables, Object.prototype),
   newProxy(variables, ENVIRONMENT_HANDLER)
 );
+
+function takeVariable(name, value) {
+  const variables = readEnvironment().$$target;
+  value === undefined ? delete variables[name] : (variables[name] = textOnly(value));
+}
 
 /** Where the engine may change the variables at any time, static code has none of its own. */
 function shareEnvironment() {

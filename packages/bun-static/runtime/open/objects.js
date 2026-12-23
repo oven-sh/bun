@@ -420,7 +420,7 @@ function isInstance(o, C) {
   if (!$is(o, "object")) return false;
   const { prototype } = C;
   if (!$is(prototype, "object")) throwTypeError("instanceof called on an object with an invalid prototype property.");
-  const hasTwin = $hasOwn(prototype, "$$twinIn");
+  const hasTwin = $hasOwn(prototype, "$$twinAt");
   for (; o; o = $prototypeOf(o)) {
     if (hasTwin && ($is(o, "host") || (isBuiltin(o) && isOfStream(o))))
       return !!forward(Object.prototype.isPrototypeOf, prototype, o);

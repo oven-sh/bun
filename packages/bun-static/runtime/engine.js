@@ -1635,6 +1635,109 @@ function bridge(roots, units, open) {
         for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
       return frame;
     }
+
+    /**
+     * The system library has its own copies of these, and a member that decides how to connect has to be the same in both.
+     * No keys stand for all. See $mirror in system/network.top.js.
+     */
+    const MIRRORED = () => ({
+      "net": "connect createConnection",
+      "net.Socket.prototype": "connect",
+      "tls": "connect createSecureContext DEFAULT_MIN_VERSION DEFAULT_MAX_VERSION DEFAULT_ECDH_CURVE",
+      "http": "request get",
+      "_http_agent": "globalAgent",
+      "_http_agent.globalAgent.options": "",
+      "https": "request get globalAgent",
+      "https.globalAgent.options": "",
+      "dns": "lookup",
+    });
+    /** By their paths, those that any code but Bun's own has asked for. */
+    const mirrored = new Map();
+    let connectSocket, nameServers;
+    /** Whether static code knows of a change to the variables anyway. */
+    let knowsVariables = false;
+    function addMirrored(path, o, keys) {
+      const [first, last] = [{ __proto__: null }, { __proto__: null }];
+      for (const key of keys ?? Object.keys(o)) {
+        const value = (last[key] = o[key]);
+        if (keys && typeof value === "string") continue;
+        if (keys) first[key] = value;
+        if (typeof first[key] === "function") firstValues.getOrInsert(o, new Map()).set(key, value);
+        binding.watchMember(o, key);
+      }
+      mirrored.set(path, { o, keys, first, last });
+    }
+    /** In both directions, undefined stands for the original. */
+    function storeMirrored(path, key, value) {
+      if (!mirrored.has(path)) expose(path.split(".")[0]);
+      const { o, keys, first, last } = mirrored.get(path);
+      if (value === undefined) value = first[key];
+      if (Object.is(last[key], (last[key] = value))) return;
+      value === undefined ? Reflect.deleteProperty(o, key) : Reflect.set(o, key, value);
+      last[key] = o[key];
+      if (!keys) binding.watchMember(o, key);
+    }
+    function tellMember(path, key, value) {
+      request(Op.MIRROR, path, key, value);
+    }
+    function tellGlobal(key, value, first) {
+      try {
+        request(Op.SET, globalThis, key, value);
+      } catch {
+        // Compiled code takes it for a constant.
+        tellMember("globalThis", key, value === first ? undefined : value);
+      }
+    }
+    function tellChanges() {
+      for (const [path, { o, keys, first, last }] of mirrored)
+        for (const key of keys ?? Object.keys({ ...last, ...o })) {
+          // Only the defaults of TLS have accessors that are followed.
+          const value = first[key] ? (ownValue(o, key) ?? last[key]) : o[key];
+          if (Object.is(last[key], (last[key] = value))) continue;
+          if (!keys) binding.watchMember(o, key);
+          if (o === globalThis) tellGlobal(key, value, first[key]);
+          else tellMember(path, key, value === first[key] ? undefined : value);
+        }
+    }
+    const withApply = (f, apply) => new Proxy(f, { __proto__: null, apply });
+    const followedBy = (f, tell) => withApply(f, (_, self, args) => void (Reflect.apply(f, self, args), tell()));
+    function followDefaults(tls) {
+      const { getCACertificates, setDefaultCACertificates } = tls;
+      const tellAuthorities = () => tellMember("defaults", "ca", getCACertificates());
+      const tellCiphers = () => tellMember("defaults", "ciphers", nativeAt("rare_data.bind.ts:getTLSDefaultCiphers")());
+      Reflect.set(tls, "setDefaultCACertificates", followedBy(setDefaultCACertificates, tellAuthorities));
+      for (const key of Object.keys(tls).filter(key => key.startsWith("DEFAULT_"))) {
+        const { set } = Reflect.getOwnPropertyDescriptor(tls, key);
+        const tell = key === "DEFAULT_CIPHERS" ? tellCiphers : tellChanges;
+        if (set) Reflect.defineProperty(tls, key, { __proto__: null, set: followedBy(set, tell) });
+      }
+    }
+    /** What replaces this method gets the sockets of both tiers. */
+    function acceptStaticSockets(prototype) {
+      const key = Symbol.for("::bunStaticConnect::");
+      const apply = (f, self, args) => Reflect.apply((isWrapper(self) && self[key]) || f, self, args);
+      Reflect.set(prototype, "connect", withApply((connectSocket = prototype.connect), apply));
+    }
+    /** Takes a store to an object of variables, or no object and a module that is loaded, or nothing if a watched member may have changed. */
+    function observe(o, name, value) {
+      if (o) return void (o === env && !knowsVariables && tellMember("env", name, value));
+      if (!name) return tellChanges();
+      if (mirrored.has(name)) return;
+      if (name.startsWith("dns")) nameServers ??= value.getServers;
+      if (name === "tls") followDefaults(value);
+      if (name === "net") acceptStaticSockets(value.Socket.prototype);
+      const own = Object.entries(MIRRORED()).filter(([path]) => path.split(".")[0] === name);
+      for (const [path, keys] of own)
+        addMirrored(path, path.split(".").slice(1).reduce(firstAt, value), keys ? keys.split(" ") : undefined);
+      if (name !== "http") return;
+      expose("_http_agent");
+      const apply = (f, self, args) => (expose("https"), Reflect.apply(f, self, args));
+      Reflect.set(value, "setGlobalProxyFromEnv", withApply(value.setGlobalProxyFromEnv, apply));
+    }
+    const expose = name => observe(undefined, name, getBuiltinModule(name));
+    binding.observe(observe);
+    addMirrored("globalThis", globalThis, ["fetch"]);
+
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
         let made;
@@ -1670,12 +1773,9 @@ function bridge(roots, units, open) {
         return result.done ? end : result.value;
       },
       callMember: (module, path, ...args) => memberAt(module, path)(...args),
-      setMember: (module, key, value) => void (getBuiltinModule(module)[key] = value),
-      mirror(module, key, value) {
-        const o = getBuiltinModule(module);
-        const first = firstValues.getOrInsert(o, new Map()).getOrInsert(key, o[key]);
-        Reflect.set(o, key, value ?? first);
-      },
+      mirror: storeMirrored,
+      connectSocket: (socket, ...args) => Reflect.apply(connectSocket, socket, args),
+      nameServers: () => nameServers?.().join(),
       plain: () => ({}),
       /** That of objects or functions, in the realm that the object leads to. */
       prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
@@ -1822,11 +1922,13 @@ function bridge(roots, units, open) {
         } catch {
           // AOT has locked it, so only static code sees the change.
         }
+        if (o === globalThis && key === "fetch") mirrored.get("globalThis").last[key] = ownValue(o, key);
         if (o !== globalThis || typeof key !== "string") return;
         assignedNames.has(key) ? request(Op.LEND, o, key) : (staticGlobals.add(key), lendGlobals());
       },
       /** The first worker that shares the variables replaces their object. */
       sharedEnvironment() {
+        knowsVariables = true;
         currentVariables = () => (isStatic(process.env) ? env : process.env);
         const forward =
           (_, trap) =>
@@ -1834,7 +1936,15 @@ function bridge(roots, units, open) {
             Reflect[trap](currentVariables(), ...args.slice(0, trap === "get" ? 1 : 2));
         return new Proxy({}, new Proxy({}, { get: forward }));
       },
-      environment: (name, value) => void (value === undefined ? delete env[name] : (env[name] = value)),
+      environment(name, value) {
+        const before = knowsVariables;
+        try {
+          knowsVariables = true;
+          value === undefined ? delete env[name] : (env[name] = value);
+        } finally {
+          knowsVariables = before;
+        }
+      },
       evaluate(scope, self, code, isSloppy, declares, outer, lexical) {
         lendGlobals(code);
         if (declares && typeof code === "string" && /\bvar\b|\bfunction[\s*/]+[^\s*(]/.test(code))

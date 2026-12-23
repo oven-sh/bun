@@ -35,9 +35,9 @@ const onlyForEngine = (name: string, key: string, value: string) =>
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Until they are aborted, the responses that wait would take more output. */
 const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections").isQueueOverloaded(state)) socket.destroy(), process.nextTick(abortOutgoing, state.outgoing);`;
-/** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
-const mirrors = (module: string, ...keys: string[]) =>
-  atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
+/** Code of either tier may replace these members to decide how both connect. See MIRRORED in engine.js. */
+const mirrors = (path: string, ...keys: string[]) =>
+  atEnd(`$mirror(${path.replace(/\w+/, "module.exports")}, "${path}", ${keys[0] && JSON.stringify(keys)});`);
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
   `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
@@ -64,7 +64,14 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
-    mirrors("net", "connect"),
+    // What replaces this method gets the sockets of both tiers.
+    [
+      /^Socket\.prototype\.connect = .*/m,
+      `$& if ($prelude.isHost(this)) return $prelude.engine("connectSocket", this, ...args);`,
+    ],
+    onlyForEngine("Socket", "Connect", "Socket.prototype.connect"),
+    mirrors("net.Socket.prototype", "connect"),
+    mirrors("net", "connect", "createConnection"),
   ],
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
@@ -78,8 +85,12 @@ export const patches: Area["patches"] = {
     ],
     [/this\.context = newNativeSecureContext.*/, `$& $prelude.crossesAs(this, require("./tls").makeSecureContext);`],
     [/RegExpPrototypeSymbolReplace\.\$call\((\/.*?\/g?), ([\w()]+), /g, "$2.replace($1, "],
-    [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("node:tls", "$1", value);`],
-    [/^function newNativeSecureContext\(.*/m, `$& $optional("./external")?.followDefaults(tlsExports);`],
+    [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("tls", "$1", value);`],
+    // Only the engine can use a context that it has made.
+    [
+      /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
+      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $&`,
+    ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
     mirrors("tls", "connect", "createSecureContext"),
@@ -97,6 +108,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    mirrors("http", "request", "get"),
   ],
   "node:https": [
     ownParts,
@@ -112,7 +124,10 @@ export const patches: Area["patches"] = {
       `const serverClass = () => (made ??= $classOfServers("node:https.Server", makeServer()));
       $lazyMembers(https, ["Server"], serverClass);`,
     ),
+    mirrors("https", "request", "get", "globalAgent"),
+    mirrors("https.globalAgent.options"),
   ],
+  "node/_http_agent": [mirrors("_http_agent", "globalAgent"), mirrors("_http_agent.globalAgent.options")],
   "node/_http_server": [
     noTracing,
     ownParts,

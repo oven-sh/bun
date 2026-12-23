@@ -25,6 +25,33 @@ function $makeGlobalAgents() {
     if (proxy && $prelude.isImported(id)) $prelude.knownModule(id)?.globalAgent;
   }
 }
+/** By its path, each object that the engine has too, and its original members. See MIRRORED in engine.js. */
+var $mirrored;
+function $mirror(o, path, keys) {
+  ($mirrored ??= { __proto__: null })[path] = [o, $prelude.mirror(o, path, keys)];
+}
+/** What the engine's code has put in the place of the global function, if compiled code takes that for a constant. */
+var $otherFetch;
+function $takeMirrored(path, key, value) {
+  if (path === "globalThis") return void ($otherFetch = value);
+  if (path === "defaults") {
+    const contexts = $optional("./contexts");
+    return void (contexts && (contexts.defaults[key] = key === "ca" ? [...value] : value));
+  }
+  const [id] = path.split(".");
+  // Its named imports keep what it has now.
+  $prelude.knownModule(id);
+  if (id === "net") $optional("node:net");
+  if (id === "tls") $optional("node:tls");
+  if (id === "dns") $optional("node:dns");
+  if (id === "http") $optional("node:http");
+  if (id === "https") $optional("node:https");
+  if (id === "_http_agent") $optional("node/_http_agent");
+  if (!$mirrored?.[path]) return;
+  const [o, first] = $mirrored[path];
+  if (value !== undefined) Reflect.set(o, key, value);
+  else first ? Reflect.set(o, key, first[key]) : Reflect.deleteProperty(o, key);
+}
 /** See sharing.js. */
 function $sharesObjects() {
   return !!$optional("./sharing");

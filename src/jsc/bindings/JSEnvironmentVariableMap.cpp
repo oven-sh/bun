@@ -44,6 +44,8 @@ extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* 
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" bool isBunTest;
 
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, JSC::EncodedJSValue object, const WTF::String& name, JSC::EncodedJSValue value);
+
 namespace Bun {
 
 using namespace WebCore;
@@ -207,6 +209,9 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // PutById: a dictionary after 512 properties, not 128.
     PutPropertySlot ownSlot(cell, slot.isStrictMode(), PutPropertySlot::PutById);
     auto* thisObject = static_cast<JSEnvironmentVariableMap*>(cell);
+
+    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String(uid), JSValue::encode(string));
+    RETURN_IF_EXCEPTION(scope, false);
 
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
@@ -395,6 +400,11 @@ bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* glob
         applyTLSRejectFromString(globalObject, String());
     } else if (isProxyEnvVarName(vm, uid)) {
         removeNativeEnvValue(globalObject, String(uid));
+    }
+
+    if (uid) {
+        Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String(uid), JSValue::encode(jsUndefined()));
+        RETURN_IF_EXCEPTION(scope, false);
     }
 
     RELEASE_AND_RETURN(scope, Base::deleteProperty(cell, globalObject, propertyName, slot));

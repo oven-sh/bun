@@ -80,6 +80,8 @@ const Op = {
   OWN: 58,
   /** Whether a transfer has to leave a buffer attached. */
   STAYS: 59,
+  /** The engine's code has changed a member of an object that static code has its own copy of. Takes the path of that. */
+  MIRROR: 60,
 };
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };

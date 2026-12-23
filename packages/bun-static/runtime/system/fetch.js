@@ -280,7 +280,16 @@ function send(args, session) {
 }
 const fetcher = (name, session) =>
   Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { __proto__: null, value: 1 });
-const fetch = fetcher("fetch");
+let isDiverting = false;
+function divert(args) {
+  try {
+    return ((isDiverting = true), $otherFetch(...args));
+  } finally {
+    isDiverting = false;
+  }
+}
+const fetch = (...args) => ($otherFetch && !isDiverting ? divert(args) : send(args));
+Object.defineProperty(fetch, "length", { value: 1 });
 const { preconnect } = {
   preconnect(given) {
     const url = (typeof given === "string" || given instanceof URL) && !isWatched() && URL.parse(given);

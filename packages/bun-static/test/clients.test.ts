@@ -141,3 +141,88 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
     expect(await count({ BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS: "0" })).toBe(2);
   });
 });
+
+describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code of both tiers", () => {
+  const MODULES = ["net", "tls", "http", "https", "dns"];
+  const FUNCTIONS =
+    "net.connect net.createConnection net.Socket.prototype.connect tls.connect tls.createSecureContext http.request http.get https.request https.get dns.lookup globalThis.fetch".split(
+      " ",
+    );
+  /** One that returns a function is undone by that. */
+  const CHANGES: Record<string, string> = {
+    none: "",
+    authorities: "tls.setDefaultCACertificates([])",
+    version: `tls.DEFAULT_MIN_VERSION = "TLSv1.3"; return () => tls.DEFAULT_MIN_VERSION = "TLSv1.2"`,
+    ciphers: `tls.DEFAULT_CIPHERS = "ECDHE-ECDSA-AES256-GCM-SHA384"`,
+    servers: `dns.setServers(["127.0.0.9"])`,
+    variable: `process.env.https_proxy = "http://127.0.0.1:1"; return () => delete process.env.https_proxy`,
+    proxy: `return http.setGlobalProxyFromEnv({ http_proxy: "http://127.0.0.1:1", https_proxy: "http://127.0.0.1:1" })`,
+    options: `https.globalAgent.options.ca = []; return () => delete https.globalAgent.options.ca`,
+    agents: `for (const it of [http, https])
+      it.globalAgent = new (class extends it.Agent { createConnection(...args) { return console.log(who), super.createConnection(...args); } })()`,
+    // The object already has an added member by then.
+    later: `https.globalAgent.options.extra = 1; return () => https.globalAgent.options.ca = []`,
+    defined: `Object.defineProperty(https, "get", { value() { throw new Error(); } })`,
+  };
+  for (const path of FUNCTIONS)
+    CHANGES[path] = `const before = ${path};
+      ${path} = function (...args) { return console.log(who), before.apply(this, args); };
+      return () => ${path} = before`;
+  const side = (who: string, changes = CHANGES) => `(who => ({
+    changes: { ${Object.entries(changes).map(([name, code]) => `"${name}"() { ${code} }`)} },
+    async use(secure, plain) {
+      const [url, host, headers] = ["https://localhost:" + secure, "localhost", { connection: "close" }];
+      for (const start of [
+        (yes, no) => fetch(url, { headers }).then(yes, no),
+        (yes, no) => https.get(url, { headers }, yes).on("error", no),
+        (yes, no) => https.request(url, { headers }, yes).on("error", no).end(),
+        (yes, no) => http.get({ host, port: plain, headers }, yes).on("error", no),
+        (yes, no) => http.request({ host, port: plain, headers }, yes).on("error", no).end(),
+        (yes, no) => tls.connect(secure, host, yes).on("error", no),
+        (yes, no) => net.connect(plain, host, yes).on("error", no),
+        (yes, no) => net.createConnection(plain, host, yes).on("error", no),
+      ])
+        console.log(await new Promise(start).then(() => "yes", () => "no"));
+      console.log(dns.getServers()[0] === "127.0.0.9", process.env.https_proxy);
+    },
+  }))("${who}")`;
+  const other = MODULES.map(id => `const ${id} = process.getBuiltinModule("${id}");`).join("");
+  // The comment keeps it from the interpreter.
+  const files = { "other.cjs": `/* bun:jsc */ ${other} module.exports = ${side("engine")};` };
+  const evaluation = `new Function("module", await Bun.file("other.cjs").text() + "return module.exports")({})`;
+
+  test.each(["closed", "inference"])("variables without %s", async mode => {
+    const source = `const show = () => console.log(process.env.FIRST, process.env.SECOND, "FIRST" in { ...process.env });
+      for (const text of process.argv.slice(2)) (show(), new Function("/* bun:jsc */" + text)(), show());`;
+    using program = await built(source, ["--without", mode]);
+    const texts = ["process.env.FIRST = 2", "Object.assign(Bun.env, { SECOND: 3 })", "delete process.env.FIRST"];
+    await program.compare(texts, { FIRST: "1" });
+  });
+
+  test.each([
+    ["--without=inference", "both", evaluation],
+    ["--without=inference --sealed", "both", evaluation],
+    ["--without=inference --sealed", "the engine", evaluation],
+    ["--allow-code-from-disk", "both", `require(process.cwd() + "/other.cjs")`],
+  ])("%s, with changes by %s", async (flags, who, load) => {
+    using secure = secureServer({ maxVersion: "TLSv1.2" });
+    using plain = rawServer(() => ok(""));
+    const source = `${MODULES.map(id => `import ${id} from "node:${id}";`).join("")}
+      const [name, order, ...ports] = process.argv.slice(2);
+      const sides = { static: ${side("static", who === "both" ? CHANGES : {})} };
+      const sideOf = async who => (sides[who] ??= ${load});
+      const undoings = [];
+      for (const who of order.split(",")) undoings.push((await sideOf(who)).changes[name]());
+      do for (const who of ["static", "engine"]) await (await sideOf(who)).use(...ports.map(Number));
+      while (undoings.at(-1) && [undoings.pop()()]);
+      process.exit();`;
+    using program = await built(source, flags.split(" "), files);
+    const variables = { NODE_EXTRA_CA_CERTS: "ca.pem" };
+    const compare = (...args: string[]) => program.compare([...args, `${secure.port}`, `${plain.port}`], variables);
+    const usual = await compare("none", "engine");
+    expect(usual).not.toContain("no");
+    for (const name of Object.keys(CHANGES).slice(1))
+      for (const order of who === "both" ? ["engine", "static", "engine,static", "static,engine"] : ["engine"])
+        expect(await compare(name, order)).not.toBe(usual);
+  });
+});

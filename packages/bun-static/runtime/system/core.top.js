@@ -46,6 +46,7 @@ function $provided(key) {
 var $firstEnv;
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
+$prelude.hooks.takeMirrored = $takeMirrored;
 function $start() {
   $startProcess();
   $firstEnv = process.env;

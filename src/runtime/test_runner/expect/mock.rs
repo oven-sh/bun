@@ -3,6 +3,7 @@
 use core::fmt;
 
 use bun_jsc::console_object::Formatter;
+use bun_jsc::cpp::JSMockFunction__getState as state_of;
 use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
 
 use super::matcher::{Matcher, Verdict, fail};
@@ -15,10 +16,8 @@ pub(super) fn throw_not_a_mock(global: &JSGlobalObject, with: &str, value: JSVal
 
 /// `mock.mock[property]`, for the arrays that have no native accessor.
 pub(super) fn state_array(global: &JSGlobalObject, mock: JSValue, property: &str, with: &str) -> JsResult<JSValue> {
-    let array = match mock.get(global, "mock")? {
-        Some(state) => state.get(global, property)?,
-        None => None,
-    };
+    let state = state_of(global, mock)?;
+    let array = if state.is_object() { state.get(global, property)? } else { None };
     array.filter(|array| array.is_array()).ok_or_else(|| throw_not_a_mock(global, with, mock))
 }
 

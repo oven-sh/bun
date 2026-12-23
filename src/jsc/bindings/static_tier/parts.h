@@ -304,7 +304,7 @@ template<typename... Values> static V object_of(V shape, Values... values) {
 }
 template<typename... Values> static V closure_of(V info, Values... values) { return new_closure(info, sizeof...(values), with(values...)); }
 INLINE V list_at(P a, u32 room, u32 length) {
-  *(Sequence*)a = Sequence { { ARRAY_TAG }, length, P_R(a + 32), room << 2 };
+  set_sequence(a, ARRAY_TAG, length, P_R(a + 32), room << 2);
   return LAYOUT(a + 16) = list_layout, UNTYPED(u64, a + 24) = 0, P_V(a);
 }
 template<Home home = IN_HEAP> INLINE V new_list(u64 room) {
@@ -856,11 +856,11 @@ static u16 index_positions[2048];
 INLINE u16& last_position(Shape* s, u64 index) { return index_positions[(((u32)P_R((P)s) * 0x9e3779b1u >> 21) + index) % std::size(index_positions)]; }
 // As find_index, but it does not search.
 INLINE i64 guess_index(Shape* s, u64 index) {
-  auto is_at = [&](u64 n) { return n < s->count && PROPERTIES(s)[n].key == 2 * index + 1 && !PROPERTIES(s)[n].flags; };
+  auto is_at = [&](u64 n) __attribute__((always_inline)) { return n < s->count && PROPERTIES(s)[n].key.word == 2 * index + 1 && !PROPERTIES(s)[n].flags; };
   if (is_at(index)) return index;
   if (s->count <= std::size(index_positions) && is_at(last_position(s, index))) return last_position(s, index);
   // They may be in order behind some names.
-  u64 from_end = s->count ? s->count - 1 + index - (PROPERTIES(s)[s->count - 1].key >> 1) : 0;
+  u64 from_end = s->count ? s->count - 1 + index - (PROPERTIES(s)[s->count - 1].key.word >> 1) : 0;
   return is_at(from_end) ? (i64)from_end : -1;
 }
 // An integer that is no element of "v", and fits a key.

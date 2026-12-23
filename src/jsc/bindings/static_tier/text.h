@@ -31,7 +31,7 @@ INLINE void note_length(u64 length) { if (UNLIKELY(length >= IMAGE)) reach_lengt
 INLINE P str_padded(u64 length, u32 wide, u64 padding) {
   note_length(length);
   P s = alloc_packed_text(16 + ((length + padding) << wide));
-  *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide };
+  set_sequence(s, STRING_TAG, length, P_R(s + 16), wide);
   return s;
 }
 INLINE P str_new(u64 length, u32 wide) { return str_padded(length, wide, 0); }
@@ -67,7 +67,7 @@ INLINE Chunk blended(Chunk first, u64 count, Chunk rest) { return (first & first
 INLINE Chunk followed_by(Chunk chunk, u64 count, P s) { return blended(chunk, count, rotated(CHUNK(DATA(s)), count)); }
 INLINE P str_short(Chunk chunk, u64 length) {
   P s = new_cell(32, false);
-  *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), 0 };
+  set_sequence(s, STRING_TAG, length, P_R(s + 16), 0);
   CHUNK(s + 16) = chunk;
   return s;
 }
@@ -77,7 +77,7 @@ constexpr u64 MAX_COPIED = 256;
 INLINE u32 roomy_bin(u64 length) { return bin_of((length + 47) & -16); }
 INLINE P str_in(u32 bin, u64 length) {
   P s = FENCING ? alloc_text(cell_size(bin)) : take_cell(bin);
-  *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), 0 };
+  set_sequence(s, STRING_TAG, length, P_R(s + 16), 0);
   return s;
 }
 INLINE i64 str_code(P s, u64 n) { return flatten(s), UNLIKELY(IS_WIDE(s)) ? ((u16*)DATA(s))[n] : ((u8*)DATA(s))[n]; }
@@ -89,7 +89,7 @@ INLINE P find_atom(P);
 OUTLINE P str_wide_unit(u32 code) {
   P s = (P)WIDE_UNITS + 20 * code;
   if (UNLIKELY(!HEADER(s))) {
-    *(Sequence*)s = Sequence { { IMMORTAL | STRING_TAG }, 1, P_R(s + 16), WIDE };
+    set_sequence(s, IMMORTAL | STRING_TAG, 1, P_R(s + 16), WIDE);
     str_put(s, 0, code);
     point_data(s, find_atom(s) + 16);
   }
@@ -129,7 +129,7 @@ INLINE P unowned(P s) {
 INLINE P str_view(P owner, P data, u64 length, B is_owned = false) {
   P s = is_owned ? take_owned<VIEWS>(VIEW_SIZE) : (unpile(owner), new_cell(VIEW_SIZE, false));
   if (UNLIKELY(LEN(owner) >= HUGE_TEXT)) PAGE_OF(data)->starts_view = true;
-  *(Sequence*)s = Sequence { { STRING_TAG | is_owned * IS_PILED }, length, P_R(data), IS_WIDE(owner) | VIEW };
+  set_sequence(s, STRING_TAG | is_owned * IS_PILED, length, P_R(data), IS_WIDE(owner) | VIEW);
   OWNER(s) = P_R(owner);
   return s;
 }

@@ -72,7 +72,7 @@ template<Pile pile> [[clang::preserve_most]] OUTLINE P add_to_pile(u64 size) {
   return raise_top(pile), cell;
 }
 template<Pile pile> INLINE P take_owned(u64 size) {
-  Address cell = piles[pile][top_of(pile)];
+  Address cell = loaded(piles[pile][top_of(pile)]);
   if (UNLIKELY(!cell || (pile >= VIEWS && !(HEADER(R_P(cell)) & IS_PILED)) || (!PILE_SIZES[pile] && size_of_cell(cell) - size > 3 * size))) {
     u32 bin = bin_of(size) + (pile < VIEWS) * BINS;
     return is_shut(pile) && size <= MAX_SMALL && has_cell(bin) ? take_from_run(bin) : add_to_pile<pile>(size);

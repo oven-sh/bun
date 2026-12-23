@@ -75,8 +75,8 @@ typedef struct Realm {
 } Realm;
 #define REALM ((const Realm*)R_P(program.realm))
 #define THROWING (*R_P(REALM->throwing))
-#define SHAPE(b) ((Shape*)R_P((b)->shape))
-#define PROPERTIES(s) ((Property*)R_P((s)->properties))
+#define SHAPE(b) ((Shape*)R_P(loaded((b)->shape)))
+#define PROPERTIES(s) ((Property*)R_P(loaded<offsetof(Shape, properties)>((s)->properties)))
 #define SLOT(b, n) STORED(R_P((b)->slots) + 8ul * (n))
 #define ELEMENT(a, n) STORED(DATA(a) + 8ul * (n))
 #define INFO(f) ((const FunctionInfo*)R_P(UNTYPED(u32, (f) + 20)))
@@ -89,7 +89,7 @@ INLINE B is_function(V v) { return has_tag(v, FUNCTION_TAG, HOST_FUNCTION_TAG); 
 INLINE B is_list(P o) { return TAG(o) - ARRAY_TAG < 2u; }
 // Of an object. A string has another use for that bit.
 INLINE B is_bodiless(P o) { return UNLIKELY(HEADER(o) & IS_BODILESS); }
-INLINE Body* body_of(P o) { return (Body*)(is_bodiless(o) ? R_P(UNTYPED(R, o + 4)) + sizeof(Shape) : o + (TAG(o) < ARRAY_TAG ? 4 : 16)); }
+INLINE Body* body_of(P o) { return (Body*)(is_bodiless(o) ? R_P(loaded<4>(*(R*)(o + 4))) + sizeof(Shape) : o + (TAG(o) < ARRAY_TAG ? 4 : 16)); }
 INLINE Shape* shape_of(P o) { return SHAPE(body_of(o)); }
 INLINE u32 struct_bits(P o) { return HEADER(o) & (MAX_DECLARED - 1) << STRUCT_SHIFT; }
 INLINE B is_packed(P o) { return UNLIKELY(struct_bits(o)) && TAG(o) == OBJECT_TAG; }
@@ -869,7 +869,7 @@ static P dyn_function(const FunctionInfo* info) {
 OUTLINE P array_slowly(u64 capacity) {
   u64 inside = capacity <= 16 ? capacity : 0;
   P a = new_cell(32 + 8 * inside, true);
-  *(Sequence*)a = Sequence { { ARRAY_TAG }, 0, P_R(a + 32), inside << 2 };
+  set_sequence(a, ARRAY_TAG, 0, P_R(a + 32), inside << 2);
   set_body(a + 16, REALM->empty_shape, REALM->array, 0, 0);
   array_reserve(a, capacity, 8);
   return a;
@@ -877,7 +877,7 @@ OUTLINE P array_slowly(u64 capacity) {
 INLINE P empty_array(u64 capacity) {
   P a = LIKELY(capacity <= 16) ? ready_cell(32 + 8 * capacity) : 0;
   if (UNLIKELY(!a)) return array_slowly(capacity);
-  *(Sequence*)a = Sequence { { ARRAY_TAG }, 0, P_R(a + 32), capacity << 2 };
+  set_sequence(a, ARRAY_TAG, 0, P_R(a + 32), capacity << 2);
   return set_body(a + 16, REALM->empty_shape, REALM->array, 0, 0), a;
 }
 static P dyn_array(u64 capacity) { return empty_array(capacity); }

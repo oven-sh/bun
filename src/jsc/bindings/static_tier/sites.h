@@ -111,10 +111,10 @@ public:
   u8* jump(u8* to, i64 distance) { return at = to, bytes(0xe9), number(distance - 5), at; }
 };
 
-// Only generated code has sites here.
+// The runtime's sites include moves. It keeps the flags.
 class ARM64Stub {
   enum : u32 { ADD = 0x8b000000, SUB = 0xcb000000, ADD_NUMBER = 0x91000000, SUB_NUMBER = 0xd1000000, BFM = 0xb3400000, UBFM = 0xd3400000, LOAD = 0xb8400000, STORE = 0xb8000000 };
-  enum : u32 { IS_ZERO = 0xb4000000, NOT_ZERO = 0xb5000000, LACKS_BIT = 0x36000000, ALWAYS = 0x5400000e, TRAP = 0xd4200000, PUSH = 0xa9bf03e0, POP = 0xa8c103e0 };
+  enum : u32 { IS_ZERO = 0xb4000000, NOT_ZERO = 0xb5000000, LACKS_BIT = 0x36000000, HAS_BIT = 0x37000000, ALWAYS = 0x5400000e, TRAP = 0xd4200000, PUSH = 0xa9bf03e0, POP = 0xa8c103e0 };
   u32 *at, site, value = site & 31, base = site >> 5 & 31, index = site >> 16 & 31, place = free_from(0), spare = free_from(place + 1);
 
   u32 free_from(u32 r) { return r == value || r == base || r == index ? free_from(r + 1) : r; }
@@ -130,16 +130,28 @@ class ARM64Stub {
     return land(from), done;
   }
 
+  B is_move(void) { return (site & 0x7fe0ffe0) == 0x2a0003e0; }
+  u32* skip_by_sign(u32 jump) { return skip(jump | 1u << 31 | 31 << 19 | spare); }
+  // Into "spare".
+  void narrow(WordForm form) {
+    u32* aligned = (shift(spare, value, 60), skip(IS_ZERO | spare));
+    // The addition shifts to the right.
+    op(TRAP), land(aligned), set_spare(UPPER_BIAS / 8), op(ADD | 1 << 22, spare, spare, value, 3);
+    u32* even = skip_without(4);
+    op(SUB_NUMBER, spare, spare, 0, form == KEY_WORD ? 2 : 1), land(even);
+  }
+  void narrow_if_upper(WordForm form) {
+    u32 *lower = (op(site), shift(spare, value, -32), skip(IS_ZERO | spare)), *other = (op(SUB_NUMBER, spare, spare, 0, UPPER_END / UPPER), skip_by_sign(LACKS_BIT));
+    narrow(form), shift(value, spare, 0), land(lower), land(other);
+  }
   void store(WordForm form) {
     u32* lower = (shift(spare, value, -32), skip(IS_ZERO | spare));
     if (form == DATA_WORD) memory(LOAD, TO_HEADER), op(BFM, spare, value, 64 - STRUCT_SHIFT, DATA_BITS - 1), memory(STORE, TO_HEADER), shift(spare, value, -DATA_BITS);
-    else if (form == SLOTS_WORD) op(SUB, spare, value, place), op(ADD_NUMBER, spare, spare, 0, 1);
+    else if (form == CELL_WORD) narrow(form);
     else {
-      u32* aligned = (shift(spare, value, 60), skip(IS_ZERO | spare));
-      // The addition shifts to the right.
-      op(TRAP), land(aligned), set_spare(UPPER_BIAS / 8), op(ADD | 1 << 22, spare, spare, value, 3);
-      u32* even = skip_without(4);
-      op(SUB_NUMBER, spare, spare, 0, 1), land(even);
+      u32* inside = (shift(spare, value, 59), skip(NOT_ZERO | spare));
+      u32* done = (narrow(form), otherwise(inside));
+      op(SUB, spare, value, place), op(ADD_NUMBER, spare, spare, 0, 1), land(done);
     }
     u32* done = (memory(STORE), otherwise(lower));
     op(site), land(done);
@@ -155,21 +167,33 @@ class ARM64Stub {
       op(ADD, value, value, place), op(SUB_NUMBER, value, value, 0, 1), done = otherwise(even);
     }
     u32* lower = skip_without(1);
-    u32* below = (set_spare(FIRST_UPPER_WORD), op(SUB, spare, value, spare), shift(spare, spare, -63), skip(NOT_ZERO | spare));
+    u32* odd = form == KEY_WORD ? skip(HAS_BIT | value) : nullptr;
+    u32* below = (set_spare(FIRST_UPPER_WORD), op(SUB, spare, value, spare), skip_by_sign(HAS_BIT));
+    u32* above = is_move() ? (set_spare(END_OF_UPPER_WORDS), op(SUB, spare, value, spare), skip_by_sign(LACKS_BIT)) : nullptr;
     set_spare(UPPER_BIAS / 8 - 1), op(SUB, value, value, spare), shift(value, value, -1), shift(value, value, 4);
-    for (u32* from : { lower, below, done }) land(from);
+    for (u32* from : { lower, odd, below, above, done }) land(from);
   }
 
 public:
-  static constexpr u32 size = 4;
+  u32 size = is_move() || site >> 25 == STORE >> 25 ? 4 : 0;
   static constexpr u64 REACH = 1 << 27;
   ARM64Stub(const u8* site) : site(*(const u32*)site) {}
   u8* write(u8* to, WordForm form) {
     at = (u32*)to, op(PUSH, place, 0, 0, spare);
+    if (is_move()) return site >> 31 ? narrow_if_upper(form) : load(form), op(POP, place, 0, 0, spare), (u8*)at;
     if (u32 offset = site >> 8 & 0x3ffc; site & 1 << 24) op(ADD_NUMBER, place, base, 0, offset & 4095), op(ADD_NUMBER | 1 << 22, place, place, 0, offset >> 12);
     else op(ADD, place, base, index, site >> 11 & 2);
     site & 1 << 22 ? load(form) : store(form);
     return op(POP, place, 0, 0, spare), (u8*)at;
+  }
+  // The same where there is little room. Equal sites call one routine, which is behind the first call. "shared" has the positions of those.
+  u8* write_call(u8* to, WordForm form, u32 position, auto& shared) {
+    constexpr u32 LINK = 30, SAVE = 0xf81f0ffe, CALL = 0x94000000, RESTORE = 0xf84107fe, RETURN = 0xd65f03c0;
+    if (value == LINK || base == LINK || index == LINK) return write(to, form);
+    auto routine = shared.add((u64)site << 2 | form, position + 16);
+    at = (u32*)to, op(SAVE), op(CALL | ((routine.iterator->value - position - 4) / 4 & 0x3ffffff)), op(RESTORE);
+    if (u32* past = routine.isNewEntry ? skip(ALWAYS) : nullptr) write((u8*)at, form), op(RETURN), land(past);
+    return (u8*)at;
   }
   u8* jump(u8* to, i64 distance) { return at = (u32*)to, op(0x14000000 | (distance / 4 & 0x3ffffff)), (u8*)at; }
 };
@@ -187,7 +211,10 @@ static std::span<const u32> sites_of_runtime(void) { return { __start_static_tie
 #else
 static std::span<const u32> sites_of_runtime(void) { return {}; }
 #endif
-// The stubs follow the code. The average one takes half of this.
+// On ARM64 the runtime's stubs have to be near it, so they come in front of the executable.
+constexpr u64 NEARBY = 1 << 19, ROOM_NEARBY = RUNTIME_HAS_SITES && Stub::REACH < CODE ? (2 << 20) - NEARBY : 0;
+extern "C" char __executable_start[];
+// The other stubs follow the code. The average one takes half of this.
 static u64 end_of_stubs(void) { return std::min(CODE + program.code_size + MAX_STUB / 2 * (program.site_count + sites_of_runtime().size()) + SEGMENT, CARDS - sizeof(Desk) - SEGMENT) & -SEGMENT; }
 
 // No code is changed in place. A copy takes the place of each stretch of pages in one step, so other threads may be running it.
@@ -196,8 +223,14 @@ class Patcher {
   struct Stretch { u64 start, end; };
   WTF::Vector<Site> sites;
   WTF::Vector<Stretch> stretches;
-  u64 page = getpagesize(), stubs = CODE + program.code_size, size_of_copies = 0, size = 0;
+  B is_nearby;
+  u64 page = getpagesize(), stubs = is_nearby ? NEARBY : CODE + program.code_size, size_of_copies = 0, size = 0;
+  WTF::HashMap<u64, u32> routines;
 
+  u8* write(auto& stub, u8* to, WordForm form, u32 position) {
+    if constexpr (ROOM_NEARBY > 0) if (is_nearby) return stub.write_call(to, form, position, routines);
+    return stub.write(to, form);
+  }
   // An executable may be trimmed of a function, whose addresses then have nothing, or traps.
   static B is_present(u64 address) {
     for (auto& segment : std::span((const Elf64_Phdr*)getauxval(AT_PHDR), getauxval(AT_PHNUM)))
@@ -207,8 +240,8 @@ class Patcher {
   B plan(void) {
     auto site_for = [](u32 entry, u32 start) { return Site { start + entry % (1 << FORM_SHIFT), WordForm(entry >> FORM_SHIFT) }; };
     if (!sites.tryReserveCapacity(sites_of_runtime().size() + program.site_count)) return false;
-    for (u32 entry : sites_of_runtime()) if (Site site = site_for(entry, 0); is_present(site.address)) sites.append(site);
-    for (u64 n = 0; n < program.site_count; n++) sites.append(site_for(UNTYPED(u32, notes + program.sites + 4 * n), CODE));
+    for (u32 entry : sites_of_runtime()) if (Site site = site_for(entry, 0); is_nearby == !!ROOM_NEARBY && is_present(site.address)) sites.append(site);
+    for (u64 n = 0; n < program.site_count && !is_nearby; n++) sites.append(site_for(UNTYPED(u32, notes + program.sites + 4 * n), CODE));
     std::ranges::sort(sites, {}, &Site::address);
     for (Site site : sites) {
       Stub stub((u8*)(u64)site.address);
@@ -217,10 +250,11 @@ class Patcher {
       if (stretches.isEmpty() || (start > stretches.last().end && stretches.last().start < CODE)) stretches.append({ start, start });
       size_of_copies += end - std::exchange(stretches.last().end, end);
       alignas(4) u8 trial[MAX_STUB];
-      size += stub.jump(stub.write(trial, site.form), 0) - trial;
+      size += stub.jump(write(stub, trial, site.form, size), 0) - trial;
     }
     u64 end = stubs + (size = (size + page - 1) & -page);
-    return size += size_of_copies, sites.isEmpty() || (end <= end_of_stubs() && end - sites[0].address < Stub::REACH);
+    if (size += size_of_copies, routines.clear(); sites.isEmpty()) return true;
+    return end <= (is_nearby ? std::min(NEARBY + ROOM_NEARBY, (u64)__executable_start) : end_of_stubs()) && end < sites[0].address + Stub::REACH && sites.last().address + 4 < stubs + Stub::REACH;
   }
   void fill(u8* copy) {
     u8 *first = copy + size_of_copies, *at = first;
@@ -228,7 +262,7 @@ class Patcher {
       for (memcpy(copy, (P)start, end - start); site < sites.end() && site->address < end; site++) {
         Stub stub((u8*)(u64)site->address);
         stub.jump(copy + (site->address - start), stubs + (at - first) - site->address);
-        at = stub.write(at, site->form), at = stub.jump(at, site->address + stub.size - (stubs + (at - first)));
+        at = write(stub, at, site->form, at - first), at = stub.jump(at, site->address + stub.size - (stubs + (at - first)));
       }
       copy += end - start;
     }
@@ -251,9 +285,12 @@ class Patcher {
   }
 
 public:
+  explicit Patcher(B is_nearby = false) : is_nearby(is_nearby) {}
   // Without success, the program goes on below 4 GB, which patched sites are right for too.
   [[gnu::cold, gnu::noinline]] B run(void) {
-    static std::optional<B> outcome;
+    static std::optional<B> outcomes[2];
+    auto& outcome = outcomes[is_nearby];
+    if (ROOM_NEARBY && !is_nearby && !Patcher(true).run()) return false;
     if (outcome || !plan()) return outcome == true;
     if (sites.isEmpty()) return true;
     // A lean process has not reserved their place.

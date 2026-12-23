@@ -9,17 +9,44 @@ INLINE B is_upper(u64 address) { return address - UPPER < upper_size; }
 // A table of sites has the form above the address.
 enum WordForm : u8 { CELL_WORD, SLOTS_WORD, DATA_WORD, KEY_WORD };
 constexpr u32 FORM_SHIFT = 30;
+#define SITE(instruction) "1: " instruction "\n.pushsection static_tier_sites,\"aR?\"\n.balign 4\n.long 1b + (%c[form] << 30)\n.popsection"
 // Elsewhere, each access has a test. The stubs of sites.h do what the code with those tests does.
 #if CPU(X86_64) && !defined(__PIC__) && !ASAN_ENABLED
 #define RUNTIME_HAS_SITES 1
-#define SITE(instruction) "1: " instruction "\n.pushsection static_tier_sites,\"aR?\"\n.balign 4\n.long 1b + (%c[form] << 30)\n.popsection"
 // The instruction does nothing, but names the register. Its offset is negative if that is to get the word.
 template<B is_key, i32 sign> INLINE u64 site_for(u64 x) {
   asm inline(SITE("nopl %c1(%%rax,%0)") : "+r"(x) : "i"(sign * (1 + is_key)), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
   return x;
 }
-// It is long enough for a jump.
-#define LONG_MOVE "%{disp32%} movl "
+// These are long enough for a jump. The word is so many bytes into its struct, whose start the stub may use too.
+template<WordForm form, i32 offset> INLINE Address load_site(const u32& word) {
+  Address address;
+  asm inline(SITE("%{disp32%} movl %1, %k0") : "=r"(address) : "m"(word), "m"((&word)[-offset / 4]), [form] "i"(form));
+  return address;
+}
+template<WordForm form, i32 offset> INLINE void store_site(u32& word, Address address) {
+  asm inline(SITE("%{disp32%} movl %k2, %0") : "=m"(word), "+m"((&word)[-offset / 4]) : "r"(address), [form] "i"(form));
+}
+// A branch has to reach the stubs from all of the runtime, and a debug build is too large for that.
+#elif CPU(ARM64) && !defined(__PIC__) && !ASAN_ENABLED && !ASSERT_ENABLED
+#define RUNTIME_HAS_SITES 1
+// The move has the width of its source.
+template<B is_key, i32 sign> INLINE u64 site_for(u64 x) {
+  if constexpr (sign < 0) asm inline(SITE("mov %0, %1") : "=r"(x) : "r"(x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
+  else asm inline(SITE("mov %w0, %w1") : "=r"(x) : "r"((u32)x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
+  return x;
+}
+// An operand in memory cannot have an offset here, but the start of the struct is mostly in a register.
+template<WordForm form, i32 offset> INLINE Address load_site(const u32& word) {
+  Address address;
+  auto* start = (const char(*)[offset + 4])((P)&word - offset);
+  asm inline(SITE("ldr %w0, [%1, %2]") : "=r"(address) : "r"(start), "i"(offset), "Q"(*start), [form] "i"(form));
+  return address;
+}
+template<WordForm form, i32 offset> INLINE void store_site(u32& word, Address address) {
+  auto* start = (char(*)[offset + 4])((P)&word - offset);
+  asm inline(SITE("str %w1, [%2, %3]") : "+Q"(*start) : "r"(address), "r"(start), "i"(offset), [form] "i"(form));
+}
 #else
 #define RUNTIME_HAS_SITES 0
 #endif
@@ -65,6 +92,14 @@ template<B is_key> struct Word {
 };
 // A P in storage.
 typedef Word<false> R;
+// For a word that has to be loaded anyway, which is then all that it takes.
+template<i32 offset = 0> INLINE Address loaded(const R& place) {
+#if RUNTIME_HAS_SITES
+  return load_site<CELL_WORD, offset>(place.word);
+#else
+  return place;
+#endif
+}
 
 // The slots of an object are storage, or lie in its own cell. Then the word is odd in the upper heap, and counts from its own place.
 struct Slots {
@@ -73,9 +108,7 @@ struct Slots {
   Slots(const Slots&) = delete;
   [[gnu::always_inline]] operator Address() const {
 #if RUNTIME_HAS_SITES
-    Address address;
-    asm inline(SITE(LONG_MOVE "%1, %k0") : "=r"(address) : "m"(word), [form] "i"(SLOTS_WORD));
-    return address;
+    return load_site<SLOTS_WORD, 8>(word);
 #else
     return LIKELY(!(word & 3)) ? word : tested();
 #endif
@@ -83,7 +116,7 @@ struct Slots {
   [[gnu::always_inline]] Address tested(void) const { return word & 1 ? (Address)this + word - 1 : word & 2 ? upper_address(word) : word; }
   [[gnu::always_inline]] void operator=(Address address) {
 #if RUNTIME_HAS_SITES
-    if (!__builtin_constant_p(address < UPPER)) asm inline(SITE(LONG_MOVE "%k1, %0") : "=m"(word) : "r"(address), [form] "i"(SLOTS_WORD));
+    if (!__builtin_constant_p(address < UPPER)) store_site<SLOTS_WORD, 8>(word, address);
     else
 #endif
     if (LIKELY(!(address >> 32)) || address % 32 == 0) word = word_for(address);

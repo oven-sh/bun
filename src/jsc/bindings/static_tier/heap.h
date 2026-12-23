@@ -521,10 +521,16 @@ INLINE u64 usable_size(u64 size) { return size <= MAX_SMALL ? bin_size(bin_of(si
 // The least size of a cell. Only inferred objects are that small.
 #define GRANULE (8ul << HAS_PARTS)
 INLINE u32 cell_size(u32 bin) { return std::max<u32>(bin_size(bin % BINS), bin < BINS || bin >= BINS + 4 ? 16 : GRANULE); }
+INLINE u32 upper_cell_size(u32 bin) { return bin - BINS < BINS ? (cell_size(bin) + 15) & -16 : (cell_size(bin) + 31) & -32; }
 INLINE B has_cell(u32 bin) { return state.runs[bin].free; }
 INLINE P take_from_run(u32 bin) {
   Run& run = state.runs[bin];
-  P cell = R_P(run.first + __builtin_ctzl(run.free) * run.size);
+  P cell = R_P(run.first + __builtin_ctzl(run.free) * (__builtin_constant_p(bin) ? cell_size(bin) : run.size));
+  // Or both terms would stay in registers.
+  asm inline("" : "+r"(cell));
+  // The stores to the cell do not have to wait for a branch, as they would for a multiplication.
+  if (__builtin_constant_p(bin) && upper_cell_size(bin) != cell_size(bin) && UNLIKELY(run.size != cell_size(bin)))
+    cell = R_P(*(volatile Address*)&run.first + __builtin_ctzl(*(volatile u64*)&run.free) * upper_cell_size(bin));
   __builtin_assume((u64)cell >= 16);
   __builtin_prefetch(cell + 384, 1);
   return run.free &= run.free - 1, cell;
@@ -653,9 +659,7 @@ struct Sequence {
   [[gnu::always_inline]] Sequence(Header header, u32 length = 0, Address data = 0, u32 extra = 0) : header(header), length(length), extra(extra) { point_at(data); }
   [[gnu::always_inline]] Address data(void) const {
 #if RUNTIME_HAS_SITES
-    Address data;
-    asm inline(SITE(LONG_MOVE "%1, %k0") : "=r"(data) : "m"(data_word), "m"(header), [form] "i"(DATA_WORD));
-    return data;
+    return load_site<DATA_WORD, 8>(data_word);
 #else
     return LIKELY(data_word >= LEAST_DATA) ? data_word : tested_data();
 #endif
@@ -674,9 +678,16 @@ INLINE P data_of(Sequence* p) {
 }
 #define DATA(p) data_of((Sequence*)(p))
 // These two have no barrier.
-INLINE void point_data(auto a, auto data) { ((Sequence*)a)->point_at((Address)data); }
+INLINE void point_data(auto a, auto data) {
+#if RUNTIME_HAS_SITES
+  if (!__builtin_constant_p((Address)data < UPPER)) return store_site<DATA_WORD, 8>(((Sequence*)a)->data_word, (Address)data);
+#endif
+  ((Sequence*)a)->point_at((Address)data);
+}
 INLINE void shift_data(auto a, i64 bytes) { point_data(a, ((Sequence*)a)->data() + bytes); }
 #define EXTRA(p) (((Sequence*)(p))->extra)
+// Quicker than to assign one. The compiler forgets what has been stored before the data.
+INLINE void set_sequence(P p, i32 header, u32 length, Address data, u32 extra) { HEADER(p) = header, point_data(p, data), LEN(p) = length, EXTRA(p) = extra; }
 INLINE void set_data(P a, P data) { point_data(a, data), note_store(a + 8); }
 #define MAX_LENGTH (1 << 29)
 static_assert(MAX_LENGTH < IMAGE);

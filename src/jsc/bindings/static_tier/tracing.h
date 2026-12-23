@@ -83,7 +83,7 @@ static Page* new_page(u32 bin) {
   P start = take_pages(PAGE, false);
   if (UNLIKELY(is_shunned(P_R(start) / PAGE))) start = skip_shunned_pages(start);
   new_cells += PAGE / size;
-  if (UNLIKELY(P_R(start) >= UPPER)) size = roundUpToMultipleOf(bin - BINS < BINS ? 16 : 32, size);
+  if (UNLIKELY(P_R(start) >= UPPER)) size = upper_cell_size(bin);
   // Nothing else writes the padding, and guesses read it.
   if (UNLIKELY(size != cell_size(bin)) && !CHECKING) memset(start, 0, PAGE);
   return &(*PAGE_OF(start) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
@@ -204,7 +204,7 @@ static std::array<R, 64> recent_prototypes;
 static B has_noted_prototypes;
 static void note_prototype(Address p) {
   if (has_noted_prototypes = true; p < first_own() || is_old(p)) return;
-  for (R& known : recent_prototypes) if (!known || known == p) return (void)(known = p);
+  for (R word = p; R& known : recent_prototypes) if (!known.word || known.word == word.word) return (void)(known = word);
   recent_prototypes[0] = 1;
 }
 

@@ -5,7 +5,7 @@ INLINE B fits_text(u64 bytes) { return LIKELY(bytes <= MAX_COPIED); }
 // With room for a chunk behind it.
 INLINE P take_text(u64 length, u32 wide) {
   P s = fenced(owned_cell<SHORT_TEXTS>(32 + (length << wide)), 32 + (length << wide));
-  return *(Sequence*)s = Sequence { { STRING_TAG | IS_PILED }, length, P_R(s + 16), wide }, s;
+  return set_sequence(s, STRING_TAG | IS_PILED, length, P_R(s + 16), wide), s;
 }
 // Or 0.
 OUTLINE P owned_text(u64 length, u32 wide) { return length << wide < HUGE_TEXT / 4 ? take_text(length, wide) : 0; }

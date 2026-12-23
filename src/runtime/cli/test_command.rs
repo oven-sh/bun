@@ -3632,23 +3632,24 @@ impl TestCommand {
 
         let should_fail_on_no_tests = !ctx.test_options.pass_with_no_tests
             && (failed_to_find_any_tests || summary.did_label_filter_out_all_tests());
-        if should_fail_on_no_tests
+        let has_failed = should_fail_on_no_tests
             || summary.fail > 0
             || (coverage_options.enabled
                 && coverage_options.fractions.failing
                 && coverage_options.fail_on_low_coverage)
             || !write_snapshots_success
             || !write_coverage_success
-            || reporter.jest.unhandled_errors_between_tests.get() > 0
-        {
+            || reporter.jest.unhandled_errors_between_tests.get() > 0;
+        if has_failed {
             vm.exit_handler.exit_code.set(1);
         }
         // The run of the `--global-setup` modules ends once everything is reported.
         if reporter.jest.global_setup.runs_setup.get() {
-            reporter
-                .jest
-                .global_setup
-                .finish(vm, GlobalSetup::Ending::Complete);
+            reporter.jest.global_setup.finish(
+                vm,
+                GlobalSetup::Ending::Complete,
+                u8::from(has_failed),
+            );
         }
         vm.exit_handler
             .skip_exit_listeners

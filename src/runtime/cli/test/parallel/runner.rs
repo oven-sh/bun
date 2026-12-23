@@ -229,8 +229,7 @@ pub(crate) fn run_as_coordinator(
     if coord.failed_to_spawn {
         if has_global_setup {
             drop(abort_guard);
-            vm.exit_handler.exit_code.set(1);
-            global_setup.finish(vm, Ending::Complete);
+            global_setup.finish(vm, Ending::Complete, 1);
         }
         Global::exit(1);
     }
@@ -255,9 +254,6 @@ pub(crate) fn run_as_coordinator(
         Output::flush();
         if has_global_setup {
             drop(abort_guard);
-            vm.exit_handler
-                .exit_code
-                .set(u8::try_from(code).unwrap_or(1));
             // Not every end here is a signal: the coverage report may have failed to write.
             let signal = abort_handler::ABORT_SIGNAL.load(core::sync::atomic::Ordering::Acquire);
             global_setup.finish(
@@ -266,6 +262,10 @@ pub(crate) fn run_as_coordinator(
                     0 => Ending::Complete,
                     _ => Ending::Interrupted,
                 },
+                u8::try_from(code)
+                    .ok()
+                    .filter(|code| *code != 0)
+                    .unwrap_or(1),
             );
         }
         Global::exit(code);

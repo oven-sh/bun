@@ -88,7 +88,14 @@ async function untilGone(pid: number, withinMs = Infinity) {
   const isAlive = () => {
     try {
       process.kill(pid, 0);
-      return true;
+    } catch {
+      return false;
+    }
+    if (!isLinux) return true;
+    // Its parent is gone. Where process 1 does not wait for what it adopts, it stays as a zombie, and has ended.
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat[stat.lastIndexOf(")") + 2] !== "Z";
     } catch {
       return false;
     }
@@ -1238,27 +1245,40 @@ describe.concurrent("--global-setup", () => {
               provide("url", server.url.href);
             }
           `,
+          "started.ts": `
+            import { writeFileSync } from "node:fs";
+            process.on("SIGTERM", () => {
+              writeFileSync("got-sigterm", "");
+              process.exit(0);
+            });
+            setInterval(() => {}, 1000);
+            writeFileSync("pid", String(process.pid));
+          `,
           "a.test.ts": `
             import { inject, test } from "vitest";
+            import { existsSync } from "node:fs";
             test("starts a process", async () => {
-              const child = Bun.spawn({
-                cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
-                env: process.env,
-                stdio: ["ignore", "ignore", "ignore"],
-              });
-              require("node:fs").writeFileSync("pid", String(child.pid));
+              Bun.spawn({ cmd: [process.execPath, "started.ts"], env: process.env, stdio: ["ignore", "ignore", "ignore"] });
+              while (!existsSync("pid")) await Bun.sleep(5);
               await fetch(inject("url")).catch(() => {});
               await new Promise(() => {});
             }, 60_000);
           `,
           "b.test.ts": passes,
         });
-        const { exitCode } = await runIn(String(dir), ["--global-setup", "./setup.ts", ...oneWorker]);
+        // With this flag, which the ASAN lanes set, the kernel kills that process with its worker, and it gets no SIGTERM.
+        const { exitCode } = await runIn(String(dir), ["--global-setup", "./setup.ts", ...oneWorker], {
+          BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
+        });
         const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
         const isGone = await untilGone(pid, 3000);
         // Not left behind by a run of this test that fails.
         if (!isGone) process.kill(pid, "SIGKILL");
-        expect({ isGone, exitCode }).toEqual({ isGone: true, exitCode: 1 });
+        expect({ isGone, gotSigterm: existsSync(join(String(dir), "got-sigterm")), exitCode }).toEqual({
+          isGone: true,
+          gotSigterm: true,
+          exitCode: 1,
+        });
       },
     );
 
@@ -1292,13 +1312,25 @@ describe.concurrent("--global-setup", () => {
       });
 
       // Setup sets it too, and a run that fails overrides it.
-      const inSetup = (testFile: string) =>
+      const inSetup = (testFile: string, inTeardown = "") =>
         run(
-          { "setup.ts": `export default () => { process.exitCode = 5; };`, "a.test.ts": testFile, "b.test.ts": passes },
+          {
+            "setup.ts": `export default () => { process.exitCode = 5; return () => { ${inTeardown} }; };`,
+            "a.test.ts": testFile,
+            "b.test.ts": passes,
+          },
           ["--global-setup", "./setup.ts", ...flags],
         );
-      const [passingAfter, failingAfter] = await Promise.all([inSetup(passes), inSetup(fails)]);
-      expect([passingAfter.exitCode, failingAfter.exitCode]).toEqual([5, 1]);
+      // What setup set is not a failure of the run, so teardown can take it back. A failure of the run stays.
+      const [passingAfter, failingAfter, takenBack, notTakenBack] = await Promise.all([
+        inSetup(passes),
+        inSetup(fails),
+        inSetup(passes, `process.exitCode = 0;`),
+        inSetup(fails, `process.exitCode = 0;`),
+      ]);
+      expect([passingAfter.exitCode, failingAfter.exitCode, takenBack.exitCode, notTakenBack.exitCode]).toEqual([
+        5, 1, 0, 1,
+      ]);
     });
   });
 

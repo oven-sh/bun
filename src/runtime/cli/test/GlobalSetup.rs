@@ -51,8 +51,8 @@ pub(crate) struct GlobalSetup {
     environment_changes: RefCell<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// This process runs the setup modules, and no test file.
     pub(crate) runs_setup: Cell<bool>,
-    /// Once that process has reported the run: the exit code of the run, which is not 0 if the run failed. See
-    /// `keep_failure`.
+    /// Once that process has reported the run: the exit code that the test files give the run, which is 0 if they
+    /// passed. What a setup module set as `process.exitCode` is not in it. See `keep_failure`.
     code_of_run: Cell<Option<u8>>,
     /// In the process that `supervise` started: the channel to the one that ran the setup modules.
     supervisor: OnceCell<SupervisorLink>,
@@ -341,8 +341,7 @@ impl GlobalSetup {
                 "<r><red>error<r>: globalSetup {} failed, so no test file was run",
                 bun_core::fmt::format_json_string_latin1(failure.module),
             );
-            vm.exit_handler.exit_code.set(1);
-            self.finish(vm, Ending::Complete);
+            self.finish(vm, Ending::Complete, 1);
         }
         let left_in: Box<[u8]> = FileSystem::get().top_level_dir().into();
         if *left_in != *cwd {
@@ -354,8 +353,7 @@ impl GlobalSetup {
                     "globalSetup left the directory {}, and bun test could not return to it, so no test file was run",
                     (bun_core::fmt::format_json_string_latin1(cwd),),
                 );
-                vm.exit_handler.exit_code.set(1);
-                self.finish(vm, Ending::Complete);
+                self.finish(vm, Ending::Complete, 1);
             }
             self.directory_of_setup.replace(Some(left_in));
         }
@@ -508,16 +506,21 @@ impl GlobalSetup {
         Output::flush();
     }
 
-    /// Ends the process that ran the setup modules, once the run is reported.
+    /// Ends the process that ran the setup modules, once the run is reported. `code_of_run` is the exit code that the test
+    /// files give the run: 0 if they passed.
     ///
     /// The exit code is `vm.exit_handler.exit_code`, which the setup and teardown functions can set as `process.exitCode`.
-    /// They cannot make a run that failed pass. A teardown function that fails, or an error in what the setup modules left
-    /// running, makes a run that passed fail. The `process.on("exit")` listeners of the setup modules run.
+    /// A code that is not 0 from the test files replaces what a setup function set, and nothing can make that run pass.
+    /// A teardown function that fails, or an error in what the setup modules left running, makes a run that passed fail.
+    /// The `process.on("exit")` listeners of the setup modules run.
     ///
     /// The teardown functions and those listeners run in the directory in which the setup functions left the process:
     /// a path that is relative to it still leads to what setup started.
-    pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending) -> ! {
-        self.code_of_run.set(Some(vm.exit_handler.exit_code.get()));
+    pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending, code_of_run: u8) -> ! {
+        self.code_of_run.set(Some(code_of_run));
+        if code_of_run != 0 {
+            vm.exit_handler.exit_code.set(code_of_run);
+        }
         let mut is_where_setup_left = true;
         if let Some(directory) = self.directory_of_setup.take()
             && let Err(error) = vm.set_process_cwd(&bun_core::ZBox::from_bytes(&directory))
@@ -1221,15 +1224,11 @@ pub(crate) fn supervise(
         }
     });
 
-    let exit_code = &vm.exit_handler.exit_code;
-    match &status {
-        Some(Status::Exited(exited)) if exited.code == 0 => {}
-        Some(Status::Exited(exited)) => exit_code.set(exited.code),
-        Some(Status::Signaled(signal)) => {
-            exit_code.set(bun_sys::SignalCode(*signal).to_exit_code());
-        }
-        Some(Status::Err(_) | Status::Running) | None => exit_code.set(1),
-    }
+    let mut code_of_run = match &status {
+        Some(Status::Exited(exited)) => exited.code,
+        Some(Status::Signaled(signal)) => bun_sys::SignalCode(*signal).to_exit_code(),
+        Some(Status::Err(_) | Status::Running) | None => 1,
+    };
     let ends_this_process = |signal: u8| !ignored_signals.contains(&i32::from(signal));
     // A signal that reached this process too ends the run as it does without setup modules, unless this process ignores
     // it. Any other signal, or a wait for that process that failed, is a crash that it could not report.
@@ -1254,7 +1253,7 @@ pub(crate) fn supervise(
         bun_core::pretty_errorln!(
             "<r><red>error<r>: something wrote to file descriptor 3 of the process that runs the test files, which is its channel to the process that ran the globalSetup modules",
         );
-        exit_code.set(1);
+        code_of_run = 1;
     }
 
     // From here on a signal ends this process, also in a teardown function that does not return.
@@ -1281,5 +1280,9 @@ pub(crate) fn supervise(
         drop(in_foreground);
         was_interrupted.then_some(libc::SIGINT as u8)
     };
-    global_setup.finish(vm, killed_by.map_or(Ending::Complete, Ending::KilledBy))
+    global_setup.finish(
+        vm,
+        killed_by.map_or(Ending::Complete, Ending::KilledBy),
+        code_of_run,
+    )
 }

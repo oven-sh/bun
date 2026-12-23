@@ -23,6 +23,7 @@ import {
   DirectoryTree,
   isLinux,
   isMusl,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   pathWithGit,
@@ -1368,6 +1369,68 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
     chmodSync(join(String(fakeGit), "git"), 0o755);
     expect(await commitWithPath(String(fakeGit))).toContain(`error: failed to create the diff: ${message}`);
   });
+
+  describe.skipIf(isWindows || isRoot)("bun patch --commit when a folder can't be opened", () => {
+    const folder = "node_modules/bundled-transitive";
+
+    /** `script` runs in front of git, when the nested packages are out of the folder. */
+    async function commitWithScript(dir: string, env: Env, script: string) {
+      try {
+        using bin = tempDir("bun-patch-fake-git", { "git": `#!/bin/sh\n${script}\nexec '${Bun.which("git")}' "$@"\n` });
+        chmodSync(join(String(bin), "git"), 0o755);
+        return await runBun(dir, withPath(env, `${bin}:${PATH}`), "patch", "--commit", folder);
+      } finally {
+        for (const name of readdirSync(join(dir, "node_modules"))) {
+          const nested = join(dir, "node_modules", name, "node_modules");
+          if (existsSync(nested)) chmodSync(nested, 0o755);
+        }
+      }
+    }
+
+    test("the node_modules of the package", async () => {
+      await using project = await installedProject(bundledAndNested);
+      const { dir, env } = project;
+      await bunOk(dir, env, "patch", "bundled-transitive");
+      const before = tree(join(dir, "node_modules"));
+
+      // Only git can read it, and would put the nested package in the patch.
+      chmodSync(join(dir, folder, "node_modules"), 0);
+      const { stderr, exitCode } = await commitWithScript(dir, env, `chmod 755 ${folder}/node_modules`);
+      expect(stderr).toContain(`EACCES: Permission denied: failed to prepare ${join(dir, folder)} for the diff`);
+      expect({ tree: tree(join(dir, "node_modules")), patches: existsSync(join(dir, "patches")) }).toEqual({
+        tree: before,
+        patches: false,
+      });
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      ["succeeds", "", 0],
+      ["fails", "exit 128", 1],
+    ])("the folder that the nested packages were moved to, and git %s", async (_name, git, expectedExitCode) => {
+      await using project = await installedProject(bundledAndNested);
+      const { dir, env } = project;
+      await bunOk(dir, env, "patch", "bundled-transitive");
+      await Bun.write(join(dir, folder, "index.js"), patched);
+      await bunOk(dir, env, "patch", "--commit", folder);
+      await bunOk(dir, env, "patch", "bundled-transitive");
+      await Bun.write(join(dir, folder, "index.js"), "// second edit\n");
+
+      const { stderr, exitCode } = await commitWithScript(
+        dir,
+        env,
+        `chmod 0 node_modules/.bun-tmp-*/node_modules\n${git}`,
+      );
+      expect(stderr).toMatch(/failed to move .*\.bun-tmp-\w+ back into package folder: EACCES/);
+      expect(exitCode).toBe(expectedExitCode);
+
+      await bunOk(dir, env, "install");
+      expect({
+        index: await Bun.file(join(dir, folder, "index.js")).text(),
+        nested: await installedVersion(dir, folder, "node_modules", "one-dep"),
+      }).toEqual({ index: "// second edit\n", nested: "1.0.0" });
+    });
+  });
 });
 
 // `bun patch` moves the package folder aside and moves the copy into its place. Windows can't rename a folder while a
@@ -2128,6 +2191,17 @@ describe.concurrent("bun patch keeps the node_modules of the package", () => {
     ]);
     expect(await versions()).toEqual({ bundled: "1.0.0", nested: "1.0.0" });
     expect(await Bun.file(join(nodeModules, "no-deps", "index.js")).text()).toBe(patched);
+  });
+
+  test("a file named node_modules is an edit like any other", async () => {
+    await using project = await installedProject({ dependencies: { "no-deps": "1.0.0" } });
+    const { dir, env } = project;
+    await bunOk(dir, env, "patch", "no-deps");
+    await Bun.write(join(dir, "node_modules", "no-deps", "node_modules"), "a file\n");
+    await bunOk(dir, env, "patch", "--commit", "no-deps");
+
+    const patch = await Bun.file(join(dir, "patches", "no-deps@1.0.0.patch")).text();
+    expect(patch.match(/^diff --git .*$/gm)).toEqual(["diff --git a/node_modules b/node_modules"]);
   });
 
   // The dependencies that are not bundled are links next to the package in its store entry.

@@ -1370,6 +1370,7 @@ pub(crate) fn generate_entry_point_tail_js(
 
         line_limit: c.line_limit(),
         minify_whitespace: c.options.minify_whitespace,
+        minify_identifiers: c.options.minify_identifiers,
         print_dce_annotations: c.options.emit_dce_annotations,
         minify_syntax: c.options.minify_syntax,
         mangled_props: Some(&c.mangled_props),

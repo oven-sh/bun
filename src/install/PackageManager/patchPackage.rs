@@ -825,8 +825,10 @@ impl HiddenFromDiff {
             }
         }
 
-        let Ok(nested) = self.folder.open_dir(b"node_modules", ITERATE) else {
-            return Ok(());
+        let nested = match self.folder.open_dir(b"node_modules", ITERATE) {
+            Ok(dir) => dir,
+            Err(e) if matches!(e.get_errno(), sys::E::ENOENT | sys::E::ENOTDIR) => return Ok(()),
+            Err(e) => return Err(e),
         };
         // The bundled dependencies, which are part of the package.
         let bundled = match Dir::cwd().open_dir(
@@ -844,13 +846,22 @@ impl HiddenFromDiff {
     }
 
     fn restore(&self) -> sys::Result<()> {
-        if let Ok(stash) = self.stash.open_dir(b"node_modules", ITERATE) {
-            let nested = self
-                .folder
-                .make_open_path(b"node_modules", Default::default())?;
-            move_entries_absent_from(&stash, Some(&nested), &nested, true)?;
-        }
-        move_entries_absent_from(&self.stash, Some(&self.folder), &self.folder, false)
+        let nested = self.restore_nested();
+        // Even if that failed: an install replaces a folder that has no tag, and the edits in it.
+        let tags = move_entries_absent_from(&self.stash, Some(&self.folder), &self.folder, false);
+        nested.and(tags)
+    }
+
+    fn restore_nested(&self) -> sys::Result<()> {
+        let stash = match self.stash.open_dir(b"node_modules", ITERATE) {
+            Ok(dir) => dir,
+            Err(e) if e.get_errno() == sys::E::ENOENT => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let nested = self
+            .folder
+            .make_open_path(b"node_modules", Default::default())?;
+        move_entries_absent_from(&stash, Some(&nested), &nested, true)
     }
 }
 

@@ -13581,6 +13581,18 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
       "a = async do {\n  (await)[(b, c)];\n};\n",
     ],
     [
+      "a.ts",
+      "function* a() {\n  «yield  [b, c];»\n}\n",
+      "function* a() {\n  yield [b, c];\n}\n",
+      "function* a() {\n  yield[(b, c)];\n}\n",
+    ],
+    [
+      "a.js",
+      "function* a() {\n  b = do «{ yield  [c, d]; }»;\n}\n",
+      "function* a() {\n  b = do {\n    yield [c, d];\n  };\n}\n",
+      "function* a() {\n  b = do {\n    yield[(c, d)];\n  };\n}\n",
+    ],
+    [
       "a.cjs",
       "async function a() {\n  «b  () <!-- c\n  d  ();»\n}\n",
       "async function a() {\n  b(); <!-- c\n  d();\n}\n",

@@ -700,6 +700,8 @@ pub struct Dialect {
     /// Reads the proposals that Prettier turns on in Babel, and doesn't recover from errors. See `proposals/` in
     /// `bun_sema_parser`.
     pub proposals: bool,
+    /// The text is a part of a generator's body.
+    pub in_generator: bool,
 }
 
 impl Dialect {
@@ -729,6 +731,7 @@ impl Dialect {
             flow: None,
             module_or_script: false,
             proposals: false,
+            in_generator: false,
         }
     }
 

@@ -805,6 +805,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         {
             context |= ctx::AWAIT;
         }
+        if options.dialect.in_generator {
+            context |= ctx::YIELD;
+        }
         Parser {
             lx,
             f: file,

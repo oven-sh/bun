@@ -25,7 +25,7 @@ use bun_core::env_var::feature_flag;
 use bun_core::strings;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
-use bun_format::range::ParseRange;
+use bun_format::range::{ParseRange, RangeKind};
 use bun_format::settled::Verdict;
 use bun_format::syntax_error::{Message, SyntaxError};
 use bun_format::tailwind::Tailwind;
@@ -438,6 +438,7 @@ impl<'h> How<'h> {
         };
         let dialect = Dialect {
             proposals: self.proposals,
+            in_generator: self.range.is_some_and(|it| it.is_in_generator),
             ..dialect
         };
         let options = SummaryOptions {
@@ -1084,10 +1085,10 @@ fn print<'a>(
         )));
     }
     let mut out = Vec::new();
-    let parse = |part: &[u8], range, then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
-        let kind = match range {
-            ParseRange::LikeFile => how.kind,
-            ParseRange::WithTopLevelAwait => ProgramKind::Module,
+    let parse = |part: &[u8], range: ParseRange, then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
+        let kind = match range.kind {
+            RangeKind::LikeFile => how.kind,
+            RangeKind::WithTopLevelAwait => ProgramKind::Module,
         };
         let how = How {
             kind,

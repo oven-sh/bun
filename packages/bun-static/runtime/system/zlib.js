@@ -114,7 +114,7 @@ class Handle {
   }
   /** "result" is what "native" returned if that was quick. The two views stay attached meanwhile. */
   #answer(use, input, out, isQuick, result, native, ...args) {
-    const call = holdViews({ views: [input, out], place: 0 });
+    const call = holdViews({ views: [originals?.get(input) ?? input, out], place: 0 });
     const finish = result => {
       releaseViews(call);
       ((this.#isBusy = false), $sys.setContext(this.#context));
@@ -258,10 +258,13 @@ class Handle {
       this.#succeeded(streamError("Failed to set parameters"));
   }
 }
+/** The engine's input, by its copy. */
+let originals;
 /** A memory of WebAssembly detaches its buffer when it grows. */
 function lastingBytes(input) {
   const bytes =
     input === null || ($prelude.isHost(input) && !(input.buffer ?? input).byteLength) ? NOTHING : $steadyBytes(input);
+  if (bytes.length && $prelude.isHost(input)) (originals ??= new WeakMap()).set(bytes, input);
   return bytes.length && isOfWasm(bytes) ? new Uint8Array(bytes) : bytes;
 }
 /** The engine words the error. */

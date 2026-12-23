@@ -115,7 +115,7 @@ function atOnce(name, mode) {
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
     const { holdViews, releaseViews } = require("./attached");
-    const call = holdViews({ views: input, place: 0 });
+    const call = holdViews({ views: $prelude.isHost(data) ? data : input, place: 0 });
     return new Promise(resolve => {
       // A short input can expand to any size.
       if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));

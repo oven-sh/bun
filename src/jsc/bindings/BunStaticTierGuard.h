@@ -93,7 +93,8 @@ public:
             args.append(JSC::jsUndefined());
             args.append(JSC::identifierToSafePublicJSValue(vm, JSC::Identifier::fromUid(vm, name.uid())));
             JSObject* method = tables->methods[HasOwn];
-            JSValue found = JSC::call(tables->main, method, JSC::getCallData(method), handler, args);
+            JSValue flags = JSValue::decode(Bun__StaticTier__peekFlags(wrapper, JSValue::encode(args.at(1))));
+            JSValue found = flags ? JSC::jsBoolean(flags.asNumber() >= 0) : JSC::call(tables->main, method, JSC::getCallData(method), handler, args);
             RETURN_IF_EXCEPTION(scope, rethrow(caller, tables->main, scope));
             isOwn = found.isTrue();
             if (JSValue known = knownPrototype(handler); known && !isOwn)

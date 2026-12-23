@@ -547,7 +547,12 @@ extern "C" void Bun__StaticTier__expectRealms(bool hasTimeout)
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
 {
-    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key))) : 0;
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), false)) : 0;
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
+{
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), true)) : 0;
 }
 
 extern "C" void Bun__StaticTier__noteSource()
@@ -880,6 +885,7 @@ extern "C" void Bun__StaticTier__noteSource() {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
 extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, JSC::EncodedJSValue, const WTF::String&, JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}

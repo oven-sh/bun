@@ -45,10 +45,10 @@ static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
   if (flags >= ACCESSOR || SLOT(b, n) == HOLE) return {};
   return op == FLAGS_OP ? JSC::jsNumber(flags) : known_value(SLOT(b, n));
 }
-// In place of the trap "get". Undefined stands for the "length" of an array.
-static JSValue peek_member(JSObject* wrapper, JSValue name) {
+// In place of the trap "get", or of a request for the flags. Undefined stands for the "length" of an array.
+static JSValue peek_member(JSObject* wrapper, JSValue name, B wants_flags) {
   if (!BRIDGE.exposed || BRIDGE.is_answering) return {};
-  if (!name.isUndefined()) return peek(GET_OP, 2, wrapper, name);
+  if (!name.isUndefined()) return peek(wants_flags ? FLAGS_OP : GET_OP, 2, wrapper, name);
   JSObject* handler = handler_of(wrapper);
   V o = handler ? dyn_table(TABLE_GET, 0, BRIDGE.exposed, f64_V(handler->getDirect(0).asNumber()), 0) : 0;
   if (!is_plain_list(o)) return {};

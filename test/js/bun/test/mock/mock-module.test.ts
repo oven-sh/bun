@@ -8,6 +8,7 @@
 import { describe, expect, jest, mock, spyOn, test, vi } from "bun:test";
 import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readdirSync } from "node:fs";
+import { type } from "node:os";
 import { join } from "node:path";
 import { default as defaultValue, fn, iCallFn, rexported, rexportedAs, variable } from "./mock-module-fixture";
 import * as spyFixture from "./spymodule-fixture";
@@ -1013,6 +1014,308 @@ describe.concurrent("the original of a mocked module", () => {
         `,
       },
       2,
+    );
+  });
+
+  // The factory of such a mock is called before the mock is registered.
+  describe("that the mock patches in place", () => {
+    const wrap = (name: string) => `({ ...real, ${name}: () => "mocked " + real.${name}() })`;
+    const factories = (specifier: string, name: string) => ({
+      "importOriginal()": `vi.mock("${specifier}", async importOriginal => { const real = await importOriginal(); return ${wrap(name)}; });`,
+      "vi.importActual()": `vi.mock("${specifier}", async () => { const real = await vi.importActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual()": `jest.mock("${specifier}", () => { const real = jest.requireActual("${specifier}"); return ${wrap(name)}; });`,
+      "vi.importActual() after require()": `vi.mock("${specifier}", async () => { require("./dep"); const real = await vi.importActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual() after require()": `jest.mock("${specifier}", () => { require("./dep"); const real = jest.requireActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual() in a getter": `jest.mock("${specifier}", () => ({ get ${name}() { const real = jest.requireActual("${specifier}"); return ${wrap(name)}.${name}; } }));`,
+    });
+    const files = [
+      ["os", "type", type()],
+      ["./mod", "fn", "real-fn"],
+      ["esm-pkg", "hello", "real-hello"],
+      ["cjs-pkg", "hello", "real-hello"],
+    ].flatMap(([specifier, name, real]) =>
+      Object.entries(factories(specifier, name)).map(([how, mock]) =>
+        [mock, ""].map(
+          mock => `
+            import { expect, jest, test, vi } from "bun:test";
+            import { ${name} } from "${specifier}";
+            ${mock}
+            test("${how} of ${specifier}", () => expect(${name}()).toBe("${mock && "mocked "}${real}"));
+          `,
+        ),
+      ),
+    );
+
+    test.each([
+      ["an earlier test file", files.flatMap(([mocked, real]) => [real, mocked, real]), []],
+      ["a preload", files.flat(), ["--preload=./preload.ts"]],
+    ])("after %s loaded it", async (_, texts, flags) => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "preload.ts": `import "os"; import "./mod"; import "esm-pkg"; import "cjs-pkg";`,
+          ...Object.fromEntries(texts.map((text, index) => [`${index}.test.ts`, text])),
+        },
+        texts.length,
+        [...flags, ...texts.map((_, index) => `./${index}.test.ts`)],
+      );
+    });
+
+    test("in nested factories that collect garbage", async () => {
+      const files = [1, 2, 3, 4, 5].map(round => `./${round}.test.ts`);
+      const text = `
+        import { expect, jest, mock, test, vi } from "bun:test";
+        import * as inner from "./inner.mjs";
+        import * as outer from "./outer.mjs";
+        import "./throws.mjs";
+        test("originals", async () => {
+          let imported;
+          mock.module("./outer.mjs", () => {
+            mock.module("./inner.mjs", () => ({
+              get name() {
+                Bun.gc(true);
+                const actual = [jest.requireActual("./inner.mjs"), jest.requireActual("./outer.mjs")];
+                return () => actual.map(real => real.name()).join();
+              },
+            }));
+            expect(() => mock.module("./throws.mjs", () => { throw new Error("from the factory"); })).toThrow("from the factory");
+            Bun.gc(true);
+            imported = vi.importActual("./outer.mjs");
+            const real = jest.requireActual("./outer.mjs");
+            return { name: () => "mocked " + real.name() };
+          });
+          expect([outer.name(), inner.name(), (await imported).name()]).toEqual(["mocked outer", "inner,outer", "outer"]);
+          expect(jest.requireActual("./throws.mjs")).toBe(require("./throws.mjs"));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "outer.mjs": `export const name = () => "outer";`,
+          "inner.mjs": `export const name = () => "inner";`,
+          "throws.mjs": `export const name = () => "throws";`,
+          ...Object.fromEntries(files.map(file => [file, text])),
+        },
+        files.length,
+        files,
+      );
+    });
+
+    test("a package that was the original of a mock in an earlier test file", async () => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "1.test.ts": `
+            import { expect, test, vi } from "vitest";
+            import { hello } from "esm-pkg";
+            vi.mock("esm-pkg", async importOriginal => ({ ...(await importOriginal()), hello: () => "first" }));
+            test("first", () => expect(hello()).toBe("first"));
+          `,
+          "2.test.ts": `
+            import { expect, jest, test } from "bun:test";
+            import { hello } from "esm-pkg";
+            ${factories("esm-pkg", "hello")["jest.requireActual()"]}
+            test("second", () => expect(hello()).toBe("mocked real-hello"));
+          `,
+        },
+        2,
+        ["./1.test.ts", "./2.test.ts"],
+      );
+    });
+
+    test("a builtin, with an export that is made on first use", async () => {
+      await expectFixturesToPass(
+        {
+          "builtin.test.ts": `
+            import { expect, test, vi } from "vitest";
+            import fs from "node:fs";
+            test("fs", async () => {
+              let originals;
+              await vi.doMock("node:fs", async importOriginal => {
+                originals = await Promise.all([vi.importActual("node:fs"), importOriginal()]);
+                return { ReadStream: "mocked" };
+              });
+              expect(Object.getOwnPropertyDescriptor(fs, "ReadStream").get).toBeTypeOf("function");
+              expect((await import("node:fs")).ReadStream).toBe("mocked");
+              expect(originals[0]).toBe(originals[1]);
+              expect(originals[0]).toBe(await vi.importActual("node:fs"));
+              expect(originals[0].ReadStream).toBe(fs.ReadStream);
+            });
+          `,
+        },
+        1,
+      );
+    });
+
+    test.each([
+      ["await vi.importActual", `expect(() => require("./mod")).toThrow("require() async module");`],
+      ["jest.requireActual", `expect(require("./mod")).toBe(mod);`],
+    ])("require() does not run it again while the factory that called %s() is pending", async (load, meanwhile) => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "pending.test.ts": `
+              import { expect, jest, mock, test, vi } from "bun:test";
+              import * as mod from "./mod";
+              test("pending", async () => {
+                const patched = mock.module("./mod", async () => {
+                  const real = ${load}("./mod");
+                  await 1;
+                  return { ...real, value: "mocked" };
+                });
+                ${meanwhile}
+                await patched;
+                expect([mod.value, globalThis.loads]).toEqual(["mocked", 1]);
+              });
+            `,
+        },
+        1,
+      );
+    });
+
+    test("jest.requireActual() gives what require() gives", async () => {
+      await expectFixturesToPass(
+        {
+          "functions.mjs": `export function named() {}`,
+          "default.mjs": `export const named = "real"; export default "real";`,
+          "marked.mjs": `export const named = "real", __esModule = false;`,
+          "module-exports.mjs": `const value = ["real"]; export { value as "module.exports" };`,
+          "object.json": `{ "named": "real" }`,
+          "text.txt": `real`,
+          "typed.txt": `real`,
+          "low.mjs": `export const low = "real";`,
+          "barrel.mjs": `export { low, low as "0", low as __esModule } from "./low.mjs"; export const own = () => "real";`,
+          "another.mjs": `export const named = "real";`,
+          "hands-on.cjs": `module.exports = require("./another.mjs");`,
+          "shape.test.js": `
+            import { expect, jest, mock, test } from "bun:test";
+            const shape = value => [value.__esModule, Object.getOwnPropertyNames(value), { ...value }];
+            test.each([
+              ["./functions.mjs", () => import("./functions.mjs")],
+              ["./default.mjs", () => import("./default.mjs")],
+              ["./marked.mjs", () => import("./marked.mjs")],
+              ["./module-exports.mjs", () => import("./module-exports.mjs")],
+              ["./object.json", () => import("./object.json")],
+              ["./text.txt", () => import("./text.txt")],
+            ])("%s", async (file, load) => {
+              await load();
+              const required = shape(require(file));
+              delete require.cache[require.resolve(file)];
+              await load();
+              let actual;
+              mock.module(file, () => ((actual = jest.requireActual(file)), { named: "mocked", default: "mocked" }));
+              const [marker, names, values] = shape(actual);
+              expect([marker, names, Object.keys(values)]).toEqual([required[0], required[1], Object.keys(required[2])]);
+              expect(Object.values(values)).not.toContain("mocked");
+            });
+            test("the namespace of another module", () => {
+              const required = require("./hands-on.cjs");
+              let actual;
+              mock.module("./hands-on.cjs", () => ((actual = jest.requireActual("./hands-on.cjs")), {}));
+              expect(actual).toBe(required);
+            });
+            test("a file that was imported with a type", async () => {
+              await import("./typed.txt", { with: { type: "text" } });
+              let actual;
+              mock.module("./typed.txt", () => ((actual = jest.requireActual("./typed.txt")), { default: "mocked" }));
+              expect(actual.default).toBe("real");
+            });
+            test("an export that throws", async () => {
+              mock.module("./low.mjs", () => ({ get low() { throw new Error("from the getter"); } }));
+              const barrel = await import("./barrel.mjs");
+              let actual;
+              mock.module("./barrel.mjs", () => ((actual = jest.requireActual("./barrel.mjs")), { own: () => "mocked " + actual.own() }));
+              expect([barrel.own(), Object.getOwnPropertyNames(actual)]).toEqual(["mocked real", ["0", "__esModule", "low", "own"]]);
+              for (const name of ["0", "__esModule", "low"]) expect(() => actual[name]).toThrow("from the getter");
+              expect(() => ({ ...actual })).toThrow("from the getter");
+            });
+          `,
+        },
+        9,
+      );
+    });
+
+    test("jest.requireActual() of a module that has yet to initialize an export", async () => {
+      await expectFixturesToPass(
+        {
+          "early.mjs": `
+            import { jest, mock } from "bun:test";
+            export function hoisted() {}
+            let actual;
+            mock.module("./early.mjs", () => ((actual = jest.requireActual("./early.mjs")), {}));
+            export const late = "real";
+            export const read = () => actual.late;
+          `,
+          "early.test.js": `
+            import { expect, test } from "bun:test";
+            import { read } from "./early.mjs";
+            test("late", () => expect(read()).toBe("real"));
+          `,
+        },
+        1,
+      );
+    });
+
+    test("a builtin outside of bun test", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            import { mock, vi } from "bun:test";
+            import * as os from "node:os";
+            await mock.module("node:os", async () => ({ ...(await vi.importActual("node:os")), type: () => "mocked" }));
+            console.log(os.type());
+          `,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "mocked\n", stderr: "", exitCode: 0 });
+    });
+
+    test("jest.requireActual() of a module that has yet to pass its top-level await says so", async () => {
+      await expectFixturesToPass(
+        {
+          "waits.ts": `
+            import { jest, mock } from "bun:test";
+            export let message;
+            try {
+              mock.module("./waits", () => ({ ...jest.requireActual("./waits") }));
+            } catch (error) {
+              message = error.message;
+            }
+            await 1;
+          `,
+          "await.test.ts": `
+            import { expect, test } from "bun:test";
+            import { message } from "./waits";
+            test("message", () => expect(message).toStartWith("require() async module"));
+          `,
+        },
+        1,
+      );
+    });
+  });
+
+  test("of a builtin, after Bun.plugin.clearAll()", async () => {
+    await expectFixturesToPass(
+      {
+        "builtin.test.ts": `
+          import { expect, test, vi } from "vitest";
+          test("os", async () => {
+            let original;
+            vi.doMock("node:os", async importOriginal => {
+              Bun.plugin.clearAll();
+              original = await importOriginal();
+              return {};
+            });
+            await import("node:os");
+            expect(original.type).toBe(require("node:os").type);
+          });
+        `,
+      },
+      1,
     );
   });
 

@@ -581,7 +581,7 @@ pub(crate) fn suite_hook(
     } else {
         ("second", format!("The suite is the third argument: {name}((runSuite, {{}}, suite) => {{}})"))
     };
-    let error = match ContextParameter::of(callback, context_index) {
+    let error = match ContextParameter::of(global, callback, context_index)? {
         ContextParameter::Absent => return Ok(callback),
         ContextParameter::TextLeftOut if !has_fixtures => return Ok(callback),
         ContextParameter::TextLeftOut => global.create_error_instance(format_args!("{name}(): {TEXT_LEFT_OUT}")),

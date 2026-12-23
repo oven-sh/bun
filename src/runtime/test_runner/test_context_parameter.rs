@@ -4,7 +4,8 @@ use bun_ast::b::B;
 use bun_ast::expr::Data;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{G, Stmt};
-use bun_jsc::JSValue;
+use bun_core::strings;
+use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
 /// Parsed at most once. The rows of an `.each()` / `.for()` table share one.
 pub(crate) type SharedContextParameter = std::rc::Rc<core::cell::OnceCell<ContextParameter>>;
@@ -24,6 +25,7 @@ pub(crate) enum ContextParameter {
 pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)";
 
 unsafe extern "C" {
+    safe fn Bun__JSFunction__behindBindingsAndProxies(function: JSValue) -> JSValue;
     safe fn Bun__JSFunction__sourceFromParameters(
         function: JSValue,
         is_arrow_function: &mut bool,
@@ -35,8 +37,37 @@ unsafe extern "C" {
 }
 
 impl ContextParameter {
+    /// As in Vitest, a wrapper names the parameters of the function that it wraps with a `toString` of its own.
     #[optimize(size)]
-    pub(crate) fn of(function: JSValue, index: usize) -> ContextParameter {
+    pub(crate) fn of(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
+        let overridden = bun_jsc::cpp::Bun__JSFunction__overriddenSource(global, function)?;
+        if overridden.is_undefined() {
+            return Ok(Self::of_own_source(function, index));
+        }
+        let text = overridden.to_utf8(global)?;
+        let text = text.slice();
+        if let Some(parameter) = Self::parse_whole(text, index) {
+            return Ok(parameter);
+        }
+        // What a compiled function without its text shows.
+        if text.ends_with(b"{ [native code] }")
+            && let left_out @ ContextParameter::TextLeftOut =
+                Self::of_compiled(Bun__JSFunction__behindBindingsAndProxies(function), index)
+        {
+            return Ok(left_out);
+        }
+        // Not a function. Vitest reads from the first `(` to the next `)`.
+        let Some(open) = strings::index_of_char_usize(text, b'(') else {
+            return Ok(ContextParameter::Absent);
+        };
+        let parameters = &text[open + 1..];
+        let parameters = &parameters[..strings::index_of_char_usize(parameters, b')').unwrap_or(parameters.len())];
+        let text = [b"(function(", parameters, b"){})"].concat();
+        Ok(Self::parse(&text, bun_ast::Loader::Js, false, index).unwrap_or(ContextParameter::Other(None)))
+    }
+
+    #[optimize(size)]
+    fn of_own_source(function: JSValue, index: usize) -> ContextParameter {
         let mut is_arrow_function = false;
         let from_parameters = Bun__JSFunction__sourceFromParameters(function, &mut is_arrow_function);
         if from_parameters.is_dead() {
@@ -70,7 +101,11 @@ impl ContextParameter {
                 false => ContextParameter::Absent,
             };
         }
-        let whole = whole.to_utf8();
+        Self::parse_whole(whole.to_utf8().slice(), index).unwrap_or(ContextParameter::Other(None))
+    }
+
+    #[cold]
+    fn parse_whole(whole: &[u8], index: usize) -> Option<ContextParameter> {
         // A method parses in an object or a class and nowhere else. `this.#x` needs a class.
         let around: [(&[u8], &[u8], bool); 4] = [
             (b"(", b")", false),
@@ -78,13 +113,10 @@ impl ContextParameter {
             (b"(class{", b"})", false),
             (b"(class{m(){(", b")}})", true),
         ];
-        around
-            .iter()
-            .find_map(|&(before, after, is_arrow_in_method)| {
-                let text = [before, whole.slice(), after].concat();
-                Self::parse(&text, bun_ast::Loader::Jsx, is_arrow_in_method, index)
-            })
-            .unwrap_or(ContextParameter::Other(None))
+        around.iter().find_map(|&(before, after, is_arrow_in_method)| {
+            let text = [before, whole, after].concat();
+            Self::parse(&text, bun_ast::Loader::Jsx, is_arrow_in_method, index)
+        })
     }
 
     fn parse(text: &[u8], loader: bun_ast::Loader, is_arrow_function: bool, index: usize) -> Option<ContextParameter> {
@@ -101,7 +133,7 @@ impl ContextParameter {
             .and_then(|parser| {
                 parser.parse_only(|parsed| {
                     let [Stmt { data: StmtData::SExpr(only), .. }] = parsed.stmts else {
-                        return ContextParameter::Absent;
+                        return None;
                     };
                     let mut function = &only.value.data;
                     if let Data::EObject(object) = function
@@ -115,7 +147,7 @@ impl ContextParameter {
                         function = match &method.data {
                             Data::EFunction(m) if is_arrow_function => match m.func.body.stmts.slice() {
                                 [Stmt { data: StmtData::SExpr(arrow), .. }] => &arrow.value.data,
-                                _ => return ContextParameter::Absent,
+                                _ => return None,
                             },
                             method => method,
                         };
@@ -126,22 +158,23 @@ impl ContextParameter {
                             function.func.args.slice(),
                             function.func.flags.contains(bun_ast::flags::Function::HasRestArg),
                         ),
-                        _ => return ContextParameter::Absent,
+                        _ => return None,
                     };
                     let Some(arg) = args.get(index) else {
-                        return ContextParameter::Absent;
+                        return Some(ContextParameter::Absent);
                     };
-                    match &arg.binding.data {
+                    Some(match &arg.binding.data {
                         B::BObject(_) if has_rest_arg && index + 1 == args.len() => ContextParameter::Other(None),
                         B::BObject(object) => Self::properties(object.properties.slice(), &arena),
                         B::BIdentifier(id) if !(has_rest_arg && index + 1 == args.len()) => {
                             ContextParameter::Other(Some(parsed.name_of(id.r#ref).into()))
                         }
                         _ => ContextParameter::Other(None),
-                    }
+                    })
                 })
             })
             .ok()
+            .flatten()
     }
 
     #[optimize(size)]

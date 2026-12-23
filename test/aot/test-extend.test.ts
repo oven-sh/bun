@@ -54,20 +54,47 @@ describe.concurrent("test.extend()", () => {
     });
   });
 
+  test.each(ways)("a wrapper names its fixtures with toString(): %s", async (_, flags, words) => {
+    const file = `
+      import { beforeAll, test } from "vitest";
+      const wrap = inner => Object.defineProperty((...args) => inner(...args), "toString", { value: () => inner.toString() });
+      beforeAll(wrap(() => console.log("SAID beforeAll")));
+      test.extend({ state: async ({}, use) => use(5) })("a fixture", wrap(({ state }) => console.log("SAID", state)));`;
+    expect(await runTests({ "wrapped.test.js": file }, flags, words)).toEqual({
+      said: ["SAID beforeAll", "SAID 5"],
+      results: ["(pass) a fixture"],
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
   test("without the text of functions a test with fixtures fails and says why", async () => {
     const file = `
       import { test } from "bun:test";
       test("no fixtures", () => console.log("SAID", String(() => 1)));
       const local = test.extend({ state: 5 });
-      local("a fixture", ({ state }) => console.log("SAID not reached", state));`;
+      local("a fixture", ({ state }) => console.log("SAID not reached", state));
+      const wrap = (inner, toString) => Object.assign((...args) => inner(...args), { toString });
+      const inner = ({ state }) => console.log("SAID", state);
+      local("the text of another function", wrap(inner, () => inner.toString()));
+      local("through a binding", Object.assign(inner.bind(null), { toString: () => inner.toString() }));
+      local("through a proxy", new Proxy(inner, { get: () => () => inner.toString() }));
+      local("a text of its own", wrap(inner, () => "({ state })"));`;
     expect(
       await runTests({ "hidden.test.js": file }, ["--aot", "--no-compile-function-source"], "TestRunLayers:0"),
     ).toEqual({
-      said: ["SAID () => { [native code] }"],
-      results: ["(pass) no fixtures", "(fail) a fixture"],
-      errors: [
-        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)",
+      said: ["SAID () => { [native code] }", "SAID 5"],
+      results: [
+        "(pass) no fixtures",
+        "(fail) a fixture",
+        "(fail) the text of another function",
+        "(fail) through a binding",
+        "(fail) through a proxy",
+        "(pass) a text of its own",
       ],
+      errors: Array(4).fill(
+        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)",
+      ),
       exitCode: 1,
     });
   });

@@ -1,6 +1,9 @@
 // Errors are made and dropped below callbacks that are made anew for each call and handed on. One statement stores a displayName through a value that nobody follows, as react's memo() and forwardRef() do with what they are handed.
-// Any of the callbacks may be the function that was renamed, so a frame of theirs is named by the function object that ran in it.
-// A stack that nobody has read yet is kept as return addresses, with those function objects beside them. Every one of these 24,000 was once walked until the first such frame, given up and listed frame by frame.
+// Differs from `bun run` by design: a frame has the name that its function was written with, whatever displayName the function object that ran in it was given (a-stack-trace-names-a-function-as-it-is-written.js).
+// Under `bun run` the frame of a callback that has a displayName says it: `visited` in the lines `one named` and `both named` and under each limit from 2 on, `for each` in the lines `both named` and `one again as written` and under the limit 100.
+// `bun <file>` has two answers besides: a collection that finds a function or the code of a frame dead formats a stack that nobody has read there and then, with the names of that moment and without asking Error.prepareStackTrace.
+// It does so to the errors of `thrown` where the JIT replaces the code of one of their frames before the first collection. So what the executable prints stands here.
+// A stack that nobody has read yet is kept as return addresses. Every one of these 24,000 was once walked until the first frame of such a callback, given up and listed frame by frame.
 // COUNT: made:ReturnAddressTraceFallbacks <= 0
 const fs = require("node:fs");
 const never = process.argv.length > 1000 ? "x" : "";
@@ -94,3 +97,29 @@ for (const limit of [1, 2, 3, 4, 100]) {
   handedBack(each).displayName = "for each";
   console.log("limit", limit, "|", names(kept[0].stack));
 }
+
+/* Output:
+made 8000
+as written | made < visit < step2 < step1 < each < work < <anonymous>
+one named | made < visit < step2 < step1 < each < work < <anonymous>
+both named | made < visit < step2 < step1 < each < work < <anonymous>
+one again as written | made < visit < step2 < step1 < each < work < <anonymous>
+others | made < visit < step2 < step1 < each < work < <anonymous>
+missing 8000
+as written | statSync < missing < visit < step2 < step1 < each < work < <anonymous>
+one named | statSync < missing < visit < step2 < step1 < each < work < <anonymous>
+both named | statSync < missing < visit < step2 < step1 < each < work < <anonymous>
+one again as written | statSync < missing < visit < step2 < step1 < each < work < <anonymous>
+others | statSync < missing < visit < step2 < step1 < each < work < <anonymous>
+thrown 8000
+as written | thrown < visit < step2 < step1 < each < work < <anonymous>
+one named | thrown < visit < step2 < step1 < each < work < <anonymous>
+both named | thrown < visit < step2 < step1 < each < work < <anonymous>
+one again as written | thrown < visit < step2 < step1 < each < work < <anonymous>
+others | thrown < visit < step2 < step1 < each < work < <anonymous>
+limit 1 | made
+limit 2 | made < visit
+limit 3 | made < visit < step2
+limit 4 | made < visit < step2 < step1
+limit 100 | made < visit < step2 < step1 < each < work < <anonymous>
+*/

@@ -3,8 +3,10 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "BunProcess.h"
 #include "BunSignalActions.h"
 #include "BunTTYState.h"
+#include "ZigGlobalObject.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -512,6 +514,32 @@ static double listenerChanges() { return Bun__Process__listenerChanges; }
 extern "C" std::atomic<bool> Bun__Process__addsQuietly;
 static void addQuietly(bool isOn) { Bun__Process__addsQuietly.store(isOn, std::memory_order_relaxed); }
 
+// Listeners for one event only that were handed to the engine. A static "emit" that is under way still has to remove them.
+// The same function may be listed several times, so "off" could remove the wrong one.
+static auto& keptListeners()
+{
+    static NeverDestroyed<Vector<std::pair<JSC::Identifier, RefPtr<WebCore::SimpleRegisteredEventListener>>>> listeners;
+    return listeners.get();
+}
+static WebCore::EventEmitter& emitterOfProcess() { return defaultGlobalObject()->processObject()->wrapped(); }
+// Keeps those that are last in their lists. Returns how many are kept in all.
+static int keepLastListeners()
+{
+    static NeverDestroyed<HashSet<void*>> known;
+    for (auto& [event, list] : emitterOfProcess().eventListenerMap().entries()) {
+        if (!list.isEmpty() && list.last()->isOnce() && known->add(list.last().get()).isNewEntry)
+            keptListeners().append({ event, list.last() });
+    }
+    return keptListeners().size();
+}
+static void removeKeptListener(int index)
+{
+    auto [event, listener] = keptListeners().at(index);
+    auto& emitter = emitterOfProcess();
+    if (emitter.eventListenerMap().remove(event, *listener))
+        emitter.onDidChangeListener(emitter, event, false);
+}
+
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
@@ -520,7 +548,8 @@ std::span<const Native> all()
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
-        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly) };
+        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly),
+        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener) };
     return natives;
 }
 

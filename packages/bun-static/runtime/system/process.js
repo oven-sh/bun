@@ -15,11 +15,13 @@ function emit(name, ...args) {
   if (name === "error" && !list.length) uncaught(args[0]);
   for (const entry of list) {
     // An earlier listener may have started the engine.
-    if (entry.isOnce) isShared ? removeListener(name, entry.listener) : removeEntry(name, entry);
+    if (entry.isOnce) entry.keptAt < 0 ? removeEntry(name, entry) : $sys.removeKeptListener(entry.keptAt);
     try {
       Reflect.apply(entry.listener, process, args);
     } catch (error) {
-      name === "error" ? uncaught(error) : emit("error", error);
+      // Bun ends the turn that a signal has come in.
+      if (name !== "error" && listenerCount("error")) emit("error", error);
+      else uncaught(error, undefined, isInSignal);
     }
   }
   return list.length > 0;
@@ -50,7 +52,7 @@ const adder = (method, isOnce, isFirst) =>
     if (isShared && name === "exit") uncorkLast();
     // Such a one is not kept here, so the engine emits that event.
     if (isShared && (isOnce || $isObject(name))) return process;
-    const entry = { listener, isOnce };
+    const entry = { listener, isOnce, keptAt: -1 };
     return (replaceList(name, isFirst ? [entry, ...listOf(name)] : [...listOf(name), entry]), process);
   };
 function removeListener(name, listener) {
@@ -154,13 +156,15 @@ hooks.handOver = () => {
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
   $leaveToEngine("process.removeAllListeners", "warning");
+  // The engine may have some of its own.
+  $sys.keepLastListeners();
   const outer = $sys.context();
   for (const [name, list] of [...events]) {
     if (name === "exit" && !sharesExit) continue;
     $sys.setContext(signalContexts.get(name));
     for (const entry of list) {
       addQuietly(entry.isOnce ? "once" : "on", name, entry.listener);
-      if (entry.isOnce) removeEntry(name, entry);
+      if (entry.isOnce) (removeEntry(name, entry), (entry.keptAt = $sys.keepLastListeners() - 1));
     }
     if (name === "exit") uncorkLast();
   }
@@ -187,9 +191,12 @@ $provideAccessor(
 const namesOf = number => Object.keys(SIGNALS).filter(name => SIGNALS[name] === number && listenerCount(name));
 /** The listeners of a signal run in the asynchronous context that the first was added in. */
 const signalContexts = new Map();
+let isInSignal = false;
 function emitSignal(name, ...args) {
   const outer = $sys.context();
+  isInSignal = true;
   ($sys.setContext(signalContexts.get(name)), emit(name, ...args), $sys.setContext(outer));
+  isInSignal = false;
 }
 let signalWatch;
 function watchSignal(number) {
@@ -304,8 +311,7 @@ function uncaught(error, origin = "uncaughtException", goesOn) {
   if (typeof process._fatalException !== "function") reallyExit(6);
   if (isShared && $leaveToEngine("process.hasUncaughtExceptionCaptureCallback")) return $prelude.report(error);
   // The engine has to know that it is handling an error, in case a listener throws.
-  if (!isExiting && ["uncaughtExceptionMonitor", "uncaughtException"].some(isHeardInEngine))
-    return $prelude.report(error);
+  if (isShared && !isExiting) return $prelude.report(error);
   whileHandling("uncaughtExceptionMonitor", error, origin);
   if (whileHandling("uncaughtException", error, origin)) return;
   if (origin !== "uncaughtException" || !outlasts(error)) fail(error, 1, goesOn);
@@ -351,7 +357,7 @@ function onWarning(warning) {
   (printWarning ??= require("builtins/ProcessObjectInternals").createOnWarning(process))(warning);
 }
 if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
-  events.set("warning", [{ listener: onWarning, isOnce: false }]);
+  events.set("warning", [{ listener: onWarning, isOnce: false, keptAt: -1 }]);
 
 module.exports = { SIGNALS, uncaught, openChannel };
 if ($prelude.engineLeads()) hooks.handOver();

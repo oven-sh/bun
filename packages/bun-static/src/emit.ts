@@ -2441,6 +2441,7 @@ export class Emitter {
       isPlain ? image.array([listed.length, ...listed.map(key => image.key(key))]) : 0,
       attributes ? 0 : guarded,
       guarded,
+      +!c.indexed,
     ];
   }
 

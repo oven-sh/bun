@@ -453,6 +453,11 @@ struct Marker {
     for (u32 offset : o.tables)
       if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) {
         set(P_R((P)t)), set(t->index), work += 8 * t->length;
+        if (is_tray(t)) {
+          Table* keys = keys_of(t);
+          set(keys->index), work += 8 * keys->length;
+          for (u32 n = 0; n < keys->length; n++) add(keys->entries[n].key & 1 ? 0 : keys->entries[n].key), add(((Tray*)t)->values[n]);
+        }
         EACH_ENTRY(e, t) add(e->key & 1 ? 0 : e->key), add(e->value);
       }
     return out;
@@ -1161,6 +1166,9 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   NO_ROOT u8 frugal_rounds;
   frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - (frugal_rounds && allocated > usage.live / 16);
   is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes);
+  (program.realm ? fits_objects : makes_trays) = is_frugal && (STRESSING || usage.live > 512 << 20 || is_much_memory(usage.live));
+  if (last_fitting) memset(fittings, 0, sizeof fittings), last_fitting = nullptr, last_fitted = nullptr;
+  if (!makes_trays && tray_steps) tray_steps = nullptr;
   grace = 0;
   // A cache of the build that is replaced leaves the heap about twice as large, and no more.
   // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.

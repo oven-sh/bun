@@ -177,7 +177,7 @@ static void each_reference(P o, auto visit) {
   if (is_indexed(o) && !is_dynamic(o) && !has_only_numbers(o)) for (u32 n = 0; n < LEN(o); n++) Elements(o).each(n, visit);
   if (const Outline& outline = OUTLINE_OF(o); !is_dynamic(o)) {
     for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields)) visit(follow(o, step));
-    if (outline.tables[0]) EACH_ENTRY(e, TABLE((TableRef*)(o + outline.tables[0]))) visit(+e->value);
+    if (outline.tables[0]) each_in_table(TABLE((TableRef*)(o + outline.tables[0])), [&](Key, V value) { visit(value); });
     return;
   }
   if (Body* b = body_of(o); visit(b->proto), b->room) each(R_P(b->slots), SHAPE(b)->count);

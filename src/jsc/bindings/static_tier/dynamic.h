@@ -625,7 +625,14 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
 INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
+// While a heap fills much of the memory, a place that makes empty objects gives them more room if nearly all have outgrown theirs. Each collection starts that anew.
+constexpr u32 MAX_FITTED_ROOM = 16;
+NO_ROOT B fits_objects;
+NO_ROOT struct Fitting { u16 place; u8 extra, made, outgrown; B is_on_trial; } fittings[32], *last_fitting;
+// Only to be compared.
+NO_ROOT Body* last_fitted;
 OUTLINE void grow_slots(Body* b) {
+  if (UNLIKELY(b == last_fitted)) last_fitting->outgrown++, last_fitting->is_on_trial = false, last_fitted = nullptr;
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
   P slots = alloc_slots(b, capacity);
@@ -795,6 +802,20 @@ INLINE P dyn_object(R shape, R proto, u32 capacity) {
   P o = ready_cell(20 + 8 * capacity);
   return LIKELY(o) ? object_in(o, shape, proto, capacity) : object_slowly(shape, proto, capacity);
 }
+OUTLINE P fitted_object(R shape, R proto, u64 caller) {
+  u32 hash = mix(caller);
+  Fitting& f = fittings[hash % std::size(fittings)];
+  if (f.place != hash >> 16) f = { (u16)(hash >> 16) };
+  if (f.made++ == (STRESSING ? 2 : 32)) f.extra += 4 + f.extra <= MAX_FITTED_ROOM && 4 * f.outgrown >= 3 * (f.made - 1), f.made = 1, f.outgrown = 0;
+  // Now and then one gets less, to see whether that would do.
+  if (f.is_on_trial) f.extra /= 2;
+  NO_ROOT u64 dice;
+  u32 room = 4 + f.extra > MAX_FITTED_ROOM ? 4 : 4 + f.extra;
+  f.is_on_trial = room > 4 && !((dice = dice * 0x5851f42d4c957f2d + (u64)last_fitted + 1) >> 59);
+  P o = dyn_object(shape, proto, room - f.is_on_trial);
+  return last_fitting = &f, last_fitted = (Body*)(o + 4), o;
+}
+static P dyn_empty_object(R shape, R proto) { return UNLIKELY(fits_objects) ? fitted_object(shape, proto, (u64)__builtin_return_address(0)) : dyn_object(shape, proto, 4); }
 static P dyn_create(V proto) {
   if (!is_object(proto)) return dyn_object(REALM->empty_shape, 0, 4);
   Shape* above = shape_of(V_P(proto));

@@ -140,6 +140,17 @@ typedef struct TableRef { R table; } TableRef;
     for (Entry* e = (t)->entries; e < (t)->entries + (t)->length; e++) \
       if (e->key)
 
+// In place of a table, an object may have a tray of values, whose keys are in a table that never changes. See trays.h.
+// The usual reads and stores take it for a table that is both empty and full.
+typedef struct __attribute__((packed, aligned(4), may_alias)) Tray { u32 length, capacity; R keys; V values[]; } Tray;
+INLINE B is_tray(Table* t) { return UNLIKELY(!t->capacity); }
+INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(t->index) : t; }
+// Takes an entry of its keys.
+INLINE V entry_value(Table* t, Entry* e) { return is_tray(t) ? ((Tray*)t)->values[e - keys_of(t)->entries] : e->value; }
+INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(+e->key, entry_value(t, e)); }
+OUTLINE u32 tray_set(TableRef*, Key, u32 hint, V);
+OUTLINE void tray_delete(TableRef*, Key);
+
 INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
 // The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.
@@ -240,10 +251,20 @@ INLINE Entry* table_find(Table* t, Key key) {
   if (key_on_heap(key)) return t && t->seen & key_bit(key) ? table_search(t, key) : 0;
   return table_glance(t, key, [](Entry* e) { return e; }, [] { return (Entry*)0; }, [=] { return table_search(t, key); });
 }
-OUTLINE V table_get_slow(Table* t, Key key, u32 hint) {
+OUTLINE V table_get_any(Table* t, Key key, u32 hint) {
   Entry* e = table_find(t, key);
   if (e) state.table_hints[hint] = e - t->entries;
   return e ? e->value : HOLE;
+}
+OUTLINE V tray_get(Table* tray, Key key, u32 hint) {
+  Table* keys = (Table*)R_P(tray->index);
+  Entry* e = table_find(keys, key);
+  return e ? ((Tray*)tray)->values[state.table_hints[hint] = e - keys->entries] : HOLE;
+}
+OUTLINE V table_get_slow(Table* t, Key key, u32 hint) {
+  if (!is_tray(t)) return table_get_any(t, key, hint);
+  u32 n = state.table_hints[hint];
+  return n < keys_of(t)->length && keys_of(t)->entries[n].key == key ? ((Tray*)t)->values[n] : tray_get(t, key, hint);
 }
 // How many of the first entries of one large table or shape are listed, so that counting them again takes no walk.
 // Those before `first` are not, and those before `named` are no indices.
@@ -295,6 +316,7 @@ OUTLINE u32 table_set_any(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
   if (!t) t = table_new(5), note_store(ref), ref->table = P_R((P)t);
   else {
+    if (is_tray(t)) return tray_set(ref, key, hint, value);
     if (Entry* found = table_find(t, key)) return state.table_hints[hint] = found - t->entries, entry_set(found, value), 0;
     if (t->length == t->capacity) note_store(ref), ref->table = P_R((P)(t = table_grow(t)));
   }
@@ -323,6 +345,7 @@ static void table_put(TableRef* ref, Key key, u32 hint, V value) {
   key < HEAP ? table_set(ref, key, hint, value) : table_set_any(ref, key, hint, value);
 }
 static void table_delete(TableRef* ref, Key key) {
+  if (ref->table && is_tray(TABLE(ref))) return tray_delete(ref, key);
   Entry* e = table_find(TABLE(ref), key);
   if (!e) return;
   if (tally.of == TABLE(ref) && e < TABLE(ref)->entries + tally.walked) tally.listed -= is_text_key(key);
@@ -458,7 +481,9 @@ typedef struct Description {
   Key guarded;
   // The same for an object that has been given no attributes.
   Key guarded_at_first;
-  u32 padding[3];
+  // Whether it has no elements in its side table, which may then be a tray.
+  u32 is_record;
+  u32 padding[2];
 } Description;
 #define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
 // What a plain object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
@@ -498,7 +523,10 @@ static void member_set(P o, const Member* m, V value) {
 }
 INLINE const Member* find_member(P o, Key key) { return DESCRIPTION(o), key_on_heap(key) ? 0 : (Member*)R_P(image_lookup(DESCRIPTION(o)->index, key)); }
 INLINE TableRef* table_ref(P o) { return (TableRef*)(o + DESCRIPTION(o)->table); }
-INLINE Table* table_of(P o) { return DESCRIPTION(o)->table ? TABLE(table_ref(o)) : 0; }
+INLINE Table* table_or_tray(P o) { return DESCRIPTION(o)->table ? TABLE(table_ref(o)) : 0; }
+// Of a tray, it only has the keys.
+INLINE Table* table_of(P o) { return keys_of(table_or_tray(o)); }
+#include "trays.h"
 INLINE P prototype_of(P o) { return R_P(UNLIKELY(DESCRIPTION(o)->delegate) ? UNTYPED(R, o + DESCRIPTION(o)->delegate) : DESCRIPTION(o)->proto); }
 INLINE V lookup(P o, Key key, B own, B presence, B skips_builtins = false) {
   for (;; o = prototype_of(o)) {
@@ -506,7 +534,7 @@ INLINE V lookup(P o, Key key, B own, B presence, B skips_builtins = false) {
     Entry* e = m ? 0 : table_find(table_of(o), key);
     // A store under the same key often follows.
     if (e) state.table_hints[0] = e - table_of(o)->entries;
-    V value = m ? (presence && member_exists(o, m) ? 0 : member_get(o, m)) : e ? e->value : HOLE;
+    V value = m ? (presence && member_exists(o, m) ? 0 : member_get(o, m)) : e ? entry_value(table_or_tray(o), e) : HOLE;
     if (value != HOLE || own) return value;
     if (prototype_of(o)) continue;
     if (key_on_heap(key)) return HOLE;
@@ -549,7 +577,13 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
     return e ? found(o, key, mode, t, e) : not_own(o, key, mode);
   }
   OUTLINE Result in_member(P o, Key key, u32 mode, const Member* m) { return found(o, key, mode, member_get(o, m)); }
+  OUTLINE Result in_tray(P o, Key key, u32 mode, Table* tray) {
+    i64 n = next_listed(keys_of(tray)->entries, keys_of(tray)->length, key);
+    V value = n < 0 ? tray_get(tray, key, 0) : ((Tray*)tray)->values[n];
+    return value == HOLE ? not_own(o, key, mode) : presence ? 1 : value;
+  }
   OUTLINE Result in_table(P o, Key key, u32 mode, Table* t) {
+    if (is_tray(t)) return in_tray(o, key, mode, t);
     if (i64 n = !(key & 1) && t->length > SMALL_TABLE ? next_listed(t->entries, t->length, key) : -1; n >= 0) return found(o, key, mode, t, t->entries + n);
     return table_glance(t, key, [=](Entry* e) { return found(o, key, mode, t, e); }, [=] { return not_own(o, key, mode); }, [=] { return searched(o, key, mode, t); });
   }
@@ -570,7 +604,8 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
   OUTLINE Result by_any(P o, V name, u32 mode) {
     Key key = key_of(name);
     if (!key_on_heap(key)) return by_key(o, key, mode, false);
-    Table* t = table_of(o);
+    Table* t = table_or_tray(o);
+    if (t && is_tray(t)) return in_tray(o, key, mode, t);
     Entry* e = table_find(t, key);
     return e ? found(o, key, mode, t, e) : not_own(o, key, mode);
   }
@@ -579,6 +614,7 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
     if (!d->guarded || !d->listed) return by_key(o, key | 1, mode, false);
     // The class has no member with such a key.
     Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
+    if (t && is_tray(t)) return in_tray(o, key | 1, mode, t);
     return table_glance(t, key | 1, [=](Entry* e) { return found(o, key, mode, t, e); }, [=] { return presence ? not_own(o, key, mode) : Result(); }, [=] { return searched(o, key, mode, t); });
   }
   INLINE Result by_name(P o, V name, u32 mode) {
@@ -655,7 +691,7 @@ OUTLINE u32 store_key(P o, Key key, V value, B defines) {
     }
     if (!(flags & PROTO_SETTER) || is_prototype) return flags;
   } else if (own) member_set(o, own, value);
-  else if (DESCRIPTION(o)->table) table_set(table_ref(o), key, 0, value);
+  else if (DESCRIPTION(o)->table) set_entry(o, table_ref(o), key, value);
   else dead_code();
   return 0;
 }
@@ -668,7 +704,7 @@ INLINE u32 store_plainly(P o, Key key, V value, B defines) {
   if (Key guarded = guarded_key(o); !guarded || key == guarded) return store_key(o, key, value, defines);
   if (R own = key_on_heap(key) ? 0 : image_lookup(d->index, key)) return member_set(o, (Member*)R_P(own), value), 0;
   if (!d->table) dead_code();
-  return table_set((TableRef*)(o + d->table), key, 0, value);
+  return set_entry(o, (TableRef*)(o + d->table), key, value);
 }
 OUTLINE u32 reflect_set_at(P o, Key key, V value, B defines) { return store_plainly(o, key | 1, value, defines); }
 OUTLINE u32 reflect_set_any(P o, V name, V value, B defines) { return store_plainly(o, key_of(name), value, defines); }
@@ -685,7 +721,8 @@ INLINE u32 copy_property(P to, Key key, V value, B defines) {
 INLINE B copy_at_once(P to, P from) {
   const Description *d = DESCRIPTION(to), *source = DESCRIPTION(from);
   if (!guarded_key(to) || !d->table || table_of(to) || !guarded_key(from) || !source->listed || to == from) return false;
-  Table* given = table_of(from);
+  Table* given = table_or_tray(from);
+  if (UNLIKELY(makes_trays) || (given && is_tray(given))) return false;
   u64 count = given ? given->length : 0;
   EACH_MEMBER(m, from) if (count++, m->flags) return false;
   if (count < 4 || lookup(from, guarded_key(to), true, true) != HOLE) return false;
@@ -704,7 +741,7 @@ OUTLINE u32 reflect_copy(P to, P from, B defines) {
   u32 refused = 0;
   EACH_MEMBER(m, from) if (!refused && !(flags_of(from, m->key, m) & UNLISTED)) refused = copy_property(to, m->key, member_get(from, m), defines);
   Table* t = table_of(from);
-  EACH_ENTRY(e, t) if (!refused && e->key != GIVEN_PROTOTYPE && !(flags_of(from, e->key, 0) & UNLISTED)) refused = copy_property(to, e->key, e->value, defines);
+  EACH_ENTRY(e, t) if (!refused && e->key != GIVEN_PROTOTYPE && !(flags_of(from, e->key, 0) & UNLISTED)) refused = copy_property(to, e->key, entry_value(table_or_tray(from), e), defines);
   return refused;
 }
 OUTLINE void reflect_delete(P o, V name) {
@@ -768,7 +805,6 @@ OUTLINE void reflect_any_keys(P out, P receiver, u32 mode) {
   }
 }
 
-// How many keys an object that is no array has, or -1 if it takes a list to tell.
 // For a record that has just been parsed.
 static void reflect_trim(P o) {
   if (LIKELY(!is_frugal) || TAG(o) >= program.tags || !OUTLINE_OF(o).tables[0]) return;
@@ -780,6 +816,7 @@ static void reflect_trim(P o) {
   copy_bytes((P)tight, (P)t, size), tight->capacity = t->length, tight->index = 0, table_dealloc(t);
   note_store(ref), ref->table = P_R((P)tight);
 }
+// How many keys an object that is no array has, or -1 if it takes a list to tell.
 static i64 reflect_count(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
   if (!d->index || !d->listed || (d->attributes && attributes_ref(o)->table)) return -1;
@@ -798,7 +835,7 @@ OUTLINE void reflect_first_key(P out, P o) {
 OUTLINE void list_keys(P out, P o, u32 mode) {
   if (mode & ONLY_FIRST) return reflect_first_key(out, o);
   if (mode > INHERITED || (mode && prototype_of(o)) || !plain_keys(out, o)) reflect_any_keys(out, o, mode);
-  if (Table* t = table_of(o); UNLIKELY(t && t->length > 4 * LEN(out) + 64 && mode <= INHERITED && (u64)t >= HEAP)) note_store(table_ref(o)), table_ref(o)->table = P_R((P)table_grow(t));
+  if (Table* t = table_or_tray(o); UNLIKELY(t && t->length > 4 * LEN(out) + 64 && mode <= INHERITED && (u64)t >= HEAP)) note_store(table_ref(o)), table_ref(o)->table = P_R((P)table_grow(t));
 }
 static void reflect_keys(P out, P o, u32 mode) {
   const Description* d = &DESCRIPTIONS[TAG(o)];

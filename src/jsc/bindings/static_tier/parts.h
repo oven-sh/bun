@@ -298,7 +298,10 @@ INLINE auto with_all(V count, V values, u64 total) {
     for (u64 n = count; n < total; n++) *(volatile u64*)(at + 8 * n) = 0;
   };
 }
-template<typename... Values> static V object_of(V shape, Values... values) { return new_object(shape, sizeof...(values) ?: 4, with(values...)); }
+template<typename... Values> static V object_of(V shape, Values... values) {
+  if (!sizeof...(values) && UNLIKELY(fits_objects)) return P_V(fitted_object(shape, object_prototype, (u64)__builtin_return_address(0)));
+  return new_object(shape, sizeof...(values) ?: 4, with(values...));
+}
 template<typename... Values> static V closure_of(V info, Values... values) { return new_closure(info, sizeof...(values), with(values...)); }
 INLINE V list_at(P a, u32 room, u32 length) {
   *(Sequence*)a = Sequence { { ARRAY_TAG }, length, P_R(a + 32), room << 2 };

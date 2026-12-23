@@ -857,6 +857,12 @@ The bridge has a pointer for each handle, and an index of ids by address (`hosts
 - **The search for cycles** then leaves out handles whose objects lead to no others.
 - **A gift is taken apart as it is read.** Its long lists lose what the program has got, and the engine collects between two portions. If that does not make up for the copies, the rest stays in the engine.
 
+### Trays
+
+A side table has a key for each value. While the heap of a closed program fills up and takes much of the memory, a new record gets a **tray** in its place: only the values, and a pointer to a table of keys that never changes (`trays.h`). A cache of 2,048 steps leads from such a table to the one with a further key, once that has been asked for eight times. The tables are collected like other storage. A tray looks both empty and full, so the usual reads and stores have no test for it. It becomes a table if a step is refused.
+
+In other programs, `{}` has room for four values. At such times, a place whose objects nearly all outgrow that gives them room for up to 16 (`fitted_object`).
+
 ### Spans
 
 A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move, so the holes of a span that is half empty are given back when the heap grows or rests (`purge_spans`). A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used, unless the memory will run out first.

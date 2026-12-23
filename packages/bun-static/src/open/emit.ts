@@ -1011,8 +1011,8 @@ export class OpenEmitter extends Emitter {
   }
   #users = new WeakMap<Instance, Map<Instr, Instr[]>>();
   /** The number of names that the code near by stores in a new object. */
-  #roomFor(made: Instr) {
-    const [keys, seen] = [new Set<Key | undefined>(), new Set<Instr>()];
+  #roomFor(made: Instr, keys = new Set<Key | undefined>()) {
+    const seen = new Set<Instr>();
     const pass = (f: Instance, n: number) =>
       f.blocks[0].instrs.forEach(i => i.op === "param" && i.x === n && follow(i, f));
     const follow = (v: Instr, f: Instance) => {
@@ -1275,6 +1275,14 @@ export class OpenEmitter extends Emitter {
       case "object": {
         const shape = image.shape(i.x.keys.map((key: Key) => [key, 0]));
         const room = Math.min(i.x.room ?? 0, 96) || args.length || 4;
+        const keys = new Set<Key | undefined>();
+        const { fn } = this.instance;
+        if (
+          !args.length &&
+          !i.x.room &&
+          (fn.prelude ? hasDirective(fn, "use expected lengths") : (this.#roomFor(i, keys), keys.has(undefined)))
+        )
+          return this.#make(native("dyn_empty_object", shape, image.address(realm.Object.prototype)));
         return this.#make(
           this.#isCompact
             ? native("dyn_object", shape, image.address(realm.Object.prototype), room)

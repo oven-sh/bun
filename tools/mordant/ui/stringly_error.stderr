@@ -181,16 +181,11 @@ LL |     Err((2, "too large"))
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: this fails with a message
-  --> $DIR/stringly_error.rs:125:19
+  --> $DIR/stringly_error.rs:125:16
    |
 LL |     let step = || x.checked_sub(6).ok_or("too small");
-   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                ^^
    |
-note: a message is written here
-  --> $DIR/stringly_error.rs:125:19
-   |
-LL |     let step = || x.checked_sub(6).ok_or("too small");
-   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: `validate_port` returns a failure as a message
@@ -279,13 +274,29 @@ LL | fn function_is_flagged(_: fn(u32) -> Result<u32, String>) {}
    |
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:184:14
+   |
+LL |     Box::new(move || Err(stderr.clone()))
+   |              ^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `main` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:188:8
+   |
+LL |     fn main(&self) -> Result<u32, String> {
+   |        ^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
 warning: `implementation_is_flagged` has a `Result` whose error is a message
-  --> $DIR/stringly_error.rs:190:8
+  --> $DIR/stringly_error.rs:200:8
    |
 LL |     fn implementation_is_flagged(&self) -> Result<u32, String> {
    |        ^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: 26 warnings emitted
+warning: 28 warnings emitted
 

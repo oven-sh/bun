@@ -1158,6 +1158,11 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             locator
         });
         let is_patched = patched_packages.contains_key(&pkg_id);
+        // bun reads `catalog:` in the package.json of the root and of a workspace only
+        let reads_catalogs = matches!(
+            this.packages.items_resolution()[pkg_id].kind(),
+            ResolutionKind::Root | ResolutionKind::Workspace(_)
+        );
 
         let deps = this.packages.items_dependencies()[pkg_id];
         for dep_id in deps.ids() {
@@ -1233,6 +1238,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 }
                 // 3. relative protocols (file:, portal:, link:) are keyed per declaring package
                 if let (None, Some(owner)) = (found, &owner_locator) {
+                    // yarn binds a catalog's range to the root workspace
+                    let owner = if catalog_range.is_some() && reads_catalogs {
+                        &root_locator
+                    } else {
+                        owner
+                    };
                     let rewritten_from = range_before_rewrite(literal);
                     found = core::iter::once(literal)
                         .chain(rewritten_from.as_deref())

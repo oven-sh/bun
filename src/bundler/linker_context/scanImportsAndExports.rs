@@ -181,7 +181,10 @@ pub(crate) fn scan_imports_and_exports(
                 if let Some(record) = ast.import_records[id].as_slice().get(star as usize)
                     && record.source_index.is_valid()
                 {
-                    dyn_ref_aliases[record.source_index.get() as usize].merge_all();
+                    let other = record.source_index.get() as usize;
+                    dyn_ref_aliases[other].merge_all();
+                    meta.flags[other].needs_string_exports |=
+                        star_exports_keys(ast.flags, id, record);
                 }
             }
 
@@ -512,19 +515,24 @@ pub(crate) fn scan_imports_and_exports(
         {
             let mut export_star_ctx: Option<ExportStarContext> = None;
             let _trace = perf::trace("Bundler.ResolveExportStarStatements");
+
+            // Expression-style loaders defer code generation until linking. Code
+            // generation is done here because at this point we know that the
+            // "ExportsKind" field has its final value and will not be changed.
+            // In a cycle, an export star can reach a file that comes later.
+            for source_index in &reachable {
+                let id = source_index.get();
+                if this.graph.ast.items_flags()[id as usize].contains(AstFlags::HAS_LAZY_EXPORT) {
+                    this.generate_code_for_lazy_export(log, id)?;
+                }
+            }
+
             for source_index_ in &reachable {
                 let source_index = source_index_.get();
                 let id = source_index as usize;
                 let exports_ref = this.graph.ast.items_exports_ref()[id];
                 let has_export_stars =
                     this.graph.ast.items_export_star_import_records()[id].len() > 0;
-
-                // Expression-style loaders defer code generation until linking. Code
-                // generation is done here because at this point we know that the
-                // "ExportsKind" field has its final value and will not be changed.
-                if this.graph.ast.items_flags()[id].contains(AstFlags::HAS_LAZY_EXPORT) {
-                    this.generate_code_for_lazy_export(log, id as u32)?;
-                }
 
                 // Propagate exports for export star statements
                 if has_export_stars {
@@ -1769,6 +1777,18 @@ struct ExportStarContext {
     on_stack: bun_collections::AutoBitSet,
 }
 
+/// Whether this `export *` names a data file itself, and not `module.exports = require("./a.json")`.
+fn star_exports_keys(
+    ast_flags: &[AstFlags],
+    importer: usize,
+    star: &bun_ast::ImportRecord,
+) -> bool {
+    ast_flags[star.source_index.get() as usize].contains(AstFlags::HAS_LAZY_EXPORT)
+        // A redirect changes `source_index` and leaves `loader`.
+        && !star.loader.is_some_and(bun_ast::Loader::is_javascript_like)
+        && !ast_flags[importer].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+}
+
 impl ExportStarContext {
     /// Merges the re-exports reachable through `source_index`'s `export *`
     /// statements into its `resolved_exports`. `stack` is the
@@ -1783,6 +1803,7 @@ impl ExportStarContext {
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
 
         let mut initialized_by: Option<Dependency> = None;
+        let mut data_files = Vec::new();
 
         debug_assert!(self.stack.is_empty());
         self.push(source_index);
@@ -1804,10 +1825,8 @@ impl ExportStarContext {
                 ast_flags[frame.source_index as usize].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
             });
 
-            let other_source_index = import_records_list[source_index as usize].as_slice()
-                [import_id as usize]
-                .source_index
-                .get();
+            let record = &import_records_list[source_index as usize].as_slice()[import_id as usize];
+            let other_source_index = record.source_index.get();
 
             let other_id = other_source_index as usize;
             if other_id >= named_exports.len() {
@@ -1836,6 +1855,10 @@ impl ExportStarContext {
                         .find(|&it| parts[it].import_record_indices.contains(&import_id))
                         .map(|it| Dependency::on_part(Index::init(source_index), it as u32));
                 }
+            }
+
+            if star_exports_keys(ast_flags, source_index as usize, record) {
+                data_files.push((source_index, other_id, initialized_by));
             }
 
             let exports = &named_exports[other_id];
@@ -1900,6 +1923,37 @@ impl ExportStarContext {
                 self.push(other_source_index);
             }
         }
+
+        // Node.js does not export the keys of a JSON file, so a key gives way to a static export.
+        let mut resolved_exports = core::mem::take(resolved_exports);
+        for (importer, data_file, initialized_by) in data_files {
+            // These are made by the linker, and are not in `named_exports`.
+            let exports = &meta.resolved_exports[data_file];
+            for (alias, &ExportData { data, .. }) in exports.keys().iter().zip(exports.values()) {
+                if &alias[..] == b"default" {
+                    continue;
+                }
+                let import = ImportData {
+                    data,
+                    ..Default::default()
+                };
+                let gop = resolved_exports.get_or_put(&alias[..]);
+                if !gop.found_existing {
+                    *gop.value_ptr = ExportData {
+                        data,
+                        initialized_by,
+                        ..Default::default()
+                    };
+                    meta.imports_to_bind[importer as usize].put(data.import_ref, import);
+                    continue;
+                }
+                let owner = gop.value_ptr.data.source_index.get() as usize;
+                if owner != data_file && ast_flags[owner].contains(AstFlags::HAS_LAZY_EXPORT) {
+                    (gop.value_ptr.potentially_ambiguous_export_star_refs).push(import);
+                }
+            }
+        }
+        meta.resolved_exports[source_index as usize] = resolved_exports;
     }
 
     fn push(&mut self, source_index: IndexInt) {

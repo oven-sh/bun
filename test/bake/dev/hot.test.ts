@@ -1876,6 +1876,39 @@ devTest("server: each route that got the kept error of a module runs again when 
   },
 });
 
+// `routes/other.ts` got the error that `x.ts` kept. It is above no module that accepts, and it must not end the
+// search for one: `guard.ts` accepts the update.
+devTest("server: a second route that got the kept error of a module does not stop a hot update of that module", {
+  framework: minimalFramework,
+  files: {
+    "x.ts": `
+      export const text = () => "x";
+      throw new Error("x throws");
+    `,
+    "mid.ts": `export { text } from "./x";`,
+    "guard.ts": `
+      import.meta.hot.accept();
+      let text = () => "fallback";
+      try { ({ text } = await import("./mid")); } catch {}
+      export const read = () => text();
+    `,
+    "routes/index.ts": `
+      import { read } from "../guard";
+      export default () => new Response(read());
+    `,
+    "routes/other.ts": `
+      import { text } from "../x";
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("fallback");
+    expect((await dev.fetch("/other")).status).toBe(500);
+    await dev.write("x.ts", `export const text = () => "x";`);
+    await dev.fetch("/").equals("x");
+  },
+});
+
 // `barrel.ts` did not load, so the loader does not know it as a module that forwards the names of `lib.ts`.
 devTest(
   "server: a route that fails for an import() of a cycle runs again when a save adds the export to an `export *` source",

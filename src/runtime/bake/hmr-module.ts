@@ -251,6 +251,12 @@ export class HMRModule {
   /** When a module fails to load, trying to load it again
    *  should throw the same error */
   failure: unknown = null;
+  /**
+   * The modules that got `failure` when they asked for this module. The hot update that lets a module below link
+   * again runs them too. They are not in `importers`: a hot update of this module does not look above them for a
+   * module that accepts it.
+   */
+  gotFailure: Set<HMRModule> | null = null;
   /** Two purposes:
    * 1. HMRModule[] - List of parsed imports. indexOf is used to go from HMRModule -> updater function. A module
    *    is there twice if one of two import statements of it has a `type` attribute.
@@ -516,8 +522,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
   if (mod) {
     const { state } = mod;
     if (state === State.Error) {
-      // The hot update that repairs the module has to find the modules that got this error.
-      if (importer) mod.importers.add(importer);
+      if (importer) (mod.gotFailure ??= new Set()).add(importer);
       throw mod.failure;
     }
     if (state === State.Stale) {
@@ -582,8 +587,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
   if (mod) {
     const { state } = mod;
     if (state === State.Error) {
-      // The hot update that repairs the module has to find the modules that got this error.
-      if (importer) mod.importers.add(importer);
+      if (importer) (mod.gotFailure ??= new Set()).add(importer);
       throw mod.failure;
     }
     if (state === State.Stale) {
@@ -919,6 +923,7 @@ function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
   if (mod.namespace === namespace) {
     mod.state = State.Error;
     mod.failure = e;
+    mod.gotFailure = null;
     mod.execute = mod.bound = null;
     // Importers read the namespace of the evaluation before this one, if there is one.
     if (mod.exports === namespace) {
@@ -1565,6 +1570,7 @@ function findRanAbove(from: HMRModule[], reloads: Set<HMRModule>, stopsAtAccepti
       found.push(it);
     }
     for (const importer of it.importers) above.add(importer);
+    if (it.gotFailure) for (const importer of it.gotFailure) above.add(importer);
   }
 }
 

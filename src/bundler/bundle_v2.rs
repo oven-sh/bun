@@ -7581,7 +7581,7 @@ pub mod bv2_impl {
                                 is_client != is_browser
                             }
                         } {
-                        Some(result.ast.named_exports.clone())
+                        Some((result.ast.named_exports.clone(), result.ast.exports_kind))
                     } else {
                         None
                     };
@@ -7599,7 +7599,7 @@ pub mod bv2_impl {
                         .expect("oom");
                     }
 
-                    if let Some(named_exports) = named_exports_for_scb {
+                    if let Some((named_exports, exports_kind)) = named_exports_for_scb {
                         if result.use_directive == crate::UseDirective::Server {
                             bun_core::todo_panic!("\"use server\"");
                         }
@@ -7636,6 +7636,7 @@ pub mod bv2_impl {
                                         crate::ServerComponentParseTask::ReferenceProxy {
                                             other_source,
                                             named_exports,
+                                            exports_kind,
                                         },
                                     ),
                                     scb_source,

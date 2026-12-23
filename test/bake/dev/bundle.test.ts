@@ -1550,6 +1550,29 @@ for (const [where, first, files] of [
     },
   });
 }
+// The server gets a generated file for a "use client" file, with the export names of that file. `bun build --app`
+// reads the names of `exports.x = ...` from the statements, and the parser of the dev server does not.
+devTest("a server file can import a name from a 'use client' file that has its exports on `exports`", {
+  framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents: separateSSRGraph },
+  files: {
+    "routes/index.ts": `
+      import { ready } from "../server.js";
+      export default () => new Response(ready);
+    `,
+    "server.js": `
+      import { Button } from "./Comp.js";
+      globalThis.Button = Button;
+      export const ready = "ready";
+    `,
+    "Comp.js": `
+      "use client";
+      exports.Button = function () {};
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("ready");
+  },
+});
 devTest("deinit with a free-list slot in DirectoryWatchStore.dependencies", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

@@ -136,6 +136,10 @@ bitflags::bitflags! {
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
+        /// Dev server: the reference proxy of a "use client" file whose exports are on `module.exports`.
+        /// `bun build` reads the names of `exports.x = ...` from the statements of the file. The parser of the
+        /// dev server does not, so `named_exports` of the proxy can lack a name that the file has.
+        const PROXY_OF_DYNAMIC_EXPORTS = 1 << 10;
         // _padding: u6 fills the rest
     }
 }
@@ -189,7 +193,8 @@ impl<'arena> BundledAst<'arena> {
             exports_kind: self.exports_kind,
             named_exports: &self.named_exports,
             export_star_import_records: &self.export_star_import_records,
-            force_cjs_to_esm: self.flags.contains(Flags::FORCE_CJS_TO_ESM),
+            has_unlisted_exports: (self.flags)
+                .intersects(Flags::FORCE_CJS_TO_ESM | Flags::PROXY_OF_DYNAMIC_EXPORTS),
         }
     }
 

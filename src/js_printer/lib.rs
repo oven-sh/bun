@@ -7710,9 +7710,8 @@ pub(crate) mod __gated_printer {
                     }
                     self.print(b",");
                 }
-                // `bun build` reports no missing export for a file like this. The runtime takes the list of
-                // names as not complete.
-                if ast.force_cjs_to_esm {
+                // The runtime takes the list of names as not complete.
+                if ast.has_unlisted_exports {
                     had_any_stars = true;
                     self.print_newline();
                     self.print_indent();
@@ -8484,8 +8483,8 @@ pub struct BundledAstView<'a> {
     pub exports_kind: js_ast::ExportsKind,
     pub named_exports: &'a js_ast::NamedExports,
     pub export_star_import_records: &'a [u32],
-    /// The linker reports no missing export for the file.
-    pub force_cjs_to_esm: bool,
+    /// `bun build` can find an export of the file that `named_exports` lacks, or reports no missing one.
+    pub has_unlisted_exports: bool,
 }
 
 /// Without a source map.

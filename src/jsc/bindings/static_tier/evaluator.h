@@ -564,8 +564,8 @@ static B dyn_may_evaluate(void) {
 }
 // Runs the unit of a whole text. Its one parameter has the variables around that.
 static V dyn_evaluate(P support, P unit, V self, V around) {
-  if (!Evaluator::support) Evaluator::support = P_V(support), Evaluator::describe_forms();
   if (marks) record_text(Evaluator::source_of(P_V(unit)));
+  if (!Evaluator::support) Evaluator::support = P_V(support), Evaluator::describe_forms();
   return Evaluator::run(Evaluator::new_function(P_V(unit), 0), self, 1, &around, 0, nullptr);
 }
 #include "evaluator_source.h"

@@ -173,7 +173,7 @@ INLINE V value_of(u8 type, u64 word) {
 
 // Calls
 
-// The other captures are the address, and bytes with the type of the result and then those of the parameters.
+// The other captures are the address, and a string with the type of the result and then those of the parameters.
 INLINE V call_function(SIX) {
   u32 count = state.call;
   const V first[] = { a, b, c, d }, *args = count > 4 ? state.arguments : first;
@@ -243,6 +243,7 @@ RARE void defer_signal(Entry& entry, u32 number, const siginfo_t* info) {
   posts->post_signal = post_signal, posts->signals |= 1ul << (number - 1), eventfd_write(posts->bell, 1);
 }
 
+OUTLINE u64 word_of_returned(Entry& entry, P text) { return (u64)(entry.returned_text = makeUTF8CString(view_of(text))).data(); }
 static u64 enter_callback(u32 index, const u64* passed) {
   Entry& entry = *world->entries[index];
   u64 words[MAX_PARAMETERS], returned = 0;
@@ -259,7 +260,7 @@ static u64 enter_callback(u32 index, const u64* passed) {
     [[maybe_unused]] volatile V record = entry.record;
     V result = call_entry(entry, words, nullptr);
     if (*throwing || entry.result == VOID) return;
-    returned = entry.result == CSTRING && is_text(result) ? (u64)(entry.returned_text = makeUTF8CString(view_of(V_P(result)))).data() : word_of(entry.result, result, nullptr);
+    returned = entry.result == CSTRING && is_text(result) ? word_of_returned(entry, V_P(result)) : word_of(entry.result, result, nullptr);
     record = 0;
   });
   return returned;
@@ -384,6 +385,8 @@ static V part_foreign(V step, V serve, V a, V b, V c) {
   using namespace Foreign;
   u64 which = V_i64(step);
   RELEASE_ASSERT((which != NEW_FUNCTION && which != OPEN_ENTRY) || (is_bytes(b) && LEN(b) - 1 <= MAX_PARAMETERS));
+  // A built-in that the program has replaced may have seen the array.
+  if (which == NEW_FUNCTION) b = P_V(str_latin1((const char*)DATA(b), LEN(b)));
   if (which <= NEW_CSTRING) return closure_of(std::array { parts.foreign_function, parts.foreign_ptr, parts.foreign_reader, parts.foreign_cstring }[which], serve, a, b);
   if (!Foreign::world && !Foreign::start(serve)) return 0;
   auto& world = *Foreign::world;

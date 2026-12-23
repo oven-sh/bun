@@ -41,6 +41,13 @@ describe.concurrent.skipIf(!hasTier || isMusl)("bun:ffi", () => {
     expect(await run([exe], STATS)).toEqual({ ...(await run([bunExe(), entry])), startsEngine: true });
   });
 
+  test("keeps signatures from the program", async () => {
+    using directory = tempDir("bun-static-ffi", {});
+    const [entry, exe] = [local("ffi/signatures.mjs"), `${directory}/main`];
+    await build(entry, exe, "--without", "inference");
+    expect(await run([exe], STATS)).toEqual({ ...(await run([bunExe(), entry])), startsEngine: false });
+  });
+
   test("opens an embedded library, and is chosen for loops of calls", async () => {
     using directory = tempDir("bun-static-ffi", {
       "main.js": `

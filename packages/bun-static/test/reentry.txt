@@ -7,6 +7,8 @@ element dyn_frames: the program cannot reach the list.
 argument dyn_tail_loop: the same.
 element call_import: the same.
 element named_match: the same, for the new match and for the names of its groups.
+element record: of parcels.h. The same, for the names.
+slot record: the same, for an object that is not kept, until it is complete.
 pointer run: nor the instructions and constants of a unit.
 argument construct: only another target can run code, and then it passes a copy.
 argument run: the instructions that read them come first. evaluator/mixed.js tests that.
@@ -29,6 +31,7 @@ element re_search_far: the same.
 argument re_overspend: the same.
 element re_sample: the same.
 element add_aid: the same.
+pointer call_function: the same, for its signature. ffi/signatures.mjs tests that.
 element typed_walk: the same, for the typed array that map makes. Until then nothing can detach it.
 element mapped_view: the same.
 element dyn_clone_members: cloneOf runs none of the program's code, which cannot reach the copy either.

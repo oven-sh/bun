@@ -381,7 +381,7 @@ export function runSetupFunction(
   this.pendingRequests ??= [new Map(), new Map(), new Map()];
   this.requestsByFile ??= [undefined, undefined, undefined];
   $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
-  this.runRequest ??= (id, graph, file, answer) => {
+  this.enterRequest ??= (id, graph, file) => {
     const { pendingRequests } = self;
     if (pendingRequests[graph].$size === 0) self.requestsByFile[graph] = undefined;
     else if (self.requestsByFile[graph]) indexRequest(graph, id, file);
@@ -395,17 +395,11 @@ export function runSetupFunction(
     frame.prev = prev;
     frame.masked = prev?.masked;
     $putInternalField($asyncContext, 0, frame);
-    let promise: Promise<unknown> | void;
-    try {
-      promise = answer();
-    } catch (e) {
-      promise = Promise.$reject(e);
-    }
-    $putInternalField($asyncContext, 0, prev);
-
-    if (!promise || $peekPromiseStatus(promise) === 1) return;
+    return prev;
+  };
+  this.failRequestIfRejected ??= (id, graph, promise) => {
     promise.then(undefined, e => {
-      pendingRequests[graph].$delete(id);
+      self.pendingRequests[graph].$delete(id);
       self.addError(id, e);
     });
   };
@@ -489,6 +483,7 @@ export function runSetupFunction(
       namespace ||= external ? "" : path === "data:text/javascript;disabled," ? "dataurl" : "file";
       if (!external && namespace === "file") {
         const isAbsolute = process.platform === "win32" ? require("node:path").isAbsolute(path) : path[0] === "/";
+        // Rejects "/a/../b.js" but not "/a/[...b].js". includes() saves the regex for most paths.
         if (!isAbsolute || (path.includes("..") && /[\\/]\.\.(?:[\\/]|$)/.test(path))) {
           throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
         }
@@ -787,12 +782,21 @@ export function runOnResolvePlugins(
     this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
   };
 
-  this.runRequest(internalID, graph, importer, () => {
+  // Like AsyncLocalStorage.run() without a closure, so that a build.resolve() in a callback finds this request.
+  const context = this.enterRequest(internalID, graph, importer);
+  let promise: Promise<unknown>;
+  try {
     const callbacks = this.runOnResolveCallbacks(request);
+    // No callback had to wait, as with `args => ({ path })`: answer now instead of in a microtask.
     if ($peekPromiseStatus(callbacks) === 1) return answer(callbacks);
     const answerLater = () => answer(callbacks);
-    return callbacks.$then(answerLater, answerLater);
-  });
+    promise = callbacks.$then(answerLater, answerLater);
+  } catch (e) {
+    promise = Promise.$reject(e);
+  } finally {
+    $putInternalField($asyncContext, 0, context);
+  }
+  this.failRequestIfRejected(internalID, graph, promise);
 }
 
 export function runOnLoadPlugins(
@@ -804,7 +808,6 @@ export function runOnLoadPlugins(
   graph: $Node.BundlerPlugin.Graph,
 ) {
   const isServerSide = graph !== 0;
-  const LOADERS_MAP = $LoaderLabelToId;
   const defaultLoader = $LoaderIdToLabel[defaultLoaderId];
 
   const generateDefer = () => this.generateDeferPromise(internalID);
@@ -812,7 +815,7 @@ export function runOnLoadPlugins(
     this.pendingRequests[graph].$delete(internalID);
     this.onLoadAsync(internalID, contents, loaderId, resolveDir);
   };
-  this.runRequest(internalID, graph, path, async () => {
+  const runCallbacks = async () => {
     var results = this.onLoad!.$get(namespace);
     if (!results) {
       answer(null, null, null);
@@ -908,7 +911,8 @@ export function runOnLoadPlugins(
           throw new TypeError('onLoad plugins must return an object with "loader" as a string');
         }
 
-        const chosenLoader = LOADERS_MAP[loader];
+        // This expands to a new `{ js: ..., ts: ... }` each time, so only a callback with contents pays for it.
+        const chosenLoader = $LoaderLabelToId[loader];
         if (typeof chosenLoader !== "number") {
           throw new TypeError(`onLoad() returned the loader "${loader}", which is not supported`);
         }
@@ -930,5 +934,19 @@ export function runOnLoadPlugins(
 
     answer(null, null, null);
     return null;
-  });
+  };
+
+  const context = this.enterRequest(internalID, graph, path);
+  let promise: Promise<unknown>;
+  try {
+    promise = runCallbacks();
+  } catch (e) {
+    // Calling an async function can still throw a stack overflow.
+    promise = Promise.$reject(e);
+  } finally {
+    $putInternalField($asyncContext, 0, context);
+  }
+
+  // Already fulfilled when no callback had to wait, as with `() => ({ contents })`, so it cannot reject.
+  if ($peekPromiseStatus(promise) !== 1) this.failRequestIfRejected(internalID, graph, promise);
 }

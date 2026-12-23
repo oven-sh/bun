@@ -287,6 +287,55 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("writeFile of a small stream rejects on a full disk", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      import { Readable } from "node:stream";
+      fs.writeFileSync("file", "abc");
+      for (let n = 0; n < 2; n++) {
+        for (const make of [() => Bun.file("file").stream(), () => Readable.from(["a", "b"])])
+          console.log(await fs.promises.writeFile("/dev/full", make()).catch(error => error.code));
+        require("node:vm").runInThisContext(process.env.CODE);
+      }`,
+      "ENOSPC\n".repeat(4),
+      { CODE: "1" },
+    );
+  });
+
+  test("an embedded file can be used after it has crossed", async () => {
+    using assets = tempDir("bun-static-storage", { "a.txt": "abcdef" });
+    await expectOutput(
+      `import path from ${JSON.stringify(`${assets}/a.txt`)} with { type: "file" };
+      for (const name of [path, require("node:path").relative(".", path)]) for (const n of [0, 1]) {
+        const file = Bun.file(name);
+        const slice = file.slice(0, 5);
+        URL.createObjectURL([file, slice][n]);
+        console.log(file.size, await file.exists(), await slice.exists(), await file.slice(-50).text());
+      }`,
+      "6 true true abcdef\n".repeat(4),
+    );
+  });
+
+  test("an exported connection keeps its lock", async () => {
+    await expectOutput(
+      `import { Database } from "bun:sqlite";
+      const locked = db => (db.run("begin exclusive"), db);
+      export const kept = locked(new Database("file"));
+      setTimeout(() => Bun.gc(true), 1);
+      setTimeout(() => Bun.gc(true), 20);
+      setTimeout(() => {
+        try {
+          Bun.gc(true), locked(new Database("file"));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }, 40);`,
+      "SQLITE_BUSY\n",
+      {},
+      "parts",
+    );
+  });
+
   const LOCALE_FILES = "/usr/lib/locale/C.utf8";
   test.skipIf(!existsSync(LOCALE_FILES)).each(["inference", "parts"])(
     "the default locale follows setlocale without %s",

@@ -517,8 +517,19 @@ class HandleRegistry {
 }
 /** Bun has not opened a URL or the bytes of a path. */
 function appenderTo(fd) {
+  const file = parsed(fileOf, [fd]);
+  if (file === undefined) return Bun.file(fd).writer();
   const { FileSink, writerOf } = require("./sinks");
-  return typeof fd === "number" && fd >= 0 ? new FileSink(writerOf(fd)) : Bun.file(fd).writer();
+  const writer = writerOf(file);
+  const sink = new FileSink(writer);
+  // A small chunk is only written at the end of the turn.
+  let failure;
+  writer.onError = error => (failure ??= error);
+  function checked(result) {
+    if (failure) throw failure;
+    return result;
+  }
+  return { write: chunk => checked(sink.write(chunk)), end: () => checked(sink.end()) };
 }
 
 module.exports = {

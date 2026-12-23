@@ -148,7 +148,9 @@ struct Bridge {
   JSC::NativeExecutable* reactor { nullptr };
   // See stepping.h.
   JSObject *watchers[3] {}, *step_in_form { nullptr };
-  u64 form_entries { 0 }, most_form_entries { 0 };
+  u64 form_entries { 0 }, most_form_entries { 0 }, crumbs { 0 };
+  // A chunk that has crossed as a copy and has had no handle since, and what it was given to. The engine's next collection ends it.
+  struct Copy { JSObject *view, *entrance; u32 version; B goes_back; }* copies { nullptr };
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { next_page_limit() };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
@@ -457,10 +459,13 @@ static i32 host_id(JSObject* o) {
   i32 id = BRIDGE.free_ids.takeLast();
   BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
   u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
-  if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) BRIDGE.accesses[id] = CRUMB;
+  if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) BRIDGE.accesses[id] = CRUMB, BRIDGE.crumbs++;
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
   return id;
 }
+// See stepping.h.
+static void note_copy(JSObject* view, JSObject* entrance), offer_copy(JSValue chunk, JSValue consumer);
+static B put_copy(JSObject*);
 static void unpair_lost_symbols(void);
 static i32 new_symbol_id(void) {
   u32& id = BRIDGE.last_symbol_id;
@@ -725,9 +730,11 @@ struct Message {
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
     if (tag == Tag::Bytes) {
       auto* structure = number() ? defaultGlobalObject(realm)->JSBufferSubclassStructure() : realm->typedArrayStructure(JSC::TypeUint8, false);
+      u32 entrance = number();
       P bytes = pointer();
       auto* view = JSC::JSUint8Array::createUninitialized(realm, structure, LEN(bytes));
       RETURN_IF_EXCEPTION(scope, {});
+      note_copy(view, BRIDGE.hosts[entrance].get());
       return std::copy_n((u8*)BYTES_OF(bytes), LEN(bytes), view->typedVector()), view;
     }
     if (tag == Tag::BigInt) RELEASE_AND_RETURN(scope, call_part(PART(BigInt), { string() }));
@@ -947,6 +954,7 @@ static void put_value(JSValue x) {
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
   if (JSObject* o = x.getObject()) {
     if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x);
+    if (UNLIKELY(BRIDGE.copies) && put_copy(o)) return;
     if (JSValue id = static_id(o); id.isNumber()) return put(Tag::Static), put(id.asNumber());
     if (UNLIKELY(o->isErrorInstance())) note_crossing(o, false);
     if (o->type() == JSC::ProxyObjectType) o = uncheckedDowncast<JSC::JSWeakMap>(PART(Adapted))->get(o).getObject() ?: o;
@@ -1325,6 +1333,7 @@ BINDING(apply) {
     RELEASE_AND_RETURN(scope, JSC::call(realm, f, JSC::getCallData(f), handler, JSC::ArgList(frame)));
   }
   auto* args = downcast<JSC::JSArray>(ARGUMENT(2));
+  if (UNLIKELY(BRIDGE.copies) && args->length() == 2) offer_copy(args->getIndexQuickly(0), args->getIndexQuickly(1));
   RELEASE_AND_RETURN(scope, make_request(realm, CALL_OP, 2 + args->length(), [&](u64 n) { return n > 1 ? args->getIndexQuickly(n - 2) : n ? ARGUMENT(1) : handler->getDirect(1); }));
 }
 // The part of a "then" whose realm its resolving functions have, as in the engine's realmForThenableJob. Null stands for the main one.
@@ -1728,7 +1737,7 @@ static B host_release(u64 id, B is_unused) {
   if (o && (!is_unused || BRIDGE.start)) return false;
   if (o) BRIDGE.hosts.clear(id), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
   BRIDGE.lasting_bytes = std::min(BRIDGE.lasting_bytes, BRIDGE.held_bytes -= BRIDGE.sizes[id]);
-  return BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
+  return BRIDGE.crumbs -= is_crumb(id), BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
 }
 // To look for cycles takes far more memory than the handles do. If that is short, it leaves out those whose objects lead to no others.
 static B host_is_traced(u64 id, u64 count) {

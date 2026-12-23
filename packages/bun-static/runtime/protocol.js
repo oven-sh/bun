@@ -26,6 +26,7 @@ const Tag = {
   /** A new object or array, and how many of the values behind it are for it. See `literalSender`. */
   RECORD: 40,
   LIST: 41,
+  /** A copy of a small chunk. See static_tier/stepping.h. */
   BYTES: 42,
 };
 const Gift = {

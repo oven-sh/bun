@@ -287,6 +287,7 @@ function receive() {
     return ($c_symbol_pair(symbol, id), symbol);
   }
   if (__mentions.gifts && tag === Tag.GIFT) return receiveGift(id);
+  if (!__inParts && tag === Tag.BYTES && (copiesBytes || copiesBuffers)) return receiveCopy(id);
   if (tag === Tag.BUILTIN) return builtinAt(id);
   if (tag === Tag.HOST_LARGE) sweepAt = 0;
   return ownerOf(handleFor(id, tag === Tag.HOST_FUNCTION));
@@ -376,14 +377,27 @@ function stepInStream(next, source) {
 }
 /** See "#callWithChunk" in lower.ts. */
 const takesCopy = (f, self, bytes, isNew) =>
-  $is(f, "host") && $is(self, "host") && isNew && $is(bytes, "typed") && bytes.length <= 1000 && !bytes.$$buffer;
+  $is(f, "host") && $is(self, "host") && isNew && $is(bytes, "typed") && bytes.length <= 1000 && !bytes.$$buffer &&
+  // In a closed program, one that comes back as a handle and stays takes more than one that was shared.
+  (__open || !$c_host_has_crumbs());
+/** Inference only expects the kinds that have gone to come back. */
+let copiesBytes = false;
+let copiesBuffers = false;
+function receiveCopy(length) {
+  "use reserve";
+  "use shared";
+  const [count, isBuffer] = [length & 1023, takeInteger()];
+  const bytes = copiesBuffers && isBuffer ? $typed("Buffer", count) : copiesBytes && $typed("Uint8Array", count);
+  if ($is(bytes, "typed")) return ($c_host_take_bytes(bytes), bytes);
+}
 function callWithCopy(f, self, bytes, isBuffer) {
   "use reserve";
   "use shared";
   if (!$is(f, "host") || !$is(self, "host") || !$is(bytes, "typed")) return;
-  ($c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
+  isBuffer ? (copiesBuffers = true) : (copiesBytes = true);
+  (giveContext(), $c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
   ($c_host_number(Tag.HOST), $c_host_number(idOf(self)));
-  ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_bytes(bytes));
+  ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_number(idOf(self)), $c_host_bytes(bytes));
   return awaitEngine();
 }
 /** For "for await". */

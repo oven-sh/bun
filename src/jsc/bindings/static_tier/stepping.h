@@ -8,11 +8,76 @@ INLINE JSValue item_of_step(JSValue step) {
   return goes_on ? o->getDirect(JSC::iteratorResultObjectValuePropertyOffset) : JSValue();
 }
 
+// A chunk that has crossed as a copy comes back as one, if nothing but the program can have got it.
+constexpr u64 COPIES = 1021;
+INLINE Bridge::Copy& place_of_copy(JSObject* o) { return BRIDGE.copies[(u64)o / 16 % COPIES]; }
+INLINE u32 version_of_engine(void) { return BRIDGE.realm->vm().heap.objectSpace().newlyAllocatedVersion(); }
+static void note_copy(JSObject* view, JSObject* entrance) {
+  if (UNLIKELY(!BRIDGE.copies)) BRIDGE.copies = new Bridge::Copy[COPIES] {};
+  place_of_copy(view) = { view, entrance, version_of_engine(), false };
+}
+INLINE Bridge::Copy* copy_of(JSObject* o) {
+  auto* copy = o && o->type() == JSC::Uint8ArrayType ? &place_of_copy(o) : nullptr;
+  return copy && copy->view == o && copy->version == version_of_engine() ? copy : nullptr;
+}
+// Past pipes, the one reader that gets the chunks of a controller or a writer, or the controller that a function of the program gets with them.
+static JSObject* consumer_of(JSObject* entrance) {
+  using namespace WebCore;
+  using Bun::WebStreams::SinkKind, Bun::WebStreams::TransformerKind;
+  auto if_static = [](JSObject* method, JSObject* controller) { return method && static_id(method).isNumber() ? controller : nullptr; };
+  // Pipes may form a ring.
+  for (int left = 16; entrance && left--;) {
+    if (auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(entrance)) {
+      auto* sink = writer->m_stream ? writer->m_stream->m_controller.get() : nullptr;
+      if (!sink) break;
+      if (sink->m_algorithms.kind != SinkKind::Transform) return if_static(sink->m_algorithms.method1.get(), sink);
+      auto* transform = static_cast<JSTransformStream*>(sink->m_algorithms.algorithmContext.get());
+      auto* controller = transform ? transform->m_controller.get() : nullptr;
+      if (controller && controller->m_transformerKind != TransformerKind::Identity) return if_static(controller->m_transformMethod.get(), controller);
+      entrance = controller;
+      continue;
+    }
+    auto* source = dynamicDowncast<JSReadableStreamDefaultController>(entrance);
+    auto* middle = source ? nullptr : dynamicDowncast<JSTransformStreamDefaultController>(entrance);
+    auto* stream = source ? source->m_stream.get() : middle && middle->m_stream ? middle->m_stream->m_readable.get() : nullptr;
+    auto* reader = stream && stream->m_reader ? dynamicDowncast<JSReadableStreamDefaultReader>(stream->m_reader.get()) : nullptr;
+    if (!reader || !reader->m_pipeOperation) return reader;
+    auto* pipe = dynamicDowncast<JSStreamPipeToOperation>(reader->m_pipeOperation.get());
+    entrance = pipe ? pipe->writer() : nullptr;
+  }
+  return nullptr;
+}
+// Comes before the message that has the chunk.
+static void offer_copy(JSValue chunk, JSValue consumer) {
+  auto* copy = copy_of(chunk.getObject());
+  if (!copy || !consumer.isObject() || BRIDGE.runs_code) return;
+  auto* iterator = dynamicDowncast<WebCore::JSReadableStreamAsyncIterator>(consumer);
+  JSObject* only = consumer_of(copy->entrance);
+  copy->goes_back = only && only == (iterator ? iterator->m_reader.get() : JSC::asObject(consumer));
+}
+static B put_copy(JSObject* o) {
+  auto* copy = copy_of(o);
+  auto* view = static_cast<JSC::JSUint8Array*>(o);
+  if (!copy || !std::exchange(*copy, {}).goes_back || view->mode() != JSC::FastTypedArray) return false;
+  put(Tag::Bytes), put(view->length()), put(o->structure() != BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false));
+  // The engine does not run until the program has read it.
+  return BRIDGE.incoming.append(Bridge::Item { (f64)view->length(), (P)view->vector() }), true;
+}
+// Whether the program keeps very many handles of chunks.
+static B host_has_crumbs(void) { return BRIDGE.crumbs > 4096; }
+
+// In an open program, the source is its own follower. That of another follower is noted like a copy.
+INLINE JSObject* source_of_step(JSObject* follower) {
+  auto& noted = place_of_copy(follower);
+  return noted.view == follower && noted.version == version_of_engine() ? noted.entrance : follower;
+}
+
 enum class Watched { Value, Gift, Step };
 // Takes the value and the follower. For a step that goes on, the program gets 1 in place of true, and only the item.
 template<Watched kind> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES tell_follower(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {
   JSValue values[] = { ARGUMENT(1), JSC::jsBoolean(true), ARGUMENT(0) };
   if (JSValue item = kind == Watched::Step ? item_of_step(values[2]) : JSValue(); item && !room_to_cross(item)) values[1] = JSC::jsNumber(1), values[2] = item;
+  if (kind == Watched::Step && BRIDGE.copies) offer_copy(values[2], source_of_step(JSC::asObject(values[0])));
   if (is_too_long(values[2])) return JSValue::encode(call_part(PART(Refuse), { values[0] }));
   if (kind == Watched::Gift && values[2].isObject()) JSC::gcProtect(BRIDGE.gift = JSC::asObject(values[2]));
   return JSValue::encode(Binding::make_request(realm, SETTLED_OP, std::size(values), [&](u64 n) { return values[n]; }));
@@ -44,6 +109,7 @@ static JSValue advance_stream(JSValue follower, JSValue next, JSValue source) {
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   JSValue promise = JSC::call(BRIDGE.realm, next, JSC::getCallData(next), source, JSC::ArgList());
   RETURN_IF_EXCEPTION(scope, {});
+  if (BRIDGE.copies && follower != source) note_copy(JSC::asObject(follower), JSC::asObject(source));
   RELEASE_AND_RETURN(scope, watch_as<Watched::Step>(promise, follower));
 }
 // Whether it is the "next" of a stream's iterator or the "read" of its reader. Nothing else gets their promises and results.

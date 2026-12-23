@@ -312,7 +312,6 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     import_record_index: st.import_record_index,
                                     alias_is_star: false,
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
                             );
@@ -432,7 +431,6 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     import_record_index: st.import_record_index,
                                     alias_is_star: false,
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
                             );

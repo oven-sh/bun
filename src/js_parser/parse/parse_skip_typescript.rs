@@ -1221,7 +1221,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 T::TOpenBrace => {
                     // "export type {foo}"
                     // "export type {foo} from 'bar'"
-                    let _ = self.parse_export_clause()?;
+                    let clause = self.parse_export_clause()?;
+                    if self.erased_names.is_some() {
+                        for item in clause.clauses.iter() {
+                            self.note_erased_name(item.alias.slice());
+                        }
+                    }
                     if self.lexer.is_contextual_keyword(b"from") {
                         self.lexer.next()?;
                         let _ = self.parse_path()?;
@@ -1237,8 +1242,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if self.lexer.is_contextual_keyword(b"as") {
                         // "export type * as ns from 'path'"
                         self.lexer.next()?;
-                        let _ = self.parse_clause_alias(b"export")?;
+                        let alias = self.parse_clause_alias(b"export")?;
+                        self.note_erased_name(alias);
                         self.lexer.next()?;
+                    } else if let Some(erased) = &mut self.erased_names {
+                        erased.open();
                     }
                     self.lexer.expect_contextual_keyword(b"from")?;
                     let _ = self.parse_path()?;

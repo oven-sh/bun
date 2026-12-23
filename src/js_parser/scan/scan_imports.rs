@@ -105,9 +105,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let mut star_name_loc = None;
         let mut move_to_namespace = |name: LocRef, alias| {
             let index = name.ref_.inner_index() as usize;
-            if self.metadata_use_counts.get(&name.ref_).map(|it| it.all)
-                != Some(self.ts_use_counts[index])
-            {
+            if self.metadata_use_counts.get(&name.ref_) != Some(&self.ts_use_counts[index]) {
                 return false;
             }
             let symbol = &mut self.symbols[index];
@@ -455,7 +453,6 @@ impl<'a> ImportScanner<'a> {
                                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                         alias_is_star: false,
                                         is_exported: false,
-                                        possible_type_use_count: 0,
                                     },
                                 );
 
@@ -508,7 +505,6 @@ impl<'a> ImportScanner<'a> {
                                     import_record_index: st.import_record_index,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                 },
                             );
                         }
@@ -527,7 +523,6 @@ impl<'a> ImportScanner<'a> {
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                     alias_is_star: false,
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                 },
                             );
                         }
@@ -546,7 +541,6 @@ impl<'a> ImportScanner<'a> {
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                     alias_is_star: false,
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                 },
                             );
                         }
@@ -578,7 +572,6 @@ impl<'a> ImportScanner<'a> {
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                     alias_is_star: false,
                                     is_exported: false,
-                                    possible_type_use_count: 0,
                                 },
                             );
 
@@ -781,7 +774,6 @@ impl<'a> ImportScanner<'a> {
                                 namespace_ref: Ref::NONE,
                                 import_record_index: st.import_record_index,
                                 is_exported: true,
-                                possible_type_use_count: 0,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
                         );
@@ -816,7 +808,6 @@ impl<'a> ImportScanner<'a> {
                                 namespace_ref: st.namespace_ref,
                                 import_record_index: st.import_record_index,
                                 is_exported: true,
-                                possible_type_use_count: 0,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
                         );

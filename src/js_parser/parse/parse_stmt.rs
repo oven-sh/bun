@@ -1111,6 +1111,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         match &stmt.data {
                             // This was just a type annotation
                             js_ast::StmtData::STypeScript(_) => {
+                                p.note_erased_name(b"default");
                                 return Ok(stmt);
                             }
 
@@ -1685,6 +1686,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         );
                                     } else {
                                         // "import type foo from 'bar';" (foo may be "from")
+                                        p.note_erased_name(name);
                                         p.lexer.expect_contextual_keyword(b"from")?;
                                         let _ = p.parse_path()?;
                                         p.lexer.expect_or_insert_semicolon()?;
@@ -1696,6 +1698,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "import type * as foo from 'bar';"
                                 p.lexer.next()?;
                                 p.lexer.expect_contextual_keyword(b"as")?;
+                                p.note_erased_name(p.lexer.identifier);
                                 p.lexer.expect(T::TIdentifier)?;
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
@@ -1705,7 +1708,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             T::TOpenBrace => {
                                 // "import type {foo} from 'bar';"
-                                let _ = p.parse_import_clause()?;
+                                let clause = p.parse_import_clause()?;
+                                if p.erased_names.is_some() {
+                                    for item in clause.items.iter() {
+                                        p.note_erased_name(item.original_name.slice());
+                                    }
+                                }
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
                                 p.lexer.expect_or_insert_semicolon()?;

@@ -1220,20 +1220,6 @@ pub struct NamedImport {
     /// It's useful to flag exported imports because if they are in a TypeScript
     /// file, we can't tell if they are a type or a value.
     pub is_exported: bool,
-
-    /// How many of the symbol's `use_count_estimate` a type can satisfy: the items of
-    /// `export { name }` clauses, and what `emitDecoratorMetadata` reads behind `typeof`.
-    pub possible_type_use_count: u16,
-}
-
-const _: () = assert!(core::mem::size_of::<NamedImport>() == 56);
-
-impl NamedImport {
-    /// No code reads the value of the import, whose symbol is `symbol`. A missing export may then be a type.
-    pub fn is_unread(&self, symbol: &symbol::Symbol) -> bool {
-        symbol.use_count_estimate <= u32::from(self.possible_type_use_count)
-            || symbol.import_item_status == ImportItemStatus::MaybeType
-    }
 }
 
 #[derive(Copy, Clone)]

@@ -111,6 +111,52 @@ pub fn parse_only_text<R>(
     parser.parse_only(f).ok()
 }
 
+/// The names that a TypeScript file declares, imports or exports at module scope and that leave no
+/// value in its output: types, `declare`d values, and the exports of either.
+#[derive(Default)]
+pub struct ErasedNames {
+    names: bun_collections::StringSet,
+    /// The file may have names that are not in `names`: it does not parse, or it has `export type * from`.
+    is_open: bool,
+}
+
+impl ErasedNames {
+    /// Parses `source` again, and visits nothing.
+    #[cold]
+    pub fn of(source: &bun_ast::Source, loader: bun_ast::Loader) -> ErasedNames {
+        debug_assert!(loader.is_typescript());
+        let arena = bun_alloc::Arena::new();
+        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _ast_scope = ast_memory_allocator.enter();
+        let mut options = Options::init(Default::default(), loader);
+        options.features.top_level_await = true;
+        let define = Define::default();
+        let log = bun_ast::Log::init();
+        let unknown = ErasedNames {
+            is_open: true,
+            ..Default::default()
+        };
+        match Parser::init(options, &log, source, &define, &arena) {
+            Ok(parser) => parser.erased_names().unwrap_or(unknown),
+            Err(_) => unknown,
+        }
+    }
+
+    pub fn may_have(&self, name: &[u8]) -> bool {
+        self.is_open || self.names.contains(name)
+    }
+
+    #[cold]
+    pub(crate) fn insert(&mut self, name: &[u8]) {
+        self.names.insert(name);
+    }
+
+    #[cold]
+    pub(crate) fn open(&mut self) {
+        self.is_open = true;
+    }
+}
+
 pub struct Parser<'a, 'log> {
     pub(crate) options: Options<'a, 'log>,
     pub(crate) lexer: js_lexer::Lexer<'a, 'log>,
@@ -516,6 +562,57 @@ impl<'a, 'log> Parser<'a, 'log> {
             stmts: stmts.as_slice(),
             p,
         }))
+    }
+
+    #[cold]
+    fn erased_names(self) -> Result<ErasedNames, Error> {
+        let p = &mut TSXParser::init(
+            self.bump,
+            self.source,
+            self.define,
+            self.lexer,
+            self.options,
+        );
+        p.erased_names = Some(ErasedNames::default());
+        if p.lexer.token == js_lexer::T::THashbang {
+            p.lexer.next()?;
+        }
+        let mut opts = ParseStatementOptions {
+            scope: StatementScope::Module,
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        let stmts = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
+        if p.log().errors.get() > self.orig_error_count {
+            return Err(crate::Error::SyntaxError);
+        }
+
+        let mut erased = p.erased_names.take().unwrap_or_default();
+        for name in p.local_type_names.keys() {
+            erased.insert(name);
+        }
+        // "export { T as U }" and "export default T" can come before the declaration of T.
+        for stmt in stmts.iter() {
+            match stmt.data {
+                js_ast::StmtData::SExportClause(clause) => {
+                    for item in clause.items.iter() {
+                        if erased.names.contains(item.original_name.slice()) {
+                            erased.insert(item.alias.slice());
+                        }
+                    }
+                }
+                js_ast::StmtData::SExportDefault(default) => {
+                    if let js_ast::StmtOrExpr::Expr(value) = default.value
+                        && let js_ast::ExprData::EIdentifier(name) = value.data
+                        && erased.names.contains(p.load_name_from_ref(name.ref_))
+                    {
+                        erased.insert(b"default");
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(erased)
     }
 
     /// Parses, and visits nothing. Returns each string, template piece, regular expression, JSX text and comment, in order.
@@ -2754,7 +2851,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                         alias_is_star: false,
                                         is_exported: false,
-                                        possible_type_use_count: 0,
                                     },
                                 );
                             }

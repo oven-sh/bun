@@ -892,6 +892,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !opts.is_typescript_declare {
                 name.as_mut().unwrap().ref_ =
                     p.declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text);
+            } else if opts.scope.is_module() {
+                p.note_erased_name(name_text);
             }
         }
 

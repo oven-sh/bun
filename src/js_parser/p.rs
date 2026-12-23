@@ -174,14 +174,6 @@ pub struct StartsForParseOnly {
     pub(crate) class_elements: bun_collections::HashMap<i32, i32>,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct MetadataUseCount {
-    /// Out of the `ts_use_counts` of the symbol.
-    pub(crate) all: u32,
-    /// Out of its `use_count_estimate`, which leaves out dead code.
-    pub(crate) live: u32,
-}
-
 #[derive(Clone, Copy)]
 pub struct ReactRefreshImportClause<'a> {
     pub(crate) name: &'a [u8],
@@ -247,10 +239,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) outer_scopes: List<'a, &'a mut js_ast::Scope<'a>>,
     pub(crate) symbols: ListManaged<'a, js_ast::Symbol<'a>>,
     pub(crate) ts_use_counts: List<'a, u32>,
-    /// The uses of an import item that come from `emitDecoratorMetadata`.
-    pub(crate) metadata_use_counts: HashMap<Ref, MetadataUseCount>,
-    /// One entry for each time that the current part added to a `MetadataUseCount::live`.
-    pub(crate) part_metadata_uses: Vec<Ref>,
+    /// How many of the `ts_use_counts` of an import item come from `emitDecoratorMetadata`.
+    pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -360,6 +350,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stack_check: bun_core::StackCheck,
     /// `Parser::parse_only`: where what does not say so itself starts.
     pub(crate) starts_for_parse_only: Option<StartsForParseOnly>,
+    /// `Parser::erased_names`: what it has found. The names in `local_type_names` are not in it yet.
+    pub(crate) erased_names: Option<crate::parse::parse_entry::ErasedNames>,
 
     pub(crate) reported_stack_overflow: core::cell::Cell<bool>,
 
@@ -1086,7 +1078,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                         alias_is_star: false,
                         is_exported: false,
-                        possible_type_use_count: 0,
                     },
                 );
             }
@@ -2565,7 +2556,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                     alias_is_star: false,
                     is_exported: false,
-                    possible_type_use_count: 0,
                 },
             );
         }
@@ -2699,7 +2689,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                         alias_is_star: false,
                         is_exported: false,
-                        possible_type_use_count: 0,
                     },
                 );
             }
@@ -4667,6 +4656,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
                     bind.r#ref =
                         self.declare_symbol(kind, binding.loc, self.load_name_from_ref(bind.r#ref));
+                } else if opts.scope.is_module() {
+                    self.note_erased_name(self.load_name_from_ref(bind.r#ref));
                 }
             }
             js_ast::b::B::BArray(bind) => {
@@ -4679,6 +4670,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.declare_binding(kind, &mut prop.value, opts);
                 }
             }
+        }
+    }
+
+    /// `name` is declared, imported or exported at module scope, and no value of that name is left in the output.
+    #[inline]
+    pub(crate) fn note_erased_name(&mut self, name: &[u8]) {
+        if let Some(erased) = &mut self.erased_names {
+            erased.insert(name);
         }
     }
 
@@ -4940,7 +4939,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Uses recorded outside a part's visit (the parse pass resolving
         // decorator-metadata types) belong to no part.
         self.part_uses.clear();
-        self.part_metadata_uses.clear();
         self.part_generation += 1;
         self.declared_symbols.clear_retaining_capacity();
         let first_scope = self.current_scope.next_child;
@@ -5051,11 +5049,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 symbol_uses,
                 ..Default::default()
             });
-            for ref_ in self.part_metadata_uses.drain(..) {
-                if let Some(count) = self.metadata_use_counts.get_mut(&ref_) {
-                    count.live -= 1;
-                }
-            }
             self.declared_symbols.clear_retaining_capacity();
             self.import_records_for_current_part.clear();
         }
@@ -6886,12 +6879,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
         // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
         if self.options.bundle && self.is_import_item.contains(ref_) {
-            let count = self.metadata_use_counts.entry(ref_).or_default();
-            count.all += 1;
-            if !self.is_control_flow_dead {
-                count.live += 1;
-                self.part_metadata_uses.push(ref_);
-            }
+            let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
+            self.metadata_use_counts.insert(ref_, count);
         }
     }
 
@@ -8020,18 +8009,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         for item in clause.items.iter() {
                             if let Some(import) = self.named_imports.get_ptr_mut(&item.name.ref_) {
                                 import.is_exported = true;
-                                import.possible_type_use_count =
-                                    import.possible_type_use_count.saturating_add(1);
                             }
                         }
                     }
-                }
-            }
-            for (ref_, count) in &self.metadata_use_counts {
-                if let Some(import) = self.named_imports.get_ptr_mut(ref_) {
-                    let live = u16::try_from(count.live).unwrap_or(u16::MAX);
-                    import.possible_type_use_count =
-                        import.possible_type_use_count.saturating_add(live);
                 }
             }
         }
@@ -8639,6 +8619,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             named_exports: Default::default(),
             stack_check: bun_core::StackCheck::init(),
             starts_for_parse_only: None,
+            erased_names: None,
             reported_stack_overflow: core::cell::Cell::new(false),
             ts_infer_constraint_backtracks: Vec::new(),
             ts_conditional_arrow_attempts: Vec::new(),
@@ -8704,7 +8685,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
             part_uses: Vec::new(),
-            part_metadata_uses: Vec::new(),
             part_use_slot: Vec::new(),
             part_generation: 1,
             declared_symbols: Default::default(),

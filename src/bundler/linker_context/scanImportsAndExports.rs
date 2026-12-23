@@ -562,6 +562,7 @@ pub(crate) fn scan_imports_and_exports(
         // export stars because imports can bind to export star re-exports.
         {
             let mut cycle_detector: Vec<ImportTracker> = Vec::new();
+            let mut erased_names = crate::linker_context_mod::ErasedNamesOfFiles::default();
             let _trace = perf::trace("Bundler.MatchImportsWithExports");
             let mut member_resolutions =
                 crate::linker_context_mod::ImportMemberResolutions::default();
@@ -582,6 +583,7 @@ pub(crate) fn scan_imports_and_exports(
                     this.match_imports_with_exports_for_file(
                         log,
                         &mut cycle_detector,
+                        &mut erased_names,
                         source_index_.get(),
                         &mut member_resolutions,
                     );

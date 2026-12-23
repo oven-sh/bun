@@ -324,17 +324,7 @@ describe("bundler", () => {
       ["NamedStar", `import { ns } from "./star"; console.log(ns.nope)`, true],
       ["Dynamic", `const { nope } = await import("./foo"); console.log(nope)`, true],
       ["ReExport", `import { nope } from "./foo"; export { nope }; export { nope as too } from "./foo"`, false],
-      ["ReExportTwice", `import { nope } from "./foo"; export { nope, nope as too }`, false],
       ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
-      ["MetadataReExport", `import { nope } from "./foo"; export { nope }; class A { @(() => {}) x: nope }`, false],
-      ["MetadataRead", `import { nope } from "./foo"; if (0) { class A { @(() => {}) x: nope } } nope.x()`, true],
-      [
-        "MetadataDroppedRead",
-        `import { nope } from "./foo"; () => { class A { @(() => {}) x: nope } }; nope.x()`,
-        true,
-      ],
-      ["MetadataBeforeImport", `class A { @(() => {}) x: nope }; import { nope } from "./foo"; export { nope }`, false],
-      ["MetadataBeforeImportRead", `class A { @(() => {}) x: nope }; import { nope } from "./foo"; nope.x()`, true],
     ] as const) {
       itBundled(`ts/ExportMissingES6${name}${bar === "ts" ? "FromTS" : ""}`, {
         files: {
@@ -350,35 +340,54 @@ describe("bundler", () => {
       });
     }
   }
+
   // https://github.com/oven-sh/bun/issues/51663
+  // A TypeScript file that has the name in no form: a read of the re-export is an error.
   for (const [name, files, errorFile] of [
-    ["Alias", { "/barrel.ts": `export { missing as value } from "./lib"` }, "/barrel.ts"],
+    ["Alias", { "/barrel.ts": `export { missing as T } from "./lib"` }, "/barrel.ts"],
     [
       "TwoBarrels",
-      { "/barrel.ts": `export { missing as value } from "./inner"`, "/inner.ts": `export { missing } from "./lib"` },
+      { "/barrel.ts": `export { missing as T } from "./inner"`, "/inner.ts": `export { missing } from "./lib"` },
       "/inner.ts",
     ],
     [
       "BehindStar",
-      { "/barrel.ts": `export * from "./inner"`, "/inner.ts": `export { missing as value } from "./lib"` },
+      { "/barrel.ts": `export * from "./inner"`, "/inner.ts": `export { missing as T } from "./lib"` },
       "/inner.ts",
     ],
+    ["ImportThenExport", { "/barrel.ts": `import { missing } from "./lib"; export { missing as T }` }, "/barrel.ts"],
+    ["JSBarrel", { "/barrel.js": `export { missing as T } from "./lib"` }, "/barrel.js"],
     [
-      "ImportThenExport",
-      { "/barrel.ts": `import { missing } from "./lib"; export { missing as value }` },
+      "OtherNames",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          // missing
+          export interface Other { missing: number }
+          export namespace Inner { export interface missing {} export const one = 1 }
+          export function other(missing: number) { interface missing {} return missing }
+          export * from "./more"
+        `,
+        "/more.ts": `export declare const more: number; export const one = 1`,
+      },
       "/barrel.ts",
     ],
-    ["JSBarrel", { "/barrel.js": `export { missing as value } from "./lib"` }, "/barrel.js"],
     [
-      "Declared",
-      { "/barrel.ts": `export { missing as value } from "./lib"`, "/lib.ts": `export declare const missing: number` },
+      "ExportOfNothing",
+      { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `export const other = 1; export { missing }` },
       "/barrel.ts",
     ],
   ] as const) {
-    for (const entry of ["js", "ts"] as const) {
-      itBundled(`ts/ExportMissingFromTS${name}ReadIn${entry.toUpperCase()}`, {
+    for (const [reader, entry] of [
+      ["ReadInJS", `import { T } from "./barrel"; console.log(T)`],
+      ["ReadInTS", `import { T } from "./barrel"; console.log(T)`],
+      ["ReadByTypeof", `import { T } from "./barrel"; console.log(typeof T)`],
+      ["ReadInFunction", `import { T } from "./barrel"; export function f() { return T }`],
+      ["ReadOfMember", `import * as ns from "./barrel"; console.log(ns.T)`],
+    ] as const) {
+      itBundled(`ts/ExportMissingFromTS${name}${reader}`, {
         files: {
-          [`/entry.${entry}`]: `import { value } from "./barrel"; console.log(value)`,
+          [reader === "ReadInJS" ? "/entry.js" : "/entry.ts"]: entry,
           "/lib.ts": `export const other = 1`,
           ...files,
         },
@@ -386,43 +395,113 @@ describe("bundler", () => {
       });
     }
   }
+
+  // A TypeScript file that has the name in a form that leaves no value: every use of the re-export builds.
   const typeBehindBarrel = {
-    "/barrel.ts": `export { Missing as value, other } from "./lib"`,
-    "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
+    "/barrel.ts": `export { T, N, other } from "./lib"`,
+    "/star.ts": `export * as ns from "./barrel"`,
+    "/mid.ts": `import { T, other } from "./barrel"; export default T; export const one = other`,
+    "/lib.ts": `export interface T { a: number }; export namespace N { export interface T {} }; export const other = 1`,
     "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
   };
-  for (const [name, entry, stdout] of [
-    [
-      "Type",
-      `import { value } from "./barrel"; const it: value = { a: 1 }; console.log(JSON.stringify(it))`,
-      `{"a":1}`,
-    ],
+  const dec = `const dec: PropertyDecorator = () => {};`;
+  for (const [name, entry, stdout, options] of [
+    ["Type", `import { T } from "./barrel"; const it: T = { a: 1 }; console.log(JSON.stringify(it))`, `{"a":1}`],
     ["Namespace", `import * as ns from "./barrel"; console.log(JSON.stringify(ns))`, `{"other":1}`],
-    ["ReExport", `export { value, other } from "./barrel"; console.log("ok")`, "ok"],
+    ["ReExport", `export { T, other } from "./barrel"; console.log("ok")`, "ok"],
+    ["ReExportTwice", `import { T, other } from "./barrel"; export { T, T as U }; console.log(other)`, "1"],
+    ["ReExportHMR", `import { T, other } from "./barrel"; export { T }; console.log(other)`, "1", "internal_bake_dev"],
+    ["Typeof", `import { T } from "./barrel"; console.log(typeof T)`, "undefined"],
+    ["InFunction", `import { T, other } from "./barrel"; export function f() { return T } console.log(other)`, "1"],
+    ["Default", `import { one } from "./mid"; console.log(one)`, "1"],
     [
-      "ReExportTwice",
-      `import { value, other } from "./barrel"; export { value, value as too }; console.log(other)`,
+      "In",
+      `import * as ns from "./barrel"; if ("T" in ns) (ns as any).T(); console.log(Object.keys(ns))`,
+      `[ "other" ]`,
+    ],
+    ["Dynamic", `const { T, other } = await import("./barrel"); console.log(T, other)`, "undefined 1"],
+    [
+      "MetadataReExport",
+      `import { T } from "./barrel"; export { T }; ${dec} class A { @dec x?: T }; console.log(Object.keys(new A()).length)`,
+      "0",
+    ],
+    [
+      "MetadataDropped",
+      `import { N, other } from "./barrel"; export { N }; ${dec} () => { class A { @dec x?: N.T } }; console.log(other)`,
       "1",
     ],
     [
-      "MetadataReExport",
-      `import { value } from "./barrel"; export { value }; const dec: PropertyDecorator = () => {}; class A { @dec x?: value }; console.log(Object.keys(new A()).length)`,
+      "MetadataAlias",
+      `import { ns } from "./star"; import A = ns.T; ${dec} class C { @dec x?: A }; console.log(Object.keys(new C()).length)`,
       "0",
+    ],
+    [
+      "AliasInNamespace",
+      `import { ns } from "./star"; namespace M { import A = ns.T; export const f = (a: A) => ns.other + a.a }; console.log(M.f({ a: 1 }))`,
+      "2",
+    ],
+    [
+      "AliasWithoutTreeShaking",
+      `import { ns } from "./star"; import A = ns.T; const a: A = { a: 1 }; console.log(a.a, ns.other)`,
+      "1 1",
+      "no tree shaking",
+    ],
+    [
+      "ExportedAlias",
+      `import * as ns from "./barrel"; export import A = ns.T; console.log(Object.keys(ns))`,
+      `[ "other" ]`,
     ],
   ] as const) {
     itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
       files: { "/entry.ts": entry, ...typeBehindBarrel },
-      run: { stdout },
+      ...(options === "no tree shaking" && { treeShaking: false }),
+      // The output of this format does not run without a browser.
+      ...(options === "internal_bake_dev" ? { format: options } : { run: { stdout } }),
     });
   }
-  // TypeScript accepts these two without "isolatedModules". A direct import of the type is the same error.
-  for (const [name, mid] of [
-    ["Default", `import { value } from "./barrel"; export default value`],
-    ["ImportEquals", `import * as ns from "./barrel"; export import T = ns.value`],
+  // Each form reads as "undefined" through `typeof`, which no name of the output has to be declared for.
+  const types = `export interface T {}; export interface U {}; export default interface D {}`;
+  for (const [name, lib, barrel = `export { T } from "./lib"`] of [
+    ["Interface", `export interface T {}`],
+    ["TypeAlias", `export type T = number`],
+    ["TypeNamespace", `export namespace T { export type A = 1 }`],
+    ["DeclareConst", `export declare const T: number`],
+    ["DeclareVar", `declare var T: number; export { T }`],
+    ["DeclareFunction", `export declare function T(): void`],
+    ["DeclareClass", `export declare class T {}`],
+    ["DeclareAbstractClass", `export declare abstract class T {}`],
+    ["DeclareEnum", `export declare enum T { A }`],
+    ["DeclareConstEnum", `export declare const enum T { A }`],
+    ["DeclareNamespace", `export declare namespace T { const a: number }`],
+    ["ExportType", `type V = number; export type { V as T }`],
+    ["ExportTypeFrom", `export type { T } from "./types"`],
+    ["ExportTypeStarAs", `export type * as T from "./types"`],
+    ["ExportTypeStar", `export type * from "./types"`],
+    ["ExportInlineType", `interface V {}; export { type V as T }`],
+    ["ExportInlineTypeFrom", `export { type U as T } from "./types"`],
+    ["ExportRenamed", `interface V {}; export { V as T }`],
+    ["ExportBeforeDeclaration", `export { T }; interface T {}`],
+    ["ExportStar", `export * from "./types"`],
+    ["ExportStarOfJS", `export * from "./types.js"`],
+    ["ImportType", `import type { T } from "./types"; export { T }`],
+    ["ImportTypeDefault", `import type T from "./types"; export { T }`],
+    ["ImportTypeStar", `import type * as T from "./types"; export { T }`],
+    ["ImportTypeEquals", `import * as ns from "./types"; import type V = ns.T; export { V as T }`],
+    ["ImportInlineType", `import { type T } from "./types"; export { T }`],
+    ["ImportInlineTypeRenamed", `import { type U as T } from "./types"; export { T }`],
+    ["DefaultInterface", `export default interface V {}`, `export { default as T } from "./lib"`],
+    ["DefaultOfType", `interface V {}; export default V`, `export { default as T } from "./lib"`],
+    ["DefaultInClause", `interface V {}; export { V as default }`, `export { default as T } from "./lib"`],
   ] as const) {
-    itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
-      files: { "/entry.ts": `import "./mid"`, "/mid.ts": mid, ...typeBehindBarrel },
-      bundleErrors: { "/barrel.ts": [`No matching export in "lib.ts" for import "Missing"`] },
+    itBundled(`ts/ExportErasedFromTS${name}`, {
+      files: {
+        "/entry.ts": `import { T } from "./barrel"; console.log(typeof T)`,
+        "/barrel.ts": barrel,
+        "/lib.ts": lib,
+        [name === "ExportStarOfJS" ? "/types.js" : "/types.ts"]:
+          name === "ExportStarOfJS" ? `export const one = 1` : types,
+      },
+      run: { stdout: "undefined" },
     });
   }
   itBundled("ts/ExportTypeFromTSInJSBarrel", {

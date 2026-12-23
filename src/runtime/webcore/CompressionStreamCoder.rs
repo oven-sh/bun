@@ -660,8 +660,8 @@ fn output_to_js(global: &JSGlobalObject, out: OutputScratch) -> JSValue {
     bun_jsc::to_js_host_fn_result(global, chunk)
 }
 
-fn codec_error_to_js(global: &JSGlobalObject, e: &CodecError) -> JSValue {
-    match *e {
+fn codec_error_to_js(global: &JSGlobalObject, e: CodecError) -> JSValue {
+    match e {
         CodecError::TrailingJunk => global
             .err(
                 ErrorCode::ERR_TRAILING_JUNK_AFTER_STREAM_END,
@@ -685,7 +685,7 @@ fn codec_error_to_js(global: &JSGlobalObject, e: &CodecError) -> JSValue {
 }
 
 fn throw_codec_error(global: &JSGlobalObject, e: CodecError) {
-    let _ = global.throw_value(codec_error_to_js(global, &e));
+    let _ = global.throw_value(codec_error_to_js(global, e));
 }
 
 /// [`CompressionStreamCoder__transform`], but the output is written to the
@@ -790,7 +790,7 @@ impl bun_jsc::JobContext for CompressionAsyncCtx {
 
     fn then(this: Self, stream: Strong, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
         let global = cx.global();
-        let (mut out, err) = match &this.error {
+        let (mut out, err) = match this.error {
             None => (this.out, JSValue::ZERO),
             Some(e) => (Vec::new(), codec_error_to_js(global, e)),
         };

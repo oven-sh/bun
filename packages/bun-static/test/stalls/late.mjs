@@ -14,6 +14,9 @@ async function timeOfStats() {
   for (let n = 0; n < 20; n++) await times(500, () => stat("."));
   return performance.now() - start;
 }
+function spin(time) {
+  for (const start = performance.now(); performance.now() < start + time;);
+}
 const startEngine = () => void new Intl.Segmenter().segment("ab").containing(0);
 
 async function main(name) {
@@ -37,13 +40,19 @@ async function main(name) {
   } else if (name === "order") {
     for (let round = 0; round < 200; round++) {
       await times(20, n => {
-        for (const start = performance.now(); performance.now() < start + 0.1;);
+        spin(0.1);
         return writeFile("file", "a".repeat(20 - n));
       });
       wrong += +(readFileSync("file").length !== 1);
     }
     // Nothing is certain if a thread loses its core.
     if (wrong < 20) wrong = 0;
+  } else if (name.startsWith("timeout")) {
+    writeFileSync("large", Buffer.alloc(4e6));
+      if (name === "timeout-engine") await new Bun.Transpiler().transform("1");
+      const timer = setTimeout(() => wrong++, 20);
+      const done = times(100, async n => void (n ? await writeFile("file" + n, "a") : await Bun.file("large").bytes()));
+      (spin(1000), await done, clearTimeout(timer));
   } else if (name === "cores") {
     for (let n = 0; n < 5; n++) await writeFile("file", "a");
     const coresOf = task => readFileSync("/proc/self/task/" + task + "/status", "latin1").match(/Cpus_allowed:.*/)[0];

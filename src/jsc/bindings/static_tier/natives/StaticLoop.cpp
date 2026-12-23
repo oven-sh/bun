@@ -1080,7 +1080,7 @@ static Value startPlainJob(Arguments given)
     return awaitOrAdd(std::move(added), given[0].as<int>());
 }
 static void noteCopy(const Finished&);
-// The list that a job has returned, and then its id. Or nothing, after at most so many milliseconds.
+// The list that a job has returned, and then its id. Or nothing, after at most so many milliseconds. With fewer than none, it has to have finished before the last other call.
 static Value takePlainJob(double timeout)
 {
     auto& taken = pool().takenPlain;
@@ -1093,12 +1093,12 @@ static Value takePlainJob(double timeout)
         waitWhile(pool().hasPlain, 0, Seconds::fromMilliseconds(timeout));
         pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     }
-    if (taken.empty()) {
-        if (!pool().hasPlain)
-            return {};
+    if (timeout >= 0 && pool().hasPlain) {
         std::unique_lock locker(pool().lock);
-        taken.swap(pool().finishedPlain), pool().hasPlain = 0;
+        taken.splice(taken.end(), pool().finishedPlain), pool().hasPlain = 0;
     }
+    if (taken.empty())
+        return {};
     if (taken.front().finished.sizeOfFile)
         noteCopy(taken.front().finished);
     auto& result = taken.front().finished.result;

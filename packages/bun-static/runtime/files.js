@@ -477,15 +477,18 @@ let isFilePollPlanned = false;
 function takeFileJobs() {
   "use shared";
   const isBusy = engineLeads || immediates.length + waitingTasks.length + rejections.length > 0 || !mayLoopWait();
-  const idle = isBusy ? 0 : timeouts.length ? $at(timeouts, 0).$$due - $c_sys_clock(1) : 2 ** 30;
+  const idle = timeouts.length ? $max($at(timeouts, 0).$$due - $c_sys_clock(1), 0) : 2 ** 30;
   const isTask = engineLeads;
+  // Few results wait in the heap, but no timeout passes a call that has finished.
+  const most = isTask || !idle ? 2 ** 30 : 32;
   let [taken, count] = [0, 0];
   try {
-    while (taken < 32 && (count = callNative(Native.takePlainJob, taken ? 0 : idle))) {
+    while (taken < most && (count = callNative(Native.takePlainJob, taken ? -1 : isBusy ? 0 : idle))) {
       (taken++, (lateFileJobs = (lateFileJobs - 1) | 0));
       takeReply($c_native_take_number(count - 1) | 0, (count - 1) | 0);
     }
   } finally {
+    if (isTask && taken) ($push(waitingTasks, inCurrentContext(() => {})), engine("addTask", true));
     if (isTask && (isFilePollPlanned = lateFileJobs > 0)) taken ? soon(takeFileJobs) : callNative(Native.expectPlainJob);
   }
 }

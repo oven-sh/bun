@@ -950,10 +950,11 @@ fn warn_unchecked(
     log.msgs.with_taken(|msgs| {
         let mut used = DynamicBitSet::init_empty(msgs.len()).unwrap_or_oom();
         for (name, version) in unchecked {
-            let reason =
-                msgs.iter().enumerate().skip(msgs_before).find(|(_, msg)| {
-                    msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name)
-                });
+            let id = crate::package_manager_task::Id::for_manifest(name);
+            let reason = manager.manifest_failures.get(&id).and_then(|failure| {
+                (msgs.iter().enumerate().skip(msgs_before))
+                    .find(|(_, msg)| msg.kind == bun_ast::Kind::Warn && failure.is_logged_as(msg))
+            });
             if let Some((i, _)) = reason {
                 used.set(i);
             }
@@ -986,30 +987,6 @@ fn warn_unchecked(
         });
         log.warnings.update(|n| n.saturating_sub(consumed as u32));
     });
-}
-
-/// The fetch failures name the package as a URL segment (`/` + name, `/` encoded as `%2f`) or after `manifest `, followed by a space, an escape, or the end.
-fn mentions(message: &[u8], name: &[u8]) -> bool {
-    if mentions_spelling(message, name) {
-        return true;
-    }
-    strings::contains_char(name, b'/')
-        && mentions_spelling(message, &strings::replace_owned(name, b"/", b"%2f"))
-}
-
-fn mentions_spelling(message: &[u8], spelling: &[u8]) -> bool {
-    let mut offset = 0usize;
-    while let Some(i) = strings::index_of(&message[offset..], spelling) {
-        let start = offset + i;
-        let end = start + spelling.len();
-        let bounded_before = start == 0 || matches!(message[start - 1], b'/' | b' ' | b'm');
-        let bounded_after = message.get(end).is_none_or(|&b| b == b' ' || b == 0x1b);
-        if bounded_before && bounded_after {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
 }
 
 struct Want {

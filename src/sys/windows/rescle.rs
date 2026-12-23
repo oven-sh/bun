@@ -311,9 +311,24 @@ struct Icon {
     images: Vec<Vec<u8>>,
 }
 
+/// The text goes before the path.
+#[derive(thiserror::Error, Debug)]
+enum IconError {
+    #[error("Cannot open icon file")]
+    Open,
+    #[error("Cannot read icon header for")]
+    ReadHeader,
+    #[error("Reserved header is not 0 or image type is not icon for")]
+    NotAnIcon,
+    #[error("Cannot read icon metadata for")]
+    ReadEntries,
+    #[error("Cannot read icon data for")]
+    ReadImages,
+}
+
 impl Icon {
-    /// What is past the end of the file reads as zeros. The error goes before the path in a message.
-    fn read(path: &WStr) -> Result<Self, &'static str> {
+    /// What is past the end of the file reads as zeros.
+    fn read(path: &WStr) -> Result<Self, IconError> {
         let file = CreateFileW(
             path,
             GENERIC_READ,
@@ -321,13 +336,13 @@ impl Icon {
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
         );
-        let file = File::from(file.map_err(|_| "Cannot open icon file")?);
+        let file = File::from(file.map_err(|_| IconError::Open)?);
 
         let mut header = icon::Header::default();
         file.pread_all(bytes_of_mut(&mut header), 0)
-            .map_err(|_| "Cannot read icon header for")?;
+            .map_err(|_| IconError::ReadHeader)?;
         if !header.is_icon() {
-            return Err("Reserved header is not 0 or image type is not icon for");
+            return Err(IconError::NotAnIcon);
         }
 
         let mut entries = vec![icon::Entry::default(); header.count.into()];
@@ -335,7 +350,7 @@ impl Icon {
             slice_as_bytes_mut(&mut entries),
             size_of_val(&header) as u64,
         )
-        .map_err(|_| "Cannot read icon metadata for")?;
+        .map_err(|_| IconError::ReadEntries)?;
 
         let images = entries.iter().map(|entry| {
             let mut image = try_zeroed(entry.bytes_in_res as usize).ok()?;
@@ -343,9 +358,7 @@ impl Icon {
             Some(image)
         });
         Ok(Self {
-            images: images
-                .collect::<Option<_>>()
-                .ok_or("Cannot read icon data for")?,
+            images: images.collect::<Option<_>>().ok_or(IconError::ReadImages)?,
             group: icon::encode_group(header, &entries),
         })
     }
@@ -419,9 +432,9 @@ pub fn set_windows_metadata(
     let icon = match icon_path.filter(|path| !until_nul(path).is_empty()) {
         Some(path) => match Icon::read(&path) {
             Ok(icon) => Some((module.icon_groups(), icon)),
-            Err(message) => {
+            Err(err) => {
                 let path = bun_core::fmt::utf16(until_nul(&path));
-                bun_core::pretty_errorln!("{} '{}'", message, path);
+                bun_core::pretty_errorln!("{} '{}'", err, path);
                 bun_core::Output::flush();
                 return Err(RescleError::FailedToSetIcon);
             }

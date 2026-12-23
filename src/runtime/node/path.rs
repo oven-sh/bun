@@ -9,8 +9,8 @@ use bun_collections::smallvec::SmallVec;
 use bun_core::Utf8Bytes;
 use bun_core::vec::BorrowedBuf;
 use bun_node_path::{
-    CHAR_BACKWARD_SLASH, CHAR_FORWARD_SLASH, PathParsed, RelativePosixLatin1, Style,
-    basename_posix_latin1, basename_posix_t, basename_windows_t,
+    CHAR_BACKWARD_SLASH, CHAR_FORWARD_SLASH, DirnamePosixLatin1, PathParsed, RelativePosixLatin1,
+    Style, basename_posix_latin1, basename_posix_t, basename_windows_t,
     basename_without_suffix_posix_latin1, dirname_posix_latin1, dirname_posix_t, dirname_windows_t,
     extname_posix_latin1, extname_posix_t, extname_windows_t, format_t, is_absolute_posix_t,
     is_absolute_windows_t, is_ascii, is_resolved_ascii_posix, is_tidy_ascii_posix, join_buf_len,
@@ -230,8 +230,8 @@ fn dirname_of_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     }
     Ok(match dirname_posix_latin1(text.characters()) {
         // SAFETY: the range is of these characters.
-        Ok(end) => unsafe { ascii_part(heap, &text, 0..end) },
-        Err(literal) => Some(heap.create_latin1_string(literal)),
+        DirnamePosixLatin1::Prefix(end) => unsafe { ascii_part(heap, &text, 0..end) },
+        DirnamePosixLatin1::Literal(literal) => Some(heap.create_latin1_string(literal)),
     })
 }
 

@@ -91,16 +91,30 @@ impl Edge {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InvalidRule {
+    #[error("expected \"name\" or \"name@range\"")]
+    Key,
+    #[error("expected a semver range after the \"@\"")]
+    Range,
+    #[error("expected an object")]
+    NotAnObject,
+    #[error("expected a map of specifiers")]
+    NotAMap,
+    #[error("expected a version, a tag, a git repository or a tarball URL for every dependency")]
+    Specifier,
+}
+
 impl Rule {
-    fn parse(key: &[u8], value: &Expr, arena: &bun_alloc::Arena) -> Result<Rule, &'static str> {
+    fn parse(key: &[u8], value: &Expr, arena: &bun_alloc::Arena) -> Result<Rule, InvalidRule> {
         let Ok(selector) = parse_package_segment(key) else {
-            return Err("expected \"name\" or \"name@range\"");
+            return Err(InvalidRule::Key);
         };
         if !selector.range.is_empty() && semver_range(selector.range).is_empty() {
-            return Err("expected a semver range after the \"@\"");
+            return Err(InvalidRule::Range);
         }
         if !value.is_object() {
-            return Err("expected an object");
+            return Err(InvalidRule::NotAnObject);
         }
 
         let mut edges: Vec<Edge> = Vec::new();
@@ -109,17 +123,15 @@ impl Rule {
                 continue;
             };
             if !rows.is_object() {
-                return Err("expected a map of specifiers");
+                return Err(InvalidRule::NotAMap);
             }
             rows.try_for_each_property(|name, _, literal| {
                 let Some(literal) = literal.as_string(arena) else {
-                    return Err("expected a map of specifiers");
+                    return Err(InvalidRule::NotAMap);
                 };
                 if name.is_empty() || !is_supported_specifier(literal) {
                     // A path would be read against the extended package, not the project.
-                    return Err(
-                        "expected a version, a tag, a git repository or a tarball URL for every dependency",
-                    );
+                    return Err(InvalidRule::Specifier);
                 }
                 let edge = Edge::new(name, literal, behavior);
                 match edges.iter_mut().find(|other| {
@@ -180,7 +192,7 @@ pub(crate) fn key_matches(
 }
 
 /// Why an install would ignore this rule, if it would.
-pub(crate) fn rule_problem(key: &[u8], value: &Expr) -> Option<&'static str> {
+pub(crate) fn rule_problem(key: &[u8], value: &Expr) -> Option<InvalidRule> {
     Rule::parse(key, value, &bun_alloc::Arena::new()).err()
 }
 

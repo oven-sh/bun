@@ -1878,7 +1878,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if let Some(arguments) = import_meta_glob {
-            p.expand_import_meta_glob(e, arguments, used_as == UsedAs::ObjectKeysArgument);
+            p.expand_import_meta_glob(e, &arguments, used_as == UsedAs::ObjectKeysArgument);
             return;
         }
 

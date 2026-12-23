@@ -1186,7 +1186,7 @@ pub(crate) struct SourceMapData<'l, 'a> {
 
 type LineOffsets = SourceMap::line_offset_table::List<bun_alloc::AstAlloc>;
 type QuotedContents = Option<bun_alloc::AstVec<u8>>;
-type LoadedMap = Option<Result<InputSourceMap, (Range, &'static str)>>;
+type LoadedMap = Option<Result<InputSourceMap, (Range, crate::input_source_map::InvalidMap)>>;
 
 /// One task per file. They run while the link goes on, so each keeps its result to itself.
 pub(crate) struct SourceMapTasks<'l, 'a, T> {

@@ -6,6 +6,7 @@ use bun_ast::{Log, Range, Source};
 use bun_core::strings;
 use bun_paths::Path;
 use bun_resolver::DataURL;
+use bun_resolver::data_url::{DecodeDataError, ParseDataURLError};
 use bun_sourcemap::input_source_map::{Budget, InputSourceMap, SourceLocation};
 use bun_sys::{Fd, File, FileKind, O};
 
@@ -135,12 +136,19 @@ fn file_path_from_url(dir: &[u8], url: &[u8]) -> Option<Path> {
     ]))
 }
 
-/// `Err` is the reason why the map that `comment` links to is invalid. A missing map is not an error.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum InvalidMap {
+    #[error(transparent)]
+    DataUrl(#[from] ParseDataURLError),
+    #[error(transparent)]
+    Decode(#[from] DecodeDataError),
+    #[error(transparent)]
+    SourceMap(#[from] bun_sourcemap::Error),
+}
+
+/// Loads the map that `comment` links to. A missing map is not an error.
 #[optimize(size)]
-pub(crate) fn load(
-    source: &Source,
-    comment: Range,
-) -> Result<Option<InputSourceMap>, &'static str> {
+pub(crate) fn load(source: &Source, comment: Range) -> Result<Option<InputSourceMap>, InvalidMap> {
     let url = source.text_for_range(comment);
     let is_dependency = source.path.is_dependency();
     let budget = &mut budget_for(source, is_dependency);
@@ -153,8 +161,8 @@ pub(crate) fn load(
         files = Some((reader, Cow::Borrowed(dir)));
     }
 
-    let json = match DataURL::parse(url).map_err(|err| err.name())? {
-        Some(data_url) => Some(data_url.decode_data().map_err(|err| err.name())?),
+    let json = match DataURL::parse(url)? {
+        Some(data_url) => Some(data_url.decode_data()?),
         None => files.as_mut().and_then(|(reader, dir)| {
             let path = file_path_from_url(dir, strings::split_any(url, b"?#").next()?)?;
             *dir = Cow::Owned(bun_paths::dirname_or_root(&path).to_vec());
@@ -164,7 +172,7 @@ pub(crate) fn load(
     let Some(json) = json else {
         return Ok(None);
     };
-    let Some(mut map) = InputSourceMap::parse(&json, budget).map_err(|err| err.name())? else {
+    let Some(mut map) = InputSourceMap::parse(&json, budget)? else {
         return Ok(None);
     };
 
@@ -178,7 +186,7 @@ pub(crate) fn load(
             let Some(mut path) = path else {
                 continue;
             };
-            budget.spend(path.len()).map_err(|err| err.name())?;
+            budget.spend(path.len())?;
             // A file that was minified in place names itself, and its original is gone.
             if original.quoted_contents.is_none()
                 && SOURCE_EXTENSIONS.contains(&bun_paths::extension(&path))
@@ -188,7 +196,7 @@ pub(crate) fn load(
                 original.set_contents(strings::without_utf8_bom(&contents));
                 let quoted_len = original.quoted_contents.as_deref().map_or(0, <[u8]>::len);
                 let escapes = quoted_len.saturating_sub(contents.len());
-                budget.spend(escapes).map_err(|err| err.name())?;
+                budget.spend(escapes)?;
             }
             if is_dependency {
                 path = reader.name_inside_root(&path);
@@ -213,7 +221,12 @@ pub(crate) fn load(
     Ok(Some(map))
 }
 
-pub(crate) fn warn_about_invalid_map(log: &Log, source: &Source, comment: Range, reason: &str) {
+pub(crate) fn warn_about_invalid_map(
+    log: &Log,
+    source: &Source,
+    comment: Range,
+    reason: InvalidMap,
+) {
     if !source.path.is_dependency() {
         log.add_warning_fmt_no_excerpt(
             source,

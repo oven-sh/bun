@@ -8,6 +8,11 @@ use bun_core::strings;
 
 use crate::p::P;
 
+pub(crate) enum EsModuleKeyword {
+    Export,
+    TopLevelAwait,
+}
+
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn declare_exports_and_module(&mut self) {
         // You can still use "require" in ESM, just not "module" or "exports". Unlike
@@ -250,10 +255,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && matches!(self.stmt_expr_value, ExprData::EBinary(e) if e.op == OpCode::BinAssign))
     }
 
-    pub(crate) fn why_es_module(&self) -> Option<(&'static str, Range)> {
+    pub(crate) fn why_es_module(&self) -> Option<(EsModuleKeyword, Range)> {
         [
-            ("\"export\"", self.esm_export_keyword),
-            ("top-level \"await\"", self.top_level_await_keyword),
+            (EsModuleKeyword::Export, self.esm_export_keyword),
+            (EsModuleKeyword::TopLevelAwait, self.top_level_await_keyword),
         ]
         .into_iter()
         .find(|(_, keyword)| !keyword.is_empty())
@@ -296,6 +301,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !self.source.path.is_node_module()
         {
             self.did_warn_about_commonjs_in_esm = true;
+            let why = match why {
+                EsModuleKeyword::Export => "\"export\"",
+                EsModuleKeyword::TopLevelAwait => "top-level \"await\"",
+            };
             self.log().add_range_warning_fmt_with_note(
                 Some(self.source),
                 range,

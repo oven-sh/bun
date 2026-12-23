@@ -123,9 +123,17 @@ struct Extraction {
     /// Compressed bytes the decoder has consumed so far.
     bytes_consumed: usize,
     entry_count: u32,
-    /// The decoder's message for `fail == Some(Fail)`.
-    fail_detail: Vec<u8>,
+    /// For `fail == Some(Fail)`.
+    fail_detail: Option<BadArchive>,
     invalid_name: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BadArchive {
+    #[error(transparent)]
+    Tar(tar::Error),
+    #[error("archive is empty")]
+    Empty,
 }
 
 impl TarballStream {
@@ -195,7 +203,7 @@ impl TarballStream {
                     origin,
                     bytes_consumed: 0,
                     entry_count: 0,
-                    fail_detail: Vec::new(),
+                    fail_detail: None,
                     invalid_name: false,
                 },
                 hasher,
@@ -387,7 +395,7 @@ impl Extraction {
                 Ok(next) => next,
                 Err(tar::Error::Alloc(err)) => return Err(err.into()),
                 Err(err) => {
-                    self.fail_detail = err.to_string().into_bytes();
+                    self.fail_detail = Some(BadArchive::Tar(err));
                     return Err(crate::Error::Fail);
                 }
             };
@@ -407,7 +415,7 @@ impl Extraction {
                     // A body that is not an archive also ends here, because the tar
                     // reader skips every block that is not a valid header.
                     if self.entry_count == 0 {
-                        self.fail_detail = b"archive is empty".to_vec();
+                        self.fail_detail = Some(BadArchive::Empty);
                         return Err(crate::Error::Fail);
                     }
                     self.done = true;
@@ -604,15 +612,13 @@ impl DrainState {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} extracting tarball for \"{}\"{}{} (at byte {} of {})",
+                        "{} extracting tarball for \"{}\"{} (at byte {} of {})",
                         err.name(),
                         bun_fmt::for_terminal(bstr::BStr::new(tarball.name.slice())),
-                        if self.extraction.fail_detail.is_empty() {
-                            ""
-                        } else {
-                            ": "
+                        match &self.extraction.fail_detail {
+                            Some(detail) => format!(": {detail}"),
+                            None => String::new(),
                         },
-                        bun_fmt::EscapeControlChars(bstr::BStr::new(&self.extraction.fail_detail)),
                         self.extraction.bytes_consumed,
                         content_length
                             .as_ref()

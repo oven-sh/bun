@@ -90,7 +90,10 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
         out.extend_from_slice(b",\"from\":");
         push_json_string(&mut out, &unavailable.from);
         out.extend_from_slice(b",\"error\":");
-        push_json_string(&mut out, &unavailable.error);
+        match &unavailable.failure {
+            Some((error, _)) => push_json_string(&mut out, error.to_string().as_bytes()),
+            None => push_json_string(&mut out, b"unknown"),
+        }
         out.push(b'}');
     }
 
@@ -121,11 +124,7 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
             push_json_string(&mut out, package);
         }
         out.extend_from_slice(b"],\"reason\":");
-        if group.reason.is_empty() {
-            out.extend_from_slice(b"null");
-        } else {
-            push_json_string(&mut out, &group.reason);
-        }
+        push_json_string(&mut out, group.reason.to_string().as_bytes());
         out.push(b'}');
     }
 

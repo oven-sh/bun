@@ -164,18 +164,17 @@ pub(crate) fn write_pending_patch(
         bun_paths::fs::FileSystem::tmpname(b"tmp", &mut tmpname_buf, bun_core::fast_random())?;
     let tmpdir = &get_temporary_directory(manager).handle;
     let flags = sys::O::RDWR | sys::O::CREAT | sys::O::TRUNC;
-    let moved = sys::Tmpfile::open(tmpdir, tempfile_name, flags, 0o664)
-        .and_then(|tmp| tmp.file.write_all(&patch.contents).map(|()| tmp))
-        .map_err(|e| (e, "failed to write patch to temp file"))
-        .and_then(|tmp| {
-            tmp.finish_at(Fd::cwd(), &patch.path)
-                .map_err(|(e, _)| (e, "failed renaming patch file to patches dir"))
-        });
-    if let Err((e, what)) = moved {
-        Output::err(e, what, ());
-        Global::crash();
+    let written = sys::Tmpfile::open(tmpdir, tempfile_name, flags, 0o664)
+        .and_then(|tmp| tmp.file.write_all(&patch.contents).map(|()| tmp));
+    match written.map(|tmp| tmp.finish_at(Fd::cwd(), &patch.path)) {
+        Ok(Ok(())) => return Ok(Some(patch.path)),
+        Ok(Err((e, tmp))) => {
+            drop(tmp);
+            Output::err(e, "failed renaming patch file to patches dir", ());
+        }
+        Err(e) => Output::err(e, "failed to write patch to temp file", ()),
     }
-    Ok(Some(patch.path))
+    Global::crash();
 }
 
 /// Called right before the linker runs. The patch file has been written by then, so the edits in
@@ -771,7 +770,8 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
 
     match bun_patch::diff_post_process(&mut spawn_result, &paths[0], &paths[1]) {
         Ok(stdout) => Some(stdout),
-        Err(mut stderr) => {
+        Err(e) => {
+            let mut stderr = e.into_message();
             if stderr.len() > 256 {
                 let more = stderr.len() - 256;
                 stderr.truncate(256);

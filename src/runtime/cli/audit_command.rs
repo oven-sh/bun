@@ -7,7 +7,7 @@ use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, pretty, prettyln};
 use bun_core::{MutableString, strings};
 use bun_http::{self as http, HeaderBuilder};
-use bun_install::audit_fix::{self, Advisory};
+use bun_install::audit_fix::{self, Advisory, SkipReason};
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::reachable;
 use bun_install::package_manager_real::command_line_arguments::AuditLevel;
@@ -375,27 +375,7 @@ struct PackageVersions {
     versions: Vec<Box<[u8]>>,
 }
 
-enum SkipReason {
-    Status(u32),
-    Send(&'static str),
-    Empty,
-    NotJson,
-    NotAdvisories,
-}
-
-impl core::fmt::Display for SkipReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            SkipReason::Status(status) => write!(f, "{status}"),
-            SkipReason::Send(name) => f.write_str(name),
-            SkipReason::Empty => f.write_str("empty response"),
-            SkipReason::NotJson => f.write_str("non-JSON response"),
-            SkipReason::NotAdvisories => f.write_str("not a list of advisories"),
-        }
-    }
-}
-
-fn unaudited(request: &AuditRequest, reason: &SkipReason) -> audit_fix::UnauditedRegistry {
+fn unaudited(request: &AuditRequest, reason: SkipReason) -> audit_fix::UnauditedRegistry {
     let registry = URL::parse(&request.registry.href).href_without_auth();
     audit_fix::UnauditedRegistry {
         registry: Box::from(strings::without_trailing_slash(&registry)),
@@ -404,7 +384,7 @@ fn unaudited(request: &AuditRequest, reason: &SkipReason) -> audit_fix::Unaudite
             .iter()
             .map(|package| package.name.clone())
             .collect(),
-        reason: reason.to_string().into_bytes().into_boxed_slice(),
+        reason,
     }
 }
 
@@ -557,7 +537,7 @@ fn send_audit_requests(
             }
             Err(reason) => {
                 stats.skipped += request.packages.len();
-                unaudited_registries.push(unaudited(request, &reason));
+                unaudited_registries.push(unaudited(request, reason));
             }
         }
     }
@@ -683,7 +663,7 @@ fn send_audit_request(
         }
         Err(err) => {
             is_fatal |= err == http::Error::UnsupportedProtocol;
-            SkipReason::Send(err.name())
+            SkipReason::Send(err)
         }
     };
 

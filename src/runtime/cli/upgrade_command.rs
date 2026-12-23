@@ -734,6 +734,8 @@ impl UpgradeCommand {
                         stdin: spawn_sync::SyncStdio::Ignore,
                         ..Default::default()
                     });
+                    let is_missing =
+                        matches!(&spawned, Ok(Err(err)) if err.get_errno() == sys::E::ENOENT);
                     // Any spawn-time failure (allocator/OOM surfaces as
                     // `crate::Error`, posix_spawn surfaces as
                     // `bun_sys::Error`) → same diagnostic + cleanup.
@@ -743,9 +745,7 @@ impl UpgradeCommand {
                         Err(core_err) => core_err.name().as_bytes(),
                     };
 
-                    // The spawn path may report a missing file as either
-                    // `FileNotFound` or `ENOENT`; accept both.
-                    if err_name == b"FileNotFound" || err_name == b"ENOENT" {
+                    if is_missing {
                         // We already chdir'd to tmpdir, so the relative `exe` path works.
                         if sys::exists(exe) {
                             // On systems like NixOS, the FileNotFound is actually the system-wide linker,

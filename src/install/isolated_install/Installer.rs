@@ -28,8 +28,8 @@ use crate::cache_publish::{RenameError, RenameRetry};
 use crate::lockfile::package;
 use crate::lockfile_real::package::PackageColumns as _;
 use crate::package_install::{
-    BUN_TAG, Method as InstallMethod, Staging, StagingLock, StagingPath, Summary as InstallSummary,
-    rename_staging_into_place,
+    BUN_TAG, LeftOutLink, Method as InstallMethod, Staging, StagingLock, StagingPath,
+    Summary as InstallSummary, rename_staging_into_place,
 };
 use crate::package_manager_real::directories;
 use crate::package_manager_real::package_manager_options::{Do, Enable};
@@ -928,8 +928,8 @@ pub struct Task {
     pub(crate) blocked_scripts: u8,
     /// Set by `Step::RunPreinstall`. The main thread reads it while the task isn't running.
     pub(crate) scripts: Option<Box<package::scripts::List>>,
-    /// The warnings that `lay_folder_links` returned. `Installer::warn_left_out_links` logs them.
-    pub(crate) left_out_links: Vec<Box<[u8]>>,
+    /// What `lay_folder_links` returned. `Installer::warn_left_out_links` logs them.
+    pub(crate) left_out_links: Vec<LeftOutLink>,
 }
 
 bun_core::intrusive_field!(Task, next: bun_threading::Link<Self>);
@@ -1503,7 +1503,7 @@ impl<'a> Installer<'a> {
 
     /// Runs `Step::LinkPackage` for a folder dependency, on a task thread. Returns the warnings to
     /// store in `Task::left_out_links`.
-    fn link_folder(&self, entry_id: StoreEntryId) -> sys::Result<Vec<Box<[u8]>>> {
+    fn link_folder(&self, entry_id: StoreEntryId) -> sys::Result<Vec<LeftOutLink>> {
         let skip_dirnames: &[&paths::OSPathSlice] = &[bun_paths::os_path_literal!("node_modules")];
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
         // The folder isn't in the cache, so whether it's on another device is checked for each
@@ -2128,11 +2128,11 @@ impl<'a> Installer<'a> {
     /// Call on the main thread once every task is done. The warnings are logged in entry order, so
     /// the output does not depend on which task finished first.
     pub(crate) fn warn_left_out_links(&self) {
-        for text in self.tasks.iter().flat_map(|task| &task.left_out_links) {
+        for link in self.tasks.iter().flat_map(|task| &task.left_out_links) {
             self.manager().log.add_warning_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
-                format_args!("{}", bun_core::fmt::escape_control_chars(text)),
+                format_args!("{}", bun_core::fmt::escape_control_chars(&link.message())),
             );
         }
     }

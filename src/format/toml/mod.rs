@@ -18,18 +18,18 @@ mod tree;
 
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions};
-use bun_parsers::toml::TOML;
+use bun_parsers::toml::{SyntaxError, TOML};
 
-/// Returns why [`format`] rejects `text` as TOML: the message from Bun's parser and its byte
+/// Returns why [`format`] rejects `text` as TOML: the error from Bun's parser and its byte
 /// offset, not counting a byte order mark. This scans the text a second time.
 #[cold]
-pub fn syntax_error(text: &[u8]) -> Option<(Vec<u8>, u32)> {
-    let (message, offset) = TOML::tokens(text).err()?;
+pub fn syntax_error(text: &[u8]) -> Option<(SyntaxError, u32)> {
+    let (error, offset) = TOML::tokens(text).err()?;
     let bom = match text.starts_with(BOM) {
         true => BOM.len(),
         false => 0,
     };
-    Some((message, offset.saturating_sub(bom) as u32))
+    Some((error, offset.saturating_sub(bom) as u32))
 }
 
 /// Appends the formatted `text` to `out`.

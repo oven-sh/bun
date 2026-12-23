@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use bun_collections::{ArrayHashMap, IdSet};
+use bun_collections::{ArrayHashMap, IdSet, index_sort};
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
@@ -527,20 +527,48 @@ impl FolderRoot<'_> {
 }
 
 /// Recreates the symlinks of `folder` in `dest`, its installed copy, because the install backends
-/// skip them. Only call this for a folder that the user named. Returns a warning per omitted link.
-pub(crate) fn lay_folder_links(folder: &[u8], dest: &Dir) -> Vec<Box<[u8]>> {
-    let mut left_out: Vec<Box<[u8]>> = Vec::new();
+/// skip them. Only call this for a folder that the user named. Returns the omitted links.
+pub(crate) fn lay_folder_links(folder: &[u8], dest: &Dir) -> Vec<LeftOutLink> {
+    let mut left_out: Vec<LeftOutLink> = Vec::new();
     if let Ok(src) = Dir::open(folder) {
         let root = &mut FolderRoot(&src, None);
         lay_links_below(root, &mut Vec::new(), &src, dest, &mut left_out);
     }
-    crate::prune::sort_names(&mut left_out);
+    index_sort::sort_slice_unstable_by(&mut left_out, |a, b| a.message().cmp(&b.message()));
     for link in &mut left_out {
-        *link = [&b"skipping link "[..], folder, &b"/"[..], &link[..]]
-            .concat()
-            .into_boxed_slice();
+        link.path = [folder, b"/", &link.path].concat().into_boxed_slice();
     }
     left_out
+}
+
+pub(crate) struct LeftOutLink {
+    path: Box<[u8]>,
+    why: LinkError,
+}
+
+impl LeftOutLink {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let why = self.why.to_string();
+        [b"skipping link ", &*self.path, b": ", why.as_bytes()].concat()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum LinkError {
+    #[error("target does not exist")]
+    NoTarget,
+    #[cfg_attr(windows, error("target is a directory"))]
+    #[cfg_attr(
+        not(windows),
+        error("directory links must be relative and stay inside the folder")
+    )]
+    TargetIsDirectory,
+    #[error("target is outside the project")]
+    OutsideProject,
+    #[error("failed to create link")]
+    CreateLink,
+    #[error("failed to copy target")]
+    CopyTarget,
 }
 
 /// `rel` is the path of `src` inside the folder. It is either empty or ends with a slash.
@@ -549,7 +577,7 @@ fn lay_links_below(
     rel: &mut Vec<u8>,
     src: &Dir,
     dest: &Dir,
-    left_out: &mut Vec<Box<[u8]>>,
+    left_out: &mut Vec<LeftOutLink>,
 ) {
     let flags = sys::O::RDONLY | sys::O::CLOEXEC | sys::O::NOFOLLOW;
     let dir_len = rel.len();
@@ -575,8 +603,8 @@ fn lay_links_below(
                 if let Some(root) = root.get()
                     && let Err(why) = lay_link(root, rel.as_slice(), dir_len, src, dest)
                 {
-                    let text = [rel.as_slice(), &b": "[..], why.as_bytes()];
-                    left_out.push(text.concat().into_boxed_slice());
+                    let path = rel.as_slice().into();
+                    left_out.push(LeftOutLink { path, why });
                 }
             }
             _ => {}
@@ -605,14 +633,14 @@ enum FolderLink {
     Link(Box<[u8]>),
     /// A hardlink to the file at this real path, or a copy of it.
     File(bun_core::ZBox, Box<sys::Stat>),
-    LeftOut(&'static str),
+    LeftOut(LinkError),
 }
 
 impl FolderLink {
     /// Decides what the symlink at `rel` in the folder becomes in the copy. `src` is the symlink's
     /// parent directory, and `rel[dir_len..]` is its name there.
     fn of(paths: &RealPaths, rel: &[u8], dir_len: usize, src: &Dir) -> FolderLink {
-        const NOWHERE: FolderLink = FolderLink::LeftOut("target does not exist");
+        const NOWHERE: FolderLink = FolderLink::LeftOut(LinkError::NoTarget);
         let root: &[u8] = &paths.folder;
 
         let mut real_buf = path::path_buffer_pool::get();
@@ -640,16 +668,12 @@ impl FolderLink {
             return FolderLink::Link(text);
         }
         if sys::kind_from_mode(target.st_mode as sys::Mode) != EntryKind::File {
-            return FolderLink::LeftOut(if cfg!(windows) {
-                "target is a directory"
-            } else {
-                "directory links must be relative and stay inside the folder"
-            });
+            return FolderLink::LeftOut(LinkError::TargetIsDirectory);
         }
         // A project at `/` (common in containers) must not make every file count as inside it.
         let in_project = *paths.project != *b"/" && path_below(&paths.project, real).is_some();
         if !in_folder && !in_project {
-            return FolderLink::LeftOut("target is outside the project");
+            return FolderLink::LeftOut(LinkError::OutsideProject);
         }
         FolderLink::File(real_z, Box::new(target))
     }
@@ -661,12 +685,12 @@ fn lay_link(
     dir_len: usize,
     src: &Dir,
     dest: &Dir,
-) -> Result<(), &'static str> {
+) -> Result<(), LinkError> {
     let name = &bun_core::ZBox::from_bytes(&rel[dir_len..]);
     let _ = dest.delete_tree(name.as_bytes());
     match FolderLink::of(root, rel, dir_len, src) {
         FolderLink::Link(text) => sys::symlinkat(&bun_core::ZBox::from_bytes(&text), dest, name)
-            .map_err(|_| "failed to create link"),
+            .map_err(|_| LinkError::CreateLink),
         FolderLink::File(real, target) => {
             #[cfg(not(windows))]
             {
@@ -690,7 +714,7 @@ fn lay_link(
                     }
                     sys::copy_file(from.handle(), to.handle())
                 })
-                .map_err(|_| "failed to copy target")
+                .map_err(|_| LinkError::CopyTarget)
         }
         FolderLink::LeftOut(why) => Err(why),
     }

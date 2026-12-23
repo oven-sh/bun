@@ -430,8 +430,7 @@ fn warn(messages: &LoadMessages, path: &[u8], text: &[u8], invalid: &InvalidImpo
         start: invalid.start,
     };
     messages.with_log(|log| {
-        let message = BStr::new(&invalid.message);
-        log.add_warning_fmt(Some(&source), loc, format_args!("{message}"));
+        log.add_warning_fmt(Some(&source), loc, format_args!("{}", invalid.error));
     });
 }
 
@@ -526,7 +525,7 @@ pub(crate) fn expand_calls<'s>(
             }
             Err(invalid) => {
                 warn(messages, request.path, &request.hir.text, invalid);
-                writer.write_throw(call, &invalid.message);
+                writer.write_throw(call, invalid.error.to_string().as_bytes());
             }
         }
     }

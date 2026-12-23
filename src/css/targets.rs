@@ -231,6 +231,8 @@ const ES_YEARS: [&[u8]; 9] = [
 /// What follows the rejected target in an error message.
 pub const EXPECTED_TARGET: &str = "Expected a browser and version like \"chrome120\" or \"safari16.4\", \"es2015\" to \"es2023\", or \"esnext\"";
 
+pub struct InvalidTarget<'a>(pub &'a [u8]);
+
 impl Browsers {
     /// In `prefixes.rs`, the range of a prefix that is still needed ends at these versions, the
     /// newest in its data. Raise them when that file is generated again.
@@ -247,11 +249,10 @@ impl Browsers {
     }
 
     /// Adds comma-separated esbuild targets, keeping the oldest version of each browser.
-    /// The error is the target that is not valid.
-    pub fn add_targets<'a>(&mut self, targets: &'a [u8]) -> Result<(), &'a [u8]> {
+    pub fn add_targets<'a>(&mut self, targets: &'a [u8]) -> Result<(), InvalidTarget<'a>> {
         for target in strings::split(targets, b",") {
             let target = target.trim_ascii();
-            self.add_target(target).ok_or(target)?;
+            self.add_target(target).ok_or(InvalidTarget(target))?;
         }
         Ok(())
     }

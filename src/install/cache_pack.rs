@@ -66,15 +66,75 @@ pub enum Error {
     Sys(sys::Error),
     /// The file isn't something that `pack` wrote: it's damaged, truncated or malicious.
     Pack {
-        reason: &'static str,
+        reason: BadPack,
         record: u64,
         path: Box<[u8]>,
     },
     /// The cache holds something `unpack` would refuse.
     Entry {
-        reason: &'static str,
+        reason: BadEntry,
         path: Box<[u8]>,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BadPack {
+    #[error("not a bun cache pack")]
+    NotAPack,
+    #[error("truncated pack file")]
+    Truncated,
+    #[error("path is too long")]
+    PathTooLong,
+    #[error("record runs past end of package")]
+    RecordPastEnd,
+    #[error("malformed checksum record")]
+    MalformedChecksum,
+    #[error("checksum mismatch")]
+    ChecksumMismatch,
+    #[error("unsafe path")]
+    UnsafePath,
+    #[error("directory record with contents")]
+    DirectoryWithContents,
+    #[error("symlink target is too long")]
+    SymlinkTooLong,
+    #[cfg(unix)]
+    #[error("unsafe symlink target")]
+    UnsafeSymlink,
+    #[cfg(not(unix))]
+    #[error("symlinks cannot be unpacked on this platform")]
+    Symlink,
+    #[error("unknown kind of record")]
+    UnknownRecord,
+    #[error("symlink collides with another entry")]
+    SymlinkCollides,
+    #[error("package is incomplete")]
+    IncompletePackage,
+    #[error("malformed record")]
+    MalformedRecord,
+    #[error("trailing bytes after pack")]
+    TrailingBytes,
+    #[error("record outside of a package")]
+    RecordOutsidePackage,
+    #[error("invalid cache entry name")]
+    InvalidName,
+    #[error("packages out of order")]
+    OutOfOrder,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BadEntry {
+    #[error("cache entry name cannot be packed")]
+    Name,
+    #[error("cache entry path cannot be packed")]
+    Path,
+    #[error("file changed while packing")]
+    Changed,
+    #[cfg(unix)]
+    #[error("cache entry has symlink that may point outside it")]
+    UnsafeSymlink,
+    #[cfg(not(unix))]
+    #[error("cache entry has a symlink")]
+    Symlink,
 }
 
 impl From<sys::Error> for Error {
@@ -402,7 +462,7 @@ fn pack_entry(
     name: &ZStr,
     summary: &mut PackSummary,
 ) -> Result<(), Error> {
-    let refuse = |reason: &'static str, rel: &[u8]| {
+    let refuse = |reason: BadEntry, rel: &[u8]| {
         let mut path = name.as_bytes().to_vec();
         path.push(b'/');
         path.extend_from_slice(rel);
@@ -429,7 +489,7 @@ fn pack_entry(
         #[cfg(windows)]
         let rel: &[u8] = &bun_paths::Path::from(entry.path.as_slice()).into_portable();
         if rel.len() > MAX_PACK_PATH_LEN || !is_safe_relative_path(rel) {
-            return Err(refuse("cache entry path cannot be packed", rel));
+            return Err(refuse(BadEntry::Path, rel));
         }
         match entry.kind {
             sys::EntryKind::Directory => w.header(KIND_DIRECTORY, rel, 0o755, 0)?,
@@ -444,7 +504,7 @@ fn pack_entry(
                 let size = u64::try_from(stat.st_size).unwrap_or(0);
                 w.header(KIND_FILE, rel, stat.st_mode as u32 & 0o777, size)?;
                 if !w.copy_from(&file, size)? {
-                    return Err(refuse("file changed while packing", rel));
+                    return Err(refuse(BadEntry::Changed, rel));
                 }
                 summary.files += 1;
                 summary.bytes += size;
@@ -456,16 +516,13 @@ fn pack_entry(
                     let target = ZStr::nul_terminate(&mut target_buf, len);
                     if len > MAX_PACK_PATH_LEN || !bun_archive::is_symlink_target_safe(rel, target)
                     {
-                        return Err(refuse(
-                            "cache entry has symlink that may point outside it",
-                            rel,
-                        ));
+                        return Err(refuse(BadEntry::UnsafeSymlink, rel));
                     }
                     w.header(KIND_SYMLINK, rel, 0o777, len as u64)?;
                     w.write(target.as_bytes())?;
                 }
                 #[cfg(not(unix))]
-                return Err(refuse("cache entry has a symlink", rel));
+                return Err(refuse(BadEntry::Symlink, rel));
             }
             // sockets, fifos, devices
             _ => {}
@@ -496,7 +553,7 @@ pub fn pack(pm: &mut PackageManager, destination: &[u8]) -> Result<PackSummary, 
         for entry in &entries {
             if entry_tag(entry.name.as_bytes()).is_none() {
                 return Err(Error::Entry {
-                    reason: "cache entry name cannot be packed",
+                    reason: BadEntry::Name,
                     path: entry.name.as_bytes().into(),
                 });
             }
@@ -552,12 +609,12 @@ impl Reader {
         };
         let mut magic = [0u8; MAGIC.len()];
         if reader.read_exact(&mut magic).is_err() || magic != *MAGIC {
-            return Err(reader.refuse("not a bun cache pack", b""));
+            return Err(reader.refuse(BadPack::NotAPack, b""));
         }
         Ok(reader)
     }
 
-    fn refuse(&self, reason: &'static str, path: &[u8]) -> Error {
+    fn refuse(&self, reason: BadPack, path: &[u8]) -> Error {
         Error::Pack {
             reason,
             record: self.record,
@@ -570,7 +627,7 @@ impl Reader {
         if self.start == self.end {
             let n = sys::pread(self.file.handle(), &mut self.buf, self.pos as i64)?;
             if n == 0 {
-                return Err(self.refuse("truncated pack file", b""));
+                return Err(self.refuse(BadPack::Truncated, b""));
             }
             self.start = 0;
             self.end = n;
@@ -630,7 +687,7 @@ impl Reader {
         let [kind, path_len @ ..] = head;
         let path_len = u32::from_le_bytes(path_len) as usize;
         if path_len > MAX_PACK_PATH_LEN {
-            return Err(self.refuse("path is too long", b""));
+            return Err(self.refuse(BadPack::PathTooLong, b""));
         }
         let path = self.read_z(buf, path_len)?;
         let mut mode = [0u8; 4];
@@ -639,7 +696,7 @@ impl Reader {
         self.read_exact(&mut size)?;
         let size = u64::from_le_bytes(size);
         if size > self.len.saturating_sub(self.pos) {
-            return Err(self.refuse("truncated pack file", path));
+            return Err(self.refuse(BadPack::Truncated, path));
         }
         let mode = u32::from_le_bytes(mode);
         Ok((Header { kind, mode, size }, path))
@@ -675,22 +732,22 @@ fn unpack_package(
     loop {
         let (header, rel) = r.header(&mut path)?;
         if r.pos > end || header.size > end - r.pos {
-            return Err(r.refuse("record runs past end of package", rel.as_bytes()));
+            return Err(r.refuse(BadPack::RecordPastEnd, rel.as_bytes()));
         }
         if header.kind == KIND_CHECKSUM {
             let computed = r.hasher.final_();
             let mut stored = [0u8; 8];
             if !rel.is_empty() || header.size != 8 || end - r.pos != 8 {
-                return Err(r.refuse("malformed checksum record", name.as_bytes()));
+                return Err(r.refuse(BadPack::MalformedChecksum, name.as_bytes()));
             }
             r.read_exact(&mut stored)?;
             if u64::from_le_bytes(stored) != computed {
-                return Err(r.refuse("checksum mismatch", name.as_bytes()));
+                return Err(r.refuse(BadPack::ChecksumMismatch, name.as_bytes()));
             }
             break;
         }
         if !is_safe_relative_path(rel.as_bytes()) {
-            return Err(r.refuse("unsafe path", rel.as_bytes()));
+            return Err(r.refuse(BadPack::UnsafePath, rel.as_bytes()));
         }
         match header.kind {
             KIND_FILE => {
@@ -709,13 +766,13 @@ fn unpack_package(
             }
             KIND_DIRECTORY => {
                 if header.size != 0 {
-                    return Err(r.refuse("directory record with contents", rel.as_bytes()));
+                    return Err(r.refuse(BadPack::DirectoryWithContents, rel.as_bytes()));
                 }
                 sys::mkdirat(dir.fd(), rel, 0o755)?;
             }
             KIND_SYMLINK => {
                 if header.size > MAX_PACK_PATH_LEN as u64 {
-                    return Err(r.refuse("symlink target is too long", rel.as_bytes()));
+                    return Err(r.refuse(BadPack::SymlinkTooLong, rel.as_bytes()));
                 }
                 let target = r.read_z(&mut target, header.size as usize)?;
                 #[cfg(unix)]
@@ -723,7 +780,7 @@ fn unpack_package(
                     if strings::contains_char(target.as_bytes(), 0)
                         || !bun_archive::is_symlink_target_safe(rel.as_bytes(), target)
                     {
-                        return Err(r.refuse("unsafe symlink target", rel.as_bytes()));
+                        return Err(r.refuse(BadPack::UnsafeSymlink, rel.as_bytes()));
                     }
                     links.push(bun_archive::DeferredSymlink::new(
                         rel.as_bytes(),
@@ -734,13 +791,10 @@ fn unpack_package(
                 #[cfg(not(unix))]
                 {
                     let _ = target;
-                    return Err(r.refuse(
-                        "symlinks cannot be unpacked on this platform",
-                        rel.as_bytes(),
-                    ));
+                    return Err(r.refuse(BadPack::Symlink, rel.as_bytes()));
                 }
             }
-            _ => return Err(r.refuse("unknown kind of record", rel.as_bytes())),
+            _ => return Err(r.refuse(BadPack::UnknownRecord, rel.as_bytes())),
         }
     }
 
@@ -748,12 +802,12 @@ fn unpack_package(
     if bun_archive::create_deferred_symlinks(dir.fd(), &links, &mut |_, _| {})? as usize
         != links.len()
     {
-        return Err(r.refuse("symlink collides with another entry", name.as_bytes()));
+        return Err(r.refuse(BadPack::SymlinkCollides, name.as_bytes()));
     }
     // Windows requires the directory to be closed before it's renamed.
     drop(dir);
     if !directories::is_package_in_cache_at(staging, staged, tag) {
-        return Err(r.refuse("package is incomplete", name.as_bytes()));
+        return Err(r.refuse(BadPack::IncompletePackage, name.as_bytes()));
     }
     Ok(())
 }
@@ -846,17 +900,19 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
     loop {
         let (header, name) = r.header(&mut path)?;
         match header.kind {
-            _ if header.mode != 0 => return Err(r.refuse("malformed record", name.as_bytes())),
+            _ if header.mode != 0 => {
+                return Err(r.refuse(BadPack::MalformedRecord, name.as_bytes()));
+            }
             KIND_PACKAGE => {}
             KIND_END if name.is_empty() && r.pos == r.len => break,
-            KIND_END => return Err(r.refuse("trailing bytes after pack", b"")),
-            _ => return Err(r.refuse("record outside of a package", name.as_bytes())),
+            KIND_END => return Err(r.refuse(BadPack::TrailingBytes, b"")),
+            _ => return Err(r.refuse(BadPack::RecordOutsidePackage, name.as_bytes())),
         }
         let Some(tag) = entry_tag(name.as_bytes()) else {
-            return Err(r.refuse("invalid cache entry name", name.as_bytes()));
+            return Err(r.refuse(BadPack::InvalidName, name.as_bytes()));
         };
         if name.as_bytes() <= previous.as_slice() {
-            return Err(r.refuse("packages out of order", name.as_bytes()));
+            return Err(r.refuse(BadPack::OutOfOrder, name.as_bytes()));
         }
         previous.clear();
         previous.extend_from_slice(name.as_bytes());

@@ -138,6 +138,16 @@ impl Finalize {
     }
 }
 
+#[derive(strum::Display)]
+enum CheckoutStep {
+    #[strum(to_string = "replacing links")]
+    ReplaceLinks,
+    #[strum(to_string = "cleaning \"node_modules\"")]
+    StripNodeModules,
+    #[strum(to_string = "writing \".bun-tag\"")]
+    WriteTag,
+}
+
 /// Strips the fresh checkout in `staging`, moves it into the cache, and reads its `package.json`.
 fn finish_checkout(
     req: &Task::GitCheckoutRequest,
@@ -152,8 +162,10 @@ fn finish_checkout(
     // `.bun-tag` is the cache-hit marker; a checked-in one is replaced.
     let _ = dir.delete_tree(b".bun-tag");
     let prepared = copy_linked_files(&dir, tree)
-        .map_err(|err| ("replacing links", err))
-        .and_then(|()| strip_node_modules(&dir).map_err(|err| ("cleaning \"node_modules\"", err)))
+        .map_err(|err| (CheckoutStep::ReplaceLinks, err))
+        .and_then(|()| {
+            strip_node_modules(&dir).map_err(|err| (CheckoutStep::StripNodeModules, err))
+        })
         .and_then(|()| {
             bun_sys::File::openat(
                 dir.fd(),
@@ -169,17 +181,17 @@ fn finish_checkout(
                 0o664,
             )
             .and_then(|f| f.write_all(resolved))
-            .map_err(|err| ("writing \".bun-tag\"", err))
+            .map_err(|err| (CheckoutStep::WriteTag, err))
         });
     // Windows cannot rename a directory with an open handle inside it.
     drop(dir);
-    if let Err((what, err)) = prepared {
+    if let Err((step, err)) = prepared {
         log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
             format_args!(
                 "{} for \"{}\" failed: {}",
-                what,
+                step,
                 for_terminal(BStr::new(name)),
                 BStr::new(err.name())
             ),

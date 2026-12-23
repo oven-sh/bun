@@ -1756,7 +1756,7 @@ impl Example {
         let response = match async_http.send_sync(mutable) {
             Ok(r) => r,
             Err(err) => {
-                if err.name() == "EAGAIN" {
+                if err == HTTP::Error::Sys(bun_sys::E::EAGAIN) {
                     bun_core::pretty_errorln!(
                         "<r><red>error<r><d>:<r> the request for the list of templates timed out",
                     );

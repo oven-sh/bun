@@ -215,17 +215,23 @@ pub fn basename_without_suffix_posix_latin1(path: &[u8], suffix: &[u8]) -> Range
     name
 }
 
-/// [`crate::dirname_posix_t`]: that many of the first characters, or a literal.
+pub enum DirnamePosixLatin1 {
+    /// That many of the first characters.
+    Prefix(usize),
+    Literal(&'static [u8]),
+}
+
+/// [`crate::dirname_posix_t`].
 #[inline(always)]
-pub fn dirname_posix_latin1(path: &[u8]) -> Result<usize, &'static [u8]> {
+pub fn dirname_posix_latin1(path: &[u8]) -> DirnamePosixLatin1 {
     if path.is_empty() {
-        return Err(b".");
+        return DirnamePosixLatin1::Literal(b".");
     }
     match last_slash(path, end_without_slashes(path, 1)) {
-        None => Err(b"."),
-        Some(0) => Err(b"/"),
-        Some(1) if path[0] == SLASH => Err(b"//"),
-        Some(end) => Ok(end),
+        None => DirnamePosixLatin1::Literal(b"."),
+        Some(0) => DirnamePosixLatin1::Literal(b"/"),
+        Some(1) if path[0] == SLASH => DirnamePosixLatin1::Literal(b"//"),
+        Some(end) => DirnamePosixLatin1::Prefix(end),
     }
 }
 

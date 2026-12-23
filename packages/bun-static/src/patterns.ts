@@ -877,7 +877,8 @@ export class Patterns {
           ),
         ),
         when(ge(at, -1), ret(at)),
-        [grant(false), set(at, from), goto("search")],
+        // See RE_GO_ON of text.h.
+        [grant(false), set(at, isAnchored ? from : sub(from, add(at, 2))), goto("search")],
       ],
     );
   }

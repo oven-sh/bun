@@ -1501,7 +1501,7 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       continue;
     }
     case RE_FORK_LAZY:
-      if (re_rejects(pc + pc[1], next())) break;
+      if (const i32* rest = pc + pc[1]; re_rejects(*rest == RE_LOOK ? rest + rest[1] : rest, next())) break;
       re_push(pc + 2 - code, at, at);
       [[fallthrough]];
     case RE_JUMP:
@@ -1623,7 +1623,9 @@ static void re_adopt(P pattern, const u32* compiled) {
 constexpr i32 YARR_MARK = 255;
 static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
+// Less than this also says how many positions to skip.
 constexpr i64 RE_GO_ON = -2;
+constexpr u64 RE_IS_INTERPRETED = 1ul << 40;
 RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last);
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
@@ -1711,12 +1713,18 @@ OUTLINE i64 re_require(const i32* code, P s, i64 from) {
 INLINE B re_attempt(const i32* code, P s, i64 from) {
   return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_budget >= 0;
 }
-// More than it takes Yarr to compile the source, and to fill its table for the whole text. It comes in two parts, and the early one needs no table.
-INLINE void re_grant(u64 size, P s, B is_early) { re_is_early = is_early, re_budget = 128 * (512 + size) + (is_early ? 16l : 256l) * LEN(s); }
+// Some of the programs that have been handed over, which Yarr keeps compiled. Another may have that address by now.
+NO_ROOT struct Handed { const i32* code; struct YarrProgram* yarr; } re_handed[16];
+INLINE Handed& handed_at(const i32* code) { return re_handed[(u32)(u64)code * 0x9e3779b1 >> 28]; }
+// About what it takes Yarr to compile the source, and to fill its table for the whole text. It comes in two parts, and the early one needs no table.
+INLINE void re_grant(const i32* code, u64 size, P s, B is_early) {
+  u64 weight = code[size - 2] < 0 ? size : std::min(size, 4ul * code[size - 3]);
+  re_is_early = is_early, re_budget = (handed_at(code).code == code ? 1024 : 128 * (512 + weight)) + (is_early ? 16l : 64l) * LEN(s);
+}
 // The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
 RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {
-  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), re_origin << 32 | LEN(s), from, last);
-  if (at == RE_GO_ON) re_grant(size, s, false), std::fill_n(state.re_registers, 2 * code[0], -1);
+  i64 at = re_hand_over(code, RE_IS_INTERPRETED + 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), re_origin << 32 | LEN(s), from, last);
+  if (at <= RE_GO_ON) re_grant(code, size, s, false), std::fill_n(state.re_registers, 2 * code[0], -1);
   return at;
 }
 // What a template without names stands for, at the match in the registers. Null if it or a piece is long, and so is better not copied.
@@ -1757,7 +1765,9 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
     if ((from = re_find_start(code + 1, s, from, last)) > last) break;
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
     if (re_budget < 0) {
-      if (i64 at = re_overspend(code, size, s, from--, last); at != RE_GO_ON) return at;
+      i64 at = re_overspend(code, size, s, from, last);
+      if (at > RE_GO_ON) return at;
+      from += RE_GO_ON - at - 1;
       continue;
     }
     if (!known.lead) {
@@ -1780,7 +1790,7 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
   from = i64_max(from, 0);
-  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true), re_origin = from, re_flags = code[LEN(pattern) - 2];
+  if (code[LEN(pattern) - 3]) re_grant(code, LEN(pattern), s, true), re_origin = from, re_flags = code[LEN(pattern) - 2];
   else re_budget = INT64_MAX;
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {
@@ -1792,8 +1802,11 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
       continue;
     }
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
-    if (re_budget < 0)
-      if (i64 at = re_overspend(code, LEN(pattern), s, from--, last); at != RE_GO_ON) return at;
+    if (re_budget < 0) {
+      i64 at = re_overspend(code, LEN(pattern), s, from, last);
+      if (at > RE_GO_ON) return at;
+      from += RE_GO_ON - at - 1;
+    }
     patience -= starts_with_anything() ? 200 : 16;
   }
   return -1;

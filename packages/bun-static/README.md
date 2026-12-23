@@ -727,7 +727,7 @@ Known bugs:
 - In a closed program, an arrow function under a symbol in a literal is printed as anonymous. Outside of parts, `replaceAll` converts the replacement before it refuses a pattern that is not global.
 - A pattern may find a match after backtracking for so long that Bun gives up.
 - Local time comes from the system's zone files where they exist, which may be of another age than the engine's. Setting `TZ` to an invalid zone may bring back the first one that the program has set. `Etc/GMT` has another long name.
-- Without the system library, nothing runs after an uncaught exception, as in Node.js, where Bun goes on for a turn. With it and the engine, the messages of ports and the reports of rejections that follow I/O may be in another order. An interval that is refreshed in its callback may fire behind a timeout made there. Without the system library, a timeout loses its number once its callback returns without refreshing it.
+- Without the system library, nothing runs after an uncaught exception, as in Node.js, where Bun goes on for a turn. With it and the engine, the ticks of an immediate that throws may come before the next immediate. An interval that is refreshed in its callback may fire behind a timeout made there. Without the system library, a timeout loses its number once its callback returns without refreshing it.
 - If the engine takes a `Headers` while it is in use, an iterator may miss a change.
 - A paused socket does not notice a reset. Entries of `perf_hooks` for `node:http` are missing.
   [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences: types of blobs, fields of errors, options of a wrong type, and which fault of a broken message is reported.

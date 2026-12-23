@@ -1213,6 +1213,7 @@ With the system library, the engine hears of less:
 - **The turn in which the engine starts** goes on where it was. Static code serves the rest of its events and timeouts itself, and tells the engine which other steps are left (`Rest`, `run_static_entry`).
   That works because the static loop has the steps of Bun's: `drainJobs` follows `Run::start`, `runBatches` follows `EventLoop::tick`, and `runTimers` follows `auto_tick_active`. They decide when a rejection counts as unhandled, and what still runs after a fatal error.
 - **Work that Bun does on another thread** is often done at once. Its callback is then a task (`soon`) that comes behind the next immediates. Unlike an immediate, it does not keep a loop going that has failed.
+  While the engine leads, a task of its own runs them (`runTasks` in `StaticLoop.cpp`), and the events of `fetch` too. If some have arrived when a timeout is due, the turn ends first (`putTasksFirst`).
 - **A dispatch** whose target crosses in a listener is finished by the engine, from the next listener on (`finish_dispatch`).
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.

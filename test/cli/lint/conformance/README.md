@@ -29,6 +29,10 @@ One of these cases fails, and 28 in `more/reviews` (with `--every-typed=1`: the 
 because upstream's fix is wrong there. Upstream makes `foo?.bar && b` of `a && (foo && foo.bar && b)`, which loses the `a`, and
 `(a && foo?.bar` of `(a && foo) && foo.bar`, which loses a parenthesis.
 
+`no-unnecessary-type-assertion` also compares the call and construct signatures of the two types, like `hasSameSignatures` of
+typescript-eslint 8.77.0 (typescript-eslint#13084): 8.71.1 takes an overloaded function and one of its overloads for the same
+type. Nothing else of 8.72 to 8.77 is here, so its cases stay those of 8.71.1. All of them report the same with it.
+
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and
 of oxlint's port of the rule: see `extract-plugins.ts`.

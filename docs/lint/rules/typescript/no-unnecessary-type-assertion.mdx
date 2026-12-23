@@ -88,6 +88,23 @@ function parse(text: string) {
 }
 ```
 
+Two function types can accept each other and still take different calls. Here `log(...args)` is an error without the assertion, because no overload of `LogFn` takes a spread:
+
+{/* good */}
+```ts
+interface LogFn {
+  (obj: unknown, msg?: string): void;
+  <M extends string>(msg: M, ...args: unknown[]): void;
+}
+
+function call(method: LogFn, args: unknown[]) {
+  const log = method as (...args: unknown[]) => void;
+  log(...args);
+}
+```
+
+With an oxlint config that assertion is reported, as oxlint reports it.
+
 ## Options
 
 | Option | Default | What it does |

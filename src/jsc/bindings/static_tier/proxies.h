@@ -150,13 +150,17 @@ OUTLINE V construct_reflected(V f, V list, V target) {
   for (u32 n = 0; n < LEN(list); n++) given[n] = ELEMENT(list, n);
   return call_on(f, 0, LEN(list), given, target);
 }
+// A target without a prototype needs `afterConstruction`.
+OUTLINE V construct_without_mold(V f, V self, V a, V b, V c, V d) {
+  NEED(is_tagged(look(c, REALM->prototype_key), OBJECT_TAG, OBJECT_TAG));
+  TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, c, d);
+}
 SHORTCUT(reflect_construct) {
   V target = state.call > 2 ? c : a;
   NEED(is_of_part(a) && dyn_is_constructor(a) && dyn_is_constructor(target) && !is_stack_low());
   NEED(is_tagged(b, ARRAY_TAG, ARGUMENTS_TAG) && !(list_flags(V_P(b)) & IRREGULAR));
   NEED(LEN(b) <= MAX_REFLECTED);
   for (u32 n = 0; n < LEN(b); n++) NEED(ELEMENT(b, n) != HOLE);
-  // See `afterConstruction`.
-  NEED(target == a || is_tagged(look(target, REALM->prototype_key), OBJECT_TAG, OBJECT_TAG));
+  if (UNLIKELY(target != a && !fits(mold_of(target), target))) TAIL construct_without_mold(f, self, a, b, c, d);
   TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, target, d);
 }

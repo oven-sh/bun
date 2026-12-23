@@ -267,7 +267,7 @@ function tellPrototype(o, proto, isCopied, crosses) {
 function renew(o, kind, state) {
   "use shared";
   if (kind === "date") o.$$time = numberOnly(state);
-  else if (kind === "properties") o.$$afterScript?.();
+  else if (kind === "properties") o.$$ownProperties?.adopt();
   else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
   else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;
@@ -337,7 +337,7 @@ function sendableOrAsItIs(x) {
 /** The real one would bring its prototype of the main realm, where the program has taken that away. */
 function realUnlessBare(o) {
   "use shared";
-  if ($hasOwn(o, "$$whenSent")) o.$$whenSent();
+  if ($hasOwn(o, "$$ownProperties")) o.$$ownProperties.whenSent();
   return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? (realOf(o) ?? o) : o;
 }
 /** A script may have put another bare object in between. */

@@ -274,12 +274,20 @@ pub(crate) mod form_data;
 #[path = "webcore/static_tier.rs"]
 mod static_tier;
 
+/// Set by `watch_real` in static_tier/bridge.h.
+#[unsafe(export_name = "Bun__StaticTier__changesStructures")]
+static STATIC_TIER_CHANGES_STRUCTURES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Whether only the static tier has changed the object's structure, in order to watch it.
-fn is_pristine_in_static_tier(object: bun_jsc::JSValue) -> bool {
+#[inline]
+fn is_pristine_in_static_tier(value: bun_jsc::JSValue) -> bool {
     unsafe extern "C" {
         safe fn Bun__StaticTier__isPristine(object: bun_jsc::JSValue) -> bool;
     }
-    Bun__StaticTier__isPristine(object)
+    STATIC_TIER_CHANGES_STRUCTURES.load(core::sync::atomic::Ordering::Relaxed)
+        && value.is_object()
+        && Bun__StaticTier__isPristine(value)
 }
 
 #[path = "webcore/ScriptExecutionContext.rs"]

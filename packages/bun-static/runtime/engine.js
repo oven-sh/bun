@@ -303,10 +303,16 @@ function bridge(roots, units, open) {
     );
   /** For an object that the program never sees, so that its changes to the prototype do not apply. */
   const withFirstMembers = o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o)));
-  /** See mirrors.js. One function takes the controller, and the other what lets the stream start. */
+  /** See streamMirrors.js. One function takes the controller, and the other what lets the stream start. */
+  /** As in streamMirrors.js. One function takes all the steps of a stream, since each that crosses takes a wrapper. */
+  const Step = { CONTROLLER: 0, START: 1, CHUNK: 2, CLOSE: 3, ABORT: 4, SIGNAL: 5, ENDED: 6, FAILED: 7 };
+  const stepOf = (run, step) => value => run(step, value);
   function newStream(name, steps, highWaterMark, size, take, takeStart) {
     steps.start = controller => (take(withFirstMembers(controller)), new Promise(takeStart));
     return new (firstAt(globalThis, name))(steps, { __proto__: null, highWaterMark, size });
+  }
+  function whenStreamEnds(stream, ...both) {
+    Reflect.apply(Promise.prototype.then, binding.endingOfStream(stream), both);
   }
   /** What stands for the program's process.env, and a function that returns the object that has its variables. */
   let environment, currentVariables;
@@ -439,6 +445,9 @@ function bridge(roots, units, open) {
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
   const giveBack = buffer => request(Op.DETACH, buffer);
+  /** By object and key, the descriptors of the accessors that stand for static properties. See OwnProperties. */
+  const shownProperties = new WeakMap();
+  const shownOn = real => shownProperties.getOrInsertComputed(real, () => ({ __proto__: null }));
   const adopt = real => request(Op.RENEW, real, "properties");
 
   // The engine's collector does not know what wrappers and handles keep alive, so it is run when their weight has grown.
@@ -1751,38 +1760,48 @@ function bridge(roots, units, open) {
       amend: (o, ...list) => binding.amend(o, list) === true,
       pin: pinBuffer,
       /** For an object that only the library has. */
-      newReadable: (highWaterMark, size, take, pull, cancel, type, autoAllocateChunkSize) =>
-        newStream(
-          "ReadableStream",
-          { __proto__: null, pull, cancel, type, autoAllocateChunkSize },
-          highWaterMark,
-          size,
-          take,
-          () => {},
-        ),
-      newWritable(highWaterMark, size, take, write, close, abort, onSignal, takeStart) {
-        const start = controller => (
-          controller.signal.addEventListener("abort", () => onSignal(controller.signal.reason)),
-          take(controller)
+      newReadable(highWaterMark, size, run, isOpen, type, autoAllocateChunkSize) {
+        const [pull, cancel] = [() => run(Step.CHUNK), stepOf(run, Step.ABORT)];
+        const steps = { __proto__: null, pull, cancel, type, autoAllocateChunkSize };
+        const stream = newStream("ReadableStream", steps, highWaterMark, size, stepOf(run, Step.CONTROLLER), () => {});
+        if (isOpen) whenStreamEnds(stream, stepOf(run, Step.ENDED), stepOf(run, Step.FAILED));
+        return stream;
+      },
+      newWritable(highWaterMark, size, run, hasStarted) {
+        const take = controller => (
+          controller.signal.addEventListener("abort", () => run(Step.SIGNAL, controller.signal.reason)),
+          run(Step.CONTROLLER, controller)
         );
-        const stream = newStream(
-          "WritableStream",
-          { __proto__: null, write, close, abort },
-          highWaterMark,
-          size,
-          start,
-          begin => takeStart && takeStart(begin),
-        );
-        return (takeStart || binding.startWritable(stream), stream);
+        const [write, close, abort] = [stepOf(run, Step.CHUNK), () => run(Step.CLOSE), () => run(Step.ABORT)];
+        const steps = { __proto__: null, write, close, abort };
+        const takeStart = start => hasStarted || run(Step.START, start);
+        const stream = newStream("WritableStream", steps, highWaterMark, size, take, takeStart);
+        if (hasStarted) binding.startWritable(stream);
+        return (whenStreamEnds(stream, undefined, () => run(Step.FAILED)), stream);
       },
       withFirstMembers,
       lockWritable: stream => withFirstMembers(new (firstAt(globalThis, "WritableStreamDefaultWriter"))(stream)),
       unlockWritable: writer => writer.releaseLock(),
       watchReal: binding.watchReal,
+      /** Removes it if there is no getter. */
+      showProperty(real, key, get, set, enumerable) {
+        const shown = shownOn(real);
+        if (!get) return (delete shown[key], Reflect.deleteProperty(real, key));
+        Reflect.defineProperty(real, key, (shown[key] = { __proto__: null, get, set, enumerable, configurable: true }));
+      },
+      /** Each key that a script has added, removed or redefined, and then whether only its attributes differ. */
+      changedProperties(real) {
+        const [shown, changes] = [shownOn(real), []];
+        for (const key of Reflect.ownKeys(shown)) if (!Object.hasOwn(real, key)) changes.push(key, false);
+        for (const key of Reflect.ownKeys(real)) {
+          const d = Object.getOwnPropertyDescriptor(real, key);
+          const isShown = key in shown && ownValue(d, "get") === shown[key].get;
+          if (!isShown || d.enumerable !== shown[key].enumerable) changes.push(key, isShown);
+        }
+        return changes;
+      },
       takeQueueOfStream: binding.takeQueueOfStream,
       showUseOfStream: binding.showUseOfStream,
-      whenStreamEnds: (stream, ...both) =>
-        void Reflect.apply(Promise.prototype.then, binding.endingOfStream(stream), both),
       errorOfWritable: binding.errorOfWritable,
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),

@@ -75,6 +75,8 @@ class ByteSource extends Source {
   }
   /** Of a reader in the engine, or null. */
   get requestInEngine() {
+    // A response must not pass chunks that are still here.
+    this.outlet?.pour();
     return this.outlet?.controller.byobRequest ?? null;
   }
   #withdrawRequest() {
@@ -118,7 +120,11 @@ class ByteSource extends Source {
       const error = new RangeError("Out of memory");
       throw (this.fail(error), error);
     }
-    if (bytes.length) this.outlet ? this.outlet.controller.enqueue(bytes) : this.queue.add(bytes, bytes.length);
+    if (!bytes.length) return;
+    const { outlet } = this;
+    if (outlet?.hasRoom) return outlet.controller.enqueue(bytes);
+    this.queue.add(bytes, bytes.length);
+    if (outlet) (outlet.pour(), this.pull());
   }
   #requeueOrphan() {
     const first = this.targets.shift();
@@ -312,6 +318,7 @@ class ReadableByteStreamController {
   }
   enqueue(...args) {
     const [chunk] = args;
+    if ($prelude.canMoveBytes(chunk)) return void this.#open().enqueue($prelude.moveBytes(chunk));
     if (!args.length) throw new TypeError("Not enough arguments");
     if (!ArrayBuffer.isView(chunk)) throw notAView("buffer", chunk);
     if (!(chunk.buffer instanceof ArrayBuffer))
@@ -415,4 +422,4 @@ class ReadableStreamBYOBReader {
 $provide("ReadableByteStreamController", ReadableByteStreamController);
 $provide("ReadableStreamBYOBReader", ReadableStreamBYOBReader);
 $provide("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest);
-module.exports = { ByteSource, ReadableByteStreamController, ReadableStreamBYOBReader };
+module.exports = { ownChunk, ByteSource, ReadableByteStreamController, ReadableStreamBYOBReader };

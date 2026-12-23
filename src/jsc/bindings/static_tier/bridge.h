@@ -56,6 +56,7 @@ struct Bridge {
   struct Watches { JSC::InlineWatchpointSet set { JSC::IsWatched }; std::unique_ptr<Watch> by_id[WATCHES_IN_GROUP]; };
   JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
   WTF::Vector<std::unique_ptr<Watches>> watches;
+  WTF::BitVector watched_ids;
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -373,7 +374,7 @@ static u64 bytes_behind(JSObject* o) {
   if (o->type() <= JSC::LastJSCObjectType) return 0;
   return std::max(o->estimatedSizeInBytes(BRIDGE.realm->vm()), Bun__StaticWeb__contentSize(JSValue::encode(o)));
 }
-INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16; }
+INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
 static i32 host_id(JSObject* o) {
   return BRIDGE.host_ids.ensure(o, [&] {
     if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.grow(BRIDGE.hosts.size() + 1), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
@@ -440,12 +441,19 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
 }
 // Returns whether it has been fired, and makes it valid again.
 static B take_firing(JSC::InlineWatchpointSet& set) { return set.hasBeenInvalidated() && (std::destroy_at(&set), std::construct_at(&set, JSC::IsWatched)); }
-// A script may change the properties of the engine's object for a static one. It gets a structure of its own, which it then leaves.
+extern "C" std::atomic<bool> Bun__StaticTier__changesStructures;
+// A script may change the properties of the engine's object for a static one. It then leaves its structure.
+// That is the one of its class for as long as no object has left that, and after that one of its own.
 static void watch_real(JSObject* o, u32 id) {
   auto& vm = BRIDGE.realm->vm();
   B is_first = !o->structure()->didTransition();
   if (o->structure()->isDictionary()) o->flattenDictionaryObject(vm);
-  o->convertToDictionary(vm), o->flattenDictionaryObject(vm);
+  if (!is_first || !o->structure()->transitionWatchpointSetIsStillValid()) {
+    Bun__StaticTier__changesStructures.store(true, std::memory_order_relaxed);
+    o->convertToDictionary(vm), o->flattenDictionaryObject(vm);
+    // That takes far more than the object does.
+    BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.set(id), BRIDGE.weight += host_weight(id);
+  }
   if (BRIDGE.watches.size() <= id / WATCHES_IN_GROUP) BRIDGE.watches.grow(id / WATCHES_IN_GROUP + 1);
   auto& group = BRIDGE.watches[id / WATCHES_IN_GROUP];
   if (!group) group.reset(new Bridge::Watches);
@@ -473,7 +481,7 @@ OUTLINE void adopt_changes(void) {
   }
   BRIDGE.depth++;
   for (u64 n = 0; n < changed.size(); n++) {
-    if (!scope.exception()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
+    if (!scope.exception() && changed.at(n).asCell()->structure()->didTransition()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
     if (i32 id = BRIDGE.host_ids.get(JSC::asObject(changed.at(n))); id > 0) watch_real(JSC::asObject(changed.at(n)), id);
   }
   BRIDGE.depth--;
@@ -1409,7 +1417,7 @@ static B host_release(u64 id, B is_unused) {
   if (o && (!is_unused || BRIDGE.start)) return false;
   if (o) forget_host(o, id), BRIDGE.hosts[id].clear(), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
   BRIDGE.lasting_bytes = std::min(BRIDGE.lasting_bytes, BRIDGE.held_bytes -= BRIDGE.sizes[id]);
-  return BRIDGE.weight -= host_weight(id), BRIDGE.free_ids.append(id), true;
+  return BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
 }
 // A small cycle can hold much of the engine's memory.
 static void host_tidy(void) {

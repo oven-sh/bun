@@ -233,11 +233,13 @@ function fieldsFrom(init) {
   }
   return out;
 }
-function pairsOf(fields) {
+/** Unless they are to be normalized, they make the same values again. */
+function pairsOf(fields, areNormalized) {
   const [pairs, list] = [[], fields.forResponse()];
   for (let n = 0; n < list.length; n += 2) {
     const pair = [list[n].spelling, list[n + 1]];
     pairs.push(pair);
+    if (areNormalized) continue;
     // An empty last value leaves a space, which would be trimmed.
     const separator = list[n].key === "cookie" ? "; " : ", ";
     for (; pair[1].endsWith(separator); pair[1] = pair[1].slice(0, -2)) pairs.push([pair[0], ""]);

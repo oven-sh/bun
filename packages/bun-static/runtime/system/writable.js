@@ -51,7 +51,7 @@ class Sink {
   current;
   hasStarted = false;
   onErroringInWrite;
-  /** See mirrors.js. */
+  /** See streamMirrors.js. */
   mirror;
   /** The engine has the stream, and only that writes to this. */
   hasMoved = false;
@@ -309,7 +309,7 @@ function pipe(source, destination, options, throwsAtOnce) {
 
 function makeRealStream() {
   const sink = $writableStateOf(this);
-  const mirror = (sink.mirror = new (require("./mirrors").SinkMirror)(sink));
+  const mirror = (sink.mirror = new (require("./streamMirrors").SinkMirror)(sink));
   return (mirror.takeQueue(), withOwnProperties(mirror.real, this, () => mirror.takeQueue()));
 }
 class WritableStream {

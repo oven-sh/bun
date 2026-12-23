@@ -14,7 +14,7 @@ const textsOf = x => ($isObject(x) ? Array.from([...x], item => `${item}`) : [`$
 /** They may not be valid. */
 function pairsFrom(headers) {
   if (!$isObject(headers)) return headers;
-  if (headers[Symbol.toStringTag] === "Headers") return pairsOf(fieldsFrom(headers));
+  if (headers[Symbol.toStringTag] === "Headers") return pairsOf(fieldsFrom(headers), true);
   const list = require("./records").flatPairs(headers, headers[Symbol.iterator], x => `${x}`);
   return list.flatMap((name, n) => (n & 1 ? [] : [name === undefined ? [] : [name, list[n + 1]]]));
 }

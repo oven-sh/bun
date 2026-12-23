@@ -41,6 +41,8 @@ form.append("a", "once");
 const stream = cross(new ReadableStream({ start: controller => controller.enqueue("once") }));
 log(rewritten().headers.get("y"), cross(form).get("a"), await stream.getReader().read());
 
+for (let n = 0; n < 6; n++) log(await rewritten().text(), rewritten().headers.get("y"));
+
 Response.prototype.text = text;
 delete ReadableStream.prototype.added;
 log(await rewritten().text(), rewritten().body.added);

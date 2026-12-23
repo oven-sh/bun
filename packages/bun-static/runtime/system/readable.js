@@ -147,7 +147,7 @@ class Source {
   origin;
   /** Those of contents.js. */
   facts = 0;
-  /** See mirrors.js. */
+  /** See streamMirrors.js. */
   mirror;
   /** The same, once that has the queue. */
   outlet;
@@ -217,7 +217,7 @@ class Source {
     this.mirror?.update();
   }
   get desiredSize() {
-    if (this.outlet) return this.outlet.controller.desiredSize;
+    if (this.outlet) return this.outlet.desiredSize;
     return this.state === OPEN ? this.limit - this.queue.total : this.state === CLOSED ? 0 : null;
   }
   accepts() {
@@ -245,7 +245,7 @@ class Source {
     else
       try {
         const { size, outlet } = this;
-        if (outlet) return outlet.controller.enqueue(chunk);
+        if (outlet?.hasRoom) return outlet.controller.enqueue(chunk);
         this.queue.checkGrowth();
         this.queue.add(chunk, size ? +size(chunk) : 1);
         // That function may have given the stream to the engine.
@@ -475,11 +475,11 @@ function makeRealStream() {
   if (!source || source.mirror) return mirrorOf(this).real;
   source.feed?.showFailure?.();
   const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();
-  const real = moved || (source.mirror = new (require("./mirrors").SourceMirror)(source)).real;
+  const real = moved || (source.mirror = new (require("./streamMirrors").SourceMirror)(source)).real;
   source.hasMoved = !!moved;
   if (source.facts) amended(real, source.facts);
   withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
-  return (source.mirror?.takeQueue(), real);
+  return (source.mirror?.takeQueue(true), real);
 }
 let mirrorOf;
 

@@ -252,7 +252,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_is_leaf: native("i", T.make(T.BOOL)),
   host_kind: native("i", T.int(0, 2)),
   host_origin: native("i", T.int(0, 2)),
-  host_poll_stream: native("i", T.int(0, 255)),
+  host_poll_stream: native("i", T.int(0, 65535)),
   sys_write_bytes: native("it", T.INT32),
   sys_write_text: native("is", T.INT32),
   num_fused: native("ddd", DOUBLE),

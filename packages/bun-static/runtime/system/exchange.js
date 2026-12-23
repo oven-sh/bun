@@ -1,6 +1,6 @@
 // A request of fetch over HTTP/1.1, with its redirects. It follows src/http/lib.rs.
 
-const { joinOwned } = require("./interfaces");
+const { joinOwned, nothing } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
 const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
@@ -155,16 +155,16 @@ class Link {
   #until = Infinity;
   #alarm = Infinity;
   #timer;
+  /** Input and an end that have come during a blocking call, and those that would pass them. */
+  #deferred = [];
   constructor(key, options) {
     [this.key, this.isUnix] = [key, !!options.path];
-    const pass = name => value =>
-      isBlocked && (name === "close" || (name === "data" && this.user?.stage !== TUNNEL))
-        ? $prelude.soon(pass(name), value)
-        : this.user
-          ? ($prelude.noteTask(), this.user.hear(name, value))
-          : this.missed
-            ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
-            : (name === "data" && isLastChunk(value, 0)) || this.close();
+    const pass = name => value => {
+      const needsTask = name === "close" || (name === "data" && this.user?.stage !== TUNNEL);
+      if (!needsTask || !(isBlocked || this.#deferred.length)) return this.#hear(name, value);
+      this.#deferred.push([name, value]);
+      $prelude.soon(() => this.#hear(...this.#deferred.shift()));
+    };
     this.socket = connect(options, {
       open: pass("open"),
       data: pass("data"),
@@ -172,6 +172,11 @@ class Link {
       close: pass("close"),
     });
     links.add(this);
+  }
+  #hear(name, value) {
+    if (this.user) ($prelude.noteTask(), this.user.hear(name, value));
+    else if (this.missed) (this.missed.push([name, value]), this.dozer?.deref()?.wake());
+    else if (name !== "data" || !isLastChunk(value, 0)) this.close();
   }
   /** From now on. Zero is no limit. */
   allow(time) {
@@ -187,6 +192,7 @@ class Link {
     else this.user ? this.user.expire() : this.close();
   }
   rest(pool, lifetime) {
+    if (this.socket.isClosed || this.#deferred.length) return this.close();
     [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
     this.socket.hold(false);
     this.allow(lifetime);
@@ -320,6 +326,8 @@ $prelude.hooks.requests = {
   },
 };
 
+/** An upload behind an unread response keeps the process alive for so long after its latest progress. */
+const STALL_TIME = 500;
 const SWEEP_TIME = 5000;
 let sweeper;
 /** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
@@ -388,6 +396,7 @@ class Exchange {
   /** The body of the request, if it is a stream or a large file, and the Sink that is sending it. */
   load;
   upload;
+  stallTimer;
   /** After a redirect. */
   firstURL;
   // All have the same shape, however far they have got.
@@ -605,7 +614,7 @@ class Exchange {
     (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
   }
   drain() {
-    this.watchTime();
+    (this.watchTime(), this.stallTimer?.refresh());
     if (this.upload) this.upload.resume();
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
@@ -635,12 +644,21 @@ class Exchange {
   pause() {
     const { link } = this;
     if (link.dozer) this.wake();
-    ((this.isPaused = true), link.socket.pause(), link.allow(0));
-    if (!this.upload) (this.letGo(), link.socket.hold(false));
+    ((this.isPaused = true), link.socket.pause(), link.allow(0), link.socket.hold(false));
+    // The server may not read on until its response has been read.
+    if (this.upload) this.stallTimer ??= inBackground(nothing, STALL_TIME).ref();
+    else (this.stopStallTimer(), this.letGo());
+  }
+  stopStallTimer() {
+    this.stallTimer &&= clearTimeout(this.stallTimer);
+  }
+  /** Keeps the process alive if that is wanted, or there is an upload. */
+  hold(isWanted) {
+    this.link?.socket.hold(!this.isPaused && (isWanted || !!this.upload));
   }
   resume() {
     const { socket } = this.link;
-    ((this.isPaused = false), socket.hold(true), socket.resume(), this.watchTime());
+    ((this.isPaused = false), this.stopStallTimer(), socket.hold(true), socket.resume(), this.watchTime());
   }
   /** Only the stream has this now, and the connection is closed if that goes. */
   letGo(needsTrace = this.plan.signal) {
@@ -778,10 +796,10 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
+    this.source.onRelease = () => this.hold(false);
     this.source.onWaitForEnd = () => {
       if (this.link?.dozer) this.wake();
-      if (this.link?.user === this) this.link.socket.hold(true);
+      if (this.link?.user === this) this.hold(true);
     };
     const hasBody = !isEmpty && !isHead && status !== 205;
     this.result = this.result.resolve(
@@ -948,7 +966,7 @@ class Exchange {
     }
     if (link) sweeper ??= inBackground(sweep, SWEEP_TIME);
     if (link && isAsked) link.sweeps = 0;
-    if (link?.user === this) link.socket.hold(!!source.lock || !!this.upload);
+    if (link?.user === this) this.hold(!!source.lock);
     if (this.unreadSize || this.hasDecoded || !source.accepts()) return;
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
@@ -1010,6 +1028,7 @@ class Exchange {
   release(isClean, reason) {
     const { link, upload } = this;
     this.link = this.upload = undefined;
+    this.stopStallTimer();
     // A proxy that has stopped reading notices the end at once, but a reset only when it writes.
     const isTunnel = this.proxy && this.plan.url.protocol === "https:";
     if (this.failure && this.plan.signal?.aborted && this.hasBody && this.isSent && !isTunnel) link?.socket.end();

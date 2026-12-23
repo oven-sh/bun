@@ -3,6 +3,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import tls from "node:tls";
 import { key, leaf, middle } from "./network.json";
 
 const timers = new Map();
@@ -27,5 +28,14 @@ for (const server of [http.createServer(respond), https.createServer({ key, cert
   await once(server.listen(0, "127.0.0.1"), "listening");
   ports.push(server.address().port);
 }
+// This one answers before it has been asked.
+const eager = tls.createServer({ key, cert: leaf + middle, maxVersion: "TLSv1.2" }, socket =>
+  socket
+    .on("error", () => {})
+    .resume()
+    .end("HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"),
+);
+await once(eager.listen(0, "127.0.0.1"), "listening");
+ports.push(eager.address().port);
 console.log(JSON.stringify(ports));
 process.stdin.on("end", process.exit).resume();

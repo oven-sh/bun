@@ -54,8 +54,8 @@ const MAX_LOAD_DEPTH: usize = 250;
 
 const NOT_EVALUATED: u32 = u32::MAX;
 
-/// How many imports of other chunks the walk of an entry point's list may read: this many for
-/// each bare import that can go, and `WALK_VISITS` more.
+/// How many imports the walk of an entry point's list may read, and how long the list may be:
+/// this many for each bare import that can go, and `WALK_VISITS` more.
 const WALK_VISITS_PER_IMPORT: u64 = 32;
 const WALK_VISITS: u64 = 256;
 
@@ -530,7 +530,6 @@ impl RedundantBareImports {
             debug_assert!(self.flags[other as usize] & ENTRY_POINT == 0);
             self.candidate_of[other as usize] = epoch;
         }
-        Self::sort_imports(&mut self.list, js, evaluation_rank);
 
         // In Bun, a chunk that was started before this load may still be at any of its imports.
         let stops_anywhere =
@@ -552,16 +551,22 @@ impl RedundantBareImports {
                 .count(),
             false => candidates.len(),
         };
-        if can_go == 0 {
-            self.counts.kept[Kept::NotFirstImport as usize] += candidates.len() as u64;
+        // Keeping an import is always right, so the work stays in proportion to the imports
+        // that can go: what a few of them would save is not worth a list or a walk of
+        // thousands of chunks.
+        let walk_budget = WALK_VISITS_PER_IMPORT * can_go as u64 + WALK_VISITS;
+        if can_go == 0 || self.list.len() as u64 > walk_budget {
+            let reason = match can_go {
+                0 => Kept::NotFirstImport,
+                _ => Kept::OutOfBudget,
+            };
+            self.counts.kept[reason as usize] += candidates.len() as u64;
             return;
         }
+        Self::sort_imports(&mut self.list, js, evaluation_rank);
 
-        // What the whole list evaluates, in order. Keeping an import is always right, so the
-        // work stays in proportion to the imports that can go: what a few of them would save
-        // is not worth a walk of thousands of chunks.
+        // What the whole list evaluates, in order.
         let visits_before = self.counts.visits;
-        let walk_budget = WALK_VISITS_PER_IMPORT * can_go as u64 + WALK_VISITS;
         self.order.clear();
         self.segments.clear();
         self.seen[entry] = epoch;

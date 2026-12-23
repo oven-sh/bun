@@ -24,6 +24,10 @@ RARE B may_map(u64 bytes) {
 INLINE B lacks_room_beside_heap(u64 bytes) { return UNLIKELY(lean.is_on) && state.heap_end + 4 * bytes > growth.last_end && still_allowed().least() < bytes; }
 
 static B fit_tables(u64 end) {
+  NO_ROOT u64 fitted;
+  u64 from = fitted ?: HEAP;
+  if (!extend_row((u64)card_of(from), (u64)card_of(end)) || !extend_row((u64)PAGE_OF(from), (u64)PAGE_OF(end))) return false;
+  fitted = std::max(from, end);
   return std::ranges::all_of(growth.tables, [&](auto& table) { return !table.share || provide_up_to(table.end, table.start + std::min(end + 2 * SEGMENT, CARDED) / table.share); });
 }
 // It goes by huge pages. As with HEAP_END, the last segment is only there to be read.

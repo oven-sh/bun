@@ -386,8 +386,8 @@ static bool isHeaderOfImage(const Program& header, i64 size)
 static std::span<char> loaded;
 RARE bool moveLoadedImage(Program& header)
 {
-    // This changes nothing. It fails if the file was cut short, where a read would crash.
-    if (syscall(SYS_rt_sigprocmask, -1, &loaded.back() - 7, nullptr, 8) && errno == EFAULT)
+    // The file may have been cut short.
+    if (!can_read((u64)&loaded.back() - 7))
         return errno = ENOEXEC, false;
     if (memcpy(&header, &loaded[HEADER_OFFSET], sizeof header); !isHeaderOfImage(header, loaded.size()))
         return errno = ENOEXEC, false;

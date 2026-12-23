@@ -89,6 +89,17 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
   });
 });
 
+// The heap of libc starts at a random address, which one time in fifteen is among the cards.
+test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", async () => {
+  const { CARDS, STATE } = (await import("../src/runtime")).RUNTIME;
+  using cwd = await build(`console.log(require("node:fs").readFileSync("/proc/self/maps", "latin1"));`, "--sealed");
+  for (let n = 0; n < 200; n++) {
+    const { stdout, exitCode } = await within(cwd, "-v", 512);
+    const closed = stdout.split("\n").filter(line => line.includes(" ---p "));
+    expect([closed.filter(line => parseInt(line, 16) >= CARDS && parseInt(line, 16) < STATE), exitCode]).toEqual([[], 0]);
+  }
+});
+
 test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
   using cwd = await build(SERVER, "--sealed");
   for (let megabytes = 448; megabytes < 800; megabytes += 16)

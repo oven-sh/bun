@@ -1801,8 +1801,7 @@ fn utf8_or_throw<'a>(global: &JSGlobalObject, bytes: &'a [u8]) -> JsResult<&'a s
     core::str::from_utf8(bytes).map_err(|e| global.throw_value(create_lolhtml_error(global, &e)))
 }
 
-/// lol-html's selector parser recurses per nested `(`. So does the selector's `Drop`, which cannot check the stack:
-/// the limit keeps that shallow.
+/// The selector's `Drop` recurses per nested `(` and cannot check the stack.
 const MAX_SELECTOR_NESTING: usize = 32;
 
 /// Up to this nesting the parse fits in the stack that JSC guarantees a host function (64 KB), so `on()` does not ask.

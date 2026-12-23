@@ -1839,8 +1839,7 @@ describe("HTMLRewriter", () => {
       return rw;
     }));
 
-  // on() parses a selector on the caller's stack, one level of recursion per nested "(". The 32 levels it accepts
-  // take about 91 KB in a release build. A native function can be called with 64 KB of stack left.
+  // on() parses on the caller's stack. 32 nested "(" take about 91 KB (release), and a native function can get 64 KB.
   it.concurrent("a nested selector throws a RangeError when on() has too little stack left for it", async () => {
     using dir = tempDir("html-rewriter-selector-little-stack", {
       // In a Worker, because on the main thread JS runs out of stack long before native code does.
@@ -1861,8 +1860,7 @@ describe("HTMLRewriter", () => {
           [":not( x 33", nested(":not(", 33), false],
         ];
 
-        // Calls on() with each selector from the deepest frame of a dive to the stack limit, then from every
-        // 16th frame on the way back up, until on() does anything but refuse for lack of stack.
+        // Calls on() from the deepest frame of a dive to the stack limit, then from every 16th frame on the way up.
         function probe(enter) {
           const rewriter = new HTMLRewriter();
           const handlers = {};
@@ -1896,8 +1894,7 @@ describe("HTMLRewriter", () => {
 
         function run() {
           const plain = probe(dive => dive());
-          // While Bun reports an error that an event listener threw, JSC lets JS use more of the stack: a native
-          // function then gets 64 KB. Bun runs the handler inside dispatchEvent().
+          // While Bun reports a listener's error, a native function gets 64 KB. dispatchEvent() runs the handler.
           let errorHandlerRuns = 0;
           const inErrorHandler = probe(dive => {
             process.once("uncaughtException", () => {

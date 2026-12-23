@@ -150,6 +150,14 @@ fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
 // S3Credentials
 // ──────────────────────────────────────────────────────────────────────────
 
+/// How the path of a request is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PathSyntax {
+    Name,
+    /// Its escapes are encoded once more, and S3 takes them for the name.
+    Url,
+}
+
 #[derive(bun_ptr::RefCounted)]
 pub struct S3Credentials {
     ref_count: RefCount<S3Credentials>,
@@ -164,6 +172,7 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    pub path_syntax: PathSyntax,
     /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
     endpoint_has_no_host: bool,
 }
@@ -185,6 +194,7 @@ impl Clone for S3Credentials {
             storage_class: self.storage_class,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            path_syntax: self.path_syntax,
             endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
@@ -203,6 +213,7 @@ impl Default for S3Credentials {
             storage_class: None,
             scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            path_syntax: PathSyntax::Name,
             endpoint_has_no_host: false,
         }
     }
@@ -234,6 +245,7 @@ impl S3Credentials {
             storage_class: None,
             scheme,
             virtual_hosted_style: false,
+            path_syntax: PathSyntax::Name,
             endpoint_has_no_host,
         }
     }
@@ -264,6 +276,7 @@ impl S3Credentials {
             storage_class: None,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            path_syntax: self.path_syntax,
             endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
@@ -372,15 +385,20 @@ impl S3Credentials {
         }
 
         // S3 counts the bytes of a key before they are percent-encoded.
-        if path.len() > 1024 {
+        const MAX_KEY_LEN: usize = 1024;
+        if path.len() > MAX_KEY_LEN {
             return Err(SignError::InvalidPath);
         }
 
-        let mut normalized_path_buffer = [0u8; 1024 + 63 + 2];
-        let mut path_buffer = [0u8; 1024];
+        let mut normalized_path_buffer = [0u8; MAX_KEY_LEN + 63 + 2];
+        let mut path_buffer = [0u8; MAX_KEY_LEN];
         let mut bucket_buffer = [0u8; 63];
         let bucket: &[u8] = &encode_uri_component::<false>(bucket, &mut bucket_buffer);
         let path: &[u8] = &encode_uri_component::<false>(path, &mut path_buffer);
+        // This one has to fit as it is sent, so that no longer key gets a wrong name.
+        if self.path_syntax == PathSyntax::Url && path.len() > MAX_KEY_LEN {
+            return Err(SignError::InvalidPath);
+        }
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
         let protocol = self.scheme.as_str();
 

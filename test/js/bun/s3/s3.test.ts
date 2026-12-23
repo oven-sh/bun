@@ -2349,6 +2349,7 @@ describe.concurrent("long values", () => {
     { name: "a key of 114 CJK characters", key: fill(114 * 3, "文") },
     { name: "a key of 341 CJK characters", key: fill(341 * 3, "文") },
     { name: "a key of 1,023 bytes in folders", key: fill(1023, "a b/") },
+    { name: "a key of 1,023 bytes with percent signs", key: fill(1023, "%20") },
     { name: "a bucket of 255 bytes", bucket: fill(255, "b") },
     { name: "a bucket of 255 bytes and a key of 1,023", bucket: fill(255, "b"), key: fill(1023, "k") },
     { name: "a session token of 4,096 bytes", credentials: { sessionToken: fill(4096, "abcdefghijklmnopqrst+/=") } },
@@ -2463,5 +2464,59 @@ describe.concurrent("long values", () => {
       "ERR_S3_INVALID_PATH",
       "ERR_S3_INVALID_PATH",
     ]);
+  });
+
+  // The escapes in the URL are encoded again: "文" is sent as 15 bytes, and S3 takes "%E6%96%87" for the name.
+  it.each<[string, string, string, (server: S3Server) => S3Options | undefined]>([
+    ["the URL", "s3://bucket/", "", () => undefined],
+    ["the URL, 255 bytes", `s3://${fill(255, "b")}/`, "", () => ({})],
+    ["the options", "s3://", "dir/", () => ({ bucket: "bucket" })],
+    ["the endpoint", "s3://", "dir/", server => ({ endpoint: server.url + "/bucket", virtualHostedStyle: true })],
+  ])("fetch() with the bucket in %s", async (_, prefix, folder, options) => {
+    await using server = serve({ buckets: ["bucket"] });
+    addBucket(server, fill(255, "b"));
+    const fits = fill(68 * 3, "文") + fill(1024 - folder.length - 68 * 15, "a");
+    const keys = [fits, fits + "a", fill(113 * 3, "文")];
+    const { endpoint, accessKeyId, secretAccessKey } = server.clientOptions();
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--no-env-file",
+        "-e",
+        `// A refused upload of a stream also rejects a promise that nobody holds.
+        const unhandled = [];
+        process.on("unhandledRejection", error => unhandled.push(error.code));
+        process.on("exit", () => console.log("unhandled", ...unhandled));
+        const s3 = ${JSON.stringify(options(server))};
+        for (const url of ${JSON.stringify(keys.map(key => prefix + folder + key))}) {
+          const stream = new Response("value").body.pipeThrough(new TransformStream());
+          const results = [];
+          for (const init of [{ method: "PUT", body: "value" }, { method: "PUT", body: stream }, { method: "GET" }])
+            results.push(await fetch(url, { ...init, s3 }).then(it => it.status, it => it.code));
+          console.log(...results);
+        }`,
+      ],
+      env: {
+        ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/^(S3|AWS)_/.test(name))),
+        S3_ENDPOINT: endpoint,
+        S3_ACCESS_KEY_ID: accessKeyId,
+        S3_SECRET_ACCESS_KEY: secretAccessKey,
+      },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout: stdout.split("\n"), stderr, exitCode, sent: server.requests.map(it => it.key) }).toEqual({
+      stdout: [
+        "200 200 200",
+        "ERR_S3_INVALID_PATH 500 ERR_S3_INVALID_PATH",
+        "ERR_S3_INVALID_PATH 500 ERR_S3_INVALID_PATH",
+        "unhandled ERR_S3_INVALID_PATH ERR_S3_INVALID_PATH",
+        "",
+      ],
+      stderr: "",
+      exitCode: 0,
+      sent: Array(3).fill(folder + encodeURI(fits)),
+    });
   });
 });

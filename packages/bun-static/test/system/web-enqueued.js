@@ -73,3 +73,18 @@ for (const waits of [false, true]) {
   checkpoint();
 }
 raw.close();
+
+// Many buffers whose views are old, or have been added between two of the calls.
+const views = Array.from({ length: 2e5 }, () => new Uint8Array(8)).map(view => [view, view.subarray(1)]);
+let wrong = 0;
+new ReadableStream({
+  type: "bytes",
+  start: controller =>
+    views.forEach((own, n) => {
+      views[n + 50]?.push(views[n + 50][0].subarray(7));
+      if (own.some(view => !view.length)) wrong++;
+      controller.enqueue(own[n % 2]);
+      if (own.some(view => view.length)) wrong++;
+    }),
+});
+log(wrong);

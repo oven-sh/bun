@@ -2,6 +2,7 @@
 // that belong to a feature are tested with that feature. This file has the rest.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { join } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
@@ -100,15 +101,37 @@ export default [{ plugins: { "@typescript-eslint": plugin }, rules: { "@typescri
     expect(exitCode).toBe(0);
   });
 
-  test("rejects a recognized but unsupported flag, and --env-info prints the ESLint version", async () => {
-    const [flag, info] = await Promise.all([
+  test("rejects a recognized but unsupported flag, and --env-info prints the ESLint and oxlint versions", async () => {
+    const [flag, info, asOxlint] = await Promise.all([
       bun({ "a.js": "a;\n" }, ["lint", "--mcp"]),
       bun({}, ["lint", "--env-info"]),
+      bun({}, ["lint", "--flavor=oxlint", "--env-info"]),
     ]);
     expect(flag.stderr).toBe("error: bun lint does not support --mcp");
     expect(flag.exitCode).toBe(2);
     expect(info.stdout).toMatch(/^ESLint version: [\d.]+ \(the version bun lint is compatible with\)$/m);
+    const oxlint = info.stdout.match(
+      /^oxlint version: (\d+\.\d+\.\d+) \(the version bun lint is compatible with\)$/m,
+    )?.[1];
+    expect(oxlint).toBeString();
+    // Every flavor prints both versions.
+    expect(asOxlint.stdout).toBe(info.stdout);
+    // The tables that are generated from oxlint say which version they are from.
+    const generated = [
+      "linter/config/oxlint_fields.txt",
+      "linter/config/oxlint_categories.rs",
+      "oxlint_order/table.rs",
+      "driver/format/oxlint_fixes.rs",
+    ];
+    const stamps = await Promise.all(
+      generated.map(async it => {
+        const text = await Bun.file(join(import.meta.dir, "../../../src/lint", it)).text();
+        return [it, text.slice(0, text.indexOf("\n")).match(/ from oxlint (\d+\.\d+\.\d+)/)?.[1]];
+      }),
+    );
+    expect(Object.fromEntries(stamps)).toEqual(Object.fromEntries(generated.map(it => [it, oxlint])));
     expect(info.exitCode).toBe(0);
+    expect(asOxlint.exitCode).toBe(0);
   });
 });
 

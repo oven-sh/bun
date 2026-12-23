@@ -89,4 +89,17 @@ fn data_is_fine(failure: &Failure) -> bool {
     failure.path == "index" || is_json(&failure.path) || is_json(&failure.message)
 }
 
+struct Logged {
+    text: String,
+}
+
+fn log(path: &str) -> Logged {
+    Logged { text: format!("cannot open {path}") }
+}
+
+fn logged_is_flagged(logged: Option<&Logged>) -> Result<bool, Error> {
+    let text = logged.map(|it| &it.text).ok_or(Error::Busy)?;
+    Ok(text.starts_with("cannot"))
+}
+
 fn main() {}

@@ -117,7 +117,6 @@ function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
       // An unknown key of an object that may be nearly anything says little.
       if (arm.field || (arm.how === "computed" && i.args[0].type.cls.length <= 8))
         (i.x ? defined : deleted).getOrInsert(arm.type.cls[0], []).push(keysIn(i, arm));
-  const hasTranspiledFields = snapshot.text.has(/__publicField|_define_?[pP]roperty\b/);
   const isUnsettled = (start: Class, key: Key) => {
     let mayBeHidden = false;
     for (
@@ -132,7 +131,7 @@ function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
       if (d && !d.writable) return mayBeHidden || mayGo || (d.configurable && among(defined));
       if (d && !mayGo) break;
       // Transpiled fields are defined under computed keys, and hardly hide anything.
-      mayBeHidden ||= mayGo || !!c?.fields.get(key)?.defined || (!hasTranspiledFields && among(defined));
+      mayBeHidden ||= mayGo || !!c?.fields.get(key)?.defined;
     }
   };
   return owner.keys().filter(

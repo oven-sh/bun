@@ -92,6 +92,8 @@ function lastCallsOf({ fn }: Body) {
   });
 }
 
+const isGiven = (body: Body, r: Reg) => /^(param|argument|closure)$/.test(body.setterOf(r)?.op!);
+
 export class Planner {
   /** Callees come first. */
   lots = new Map<Body, Lot[]>();
@@ -210,7 +212,7 @@ export class Planner {
       for (const i of this.#lastCalls.getOrInsertComputed(body, lastCallsOf)) {
         if (body === first && !calls.includes(i)) continue;
         const probe = new Walk(this.prover, body, new Summary());
-        const guess = () => probe.guessOf(i) || (distance > 1 || body.methodOf(i) ? undefined : closure);
+        const guess = () => probe.guessOf(i) || (distance < 2 && isGiven(body, i.args[0]) ? closure : undefined);
         for (const target of probe.targetsOf(i) ?? [guess()]) {
           if (!target || target === first.fn.id || /\.(call|apply)$/.test(`${target}`)) return true;
           const next = typeof target === "number" && bodies.size < MAX_RING && this.prover.bodyOf(target);
@@ -257,10 +259,12 @@ export class Planner {
     if (head && !live.has(head) && !summary.stores) lot.loop = head.id;
     if (!summary.needsRegion) {
       const calls = [...walk.holds.keys()].flatMap(r => body.usersOf(r)).filter(i => i.op === "call");
+      const isInside = summary.isInside || from?.summary.isInside;
+      if (isInside && instr.op === "call") calls.push(instr);
       // Each round would keep a frame.
       if (calls.length && !body.facts.cannotRecurse && this.#closesRing(body, calls, (made as Hold).sort?.target))
         lot.mayGoRound = summary.needsRegion = true;
-      else if (summary.isInside || (from && from.summary.isInside)) lot.pins = [instr, ...calls].map(i => i.dst);
+      else if (isInside) lot.pins = [instr, ...calls].map(i => i.dst);
     }
     const isSingle = !overlaps && !lot.isInner && !summary.needsRegion;
     if (!walk.suspends) lot.home = summary.returned.size || summary.stores ? "caller" : isSingle ? "frame" : "region";

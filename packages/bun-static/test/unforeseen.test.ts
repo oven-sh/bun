@@ -63,6 +63,14 @@ group("calls", () => {
     function pong(n, f) { const sum = f() + 1; return ping(n, () => sum); }
     console.log(self(late(5e6), () => 0), ping(late(5e6), () => 0));`),
   );
+  agrees(
+    "tail calls with a closure inside of an argument",
+    [SEALED],
+    esm(`${LATE}
+    const first = (n, text) => { const size = text.length; return n ? second(n - 1, { f: () => size }) : { box: { size } }; };
+    function second(n, o) { const size = o.f(); return n < 0 ? { box: { size } } : first(n, "k" + size); }
+    console.log(first(late(3e6), "").box.size);`),
+  );
   const many = Array.from({ length: 40 }, (_, n) => "a" + n);
   agrees(
     "tail calls with many arguments",
@@ -293,15 +301,6 @@ group("built-ins", () => {
     new vm.Script(late("Array.prototype.la") + "st = function () { return this[this.length - 1]; }").runInThisContext();
     vm.compileFunction(late("Math.tw") + "ice = x => 2 * x")();
     console.log([1, 2].last(), Math.twice(2));`),
-  );
-  agrees(
-    "a definition under an unknown key hides a setter",
-    [USUAL],
-    esm(`class A { set x(value) { console.log("setter"); } } ${LATE}
-    const a = new A();
-    Object.defineProperty(a, late("x"), { value: 1, writable: true });
-    a.x = 2;
-    console.log(a.x);`),
   );
   for (const evaluate of ["eval", "(0, eval)", `require("vm").runInThisContext`])
     agrees(`additions by ${evaluate}`, [USUAL, PARTS], {

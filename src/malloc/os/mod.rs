@@ -16,8 +16,44 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+use core::ptr::with_exposed_provenance_mut as at;
+
 /// Until the system needs the memory, and then it holds zeros.
 pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+
+/// Rust takes some bytes of a freed block for never written, like the padding of a struct, and to read those is
+/// undefined. From here on the range holds what the processor finds there.
+///
+/// # Safety
+/// The range must be writable and the caller's, with contents that nothing needs: Miri gets other ones.
+#[inline(always)]
+pub(crate) unsafe fn settle(start: usize, size: usize) {
+    cfg_select! {
+        // No assembly there. `clear` gets units of each kind: all zeros, and not zero from the first word or after it.
+        miri => {
+            use crate::class::UNIT;
+            for unit in (start..start + size).step_by(UNIT) {
+                let size = (start + size - unit).min(UNIT);
+                // SAFETY: caller contract.
+                unsafe {
+                    at::<u8>(unit).write_bytes(0, size);
+                    match unit / UNIT % 3 {
+                        0 => {}
+                        1 => at::<u8>(unit).write(1),
+                        _ => at::<u8>(unit + size - 1).write(1),
+                    }
+                }
+            }
+        }
+        _ => {
+            _ = size;
+            // SAFETY: the template is only a comment. Without `nomem` or `readonly`, the assembly stands for writing the range.
+            unsafe {
+                core::arch::asm!("/* {} */", in(reg) start, options(nostack, preserves_flags))
+            };
+        }
+    }
+}
 
 /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
 ///
@@ -25,11 +61,11 @@ pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(
 /// The range must be writable and the caller's, and `start` a multiple of 8.
 pub(crate) unsafe fn clear(start: usize, size: usize) {
     use crate::class::UNIT;
-    use core::ptr::with_exposed_provenance_mut as at;
     let (mut from, end) = (start, start + size);
     // SAFETY: caller contract.
     unsafe {
-        if cfg!(all(target_os = "linux", not(miri))) {
+        if cfg!(target_os = "linux") {
+            settle(start, size);
             let is_zero = |words: &[u64; 32]| words.iter().fold(0, |all, it| all | it) == 0;
             for unit in (0..size / UNIT).map(|index| start + index * UNIT) {
                 if at::<u64>(unit).read() == 0
@@ -41,6 +77,45 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
             }
         }
         at::<u8>(from).write_bytes(0, end - from);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::class::UNIT;
+
+    /// Units that nothing wrote. Miri's `settle` leaves zeros in the first and the fourth, and not in the two between.
+    fn unwritten(units: usize) -> usize {
+        let memory = std::boxed::Box::<[u8]>::new_uninit_slice((units + 3) * UNIT);
+        (std::boxed::Box::leak(memory)
+            .as_mut_ptr()
+            .expose_provenance())
+        .next_multiple_of(3 * UNIT)
+    }
+
+    #[test]
+    fn clear_leaves_zeros_where_nothing_was_written() {
+        const SIZE: usize = 7 * UNIT;
+        let start = unwritten(7);
+        // SAFETY: the units are this test's, and `clear` initializes them.
+        unsafe {
+            clear(start, SIZE);
+            assert!(*at::<[u8; SIZE]>(start) == [0; SIZE]);
+        }
+    }
+
+    /// Natively the answer goes by the time that a read takes. `own_process.rs` checks it there, by the page faults.
+    #[test]
+    #[cfg(miri)]
+    fn absent_tail_reads_what_nothing_wrote() {
+        let start = unwritten(4);
+        // SAFETY: the units are this test's.
+        let absent = unsafe { [absent_tail(start, 4, UNIT), absent_tail(start, 3, UNIT)] };
+        // Miri's clock goes on while it reads, so the fourth unit counts as absent.
+        assert_eq!(absent, [1, 0]);
     }
 }
 

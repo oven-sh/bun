@@ -58,6 +58,8 @@ On Linux and Windows, purged memory reads as zeros without being resident, so `c
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
 resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
 discarded, and of the rest only the pages that do not read as zeros are cleared. On Windows it is committed anew from 16 MiB on.
+Rust takes the bytes of a freed block for never written, so those reads come after an empty assembly block that stands
+for a write (`os::settle`). Miri has no assembly and really writes there.
 Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 
@@ -113,8 +115,8 @@ error in safe code can still hand out a block twice.
 The crate denies `unsafe`. `lib.rs` allows it in seven modules and forbids it in all but five others, where each function that
 needs it says so.
 
-What is left is system calls (`os/`), the C interface (`capi.rs`, `global.rs`), touching a block's bytes (`block.rs`), two
-hints to the processor (`cpu.rs`), and the places that give memory away.
+What is left is system calls and reads of what a freed span holds (`os/`), the C interface (`capi.rs`, `global.rs`),
+touching a block's bytes (`block.rs`), two hints to the processor (`cpu.rs`), and the places that give memory away.
 
 ## Hardening
 

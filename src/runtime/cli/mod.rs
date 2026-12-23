@@ -104,6 +104,7 @@ pub(crate) mod test {
 #[path = "Arguments.rs"]
 pub(crate) mod arguments;
 pub(crate) use arguments as Arguments;
+pub(crate) mod node_syntax_check;
 #[path = "run_command.rs"]
 pub(crate) mod run_command;
 

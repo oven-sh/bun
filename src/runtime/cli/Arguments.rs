@@ -1192,6 +1192,68 @@ pub(crate) use bun_bunfig::arguments::{load_config_path, load_config_with_cmd_ar
 /// the attached value `e`. Bun's `-p` takes the code, so `-pe X` is `-p X`.
 pub(crate) const NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[(b"-pe", b"-p")];
 
+/// [`NODE_SHORT_ALIASES`] for `node` itself. Its `-c` is `--check`, and `bun -c` is `--config`.
+const AS_NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[(b"-pe", b"-p"), (b"-c", b"--check")];
+
+/// The options that decide what `node --check` does.
+#[derive(Default)]
+struct NodeCheckOptions {
+    check: bool,
+    eval: bool,
+    watch: bool,
+}
+
+/// Those options as the arguments have them. `node` does not read `BUN_OPTIONS`: what is there is an option of `bun`, its
+/// `--check` too, and it is no conflict with the `--check` of `node`.
+#[cold]
+fn node_check_options_of_arguments() -> NodeCheckOptions {
+    let arguments = bun_core::argv().iter();
+    let arguments: Vec<&[u8]> = arguments.skip(1 + bun_core::bun_options_argc()).collect();
+    let mut iterator = clap::args::SliceIterator::new(&arguments);
+    let params = RUN_TABLE.params();
+    let mut stream =
+        clap::streaming::StreamingClap::over_words(params, &mut iterator, AS_NODE_SHORT_ALIASES);
+    let mut options = NodeCheckOptions::default();
+    while let Ok(Some(arg)) = stream.next() {
+        let names = &arg.param.names;
+        if names.long.is_none() && names.short.is_none() {
+            break;
+        }
+        options.check |= names.matches_long(b"check");
+        options.eval |= names.matches_long(b"eval") || names.matches_long(b"print");
+        options.watch |= names.matches_long(b"watch");
+    }
+    options
+}
+
+/// `node --check`: whether to parse the main module and not run it. Like `node`, exits if another option says what to run.
+#[cold]
+fn wants_node_syntax_check(unknown_long_flags: &[clap::UnknownLongFlag<'_>]) -> bool {
+    let options = node_check_options_of_arguments();
+    if !options.check {
+        return false;
+    }
+    let is_test =
+        |flag: &clap::UnknownLongFlag<'_>| flag.name == b"test" && !flag.is_from_bun_options;
+    let conflict = if options.eval {
+        "--check or --eval"
+    } else if options.watch {
+        "--watch or --check"
+    } else if unknown_long_flags.iter().any(is_test) {
+        "--test or --check"
+    } else {
+        return true;
+    };
+    let argv0 = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("node"));
+    bun_core::pretty_errorln!(
+        "{}: either {} can be used, not both",
+        BStr::new(argv0.as_bytes()),
+        conflict
+    );
+    Output::flush();
+    Global::exit(9);
+}
+
 /// `--disallow-code-generation-from-strings[=<value>]`. Raises the process's level; never lowers it.
 fn disallow_code_generation_from_strings(value: &[u8]) {
     match bun_core::CodeGenerationFromStrings::from_flag_value(value) {
@@ -1246,7 +1308,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             },
             // Only the paths standing in for `node` get node's aliases.
             short_aliases: match cmd {
-                CommandTag::AutoCommand | CommandTag::RunAsNodeCommand => NODE_SHORT_ALIASES,
+                CommandTag::AutoCommand => NODE_SHORT_ALIASES,
+                CommandTag::RunAsNodeCommand => AS_NODE_SHORT_ALIASES,
                 _ => &[],
             },
             unknown_long_flags: Some(&mut unknown_long_flags),
@@ -1707,7 +1770,16 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         ctx.runtime_options.if_present = args.flag(b"--if-present");
         ctx.runtime_options.smol = args.flag(b"--smol");
         // To `node`, `--check` means something else.
-        ctx.runtime_options.check = args.flag(b"--check") && cmd != CommandTag::RunAsNodeCommand;
+        let is_node = cmd == CommandTag::RunAsNodeCommand;
+        let checks = args.flag(b"--check");
+        ctx.runtime_options.check = checks && !is_node;
+        ctx.runtime_options.node_syntax_check =
+            checks && is_node && wants_node_syntax_check(&unknown_long_flags);
+        if ctx.runtime_options.node_syntax_check {
+            // `--hot`, or `--watch` from `BUN_OPTIONS`, can still be set here. A check ends, and does not wait for
+            // the file to change.
+            ctx.debug.hot_reload = HotReload::None;
+        }
         // Decided here: on Windows the process that starts it again is set up right after this.
         if ctx.runtime_options.check || compile_options::checks_before_each_run(cmd, &args) {
             super::watch_instead_of_hot_for_check(ctx);

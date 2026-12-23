@@ -426,6 +426,7 @@ A few more details:
 - With `--tsconfig-override`, or `tsconfig` in `Bun.build()`, the check uses that `tsconfig.json`.
 - With `--conditions`, the check resolves packages with those conditions too.
 - With `--loader`, the check reads your files the way Bun does. For example, `--loader .js:ts` makes every `.js` file of your project TypeScript. The files in `node_modules` stay what their names say.
+- When Bun runs under the name `node`, for example in a script that `bun --bun run` starts, `--check` and `-c` mean what they mean in Node.js. Bun parses the file, reports a syntax error, and does not run the file. `process.execPath` names `bun`, so `process.execPath --check file` is `bun --check file`.
 
 ### Watch mode
 

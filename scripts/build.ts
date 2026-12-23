@@ -480,7 +480,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   ci: "boolean",
   buildkite: "boolean",
   webkit: "string",
-  boringsslRoot: "string",
   localDeps: "string",
   packageManager: "string",
   buildDir: "string",
@@ -682,10 +681,9 @@ Options:
                                   lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,
                                   webkit (prebuilt|local),
-                                  boringssl-root (prebuilt pinned BoringSSL with Bun’s
-                                  patches and build flags),
-                                  local-deps (name=path[,name=path] — build a
-                                  vendored dep from a local checkout),
+                                  local-deps (name=path[,name=path] — build from a local
+                                  checkout, or use boringssl:prebuilt=path to link
+                                  the pinned fork with Bun’s patches and build flags),
                                   package-manager (bun|npm, installs the
                                   package.json files the build needs),
                                   buildDir, mode (full|codegen),

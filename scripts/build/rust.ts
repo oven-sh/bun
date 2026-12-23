@@ -407,7 +407,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // issue 30205), turning benign at-exit state into reported leaks.
   if (!cfg.asan) rustflags.push("-Zshare-generics=y");
   rustflags.push(...rustCpuTargetFlags(cfg));
-  if (cfg.boringsslRoot) rustflags.push("--cfg=bun_external_boringssl");
+  if (cfg.prebuiltBoringSSL) rustflags.push("--cfg=bun_external_boringssl");
   // `bun_core::build_options::ENABLE_ASAN = cfg!(bun_asan)` — must agree with
   // the C++ `ASAN_ENABLED` macro so Global::exit() picks the same libc exit
   // path (`exit` vs `quick_exit`) that c-bindings.cpp registered Bun__onExit on.

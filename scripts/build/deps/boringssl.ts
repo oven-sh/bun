@@ -49,11 +49,12 @@ export const boringssl: Dependency = {
   ],
 
   build: cfg => {
-    if (cfg.boringsslRoot) {
-      const { boringsslRoot: root, libPrefix, libSuffix } = cfg;
+    if (cfg.prebuiltBoringSSL) {
+      const { libPrefix, libSuffix } = cfg;
+      const root = depSourceDir(cfg, "boringssl");
       const libs = ["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `${libPrefix}${name}${libSuffix}`));
       for (const path of [join(root, "include", "openssl", "ssl.h"), ...libs]) {
-        assert(existsSync(path), `--boringssl-root: missing ${path}`);
+        assert(existsSync(path), `boringssl:prebuilt: missing ${path}`);
       }
       return { kind: "direct", sources: [], libs };
     }

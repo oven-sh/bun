@@ -102,8 +102,10 @@ describe("external BoringSSL", () => {
         winsysroot: "/fake/vs",
         freebsdSysroot: "/fake/freebsd",
       };
-      const cfg = linux({ ...target, boringsslRoot: root });
+      const cfg = linux({ ...target, localDeps: `boringssl:prebuilt=${root},tinycc=/src/tinycc` });
       expect(cfg.localDeps.boringssl).toBe(root);
+      expect(cfg.localDeps.tinycc).toBe(resolve("/src/tinycc"));
+      expect(cfg.localDeps["boringssl:prebuilt"]).toBeUndefined();
       const n = new Graph({ buildDir: cfg.buildDir });
       registerAllRules(n, cfg);
       const result = resolveDep(n, cfg, boringssl, new Map())!;
@@ -123,14 +125,16 @@ describe("external BoringSSL", () => {
   );
 
   test("rejects hardenedMalloc and competing sources", () => {
-    const boringsslRoot = "/fake/external";
-    expect(() => linux({ boringsslRoot, hardenedMalloc: true })).toThrow("hardenedMalloc");
-    expect(() => linux({ boringsslRoot, localDeps: "boringssl=/other" })).toThrow("conflicts");
+    const localDeps = "boringssl:prebuilt=/fake/external";
+    expect(() => linux({ localDeps, hardenedMalloc: true })).toThrow("hardenedMalloc");
+    expect(() => linux({ localDeps: localDeps + ",boringssl=/other" })).toThrow("conflicts");
+    expect(() => linux({ localDeps: "boringssl=/other," + localDeps })).toThrow("conflicts");
+    expect(linux({ localDeps: "boringssl=/other" }).prebuiltBoringSSL).toBe(false);
   });
 
   test("never falls back to the bundled library for a missing installation", () => {
     using dir = tempDir("boringssl-missing", {});
-    const cfg = linux({ boringsslRoot: String(dir) });
+    const cfg = linux({ localDeps: `boringssl:prebuilt=${dir}` });
     expect(() => boringssl.build(cfg)).toThrow(join("include", "openssl", "ssl.h"));
     mkdirSync(join(String(dir), "include", "openssl"), { recursive: true });
     writeFileSync(join(String(dir), "include", "openssl", "ssl.h"), "");

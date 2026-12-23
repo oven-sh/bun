@@ -286,7 +286,7 @@ export interface Config {
 
   // ─── Dependency modes ───
   webkit: WebKitMode;
-  boringsslRoot: string | undefined;
+  prebuiltBoringSSL: boolean;
   /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
@@ -504,7 +504,6 @@ export interface PartialConfig {
   ci?: boolean;
   buildkite?: boolean;
   webkit?: WebKitMode;
-  boringsslRoot?: string;
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
    * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
@@ -1202,11 +1201,12 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const vendorDir = resolve(cwd, "vendor");
 
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
-  const boringsslRoot = partial.boringsslRoot === undefined ? undefined : expandLocalPath(partial.boringsslRoot, cwd);
-  if (boringsslRoot !== undefined) {
-    assert(!hardenedMalloc, "--boringssl-root cannot verify hardenedMalloc hooks");
-    assert(localDeps.boringssl === undefined, "--boringssl-root conflicts with --local-deps=boringssl");
-    localDeps.boringssl = boringsslRoot; // Share the include path with every consumer, including lsquic.
+  const prebuiltBoringSSL = localDeps["boringssl:prebuilt"];
+  if (prebuiltBoringSSL !== undefined) {
+    assert(!hardenedMalloc, "boringssl:prebuilt cannot verify hardenedMalloc hooks");
+    assert(localDeps.boringssl === undefined, "boringssl:prebuilt conflicts with boringssl");
+    localDeps.boringssl = prebuiltBoringSSL;
+    delete localDeps["boringssl:prebuilt"];
   }
   const webkit = partial.webkit ?? (localDeps.WebKit !== undefined ? "local" : "prebuilt");
   if (webkit === "local") {
@@ -1568,7 +1568,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     ci,
     buildkite,
     webkit,
-    boringsslRoot,
+    prebuiltBoringSSL: prebuiltBoringSSL !== undefined,
     localDeps,
     packageManager,
     cwd,

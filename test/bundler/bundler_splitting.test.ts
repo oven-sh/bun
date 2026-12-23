@@ -5078,9 +5078,8 @@ describe("bundler", () => {
 
   // https://github.com/oven-sh/bun/issues/51593
   // While --min-chunk-size folds chunks it keeps them in an order of their imports, which is how it tells that a
-  // fold would close an import cycle. A fold can leave chunks on the wrong side of the chunk that took it. Those
-  // move to the right side and the rest of the order stays as it is, where every such fold used to order all of
-  // the chunks again.
+  // fold would close an import cycle. A fold can leave chunks on the wrong side of the chunk that took it. Only
+  // those move.
   describe("splitting/MinChunkSizeChunkOrder", () => {
     type Input = {
       files: Record<string, string>;
@@ -5161,7 +5160,7 @@ describe("bundler", () => {
     }
 
     // The order is reported by a debug log, which release builds do not have.
-    test.skipIf(!isDebug)("the chunks are ordered once per pass, not once per fold", async () => {
+    test.skipIf(!isDebug).concurrent("the chunks are ordered once per pass, not once per fold", async () => {
       const { outputs, order } = await build(manyRoutes(1000));
       expect({ outputs, order }).toEqual({
         outputs: { unfolded: 2501, folded: 2278 },
@@ -5169,9 +5168,9 @@ describe("bundler", () => {
       });
     });
 
-    // Ordering all of the chunks after a fold made the build with folding take 1.8 times the CPU time of the
-    // build without. It takes 0.9 times as much: it writes fewer chunks. A debug build is too slow for this
-    // many routes, and has the test above.
+    // The build with folding takes 0.9 times the CPU time of the build without: it writes fewer chunks. With all
+    // of the chunks ordered after each fold it takes 1.8 times. A debug build is too slow for this many routes,
+    // and has the test above. Not concurrent: it compares CPU time.
     test.skipIf(isDebug || isASAN)("folding does not slow down a build of many routes", async () => {
       const { outputs, cpu } = await build({ ...manyRoutes(4000), rounds: 3 });
       expect(outputs).toEqual({ unfolded: 10001, folded: 7101 });
@@ -5226,7 +5225,7 @@ describe("bundler", () => {
     // `shared` is the chunks with more than one module. A release build tells a wrong order only by a fold that
     // should not happen: the first case has one. The others are for a debug build, which asserts after every
     // move that the chunks are in an order of their imports, and `order` shows that the case still gets there.
-    test.each<{
+    test.concurrent.each<{
       name: string;
       modules: Module[];
       entrypoints?: string[];

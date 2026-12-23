@@ -310,6 +310,19 @@ struct Scratch {
 }
 
 impl Scratch {
+    fn new(group_count: usize) -> Scratch {
+        Scratch {
+            visited: vec![0; group_count],
+            epoch: 0,
+            stack: Vec::new(),
+            newly_loaded: Vec::new(),
+            moved: Vec::new(),
+            room: Vec::new(),
+            labels: Vec::new(),
+            trades: 0,
+        }
+    }
+
     fn next_epoch(&mut self) -> u64 {
         self.epoch += 1;
         self.epoch
@@ -484,12 +497,14 @@ fn move_after(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) -> bool
     true
 }
 
-/// `move_after` when `pivot` has too few free labels after it: `pivot`, what
-/// imports it from after the first of `scratch.moved`, and the moved groups
+/// `move_after` when `pivot` has too few free labels after it. The fold gave
+/// the first of `scratch.moved` importers that sort after it: `pivot`, and
+/// where a target moves, every other importer of the folded group there.
+/// They, what imports them from after that first group, and the moved groups
 /// share out the labels they hold, the importers first (Pearce and Kelly, "A
 /// Dynamic Topological Sort Algorithm for Directed Acyclic Graphs"). The work
-/// is bounded by those groups. `scratch.moved` is sorted. None of it imports
-/// `pivot`, so no importer of `pivot` is in it.
+/// is bounded by those groups. `scratch.moved` is sorted, and no moved group
+/// imports one of these importers: that would be a cycle.
 fn trade_labels(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) {
     scratch.trades += 1;
     let epoch = scratch.next_epoch();
@@ -503,21 +518,25 @@ fn trade_labels(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) {
     } = scratch;
     let after = groups[moved[0]].topo;
     stack.clear();
-    stack.push(pivot);
-    visited[pivot] = epoch;
+    let mut imported = moved[0];
     let mut next = 0;
-    while let Some(&g) = stack.get(next) {
-        next += 1;
-        for &importer in &groups[g].importers {
+    loop {
+        for &importer in &groups[imported].importers {
             let importer = resolve(groups, importer);
-            if importer != g
+            if importer != imported
                 && groups[importer].topo > after
                 && core::mem::replace(&mut visited[importer], epoch) != epoch
             {
                 stack.push(importer);
             }
         }
+        let Some(&g) = stack.get(next) else {
+            break;
+        };
+        next += 1;
+        imported = g;
     }
+    debug_assert!(visited[pivot] == epoch);
     stack.sort_by_number(|&g| groups[g].topo);
     labels.clear();
     labels.extend(
@@ -537,6 +556,54 @@ fn trade_labels(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) {
             debug_assert_topo_between_edges(groups, g);
         }
     }
+}
+
+/// `fold`, with `topo` kept an order of the import graph: the target takes
+/// over the candidate's edges, which is fine as it is where the target sat
+/// between the candidate's importers and dependencies already. Otherwise
+/// either the target moves after the last importer, or the dependencies
+/// before it move after it. Never both: an importer sorts before the
+/// candidate's dependencies. Returns how many groups moved, or `None` if
+/// `topo` is no order any more.
+fn fold_in_order(
+    groups: &mut [Group],
+    candidate: usize,
+    target: usize,
+    scratch: &mut Scratch,
+) -> Option<usize> {
+    let topo = groups[target].topo;
+    let other_live = |&g: &usize| {
+        let g = resolve(groups, g);
+        (g != target && g != candidate).then_some(g)
+    };
+    let last_importer = groups[candidate]
+        .importers
+        .iter()
+        .filter_map(other_live)
+        .filter(|&g| groups[g].topo > topo)
+        .max_by_key(|&g| groups[g].topo);
+    scratch.moved.clear();
+    scratch.moved.extend(
+        groups[candidate]
+            .deps
+            .iter()
+            .filter_map(other_live)
+            .filter(|&g| groups[g].topo < topo),
+    );
+    fold(groups, candidate, target);
+    let pivot = match last_importer {
+        None if scratch.moved.is_empty() => return Some(0),
+        None => target,
+        Some(importer) if scratch.moved.is_empty() => {
+            scratch.moved.push(target);
+            importer
+        }
+        Some(_) => {
+            debug_assert!(false, "an importer sorts before its imports' imports");
+            return None;
+        }
+    };
+    move_after(groups, pivot, scratch).then_some(scratch.moved.len())
 }
 
 fn debug_assert_topo_between_edges(groups: &[Group], g: usize) {
@@ -1481,16 +1548,7 @@ pub(crate) fn merge_small_chunks(
     // Groups loaded by each entry: a target must be loaded by every entry of
     // the candidate, so scanning the candidate's rarest entry's list suffices.
     let mut groups_by_entry: Vec<Vec<usize>> = vec![Vec::new(); entry_points_len];
-    let mut scratch = Scratch {
-        visited: vec![0; group_count],
-        epoch: 0,
-        stack: Vec::new(),
-        newly_loaded: Vec::new(),
-        moved: Vec::new(),
-        room: Vec::new(),
-        labels: Vec::new(),
-        trades: 0,
-    };
+    let mut scratch = Scratch::new(group_count);
     let mut indegree: Vec<u32> = Vec::new();
     let (mut numberings, mut repairs, mut repair_moves) = (0usize, 0usize, 0usize);
     let mut by_preference: Vec<(u32, core::cmp::Reverse<u64>, usize)> =
@@ -1726,56 +1784,23 @@ pub(crate) fn merge_small_chunks(
                 let candidate_bits = groups[candidate].bits.clone()?;
                 groups[target].bits.set_union(&candidate_bits);
             }
-            // Keep `topo` an order of the import graph: the target takes over
-            // the candidate's edges, which is fine as it is where the target
-            // sat between the candidate's importers and dependencies already.
-            // Otherwise either the target moves after the last importer, or
-            // the dependencies before it move after it. Never both: an
-            // importer sorts before the candidate's dependencies.
-            let topo = groups[target].topo;
-            let other_live = |&g: &usize| {
-                let g = resolve(groups, g);
-                (g != target && g != candidate).then_some(g)
-            };
-            let last_importer = groups[candidate]
-                .importers
-                .iter()
-                .filter_map(other_live)
-                .filter(|&g| groups[g].topo > topo)
-                .max_by_key(|&g| groups[g].topo);
-            scratch.moved.clear();
-            scratch.moved.extend(
-                groups[candidate]
-                    .deps
-                    .iter()
-                    .filter_map(other_live)
-                    .filter(|&g| groups[g].topo < topo),
-            );
-            fold(groups, candidate, target);
+            let moved = fold_in_order(groups, candidate, target, &mut scratch);
             groups[candidate].hoisted = true;
             folded_pure += 1;
             progressed = true;
-            let pivot = match last_importer {
-                None if scratch.moved.is_empty() => continue,
-                None => Some(target),
-                Some(importer) if scratch.moved.is_empty() => {
-                    scratch.moved.push(target);
-                    Some(importer)
+            match moved {
+                Some(0) => {}
+                Some(count) => {
+                    repairs += 1;
+                    repair_moves += count;
                 }
-                Some(_) => {
-                    debug_assert!(false, "an importer sorts before its imports' imports");
-                    None
+                None => {
+                    numberings += 1;
+                    if !number_topologically(groups, &mut indegree, &mut scratch) {
+                        progressed = false;
+                        break;
+                    }
                 }
-            };
-            if pivot.is_some_and(|pivot| move_after(groups, pivot, &mut scratch)) {
-                repairs += 1;
-                repair_moves += scratch.moved.len();
-                continue;
-            }
-            numberings += 1;
-            if !number_topologically(groups, &mut indegree, &mut scratch) {
-                progressed = false;
-                break;
             }
         }
         if !progressed {
@@ -1840,4 +1865,189 @@ fn rekey_files(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Group `i` has the label `labels[i]` and `free` free labels after it.
+    fn graph(labels: &[u64], imports: &[(usize, usize)], free: u64) -> (Vec<Group>, Scratch) {
+        let bits = AutoBitSet::init_empty(1).unwrap();
+        let mut groups: Vec<Group> = labels
+            .iter()
+            .map(|&topo| Group {
+                topo,
+                ..Group::new(Target::Browser, &bits, false, 0).unwrap()
+            })
+            .collect();
+        for &(importer, imported) in imports {
+            groups[importer].deps.push(imported);
+            groups[imported].importers.push(importer);
+        }
+        for group in &mut groups {
+            for list in [&mut group.deps, &mut group.importers] {
+                list.sort_numbers();
+                list.dedup();
+            }
+        }
+        let mut scratch = Scratch::new(groups.len());
+        scratch.room = vec![free; groups.len()];
+        (groups, scratch)
+    }
+
+    /// Every live group sorts before what it imports, and no other group
+    /// has its label or one of the free labels after it.
+    fn assert_in_order(groups: &[Group], scratch: &Scratch) {
+        let mut labels: Vec<(u64, u64)> = (0..groups.len())
+            .filter(|&g| groups[g].merged_into.is_none())
+            .map(|g| (groups[g].topo, scratch.room[g]))
+            .collect();
+        labels.sort_numbers();
+        for (&(label, free), &(next, _)) in labels.iter().zip(&labels[1..]) {
+            assert!(
+                label + free < next,
+                "{label} with {free} free labels after it, then {next}"
+            );
+        }
+        for (g, group) in groups.iter().enumerate() {
+            if group.merged_into.is_some() {
+                continue;
+            }
+            for &dep in &group.deps {
+                let dep = resolve(groups, dep);
+                assert!(
+                    dep == g || group.topo < groups[dep].topo,
+                    "{g} at {} imports {dep} at {}",
+                    group.topo,
+                    groups[dep].topo
+                );
+            }
+        }
+    }
+
+    /// With `candidate` folded into `target`, two groups import each other.
+    fn fold_closes_cycle(groups: &[Group], candidate: usize, target: usize) -> bool {
+        let merged = |g: usize| match resolve(groups, g) {
+            g if g == candidate => target,
+            g => g,
+        };
+        let mut imports = vec![Vec::new(); groups.len()];
+        let mut importers = vec![0; groups.len()];
+        for g in 0..groups.len() {
+            for &dep in &groups[g].deps {
+                let (importer, dep) = (merged(g), merged(dep));
+                if importer != dep && !imports[importer].contains(&dep) {
+                    imports[importer].push(dep);
+                    importers[dep] += 1;
+                }
+            }
+        }
+        let mut ready: Vec<usize> = (0..groups.len()).filter(|&g| importers[g] == 0).collect();
+        let mut ordered = 0;
+        while let Some(g) = ready.pop() {
+            ordered += 1;
+            for &dep in &imports[g] {
+                importers[dep] -= 1;
+                if importers[dep] == 0 {
+                    ready.push(dep);
+                }
+            }
+        }
+        ordered != groups.len()
+    }
+
+    #[test]
+    fn every_fold_leaves_an_order_that_finds_the_cycles() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        const GROUPS: usize = 10;
+        let (mut moves, mut trades) = (0, 0);
+        for _ in 0..4000 {
+            let mut labels: Vec<u64> = (1..=GROUPS as u64).map(|i| i * 1_000_000).collect();
+            for i in (1..GROUPS).rev() {
+                labels.swap(i, random(i + 1));
+            }
+            let mut imports = Vec::new();
+            for _ in 0..GROUPS + random(GROUPS) {
+                let (a, b) = (random(GROUPS), random(GROUPS));
+                if labels[a] < labels[b] {
+                    imports.push((a, b));
+                }
+            }
+            let (mut groups, mut scratch) = graph(&labels, &imports, 0);
+            for free in &mut scratch.room {
+                *free = [0, 1, 4, 600][random(4)];
+            }
+            for _ in 0..GROUPS {
+                let (candidate, target) = (random(GROUPS), random(GROUPS));
+                if candidate == target
+                    || groups[candidate].merged_into.is_some()
+                    || groups[target].merged_into.is_some()
+                {
+                    continue;
+                }
+                let closes_cycle = reaches(&groups, target, candidate, &mut scratch)
+                    || (0..groups[candidate].deps.len()).any(|i| {
+                        let d = resolve(&groups, groups[candidate].deps[i]);
+                        d != target && d != candidate && reaches(&groups, d, target, &mut scratch)
+                    });
+                // A target that imports the candidate is turned down as well.
+                let imports_candidate = groups[target]
+                    .deps
+                    .iter()
+                    .any(|&d| resolve(&groups, d) == candidate);
+                assert_eq!(
+                    closes_cycle,
+                    imports_candidate || fold_closes_cycle(&groups, candidate, target)
+                );
+                if closes_cycle {
+                    continue;
+                }
+                let moved = fold_in_order(&mut groups, candidate, target, &mut scratch);
+                moves += usize::from(moved.expect("no cycle") > 0);
+                assert_in_order(&groups, &scratch);
+            }
+            trades += scratch.trades;
+        }
+        assert!(
+            moves > 1000 && trades > 300,
+            "{moves} moves, {trades} trades"
+        );
+    }
+
+    const NO_FREE_LABELS: u64 = 0;
+    const FREE_LABELS: u64 = 9;
+
+    #[test]
+    fn target_moves_after_every_importer_of_the_folded_group() {
+        // 2 and 3 import the candidate 4, and neither imports the other.
+        for free in [FREE_LABELS, NO_FREE_LABELS] {
+            let (mut groups, mut scratch) =
+                graph(&[10, 30, 50, 100, 150], &[(0, 1), (2, 4), (3, 4)], free);
+            assert_eq!(fold_in_order(&mut groups, 4, 0, &mut scratch), Some(2));
+            assert_eq!(scratch.trades, usize::from(free == NO_FREE_LABELS));
+            assert_in_order(&groups, &scratch);
+        }
+    }
+
+    #[test]
+    fn imports_of_the_folded_group_move_after_the_target() {
+        // The candidate 4 imports 0 and 1, 0 imports 1, and 2 imports the target 3.
+        for free in [FREE_LABELS, NO_FREE_LABELS] {
+            let (mut groups, mut scratch) = graph(
+                &[10, 30, 50, 100, 5],
+                &[(4, 1), (4, 0), (0, 1), (2, 3)],
+                free,
+            );
+            assert_eq!(fold_in_order(&mut groups, 4, 3, &mut scratch), Some(2));
+            assert_eq!(scratch.trades, usize::from(free == NO_FREE_LABELS));
+            assert_in_order(&groups, &scratch);
+        }
+    }
 }

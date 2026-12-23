@@ -661,7 +661,10 @@ function squeezeEntries(map) {
 }
 const weakenSymbol = key => {};
 __native(weakenSymbol, key => void (typeof key === "symbol" && $c_symbol_weaken(key)));
+const weakenHandle = key => {};
+__native(weakenHandle, key => void ($is(key, "host") && $c_host_note_key(idOf(key) | 0)));
 function weakKey(key, what) {
+  weakenHandle(key);
   if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return (weakenSymbol(key), key);
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }

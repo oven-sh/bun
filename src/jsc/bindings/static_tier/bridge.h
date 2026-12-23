@@ -64,6 +64,9 @@ struct Bridge {
   JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
   WTF::Vector<std::unique_ptr<Watches>> watches;
   WTF::BitVector watched_ids;
+  // Of the handles that are weak keys in the program. Only a search for cycles frees those.
+  WTF::BitVector key_ids;
+  u64 keys { 0 };
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -1612,7 +1615,8 @@ BINDING(pinBuffer) {
   return ARGUMENT(1).isTrue() ? buffer->pin() : buffer->unpin(), JSC::jsUndefined();
 }
 BINDING(weight) { return JSC::jsNumber(BRIDGE.weight); }
-BINDING(wrapperCount) { return JSC::jsNumber(BRIDGE.wrappers.size()); }
+// With the weak keys.
+BINDING(wrapperCount) { return JSC::jsNumber(BRIDGE.wrappers.size() + BRIDGE.keys); }
 // Of both heaps.
 BINDING(sizeOfBoth) { return JSC::jsNumber(realm->vm().heap.sizeAfterLastFullCollection() + pages_in_use() * PAGE); }
 // The next collection may take the wrapper of this id although it is anchored. Returns whether it is.
@@ -1737,7 +1741,13 @@ static B host_release(u64 id, B is_unused) {
   if (o && (!is_unused || BRIDGE.start)) return false;
   if (o) BRIDGE.hosts.clear(id), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
   BRIDGE.lasting_bytes = std::min(BRIDGE.lasting_bytes, BRIDGE.held_bytes -= BRIDGE.sizes[id]);
-  return BRIDGE.crumbs -= is_crumb(id), BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
+  BRIDGE.crumbs -= is_crumb(id), BRIDGE.keys -= BRIDGE.key_ids.clear(id);
+  return BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
+}
+static void host_note_key(u64 id) {
+  if (BRIDGE.key_ids.size() <= id) BRIDGE.key_ids.ensureSize(2 * id);
+  BRIDGE.keys += !BRIDGE.key_ids.quickSet(id);
+  if (is_crumb(id)) BRIDGE.weight -= host_weight(id), BRIDGE.accesses[id] = 0, BRIDGE.crumbs--, BRIDGE.weight += host_weight(id);
 }
 // To look for cycles takes far more memory than the handles do. If that is short, it leaves out those whose objects lead to no others.
 static B host_is_traced(u64 id, u64 count) {
@@ -1745,8 +1755,8 @@ static B host_is_traced(u64 id, u64 count) {
   NO_ROOT B is_short;
   if (std::exchange(asked_in, BRIDGE.turns) != BRIDGE.turns) is_short = count > 1 << 16 && is_much(64 * count);
   if (BRIDGE.hosts[id].is_parked()) return false;
-  JSObject* o = is_short || is_crumb(id) ? BRIDGE.hosts[id].get() : nullptr;
-  if (!o || o->structure()->outOfLineSize()) return true;
+  JSObject* o = is_short || (is_crumb(id) && !BRIDGE.runs_code) ? BRIDGE.hosts[id].get() : nullptr;
+  if (!o || BRIDGE.key_ids.get(id) || o->structure()->outOfLineSize()) return true;
   if (JSC::isTypedArrayType(o->type())) return false;
   if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure()) || o->getArrayLength() > 16) return true;
   for (u32 n = 0; n < o->getArrayLength(); n++) if (!o->canGetIndexQuickly(n) || o->getIndexQuickly(n).isObject()) return true;

@@ -59,7 +59,7 @@ const builtinAt = position => BUILTINS[position];
 /** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
 const isPinned = handle => !!(handle.$$isPinned || handle.$$waiter || handle.$$followers?.length);
 function preparePrivate(o, isPresent, isBrand) {
-  if ($is(o, "host")) o.$$isPinned = true;
+  if ($is(o, "host")) ((o.$$isPinned = true), weakenHandle(o));
   if (isPresent)
     throwAbout(
       (isBrand

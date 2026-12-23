@@ -1287,7 +1287,7 @@ A global variable of the program is told to the engine at each store. One that i
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
 A handle is released when only the table still has it.
 For cycles through both heaps, the forced collection first asks which static objects only the tables hold (`trace_listed`), and copies the edges among them into the engine's heap. Its collector then decides for both.
-A closed program that has shown no such cycles only asks once its heaps have doubled and it has more wrappers (`doesWithoutTrace`).
+A closed program that has shown no such cycles only asks once its heaps have doubled and it has more wrappers, or more handles as weak keys (`doesWithoutTrace`).
 Those objects may be most of the program's state, so the graph is first reduced to the paths among what is in the tables (`LooseGraph`): a cycle becomes one node, and so does all that only one node leads to, and dead ends are left out.
 While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
 A busy server gets several such pauses a second, so they are kept short: the program goes on a little between the young collection, the full one, and the engine's sweep.

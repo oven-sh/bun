@@ -69,6 +69,15 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
     });
 
     test.skipIf(isASAN)(
+      "weak entries go with their keys",
+      async () => {
+        await build("keys");
+        for (const kept of ["0", "70000"]) expect(await peakOf(["./keys", kept])).toBeLessThan(350);
+      },
+      300_000,
+    );
+
+    test.skipIf(isASAN)(
       "very many arrays do not crowd the index of handles",
       async () => {
         await build("index");

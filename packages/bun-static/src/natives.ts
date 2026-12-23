@@ -291,6 +291,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_expect_returns: native("", VOID),
   host_take_more: native("i", VOID),
   host_read_result: native("i", T.make(T.BOOL)),
+  host_note_key: native("i", VOID),
   host_watch: native("i", T.make(T.BOOL)),
   host_takes_copy: native("ii", T.make(T.BOOL)),
   host_is_stream_step: native("ii", T.make(T.BOOL)),

@@ -53,7 +53,7 @@ static PausedWait& pausedWait()
 static bool waitingForConnection = false;
 static bool bunControllerInstalled = false;
 // Tracks whether connectFrontend has ever been called on the Bun-installed
-// inspector controller; once true, the exit path must leak that controller
+// inspector controller; once true, the exit path must clean up that controller
 // (see Bun__InspectorConnection__disconnectAllOnExit) even if every
 // connection has since disconnected and been removed from inspectorConnections.
 static bool bunControllerHasEverConnected = false;
@@ -646,10 +646,8 @@ extern "C" void Bun__ensureDebugger(JSC::JSGlobalObject* globalObject, bool paus
     // they are always non-null here; Bun must replace them with its own
     // (BunInjectedScriptHost, and BunJSGlobalObjectDebuggable's
     // unpauseForResolvedAutomaticInspection hook that resolves
-    // wait-for-debugger). Once installed, never recreate: destroying a
-    // controller that ever had a frontend attached — even a since-disconnected
-    // one — trips the CheckedPtr ordering bug (see the exit-path comment
-    // below).
+    // wait-for-debugger). Once installed, never recreate: Bun's agents are
+    // registered only once, on the first connection.
     if (!bunControllerInstalled) {
         bunControllerInstalled = true;
         globalObject->m_inspectorController = makeUnique<Inspector::JSGlobalObjectInspectorController>(*globalObject, Bun::BunInjectedScriptHost::create());
@@ -1108,10 +1106,9 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__disconnectAllOnExit(Zig::
         }
     }
 
-    // A controller that never had a frontend connect has no agents and is safe
-    // to destroy normally. One that did needs the leak workaround below even
-    // if every connection has already disconnected (e.g. inspector.close()
-    // before exit) — its destructor still trips the CheckedPtr ordering bug.
+    // A controller that ever had a frontend has a debugger and JS values to let go of
+    // while the heap is alive, even if every connection has already disconnected
+    // (e.g. inspector.close() before exit).
     if (!bunControllerHasEverConnected)
         return;
 
@@ -1119,13 +1116,6 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__disconnectAllOnExit(Zig::
         globalObject->inspectorDebuggable().disconnect(*connection);
 
     globalObject->m_inspectorController->globalObjectDestroyed();
-
-    // WebKit header bug: `m_inspectorAgent` (CheckedPtr) is declared before
-    // `m_agents`, so `~JSGlobalObjectInspectorController` destroys the agent
-    // while a CheckedPtr still counts it -> `crashDueToCheckedPtrToDeadObject()`.
-    // Leak the connected controller and hand the global a fresh, never-connected one.
-    [[maybe_unused]] auto* leakedController = globalObject->m_inspectorController.release();
-    globalObject->m_inspectorController = makeUnique<Inspector::JSGlobalObjectInspectorController>(*globalObject, Bun::BunInjectedScriptHost::create());
     JSC_END_REMOVABLE_ENTRY_POINT
 }
 }

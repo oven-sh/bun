@@ -661,6 +661,7 @@ pub(crate) fn run_tasks(
                         err,
                         task.url(),
                     ) else {
+                        return_network_task(manager, network_task);
                         continue;
                     };
 
@@ -686,6 +687,7 @@ pub(crate) fn run_tasks(
 
                     let _ = manager.task_queue.remove(&task.task_id);
 
+                    return_network_task(manager, network_task);
                     continue;
                 };
 
@@ -707,6 +709,7 @@ pub(crate) fn run_tasks(
                         },
                         task.url(),
                     ) else {
+                        return_network_task(manager, network_task);
                         continue;
                     };
 
@@ -746,6 +749,7 @@ pub(crate) fn run_tasks(
 
                     let _ = manager.task_queue.remove(&task.task_id);
 
+                    return_network_task(manager, network_task);
                     continue;
                 }
 

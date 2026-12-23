@@ -6,6 +6,8 @@ import { access, writeFile } from "fs/promises";
 import {
   bunExe,
   bunEnv as env,
+  isASAN,
+  isLinux,
   readdirSorted,
   tempDir,
   tls,
@@ -2461,4 +2463,35 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
     });
     expect([await p.locked(), await p.installed()]).toEqual([[], undefined]);
   });
+});
+
+it.skipIf(!isASAN || !isLinux).each([
+  ["an error status", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+  ["no response", ""],
+])("frees the task of a tarball download that gets %s", async (_, response) => {
+  using server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data: socket => void socket.end(response) },
+  });
+  // The pool holds 128 tasks. LeakSanitizer only sees the rest, which are on the heap.
+  const dependencies = Object.fromEntries(
+    Array.from({ length: 160 }, (_, i) => [`dep-${i}`, `http://127.0.0.1:${server.port}/dep-${i}.tgz`]),
+  );
+  using dir = tempDir("failed-tarball-leak", { "package.json": JSON.stringify({ dependencies }) });
+  await using proc = spawn({
+    cmd: [bunExe(), "install"],
+    cwd: String(dir),
+    env: {
+      ...env,
+      BUN_CONFIG_HTTP_RETRY_COUNT: "0",
+      BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache"),
+      ASAN_OPTIONS: `${env.ASAN_OPTIONS}:detect_leaks=1:abort_on_error=1`,
+    },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toEndWith("failed to resolve\n");
+  expect(exitCode).toBe(1);
 });

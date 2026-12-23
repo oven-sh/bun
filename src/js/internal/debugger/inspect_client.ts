@@ -297,10 +297,10 @@ class Client extends EventEmitter {
     });
   }
 
-  async connect(port, host) {
+  async connect(port, host, urlPath?) {
     this._port = port;
     this._host = host;
-    const urlPath = await this._discoverWebsocketPath();
+    urlPath ??= await this._discoverWebsocketPath();
     return this._connectWebsocket(urlPath);
   }
 

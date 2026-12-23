@@ -116,7 +116,13 @@ What each button does:
 
 ### Chrome DevTools Protocol
 
-The `Debugger listening on` URL speaks the protocol of `node --inspect`. Clients find it at `/json/list` when the inspector listens on a loopback address. `--inspect-publish-uid=stderr` turns that list off. Bun translates the protocol for JavaScriptCore, so [some commands are missing](/runtime/nodejs-compat#node-inspector).
+The `Debugger listening on` URL speaks the protocol of `node --inspect`. Bun translates the protocol for JavaScriptCore, so [some commands are missing](/runtime/nodejs-compat#node-inspector).
+
+Clients such as `chrome://inspect` and `bun inspect <host>:<port>` look that URL up at `/json/list`. Anyone who can read the list can attach.
+
+- `bun --inspect` serves the list only with `--inspect-publish-uid=stderr,http`. When Bun runs as `node`, it serves the list to the local machine without that flag.
+- A server started by `inspector.open()` or `SIGUSR1` serves the list by default.
+- `--inspect-publish-uid=stderr` turns the list off.
 
 `bun inspect <file>` starts the command-line debugger of `node inspect`.
 

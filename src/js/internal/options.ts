@@ -86,6 +86,13 @@ function getOptionsAsFlags(): string[] {
         $arrayPush(flags, `${name}=${value}`);
         break;
       case types.kString:
+        // Passing this one is an opt-in, even with its default value: see #publishesUid in internal/debugger.
+        if (
+          name === "--inspect-publish-uid" &&
+          value === "stderr,http" &&
+          !getOptionArgs().some(arg => arg.startsWith(name))
+        )
+          break;
         if (value) $arrayPush(flags, `${name}=${value}`);
         break;
       case types.kStringList:

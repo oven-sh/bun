@@ -73,6 +73,7 @@ import {
   isCI,
   isGithubAction,
   markBuildkiteStepReported,
+  parseCrashedWorker,
   parseJunitFileSuites,
   printEnvironment,
   reportAnnotationToBuildkite,
@@ -546,7 +547,7 @@ const needsNodeRunner = new Set([
   "parallel/test-runner-tags-events.mjs",
 ]);
 
-/** Files of test/js/node/test that check Node's command line or its output. They run through a link named `node`. */
+/** Files of test/js/node/test that check Node's command line or its output, or need `--inspect` to serve /json/list. They run through a link named `node`. */
 const runsAsNode = new Set([
   "abort/test-abort-backtrace.js",
   "abort/test-abort-fatal-error.js",
@@ -730,6 +731,7 @@ const runsAsNode = new Set([
   "parallel/test-cli-syntax-eval.js",
   "parallel/test-cli-syntax-piped-bad.js",
   "parallel/test-cli-syntax-piped-good.js",
+  "parallel/test-common-wpt-inspect.js",
   "parallel/test-common.js",
   "parallel/test-compile-cache-typescript-strip-sourcemaps.js",
   "parallel/test-config-file.js",
@@ -739,6 +741,7 @@ const runsAsNode = new Set([
   "parallel/test-console-no-swallow-stack-overflow.js",
   "parallel/test-console-stdio-setters.js",
   "parallel/test-console.js",
+  "parallel/test-debugger-address.mjs",
   "parallel/test-debugger-list.js",
   "parallel/test-debugger-probe-launch.js",
   "parallel/test-debugger-probe-script-throws.js",
@@ -762,9 +765,28 @@ const runsAsNode = new Set([
   "parallel/test-global.js",
   "parallel/test-inspect-async-hook-setup-at-inspect.js",
   "parallel/test-inspector-async-hook-setup-at-inspect-brk.js",
+  "parallel/test-inspector-async-stack-traces-promise-then.js",
   "parallel/test-inspector-async-stack-traces-set-interval.js",
+  "parallel/test-inspector-break-e.js",
+  "parallel/test-inspector-break-when-eval.js",
+  "parallel/test-inspector-close-terminate-connections.js",
+  "parallel/test-inspector-console.js",
+  "parallel/test-inspector-debug-async-hook.js",
+  "parallel/test-inspector-debug-brk-flag.js",
+  "parallel/test-inspector-debug-end.js",
+  "parallel/test-inspector-dom-storage-malformed.js",
+  "parallel/test-inspector-esm.js",
+  "parallel/test-inspector-exception.js",
   "parallel/test-inspector-ip-detection.js",
+  "parallel/test-inspector-multisession-ws.js",
   "parallel/test-inspector-network-fetch.js",
+  "parallel/test-inspector-not-blocked-on-idle.js",
+  "parallel/test-inspector-reported-host.js",
+  "parallel/test-inspector-stop-profile-after-done.js",
+  "parallel/test-inspector-stress-http.js",
+  "parallel/test-inspector-strip-types.js",
+  "parallel/test-inspector-wait.mjs",
+  "parallel/test-inspector-waiting-for-disconnect.js",
   "parallel/test-inspector.js",
   "parallel/test-internal-modules.js",
   "parallel/test-module-builtin-experimental.js",
@@ -790,6 +812,7 @@ const runsAsNode = new Set([
   "parallel/test-runner-cli.js",
   "parallel/test-runner-coverage.js",
   "parallel/test-runner-enqueue-file-syntax-error.js",
+  "parallel/test-runner-inspect.mjs",
   "parallel/test-runner-mocking.js",
   "parallel/test-runner-no-isolation-different-cwd.mjs",
   "parallel/test-runner-no-isolation-load-error.js",
@@ -832,6 +855,7 @@ const runsAsNode = new Set([
   "sequential/test-cli-syntax-good.js",
   "sequential/test-cli-syntax-require.js",
   "sequential/test-debugger-pid.js",
+  "sequential/test-inspector-network-resource.js",
   "sequential/test-inspector-port-cluster.js",
   "sequential/test-module-loading.js",
   "sequential/test-process-warnings.js",
@@ -2011,7 +2035,15 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             .replaceAll("\\", "/"),
         );
 
-      const { ok, stdout, crashes } = await startGroup(`${range} ${label}`, () =>
+      // The report of a file that passed waits for whoever asks next.
+      if (remapPort) {
+        const left = await fetch(`http://localhost:${remapPort}/traces`)
+          .then(it => it.text())
+          .catch(String);
+        if (left !== "[]") console.log("crashes reported before the batch:", left);
+      }
+
+      const { ok, error, stdout, crashes, hasCrashed } = await startGroup(`${range} ${label}`, () =>
         spawnBun(execPath, {
           args: [
             "test",
@@ -2083,8 +2115,32 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         }
         evidence = failed.size + incomplete.size > 0;
       }
-      const rerun = !ok && !evidence ? [...bucketFiles] : [...failed, ...incomplete];
-      const rerunSet = new Set(rerun);
+      const rerunSet = new Set(!ok && !evidence ? bucketFiles : [...failed, ...incomplete]);
+      // A crash fails a file that runs by itself, whatever its tests say and with no further try.
+      const crashedWorker = ok ? undefined : parseCrashedWorker(stdout);
+      const crashedFile = crashedWorker?.file && norm(crashedWorker.file);
+      const rerun = [...rerunSet].filter(t => t !== crashedFile);
+      if (hasCrashed || crashedWorker) {
+        const title = join("test", crashedFile || "parallel-allowlist.json").replaceAll("\\", "/");
+        const failure: TestResult = {
+          testPath: title,
+          ok: false,
+          status: "fail",
+          error: `${crashedWorker?.status ?? error} in the parallel batch`,
+          tests: [],
+          errors: [],
+          stdout: crashes ?? "",
+          stdoutPreview: crashes ?? "",
+        };
+        if (crashedFile) i++;
+        console.log(`${getAnsi("red")}${title} - ${failure.error}${getAnsi("reset")}`);
+        failedResults.push(failure);
+        failedResultsTitles.push(title);
+        if (isBuildkite) {
+          const content = formatTestToMarkdown(failure, false, 0);
+          reportAnnotationToBuildkite({ context: title, label: title, content, style: "error", priority: 3 });
+        }
+      }
 
       for (const t of bucketFiles) {
         if (rerunSet.has(t)) continue;
@@ -2118,8 +2174,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         );
       }
       if (rerun.length) {
+        const failedCount = rerun.filter(t => failed.has(t)).length;
         console.log(
-          `${getAnsi("yellow")}parallel bucket: retrying ${failed.size} failed and ${rerun.length - failed.size} unfinished file(s) one at a time${getAnsi("reset")}`,
+          `${getAnsi("yellow")}parallel bucket: retrying ${failedCount} failed and ${rerun.length - failedCount} unfinished file(s) one at a time${getAnsi("reset")}`,
         );
         for (const testPath of rerun) {
           const result = await runOneTest(testPath, false);
@@ -2940,7 +2997,7 @@ function linkAtLongPath(execPath: string): string {
 
 type SpawnBunOptions = Omit<SpawnOptions, "command"> & { disableCoreFiles?: boolean };
 
-type SpawnBunResult = SpawnResult & { crashes?: string };
+type SpawnBunResult = SpawnResult & { crashes?: string; hasCrashed?: boolean };
 
 /** One entry of the response of the ci-remap server to `/traces`. */
 interface RemappedTrace {
@@ -3082,6 +3139,7 @@ async function spawnBun(
 
       if (newCores.length > 0) {
         result.ok = false;
+        result.hasCrashed = true;
         if (!isAlwaysFailure(result.error)) result.error = "core dumped";
       }
 
@@ -3104,6 +3162,7 @@ async function spawnBun(
           for (const line of out.split("\n")) {
             // filter GDB output since it is pretty verbose
             if (
+              line.startsWith("Core was generated by") ||
               line.startsWith("Program terminated") ||
               line.startsWith("#") || // gdb backtrace lines start with #0, #1, etc.
               line.startsWith("[Current thread is")
@@ -3131,6 +3190,7 @@ async function spawnBun(
         const traces = (await response.json()) as RemappedTrace[];
         if (traces.length > 0) {
           result.ok = false;
+          result.hasCrashed = true;
           if (!isAlwaysFailure(result.error)) result.error = "crash reported";
 
           crashes += `${traces.length} crashes reported during this test\n`;

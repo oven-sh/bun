@@ -583,6 +583,14 @@ pub(crate) mod internal_bindings {
         timer_all().last_id.replace(id)
     }
 
+    pub(crate) fn set_cron_clock(ms: Option<f64>) -> f64 {
+        match ms.filter(|ms| ms.is_finite()) {
+            Some(ms) => bun_core::mock_time::set_wall_ms(ms),
+            None => bun_core::mock_time::clear_wall(),
+        }
+        bun_core::time::milli_timestamp_allow_mocked_time()
+    }
+
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.
     pub(crate) fn set_next_timer_id<'a>(
         heap: &JsHeap<'a>,

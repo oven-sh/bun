@@ -210,6 +210,48 @@ console.log(
 );
 `;
 
+test.concurrent.each([
+  ["bun", [], 404],
+  ["bun", ["--inspect-publish-uid=stderr,http"], 200],
+  ["bun", ["--inspect-publish-uid=stderr"], 404],
+  ["node", [], 200],
+  ["node", ["--inspect-publish-uid=stderr"], 400],
+])("%s --inspect %j answers /json/list with %d", async (argv0, flags, status) => {
+  const script = `(async () => {
+    const { host } = new URL(require("inspector").url());
+    for (const path of ["/json", "/json/list"]) console.log((await fetch("http://" + host + path)).status);
+    process.exit();
+  })()`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--inspect=127.0.0.1:0", ...flags, "-e", script],
+    argv0,
+    env: bunEnv,
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe(`${status}\n${status}\n`);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  [[], 404],
+  [["--inspect-publish-uid=stderr,http"], 200],
+])("a file of --test --inspect %j answers /json/list with %d", async (flags, status) => {
+  using dir = tempDir("inspector-test-runner-list", {
+    "a.test.mjs": `import inspector from "node:inspector";
+      console.log("status", (await fetch("http://" + new URL(inspector.url()).host + "/json/list")).status);`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--test", "--inspect=127.0.0.1:0", ...flags, "a.test.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toContain(`status ${status}`);
+  expect(exitCode).toBe(0);
+});
+
 test("inspector.open() keeps /json/list from what a page embeds", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -1751,7 +1793,7 @@ test.skipIf(isWindows).concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\nchild SIGUSR1\n", stderr: "", exitCode: 0 });
 });
 
-test.skipIf(isWindows)("the signal starts a server that lists its target like the one of --inspect", async () => {
+test.skipIf(isWindows)("the signal starts a server that lists its target like inspector.open()", async () => {
   const script = `
     process.on("internalMessage", async () => {
       const list = "http://" + new URL(require("inspector").url()).host + "/json/list";

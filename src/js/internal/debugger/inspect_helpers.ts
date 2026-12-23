@@ -29,7 +29,7 @@ const {
 
 const kInvalidCommandLineArgument = 9;
 
-const debugRegex = /Debugger listening on ws:\/\/\[?(.+?)\]?:(\d+)\//;
+const debugRegex = /Debugger listening on ws:\/\/\[?(.+?)\]?:(\d+)(\/\S*)\s/;
 
 async function portIsFree(host, port, timeout = 3000) {
   if (port === 0) return; // Binding to a random port.
@@ -341,7 +341,7 @@ async function launchChildProcess(
         child.stderr.removeListener("data", onStderr);
         child.removeListener("exit", onExit);
         child.removeListener("error", onError);
-        resolve([child, Number(debug[2]), debug[1]]);
+        resolve([child, Number(debug[2]), debug[1], debug[3]]);
       }
     }
 

@@ -932,6 +932,25 @@ rules = { "import/no-unassigned-import" = ["error", { allow = ["src/client/*.css
     },
   );
 
+  // With no eslint-import-resolver-typescript to agree with, the "typescript" resolver is TypeScript's own resolution.
+  // The package itself resolves none of these three: it reads no `moduleSuffixes` and no `typesVersions`, and it
+  // doesn't look for `only.jsx`.
+  test("without a config file, imports resolve the way TypeScript resolves them", async () => {
+    const files = {
+      "bunfig.toml": `[lint.rules]\n"import/no-unresolved" = "error"\n`,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { moduleSuffixes: [".ios", ""] } }),
+      "node_modules/versions/package.json": JSON.stringify({ typesVersions: { "*": { "*": ["types/*"] } } }),
+      "node_modules/versions/types/sub.d.ts": "export {};\n",
+      "button.ios.ts": "export {};\n",
+      "only.jsx": "export {};\n",
+      "app.ts": 'import "./button";\nimport "versions/sub";\nimport "./only.js";\nimport "./missing";\n',
+    };
+    expect(await lintIn(".", files, ["app.ts"])).toMatchObject({
+      found: ["app.ts:4 import/no-unresolved"],
+      exitCode: 1,
+    });
+  });
+
   test("without a config file, each file uses its nearest tsconfig.json by default", async () => {
     const paths = (alias: string) => `{ "compilerOptions": { "paths": { "${alias}/*": ["./src/*"] } } }`;
     const code = `import a from "@root/y";\nimport b from "@app/y";\nimport c from "@lib/y";\nexport default [a, b, c];\n`;

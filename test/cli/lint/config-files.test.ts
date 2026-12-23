@@ -1,5 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { autoInstallTempDir, bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  autoInstallTempDir,
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isMacOS,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+} from "harness";
 import {
   chmodSync,
   existsSync,
@@ -18,6 +28,12 @@ import { cases as rowsOfESLint8 } from "./oracle/driver/eslintrc-cli-cases.mjs";
 import differencesFromESLint8 from "./oracle/driver/eslintrc-cli.differences.json";
 import expectedFromESLint8 from "./oracle/driver/eslintrc-cli.expected.json";
 import { argumentsOf, difference, environment, outcome, write } from "./oracle/driver/eslintrc-cli.mjs";
+import { projects as projectsOfTypeScriptResolver } from "./oracle/driver/typescript-resolver-cases.mjs";
+import expectedFromTypeScriptResolver from "./oracle/driver/typescript-resolver.expected.json";
+import {
+  answersOf as answersOfTypeScriptResolver,
+  write as writeForTypeScriptResolver,
+} from "./oracle/driver/typescript-resolver.mjs";
 
 afterAll(endChildren);
 
@@ -1099,6 +1115,79 @@ test.concurrent(
     );
   },
 );
+
+// https://github.com/oven-sh/bun/issues/51429, with what ESLint 9.39.4 reports there. TypeScript itself prefers the
+// types of the copy further up to the JavaScript of the nearer one.
+test.concurrent("import/resolver: typescript follows a re-export to the nearest copy of a package", async () => {
+  const manifest = (fields: object) => JSON.stringify(fields);
+  const { problems, exitCode } = await lint(
+    {
+      "eslint.config.mjs": `export default [{
+        files: ["**/*.js"],
+        plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+        settings: {
+          "import/extensions": [".js", ".ts"],
+          "import/parsers": { "@typescript-eslint/parser": [".ts"] },
+          "import/resolver": { typescript: true },
+        },
+        rules: { "import/named": "error" },
+      }];`,
+      "node_modules/dom-lib/package.json": manifest({ name: "dom-lib", main: "index.js" }),
+      "node_modules/dom-lib/index.js": 'export { useOld } from "core-lib";\n',
+      "node_modules/dom-lib/node_modules/core-lib/package.json": manifest({ name: "core-lib", main: "index.js" }),
+      "node_modules/dom-lib/node_modules/core-lib/index.js": "export function useOld() {}\n",
+      "node_modules/core-lib/package.json": manifest({ name: "core-lib", main: "index.js", types: "index.d.ts" }),
+      "node_modules/core-lib/index.js": "export function useNew() {}\n",
+      "node_modules/core-lib/index.d.ts": "export declare function useNew(): void;\n",
+      "app.js": 'import { useOld, useNope } from "dom-lib"; console.log(useOld, useNope);\n',
+    },
+    ["app.js"],
+  );
+  expect(problems).toEqual(["app.js:1:18 import/named"]);
+  expect(exitCode).toBe(1);
+});
+
+// Not recorded: unrs-resolver 1.13.0 only replaces the links in a path (`canonicalize_with_visited`), and
+// eslint-plugin-import 2.32.0 compares resolved paths as they are spelled. So `./Foo` and `./foo` are two modules.
+test.skipIf(!isMacOS && !isWindows)(
+  "import/resolver: typescript keeps the case of a specifier on a disk that ignores case",
+  async () => {
+    const { problems } = await lint(
+      {
+        "eslint.config.mjs": `export default [{
+          plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+          settings: { "import/resolver": { typescript: true } },
+          rules: { "import/no-duplicates": "error", "import/no-self-import": "error" },
+        }];`,
+        "src/foo.js": "import { a as self } from './Foo';\nexport const a = 1;\nexport const s = self;\n",
+        "src/main.js":
+          "import { a } from './Foo';\nimport { a as b } from './foo';\nimport { s } from './Foo';\nexport const m = [a, b, s];\n",
+      },
+      ["src"],
+    );
+    expect(problems).toEqual(["src/main.js:1:19 import/no-duplicates", "src/main.js:3:19 import/no-duplicates"]);
+  },
+);
+
+// What each specifier resolves to, recorded from eslint-import-resolver-typescript by oracle/driver/typescript-resolver.mjs.
+// It asks unrs-resolver, which resolves neither like TypeScript nor like Node.js.
+describe.concurrent("import/resolver: typescript resolves like eslint-import-resolver-typescript", () => {
+  const recorded = expectedFromTypeScriptResolver.projects as Record<string, Record<string, Record<string, string>>>;
+  test.each(projectsOfTypeScriptResolver.filter(it => !(it.posix && isWindows)).map(it => [it.name, it] as const))(
+    "%s",
+    async (name, project) => {
+      const expected = recorded[name];
+      let root = "";
+      const { raw } = await lint({}, Object.keys(project.rows), {
+        before(dir) {
+          root = dir;
+          writeForTypeScriptResolver(project, dir, expected);
+        },
+      });
+      expect(answersOfTypeScriptResolver(project, JSON.parse(raw).results, root)).toEqual(expected);
+    },
+  );
+});
 
 test.concurrent("import/ignore with a RegExp object instead of a string: the package's rule runs", async () => {
   const theirs = `{ create: context => ({ Program(node) { context.report({ node, message: "theirs" }); } }) }`;

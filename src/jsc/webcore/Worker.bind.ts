@@ -30,6 +30,9 @@ const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis
 const js = { capability: "js", throws: true } as const;
 const request = { returns: b.any, ...js } as const;
 
+/** What `startCpuProfileInternal()` resolves with, unless there are too many. Without it, the profile ends with the worker's turn. */
+export const WorkerCpuProfile = b.class({ rustPath: "crate::webcore::WorkerCpuProfile" });
+
 export const Worker = b.class({
   rustPath: "crate::webcore::WorkerRef",
   rustTarget: "crate::webcore::Worker",
@@ -56,8 +59,12 @@ export const Worker = b.class({
     unref: { rustName: "do_unref" },
     getHeapSnapshot: { args: { options: b.any }, length: 0, ...request },
     getHeapStatistics: request,
-    startCpuProfileInternal: { enumerable: false, ...request },
-    stopCpuProfileInternal: { enumerable: false, ...request },
+    startCpuProfileInternal: {
+      args: { intervalMicroseconds: b.u32.default(0), sampleLimit: b.u32.default(0xffffffff) },
+      enumerable: false,
+      ...request,
+    },
+    stopCpuProfileInternal: { args: { profile: WorkerCpuProfile.otherAsNull }, enumerable: false, ...request },
     cpuUsageInternal: { enumerable: false, ...request },
   },
   calledFromCpp: {

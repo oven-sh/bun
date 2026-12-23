@@ -955,6 +955,7 @@ impl WebWorker {
                 stopped_by_entry = true;
                 break;
             }
+            self.mailbox.discard_dropped_cpu_profiles(vm.jsc_vm());
             vm.auto_tick_active();
             if self.has_requested_terminate() {
                 break;

@@ -1,9 +1,8 @@
-use core::ffi::c_int;
-
 use crate::VM;
 use bun_core::String as BunString;
 use bun_paths::{NameTooLong, Path};
 use bun_sys::{self, Errno, Fd};
+use core::num::NonZeroU64;
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
 pub(crate) enum ProfilerError {
@@ -26,15 +25,13 @@ pub struct CPUProfilerConfig {
     pub dir: &'static [u8],
     pub md_format: bool,
     pub json_format: bool,
-    pub interval: u32,
 }
 
 // C++ function declarations
 unsafe extern "C" {
-    safe fn Bun__isCPUProfilerRunning() -> bool;
     /// `VM` is an opaque `UnsafeCell`-backed ZST handle; `&VM` is
     /// ABI-identical to a non-null `VM*`.
-    safe fn Bun__startCPUProfiler(vm: &VM);
+    safe fn Bun__startCPUProfiler(vm: &VM, interval_microseconds: u32);
     /// `Option<&mut BunString>` is ABI-identical to a nullable `*mut BunString`
     /// via the guaranteed null-pointer optimization; the C++ side writes a +1
     /// ref into each non-null out-param and ignores nulls.
@@ -43,33 +40,46 @@ unsafe extern "C" {
         out_json: Option<&mut BunString>,
         out_text: Option<&mut BunString>,
     );
-    /// Plain by-value `c_int`; sets a global sampler interval, no pointer invariants.
-    safe fn Bun__setSamplingInterval(interval_microseconds: c_int);
+    safe fn Bun__startCPUProfileOfWorker(
+        vm: &VM,
+        interval_microseconds: u32,
+        sample_limit: u32,
+    ) -> Option<NonZeroU64>;
+    safe fn Bun__stopCPUProfileOfWorker(vm: &VM, id: NonZeroU64) -> BunString;
+    safe fn Bun__discardCPUProfileOfWorker(vm: &VM, id: NonZeroU64);
     /// Writes a +1 ref into `out`. Doesn't write to `out` if the VM has no sampling profiler.
     safe fn Bun__SamplingProfiler__report(vm: &VM, out: &mut BunString);
 }
 
-pub fn set_sampling_interval(interval: u32) {
-    // Reachable from a Worker's execArgv: 0 stalls the sampler and the process
-    // never exits, and a value past c_int would panic the cast.
-    let clamped = interval.clamp(1, c_int::MAX as u32);
-    Bun__setSamplingInterval(clamped as c_int);
+#[unsafe(no_mangle)]
+extern "C" fn Bun__warnThatCPUProfileEndsEarly(nanoseconds: u64) {
+    bun_core::warn!(
+        "The CPU profile ends after {}: there was no room for more samples",
+        bun_core::fmt::fmt_duration_one_decimal(nanoseconds)
+    );
+    bun_core::note!("A longer sampling interval covers more time");
+    bun_core::output::flush();
 }
 
-pub fn start_cpu_profiler(vm: &VM) {
-    Bun__startCPUProfiler(vm);
+pub fn start_cpu_profiler(vm: &VM, interval_microseconds: u32) {
+    Bun__startCPUProfiler(vm, interval_microseconds);
 }
 
-/// On this thread.
-pub(crate) fn is_cpu_profiler_running() -> bool {
-    Bun__isCPUProfilerRunning()
+/// Returns its id, or `None` if there are too many.
+pub(crate) fn start_profile_of_worker(
+    vm: &VM,
+    interval_microseconds: u32,
+    sample_limit: u32,
+) -> Option<NonZeroU64> {
+    Bun__startCPUProfileOfWorker(vm, interval_microseconds, sample_limit)
 }
 
-/// Returns the profile as JSON.
-pub(crate) fn stop_cpu_profiler(vm: &VM) -> BunString {
-    let mut json = BunString::EMPTY;
-    Bun__stopCPUProfiler(vm, Some(&mut json), None);
-    json
+pub(crate) fn stop_profile_of_worker(vm: &VM, id: NonZeroU64) -> BunString {
+    Bun__stopCPUProfileOfWorker(vm, id)
+}
+
+pub(crate) fn discard_profile_of_worker(vm: &VM, id: NonZeroU64) {
+    Bun__discardCPUProfileOfWorker(vm, id);
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.

@@ -97,7 +97,7 @@ pub use worker::{Worker, WorkerRef};
 #[path = "webcore/worker_mailbox.rs"]
 mod worker_mailbox;
 pub(crate) use worker_mailbox::{ErrorReport, Mailbox};
-pub use worker_mailbox::{ToParentTask, ToWorkerTask};
+pub use worker_mailbox::{ToParentTask, ToWorkerTask, WorkerCpuProfile};
 #[path = "webcore/worker_options.rs"]
 mod worker_options;
 #[path = "webcore/worker_threads.rs"]

@@ -12,7 +12,7 @@
 // where it differs and nothing else does, the two runtimes differ in a fact that no byte of these programs hangs on.
 // A program that one engine compiles and the other refuses counts as a difference. One that both refuse counts as nothing and is told at the end.
 // Of two images that differ the line says in how many bytes, part by part: the head, the functions with the copies of the stubs that lie among them, the code behind them, and the rest (tables, texts).
-// The parts are read out of the first image's head (image/AOTImageFormat.h ImageHeader: codeOffset at 40, codeSize at 48, code.functionsEnd at 336).
+// The parts are read out of the first image's head (image/AOTImageFormat.h ImageHeader: codeOffset at 40, codeSize at 48, code.functionsEnd at 352).
 // A small program's code is nearly all stubs, and stubs of another length move every function behind them: so the count says little about the functions. --prints=bytes holds them unit by unit.
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,14 +71,14 @@ await Promise.all(
         if (!one.equals(other)) stampsDiffer++;
       } else {
         const codeOffset = Number(one.readBigUInt64LE(40));
-        const endOfFunctions = codeOffset + one.readUInt32LE(336);
+        const endOfFunctions = codeOffset + one.readUInt32LE(352);
         const endOfCode = codeOffset + Number(one.readBigUInt64LE(48));
         const bytes = { head: 0, functionsAndStubs: 0, codeBehind: 0, rest: 0 };
         let first = -1;
         for (let at = 16; at < Math.min(one.length, other.length); at++) {
           if (one[at] === other[at]) continue;
           if (first < 0) first = at;
-          bytes[at < 544 ? "head" : at >= codeOffset && at < endOfFunctions ? "functionsAndStubs" : at >= endOfFunctions && at < endOfCode ? "codeBehind" : "rest"]++;
+          bytes[at < 592 ? "head" : at >= codeOffset && at < endOfFunctions ? "functionsAndStubs" : at >= endOfFunctions && at < endOfCode ? "codeBehind" : "rest"]++;
         }
         for (const part of ["head", "functionsAndStubs", "codeBehind", "rest"] as const) if (bytes[part]) programsByPart[part]++;
         differing.push(`${file}: ${one.length} | ${other.length} bytes, the first difference at ${first}; bytes that differ: head ${bytes.head}, functions and stubs ${bytes.functionsAndStubs} of ${endOfFunctions - codeOffset}, code behind them ${bytes.codeBehind} of ${endOfCode - endOfFunctions}, rest ${bytes.rest}`);

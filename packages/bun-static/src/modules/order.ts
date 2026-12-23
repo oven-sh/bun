@@ -95,7 +95,7 @@ export class Order {
       .filter(path => imported.has(path));
     const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
     this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
-    this.#hasContexts = source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source);
+    this.#hasContexts = source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !source.includes("__later");
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
     // Those sections are parsed, so one must not start in a template.
     const isCode = this.#awaits || forCycles ? testForCode(source) : undefined;
@@ -314,6 +314,8 @@ export class Order {
             edits.push([start + index, at, awaited.turn(root ? depthOf(root) : 0)]);
           if (!root || !this.#hasContexts) continue;
           const { body } = expressionAt(this.source, at + ".then(".length, end - at);
+          // That is a `require` in a job.
+          if (name.startsWith("require_") && body.callee?.name === name) continue;
           const [open, close] = body.expressions ? ["", ""] : "()";
           edits.push([body.start, body.start, `${open}${LEAVE_CONTEXT}, `], [body.end, body.end, close]);
         }

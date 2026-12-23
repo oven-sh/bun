@@ -26,9 +26,11 @@ const NAMED_FUNCTION =
 /** Those of dead zones, as modules/zones.ts and modules/bindings.ts write them. What they guard is most often just a variable. */
 const CHECK =
   /(\(|\{ )(?:[^\s()]+ \|\| __isReady_*|[^\s()]+ < \d+ && __tooEarly)\("([^"]*)"\), (?:([^\s()]+)\)(?<![+-]\))(?<!, [+-]\S*)|0; )?/g;
-/** The text of a function may be run elsewhere. */
-function withoutHelpers(text: string) {
-  text = text.replace(/__(?<![\w$.]__)(?:require|module)(?=\(")/g, name => "require".padEnd(name.length, UNWRITTEN));
+/** The text of a function may be run elsewhere. A file that is a bundle itself, or quotes one, has such names of its own. */
+function withoutHelpers(text: string, isSpelled: (name: string, at: number) => boolean) {
+  text = text.replace(/__(?<![\w$.]__)(?:require|module)(?=\(")/g, (name, at) =>
+    isSpelled(name, at) ? name : "require".padEnd(name.length, UNWRITTEN),
+  );
   if (!text.includes("__isReady") && !text.includes("__tooEarly")) return text;
   return text.replace(CHECK, (all, opening, written, name) =>
     (name ? (name.startsWith(written) ? written : name) : opening).padEnd(all.length, UNWRITTEN),
@@ -356,7 +358,12 @@ export class Origins {
       pieces.push(edited.slice(at, from - shifts[run]), UNWRITTEN.repeat(to - from));
       at = to - shifts[run];
     }
-    return withoutHelpers(pieces.join("") + edited.slice(at));
+    const [[positions, files], spelled] = [this.#columns, new Map<string, boolean>()];
+    return withoutHelpers(pieces.join("") + edited.slice(at), (name, index) => {
+      const run = lastUpTo(starts, index);
+      const file = files[lastUpTo(positions, Math.min(index, ends[run]) + shifts[run])];
+      return spelled.getOrInsertComputed(name + file, () => !!this.map.sourcesContent?.[file]?.includes(name + "("));
+    });
   }
 
   /**

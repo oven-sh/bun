@@ -1,6 +1,8 @@
 // The bundler makes a "var" of each "let" and "const" of a top level. To give all their dead zones back would cost code, and the outline of parts.
 // So this follows the calls from each top level, and checks the reads that it meets ahead of their declarations.
 
+import { resolve } from "node:path";
+import { nearest } from "../loader";
 import type { Origins } from "../origins";
 import { expressionAt, statementsOf } from "../parse";
 import { boundNames, children, contains, isClass, isFunction, isHoistedClass, type Node } from "../scope";
@@ -10,6 +12,8 @@ import { define, isTarget, loaderOf, transpile } from "./file";
 
 /** A larger file is a bundle itself. */
 const MAX_FILE = 1_000_000;
+/** A flag is set at run time, so what follows it cannot be prebuilt. A larger program only checks the constants that need none. */
+const MAX_WITH_FLAGS = 1_000_000;
 const CALLS_BACK =
   /^(forEach|map|flatMap|filter|some|every|find\w*|reduce\w*|sort|toSorted|from|groupBy|replace\w*|Promise)$/;
 const WHOLE = /(Statement|Declaration)$/;
@@ -29,6 +33,12 @@ interface Variable extends Code {
   isDeclared: boolean;
   lacksZone: boolean;
   isCallable: boolean;
+}
+interface Lexical {
+  name: string;
+  isInlined?: boolean;
+  /** It is an object for good. */
+  isObject?: boolean;
 }
 interface TopLevel {
   variables: Map<string, Variable>;
@@ -67,6 +77,14 @@ function run(root: Node, read: (n: Node) => void, called: (callee: Node) => Node
     }
 }
 
+/** In parts, a check there may halve the speed of the loop. */
+function isInLoopOfFunction(n: Node) {
+  let isInLoop = false;
+  for (; n && !isFunction(n); n = n.parent)
+    isInLoop ||= /^(For|While|DoWhile)/.test(n.parent?.type) && n !== n.parent.init && n !== n.parent.right;
+  return isInLoop && !!n;
+}
+
 export class DeadZones {
   #levels: TopLevel[] = [{ variables: new Map(), steps: [] }];
   #trees = new Map<Code, Node>();
@@ -103,6 +121,8 @@ export class DeadZones {
       const lacksZone = isDeclared
         ? s.kind === "var" && s.declarations.includes(unit)
         : callee?.name === "__esm" && unit !== value;
+      // A pattern gives its variables their values one by one, and its own code may read the earlier ones.
+      if (id && contains(id, n => n.type === "AssignmentPattern" || n.computed)) continue;
       const isCallable = /Function|Class|^Object|^New/.test(value.type);
       for (const { name, start } of id && (isDeclared || lacksZone || unit === value) ? boundNames(id) : [])
         level.variables.getOrInsert(name, {
@@ -117,11 +137,23 @@ export class DeadZones {
     }
   }
   #treeOf(code: Code) {
-    return this.#trees.getOrInsertComputed(code, ({ start, end, isStatement }) =>
-      resolveAlone(
-        isStatement ? statementsOf(this.source, start).next().value : expressionAt(this.source, start, end - start),
-      ),
-    );
+    return this.#trees.getOrInsertComputed(code, ({ start, end, isStatement }) => {
+      try {
+        return resolveAlone(
+          isStatement ? statementsOf(this.source, start).next().value : expressionAt(this.source, start, end - start),
+        );
+      } catch (error) {
+        // It only parses within its wrapper.
+        if (error instanceof SyntaxError) return { type: "EmptyStatement", start, end };
+        throw error;
+      }
+    });
+  }
+  /** The build passes over files of a package without side effects, so it may enter a cycle at another module than Bun. */
+  #keepsOrder(v: Variable, step: Code) {
+    const file = this.origins.fileAt(v.at);
+    if (file === this.origins.fileAt(step.start)) return true;
+    return file >= 0 && !/"sideEffects":\s*[f[]/.test(nearest("package.json", resolve(this.origins.map.sources[file])));
   }
   #earlyReads({ variables, steps }: TopLevel) {
     const [reads, seen] = [new Map<Node, Variable>(), new Set<Node>()];
@@ -159,7 +191,12 @@ export class DeadZones {
       )
         continue;
       const read = (n: Node) =>
-        !n.v && isEarly(variables.get(n.name)) && !isTarget(n) && reads.set(n, variables.get(n.name)!);
+        !n.v &&
+        isEarly(variables.get(n.name)) &&
+        !isTarget(n) &&
+        !isInLoopOfFunction(n) &&
+        this.#keepsOrder(variables.get(n.name)!, step) &&
+        reads.set(n, variables.get(n.name)!);
       run(this.#treeOf(step), read, called, seen);
       this.#trees.delete(step);
     }
@@ -168,30 +205,31 @@ export class DeadZones {
   /** What has a dead zone once Bun has transpiled that file, by line. */
   #lexicalsOf = (file: number) => {
     const [path, text] = [this.origins.map.sources[file], this.origins.map.sourcesContent[file] ?? ""];
-    const found = new Map<number, { name: string; isInlined: boolean }[]>();
+    const found = new Map<number, Lexical[]>();
     if (!this.paths.test(path) || !/\.[cm]?[jt]sx?$/.test(path) || !/\b(let|const|class|export default)\b/.test(text))
       return found;
     const loader = loaderOf(path) === "js" ? "jsx" : loaderOf(path);
-    let own: Origins;
+    let own: Origins, statements: Node[];
     try {
-      own = transpile(path, text, { loader, target: "bun", inline: true, define });
+      own = transpile(resolve(path), text, { loader, target: "bun", inline: true, define });
+      statements = [...statementsOf(own.text)];
     } catch (error) {
-      if (/^(BuildMessage|AggregateError)$/.test((error as Error).name)) return found;
+      if (/^(BuildMessage|AggregateError|SyntaxError)$/.test((error as Error).name)) return found;
       throw error;
     }
-    const add = (name: string, at: number, isInlined = false) =>
-      found.getOrInsert(own.lineAt(at), []).push({ name, isInlined });
-    for (const statement of statementsOf(own.text)) {
+    const add = (at: number, lexical: Lexical) => found.getOrInsert(own.lineAt(at), []).push(lexical);
+    for (const statement of statements) {
       const s = statement.declaration ?? statement;
-      if (/^(Call|New)Expression$/.test(s.type)) add("default", statement.start);
-      if (s.id && isClass(s) && !isHoistedClass(s)) add(s.id.name, s.id.start);
+      if (/^(Call|New)Expression$/.test(s.type)) add(statement.start, { name: "default" });
+      if (s.id && isClass(s) && !isHoistedClass(s)) add(s.id.start, { name: s.id.name, isObject: true });
       for (const { id, init } of /^(let|const)$/.test(s.kind) ? s.declarations : [])
         for (const { name, start } of init ? boundNames(id) : [])
-          add(
+          add(start, {
             name,
-            start,
-            s.kind === "const" && !contains(init, n => !/Literal|Element|Unary|Binary|Identifier/.test(n.type)),
-          );
+            isInlined:
+              s.kind === "const" && !contains(init, n => !/Literal|Element|Unary|Binary|Identifier/.test(n.type)),
+            isObject: s.kind === "const" && !!id.name && /Function|^(Class|Object|Array|New)/.test(init.type),
+          });
     }
     return found;
   };
@@ -199,7 +237,7 @@ export class DeadZones {
   /** "top" is where declarations can go. */
   edits(top: number) {
     const [{ origins }, edits, flags] = [this, [] as Edit[], new Map<Variable, string>()];
-    const files = new Map<number, Map<number, { name: string; isInlined: boolean }[]>>();
+    const files = new Map<number, Map<number, Lexical[]>>();
     let [stem, added] = ["__isReady", ""];
     while (this.source.includes(stem)) stem += "_";
     for (const [n, v] of this.#levels.flatMap(level => [...this.#earlyReads(level)])) {
@@ -209,11 +247,15 @@ export class DeadZones {
         .get(origins.lineAt(v.at))
         ?.find(({ name }) => name === (/_default\d*$/.test(v.name) ? "default" : origins.wordAt(v.at)));
       if (!original || (original.isInlined && origins.fileAt(n.start) === file)) continue;
-      const flag = flags.getOrInsertComputed(v, () => {
-        const name = stem + flags.size;
-        if (!v.isDeclared) added += `var ${name};\n`;
-        return (edits.push([v.ready, v.ready, `, ${name} = true`]), name);
-      });
+      const isLarge = this.source.length > MAX_WITH_FLAGS;
+      if (isLarge && !original.isObject) continue;
+      const flag = isLarge
+        ? n.name
+        : flags.getOrInsertComputed(v, () => {
+            const name = stem + flags.size;
+            if (!v.isDeclared) added += `var ${name};\n`;
+            return (edits.push([v.ready, v.ready, `, ${name} = true`]), name);
+          });
       const checked = `(${flag} || ${stem}(${JSON.stringify(origins.wordAt(n.start) || original.name)}), ${n.name})`;
       edits.push([n.start, n.end, n.parent.shorthand ? `${n.name}: ${checked}` : checked]);
     }

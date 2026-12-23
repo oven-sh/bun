@@ -14,14 +14,16 @@
 //! only met half way through its imports where a `require()` loads a file that may be an ES
 //! module, which a `.js` file of a package is until Bun has read it: Bun evaluates what that
 //! file imports, and each `import()` made while it loads, before the `require()` returns.
+//! Any code can make such a `require()`, also code that is not in the bundle, and what it loads
+//! can reach an `import()` through a value. So two rules, one for each side:
 //!
-//! - With such a `require()` in the build, every list stays whole: the code that it runs can
-//!   make any `import()` of the build, through a value that the linker does not follow. It is
-//!   a split `require()`, or the `require()` of a module that is not bundled.
-//! - Code that the linker does not see can `require()` the file of a user entry point. The
-//!   chunks that this can meet at their imports stay (`LOADED_BY_REQUIRE`). Here an `import()`
-//!   made through such a value is not followed: nothing in the build says that there is a
-//!   `require()` at all.
+//! - Whatever starts the load, an entry point's chunk keeps the import of a chunk that one of
+//!   its files imports where no chunk prints that import (`bare_importers`). Every file then
+//!   has what its own imports name, as in the unbundled program, which is all that the
+//!   unbundled program has in such a load.
+//! - Where the linker sees a `require()` that can start one, no list gets shorter: a split
+//!   `require()`, or the `require()` of a module that is not bundled. And the file of a user
+//!   entry point can be the target of one that it does not see (`LOADED_BY_REQUIRE`).
 //!
 //! Which of two `import()`s that are pending at the same time gets evaluated first is not kept:
 //! a loader that takes one level of imports per turn finishes the shorter list sooner.
@@ -123,7 +125,7 @@ struct Counts {
     already_evaluated: u64,
     evaluated_by_next: u64,
     /// Bare imports kept, by `Kept`.
-    kept: [u64; 6],
+    kept: [u64; 7],
     visits: u64,
 }
 
@@ -132,6 +134,7 @@ enum Kept {
     LoadedByRequire,
     ImportCycle,
     MayAwait,
+    OnlyImport,
     NotEvaluatedInOrder,
     TooDeep,
     OutOfBudget,
@@ -149,6 +152,9 @@ pub(crate) struct RedundantBareImports {
     /// same. Filled when a walk first gets there; `(u32::MAX, _)` before.
     entry_imports_at: Vec<(u32, u32)>,
     entry_imports: Vec<u32>,
+    /// Per chunk, the files with an import of one of its files for which their own chunk prints
+    /// nothing: only an import of an entry point's chunk stands for it.
+    bare_importers: Lists,
 
     // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
     seen: Vec<u32>,
@@ -172,9 +178,11 @@ pub(crate) struct RedundantBareImports {
 }
 
 /// The module of `record` is not bundled, and not one that the runtime provides: it may have a
-/// top-level `await` of its own, and code that calls back into the bundle while it loads.
+/// top-level `await` of its own, and code that calls back into the bundle while it loads. Not
+/// one that was not found either: the record of that prints a `throw`.
 fn is_of_external_module(record: &ImportRecord) -> bool {
     !record.source_index.is_valid()
+        && !record.path.is_disabled
         && !record
             .flags
             .intersects(ImportRecordFlags::IS_UNUSED | ImportRecordFlags::IMPORTS_CHUNK)
@@ -286,6 +294,25 @@ impl RedundantBareImports {
 
         Self::find_loaded_by_require(c, chunks, chunk_metas, chunk_of_file, &mut flags);
 
+        let mut bare_importers: Vec<(u32, u32)> = Vec::new();
+        for source_index in c.graph.reachable_files.iter() {
+            let file = source_index.get();
+            let importer = chunk_of_file[file as usize];
+            let printed = chunks
+                .get(importer as usize)
+                .map(|it| it.content.javascript());
+            c.for_each_file_loaded_by(file, |other_file| {
+                let other = chunk_of_file[other_file as usize];
+                let binds = |js: &chunk::JavaScriptChunk| {
+                    let items = js.imports_from_other_chunks.get(&other);
+                    items.is_some_and(|items| !items.is_empty())
+                };
+                if other != u32::MAX && other != importer && !printed.is_some_and(binds) {
+                    bare_importers.push((other, file));
+                }
+            });
+        }
+
         let mut imports = Lists {
             starts: Vec::with_capacity(count + 1),
             targets: Vec::new(),
@@ -311,6 +338,7 @@ impl RedundantBareImports {
         RedundantBareImports {
             flags,
             imports,
+            bare_importers: Lists::from_pairs(count, &mut bare_importers),
             entry_imports_at: vec![(u32::MAX, 0); count],
             seen: vec![u32::MAX; count],
             position: vec![NOT_EVALUATED; count],
@@ -457,7 +485,8 @@ impl RedundantBareImports {
     /// Removes from `candidates`, the chunks that the chunk of an entry point (chunk `entry`)
     /// would import bare, the ones that its other imports evaluate at the same point.
     ///
-    /// A bare import stays when its chunk may be suspended at an `await`. One whose chunk a
+    /// A bare import stays when its chunk may be suspended at an `await`, and when a file of the
+    /// entry point imports the chunk and no chunk prints that import. One whose chunk a
     /// `require()` can evaluate (`LOADED_BY_REQUIRE`) stays where a chunk above it has
     /// evaluated that chunk, which may have been while the chunk was not finished, and no
     /// import takes the place of one above it across such a chunk. That keeps every import of
@@ -531,6 +560,8 @@ impl RedundantBareImports {
 
         self.items.clear();
         let mut floor = 0;
+        let entry_point_id = chunk.entry_point.entry_point_id() as usize;
+        let file_entry_bits = c.graph.files.items_entry_bits();
         let mut segments = self.segments.iter().peekable();
         for (item, &other) in self.list.iter().enumerate() {
             let evaluates = segments.next_if(|segment| segment.item == item as u32);
@@ -541,6 +572,10 @@ impl RedundantBareImports {
                 Some(Kept::MayAwait)
             } else if flags & LOADED_BY_REQUIRE != 0 && evaluates.is_none() {
                 Some(Kept::LoadedByRequire)
+            } else if (self.bare_importers.of(other as usize).iter())
+                .any(|&file| file_entry_bits[file as usize].is_set(entry_point_id))
+            {
+                Some(Kept::OnlyImport)
             } else {
                 None
             };
@@ -802,7 +837,7 @@ impl RedundantBareImports {
             visits,
         } = &self.counts;
         debug!(
-            "{} entry points, {} bare imports, {} visits: {} already evaluated, {} evaluated by the next import; kept: {} loaded by require(), {} import cycle, {} may await, {} not evaluated in order, {} too deep, {} out of budget",
+            "{} entry points, {} bare imports, {} visits: {} already evaluated, {} evaluated by the next import; kept: {} loaded by require(), {} import cycle, {} may await, {} only import of a file, {} not evaluated in order, {} too deep, {} out of budget",
             entries,
             candidates,
             visits,
@@ -811,6 +846,7 @@ impl RedundantBareImports {
             kept[Kept::LoadedByRequire as usize],
             kept[Kept::ImportCycle as usize],
             kept[Kept::MayAwait as usize],
+            kept[Kept::OnlyImport as usize],
             kept[Kept::NotEvaluatedInOrder as usize],
             kept[Kept::TooDeep as usize],
             kept[Kept::OutOfBudget as usize],

@@ -5416,6 +5416,90 @@ describe("bundler", () => {
     });
   }
 
+  // Bun evaluates an import() made while a require() loads a file that may be an ES module before the require()
+  // returns. Here the linker does not see the require(), or that what it loads makes the import() of e.js. The chunk
+  // of p.js is then at its import of c.js, and e.js runs without l.js, as it does in the unbundled program. Where
+  // e.js imports l.js itself, the unbundled program runs l.js first, and so does the bundle: the chunk of e.js
+  // keeps the import that no other chunk prints.
+  const unseenLoads: Record<string, { c: string; runtimeFiles?: Record<string, string>; external?: string[] }> = {
+    ComputedRequire: { c: `require(["p", "kg"].join(""));` },
+    ImportMetaRequire: { c: `import.meta.require(["p", "kg"].join(""));` },
+    CreateRequire: { c: `import { createRequire } from "node:module"; createRequire(import.meta.url)("pkg");` },
+    RequireInExternalModule: {
+      c: `import "outer";`,
+      runtimeFiles: {
+        "/node_modules/outer/package.json": `{ "name": "outer", "type": "module", "main": "index.js" }`,
+        "/node_modules/outer/index.js": `import { createRequire } from "node:module"; createRequire(import.meta.url)("pkg");`,
+      },
+      external: ["pkg", "outer"],
+    },
+  };
+  for (const [name, { c: load, runtimeFiles, external = ["pkg"] }] of Object.entries(unseenLoads)) {
+    for (const importsL of [false, true]) {
+      itBundled(`splitting/RedundantBareImport/LoadThatTheLinkerDoesNotSee/${name}${importsL ? "_ImportsL" : ""}`, {
+        files: {
+          ...entryUnderSharedChunk,
+          "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
+          "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
+          "/z.js": `import "./hook.js"; await 0;`,
+          "/c.js": `${load} ${c}`,
+          "/e.js": entryUnderSharedChunk["/e.js"] + (importsL ? `import "./l.js";` : ""),
+        },
+        runtimeFiles: { ...pkg("module", `globalThis.hook(); export {};`), ...runtimeFiles },
+        entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js"],
+        external,
+        splitting: true,
+        target: "bun",
+        outdir: "/out",
+        onAfterBundle(api) {
+          const kept = name === "RequireInExternalModule" ? ["bare c"] : [];
+          expect(importedChunks(api, "e")).toEqual(["p0+p", ...kept, ...(importsL ? ["bare l"] : [])]);
+        },
+        run: {
+          file: "/out/main.js",
+          env,
+          stdout: importsL ? "l\ne sees set\nc\np0\nmain 2" : "e sees undefined\nc\nl\np0\nmain 2",
+        },
+      });
+    }
+  }
+
+  // A require() of a package that was not found prints a `throw`: it loads nothing.
+  itBundled("splitting/RedundantBareImport/AfterRequireOfMissingPackage", {
+    files: {
+      ...pagesSharingLeaf,
+      "/leaf.js": `try { require("not-installed"); } catch {} console.log("leaf"); export const c = 2;`,
+    },
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second"]);
+    },
+    run: { file: "/out/main.js", stdout: pagesStdout },
+  });
+
+  // Node.js leaves an import() made inside a require() for later, so a require() of a package changes nothing there.
+  itBundled("splitting/RedundantBareImport/AfterExternalRequire_node", {
+    files: {
+      ...pagesSharingLeaf,
+      "/leaf.js": `import { createRequire } from "node:module"; const pkg = createRequire(import.meta.url)("pkg"); const lib = require("pkg"); console.log("leaf", pkg === lib); export const c = 2;`,
+    },
+    runtimeFiles: {
+      "/out/package.json": `{ "type": "module" }`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "index.js" }`,
+      "/node_modules/pkg/index.js": `module.exports = {};`,
+    },
+    external: ["pkg"],
+    splitting: true,
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "leaf true\nfirst\nsecond\n1 3\n1 3\n2" },
+  });
+
   // d.js gets user.js evaluated while fails.js still is, so user.js does not share its error.
   itBundled("splitting/RedundantBareImport/KeptForChunkThatThrowsInRequireCycle", {
     files: {
@@ -5579,8 +5663,8 @@ describe("bundler", () => {
     await loadsLast(String(dir), count, bunExe());
   });
 
-  // What one bare import would save is not worth a walk of the 300 imports of the chunk below it: page.js keeps
-  // its import of the chunk of setup.js, which the chunk of all.js would evaluate first.
+  // What one bare import would save is not worth a walk of the 300 imports of the chunk below it: the chunk of
+  // page.js keeps its import of the chunk of setup.js, which the chunk of all.js would evaluate first.
   test.concurrent("splitting/RedundantBareImport/KeptWhereTheWalkIsOutOfProportion", async () => {
     const leaves = Array.from({ length: 300 }, (_, i) => i);
     using dir = tempDir("splitting-walk-budget", {
@@ -5589,7 +5673,7 @@ describe("bundler", () => {
         export const others = [() => import("./uses-setup.js"), () => import("./uses-all.js")];
         export const each = [${leaves.map(i => `() => import("./uses${i}.js")`).join(", ")}];
       `,
-      "page.js": `import "./setup.js"; import { all } from "./all.js"; console.log(all);`,
+      "page.js": `import { all } from "./all.js"; console.log(all);`,
       "setup.js": `
         ${leaves.map(i => `import { v${i} } from "./leaf${i}.js";`).join("\n")}
         export const setup = ${leaves.map(i => `v${i}`).join(" + ")};

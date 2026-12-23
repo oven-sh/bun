@@ -59,6 +59,8 @@ struct Outside {
   // Only a full collection looks at the first so many.
   Vector keepers {};
   u64 old_keepers = 0;
+  // Those of them whose owners have freed the block since the last collection. Each has the next in "start".
+  R spare_keepers = 0;
 
   // For each LEAST_BLOCK, the block that starts in it, and for each STRETCH, the one that goes on into it.
   static constexpr u64 TABLE_SIZE = MOST / LEAST_BLOCK * sizeof(R);
@@ -179,20 +181,23 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   int error = errno;
   u64 start = (outside = outside ?: new Outside)->take(size, zeroed);
   if (errno = error; !start) return 0;
-  R cell = P_R(take_storage(bin_of(sizeof(Keeper))));
-  outside->enter(KEEPER(cell) = { 0, size / Keeper::UNIT, count_large_cell(size), start }, cell), vector_push(&outside->keepers, cell);
+  R cell = outside->spare_keepers;
+  if (cell) outside->spare_keepers = KEEPER(cell).start;
+  else cell = P_R(take_storage(bin_of(sizeof(Keeper)))), vector_push(&outside->keepers, cell);
+  outside->enter(KEEPER(cell) = { 0, size / Keeper::UNIT, count_large_cell(size), start }, cell);
   if (HAS_PARTS || !zeroed) outside->advise(KEEPER(cell), MADV_HUGEPAGE);
   state.outside_bytes += size, pages_since_rest += size / PAGE;
   if ((until_collection -= size) < 0) end_runs();
   return outside->base + start;
 }
 static B is_marked_cell(R);
-// The keeper is left to the collector.
+// The keeper is left to the collector, or to the next block.
 OUTLINE void free_outside(P p) {
   R cell = outside->keeper_at(p);
   Keeper& block = KEEPER(cell);
   block.is_bulk ? (is_marked_cell(cell) ? marked_bulk : young_bulk) -= block.size() : until_collection += block.size();
   state.allocated -= block.size(), outside->release(block), outside->purge_surplus();
+  if (!HAS_PARTS && !is_marked_cell(cell)) block.start = std::exchange(outside->spare_keepers, cell);
 }
 OUTLINE void pace_large_cell(i64 bytes);
 // For a typed array. Null if the bytes belong in the heap. It may collect.

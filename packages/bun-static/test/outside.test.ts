@@ -91,6 +91,11 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     300_000,
   );
 
+  test("bytes that their owner frees leave nothing behind", async () => {
+    using cwd = await build("owned", MODES.closed);
+    expect(await run(cwd, "./main", 17)).toBe("17 true true");
+  }, 300_000);
+
   test("it goes on when the space has run out", async () => {
     using cwd = await build("exhausted", MODES.parts);
     expect(await run(cwd, "./main")).toBe("RangeError true");

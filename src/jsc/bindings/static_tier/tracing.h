@@ -1118,7 +1118,7 @@ static Usage sweep_pages(Marker& m) {
 RARE i64 sweep_outside(Marker& m) {
   Vector& keepers = outside->keepers;
   u64 first = outside->old_keepers *= m.is_young();
-  i64 newcomers = 0;
+  i64 newcomers = outside->spare_keepers = 0;
   for (R cell : std::span(keepers.items + first, std::exchange(keepers.length, first) - first)) {
     Keeper& block = KEEPER(cell);
     if (m.work += 32; block.units && m.is_dead(cell)) outside->release(block);

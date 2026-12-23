@@ -223,6 +223,23 @@ describe("css", () => {
     run: { file: "/out/entry.js", stdout: "a-b_I7o34g a-b_I7o34g a-b_I7o34g" },
   });
 
+  // A module cannot declare `await`, `eval` or `arguments`: the variable of such a name gets another one.
+  itBundled("css-module/NamesThatAModuleCannotDeclare", {
+    files: {
+      "/entry.js": `import * as ns from "./common.module.css"; import styles, { await as a, eval as e, arguments as g } from "./common.module.css";
+        console.log(JSON.stringify({ named: { await: a, eval: e, arguments: g }, namespace: { ...ns }, styles }));`,
+      "/common.module.css": `.await { animation: 1s arguments } #eval { color: red } @keyframes arguments {}`,
+    },
+    outdir: "/out",
+    run: {
+      file: "/out/entry.js",
+      validate({ stdout }) {
+        const styles = { await: "await_I7o34g", eval: "eval_I7o34g", arguments: "arguments_I7o34g" };
+        expect(JSON.parse(stdout)).toEqual({ named: styles, namespace: { ...styles, default: styles }, styles });
+      },
+    },
+  });
+
   itBundled("css-module/DynamicImportOfAnEntryPoint", {
     files: {
       "/entry.js": `console.log((await import("./common.module.css")).baz, (await import("./plain.css")).default);`,

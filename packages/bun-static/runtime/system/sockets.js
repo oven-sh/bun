@@ -101,7 +101,11 @@ class Connection {
   #next;
   /** Starts again. That is only done once, and before "open". */
   #redial;
-  constructor({ host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey }, handlers, isOfFetch) {
+  constructor(
+    { host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey },
+    handlers,
+    isOfFetch,
+  ) {
     this.#isOfFetch = isOfFetch;
     [this.#sendsProbes, this.#namesRefusals, this.#sessionKey] = [sendsProbes, namesRefusals, sessionKey];
     this.handlers = handlers;

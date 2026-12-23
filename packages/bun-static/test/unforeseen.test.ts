@@ -54,6 +54,15 @@ group("calls", () => {
     const table = [first, second];
     console.log(o.step(N, [0], { n: 1 }), first(N, 0));`),
   );
+  agrees(
+    "tail calls that pass a new closure each",
+    [USUAL, OPEN, PARTS, SEALED],
+    esm(`${LATE}
+    function self(n, f) { const sum = f() + 1; return n ? self(n - 1, () => sum) : sum; }
+    function ping(n, f) { const sum = f() + 1; return n ? pong(n - 1, () => sum) : sum; }
+    function pong(n, f) { const sum = f() + 1; return ping(n, () => sum); }
+    console.log(self(late(5e6), () => 0), ping(late(5e6), () => 0));`),
+  );
   const many = Array.from({ length: 40 }, (_, n) => "a" + n);
   agrees(
     "tail calls with many arguments",

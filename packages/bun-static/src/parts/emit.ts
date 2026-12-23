@@ -123,7 +123,7 @@ import { WALKS } from "./sealed";
 import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
-import { areTailCalls, canStartAgain, isTailPlace, markFalseTailCalls } from "./tails";
+import { areTailCalls, canStartAgain, goesRound, isTailPlace, markFalseTailCalls } from "./tails";
 
 /** The number of a line. */
 export type Line = number;
@@ -3445,7 +3445,9 @@ export class PartEmitter {
     const stays =
       this.#isWarm || isWalked
         ? flow.lowering.modestClosures.has(i.dst) &&
-          (isWalked || isOnlyUsed(flow, i.dst, calls, this.around.otherFunction))
+          (isWalked ||
+            (isOnlyUsed(flow, i.dst, calls, this.around.otherFunction) &&
+              !goesRound(flow, i.dst, idOf(flow.lowering.fn), this.around.otherFunction)))
         : false;
     if (!stays || captures.length > 12 || (isGuess && !this.#canHoldUnmade(i.dst))) {
       const made = this.#construct("closure", captures, [this.#address(`i${i.x}`)]);

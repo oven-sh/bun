@@ -3,7 +3,7 @@
 
 import { NO_TAIL_CALL } from "../frames";
 import { ACTIONS, TAIL_CALL } from "../places";
-import type { RegInstr } from "../ssa";
+import type { Reg, RegInstr } from "../ssa";
 import type { Flow } from "./flow";
 
 export const isTailPlace = (place: number) => place % ACTIONS === TAIL_CALL;
@@ -16,6 +16,19 @@ export function canStartAgain({ blocks, resume }: Flow) {
   const instrs = blocks.flatMap(b => b.instrs);
   const readsCall = (i: RegInstr) => /^(count|many|rest|target)$/.test(i.op) || (i.op === "argument" && i.x >= 4);
   return !resume && instrs.some(i => i.op === "call" && isTailPlace(i.site)) && !instrs.some(readsCall);
+}
+
+/** Whether a value is passed into a short ring of known tail calls. In the frame, it would keep that of each round. */
+export function goesRound(flow: Flow, value: Reg, id: number, other: (id: number) => Flow | undefined) {
+  const calleesOf = (instrs: RegInstr[]): number[] =>
+    instrs.flatMap(i => (i.op === "call" && i.x.known && isTailPlace(i.site) ? i.x.known.id : []));
+  const users = flow.usersOf(value).flatMap(use => (use.op === "mov" ? flow.usersOf(use.dst) : use));
+  const reached = new Set(calleesOf(users.filter(use => use.args.length > 2)));
+  for (const callee of reached) {
+    if (callee === id) return true;
+    if (reached.size < 8) for (const b of other(callee)?.blocks ?? []) calleesOf(b.instrs).forEach(n => reached.add(n));
+  }
+  return false;
 }
 
 /** The lines that put back the region, which the loop has released by then, and those that give a value another representation. */

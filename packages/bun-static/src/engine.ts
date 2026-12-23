@@ -249,7 +249,9 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const constructed = new Set(
     plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),
   );
-  const refusesPrototype = (arm: Arm) => arm.target?.fn.name === "throwFixedPrototype";
+  const refusesPrototype = ({ arms, node }: Instr) =>
+    arms.some(arm => arm.target?.fn.name === "throwFixedPrototype") &&
+    node.left?.property?.callee?.property?.name !== "toUpperCase";
   const spellsPrototype = /(?<![=!]= |case )"prototype\\?"(?!, \{| [=!]=| in )/.test(snapshot.source);
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
@@ -359,11 +361,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
     )
       out.push([i, "a pattern with a protocol of its own"]);
     const operand = i.args[0]?.type.cls ?? [];
-    if (
-      !fn.prelude &&
-      i.op === "set" &&
-      (mayReplacePrototype(i, constructed, spellsPrototype) || i.arms.some(refusesPrototype))
-    )
+    if (!fn.prelude && i.op === "set" && (mayReplacePrototype(i, constructed, spellsPrototype) || refusesPrototype(i)))
       out.push([i, "a computed key that may replace the prototype of a constructor"]);
     if (fn.prelude && misreadsRedefined(plan, i))
       out.push([i, "this use of a function whose name or length is redefined"]);

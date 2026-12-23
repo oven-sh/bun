@@ -1184,6 +1184,16 @@ describe.concurrent("the note about an older installed version of a built-in plu
     ]);
   });
 
+  test("none of a stale meta.version is left if it has a space", async () => {
+    const files = {
+      ...flat({ n: { name: "eslint-plugin-n", version: "16.0.0 beta" } }),
+      "node_modules/eslint-plugin-n/package.json": `{ "name": "eslint-plugin-n", "version": "17.0.0" }`,
+    };
+    expect(await notes(files)).toEqual([
+      "note: eslint-plugin-n 17.0.0 is installed, but bun lint's built-in rules match 18.4.1",
+    ]);
+  });
+
   test("isn't printed in quiet or machine-readable output", async () => {
     for (const flags of [["--quiet"], ["--silent"], ["-f", "json"], ["-f", "unix"]]) {
       expect([flags, await notes(typescript("8.43.0"), ...flags)]).toEqual([flags, []]);

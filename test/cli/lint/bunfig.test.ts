@@ -2069,6 +2069,7 @@ module.exports = {
       "2:12",
     ],
     [`plugins = ["eslint-plugin-nope"]`, `Cannot load the plugin "eslint-plugin-nope"\n  Cannot find module`, "2:12"],
+    [`plugins = ["file:///C:/nope.js"]`, `Cannot load the plugin "file:///C:/nope.js"\n  Cannot find module`, "2:12"],
     // The package is installed but throws. The error has to say that, not that there's no package "boom".
     [`plugins = ["boom"]`, `Cannot load the plugin "boom"\n  Error: inside the plugin`, "2:12"],
     [

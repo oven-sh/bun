@@ -2349,7 +2349,7 @@ struct Phases {
 /// finding no problems is worse than failing.
 #[derive(PartialEq, Eq)]
 pub(crate) enum Unsupported {
-    /// `file` is the config file. `None` for ESLint 8's, which are merged.
+    /// `file` is the config file, relative to the working directory. `None` for ESLint 8's, which are merged.
     UnknownRules {
         plugin: Vec<u8>,
         rules: Vec<Vec<u8>>,
@@ -2406,7 +2406,6 @@ impl Unsupported {
                     1 => (b" rule in ", b" is", b"it"),
                     _ => (b" rules in ", b" are", b"them"),
                 };
-                let file = file.as_ref().map(|it| paths::relative(cwd, it));
                 let mut message = [
                     rules.len().to_string().as_bytes(),
                     noun,

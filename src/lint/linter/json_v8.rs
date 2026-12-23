@@ -201,6 +201,14 @@ impl Parser<'_> {
         found
     }
 
+    #[cfg_attr(mordant, allow(derived_field))] // Most reasons have no token.
+    fn expect_next(&mut self, token: Token, reason: Reason) -> Parsed<()> {
+        match self.check(token) {
+            true => Ok(()),
+            false => Err(self.error_at(reason)),
+        }
+    }
+
     fn literal(&mut self, word: &[u8], value: Json) -> Parsed<Json> {
         for &expected in word {
             if self.current() != Some(u16::from(expected)) {
@@ -325,9 +333,7 @@ impl Parser<'_> {
     /// Starts after a property name's opening quote. Reads the name and the colon after it.
     fn property_name(&mut self) -> Parsed<Vec<u8>> {
         let name = self.string()?;
-        if !self.check(Token::Colon) {
-            return Err(self.error_at(Reason::ExpectedColon));
-        }
+        self.expect_next(Token::Colon, Reason::ExpectedColon)?;
         Ok(name)
     }
 
@@ -349,9 +355,7 @@ impl Parser<'_> {
                 Token::LBrace => {
                     self.at += 1;
                     if !self.check(Token::RBrace) {
-                        if !self.check(Token::String) {
-                            return Err(self.error_at(Reason::ExpectedNameOrRBrace));
-                        }
+                        self.expect_next(Token::String, Reason::ExpectedNameOrRBrace)?;
                         let name = self.property_name()?;
                         open.push(Open::Object(Vec::new(), name));
                         continue;
@@ -382,23 +386,17 @@ impl Parser<'_> {
                         if self.check(Token::Comma) {
                             break;
                         }
-                        if !self.check(Token::RBrack) {
-                            return Err(self.error_at(Reason::ExpectedCommaOrRBrack));
-                        }
+                        self.expect_next(Token::RBrack, Reason::ExpectedCommaOrRBrack)?;
                         value = Json::Array(std::mem::take(items));
                     }
                     Some(Open::Object(entries, name)) => {
                         entries.push((std::mem::take(name), value));
                         if self.check(Token::Comma) {
-                            if !self.check(Token::String) {
-                                return Err(self.error_at(Reason::ExpectedQuotedName));
-                            }
+                            self.expect_next(Token::String, Reason::ExpectedQuotedName)?;
                             *name = self.property_name()?;
                             break;
                         }
-                        if !self.check(Token::RBrace) {
-                            return Err(self.error_at(Reason::ExpectedCommaOrRBrace));
-                        }
+                        self.expect_next(Token::RBrace, Reason::ExpectedCommaOrRBrace)?;
                         value = Json::object(std::mem::take(entries));
                     }
                 }

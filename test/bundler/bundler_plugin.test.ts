@@ -408,7 +408,7 @@ describe("bundler", () => {
           onResolveCountBad++;
           return null as never;
         });
-        builder.onResolve({ filter: /magic:some_string/ }, args => {
+        builder.onResolve({ filter: /^magic:some_string$/ }, args => {
           return {
             path: path.resolve(path.dirname(args.importer), "foo.ts"),
           };
@@ -438,7 +438,7 @@ describe("bundler", () => {
         `,
       },
       plugins(builder) {
-        builder.onResolve({ filter: /magic:some_string/ }, args => {
+        builder.onResolve({ filter: /^magic:some_string$/ }, args => {
           return {
             path: "namespace_path",
             namespace: "my_namespace",
@@ -448,7 +448,7 @@ describe("bundler", () => {
         builder.onResolve({ filter: /namespace_path/, namespace: "my_namespace" }, args => {
           throw new Error("SHOULD NOT BE CALLED");
         });
-        builder.onResolve({ filter: /namespace_path/ }, args => {
+        builder.onResolve({ filter: /^namespace_path$/ }, args => {
           throw new Error("SHOULD NOT BE CALLED");
         });
         builder.onLoad({ filter: /namespace_path/, namespace: "my_namespace" }, args => {
@@ -578,7 +578,7 @@ describe("bundler", () => {
         builder.onResolve({ filter: /.*/ }, args => {
           counter1++;
         });
-        builder.onResolve({ filter: /magic:some_string/ }, args => {
+        builder.onResolve({ filter: /^magic:some_string$/ }, args => {
           return {
             path: "namespace_path",
             namespace: "my_namespace",
@@ -588,7 +588,7 @@ describe("bundler", () => {
         builder.onResolve({ filter: /namespace_path/, namespace: "my_namespace" }, args => {
           throw new Error("SHOULD NOT BE CALLED 1, " + JSON.stringify(args));
         });
-        builder.onResolve({ filter: /namespace_path/ }, args => {
+        builder.onResolve({ filter: /^namespace_path$/ }, args => {
           throw new Error("SHOULD NOT BE CALLED 2, " + JSON.stringify(args));
         });
         // load
@@ -602,7 +602,7 @@ describe("bundler", () => {
           };
         });
         // nested_import should not be resolved as a file namespace
-        builder.onResolve({ filter: /nested_import/, namespace: "file" }, args => {
+        builder.onResolve({ filter: /^nested_import$/, namespace: "file" }, args => {
           throw new Error("SHOULD NOT BE CALLED 3, " + JSON.stringify(args));
         });
         builder.onResolve({ filter: /nested_import/, namespace: "my_namespace" }, args => {
@@ -612,7 +612,7 @@ describe("bundler", () => {
           counter2 += 1;
         });
         // but it can be resolved with no namespace filter
-        builder.onResolve({ filter: /nested_import/ }, args => {
+        builder.onResolve({ filter: /^nested_import$/ }, args => {
           expect(args.path).toBe("nested_import");
           expect(args.namespace).toBe("my_namespace");
           return {
@@ -1298,7 +1298,7 @@ describe("bundler", () => {
         {
           name: "1",
           setup(builder) {
-            builder.onResolve({ filter: /plugin1/ }, args => {
+            builder.onResolve({ filter: /^plugin1$/ }, args => {
               return {
                 path: "plugin1",
                 namespace: "plugin1",
@@ -1315,7 +1315,7 @@ describe("bundler", () => {
         {
           name: "2",
           setup(builder) {
-            builder.onResolve({ filter: /plugin2/ }, args => {
+            builder.onResolve({ filter: /^plugin2$/ }, args => {
               return {
                 path: "plugin2",
                 namespace: "plugin2",
@@ -1717,7 +1717,8 @@ describe("bundler", () => {
 
     describe.each([
       ["onStart", [], ""],
-      ["onResolve", [{ filter: /dep/ }], "entry.js:1:8 "],
+      // Not /dep/: mkdtemp() can spell that in the name of the folder, and then the entry point's path matches too.
+      ["onResolve", [{ filter: /dep\.js$/ }], "entry.js:1:8 "],
       ["onLoad", [{ filter: /dep\.js$/ }], "dep.js:0:0 "],
       ["onEnd", [], ""],
     ] as const)("messages from %s", (hook, options, at) => {
@@ -2225,7 +2226,7 @@ describe("bundler", () => {
         () => (++count === 2 && both.resolve(), both.promise);
       const [bothResolve, bothLoad] = [meet(), meet()];
       const setup = (build: Bun.PluginBuilder, root: string) => {
-        build.onResolve({ filter: /shared/ }, async args => {
+        build.onResolve({ filter: /shared\.js$/ }, async args => {
           await bothResolve();
           return { path: join(root, "shared.js"), pluginData: path.basename(args.importer) };
         });
@@ -4505,7 +4506,7 @@ describe("bundler", () => {
             name: "shim",
             setup(build) {
               build.onResolve({ filter: /.*/ }, args => (args.path === "shim" ? { path: "/assets/x.js" } : undefined));
-              build.onLoad({ filter: /assets/ }, () => ({ contents: "export default 'SHIM'", loader: "js" }));
+              build.onLoad({ filter: /assets.x\.js$/ }, () => ({ contents: "export default 'SHIM'", loader: "js" }));
             },
           },
         ],
@@ -4531,7 +4532,7 @@ describe("bundler", () => {
       "fine.tsx": "",
       "thrown.tsx": "",
       "build.mjs": /* js */ `
-        const setup = build => build.onLoad({ filter: /thrown/ }, () => { throw new Error("thrown"); });
+        const setup = build => build.onLoad({ filter: /thrown\\.tsx$/ }, () => { throw new Error("thrown"); });
         const result = await Bun.build({ entrypoints: ["./entry.tsx"], throw: false, plugins: [{ name: "p", setup }] });
         console.log(result.logs.map(log => log.message).join());
       `,

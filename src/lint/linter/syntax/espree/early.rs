@@ -1077,12 +1077,10 @@ impl<'a> Checks<'a, '_> {
                 &mut regex::Ignore,
             ) {
                 // regexpp words these differently from acorn.
-                let reason = match error.reason() {
-                    reason if reason.starts_with("Duplicated flag") => {
-                        "Duplicate regular expression modifiers"
-                    }
-                    "Invalid empty flags" => "Invalid regular expression modifiers",
-                    reason => reason,
+                let reason = match error.reason {
+                    regex::Reason::DuplicatedFlag(_) => "Duplicate regular expression modifiers",
+                    regex::Reason::EmptyFlags => "Invalid regular expression modifiers",
+                    reason => &reason.to_string(),
                 };
                 let message = [
                     b"Invalid regular expression: /",
@@ -1177,10 +1175,10 @@ impl<'a> Checks<'a, '_> {
             return;
         };
         let start = literal.start + 1;
-        let message = format!("Invalid regular expression: {}", regex_error.message);
+        let message = format!("Invalid regular expression: {}", regex_error.reason);
         let marked = Span::new(start + regex_error.start, start + regex_error.end);
         let mut error = SyntaxError::oxc_error(marked, message)
-            .help(regex_error.help)
+            .help(regex_error.reason.help())
             .stage(Stage::Parser);
         if let Some(also) = regex_error.also {
             error = error.and(Span::new(start + also.0, start + also.1), "");

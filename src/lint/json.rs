@@ -192,19 +192,41 @@ pub enum Notation {
 
 /// Parses `text` as `notation` and returns the value as `JSON.stringify` would write it. A non-finite number is `null`,
 /// and a TOML date is a string with its source text. A YAML file with no document is `null`, and one with several is an
-/// array. A repeated key appears once, at its first position, with its last value. `Err` holds the syntax error's
-/// message.
-pub fn parse_as(notation: Notation, text: &[u8]) -> Result<Json, Vec<u8>> {
+/// array. A repeated key appears once, at its first position, with its last value.
+pub fn parse_as(notation: Notation, text: &[u8]) -> Result<Json, ParseError> {
     with_parsed(notation, text, from_parsed)
-        .map_err(|error| error.message)?
-        .ok_or_else(|| b"This file is nested too deeply".to_vec())
+        .map_err(ParseError::Syntax)?
+        .ok_or(ParseError::TooDeep)
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ParseError {
+    Syntax(SyntaxError),
+    TooDeep,
+}
+
+impl ParseError {
+    pub fn message(&self) -> &[u8] {
+        match self {
+            ParseError::Syntax(error) => error.message(),
+            ParseError::TooDeep => b"This file is nested too deeply",
+        }
+    }
 }
 
 /// A syntax error and its position. Lines and columns start at 1.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyntaxError {
-    pub message: Vec<u8>,
+    /// The first entry in the parser's log.
+    logged: Option<Box<[u8]>>,
     pub line: i32,
     pub column: i32,
+}
+
+impl SyntaxError {
+    pub fn message(&self) -> &[u8] {
+        self.logged.as_deref().unwrap_or(b"Syntax error")
+    }
 }
 
 /// Parses `text` as `notation` with Bun's parser and calls `read` with the value, whose nodes carry their positions in
@@ -229,7 +251,7 @@ pub fn with_parsed<T>(
         let first = log.msgs.get_mut().first().map(|it| &it.data);
         let error_location = first.and_then(|it| it.location.as_ref());
         return Err(SyntaxError {
-            message: first.map_or_else(|| b"Syntax error".to_vec(), |it| it.text.to_vec()),
+            logged: first.map(|it| it.text[..].into()),
             line: error_location.map_or(1, |it| it.line),
             column: error_location.map_or(1, |it| it.column),
         });

@@ -618,7 +618,7 @@ fn patterns(value: &Expr) -> Result<Vec<Vec<u8>>, BunfigError> {
         _ => return expected("string or array", value),
     };
     match all.iter().find_map(|it| glob_error(it)) {
-        Some(pattern_error) => reject(value.loc, &[&pattern_error]),
+        Some(pattern_error) => reject(value.loc, &[&pattern_error.message()]),
         None => Ok(all),
     }
 }

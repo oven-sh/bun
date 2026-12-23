@@ -438,7 +438,7 @@ impl Context<'_, '_> {
             Err(errors) => {
                 self.timing.add(&self.timing.parse, started);
                 let fatal = |it: bun_lint::languages::SyntaxError| LintMessage {
-                    message: [&b"Parsing error: "[..], &it.message].concat().into(),
+                    message: format!("Parsing error: {}", it.reason).into_bytes().into(),
                     line: it.line,
                     column: it.column,
                     ..too_deep()

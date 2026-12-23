@@ -1175,6 +1175,7 @@ dependencies = [
  "bun_yarr",
  "bun_zstd",
  "smallvec",
+ "thiserror",
 ]
 
 [[package]]
@@ -1284,6 +1285,7 @@ dependencies = [
  "bun_format",
  "bun_hash",
  "bun_lint",
+ "thiserror",
 ]
 
 [[package]]

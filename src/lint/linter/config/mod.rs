@@ -95,8 +95,8 @@ pub use rc::{
 pub(crate) use rc::{OxlintChanges, oxlint_changes};
 pub(crate) use rc::{is_oxlint_rule, is_rule_not_built_in};
 use rustc_hash::FxHashMap;
-pub use serde_json::json_for_oxlint;
-pub use shape::glob_error;
+pub use serde_json::{OxlintJsonError, json_for_oxlint};
+pub use shape::{InvalidGlob, glob_error};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::sync::Arc;

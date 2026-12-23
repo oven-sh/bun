@@ -259,7 +259,7 @@ impl<'a, R: Rule> Cx<'a, R> {
             rule: self.base.rule,
             at: None,
             name: "Error",
-            message: error.message().to_vec(),
+            message: error.message(),
         });
     }
 

@@ -7,6 +7,8 @@ use crate::paths;
 use crate::run::Fatal;
 use bun_format::sort_imports::InvalidSettings;
 use bun_lint::js_plugin::Unformatted;
+use bun_lint::json::ParseError;
+use bun_lint::linter::config::InvalidGlob;
 use bun_lint::options::Json;
 
 /// A `Vec<u8>` is a path or a pattern, unless it says otherwise.
@@ -31,8 +33,7 @@ pub(crate) enum Error {
         names: [&'static [u8]; 2],
         directory: Vec<u8>,
     },
-    /// From `glob_error`.
-    InvalidGlobInOverride(Vec<u8>),
+    InvalidGlobInOverride(InvalidGlob),
     IgnorePatternWithParent(Vec<u8>),
     InvalidIgnorePattern(Box<[u8]>),
     EmptyPath,
@@ -57,8 +58,7 @@ pub(crate) enum Error {
     Tailwind(Vec<tailwind::Failure>),
     CannotReadIgnoreFile(Vec<u8>, bun_sys::Error),
     IgnoreFileNotFound(Vec<u8>),
-    /// From `glob_error`.
-    InvalidGlob(Vec<u8>),
+    InvalidGlob(InvalidGlob),
     SymbolicLink(Vec<u8>),
     NegatedFile(Vec<u8>),
     EmptyDirectory(Vec<u8>),
@@ -75,8 +75,7 @@ pub(crate) enum Error {
 
 #[derive(Clone)]
 pub(crate) enum Unloadable {
-    /// From `json::parse_as`.
-    Syntax(Vec<u8>),
+    Syntax(ParseError),
     RepeatedKey(RepeatedKey),
     /// A boolean or a number.
     NotAnObject(Json),
@@ -157,7 +156,9 @@ impl Error {
                 directory,
                 b".",
             ],
-            Error::InvalidGlobInOverride(error) => &[b"Failed to parse configuration.\n", error],
+            Error::InvalidGlobInOverride(error) => {
+                &[b"Failed to parse configuration.\n", &error.message()]
+            }
             Error::IgnorePatternWithParent(pattern) => &[
                 b"Failed to parse configuration.\nInvalid pattern `",
                 pattern,
@@ -196,7 +197,8 @@ impl Error {
                 &[b"Unable to read '", path, b"': ", &describe(error)]
             }
             Error::IgnoreFileNotFound(path) => &[path, b": File not found"],
-            Error::InvalidGlob(error) | Error::Pipe(error) => &[error],
+            Error::InvalidGlob(error) => &[&error.message()],
+            Error::Pipe(error) => &[error],
             Error::SymbolicLink(path) => &[
                 b"Explicitly specified pattern \"",
                 path,
@@ -246,7 +248,7 @@ impl Error {
 impl Unloadable {
     fn message(&self, path: &[u8]) -> Vec<u8> {
         match self {
-            Unloadable::Syntax(why) => why.clone(),
+            Unloadable::Syntax(why) => why.message().to_vec(),
             Unloadable::RepeatedKey(key) => yaml_message(key),
             Unloadable::NotAnObject(json) => {
                 let kind: &[u8] = match json {

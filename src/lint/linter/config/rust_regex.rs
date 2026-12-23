@@ -7,7 +7,7 @@
 
 use bun_core::strings;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 struct Position {
     offset: usize,
     line: usize,
@@ -15,17 +15,16 @@ struct Position {
     column: usize,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 struct Span {
     start: Position,
     end: Position,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Error {
-    kind: &'static str,
+    kind: ErrorKind,
     span: Span,
-    /// The span of the first of two conflicting items.
-    original: Option<Span>,
 }
 
 type Parsed<T> = Result<T, Error>;
@@ -76,20 +75,81 @@ enum Group {
     Open(Span, Flags),
 }
 
-const DECIMAL_EMPTY: &str = "decimal literal empty";
-const COUNT_EMPTY: &str = "repetition quantifier expects a valid decimal";
-const COUNT_UNCLOSED: &str = "unclosed counted repetition";
-const REPETITION_MISSING: &str = "repetition operator missing expression";
-const ESCAPE_EOF: &str = "incomplete escape sequence, reached end of pattern prematurely";
-const BACKREFERENCE: &str = "backreferences are not supported";
-const CLASS_UNCLOSED: &str = "unclosed character class";
-const GROUP_UNCLOSED: &str = "unclosed group";
-const GROUP_UNOPENED: &str = "unopened group";
-const NAME_EOF: &str = "unclosed capture group name";
-const HEX_INVALID: &str = "hexadecimal literal is not a Unicode scalar value";
-const HEX_DIGIT: &str = "invalid hexadecimal digit";
-const INVALID_UTF8: &str = "pattern can match invalid UTF-8";
-const NO_UNICODE: &str = "Unicode not allowed here";
+#[derive(Copy, Clone, PartialEq, Eq, Debug, thiserror::Error)]
+enum ErrorKind {
+    #[error("invalid escape sequence found in character class")]
+    ClassEscapeInvalid,
+    #[error("invalid character class range, the start must be <= the end")]
+    ClassRangeInvalid,
+    #[error("invalid range boundary, must be a literal")]
+    ClassRangeLiteral,
+    #[error("unclosed character class")]
+    ClassUnclosed,
+    #[error("decimal literal invalid")]
+    DecimalInvalid,
+    #[error("hexadecimal literal empty")]
+    EscapeHexEmpty,
+    #[error("hexadecimal literal is not a Unicode scalar value")]
+    EscapeHexInvalid,
+    #[error("invalid hexadecimal digit")]
+    EscapeHexInvalidDigit,
+    #[error("incomplete escape sequence, reached end of pattern prematurely")]
+    EscapeUnexpectedEof,
+    #[error("unrecognized escape sequence")]
+    EscapeUnrecognized,
+    #[error("dangling flag negation operator")]
+    FlagDanglingNegation,
+    #[error("duplicate flag")]
+    FlagDuplicate { original: Span },
+    #[error("flag negation operator repeated")]
+    FlagRepeatedNegation { original: Span },
+    #[error("expected flag but got end of regex")]
+    FlagUnexpectedEof,
+    #[error("unrecognized flag")]
+    FlagUnrecognized,
+    #[error("duplicate capture group name")]
+    GroupNameDuplicate { original: Span },
+    #[error("empty capture group name")]
+    GroupNameEmpty,
+    #[error("invalid capture group character")]
+    GroupNameInvalid,
+    #[error("unclosed capture group name")]
+    GroupNameUnexpectedEof,
+    #[error("unclosed group")]
+    GroupUnclosed,
+    #[error("unopened group")]
+    GroupUnopened,
+    #[error("pattern can match invalid UTF-8")]
+    InvalidUtf8,
+    #[error("repetition quantifier expects a valid decimal")]
+    RepetitionCountDecimalEmpty,
+    #[error("invalid repetition count range, the start must be <= the end")]
+    RepetitionCountInvalid,
+    #[error("unclosed counted repetition")]
+    RepetitionCountUnclosed,
+    #[error("repetition operator missing expression")]
+    RepetitionMissing,
+    #[error("special word boundary assertion is either unclosed or contains an invalid character")]
+    SpecialWordBoundaryUnclosed,
+    #[error(
+        "unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half"
+    )]
+    SpecialWordBoundaryUnrecognized,
+    #[error(
+        "found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace"
+    )]
+    SpecialWordOrRepetitionUnexpectedEof,
+    #[error("invalid Unicode character class")]
+    UnicodeClassInvalid,
+    #[error("Unicode not allowed here")]
+    UnicodeNotAllowed,
+    #[error("Unicode property not found")]
+    UnicodePropertyNotFound,
+    #[error("backreferences are not supported")]
+    UnsupportedBackreference,
+    #[error("look-around, including look-ahead and look-behind, is not supported")]
+    UnsupportedLookAround,
+}
 
 struct Parser<'p> {
     pattern: &'p str,
@@ -141,12 +201,8 @@ fn is_capture_char(c: char, is_first: bool) -> bool {
 }
 
 #[optimize(size)]
-fn error<T>(span: Span, kind: &'static str) -> Parsed<T> {
-    Err(Error {
-        kind,
-        span,
-        original: None,
-    })
+fn error<T>(span: Span, kind: ErrorKind) -> Parsed<T> {
+    Err(Error { kind, span })
 }
 
 #[optimize(size)]
@@ -296,19 +352,15 @@ impl<'p> Parser<'p> {
     }
 
     #[optimize(size)]
-    fn defer_error(&mut self, span: Span, kind: &'static str) {
+    fn defer_error(&mut self, span: Span, kind: ErrorKind) {
         if self.deferred_error.is_none() {
-            self.deferred_error = Some(Error {
-                kind,
-                span,
-                original: None,
-            });
+            self.deferred_error = Some(Error { kind, span });
         }
     }
 
     /// With `(?-u)` a pattern matches bytes, and it must not match invalid UTF-8.
     #[optimize(size)]
-    fn defer_error_unless_unicode(&mut self, span: Span, kind: &'static str) {
+    fn defer_error_unless_unicode(&mut self, span: Span, kind: ErrorKind) {
         if !self.modes.unicode {
             self.defer_error(span, kind);
         }
@@ -347,7 +399,7 @@ impl<'p> Parser<'p> {
             top = self.stack_group.pop();
         }
         let Some(GroupState::Group { modes, .. }) = top else {
-            return error(self.span_char(), GROUP_UNOPENED);
+            return error(self.span_char(), ErrorKind::GroupUnopened);
         };
         self.modes = modes;
         self.bump();
@@ -361,7 +413,7 @@ impl<'p> Parser<'p> {
             top = self.stack_group.pop();
         }
         match top {
-            Some(GroupState::Group { span, .. }) => error(span, GROUP_UNCLOSED),
+            Some(GroupState::Group { span, .. }) => error(span, ErrorKind::GroupUnclosed),
             _ => Ok(()),
         }
     }
@@ -369,7 +421,10 @@ impl<'p> Parser<'p> {
     #[optimize(size)]
     fn unclosed_class_error<T>(&self) -> Parsed<T> {
         let open = self.stack_class.iter().rev().find_map(|it| *it);
-        error(open.map_or_else(|| self.span(), |it| it.0), CLASS_UNCLOSED)
+        error(
+            open.map_or_else(|| self.span(), |it| it.0),
+            ErrorKind::ClassUnclosed,
+        )
     }
 
     #[optimize(size)]
@@ -415,7 +470,7 @@ impl<'p> Parser<'p> {
     #[optimize(size)]
     fn parse_uncounted_repetition(&mut self, last: Last) -> Parsed<Last> {
         if last != Last::Expression {
-            return error(self.span(), REPETITION_MISSING);
+            return error(self.span(), ErrorKind::RepetitionMissing);
         }
         if self.bump() && self.char() == '?' {
             self.bump();
@@ -427,38 +482,35 @@ impl<'p> Parser<'p> {
     fn parse_counted_repetition(&mut self, last: Last) -> Parsed<Last> {
         let start = self.pos;
         if last != Last::Expression {
-            return error(self.span(), REPETITION_MISSING);
+            return error(self.span(), ErrorKind::RepetitionMissing);
         }
         if !self.bump_and_bump_space() {
-            return error(self.span_from(start), COUNT_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::RepetitionCountUnclosed);
         }
-        let count_start = self.parse_count();
+        let count_start = self.parse_decimal();
         if self.is_eof() {
-            return error(self.span_from(start), COUNT_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::RepetitionCountUnclosed);
         }
         let mut is_valid = true;
         if self.char() == ',' {
             if !self.bump_and_bump_space() {
-                return error(self.span_from(start), COUNT_UNCLOSED);
+                return error(self.span_from(start), ErrorKind::RepetitionCountUnclosed);
             }
             let count_start = count_start?;
             if self.char() != '}' {
-                is_valid = count_start <= self.parse_count()?;
+                is_valid = count_start <= self.parse_decimal()?;
             }
         } else {
             count_start?;
         }
         if self.is_eof() || self.char() != '}' {
-            return error(self.span_from(start), COUNT_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::RepetitionCountUnclosed);
         }
         if self.bump_and_bump_space() && self.char() == '?' {
             self.bump();
         }
         if !is_valid {
-            return error(
-                self.span_from(start),
-                "invalid repetition count range, the start must be <= the end",
-            );
+            return error(self.span_from(start), ErrorKind::RepetitionCountInvalid);
         }
         Ok(Last::Expression)
     }
@@ -471,7 +523,7 @@ impl<'p> Parser<'p> {
         if self.is_lookaround_prefix() {
             return error(
                 self.span_from(open_span.start),
-                "look-around, including look-ahead and look-behind, is not supported",
+                ErrorKind::UnsupportedLookAround,
             );
         }
         let inner_span = self.span();
@@ -483,13 +535,13 @@ impl<'p> Parser<'p> {
             return Ok(Group::Open(open_span, Flags::default()));
         }
         if self.is_eof() {
-            return error(open_span, GROUP_UNCLOSED);
+            return error(open_span, ErrorKind::GroupUnclosed);
         }
         let (is_empty, flags) = self.parse_flags()?;
         let char_end = self.char();
         self.bump();
         match char_end {
-            ')' if is_empty => error(inner_span, REPETITION_MISSING),
+            ')' if is_empty => error(inner_span, ErrorKind::RepetitionMissing),
             ')' => Ok(Group::SetFlags(flags)),
             _ => Ok(Group::Open(open_span, flags)),
         }
@@ -498,12 +550,12 @@ impl<'p> Parser<'p> {
     #[optimize(size)]
     fn parse_capture_name(&mut self) -> Parsed<()> {
         if self.is_eof() {
-            return error(self.span(), NAME_EOF);
+            return error(self.span(), ErrorKind::GroupNameUnexpectedEof);
         }
         let start = self.pos;
         while self.char() != '>' {
             if !is_capture_char(self.char(), self.pos == start) {
-                return error(self.span_char(), "invalid capture group character");
+                return error(self.span_char(), ErrorKind::GroupNameInvalid);
             }
             if !self.bump() {
                 break;
@@ -511,7 +563,7 @@ impl<'p> Parser<'p> {
         }
         let span = self.span_from(start);
         if self.is_eof() {
-            return error(self.span(), NAME_EOF);
+            return error(self.span(), ErrorKind::GroupNameUnexpectedEof);
         }
         self.bump();
         let name = (self.pattern)
@@ -519,14 +571,10 @@ impl<'p> Parser<'p> {
             .unwrap_or_default();
         if name.is_empty() {
             let at = Span { start, end: start };
-            return error(at, "empty capture group name");
+            return error(at, ErrorKind::GroupNameEmpty);
         }
-        if let Some(known) = self.capture_names.iter().find(|it| it.0 == name) {
-            return Err(Error {
-                kind: "duplicate capture group name",
-                span,
-                original: Some(known.1),
-            });
+        if let Some(&(_, original)) = self.capture_names.iter().find(|it| it.0 == name) {
+            return error(span, ErrorKind::GroupNameDuplicate { original });
         }
         self.capture_names.push((name, span));
         Ok(())
@@ -541,25 +589,21 @@ impl<'p> Parser<'p> {
             let (c, span) = (self.char(), self.span_char());
             last_was_negation = (c == '-').then_some(span);
             if !matches!(c, '-' | 'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x') {
-                return error(span, "unrecognized flag");
+                return error(span, ErrorKind::FlagUnrecognized);
             }
-            if let Some(known) = items.iter().find(|it| it.0 == c) {
-                return Err(Error {
-                    kind: match c {
-                        '-' => "flag negation operator repeated",
-                        _ => "duplicate flag",
-                    },
-                    span,
-                    original: Some(known.1),
-                });
+            if let Some(&(_, original)) = items.iter().find(|it| it.0 == c) {
+                return match c {
+                    '-' => error(span, ErrorKind::FlagRepeatedNegation { original }),
+                    _ => error(span, ErrorKind::FlagDuplicate { original }),
+                };
             }
             items.push((c, span));
             if !self.bump() {
-                return error(self.span(), "expected flag but got end of regex");
+                return error(self.span(), ErrorKind::FlagUnexpectedEof);
             }
         }
         if let Some(span) = last_was_negation {
-            return error(span, "dangling flag negation operator");
+            return error(span, ErrorKind::FlagDanglingNegation);
         }
         let negation = items.iter().position(|it| it.0 == '-');
         let state_of = |flag: char| {
@@ -577,7 +621,7 @@ impl<'p> Parser<'p> {
     fn parse_primitive(&mut self) -> Parsed<()> {
         match self.char() {
             '\\' => return self.parse_escape(false).map(|_| ()),
-            '.' => self.defer_error_unless_unicode(self.span_char(), INVALID_UTF8),
+            '.' => self.defer_error_unless_unicode(self.span_char(), ErrorKind::InvalidUtf8),
             _ => {}
         }
         self.bump();
@@ -588,36 +632,43 @@ impl<'p> Parser<'p> {
     fn parse_escape(&mut self, is_in_class: bool) -> Parsed<(Primitive, Span)> {
         let start = self.pos;
         if !self.bump() {
-            return error(self.span_from(start), ESCAPE_EOF);
+            return error(self.span_from(start), ErrorKind::EscapeUnexpectedEof);
         }
         let c = self.char();
         match c {
             '0'..='9' => {
                 let end = self.span_char().end;
-                return error(Span { start, end }, BACKREFERENCE);
+                return error(Span { start, end }, ErrorKind::UnsupportedBackreference);
             }
             'x' | 'u' | 'U' => {
                 let (c, end, is_byte) = self.parse_hex()?;
                 let span = Span { start, end };
                 match c.is_ascii() {
-                    false if is_byte => self.defer_error_unless_unicode(span, INVALID_UTF8),
-                    false if is_in_class => self.defer_error_unless_unicode(span, NO_UNICODE),
+                    false if is_byte => {
+                        self.defer_error_unless_unicode(span, ErrorKind::InvalidUtf8)
+                    }
+                    false if is_in_class => {
+                        self.defer_error_unless_unicode(span, ErrorKind::UnicodeNotAllowed)
+                    }
                     _ => {}
                 }
                 return Ok((Primitive::Literal(c), span));
             }
             'p' | 'P' => {
                 let is_known = self.parse_unicode_class()?;
-                self.defer_error_unless_unicode(self.span_from(start), NO_UNICODE);
+                self.defer_error_unless_unicode(
+                    self.span_from(start),
+                    ErrorKind::UnicodeNotAllowed,
+                );
                 if !is_known {
-                    self.defer_error(self.span_from(start), "Unicode property not found");
+                    self.defer_error(self.span_from(start), ErrorKind::UnicodePropertyNotFound);
                 }
                 return Ok((Primitive::Class, self.span_from(start)));
             }
             'd' | 's' | 'w' | 'D' | 'S' | 'W' => {
                 self.bump();
                 if c.is_ascii_uppercase() {
-                    self.defer_error_unless_unicode(self.span_from(start), INVALID_UTF8);
+                    self.defer_error_unless_unicode(self.span_from(start), ErrorKind::InvalidUtf8);
                 }
                 return Ok((Primitive::Class, self.span_from(start)));
             }
@@ -643,7 +694,7 @@ impl<'p> Parser<'p> {
                 Ok((Primitive::Assertion, self.span_from(start)))
             }
             'A' | 'z' | 'B' | '<' | '>' => Ok((Primitive::Assertion, span)),
-            _ => error(span, "unrecognized escape sequence"),
+            _ => error(span, ErrorKind::EscapeUnrecognized),
         }
     }
 
@@ -654,7 +705,7 @@ impl<'p> Parser<'p> {
         if !self.bump_and_bump_space() {
             return error(
                 self.span_from(wb_start),
-                "found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace",
+                ErrorKind::SpecialWordOrRepetitionUnexpectedEof,
             );
         }
         let start_contents = self.pos;
@@ -670,17 +721,14 @@ impl<'p> Parser<'p> {
         if self.is_eof() || self.char() != '}' {
             return error(
                 self.span_from(start),
-                "special word boundary assertion is either unclosed or contains an invalid character",
+                ErrorKind::SpecialWordBoundaryUnclosed,
             );
         }
         let contents = self.span_from(start_contents);
         self.bump();
         match &name[..] {
             "start" | "end" | "start-half" | "end-half" => Ok(()),
-            _ => error(
-                contents,
-                "unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half",
-            ),
+            _ => error(contents, ErrorKind::SpecialWordBoundaryUnrecognized),
         }
     }
 
@@ -693,7 +741,7 @@ impl<'p> Parser<'p> {
             _ => 8,
         };
         if !self.bump_and_bump_space() {
-            return error(self.span(), ESCAPE_EOF);
+            return error(self.span(), ErrorKind::EscapeUnexpectedEof);
         }
         let (c, end) = match self.char() {
             '{' => return self.parse_hex_brace().map(|(c, end)| (c, end, false)),
@@ -708,17 +756,17 @@ impl<'p> Parser<'p> {
         let start = self.pos;
         for i in 0..digits {
             if i > 0 && !self.bump_and_bump_space() {
-                return error(self.span(), ESCAPE_EOF);
+                return error(self.span(), ErrorKind::EscapeUnexpectedEof);
             }
             if !self.char().is_ascii_hexdigit() {
-                return error(self.span_char(), HEX_DIGIT);
+                return error(self.span_char(), ErrorKind::EscapeHexInvalidDigit);
             }
             hex.push(self.char());
         }
         self.bump_and_bump_space();
         match scalar_of(&hex) {
             Some(c) => Ok((c, self.pos)),
-            None => error(self.span_from(start), HEX_INVALID),
+            None => error(self.span_from(start), ErrorKind::EscapeHexInvalid),
         }
     }
 
@@ -729,21 +777,21 @@ impl<'p> Parser<'p> {
         let start = self.span_char().end;
         while self.bump_and_bump_space() && self.char() != '}' {
             if !self.char().is_ascii_hexdigit() {
-                return error(self.span_char(), HEX_DIGIT);
+                return error(self.span_char(), ErrorKind::EscapeHexInvalidDigit);
             }
             hex.push(self.char());
         }
         if self.is_eof() {
-            return error(self.span_from(brace_pos), ESCAPE_EOF);
+            return error(self.span_from(brace_pos), ErrorKind::EscapeUnexpectedEof);
         }
         let end = self.pos;
         self.bump_and_bump_space();
         if hex.is_empty() {
-            return error(self.span_from(brace_pos), "hexadecimal literal empty");
+            return error(self.span_from(brace_pos), ErrorKind::EscapeHexEmpty);
         }
         match scalar_of(&hex) {
             Some(c) => Ok((c, self.pos)),
-            None => error(Span { start, end }, HEX_INVALID),
+            None => error(Span { start, end }, ErrorKind::EscapeHexInvalid),
         }
     }
 
@@ -763,24 +811,12 @@ impl<'p> Parser<'p> {
             self.bump_and_bump_space();
         }
         if digits.is_empty() {
-            return error(span, DECIMAL_EMPTY);
+            return error(span, ErrorKind::RepetitionCountDecimalEmpty);
         }
         match digits.parse() {
             Ok(number) => Ok(number),
-            Err(_) => error(span, "decimal literal invalid"),
+            Err(_) => error(span, ErrorKind::DecimalInvalid),
         }
-    }
-
-    /// `parse_decimal` in a counted repetition.
-    #[optimize(size)]
-    fn parse_count(&mut self) -> Parsed<u32> {
-        self.parse_decimal().map_err(|it| Error {
-            kind: match it.kind {
-                DECIMAL_EMPTY => COUNT_EMPTY,
-                kind => kind,
-            },
-            ..it
-        })
     }
 
     #[optimize(size)]
@@ -803,7 +839,10 @@ impl<'p> Parser<'p> {
                     let open = self.stack_class.pop().flatten();
                     self.bump();
                     if let Some((open, true)) = open {
-                        self.defer_error_unless_unicode(self.span_from(open.start), INVALID_UTF8);
+                        self.defer_error_unless_unicode(
+                            self.span_from(open.start),
+                            ErrorKind::InvalidUtf8,
+                        );
                     }
                     if self.stack_class.is_empty() {
                         return Ok(());
@@ -829,10 +868,7 @@ impl<'p> Parser<'p> {
         }
         if self.char() != '-' || matches!(self.peek_space(), Some(']' | '-')) {
             return match first {
-                Primitive::Assertion => error(
-                    first_span,
-                    "invalid escape sequence found in character class",
-                ),
+                Primitive::Assertion => error(first_span, ErrorKind::ClassEscapeInvalid),
                 _ => Ok(()),
             };
         }
@@ -840,22 +876,18 @@ impl<'p> Parser<'p> {
             return self.unclosed_class_error();
         }
         let (second, second_span) = self.parse_set_class_item()?;
-        const NO_LITERAL: &str = "invalid range boundary, must be a literal";
         let Primitive::Literal(start) = first else {
-            return error(first_span, NO_LITERAL);
+            return error(first_span, ErrorKind::ClassRangeLiteral);
         };
         let Primitive::Literal(end) = second else {
-            return error(second_span, NO_LITERAL);
+            return error(second_span, ErrorKind::ClassRangeLiteral);
         };
         if start > end {
             let span = Span {
                 start: first_span.start,
                 end: second_span.end,
             };
-            return error(
-                span,
-                "invalid character class range, the start must be <= the end",
-            );
+            return error(span, ErrorKind::ClassRangeInvalid);
         }
         Ok(())
     }
@@ -867,7 +899,7 @@ impl<'p> Parser<'p> {
         }
         let item = (Primitive::Literal(self.char()), self.span_char());
         if !self.char().is_ascii() {
-            self.defer_error_unless_unicode(item.1, NO_UNICODE);
+            self.defer_error_unless_unicode(item.1, ErrorKind::UnicodeNotAllowed);
         }
         self.bump();
         Ok(item)
@@ -878,21 +910,21 @@ impl<'p> Parser<'p> {
     fn parse_set_class_open(&mut self) -> Parsed<(Span, bool)> {
         let start = self.pos;
         if !self.bump_and_bump_space() {
-            return error(self.span_from(start), CLASS_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::ClassUnclosed);
         }
         let is_negated = self.char() == '^';
         if is_negated && !self.bump_and_bump_space() {
-            return error(self.span_from(start), CLASS_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::ClassUnclosed);
         }
         let mut is_empty = true;
         while self.char() == '-' {
             is_empty = false;
             if !self.bump_and_bump_space() {
-                return error(Span { start, end: start }, CLASS_UNCLOSED);
+                return error(Span { start, end: start }, ErrorKind::ClassUnclosed);
             }
         }
         if is_empty && self.char() == ']' && !self.bump_and_bump_space() {
-            return error(self.span_from(start), CLASS_UNCLOSED);
+            return error(self.span_from(start), ErrorKind::ClassUnclosed);
         }
         Ok((self.span_from(start), is_negated))
     }
@@ -939,7 +971,7 @@ impl<'p> Parser<'p> {
         if !is_ascii_class {
             self.pos = start;
         } else if is_negated {
-            self.defer_error_unless_unicode(self.span_from(start), INVALID_UTF8);
+            self.defer_error_unless_unicode(self.span_from(start), ErrorKind::InvalidUtf8);
         }
         is_ascii_class
     }
@@ -948,18 +980,18 @@ impl<'p> Parser<'p> {
     #[optimize(size)]
     fn parse_unicode_class(&mut self) -> Parsed<bool> {
         if !self.bump_and_bump_space() {
-            return error(self.span(), ESCAPE_EOF);
+            return error(self.span(), ErrorKind::EscapeUnexpectedEof);
         }
         match self.char() {
             '{' => {
                 while self.bump_and_bump_space() && self.char() != '}' {}
                 if self.is_eof() {
-                    return error(self.span(), ESCAPE_EOF);
+                    return error(self.span(), ErrorKind::EscapeUnexpectedEof);
                 }
                 self.bump();
                 Ok(true)
             }
-            '\\' => error(self.span_char(), "invalid Unicode character class"),
+            '\\' => error(self.span_char(), ErrorKind::UnicodeClassInvalid),
             c => {
                 self.bump_and_bump_space();
                 let category = c.to_ascii_uppercase();
@@ -992,12 +1024,11 @@ fn describe(pattern: &[u8], error: &Error) -> Vec<u8> {
         _ => line_count.to_string().len(),
     };
     // In pattern order.
-    let spans: Vec<Span> = match error.original {
-        Some(original) if original.start.offset <= error.span.start.offset => {
-            vec![original, error.span]
-        }
-        Some(original) => vec![error.span, original],
-        None => vec![error.span],
+    let spans: Vec<Span> = match error.kind {
+        ErrorKind::FlagDuplicate { original }
+        | ErrorKind::FlagRepeatedNegation { original }
+        | ErrorKind::GroupNameDuplicate { original } => vec![original, error.span],
+        _ => vec![error.span],
     };
     let is_multi_line = strings::contains_char(pattern, b'\n');
     let divider = [b'~'; 79];
@@ -1047,13 +1078,25 @@ fn describe(pattern: &[u8], error: &Error) -> Vec<u8> {
         }
     }
     out.extend_from_slice(b"error: ");
-    out.extend_from_slice(error.kind.as_bytes());
+    out.extend_from_slice(error.kind.to_string().as_bytes());
     out
 }
 
-/// The printed error of `regex::Regex::new(pattern)`. `None` if the syntax is fine.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct SyntaxError {
+    pattern: Box<[u8]>,
+    error: Error,
+}
+
+impl SyntaxError {
+    pub(super) fn message(&self) -> Vec<u8> {
+        describe(&self.pattern, &self.error)
+    }
+}
+
+/// The error of `regex::Regex::new(pattern)`. `None` if the syntax is fine.
 #[optimize(size)]
-pub(super) fn syntax_error(pattern: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn syntax_error(pattern: &[u8]) -> Option<SyntaxError> {
     let text = std::str::from_utf8(pattern).ok()?;
     let mut parser = Parser {
         pattern: text,
@@ -1072,5 +1115,8 @@ pub(super) fn syntax_error(pattern: &[u8]) -> Option<Vec<u8>> {
         deferred_error: None,
     };
     let error = parser.parse().err().or(parser.deferred_error)?;
-    Some(describe(pattern, &error))
+    Some(SyntaxError {
+        pattern: pattern.into(),
+        error,
+    })
 }

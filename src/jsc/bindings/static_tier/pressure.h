@@ -128,8 +128,7 @@ RARE void relieve_both(void) {
 
 // In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
-  i64 free = (last_page_limit() - std::max(first_own_page, FIRST_PAGE) - state.used_pages) * PAGE;
-  return { free - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
 }
 // While clients wait.
 RARE void relieve_for_clients(void) {

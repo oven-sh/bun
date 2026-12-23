@@ -98,9 +98,16 @@ struct GiftWriter {
   }
   // Of memory, and whether the engine's collector has not made up for the copies. It gets nothing of one long chain.
   B is_short = false, is_stuck = false;
-  ALWAYS_INLINE B is_enough(void) const {
+  // The system is asked once for every 64 MB.
+  u32 asked_at = 0;
+  B can_heap_grow = false;
+  [[gnu::cold]] B may_fill_heap(void) {
+    if (u32 step = state.used_pages >> 13; std::exchange(asked_at, step) != step) can_heap_grow = could_extend_heap(MAX_HEAP_FOR_GIFTS);
+    return !can_heap_grow && !memory_ends_first;
+  }
+  ALWAYS_INLINE B is_enough(void) {
     if (UNLIKELY(is_short) && (may_come_back || is_stuck || holders.size() > 1 << 14)) return true;
-    return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS && !memory_ends_first;
+    return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS && may_fill_heap();
   }
   void add(JSValue x) {
     JSObject* o = x.getObject();

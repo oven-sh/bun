@@ -410,7 +410,7 @@ static void far_pad(P a, u64 rep, u64 length) {
 }
 // It stays as it is if there is no room.
 static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
-  if (*far > MAX_LENGTH || (*far > MAX_PADDED / 4 && lacks_pages_for((rep >= AS_N ? 9ul : 5ul) * *far))) return;
+  if (*far > MAX_LENGTH || (*far > MAX_PADDED / 4 && cannot_get_pages_for((rep >= AS_N ? 9ul : 5ul) * *far))) return;
   need_table(ref), far_pad(a, rep, std::exchange(*far, 0));
   B is_empty = true;
   EACH_ENTRY(e, TABLE(ref)) {

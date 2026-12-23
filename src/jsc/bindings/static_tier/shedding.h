@@ -27,7 +27,7 @@ RARE void review_room(void) {
   }
   conceded_room = WANTED_ROOM - usual, reviewed_pages = state.used_pages, review_step = 128 + room / 16 / PAGE;
 }
-static B has_free_kilobytes(u64 count) { return !is_short_of(count << 10); }
+static B has_free_kilobytes(u64 count) { return !is_short_of(count << 10) || could_extend_heap(count << 10); }
 // Before the program takes on more work. It may collect. Returns how often it has found the heap too full.
 static i64 shed_load(void) {
   if (UNLIKELY(page_top * PAGE + WANTED_ROOM > heap_end()) && std::abs((i64)state.used_pages - reviewed_pages) >= review_step && !STRESSING) review_room();

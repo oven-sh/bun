@@ -398,6 +398,9 @@ RARE void evict_strings(void);
 RARE B would_eviction_help(u64 bytes);
 // Whether all free pages together may be fewer than that.
 INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + bytes > heap_end(); }
+// These two count on what is not mapped yet. The first does not ask the system.
+INLINE i64 room_in_heap(void) { return (last_page_limit() - std::max(first_own_page, FIRST_PAGE) - state.used_pages) * PAGE; }
+INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !could_extend_heap(bytes); }
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B makes_room(u64 bytes) {
@@ -437,7 +440,7 @@ static i64 haste;
 INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;
-// Whether the memory will run out before the heap does.
+// Whether the memory will run out before what is mapped of the heap does.
 NO_ROOT B memory_ends_first;
 OUTLINE P take_from_span(u64 bytes, B zeroed = false), alloc_in_span(u64 bytes);
 INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }
@@ -700,7 +703,7 @@ static void array_expect(u64 length) { expected_length = length; }
 // A length that is far beyond the elements is often only meant as a limit.
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
-  if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if ((length == std::exchange(expected_length, 0) && (i64)(8 * length + (HEAP_END - HEAP) / 4) < room_in_heap()) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
   if (length <= 2 * gathered_length && 2 * length >= gathered_length) {
     if (was_padding_used()) return trusted_padding = { 0, length }, false;
     gathered_length = 0;
@@ -714,7 +717,7 @@ static B stays_far(u64 length, u64 dense, u64 count) {
   if (!is_far(length, dense, count)) return false;
   if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
   // Looking for room takes too long to do it for each element. Only in parts may this collect.
-  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > heap_end() - PAGE && (dense + count) % 4096) || lacks_pages_for(9 * length);
+  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > heap_end() - PAGE && (dense + count) % 4096) || cannot_get_pages_for(9 * length);
   if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return gathered_length = length, trusted_padding = {}, false;
   return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
 }

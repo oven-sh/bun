@@ -4,9 +4,10 @@ use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
-use crate::load::contents::worker_entries::source_path_of;
+use crate::load::contents::worker_entries::{source_path_of, without_separators_of_run};
 use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::loaders::{HostLoaderKind, host_loader_kind, loader_by_path, to_host_loader};
+use crate::load::module_paths::PathStyle;
 use crate::load::sources::{SourceKind, parsed_source};
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
@@ -17,7 +18,6 @@ use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer, find_type_attribute};
 use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_ast::Loader;
-use bun_paths::to_portable;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
@@ -59,8 +59,13 @@ pub(super) fn collect_entry_point_paths(
         .collect()
 }
 
-fn folder_of(path: &[u8]) -> &[u8] {
-    let end = path.iter().rposition(|&byte| bun_paths::is_sep(byte));
+fn folder_of(path: &[u8], style: PathStyle) -> &[u8] {
+    let separators: &[u8] = if cfg!(windows) || style == PathStyle::Windows {
+        b"/\\"
+    } else {
+        b"/"
+    };
+    let end = bun_core::strings::last_index_of_any(path, separators);
     &path[..end.unwrap_or(0)]
 }
 
@@ -155,6 +160,11 @@ pub(super) fn encode_forms(
     forms.flatten().collect()
 }
 
+fn public_path_to_split(sources: &Sources, file: FileId) -> Vec<u8> {
+    let style = PathStyle::of_root_of_executable(sources.root_of_executable().unwrap_or_default());
+    without_separators_of_run(sources.public_path(file).to_vec(), style)
+}
+
 fn list_folders(path_of_file: &[u8]) -> Vec<&[u8]> {
     let mut folders: Vec<&[u8]> = Vec::new();
     for part in bun_core::strings::split(path_of_file, b"/") {
@@ -214,7 +224,7 @@ fn find_folder_looked_from(
     };
     let from_file = |known: FileId| {
         let name = files.module(known).file_name();
-        find_public_folder(&looked_from, name, &to_portable(sources.public_path(known)))
+        find_public_folder(&looked_from, name, &public_path_to_split(sources, known))
     };
     from_file(file).or_else(|| from_file(found))
 }
@@ -307,7 +317,7 @@ pub(super) fn collect_names_followed(
         {
             continue;
         }
-        let public_path = to_portable(sources.public_path(load.asked_in));
+        let public_path = public_path_to_split(sources, load.asked_in);
         let folder = list_folders(&public_path).join(&b'/');
         let found = || Some(sources.public_path(load.leads_to).to_vec());
         names.push(FollowedName {
@@ -341,13 +351,14 @@ pub(super) fn collect_folder_paths(
     left_out: &[FileId],
 ) -> Vec<FolderPaths> {
     let (files, sources) = (project.loaded.files(), &project.sources);
+    let style = PathStyle::of_root_of_executable(sources.root_of_executable().unwrap_or_default());
     let compiled = files.compiled_files().iter();
     let mut folders: Vec<(&[u8], &[u8])> = compiled
         .filter(|file| left_out.binary_search(file).is_err())
         .map(|&file| {
             (
-                folder_of(sources.public_path(file)),
-                folder_of(to_native(files.module(file).file_name())),
+                folder_of(sources.public_path(file), style),
+                folder_of(to_native(files.module(file).file_name()), PathStyle::Posix),
             )
         })
         .collect();

@@ -1,10 +1,10 @@
 //! A compiled program in a file of its own, which a Bun that holds no program runs: the graph, then a [`Trailer`].
 
-use bun_core::{Environment, Global, ZStr};
+use bun_core::{Global, ZStr};
 use bun_exe_format::build_id;
+use bun_options_types::compile_target::CompileTarget;
 use bun_resolver::compiled_program::ProgramFileStart;
 use bun_sys::{Fd, File, Maybe, O};
-use const_format::concatcp;
 
 use crate::StandaloneModuleGraph::{CompileError, ExecutableDetails, write_in_place_of_executable};
 
@@ -14,30 +14,30 @@ const ROOM_OF_LAUNCHER: usize = 64 * 1024;
 const MAGIC: [u8; 16] = *b"\n- Bun program -";
 const ROOM_OF_NAME: usize = 79;
 
-pub const NAME_OF_THIS_BUN: &str = concatcp!(
-    "Bun v",
-    Global::package_json_version_with_revision,
-    " (",
-    Global::os_display,
-    " ",
-    Global::arch_name,
-    if Environment::IS_MUSL { " musl)" } else { ")" },
-);
+/// This version, for the platform of `target`.
+pub fn name_of_bun(target: &CompileTarget) -> String {
+    let version = Global::package_json_version_with_revision;
+    format!("Bun v{version} ({})", target.platform_display())
+}
 
 /// The end of the file. Every version of Bun reads it before the graph, whose layout only the Bun that wrote it knows, so this one never changes.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Trailer {
     pub build_id: [u8; build_id::SIZE],
-    /// `find_process_identity()` of the Bun that wrote the file.
+    /// `find_process_identity()` of the Bun that runs the file.
     pub identity_of_bun: [u8; 16],
-    /// `NAME_OF_THIS_BUN` of that Bun, then zeros.
+    /// `name_of_bun()` of that Bun, then zeros.
     name_of_bun: [u8; ROOM_OF_NAME],
     start: u8,
     magic: [u8; 16],
 }
 bun_core::impl_pod!(Trailer);
-const _: () = assert!(size_of::<Trailer>() == 128 && NAME_OF_THIS_BUN.len() <= ROOM_OF_NAME);
+const _: () = assert!(size_of::<Trailer>() == 128);
+const _: () = assert!(
+    Global::package_json_version_with_revision.len() + "Bun v (Linux arm64 musl)".len()
+        <= ROOM_OF_NAME
+);
 
 impl Trailer {
     /// `None`: another kind of file, or one that has lost its end.
@@ -78,6 +78,7 @@ pub fn is_program_file(path: &ZStr) -> bool {
 pub struct ProgramFileRequest<'a> {
     pub root_dir: Fd,
     pub outfile: &'a [u8],
+    pub target: &'a CompileTarget,
     pub identity_of_bun: [u8; 16],
     /// The shell script of `ProgramFileStart::ByLauncher`.
     pub launcher: Option<Vec<u8>>,
@@ -101,7 +102,8 @@ pub fn write(
         start: start as u8,
         magic: MAGIC,
     };
-    trailer.name_of_bun[..NAME_OF_THIS_BUN.len()].copy_from_slice(NAME_OF_THIS_BUN.as_bytes());
+    let name = name_of_bun(request.target);
+    trailer.name_of_bun[..name.len()].copy_from_slice(name.as_bytes());
     let parts = [&[&head[..]], graph, &[bun_core::bytes_of(&trailer)]].concat();
     write_in_place_of_executable(request.root_dir, request.outfile, &parts, mode)?;
     Ok(ExecutableDetails {

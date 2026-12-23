@@ -323,12 +323,12 @@ pub trait SourceProvider: Sync {
         Vec::new()
     }
 
-    /// The native addons of the installed package in `folder` that this machine can load.
+    /// The native addons of the installed package in `folder` that have the format of the target, and its processor where their first bytes tell.
     fn list_addons_of_package(&self, _folder: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()
     }
 
-    /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
+    /// The shared libraries in the folder of `addon`, a file of an installed package, chosen in the same way.
     fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()
     }

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
-use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_core::strings::{contains_char, is_all_whitespace, split_once_char, trim};
+use bun_options_types::aot_options::{is_absolute_on, spell_for_build_machine};
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -54,7 +55,7 @@ use crate::load::bundled_commonjs::{
 use crate::load::compiler_declarations;
 use crate::load::contents::worker_entries::{
     count_highest_level_on_way, find_file_named_as_in_executable, find_file_on_way,
-    find_way_named_as_in_executable,
+    find_way_named_as_in_executable, with_forward_slashes,
 };
 use crate::load::contents::{ScanInput, scan_file};
 use crate::load::copied_factories;
@@ -254,6 +255,7 @@ pub(crate) struct LoadHost<'a> {
     has_file_that_asks_for_what_unseen_code_finds: AtomicBool,
     levels_above_root: AtomicUsize,
     levels_of_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
+    source_paths_in_texts: Guarded<FxHashSet<Vec<u8>>>,
     data_urls_in_program: Guarded<BTreeSet<Vec<u8>>>,
     holds_texts_of_levels: AtomicBool,
     highest_level_named: AtomicUsize,
@@ -381,6 +383,12 @@ fn find_tail_of_bundled_function(
     is_whole.then(|| hir[function].end as usize - 1..hir[statement].loc.end as usize)
 }
 
+/// The same for a path and for its URL, as far as the URL escapes nothing.
+fn without_scheme(path: &[u8]) -> Vec<u8> {
+    let path = with_forward_slashes(path.strip_prefix(b"file:").unwrap_or(path).to_vec());
+    trim(&path, b"/").to_vec()
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ResolveWhoseFoldersBringNothing {
     pub(crate) file: Vec<u8>,
@@ -431,6 +439,15 @@ impl<'a> LoadHost<'a> {
             self.holds_texts_of_levels.store(true, Ordering::Relaxed);
         }
         Some(path)
+    }
+
+    /// Only while no file is being loaded: what a name leads to must not depend on the order of the threads.
+    pub(crate) fn note_source_paths_in_texts(&self, texts: &[Vec<u8>]) {
+        let Options { aot, paths, .. } = self.input.options;
+        let read = |text| spell_for_build_machine(aot.platform, &paths.root_directory, text);
+        let found = texts.iter().filter_map(|text| read(text));
+        let found = found.map(|path| without_scheme(&path));
+        (self.source_paths_in_texts.lock()).extend(found.filter(|name| !name.is_empty()));
     }
 
     /// Sorted.
@@ -536,6 +553,7 @@ impl<'a> LoadHost<'a> {
             may_start_workers: AtomicBool::new(options.aot.loads_code_from_disk),
             levels_above_root: AtomicUsize::new(0),
             levels_of_texts: Guarded::new(FxHashMap::default()),
+            source_paths_in_texts: Guarded::new(FxHashSet::default()),
             data_urls_in_program: Guarded::new(BTreeSet::new()),
             holds_texts_of_levels: AtomicBool::new(false),
             highest_level_named: AtomicUsize::new(provider.highest_asset_level()),
@@ -1789,6 +1807,23 @@ impl CodeHost for LoadHost<'_> {
         })
     }
 
+    fn is_absolute_at_run_time(&self, specifier: &[u8]) -> bool {
+        is_absolute_on(self.input.options.aot.platform, specifier)
+    }
+
+    // The text of a Worker is the one that the program puts together at run time, from the `__dirname` that it has there. Any other path means the disk of the target.
+    fn read_path_spelled_for_target(&self, written: &[u8]) -> Option<Vec<u8>> {
+        let Options { aot, paths, .. } = self.input.options;
+        let path = spell_for_build_machine(aot.platform, &paths.root_directory, written)?;
+        let name = without_scheme(&path);
+        let is_at_or_below = |in_text: &Vec<u8>| {
+            let below = name.strip_prefix(&in_text[..]);
+            matches!(below, Some([] | [b'/' | b'?' | b'#', ..]))
+        };
+        let in_texts = self.source_paths_in_texts.lock();
+        in_texts.iter().any(is_at_or_below).then_some(path)
+    }
+
     fn holds_modules_with_queries(&self) -> bool {
         !self.input.options.load.runs_tests()
     }
@@ -2526,6 +2561,7 @@ impl CodeHost for LoadHost<'_> {
             is_data: &is_data,
             find_path_at_run_time: &find_path_at_run_time,
             path_style: (!is_host_path(request.path)).then_some(path_style),
+            platform: options.aot.platform,
             write_url: &write_url,
         };
         source.contents = scan_file(request, &source.builtins, &scan);

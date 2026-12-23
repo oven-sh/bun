@@ -42,7 +42,6 @@ What it costs:
 ## When to stay with the JIT
 
 - Your hot code is untyped JavaScript from npm.
-- You build on one platform and deploy to another. `bun compile` only builds for the platform it runs on, so run it in CI or in a container.
 - A library generates its hot code with `new Function`, as some validators and serializers do. [That code is interpreted](/compiler/compatibility#code-from-strings).
 - A dependency replaces methods of [built-in objects](/compiler/compatibility#built-in-objects-are-read-only). Assigning to `Array.prototype.push` throws a `TypeError`.
 - Your program spends its time in [WebAssembly](/compiler/compatibility#webassembly) that it downloads or generates at runtime.
@@ -74,6 +73,24 @@ bun compile ./server.ts --outfile server-aot
 </Tabs>
 
 `bun compile` is short for `bun build --compile --aot` and takes the same flags. Without an entry point, it uses the first of `"bin"`, `"module"` and `"main"` that `package.json` sets, or `index.ts` if there are none.
+
+### Cross-compile
+
+Pass `--target` to build for another operating system or processor. Every [supported target](/compiler/executables#supported-targets) can be built on every platform.
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --target=bun-linux-arm64 --outfile server
+```
+
+- **The version of Bun is the one that compiles.** Machine code is made for one build of the runtime, so a version in the target, like `bun-linux-arm64-v1.2.0`, is an error. An executable that you pass to `--compile-executable-path` has to be the same build, for the platform of the target. Bun downloads releases only: with a canary build, pass the executable of the same revision.
+- **On Alpine, a Linux target means musl.** There, `bun-linux-x64` is the same as `bun-linux-x64-musl`, as with `bun build --compile`. To build for glibc, pass a Bun for glibc to `--compile-executable-path`.
+- **Install the dependencies of the target.** Packages with native addons install a different binary on each platform: `bun install --os=linux --cpu=arm64 --libc=glibc`. The build doesn't warn when a package has no addon for the target. Where it chooses among the addons of a package, it goes by the file format and, except for Windows, the processor, so it doesn't tell glibc, musl, Android and FreeBSD apart.
+- **`__dirname` and `__filename` are spelled for the target.** In an executable for Windows that you build on Linux, `/app/src` is `C:\app\src`. The other way around, `C:\app\src` is `/C/app/src`. With `--obfuscate`, they're paths in the executable.
+- **On Windows, keep the project and its packages on one drive.** In an executable for another system, a module from another drive or share can't load its own files by a path that it makes from `__dirname` when it runs.
+- **Write the names of files with `/`.** The machine that builds looks for the files that your code imports, or starts with `Worker` or `fork()`. Only Windows finds `".\\lib\\a.js"`.
+- **The icon and the metadata of a Windows executable need Windows.** `--windows-icon`, `--windows-title` and the like [only work there](/compiler/executables#windows-specific-flags).
+- **`bun check --aot` checks for the platform it runs on.** It can skip the code behind a test of `process.platform` or `process.arch` that is false there. To check that code, pass the value of the target: `--define process.platform='"win32"'`.
+- **The code is optimized as it is on the target, but for `Intl` and macOS.** macOS has its own locale data. An executable that you build on macOS for another system, or on another system for macOS, looks up date and number formats when it runs.
 
 ### Compile a CLI from npm
 
@@ -107,7 +124,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` removes your types and never checks them. `bun compile` relies on them, so it type checks the program first. If there's a type error, it writes no executable and exits with code `1`.
 
-[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
+[`bun check --aot`](/runtime/check) reports the same errors, for the [platform it runs on](#cross-compile), and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
 
 The build only stops where `tsc` reports an error under your own `tsconfig.json`. Without a `tsconfig.json`, it uses [the options of `bun check`](/runtime/check#without-a-tsconfigjson).
 
@@ -194,7 +211,7 @@ hello world
 
 `--aot-program-file` has to be the first argument, and everything after the path goes to your program. In `Bun.build`, pass `compile: { aot: true, runtime: false }`.
 
-- **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`.
+- **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`. With [`--target`](#cross-compile), the file is for the `bun` of the same version on that platform.
 - **`process.execPath` is `bun`**, not your program. Start a copy of your program with `fork(process.argv[1])`. Pass the paths of files on disk in an argument or an environment variable.
 - **Flags for Bun**, like `--smol`, go in `--compile-exec-argv` or `BUN_OPTIONS`.
 - **Replace the file with `mv` while a program runs from it.** `cp` and `scp` write over the code that is running, which breaks the program. On Windows, stop the program first.

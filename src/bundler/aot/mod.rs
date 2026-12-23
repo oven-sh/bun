@@ -20,14 +20,15 @@ pub mod testing;
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
 use crate::{OutputFile, Transpiler};
 use bun_aot::BuildFailed;
-use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetImageForm};
+use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetRuntime};
 use bun_aot::module_list::ModuleList;
 use bun_aot::report::SourceTexts;
 use bun_aot::statistics::{Stage, Statistics};
 use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias,
+    add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
@@ -40,12 +41,21 @@ use options::{OptionsInput, options_from_bundler, real_file_path};
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
-use services::{BundlerServices, NamesWanted, is_at_or_below};
+use services::{BundlerServices, NamesWanted, TargetMachine, is_at_or_below};
 
 pub struct PluginSetup<'a> {
     pub plugins: NonNull<JSBundlerPlugin>,
     pub context: bun_event_loop::ContextId,
     pub completion: dispatch::CompletionHandle<'a>,
+}
+
+/// The file that the executable replaces.
+#[derive(Clone, Copy)]
+pub enum ReplacedFile<'r> {
+    /// The absolute path.
+    Executable(&'r [u8]),
+    /// The real path.
+    Other(&'r [u8]),
 }
 
 pub struct AotBuildRequest<'r, 'a> {
@@ -54,12 +64,9 @@ pub struct AotBuildRequest<'r, 'a> {
     pub assets: &'r [Box<[u8]>],
     pub options: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
+    pub target_runtime: TargetRuntime<'r>,
     pub module_prefix: &'r [u8],
-    /// The absolute path of the executable that the build writes.
-    pub outfile: Option<&'r [u8]>,
-    /// The real path of the file that the executable replaces, if any.
-    pub replaced_file: Option<&'r [u8]>,
+    pub replaced_file: Option<ReplacedFile<'r>>,
     pub arena: &'a bun_alloc::Arena,
     pub event_loop: &'a bun_event_loop::AnyEventLoop,
     pub worker_pool: Option<&'a bun_threading::ThreadPool>,
@@ -153,9 +160,8 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         options: aot,
         executable_identity,
-        image_form,
+        target_runtime,
         module_prefix,
-        outfile,
         replaced_file,
         arena,
         event_loop,
@@ -170,7 +176,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         false => Vec::new(),
     };
 
-    if let Some(outfile) = outfile {
+    if let Some(ReplacedFile::Executable(outfile)) = replaced_file {
         transpiler.resolver.pass_over_outfile(outfile);
     }
     let is_root_written = !transpiler.options.root_dir.is_empty();
@@ -180,7 +186,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         aot,
         executable_identity,
-        image_form,
+        target_runtime,
         module_prefix,
         typescript_libs,
         file_map,
@@ -241,6 +247,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             loads_code_from_disk: aot.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
+        TargetMachine::of(aot),
     )
     .with_assets(assets_by_absolute_paths, assets_root);
     let mut said_by_compiler = Log::init();
@@ -270,11 +277,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
             let written = compilation.names_of_worker_files.iter();
-            let written: Vec<BuildPaths<'_>> = written
-                .map(|it| paths(&it.source_path, &it.public_path))
-                .collect();
+            let written = written.map(|it| paths(&it.source_path, &it.public_path));
+            let written = BuildPathsWithSlashes::new(module_prefix, written);
             let names = found_beside_engine.of_entry_points_and_folders;
-            let names = add_written_names(names, &written, &entry_points);
+            let names = add_written_names(names, &written.to_vec(), &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),
@@ -327,11 +333,14 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 shown: &options.paths.entry_point_names,
                 embedded: &options.paths.entry_point_file_names,
             };
-            let is_source_replaced = replaced_file.is_some_and(|replaced| {
-                let mut sources = compilation.program_files.iter();
-                sources.any(|source| source.source_path == replaced)
-                    || embedded.iter().any(|file| &*file.src_path == replaced)
-            });
+            let is_source_replaced = match replaced_file {
+                Some(ReplacedFile::Other(replaced)) => {
+                    let mut sources = compilation.program_files.iter();
+                    sources.any(|source| source.source_path == replaced)
+                        || embedded.iter().any(|file| &*file.src_path == replaced)
+                }
+                _ => false,
+            };
             let prefixed_forms = core::mem::take(&mut compilation.prefixed_forms);
             let mut build = output::finish_build(compilation, &names, embedded);
             if let Some(modules) = &mut build.modules {

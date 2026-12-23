@@ -11,12 +11,13 @@ use bun_exe_format::identity::find_process_identity;
 use bun_jsc::compiled_program::identity_error_sentence;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_options_types::aot_options::ReadListener;
+use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::context::{HotReload, TestGlobals};
 use bun_options_types::schema::api::DotEnvBehavior;
 use bun_resolver::compiled_program::{
     FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable, ProgramFileStart,
 };
-use bun_standalone_graph::program_file::{NAME_OF_THIS_BUN, Trailer, offset_of_graph};
+use bun_standalone_graph::program_file::{Trailer, name_of_bun, offset_of_graph};
 use bun_standalone_graph::{Error as GraphError, Graph};
 use bun_sys::{Fd, File, Maybe, O};
 use bun_threading::Guarded;
@@ -1226,7 +1227,7 @@ fn open_program_file(path: &[u8]) -> (File, Trailer) {
             bun_core::fmt::quote(path),
             BStr::new(trailer.name_of_bun()),
             BStr::new(&of_file[..8]),
-            NAME_OF_THIS_BUN,
+            name_of_bun(&CompileTarget::default()),
             BStr::new(&of_this[..8])
         );
         bun_core::note!("run it with the bun that compiled it, or compile it again");

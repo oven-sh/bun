@@ -103,6 +103,7 @@ pub(super) fn print_outcome(
     outcome: CompileOutcome,
     outfile: &[u8],
     output: CompiledOutput,
+    target: &CompileTarget,
     finished: i128,
 ) -> ! {
     print_log(log);
@@ -131,7 +132,7 @@ pub(super) fn print_outcome(
         Output::enable_ansi_colors_stdout(),
         &mut rows,
     );
-    if output == CompiledOutput::ProgramFile && executable.is_some() {
+    if output == CompiledOutput::ProgramFile && executable.is_some() && target.is_default() {
         let command = command_that_runs_program_file(outfile);
         let has_colors = Output::enable_ansi_colors_stdout();
         write_note_row("run with", &[command], has_colors, &mut rows);

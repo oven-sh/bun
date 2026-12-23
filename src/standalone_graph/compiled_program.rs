@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use bun_collections::StringArrayHashMap;
 use bun_collections::index_sort;
+use bun_core::env::OperatingSystem;
 use bun_core::strings;
 use bun_core::{StringBuilder, StringPointer, bytes_of, read_prefix, slice_as_bytes};
 use bun_paths::{Path, path_buffer_pool, to_portable};
@@ -14,7 +15,7 @@ pub(crate) use bun_resolver::compiled_program::is_shared_library_name;
 use bun_resolver::compiled_program::{
     AliasKind, CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName,
     CompiledPathAlias, CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater,
-    PathKind, RefusedData, compare_source_paths, name_in_plain_executable,
+    PathKind, RefusedData, compare_source_paths_on, name_in_plain_executable,
 };
 use bun_resolver::package_names::FurtherPackageName;
 use bun_sys::{Fd, Stat};
@@ -255,6 +256,7 @@ pub(crate) fn append_record(
     image: StringPointer,
     paths: &[EntryPointPathPointers],
     file_indices: &[Option<u32>],
+    target_os: OperatingSystem,
 ) -> crate::Result<()> {
     let entry_points = input.entry_points;
     let entry_point_count = u32::try_from(entry_points.len()).map_err(|_| CORRUPTED)?;
@@ -281,7 +283,8 @@ pub(crate) fn append_record(
     }
     let mut source_path_order: Vec<u32> = (0..entry_point_count).collect();
     index_sort::sort_slice_unstable_by(&mut source_path_order, |&a, &b| {
-        compare_source_paths(entries[a as usize].1, entries[b as usize].1).then(a.cmp(&b))
+        compare_source_paths_on(target_os, entries[a as usize].1, entries[b as usize].1)
+            .then(a.cmp(&b))
     });
     let records: Vec<CompiledEntryPointRecord> = entries.iter().map(|entry| entry.0).collect();
     let module_paths = entries
@@ -2707,7 +2710,14 @@ pub(crate) mod tests {
         let image = append_image(&mut builder, input, ImagePlace::InGraph)?;
         let paths = append_entry_point_paths(&mut builder, input);
         let record_at = builder.len;
-        append_record(&mut builder, input, image, &paths, file_indices)?;
+        append_record(
+            &mut builder,
+            input,
+            image,
+            &paths,
+            file_indices,
+            bun_core::env::OS,
+        )?;
         Ok((builder.written_slice().to_vec(), record_at, image))
     }
 

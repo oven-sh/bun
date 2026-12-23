@@ -4256,9 +4256,9 @@ declare module "bun" {
      * With `aot`: include the Bun runtime, so the output is an executable.
      *
      * With `false`, the output only holds the compiled program. Run it with
-     * `bun --aot-program-file <path>`, using the same build of Bun that compiled it. Without
-     * `outfile`, the file's name ends in `.aot`. It cannot be combined with `trim`,
-     * `executablePath` or `windows`.
+     * `bun --aot-program-file <path>`, using the same build of Bun that compiled it, or the
+     * same version for the platform of `target`. Without `outfile`, the file's name ends in
+     * `.aot`. It cannot be combined with `trim`, `executablePath` or `windows`.
      *
      * Equivalent CLI flag: `--no-compile-runtime`
      *
@@ -4331,7 +4331,7 @@ declare module "bun" {
      * Built-in objects such as `Object.prototype`, `Array.prototype` and `Promise` are read-only in
      * the executable. Assigning to one throws a `TypeError`. Breakpoints aren't available.
      *
-     * Requires a `target` that matches the platform and Bun version running the build. `format` has
+     * `target` can name any platform, but only the version of Bun that runs the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.

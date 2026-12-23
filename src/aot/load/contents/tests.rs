@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use bstr::BStr;
 use bun_ast::{Loader, Log};
 use bun_core::strings;
+use bun_options_types::aot_options::TargetPlatform;
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir::ExprId;
@@ -2433,6 +2434,34 @@ fn file_that_is_missing_at_build_counts_where_code_may_come_from_disk() {
             };
             assert_eq!(names.files_missing_at_build_at, missing);
             assert!(names.data_missing_at_build_at.is_empty());
+        });
+    }
+}
+
+#[test]
+fn missing_file_is_at_an_absolute_path_by_the_rule_of_the_target() {
+    for (platform, missing) in [
+        (TargetPlatform::Windows, &[0][..]),
+        (TargetPlatform::Linux, &[]),
+    ] {
+        let mut project = executable(&[("main.ts", r#"import("C:/made.mjs");"#)]);
+        project.aot.loads_code_from_disk = true;
+        project.aot.platform = Some(platform);
+        load(&project, |loaded| {
+            let names = &contents_of(files_of(loaded), "main.ts").names;
+            assert_eq!(names.files_missing_at_build_at, missing);
+        });
+    }
+}
+
+#[test]
+fn file_that_a_text_loads_is_missing_at_build_too() {
+    for (text, loads) in [("import('/made.mjs')", true), ("postMessage(1)", false)] {
+        let main = format!(r#"new Worker("data:text/javascript,{text}");"#);
+        let mut project = executable(&[("main.ts", &main)]);
+        project.aot.loads_code_from_disk = true;
+        load(&project, |loaded| {
+            assert_eq!(loaded.contents.loads_by_unknown_path, loads, "{text}");
         });
     }
 }

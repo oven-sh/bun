@@ -11,6 +11,14 @@
 // RUN(WINDOWS): link
 // OPTIONS(WINDOWS): platform=windows
 // WINDOWS: function {{*}}name="writeEnvVar"
+// RUN(FREEBSD): link
+// OPTIONS(FREEBSD): platform=freebsd
+// FREEBSD: function {{*}}name="spawnSync"
+// FREEBSD-NOT: function {{*}}name="writeEnvVar"
+// RUN(ANDROID): link
+// OPTIONS(ANDROID): platform=android
+// ANDROID: function {{*}}name="spawnSync"
+// ANDROID-NOT: function {{*}}name="writeEnvVar"
 
 import { spawnSync } from "node:child_process";
 export const start = spawnSync;

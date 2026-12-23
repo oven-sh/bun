@@ -86,7 +86,9 @@ impl<'h> Resolver<'h> {
                 None => search.try_specifier(start),
             };
             match tried {
-                Err(ComputedUnknown::ExternalCandidate) if end.is_none() && !is_path(start) => {
+                Err(ComputedUnknown::ExternalCandidate)
+                    if end.is_none() && !self.is_path_here(start) =>
+                {
                     Ok(())
                 }
                 Ok(()) | Err(_) => tried,
@@ -100,8 +102,13 @@ impl<'h> Resolver<'h> {
             true => request.directory,
             false => self.code_options().working_directory.as_slice(),
         };
-        is_path(request.specifier)
+        self.is_path_here(request.specifier)
             && self.is_in_package_left_outside(request, own_folder, parent_directory(path))
+    }
+
+    fn is_path_here(&self, written: &[u8]) -> bool {
+        let here = self.code_host().read_path_spelled_for_target(written);
+        is_path(here.as_deref().unwrap_or(written))
     }
 
     fn is_in_package_left_outside(
@@ -186,14 +193,19 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
 
     fn find_candidates(&mut self) -> Result<(), ComputedUnknown> {
         self.add_runtime_modules()?;
-        match classify_prefix(self.request.prefix, self.request.suffix) {
+        let prefix = self.request.prefix;
+        let here = (self.resolver.code_host()).read_path_spelled_for_target(prefix);
+        match classify_prefix(prefix, self.request.suffix) {
             PrefixKind::NeverResolves | PrefixKind::HostScheme => Ok(()),
             PrefixKind::Empty | PrefixKind::Unclear => Err(ComputedUnknown::NoConstantPrefix),
             PrefixKind::IncompletePackageName => self.add_candidates_by_start_of_name(),
             PrefixKind::PackageImports => Err(ComputedUnknown::PackageImports),
             PrefixKind::Url => Err(ComputedUnknown::ExternalCandidate),
-            PrefixKind::Path => self.add_path_candidates(),
-            PrefixKind::Package { name } => self.add_package_candidates(name),
+            PrefixKind::Path => self.add_path_candidates(here.as_deref().unwrap_or(prefix)),
+            PrefixKind::Package { name } => match here.filter(|path| is_path(path)) {
+                Some(path) => self.add_path_candidates(&path),
+                None => self.add_package_candidates(name),
+            },
         }
     }
 
@@ -246,10 +258,11 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         outcome
     }
 
-    fn add_path_candidates(&mut self) -> Result<(), ComputedUnknown> {
-        let prefix = self.request.prefix;
-        let (written_directory, name_prefix) = split_after_last_slash(prefix);
-        let root = join(self.directory, written_directory);
+    /// `prefix`: that of the request, as this machine spells it.
+    fn add_path_candidates(&mut self, prefix: &[u8]) -> Result<(), ComputedUnknown> {
+        let (written_directory, name_prefix) = split_after_last_slash(self.request.prefix);
+        let (directory, _) = split_after_last_slash(prefix);
+        let root = join(self.directory, directory);
         if bun_paths::is_absolute(prefix)
             && let Some(config) = self.resolver.enclosing_code_config(self.directory)
             && (config.can_match_prefix(prefix)
@@ -262,7 +275,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             return Err(ComputedUnknown::NoConstantPrefix);
         }
         self.stays_out_of_other_packages = true;
-        let names_nothing = self.names_nothing(&root, written_directory, name_prefix);
+        let names_nothing = self.names_nothing(&root, directory, name_prefix);
         self.start_names_nothing = names_nothing;
         let outcome = self.try_empty_middle();
         self.start_names_nothing = false;

@@ -335,7 +335,6 @@ impl Build<'_> {
         let (functions, functions_without_code) = functions;
         self.leftovers.push(leftovers);
         let output = FrontEndOutput {
-            #[cfg(not(test))]
             holds_source_paths: (loaded.projects.iter())
                 .any(|(_, project)| project.sources.holds_source_paths()),
             modules: listed_modules,

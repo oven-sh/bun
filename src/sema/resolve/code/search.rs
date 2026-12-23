@@ -16,7 +16,37 @@ impl<'h> Resolver<'h> {
         if let Some(answer) = self.resolve_claim(self.code_host().resolve_code(request)) {
             return answer;
         }
-        self.resolve_unclaimed_code(request)
+        (self.resolve_path_spelled_for_target(request))
+            .unwrap_or_else(|| self.resolve_unclaimed_code(request))
+    }
+
+    fn resolve_path_spelled_for_target(
+        &self,
+        request: &CodeRequest<'_>,
+    ) -> Option<CodeResolution<'h>> {
+        let host = self.code_host();
+        let mut path = host.read_path_spelled_for_target(request.specifier)?;
+        if bun_paths::is_absolute(&path) {
+            let query = strings::index_of_char_usize(&path, b'?').unwrap_or(path.len());
+            bun_paths::to_native_in_place(&mut path[..query]);
+        }
+        let here = CodeRequest {
+            specifier: &path,
+            ..*request
+        };
+        let claimed = self.resolve_claim(host.resolve_code(&here));
+        match claimed.unwrap_or_else(|| self.resolve_unclaimed_code(&here)) {
+            CodeResolution::NotFound(_) => None,
+            CodeResolution::External { specifier, kind }
+                if specifier == path || bun_paths::is_absolute(specifier) =>
+            {
+                Some(CodeResolution::External {
+                    specifier: self.keep(request.specifier),
+                    kind,
+                })
+            }
+            found => Some(found),
+        }
     }
 
     fn resolve_unclaimed_code(&self, request: &CodeRequest<'_>) -> CodeResolution<'h> {
@@ -111,7 +141,12 @@ impl<'h> Resolver<'h> {
             FoundCode::External(_) => CodeFailure::ModuleNotFound,
             FoundCode::NotFound(failure) => failure,
         };
-        CodeResolution::NotFound(refine_failure(failure, search.specifier, search.kind))
+        CodeResolution::NotFound(
+            match self.code_host().is_absolute_at_run_time(search.specifier) {
+                true => failure,
+                false => refine_failure(failure, search.specifier, search.kind),
+            },
+        )
     }
 
     fn resolve_runtime_module(&self, specifier: &[u8]) -> Option<CodeResolution<'h>> {

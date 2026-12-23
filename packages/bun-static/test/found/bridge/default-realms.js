@@ -22,6 +22,11 @@ console.log((await give(proxy)) === proxy);
 revoke();
 await Promise.resolve(give(proxy)).catch(error => console.log(error.name, isInside(error)));
 
+const resize = inside(
+  "(list, n) => { try { list.length = n; return list.length; } catch (e) { return e instanceof RangeError && e.message; } }",
+);
+for (const n of [-1, 1.5, NaN, 2 ** 32, -0, 3]) console.log(resize([1], n), resize(Object.freeze([1]), n));
+
 const events = new EventTarget();
 events.addEventListener("a", inside("() => ({ then: (_, report) => (globalThis.report = report) })"));
 events.dispatchEvent(new Event("a"));

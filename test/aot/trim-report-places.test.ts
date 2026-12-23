@@ -386,6 +386,7 @@ describe.concurrent("what the program uses has a place where the compiler found 
   const text = [
     `import { fileURLToPath } from "node:url";`,
     `console.log(new Bun.Glob("*.ts").match(fileURLToPath("file:///a.ts")));`,
+    `console.log(typeof Bun.hash === "function" && Bun.hash("a"));`,
   ].join("\n");
   // One report for the tests.
   let asked: ReturnType<typeof report> | undefined;
@@ -404,6 +405,17 @@ describe.concurrent("what the program uses has a place where the compiler found 
       holder: ["uses global Bun at main.ts:3:17"],
       method: ["uses console log at main.ts:3:1"],
     });
+  });
+
+  // The compiler keeps the lowest place where the program names an item, whether it uses the item there or only tests it. A `kept` line has the same place.
+  test.failing(
+    "a member that the program tests before it calls it has the place of the call: not yet: the place is the test",
+    async () => {
+      expect(used(await usesOf(), "Bun hash")).toEqual(["uses Bun hash at main.ts:4:47"]);
+    },
+  );
+  test("a member that the program tests before it calls it: what the report says today", async () => {
+    expect(used(await usesOf(), "Bun hash")).toEqual(["uses Bun hash at main.ts:4:20"]);
   });
 
   // The compiler records no place for an import statement. What a file imports has the start of that file, as on a `kept` line.

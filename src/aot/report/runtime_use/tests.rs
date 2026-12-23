@@ -348,6 +348,30 @@ fn member_that_escapes_has_a_position_in_the_program_only() {
 }
 
 #[test]
+fn global_is_a_member_where_the_global_object_escapes() {
+    let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
+    let place = location(RUNTIME, 9);
+    let records = [
+        use_at(BuiltinId::GlobalThis, escaped, place),
+        use_at(BuiltinId::Console, escaped, place),
+        use_at(BuiltinId::Intl, BuiltinUse::READ, place),
+        use_at(BuiltinId::Bun, escaped, location(PROGRAM, LINE_1_COLUMN_5)),
+    ];
+    let every_member = |holder: &str| format!("uses {holder} (escapes, so any member may be used)");
+    assert_eq!(
+        items_and_positions(&records),
+        [
+            line(&every_member("Bun"), None),
+            line(&every_member("console"), None),
+            line("uses global Bun", at(PROGRAM, LINE_1_COLUMN_5)),
+            line("uses global Intl", at(RUNTIME, 9)),
+            line("uses global console", None),
+            line(&every_member("globalThis"), None),
+        ]
+    );
+}
+
+#[test]
 fn item_line_ends_with_shown_position() {
     let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
     let records = [

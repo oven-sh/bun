@@ -546,15 +546,20 @@ function replayChanges() {
   "use shared";
   if (!changes.length) return;
   const pending = tail(changes, 0);
-  ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0));
+  ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0), (hasReplayed = true));
   for (const change of pending) if (change.length) engine(...change);
 }
 let changesByName;
-let voidChanges = 0;
+let [voidChanges, hasReplayed, deletedNames] = [0, false, 0];
 function tellEngine(...change) {
   return engineLeads ? engine(...change) : void keepChange($any(change));
 }
 const hasValue = d => !!d && $hasOwn(d, "value");
+/** Whether a change removes what the first has added. */
+function undoes(change, first) {
+  if (change[0] === "environment") return change[2] === undefined && first[3] && change[1] !== "TZ";
+  return !change[3] && (change[0] === "subscribe" ? !hasReplayed : change[0] === "change" && first[5]);
+}
 function keepChange(change) {
   "use single";
   "use rare";
@@ -564,7 +569,8 @@ function keepChange(change) {
   const isSame = other => other[0] === kind && other[1] === o && (kind === "environment" || other[2] === key);
   const name = kind === "environment" ? o : key;
   if (kind === "environment" && name === "TZ") $c_dyn_sets_zone();
-  const named = ((changesByName ??= Object.create(null))[typeof name === "symbol" ? name : textOnly(name)] ??= []);
+  const heading = typeof name === "symbol" ? name : textOnly(name);
+  const named = ((changesByName ??= Object.create(null))[heading] ??= []);
   let last = named.length - 1;
   while (last > 0 && !isSame(named[last])) last--;
   let first = 0;
@@ -578,13 +584,24 @@ function keepChange(change) {
     const isMethod = hasValue(earliest) && typeof earliest.value === "function" && o.$$path !== '["globalThis"]';
     if (isTotal && hasValue(earliest) && (!isMethod || typeof d?.value === "function")) earliest.value = d?.value;
   }
-  if (first < last && isTotal) {
+  // What has come and gone has none, since a program may go through ever new names.
+  const isUndone = changes.length > 256 && last >= 0 && isSame(named[last]) && undoes(change, named[first]);
+  if (isUndone) {
+    const others = $any([]);
+    for (const other of listOnly(named))
+      other[1] === o && (isSame(other) || other[0] === "followGlobal")
+        ? ((other.length = 0), voidChanges++)
+        : $push(listOnly(others), other);
+    others.length ? (changesByName[heading] = others) : delete changesByName[heading];
+  } else if (first < last && isTotal) {
     const before = kind === "change" && named[last][3];
     for (const part of before && d ? ["enumerable", "configurable", "writable"] : [])
       if ($hasOwn(before, part) && !$hasOwn(d, part)) d[part] = before[part];
     ((named[last].length = 0), (named[last] = change), voidChanges++);
   } else $push(listOnly(named), change);
-  $push(changes, change);
+  if (!isUndone) $push(changes, change);
+  // Only the engine knows what the other built-ins have had. It takes less memory than any more of these.
+  if (!isUndone && kind === "change" && !d && first >= last && ++deletedNames > 30000) return replayChanges();
   if (2 * voidChanges < changes.length + 16) return;
   let count = (voidChanges = 0);
   for (let i = 0; i < changes.length; i++) if (changes[i].length) changes[count++] = changes[i];
@@ -648,10 +665,12 @@ function changeBuiltin(o, key, d, old) {
   if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
   if (isLocked(o, key)) throwLocked();
   refuseIfSealed(o, key, d);
-  if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
+  const isGlobal = o.$$path === '["globalThis"]';
+  if (isGlobal && typeof key === "string" && noteGlobal(o, key, d)) return;
   keepImport(o, key);
   noteChange(o, key);
-  if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old);
+  const isNew = isGlobal && !engineLeads && $c_dyn_flags(o, key) < 0 && !GLOBAL_NAMES.includes(` ${String(key)} `);
+  if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old, isNew);
 }
 /** How often the program has set each of its global variables. The engine comes to ask for a busy one, and is told no more. */
 const globalStores = Object.create(null);
@@ -662,6 +681,7 @@ function noteGlobal(o, key, d) {
   const count = numberOnly(globalStores[key] ?? 0);
   if (isStore && count === BUSY_STORES) return true;
   if (count === BUSY_STORES) tellEngine("change", o, key, plainly($c_dyn_own(o, key)), undefined);
+  if (!d) return (delete globalStores[key], false);
   globalStores[key] = isStore && !GLOBAL_NAMES.includes(` ${key} `) ? count + 1 : 0;
   if (globalStores[key] !== BUSY_STORES) return false;
   if (!engineLeads) tellEngine("change", o, key, plainly(undefined), undefined);
@@ -696,7 +716,8 @@ const ENVIRONMENT_HANDLER = {
   set(variables, name, value, receiver = environment) {
     if (isHeir(receiver)) return Reflect.set(variables, name, value, receiver);
     if (name === "") return true;
-    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`)), true);
+    const isNew = !$hasOwn(variables, name);
+    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`), isNew), true);
   },
   defineProperty: (variables, name, d) =>
     d.writable && d.enumerable && d.configurable && "value" in d

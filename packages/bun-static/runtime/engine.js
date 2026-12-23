@@ -2415,8 +2415,12 @@ function bridge(roots, units, open) {
           // AOT has locked it, so only static code sees the change.
         }
         if (o === globalThis && key === "fetch") mirrored[0].last.set(key, ownMember(o, key));
+        // A program may go through ever new names.
+        const isGone = !given && !isStatic(o) && additions.get(o)?.size > 256 && additions.get(o).delete(key);
+        if (isGone && replaced.get(o).get(key) === undefined) replaced.get(o).delete(key);
         if (o !== globalThis || typeof key !== "string") return;
-        assignedNames.has(key) ? request(Op.LEND, o, key) : (staticGlobals.add(key), lendGlobals());
+        if (assignedNames.has(key)) request(Op.LEND, o, key);
+        else isGone ? staticGlobals.delete(key) : (staticGlobals.add(key), lendGlobals());
       },
       /** The first worker that shares the variables replaces their object. */
       sharedEnvironment() {

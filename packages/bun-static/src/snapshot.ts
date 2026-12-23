@@ -170,6 +170,7 @@ const SPELLINGS = {
   iteratorPrototypes:
     /PrototypeOf\((.*(\.iterator\]|\.(values|keys|entries|matchAll))\(|\w*\b[iI]t(er\w*)?\d*\))|\(\)\.__proto__|\bIterator\.prototype(?!\.\w+[.;,)])|Object\.prototype(\.|, ")return/,
   testRunner: (text: ProgramText) => text.has(/\buseFakeTimers\b/) && text.has(/"bun:test"\)|\bBun\.jest\(/),
+  tracedTimers: /\bnode\.async_hooks\b/,
   indices: /\bindices\b/,
   rawJSON: /\brawJSON\b/,
   lastMatch:
@@ -735,7 +736,7 @@ export class Snapshot {
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true, open);
     this.seesGlobalObject =
-      /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers|createTracing)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
+      /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
         source,
       );
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));

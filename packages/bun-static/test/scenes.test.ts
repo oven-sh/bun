@@ -59,6 +59,8 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     compare("listeners.mjs", flags, product(["target", "port", "channel"], ["", "outside", "inside", "calls"])),
   );
 
+  test("timers that are traced", () => compare("traced.mjs", PARTS, [[], ["first"]]));
+
   test("single cases", async () => {
     const { lines: names } = await run([bunExe(), sourceOf("cases.mjs")]);
     await compare("cases.mjs", PARTS, product(names, ["", "first"]));

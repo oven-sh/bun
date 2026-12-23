@@ -1023,7 +1023,7 @@ function bridge(roots, units, open) {
   const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
   function isFlat({ copy, kind, isWhole }) {
     const isLeaf = x => typeof x !== "object" || !x;
-    if (isWhole) return (kind === "Array" ? copy : Object.values(copy)).every(isLeaf);
+    if (isWhole) return [].every.call(kind === "Array" ? copy : Object.values(copy), isLeaf);
     let areLeaves = true;
     const look = (value, key) => (areLeaves &&= isLeaf(key) && isLeaf(value));
     if (isCollection({ kind })) (kind === "Map" ? Map : Set).prototype.forEach.call(copy, look);
@@ -1544,8 +1544,10 @@ function bridge(roots, units, open) {
     finishDispatch: binding.finishDispatch,
     addAbortAlgorithm: binding.addAbortAlgorithm,
     removeAbortAlgorithm: binding.removeAbortAlgorithm,
-    fakeTimer: name =>
-      !isWrapper(globalThis.setTimeout) && globalThis.setTimeout.clock ? globalThis[name] : undefined,
+    fakeTimer(name, mayBeTraced) {
+      const start = globalThis.setTimeout;
+      if (!isWrapper(start) && (start.clock || (mayBeTraced && start !== setTimeout))) return globalThis[name];
+    },
     changeTimer: (id, method) => void timers.get(id)?.[method](),
     stopTimer: id => void (timers.get(id)?.[Symbol.dispose](), timers.delete(id)),
     /** Whether it is referenced, unless the engine's code has cleared it. */

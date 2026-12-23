@@ -662,13 +662,18 @@ function startTimer(name, given, delay, ...args) {
   return timer;
 }
 /** In parts, the spelling alone does not leave the timers to the engine. */
-const startFakeTimer = (name, ...args) => (engineLeads ? engine("fakeTimer", name)?.(...args) : undefined);
+function startFakeTimer(name, ...args) {
+  const start = engineLeads && engine("fakeTimer", name, __mentions.tracedTimers);
+  return start && forward(start, undefined, ...args);
+}
+const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $hasOwn(x, "$$timerState"));
 function clearTimer(clear, x, isImmediate) {
   if (x == null) return;
-  if ($is(x, "host")) return void forward(clear, undefined, x);
+  if ($is(x, "host"))
+    return void ((__mentions.tracedTimers && startFakeTimer(clear.name, x)) || forward(clear, undefined, x));
   if (typeof x === "number" || (typeof x === "string" && `${+x}` === x))
     clearNumbered(numberedTimers.get(+x) ?? idleTimer(+x));
-  else if (x instanceof Timer && x.$$delay < 0 === isImmediate) x.$$cancel();
+  else if (isOwnTimer(x) && x.$$delay < 0 === isImmediate) x.$$cancel();
 }
 function clearNumbered(timer) {
   if (!timer || !timerHas(timer, TimerIs.NUMBERED)) return;
@@ -686,14 +691,14 @@ function afterTask(value) {
   newTimer(() => void ((hasFailed && !topLevels) || resolvePromise(promise, value)), -1, false);
   return promise;
 }
-// The test runner replaces the engine's.
+// The test runner replaces the engine's, and so does node:trace_events.
 if (!__mentions.fakeTime)
   provide("", {
     setTimeout: (f, delay, ...args) =>
-      (__mentions.testRunner && startFakeTimer("setTimeout", f, delay, ...args)) ||
+      ((__mentions.testRunner || __mentions.tracedTimers) && startFakeTimer("setTimeout", f, delay, ...args)) ||
       startTimer("setTimeout", f, delay, ...args),
     setInterval: (f, delay, ...args) =>
-      (__mentions.testRunner && startFakeTimer("setInterval", f, delay, ...args)) ||
+      ((__mentions.testRunner || __mentions.tracedTimers) && startFakeTimer("setInterval", f, delay, ...args)) ||
       startTimer("setInterval", f, delay, ...args),
     setImmediate: (f, ...args) => startTimer("setImmediate", f, 0, ...args),
     clearTimeout: x => clearTimer(clearTimeout, x, false),

@@ -13,6 +13,7 @@
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "GeneratedDOMURL.h"
+#include "GeneratedEventTarget.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
@@ -187,6 +188,7 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
 static thread_local bool awaitsEngine;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
+static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 // Only an open program has this.
@@ -449,6 +451,11 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
     if (program.has_system)
         Natives::Processes::afterEngineStarted();
     return OF_RUNTIME(new_binding)(globalObject);
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
+{
+    return JSC::JSValue::encode(readerOf(JSC::asObject(JSC::JSValue::decode(wrapper)), epoch));
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value)
@@ -721,6 +728,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}

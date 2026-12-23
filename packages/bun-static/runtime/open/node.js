@@ -338,7 +338,7 @@ function cloneOf(x, copies, depth) {
     (base === Map.prototype || base === Set.prototype) &&
     $prototypeOf(x) === base &&
     (isMap(x) || isSet(x)) &&
-    $c_dyn_first_key(x) === undefined;
+    $c_dyn_is_bare(x);
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);

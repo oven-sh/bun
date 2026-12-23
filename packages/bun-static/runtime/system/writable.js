@@ -227,7 +227,7 @@ function pipe(source, destination, options, throwsAtOnce) {
     end(() => Promise.all(both()), reason);
   }
   if (isAborted) return (abort(), result.promise);
-  signal?.addEventListener("abort", abort, { $kResistStopPropagation: true });
+  signal?.addEventListener("abort", abort, { $kFollows: true });
   const sourceFailed = error => end(!preventAbort && (() => sink.abort(error)), error);
   const sinkFailed = error => end(!preventCancel && (() => source.cancel(error)), error);
   const close = () =>

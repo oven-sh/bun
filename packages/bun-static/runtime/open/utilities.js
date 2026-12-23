@@ -93,6 +93,7 @@ function ownBytesBehind(x) {
 /** For cloneOf: a view, a buffer or a pattern. */
 function cloneLeaf(x, copies) {
   "use shared";
+  if (__mentions.vm) stopIfAsked();
   const copy = $is(x, "typed")
     ? cloneOfView(x, copies)
     : $prototypeOf(x) === ArrayBuffer.prototype && $hasOwn(x, "$$bytes") && !isSharedBuffer(x) && !x.$$detached

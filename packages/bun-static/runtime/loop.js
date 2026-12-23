@@ -245,10 +245,20 @@ const dueIn = delay => (lastDue = $max($c_sys_clock(1), lastDue + 1e-5)) + delay
 // prettier-ignore
 const TimerIs = {
   WAITING: 1, HELD: 2, FIRING: 4, REPEATING: 8, EXACT: 16, POSTPONED: 32, MOVED: 64, SENT: 128,
-  /** Its "_idleTimeout" is -1, so it does not start again. */
-  LAST: 256,
+  /** Only a "_repeat" that its callback sets starts it again. */
+  CLEARED: 256,
   /** An interval, by its own callback. */
   REFRESHED: 512,
+  /** The program has asked for its number. */
+  NUMBERED: 1024,
+  /** It has "$$fields", since the program has set one. */
+  EDITED: 2048,
+  /** It holds the loop again when it starts. */
+  RELEASED: 4096,
+  /** Its "$$callback" passes arguments on. Given true, that returns the function and the arguments. */
+  WRAPPED: 8192,
+  /** As in Bun, its number clears it only once. */
+  UNNUMBERED: 16384,
 };
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>
@@ -326,18 +336,17 @@ class Timer {
       markTimer(this, TimerIs.POSTPONED, false);
       if (left > 0) return this.$$moveToEngine(left);
     }
+    if (!this.$$callback) return this.$$cancel();
     const repeats = timerHas(this, TimerIs.REPEATING);
     if (!repeats) this.$$stop(timerHas(this, TimerIs.EXACT));
-    else if (timerHas(this, TimerIs.LAST)) this.$$stop(false);
     else if (!timerHas(this, TimerIs.EXACT)) (this.$$stop(false), this.$$start());
     this.$$timerState = (this.$$timerState & ~TimerIs.REFRESHED) | TimerIs.FIRING;
     try {
       callTimer(this);
     } finally {
-      // The callback may have cleared or refreshed it, or set its "_repeat" to null.
-      if (repeats && !timerHas(this, TimerIs.REPEATING | TimerIs.REFRESHED)) this.$$stop(false);
-      if (timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING)) numberedTimers.delete(this.$$number);
+      if (timerHas(this, TimerIs.EDITED)) heedFields?.(this, repeats);
       markTimer(this, TimerIs.FIRING, false);
+      if (timerHas(this, TimerIs.NUMBERED) && !timerHas(this, TimerIs.WAITING)) noteNumber(this);
       if (this.$$delay < 0) ((this.$$callback = undefined), (this.$$timerContext = undefined));
     }
   }
@@ -345,13 +354,14 @@ class Timer {
     "use shared";
     if (isHeirOfTimer(this)) return;
     if (timerHas(this, TimerIs.WAITING)) (this.$$stop(false), dropImmediate(this));
-    numberedTimers.delete(this.$$number);
-    this.$$callback = undefined;
-    if (timerHas(this, TimerIs.FIRING)) markTimer(this, TimerIs.FIRING, false);
+    if (timerHas(this, TimerIs.NUMBERED) && !timerHas(this, TimerIs.FIRING)) numberedTimers.delete(this.$$number);
+    if (this.$$delay < 0) this.$$callback = undefined;
+    this.$$timerState = (this.$$timerState & ~TimerIs.FIRING) | TimerIs.CLEARED;
   }
   $$hold(isHeld) {
     "use shared";
-    if (isHeirOfTimer(this)) return this;
+    if (isHeirOfTimer(this) || (isHeld && timerHas(this, TimerIs.RELEASED))) return this;
+    markTimer(this, TimerIs.RELEASED, false);
     if (
       engineLeads &&
       timerHas(this, TimerIs.MOVED) &&
@@ -397,15 +407,25 @@ class Timer {
     this.$$cancel();
   }
   [Symbol.toPrimitive]() {
-    if (timerHas(this, TimerIs.WAITING)) numberedTimers.set(this.$$number, this);
+    if (this.$$delay >= 0 && !timerHas(this, TimerIs.NUMBERED | TimerIs.UNNUMBERED) && !isHeirOfTimer(this))
+      (markTimer(this, TimerIs.NUMBERED, true), noteNumber(this));
     return this.$$number;
   }
 }
+function noteNumber(timer) {
+  "use shared";
+  if (timerHas(timer, TimerIs.WAITING | TimerIs.FIRING)) return void numberedTimers.set(timer.$$number, timer);
+  numberedTimers.delete(timer.$$number);
+  keepIdleTimer(timer);
+}
+/** A timeout that has fired may be cleared by its number, and then "refresh" does nothing. The number must not keep it. */
+const keepIdleTimer = timer => {};
+const idleTimer = number => {};
 /** The engine's timer takes the current context, which has to be the one that made this timer. */
 function startInOwnContext(timer) {
   if (!__open || !__mentions.context) return void timer.$$start();
   const restore = inCurrentContext(() => {});
-  runInOwnContext(() => (timer.$$timerContext(), timer.$$start()));
+  runInOwnContext(() => (timer.$$timerContext?.(), timer.$$start()));
   restore();
 }
 /** An interval starts again before its callback. */
@@ -413,6 +433,7 @@ const hasRestarted = timer =>
   timerHas(timer, TimerIs.FIRING) && timerHas(timer, TimerIs.REPEATING) && timerHas(timer, TimerIs.WAITING);
 /** The last "_idleStart" that was read, with its fraction. Next.js copies it to the timeouts that must fire right behind that one. */
 let exactStart = 0;
+const heedStart = (timer, start) => void (Number.isFinite(start) && moveStart(timer, $min(+start, 2 ** 42)));
 function moveStart(timer, start) {
   const delay = timer.$$delay;
   let due = (start === Math.floor(exactStart) ? (exactStart += 1e-5) : $max(start, -delay)) + delay;
@@ -426,6 +447,52 @@ function moveStart(timer, start) {
   timer.$$delay = delay;
   markTimer(timer, TimerIs.EXACT, false);
 }
+/** As in src/runtime/timer/TimeoutObject.rs, they only count when it is refreshed, and after its callback. */
+function fieldsOfTimer(timer) {
+  "use shared";
+  (markTimer(timer, TimerIs.EDITED, true), (heedFields = finishEditedTimer));
+  return (timer.$$fields ??= { idleTimeout: timer.$$delay, repeat: usualRepeat(timer), call: undefined });
+}
+const usualRepeat = timer => (timerHas(timer, TimerIs.REPEATING) ? timer.$$delay : null);
+/** Only a program that sets a field has this code. */
+let heedFields;
+const mayStartAgain = timer =>
+  !timerHas(timer, TimerIs.CLEARED) &&
+  (!timerHas(timer, TimerIs.EDITED) ||
+    (timer.$$fields?.idleTimeout !== -1 && !(timerHas(timer, TimerIs.REPEATING) && timer.$$fields?.repeat === null)));
+function holdAgain(timer) {
+  if (timerHas(timer, TimerIs.RELEASED)) (markTimer(timer, TimerIs.RELEASED, false), timer.$$hold(true));
+}
+function finishEditedTimer(timer, wasInterval) {
+  if (!wasInterval) return makeInterval(timer, timer.$$fields);
+  if (mayStartAgain(timer)) return holdAgain(timer);
+  if (!timerHas(timer, TimerIs.REFRESHED)) timer.$$stop(false);
+  if (!timerHas(timer, TimerIs.WAITING)) return;
+  if (timerHas(timer, TimerIs.HELD)) (timer.$$hold(false), markTimer(timer, TimerIs.RELEASED, true));
+  if (timer.$$givenDue === timer.$$due) heedStart(timer, timer.$$givenStart);
+}
+function makeInterval(timer, fields) {
+  const { idleTimeout, repeat } = fields;
+  if (repeat === null || typeof idleTimeout !== "number" || idleTimeout === -1) return;
+  fields.idleTimeout = repeat;
+  if (repeat !== -1) timer.$$stop(false);
+  beforeNewDelay(timer);
+  timer.$$delay = typeof repeat === "number" && !(repeat < 1 || repeat > 2 ** 31 - 1) ? repeat | 0 : 1;
+  (markTimer(timer, TimerIs.REPEATING, true), markTimer(timer, TimerIs.EXACT, false));
+  if (repeat !== -1) (markTimer(timer, TimerIs.CLEARED, false), startAgain(timer));
+}
+function startAgain(timer) {
+  startInOwnContext(timer);
+  if (timerHas(timer, TimerIs.NUMBERED)) noteNumber(timer);
+}
+/** The callback, then its arguments. */
+const callOf = timer =>
+  timer.$$fields?.call ?? (timerHas(timer, TimerIs.WRAPPED) ? timer.$$callback(true) : [timer.$$callback]);
+/** What "_onTimeout" was set to. A promise is what Bun.sleep has there. */
+function callGiven() {
+  const [f, ...args] = this.$$fields.call;
+  f instanceof Promise ? f.$$state === PENDING && resolvePromise(f, undefined) : $call(f, this, ...args);
+}
 class Timeout extends Timer {
   get _idleStart() {
     exactStart = this.$$due - this.$$delay;
@@ -433,48 +500,39 @@ class Timeout extends Timer {
   }
   set _idleStart(start) {
     if (isHeirOfTimer(this)) return;
-    if (timerHas(this, TimerIs.WAITING) && Number.isFinite(start)) moveStart(this, $min(+start, 2 ** 42));
+    if (timerHas(this, TimerIs.WAITING) && !hasRestarted(this)) heedStart(this, start);
     [this.$$givenStart, this.$$givenDue] = [start, this.$$due];
   }
   get _idleTimeout() {
-    return timerHas(this, TimerIs.LAST) ? -1 : this.$$delay;
+    return timerHas(this, TimerIs.EDITED) ? this.$$fields?.idleTimeout : this.$$delay;
   }
-  set _idleTimeout(delay) {
-    beforeNewDelay(this);
-    markTimer(this, TimerIs.LAST, delay === -1);
-    if (delay >= 0) ((this.$$delay = delayOf(delay)), markTimer(this, TimerIs.EXACT, false));
-    else if (delay !== -1) this.$$cancel();
-    else if (hasRestarted(this) && !isHeirOfTimer(this))
-      timerHas(this, TimerIs.REFRESHED) ? this.$$hold(false) : this.$$stop(false);
+  set _idleTimeout(value) {
+    fieldsOfTimer(this).idleTimeout = value;
   }
   get _repeat() {
-    return timerHas(this, TimerIs.REPEATING) ? this.$$delay : null;
+    return timerHas(this, TimerIs.EDITED) ? this.$$fields?.repeat : usualRepeat(this);
   }
-  set _repeat(delay) {
-    // The engine's interval has to be stopped when it fires next.
-    if (delay == null && timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.EXACT, false);
-    markTimer(this, TimerIs.REPEATING, delay != null);
-    if (timerHas(this, TimerIs.LAST)) return;
-    if (timerHas(this, TimerIs.REPEATING)) this._idleTimeout = delay;
-    if (timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING))
-      this.$$start();
+  set _repeat(value) {
+    fieldsOfTimer(this).repeat = value;
   }
   get _onTimeout() {
-    const run = this.$$callback;
-    return run ? () => void $call(run, this) : null;
+    return callOf(this)[0];
   }
   set _onTimeout(f) {
-    typeof f === "function" ? (this.$$callback = f) : this.$$cancel();
+    (fieldsOfTimer(this).call = callOf(this))[0] = f;
+    ((this.$$callback = f ? callGiven : undefined), (this.$$timerContext = undefined));
   }
   close() {
     return (this.$$cancel(), this);
   }
   refresh() {
     if (isHeirOfTimer(this)) return this;
-    if (timerHas(this, TimerIs.LAST | TimerIs.FIRING)) {
-      if (timerHas(this, TimerIs.LAST)) return this;
+    if (timerHas(this, TimerIs.CLEARED | TimerIs.EDITED | TimerIs.FIRING)) {
+      if (!mayStartAgain(this)) return this;
+      holdAgain(this);
       if (timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.REFRESHED, true);
-      if (hasRestarted(this) && this.$$givenDue !== this.$$due) {
+      if (hasRestarted(this)) {
+        if (this.$$givenDue !== undefined) this.$$givenDue = undefined;
         // An interval of the engine starts again without a new "$$due".
         if (engineLeads && timerHas(this, TimerIs.MOVED)) this.$$due = $c_sys_clock(1) + this.$$delay;
         return this;
@@ -492,7 +550,7 @@ class Timeout extends Timer {
     else if (engineLeads && timerHas(this, TimerIs.MOVED) && timerHas(this, TimerIs.EXACT))
       ((this.$$due = $c_sys_clock(1) + this.$$delay), engine("changeTimer", this.$$number, "refresh"));
     else if (this.$$place >= 0) ((this.$$due = dueIn(this.$$delay)), noteNewDue(this));
-    else if (this.$$callback) (this.$$stop(false), startInOwnContext(this));
+    else (this.$$stop(false), startAgain(this));
     return this;
   }
 }
@@ -519,25 +577,35 @@ function delayOf(given) {
 }
 const callbackOnly = (f, module, name) => ($runtimeOnly(), typeof f === "function" ? f : refuse(module, name, f));
 const callerWithAll = (f, args) =>
-  function () {
+  function (isAsked) {
+    if (isAsked) return [f, ...args];
     $call(f, this, ...args);
   };
 const callerWithOne = (f, x) =>
-  function () {
+  function (isAsked) {
+    if (isAsked) return [f, x];
     $call(f, this, x);
   };
 function startTimer(name, given, delay, ...args) {
   const f = callbackOnly(given, "globalThis", name);
   const run = args.length > 1 ? callerWithAll(f, args) : args.length ? callerWithOne(f, args[0]) : f;
-  return newTimer(run, name === "setImmediate" ? -1 : delayOf(delay), name === "setInterval");
+  const timer = newTimer(run, name === "setImmediate" ? -1 : delayOf(delay), name === "setInterval");
+  if (args.length) markTimer(timer, TimerIs.WRAPPED, true);
+  return timer;
 }
 /** In parts, the spelling alone does not leave the timers to the engine. */
 const startFakeTimer = (name, ...args) => (engineLeads ? engine("fakeTimer", name)?.(...args) : undefined);
 function clearTimer(clear, x, isImmediate) {
   if (x == null) return;
   if ($is(x, "host")) return void forward(clear, undefined, x);
-  const timer = typeof x === "number" || (typeof x === "string" && `${+x}` === x) ? numberedTimers.get(+x) : x;
-  if (timer instanceof Timer && timer.$$delay < 0 === isImmediate) timer.$$cancel();
+  if (typeof x === "number" || (typeof x === "string" && `${+x}` === x))
+    clearNumbered(numberedTimers.get(+x) ?? idleTimer(+x));
+  else if (x instanceof Timer && x.$$delay < 0 === isImmediate) x.$$cancel();
+}
+function clearNumbered(timer) {
+  if (!timer || !timerHas(timer, TimerIs.NUMBERED)) return;
+  (timer.$$cancel(), numberedTimers.delete(timer.$$number));
+  (markTimer(timer, TimerIs.NUMBERED, false), markTimer(timer, TimerIs.UNNUMBERED, true));
 }
 function later(delay, value) {
   const promise = ($runtimeOnly(), newPromise());

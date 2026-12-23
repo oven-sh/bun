@@ -861,8 +861,16 @@ static void reportRejectionsOfTasks(WebCore::ScriptExecutionContext&)
 // Those of the listeners of "unhandledRejection" do not wait for any job.
 extern "C" void Bun__StaticTier__takeRejections(Zig::GlobalObject* global)
 {
-    if (isHere && global == realm && !global->vm().hasTerminationRequest())
-        call(callback, encode(static_cast<int>(Turn::Rejections)), encode(0));
+    if (!isHere || global != realm || global->vm().hasTerminationRequest())
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(global->vm());
+    JSC::JSValue f = JSC::JSValue::decode(callback);
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::jsNumber(static_cast<int>(Turn::Rejections)));
+    args.append(JSC::jsNumber(0));
+    JSC::call(global, f, JSC::getCallData(f), JSC::jsUndefined(), args);
+    // If the stack is full, they wait for the next checkpoint.
+    (void)scope.tryClearException();
 }
 static uint16_t restOfTurn;
 static NEVER_INLINE void takeRareNews(unsigned news)
@@ -870,6 +878,9 @@ static NEVER_INLINE void takeRareNews(unsigned news)
     Bun__StaticTier__noteEnding(news & HasFailed, news & HasPrintedError, news & HasDrained, news & IsCommonJS);
     if (news & HasRejectionsOfTasks)
         realm->scriptExecutionContext()->postTask(reportRejectionsOfTasks);
+    // The rest of the batch must not be empty.
+    if (news & IsAmongTasks)
+        realm->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
     restOfTurn |= (news & RestOfTurn) >> 16;
 }
 

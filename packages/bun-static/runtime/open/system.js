@@ -17,7 +17,7 @@
  * - tick(f, args) comes before a tick is queued.
  * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
  * - mail has the queues of mail.js.
- * - handOver() and shareChannels() come when the engine takes the lead.
+ * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
 
@@ -267,7 +267,16 @@ function makeFrame(context) {
   hasMadeFrames = true;
   let below = context;
   while (below && !below.$$lent && below.storage !== ENGINE_STORAGE) below = below.prev;
-  (context.$$lent = engine("frame", context, below && (below.$$lent ?? below.value))).$$lender = context;
+  const other = below && (below.$$lent ?? below.value);
+  (context.$$lent = engine("frame", context, other, context.masked)).$$lender = context;
+}
+/** A context and its frame both list the disabled storages of both sides, so that what is made from either has those of that time. */
+function takeMasks(frame, context) {
+  frame.$$masks = $c_host_masks(frame.$$id | 0);
+  const masked = frame.$$masks ? frame.masked : undefined;
+  const copy = masked && [];
+  for (let n = 0; copy && n < masked.length; n++) $push(copy, masked[n]);
+  context.masked = copy;
 }
 /** As "enterWith" would make it from the other one. With both frames, each context would keep all before it. */
 function contextFor(frame, other) {
@@ -285,7 +294,7 @@ function makeContext(frame) {
   const lender = hasMadeFrames ? engine("lenderOf", frame) : undefined;
   const context = contextFor(frame, lender);
   if (engineFrameIn(lender)) engine("setLender", frame, context);
-  (((context.$$lent = frame).$$lender = context), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
+  (((context.$$lent = frame).$$lender = context), takeMasks(frame, context));
 }
 /** A context that only its frame has can be made again. The two would keep each other until a collection of cycles. */
 function forgetContexts() {
@@ -303,14 +312,15 @@ function noteMask(frame) {
   const context = frame.$$lender;
   if (context.storage === ENGINE_STORAGE) context.value = frame;
   else context.prev = contextFor(frame, context.prev);
-  (SYSTEM_HOOKS.disabled?.(), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
+  (SYSTEM_HOOKS.disabled?.(), takeMasks(frame, context));
 }
 function tellOfMask() {
-  if (engineFrameIn($c_dyn_context())) pairWith(countMask, $c_dyn_context());
+  if ($c_dyn_context().$$lent || engineFrameIn($c_dyn_context())) pairWith(countMask, $c_dyn_context());
 }
 function countMask(context) {
   if (context.$$lent) ((hasMadeFrames = true), engine("setLender", context.$$lent, context));
-  engine("countMask");
+  engine("countMask", context.$$lent, context.masked);
+  if (context.$$lent) context.$$lent.$$masks = context.masked.length;
 }
 /** The engine's task that stands for those of the program has the frame of whichever one has asked for it. */
 function serveOwnTask(request, values) {
@@ -575,7 +585,8 @@ function callTimer(timer) {
     if (timerHas(timer, TimerIs.REPEATING)) timer.$$nextDue = now + timer.$$delay;
     if (timer.$$due !== due) return;
   }
-  if (timer.$$callback) runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
+  if (!timer.$$callback) return timer.$$cancel();
+  if (!timerHas(timer, TimerIs.CLEARED)) runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
 }
 function newTimer(run, delay, repeats) {
   "use shared";
@@ -594,6 +605,30 @@ function newTimer(run, delay, repeats) {
   return timer.$$start();
 }
 const startInOwnContext = timer => void timer.$$start();
+/** A WeakSet for each run of numbers. One for each timer would take more memory than the collector frees. */
+const idleTimers = new Map();
+const NUMBERS_IN_RUN = 64;
+let idleLimit = 16;
+const firstOfWeakSet = set => onTable(TABLE_FIRST, WEAK_SET_TABLE, set);
+const addToWeakSet = (set, x) => void onTable(TABLE_PUT, WEAK_SET_TABLE, set, x);
+function keepIdleTimer(timer) {
+  "use shared";
+  const run = Math.floor(timer.$$number / NUMBERS_IN_RUN);
+  if (!idleTimers.has(run)) idleTimers.set(run, new WeakSet());
+  addToWeakSet(idleTimers.get(run), timer);
+  if (idleTimers.size < idleLimit) return;
+  idleTimers.forEach((set, run) => firstOfWeakSet(set) || idleTimers.delete(run));
+  idleLimit = 2 * idleTimers.size + 16;
+}
+function idleTimer(number) {
+  "use shared";
+  const [set, timers] = [idleTimers.get(Math.floor(number / NUMBERS_IN_RUN)), []];
+  let found;
+  for (let timer; set && !found && (timer = firstOfWeakSet(set)); onTable(TABLE_DELETE, WEAK_SET_TABLE, set, timer))
+    timer.$$number === number ? (found = timer) : $push(timers, timer);
+  while (timers.length) addToWeakSet(set, $shift(timers));
+  return found;
+}
 /** What "soon" was given, each with its argument and its context. */
 const tasks = [];
 function runTask() {
@@ -626,14 +661,13 @@ function runMail() {
 }
 const MAX_REFILLS = 8;
 /** As `EventLoop::tick`. Its first batch may have begun. */
-function runBatches(hasBegun) {
+function runBatches(hasBegun, refills = 0) {
   "use shared";
   if (hasMail && !hasBegun) SYSTEM_HOOKS.mail.refill();
-  for (let refills = 0; ; hasBegun = false) {
+  for (; ; hasBegun = false) {
     const hadTasks = (hasMail && runMail()) || hasBegun;
     if (!hadTasks) finishTurn();
-    // The engine's batch must not be empty.
-    if (engineLeads && hadTasks) return (SYSTEM_HOOKS.mail.postOwn(() => {}), leaveRest(Rest.TASKS | (refills << 8)));
+    if (engineLeads && hadTasks) return ((guestNews |= Guest.IS_AMONG_TASKS), leaveRest(Rest.TASKS | (refills << 8)));
     if (refills++ === MAX_REFILLS) break;
     if (engineLeads) return leaveRest(Rest.REFILL | Rest.TASKS | (refills << 8));
     if (!(hasMail && SYSTEM_HOOKS.mail.refill()) && !hadTasks) break;
@@ -666,7 +700,13 @@ const rejectionsOfTasks = [];
 function keepRejectionsOfTask() {
   "use shared";
   if (!rejectionsOfTasks.length) guestNews |= Guest.HAS_REJECTIONS_OF_TASKS;
+  holdTimeoutsOfTask();
   append(rejectionsOfTasks, rejections.splice(beforeTask));
+}
+/** They then wait for the engine's next batch of tasks. */
+function holdTimeoutsOfTask() {
+  if (openTaskBegan >= 0 && !(immediates.length && $at(immediates, immediates.length - 1).$$number > openTaskBegan))
+    (standIns++, newTimer(() => void standIns--, -1, false));
 }
 function finishEngineTask() {
   if (beforeTask >= 0 && rejections.length > beforeTask) keepRejectionsOfTask();
@@ -897,12 +937,15 @@ function finishTurnOfEntry() {
 }
 /** As `wait_for_entry_point`. */
 function waitForEntry() {
-  do {
-    runBatches();
-    if (engineLeads) return leaveRest(Rest.WAIT_FOR_ENTRY);
+  // The top level and its jobs come before the first refill, and the batch behind that is never empty.
+  if (engineLeads) leaveRest(Rest.REFILL);
+  else if (hasMail) SYSTEM_HOOKS.mail.refill();
+  for (runBatches(true, 1); !engineLeads; runBatches()) {
     if (!topLevels || !hasWorkLeft()) return;
     finishTurnOfEntry();
-  } while (topLevels && !engineLeads);
+    if (!topLevels || engineLeads) return;
+  }
+  leaveRest(Rest.WAIT_FOR_ENTRY);
 }
 function runWhileAlive() {
   while (!engineLeads && isLoopAlive()) ((hasMail || hasJobs()) && runBatches(), finishLoopTurn());
@@ -1025,6 +1068,7 @@ const Guest = {
   HAS_DRAINED: 2048,
   IS_COMMON_JS: 4096,
   HAS_REJECTIONS_OF_TASKS: 8192,
+  IS_AMONG_TASKS: 16384,
 };
 // prettier-ignore
 const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8, REJECTIONS_OF_TASKS: 9, REJECTIONS: 10 };
@@ -1065,7 +1109,7 @@ function takeTurn(turn, detail) {
   else if (reason === Turn.MAIL) (runReporting(SYSTEM_HOOKS.mail.take(detail)), goesOnAlone());
   else if (reason === Turn.REJECTIONS_OF_TASKS) giveRejectionsOfTasks();
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
-  else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail > 0);
+  else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
 }
 function joinEngine() {
@@ -1089,6 +1133,7 @@ function afterHandOver(began) {
   dueUntil += lostTime;
   SYSTEM_HOOKS.handOver?.();
   SYSTEM_HOOKS.shareChannels?.();
+  SYSTEM_HOOKS.numberListeners?.();
   if (hasDeferred) deferInEngine();
   if (hasDrained) guestNews |= Guest.HAS_DRAINED;
   if (hasPrintedError) noteError(hasFailed);
@@ -1162,6 +1207,7 @@ const SYSTEM = {
   report: error => void report(error),
   /** For an error that nothing has taken, once it is printed. A server outlasts one that is not fatal. */
   noteError,
+  holdTimeoutsOfTask,
   hasFailed: () => hasFailed,
   hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */
@@ -1289,7 +1335,7 @@ const SYSTEM = {
     if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
-    const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(true), tookLeadInJob);
+    const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(), tookLeadInJob);
     // One of them may have started it.
     if (engineLeads) finishEngineTurn(isAmongJobs);
     $c_dyn_enter(outer);

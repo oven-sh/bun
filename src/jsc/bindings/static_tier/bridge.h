@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Reader, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -948,6 +948,12 @@ BINDING(connect) {
     RETURN_IF_EXCEPTION(scope, {});
     return likeness;
   };
+  readerOf = [](JSObject* o, u32 epoch) -> JSValue {
+    auto scope = DECLARE_THROW_SCOPE(o->vm());
+    JSValue reader = call_part(PART(Reader), { o, JSC::jsNumber(epoch) });
+    RETURN_IF_EXCEPTION(scope, {});
+    return reader;
+  };
   optionOf = [](JSObject* o, JSValue key, JSValue receiver) {
     JSValue found = call_part(PART(Option), { o, key, receiver });
     return found == PART(Inherited) ? JSValue() : found;
@@ -1143,6 +1149,17 @@ BINDING(amend) {
   ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
   return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
 }
+BINDING(adoptEvent) {
+  Bun::Bindgen::Generated::JSEventTarget::adoptEvent(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue(), ARGUMENT(3).isTrue(), ARGUMENT(4).isTrue());
+  return JSC::jsUndefined();
+}
+BINDING(finishDispatch) { return Bun::Bindgen::Generated::JSEventTarget::finishDispatch(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).asNumber(), ARGUMENT(3).asNumber(), ARGUMENT(4).asNumber()); }
+// Returns its id, unless that is no signal or an aborted one.
+BINDING(addAbortAlgorithm) {
+  auto* signal = dynamicDowncast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0));
+  return signal && !signal->isAborted() && ARGUMENT(1).isCallable() ? signal->addAbortAlgorithm(realm, ARGUMENT(1)) : JSC::jsUndefined();
+}
+BINDING(removeAbortAlgorithm) { return downcast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0))->removeAbortAlgorithm(realm, ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
@@ -1273,6 +1290,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(isInTurn) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
+  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm)
 #undef X
   return binding;
 }

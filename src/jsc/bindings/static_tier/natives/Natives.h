@@ -306,6 +306,8 @@ enum News : unsigned {
     IsCommonJS = 4096,
     // The program needs a turn to report them in.
     HasRejectionsOfTasks = 8192,
+    // The program has started the engine in a batch of tasks.
+    IsAmongTasks = 16384,
     // The upper half is the result of Bun__StaticTier__runEntry.
     RestOfTurn = 0xffff0000,
 };

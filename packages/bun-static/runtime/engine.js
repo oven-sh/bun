@@ -1006,6 +1006,64 @@ function bridge(roots, units, open) {
     const copy = renewed(o && o === environment ? currentVariables() : o);
     return ((lastTurn = binding.turns()), copy);
   }
+  /** How many getters the readers below have run. */
+  let getterCalls = 0;
+  /**
+   * For Bun's serializer, which has just asked for the likeness: a function that returns the next key and value, if to clone one may run code.
+   * That may change the rest. The count, which the function takes too, grows whenever the serializer may have run any.
+   */
+  function readerOf(o, count) {
+    const shell = handlerOf(o)?.shell;
+    if (!shell || !(shell.kind === "Object" || shell.kind === "Array" || (open && isCollection(shell)))) return;
+    if (shell.searchedIn !== shell.epoch) [shell.searchedIn, shell.isFlat] = [shell.epoch, isFlat(shell)];
+    if (shell.isFlat) return;
+    const members = membersToClone(o, shell, () => count + getterCalls);
+    return latest => ((count = latest), members.next().value);
+  }
+  const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
+  function isFlat({ copy, kind, isWhole }) {
+    const isLeaf = x => typeof x !== "object" || !x;
+    if (isWhole) return (kind === "Array" ? copy : Object.values(copy)).every(isLeaf);
+    let areLeaves = true;
+    const look = (value, key) => (areLeaves &&= isLeaf(key) && isLeaf(value));
+    if (isCollection({ kind })) (kind === "Map" ? Map : Set).prototype.forEach.call(copy, look);
+    return areLeaves && Object.values(Object.getOwnPropertyDescriptors(copy)).every(d => !d.get && isLeaf(d.value));
+  }
+  /** The serializer writes an element from here on by its name. */
+  const FIRST_NAMED_INDEX = 2 ** 32 - 3;
+  /** The key of an element is a number, and the parts of an entry have none. */
+  function* membersToClone(o, { copy, kind, isWhole }, version) {
+    const first = version();
+    const source = () => (version() === first ? copy : o);
+    const read = d => (d.get ? (getterCalls++, Reflect.apply(d.get, o, [])) : d.value);
+    if (kind === "Set") for (const value of request(Op.METHOD, o, "values")) yield [undefined, value];
+    if (kind === "Map")
+      for (const entry of request(Op.METHOD, o, "entries")) (yield [undefined, entry[0]], yield [undefined, entry[1]]);
+    if (kind === "Array") {
+      const { length } = copy;
+      let [n, indices, at, listedIn] = [0, [], 0];
+      for (; isWhole && n < length && version() === first; n++) yield [n, copy[n]];
+      if (isWhole && version() === first) return;
+      for (let holes = 0; n < length; n++) {
+        const d = Reflect.getOwnPropertyDescriptor(source(), n);
+        if (d) yield [n < FIRST_NAMED_INDEX ? n : `${n}`, read(d)];
+        // To list the elements is in vain if code runs soon.
+        if (d || (listedIn !== version() && holes++ < indices.length)) continue;
+        if (listedIn !== version()) {
+          [indices, at, holes, listedIn] = [Object.getOwnPropertyNames(source()), 0, 0, version()];
+          indices.length = indices.indexOf("length");
+        }
+        while (at < indices.length && indices[at] < n) at++;
+        n = (at < indices.length ? indices[at] : length) - 1;
+      }
+    }
+    for (const key of Object.keys(source()))
+      if (isWhole && version() === first) yield [key, copy[key]];
+      else if (kind !== "Array" || `${key >>> 0}` !== key || key === "4294967295") {
+        const d = Reflect.getOwnPropertyDescriptor(source(), key);
+        if (d) yield [key, read(d)];
+      }
+  }
   /** For Bun's native code, which tells a missing option from an undefined one, and takes none from Object.prototype. */
   function optionOf(o, key, receiver) {
     const found = open ? request(Op.LOOKUP, o, key, receiver) : INHERITED;
@@ -1480,6 +1538,10 @@ function bridge(roots, units, open) {
       if (hides) delete process.noDeprecation;
       return ((process.emitWarning = emitWarning), isFirst);
     },
+    adoptEvent: binding.adoptEvent,
+    finishDispatch: binding.finishDispatch,
+    addAbortAlgorithm: binding.addAbortAlgorithm,
+    removeAbortAlgorithm: binding.removeAbortAlgorithm,
     fakeTimer: name =>
       !isWrapper(globalThis.setTimeout) && globalThis.setTimeout.clock ? globalThis[name] : undefined,
     changeTimer: (id, method) => void timers.get(id)?.[method](),
@@ -1617,8 +1679,8 @@ function bridge(roots, units, open) {
       return frame;
     }
     /** As "enterWith" would make it from the other one. */
-    function frameFor(context, other) {
-      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: other?.masked };
+    function frameFor(context, other, masked) {
+      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: masked && Array.from(masked) };
       for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
         for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
       return frame;
@@ -1719,7 +1781,8 @@ function bridge(roots, units, open) {
       isInGraph: () => !!Bun.ModuleGraph.current,
       trackContexts: binding.trackContexts,
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
-      countMask() {
+      countMask(frame, masked) {
+        if (frame) frame.masked = Array.from(masked);
         const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
         storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },
@@ -1974,7 +2037,7 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
-    likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);

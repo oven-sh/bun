@@ -650,6 +650,66 @@ impl EventTarget {
         Ok(Self::dispatch(this, cx, event.base())?)
     }
 
+    /// `undefined` stands for the global scope.
+    fn with_event<'a>(
+        heap: &JsHeap<'a>,
+        target: JsLocal<'a>,
+        event: JsLocal<'a>,
+    ) -> Option<(Target<'a>, JsWrapper<'a, Event>)> {
+        let this = (target.as_wrapper::<Self>()).or_else(|| Self::global_scope_for(heap, target));
+        this.zip(event.as_wrapper())
+    }
+
+    /// A static program has targets and events of its own until this side sees them. `event` takes the place of one that has been dispatched there.
+    #[cold]
+    pub(crate) fn adopt_event<'a>(
+        heap: &JsHeap<'a>,
+        target: JsLocal<'a>,
+        event: JsLocal<'a>,
+        is_trusted: bool,
+        is_being_dispatched: bool,
+        is_passive: bool,
+    ) {
+        let Some((this, event)) = Self::with_event(heap, target, event) else {
+            return;
+        };
+        let target = this.payload_guard().as_seen_by_script(this, heap);
+        Event::begin_dispatch(event, heap, target);
+        let state = event.payload_guard();
+        if is_trusted {
+            state.set_trusted();
+        }
+        state.set_in_passive_listener(is_passive);
+        if !is_being_dispatched {
+            Event::end_dispatch(event);
+        }
+    }
+
+    /// Goes on with the dispatch of such an event. The numbers are ids of listeners. A phase that has not begun has a negative end.
+    #[cold]
+    pub(crate) fn finish_dispatch<'a>(
+        cx: &mut JsScope<'a>,
+        target: JsLocal<'a>,
+        event: JsLocal<'a>,
+        first: f64,
+        end_of_capture: f64,
+        end_of_bubble: f64,
+    ) -> Result<'a, JsLocal<'a>> {
+        let Some((this, event)) = Self::with_event(&cx.heap, target, event) else {
+            return Ok(JsLocal::boolean(true));
+        };
+        let cursor = |end: f64| (end >= 0.0).then(|| Cursor::over(first as u64..end as u64));
+        let mut progress = Progress {
+            capture: cursor(end_of_capture),
+            bubble: cursor(end_of_bubble),
+            is_propagation_stopped: false,
+        };
+        let state = event.payload_guard();
+        state.set_in_passive_listener(false);
+        Self::fire_from(this, cx, event, &mut progress)?;
+        Ok(JsLocal::boolean(state.get_return_value()))
+    }
+
     pub(crate) fn listeners_for_inspector<'a>(
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,

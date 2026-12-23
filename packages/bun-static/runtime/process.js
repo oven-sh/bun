@@ -104,8 +104,8 @@ HOST.Bun = {
   },
   nanoseconds,
   sleep: function sleep(delay) {
-    return delay >= 1 && delay < 2 ** 31 && typeof delay === "number"
-      ? later(Math.ceil(delay))
+    return typeof delay === "number" && delay >= (__inParts ? 0 : 1) && delay < 2 ** 31
+      ? later(delay | 0)
       : fallBack(sleep, undefined, delay);
   },
 };

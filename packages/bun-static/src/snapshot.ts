@@ -735,7 +735,7 @@ export class Snapshot {
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true, open);
     this.seesGlobalObject =
-      /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
+      /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers|createTracing)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
         source,
       );
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));

@@ -95,14 +95,15 @@ function defineHandler(C, type, handlersOf, afterSet) {
     const result = typeof f === "function" ? Reflect.apply(f, this, [event]) : undefined;
     return result === false ? event.preventDefault() : result;
   }
+  $prelude.noteHandler(listener, C.name, o => handlersOf(o).get(type));
   Object.defineProperty(C.prototype, `on${type}`, {
     __proto__: null,
     get() {
-      return handlersOf(this).get(type) ?? null;
+      return $prelude.hasMovedHandlers(this) ? IN_ENGINE : (handlersOf(this).get(type) ?? null);
     },
     set(f) {
       const handlers = handlersOf(this);
-      if (!handlers) return setInEngine(C.name, `on${type}`, this, f);
+      if (!handlers || $prelude.hasMovedHandlers(this)) return setInEngine(C.name, `on${type}`, this, f);
       handlers.set(type, $isObject(f) ? f : null);
       ($isObject(f) ? addEventListener : removeEventListener).call(this, type, listener);
       afterSet?.(this, f);

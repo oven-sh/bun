@@ -140,6 +140,21 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const steps of ["read", "lock cross read", "read cross"])
       await expectOutput("pipe", `lock release ${steps} feedLater`, /read "line 1\\n"\n$/);
   });
+  test.concurrent("unref() does not cut short input that comes in bulk", async () => {
+    for (const kind of ["pipe", "socket"] as const)
+      await expectOutput(kind, "feedBulk count unrefAtChunk feedAfterChunk", /^50007\n$/);
+  });
+  test.concurrent("unref() lets the process end although the writer goes on", async () => {
+    for (const unref of ["unrefAtChunk", "unrefAtEachChunk"]) {
+      await expectOutput("pipe", `feedBulk count ${unref}`, /^$/);
+      for (const writer of ["yes", "while head -c 100000 /dev/zero; do sleep 0.01; done"])
+        for (const engine of ["", "engine"]) {
+          const script = `(${writer}) 2> /dev/null | timeout 30 "$0" ${engine} count ${unref}`;
+          const result = await run(["sh", "-c", script, programOf("steps")], `${directory}`);
+          expect({ script, ...result }).toEqual({ script, stdout: "", stderr: "", exitCode: 0 });
+        }
+    }
+  });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>
     expectOutput("pipe", "feed drop line", /^true\nline line 1\n$/),
   );

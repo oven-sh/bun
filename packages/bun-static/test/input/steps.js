@@ -76,6 +76,15 @@ const steps = {
   deafen: () => process.stdin.setRawMode(false).off("data", onKeys).unref(),
   /** Nothing but a read keeps the process alive until then. */
   feedLater: () => setTimeout(steps.feed, 50).unref(),
+  feedBulk: () => writeSync(3, Buffer.alloc(50_000)),
+  /** As a writer that wakes up after the first chunk has been read. */
+  feedAfterChunk: () => process.stdin.once("data", () => setImmediate(() => (steps.feed(), steps.end())).unref()),
+  count() {
+    let length = 0;
+    process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));
+  },
+  unrefAtChunk: () => process.stdin.once("data", () => process.stdin.unref()),
+  unrefAtEachChunk: () => process.stdin.on("data", () => process.stdin.ref().unref()),
   timeout: () => Bun.sleep(20),
   async drop() {
     const count = () => readdirSync("/proc/self/fd").length;

@@ -100,6 +100,8 @@ function featuresOf(graph: Graph) {
   const hooks = graph.spells(HOOKS) && !graph.spells(/\beval\b|\bFunction\(/);
   const handsOn =
     hooks ||
+    // Each module has its own.
+    own.some(file => /\brequire\.(cache|extensions) = /.test(file.text)) ||
     own.some(
       file => file.seesWrapper || file.makers.entries().some(([n, isNeeded]) => isNeeded || (asks && n.callee)),
     ) ||

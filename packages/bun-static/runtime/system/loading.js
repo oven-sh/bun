@@ -121,7 +121,10 @@ function requireFor(referrer, real) {
   const above = Object.create(Function.prototype);
   for (const key of ["cache", "extensions", "main"]) {
     const get = () => (key === "cache" ? cacheOf(real) : real()[key]);
-    const set = value => void (real()[key] = value);
+    const set = value =>
+      key === "main"
+        ? void (real().main = value)
+        : void Object.defineProperty(load, key, { value, writable: true, enumerable: true, configurable: true });
     Object.defineProperty(above, key, { get, set, enumerable: true, configurable: true });
   }
   Object.defineProperties(load, { name: { value: "bound require" }, length: { value: 1 } });

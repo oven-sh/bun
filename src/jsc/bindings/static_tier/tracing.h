@@ -1296,6 +1296,7 @@ static Usage sweep_pages(Marker& m) {
     if (page_state[n] != USED) continue;
     if (!page.size) {
       Page& head = state.pages[n = page.head];
+      if (n == LOWER_PAGES) continue;
       i64 size = head.count * PAGE;
       Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage {};
       if (head.used != FOREVER && !has_bit(live_bits, n * PAGE)) { free_pages(n, head.count); continue; }

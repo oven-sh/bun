@@ -1975,7 +1975,7 @@ static i64 dyn_used_pages(void) { return (HAS_PARTS ? pages_in_use() * PAGE : ma
 static i64 dyn_buffer_pages(void) {
   u64 pages = 0;
   for (u64 n = first_own_page; n < page_top; n++) pages += page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].is_bytes;
-  return (pages * PAGE + state.outside_bytes) >> 15;
+  return ((pages - enclosed_pages) * PAGE + state.outside_bytes) >> 15;
 }
 // For each, a number that stands for its key and is negative for a brand, then its value.
 static P dyn_private_fields(P o) {

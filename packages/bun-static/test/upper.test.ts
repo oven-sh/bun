@@ -285,6 +285,21 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "does not count the room of the shapes as used",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const all = Array.from({ length: 2e4 * process.argv.length }, (_, n) => "text " + n);
+          const { arrayBuffers, heapUsed } = (Bun.gc(true), process.memoryUsage());
+          console.log(all.at(-1), arrayBuffers < 2e7, heapUsed < 2e7);`,
+      });
+      await build(cwd, "main.js", "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main"])).toBe("text 39999 true true");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "keeps a symbol whose address lies across two pages",
     async () => {
       using cwd = tempDir("bun-static-upper", {

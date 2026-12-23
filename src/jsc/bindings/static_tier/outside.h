@@ -1,8 +1,10 @@
 // clang-format off
 // Once the heap is large, the bytes of new typed arrays get addresses outside of it. See "Bytes outside" in DESIGN.md.
 
+// See "enclose_shapes".
+static u32 enclosed_pages;
 // What the process needs for its objects.
-INLINE u64 pages_in_use(void) { return state.used_pages + state.outside_bytes / PAGE; }
+INLINE u64 pages_in_use(void) { return state.used_pages - enclosed_pages + state.outside_bytes / PAGE; }
 
 // A cell of storage that stands for a block. Whatever points into the block marks it, and the block is freed when it dies.
 struct __attribute__((packed, may_alias)) Keeper {

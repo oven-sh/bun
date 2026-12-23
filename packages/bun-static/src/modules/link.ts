@@ -348,7 +348,9 @@ class ModuleLinker {
       ],
       [...units, ...loaded.flatMap(aliasesOf)],
     );
-    return (file: File, at: number) => unitsOf(file).some(u => u.start <= at && at < u.end && reached.has(u));
+    const sites = new Set<unknown>();
+    for (const unit of units) if (reached.has(unit) && unit.words.includes("import")) sites.add(unit);
+    return (file: File, at: number) => unitsOf(file).some(u => u.start <= at && at < u.end && sites.has(u));
   };
   /** The modules that may be waiting for that `import()`. */
   #gated(file: File, { start }: Node) {

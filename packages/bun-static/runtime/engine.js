@@ -220,7 +220,7 @@ function bridge(roots, units, open) {
   const uncloneables = new WeakSet();
   function loaded(name, module) {
     if (name.includes(":")) loadedRoots.add(name);
-    if (open && /^(node:)?vm$/.test(name))
+    if (open && /^(node:)?vm$/.test(name) && (Script = module.Script))
       for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
         addEvaluator(module[key]);
     if (open && /^(node:)?worker_threads$/.test(name))
@@ -1092,7 +1092,8 @@ function bridge(roots, units, open) {
   /** These only look at the class of an object. */
   const TESTS = new Set([Object.prototype.toString, ...Object.values(types)]);
   /** These may be told to move a buffer. */
-  const MOVERS = new Set(open && [structuredClone, MessagePort.prototype.postMessage, ...open.postMessage]);
+  const firstMovers = open ? [structuredClone, MessagePort.prototype.postMessage, ...open.postMessage] : [];
+  const MOVERS = new WeakSet(firstMovers);
   /** The functions that bridge.h has to leave to `call`. */
   const SPECIAL = new WeakSet([fetch, performance.now, Object.freeze, Function.prototype.call, ...methods.keys()]);
   /** Text crosses much faster than instances. */
@@ -1116,7 +1117,8 @@ function bridge(roots, units, open) {
     return true;
   }
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
-  [console.table, tableOf, Bun.deepMatch, ...TESTS, ...MOVERS].forEach(addInspector);
+  [console.table, tableOf, Bun.deepMatch, ...TESTS, ...firstMovers].forEach(addInspector);
+  if (open) SPECIAL.add(Function.prototype.bind);
   /** For these, a copy of plain data does as well. Each has a function that returns the arguments to use. */
   const READERS = new Map();
   const addReader = (f, prepare) => typeof f === "function" && !isProxy(f) && (READERS.set(f, prepare), SPECIAL.add(f));
@@ -1247,25 +1249,47 @@ function bridge(roots, units, open) {
     try {
       return run();
     } finally {
-      for (const [o, [name, members]] of before)
-        for (const key of Reflect.ownKeys(o)) {
+      for (const [o, [name, members]] of before) {
+        const added = (addedByText ??= new WeakMap()).getOrInsertComputed(o, () => new Set());
+        for (const key of new Set([...added, ...Reflect.ownKeys(o)])) {
           const [now, old] = [Reflect.getOwnPropertyDescriptor(o, key), Object.hasOwn(members, key) && members[key]];
-          if ((old && Object.is(old.value, now.value) && old.get === now.get) || isStatic(now.value ?? now.get))
-            continue;
+          if (now ? isStatic(now.value ?? now.get) : !old) continue;
+          if (now && old && Object.is(old.value, now.value) && old.get === now.get) continue;
           try {
+            if (!now && (request(Op.DELETE, o, key), added.delete(key))) continue;
             // A replacement would call the engine's original, which does not take static objects.
-            const isOriginal = old && !addedByText?.has(old.value ?? old.get);
-            if (!isOriginal && request(Op.DEFINE, o, key, ...Object.entries(now).flat())) {
-              if (typeof (now.value ?? now.get) === "function")
-                (addedByText ??= new WeakSet()).add(now.value ?? now.get);
+            if (now && (!old || added.has(key)) && request(Op.DEFINE, o, key, ...Object.entries(now).flat())) {
+              added.add(key);
               continue;
             }
           } catch {}
           warnOfUnseen(`what code from a string has done to ${name}.${String(key)}`);
         }
+      }
     }
   }
+  /** By built-in, the keys. */
   let addedByText;
+  /** The scripts and functions whose text seems to add to built-ins, with those words of it. */
+  let extenders;
+  const ADDITION =
+    /\b(Array|String|Number|Boolean|Object|Function|Date|RegExp|Map|Set|Promise|Math|JSON|Symbol)(\.prototype)?((\.\w+|\[[^\]\n]{1,80}\])\s*[|?]*=[^=]|\s*,\s*["'{])/g;
+  function noteExtender(made, text) {
+    const words = Object(made) === made && typeof text === "string" && text.match(ADDITION);
+    if (!words || isStatic(made) || isProxy(made) || SPECIAL.has(made)) return made;
+    if (typeof made === "function" || made instanceof Script) {
+      (extenders ??= new WeakMap()).set(made, { words: words.join(";"), calls: 0 });
+      SPECIAL.add(typeof made === "function" ? made : Script.prototype.runInThisContext);
+    }
+    return made;
+  }
+  /** One that runs often has done that long ago. */
+  function wordsOfExtender(o) {
+    const found = extenders?.get(o);
+    if (found && ++found.calls === 16) (extenders.delete(o), SPECIAL.delete(o));
+    return found?.words;
+  }
+  let Script = Function;
   /** Functions that hold an argument weakly. Its static object then keeps its wrapper, in a cycle that `relieve` can free. */
   const WEAK_USERS = new Map();
   const addWeakUser = (f, position = 0) => (WEAK_USERS.set(f, position), SPECIAL.add(f));
@@ -1302,9 +1326,16 @@ function bridge(roots, units, open) {
     return typeof body === "function" ? { ...options, body: asBody(body) } : options;
   }
   const withBodies = (F, args) => (F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args);
+  const textAmong = args => args.filter(x => typeof x === "string").join(";");
   function call(f, self, ...args) {
     f = adapted.get(f) ?? f;
-    if (EVALUATORS.has(f)) return (lendGlobals(...args), sharingAdditions(args[0], () => Reflect.apply(f, self, args)));
+    if (EVALUATORS.has(f)) lendGlobals(...args);
+    const text = EVALUATORS.has(f) ? textAmong(args) : extenders && (wordsOfExtender(f) ?? wordsOfExtender(self));
+    if (text)
+      return noteExtender(
+        sharingAdditions(text, () => Reflect.apply(f, self, args)),
+        text,
+      );
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
@@ -1317,6 +1348,12 @@ function bridge(roots, units, open) {
     if (self === performance && f === performance.now) return request(Op.NOW);
     if (f === Object.freeze && isWrapper(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
     if (f === Function.prototype.call && INSPECTORS.has(self)) return call(self, ...args);
+    if (f === Function.prototype.apply && MOVERS.has(self))
+      return Reflect.apply((...list) => call(self, args[0], ...list), undefined, args[1] ?? []);
+    if (f === Function.prototype.bind && MOVERS.has(self) && args.length < 2) {
+      const bound = Reflect.apply(f, self, args);
+      return (MOVERS.add(bound), addInspector(bound), bound);
+    }
     return INSPECTORS.has(f)
       ? callWithCopies(f, self, ...args)
       : Reflect.apply((isWrapper(self) && methods.get(f)) || f, self, args);
@@ -1332,8 +1369,8 @@ function bridge(roots, units, open) {
     // The copy of an iterator would be empty.
     if (f === tableOf && !(args[0] instanceof Map)) return Reflect.apply(f, self, args);
     if (!MOVERS.has(f)) return Reflect.apply(f, self, INSPECTORS.has(f) ? unwrapped(args) : args);
-    const buffer = f.name === "read" && ArrayBuffer.isView(args[0]) && args[0].buffer;
-    if (f === structuredClone || f.name === "postMessage") listTransfer(args, f !== structuredClone);
+    const buffer = f.name.endsWith("read") && ArrayBuffer.isView(args[0]) && args[0].buffer;
+    if (f === structuredClone || f.name.endsWith("postMessage")) listTransfer(args, f !== structuredClone);
     const options = buffer ? [buffer] : (f !== structuredClone || !Array.isArray(args[1])) && args[1];
     return followTransfer(options, f, self, args);
   }
@@ -1560,7 +1597,8 @@ function bridge(roots, units, open) {
   }
   function newWorker(F, args, target) {
     args = forWorker(args);
-    if (open) (MOVERS.add(F.prototype.postMessage), addInspector(F.prototype.postMessage));
+    const post = open && F.prototype.postMessage;
+    if (typeof post === "function") (MOVERS.add(post), addInspector(post), SPECIAL.add(Function.prototype.apply));
     return followTransfer(args[1], Reflect.construct, undefined, [F, args, target]);
   }
   const { group, groupEnd } = console;
@@ -1624,7 +1662,7 @@ function bridge(roots, units, open) {
     new(F, ...args) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
-      if (EVALUATORS.has(F)) lendGlobals(...args);
+      if (EVALUATORS.has(F)) return (lendGlobals(...args), noteExtender(new F(...args), textAmong(args)));
       return new F(...withBodies(F, args));
     },
     /** As "construct". It follows a plan for the copy of `data`. */

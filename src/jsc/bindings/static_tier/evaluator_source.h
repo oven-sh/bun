@@ -66,9 +66,10 @@ RARE Frame frame_in_text(InText place) {
   if (P name = own_text(place.function, "name"); name && form == METHOD && (view_of(name).startsWith("get "_s) || view_of(name).startsWith("set "_s))) frame.flags = OF_ACCESSOR;
   frame.flags |= OF_TEXT;
   frame.action = site == SITE_CALL ? DOES_CALL : site == SITE_TAIL_CALL ? DOES_TAIL_CALL : site == SITE_IMPLIED_SUPER ? DOES_SUPER : site != SITE_NEW ? DOES_ACCESS : text.startsWith("super"_s) ? DOES_SUPER : DOES_NEW;
-  // The engine points at the parenthesis of a call, and at the dot of a member.
+  // The engine points at the parenthesis of a call, at the dot of a member, and past a variable.
   if (frame.action != DOES_ACCESS) at += callee_in(text).length();
   else if (size_t mark = text.reverseFind(text.endsWith(']') ? '[' : '.'); mark != notFound) at += mark;
+  else if (site == SITE_PLAIN && text.find([](char16_t c) { return isASCII(c) && !isASCIIAlphanumeric(c) && c != '_' && c != '$'; }) == notFound) at += text.length();
   auto lines = lines_of(CAPTURE(place.function, ITS_UNIT));
   u32 before = std::ranges::upper_bound(lines, at) - lines.begin();
   frame.line = 1 + before, frame.column = 1 + at - (before ? lines[before - 1] : 0);

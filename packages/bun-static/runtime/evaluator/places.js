@@ -109,6 +109,7 @@ function readName(n, holder, mayBeMissing, to) {
   return mayBeMissing ? getNamed(to, constant(globalThis), n.text) : give(GLOBAL, to, constant(n.text));
 }
 function writeName(n, holder, operand) {
+  if (!holder && !n.variable && unit.fn.isStrict) quote(n);
   if (!holder) return n.variable ? writeVariable(n, operand) : writeInScope(constant(globalThis), n.text, operand);
   const [elsewhere, done] = [label(), label()];
   jump(elsewhere, UNLESS, holder);

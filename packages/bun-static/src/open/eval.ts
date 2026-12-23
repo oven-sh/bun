@@ -14,6 +14,7 @@ import {
   resolve,
   type Node,
   type Scope,
+  type Var,
 } from "../scope";
 import { findInCode } from "../skim";
 import { accessorsOf, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
@@ -94,6 +95,16 @@ function freeNames(around: Node, n = around, found: Node[] = []) {
   for (const child of children(n)) freeNames(around, child, found);
   return found;
 }
+/** Parameters with defaults are in a scope of their own, so a `var` in the body is another variable. */
+function isApartFrom(body: Node, v: Var): boolean {
+  const params: Node[] = v.scope.node === body.parent ? (body.parent.params ?? []) : [];
+  const binds = (pattern: Node) => boundNames(pattern).some(id => id.v === v);
+  return (
+    params.some(binds) &&
+    params.some(p => contains(p, n => n.type === "AssignmentPattern" || n.computed)) &&
+    !contains(body, n => !!n.id && binds(n.id))
+  );
+}
 const listOf = (ids: Node[]) => `",${[...new Set(ids.map(id => id.name))]},"`;
 /** Code would be slow if it had to look for these, so it only does if the source has a declaration. Otherwise one is warned of. */
 function fixedBuiltins(source: string) {
@@ -124,7 +135,7 @@ function shareDeclared(bodies: Set<Node>, program: Node, source: string) {
       objects.length &&
       n.isUse &&
       n.name &&
-      (n.v ? isAround(n.v.scope, body!) : !fixed.has(n.name)) &&
+      (n.v ? isAround(n.v.scope, body!) || isApartFrom(body!, n.v) : !fixed.has(n.name)) &&
       !/^(__|require(_|$)|init_|arguments$)/.test(n.name)
     )
       edits.push(
@@ -211,6 +222,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
     for (const { name, kind, ready } of scope.vars.values())
       if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored|topScope\w+))$/.test(name)) {
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
+        if (call.end <= scope.node.discriminant?.end) continue;
         // A default value does not see the variables of the body.
         if (
           scope.node.params &&
@@ -222,7 +234,8 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
           continue;
         if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
         if (scope.node.type === "Program" && mayUse(name) && !sees(name)) continue;
-        if (scope.fn !== first.fn && !names.has(name) && mayUse(name)) outer.push(name);
+        const isOuter = scope.fn !== first.fn || (body?.start < call.start && isApartFrom(body, scope.vars.get(name)!));
+        if (isOuter && !names.has(name) && mayUse(name)) outer.push(name);
         if (scope.fn === first.fn && mayUse(name) && isLexical(kind, scope)) lexical.push(name);
         if (scope.node.type !== "Program") local.push(name);
         else if (!names.has(name)) ofProgram.add(name);
@@ -270,6 +283,14 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   return [callee.start, callee.end, `__evalIn({ __proto__: ${declared}, ${members} }, ${self}${context})`];
 }
 
+/** Only a block has a place for what the text declares, which the rest of the function may use. */
+function arrowThatNeedsBlock(call: Node) {
+  let n = call;
+  while (n && !n.fn) n = n.parent;
+  if (call.callee.v || !n?.expression || !n.fn.isSloppy || call.start < n.body.start) return;
+  if (freeNames(n).some(id => id.start < call.start || id.start >= call.end)) return n;
+}
+
 export function captureScopesForEval(source: string, origins: Origins): string {
   if (!CALL.test(source)) return source;
   const calls: Node[] = [];
@@ -282,6 +303,15 @@ export function captureScopesForEval(source: string, origins: Origins): string {
   const program: Node = parse(source);
   find(program);
   resolve(program, false);
+  const arrow = calls.map(arrowThatNeedsBlock).find(Boolean);
+  if (arrow) {
+    const start = source.lastIndexOf("=>", arrow.body.start) + 2;
+    const block: Edit[] = [
+      [start, start, " { return ("],
+      [arrow.end, arrow.end, "); }"],
+    ];
+    return captureScopesForEval(applyEdits(source, block), origins);
+  }
   const [bodies, caches] = [new Set<Node>(), [] as string[]];
   let sight: Sight | undefined;
   const sees: Sight = name => (sight ??= sightOf(origins, calls.length))(name);

@@ -79,6 +79,8 @@ const STARTS_SERVER = /\b(serve|createServer)\d*$/;
 const LISTENS = /\b(serve|createServer|Bun\.listen)\d*$/;
 /** A server with one of these may be the engine's in any case. */
 const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
+/** Bun's own servers also take it outside of `tls`. */
+const CERTIFICATE = /\bcert(File)? *[:,}\n]/;
 const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
 /** Other than `++`, `--` and sums of strings. */
 const isArithmetic = ({ node, type }: Instr) =>
@@ -183,6 +185,7 @@ export class Trips {
     const startsOf = (f: Instance) => f.instrs().filter(i => targets(i).some(({ fn }) => fn.node === f.fn.node));
     const server = this.#certainAmong(this.#own.filter(listens), f => [...this.#regularIn(f), ...startsOf(f)]);
     if (!server || OPTIONS_OF_ENGINE.test(this.#source)) return;
+    if (CERTIFICATE.test(this.#source) && !this.#textOf(server.node.callee).includes("createServer")) return;
     const sent = new Set(sentClasses(this.plan, "exposed"));
     if (!workIn(parse(this.#source)).every(n => this.#searches(n, sent))) return;
 

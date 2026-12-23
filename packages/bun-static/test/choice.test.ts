@@ -323,6 +323,7 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       "entries that a timer changes": sweeping("entry.at *= n;") + answering("seen.size"),
       "what only the engine has": answering("new Bun.Transpiler().transformSync(body.code)"),
     }).map(([what, source]): [string, string, string[]] => [`that answers with ${what}`, source, []]),
+    ["that may answer with a certificate", answering("body").replace("port: 0", "$&, cert: process.argv[9]"), []],
     ["that answers and asks for it", answering("body"), ["--without", "parts"]],
     ["that may serve", `if (n > 9) ${serving("n")}`, []],
     ["whose default export is no server", `export default { n }; if (n > 9) fetch("data:,");`, []],

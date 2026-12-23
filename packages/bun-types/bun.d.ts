@@ -8609,7 +8609,7 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: Socket<DataBinaryType>): void | Promise<void>;
-      error?(socket: Socket<DataBinaryType>, error: Error): void | Promise<void>;
+      error?(this: Socket<DataBinaryType>, error: Error): void | Promise<void>;
     }
 
     export interface ConnectedSocketHandler<DataBinaryType extends BinaryType> {
@@ -8621,7 +8621,7 @@ declare module "bun" {
         flags: ReceiveFlags,
       ): void | Promise<void>;
       drain?(socket: ConnectedSocket<DataBinaryType>): void | Promise<void>;
-      error?(socket: ConnectedSocket<DataBinaryType>, error: Error): void | Promise<void>;
+      error?(this: ConnectedSocket<DataBinaryType>, error: Error): void | Promise<void>;
     }
 
     export interface SocketOptions<DataBinaryType extends BinaryType> {

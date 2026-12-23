@@ -400,6 +400,8 @@ export function emulateLoader(
   const served = /\bfetch\b/.test(source) && exported.get("default");
   const tail = served ? SERVE.replaceAll("__default", () => served) : "";
   return (
-    applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits, ...(zones?.edits(top) ?? [])]) + keeper + tail
+    applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits, ...(zones?.edits(top) ?? [])]) +
+    keeper +
+    tail
   );
 }

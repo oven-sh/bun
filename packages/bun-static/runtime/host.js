@@ -1045,7 +1045,8 @@ const literalSender = (narrow, isShown) => (root, how) => {
     if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o))) return false;
     const length = how === Copy.PRINTED && $is(o, "array") && !$isSparse(o) ? o.length : 0;
     const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : isWhole ? 2 ** 28 : COPIED_ELEMENTS;
-    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most, how < 0 ? -how & 0x7fffffff : 0)) return false;
+    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most, how < 0 ? -how & 0x7fffffff : 0))
+      return false;
     widest = $max(widest, $max(length, items.length - from));
     if (items.length > 256 + (widest < 64 ? 4 : how === Copy.TREE ? 4096 : 32) * widest) return false;
     if (addresses && addresses.size === addresses.add($c_address_of(o)).size) return false;

@@ -1086,7 +1086,7 @@ function bridge(roots, units, open) {
     if (typeof o !== "object" || !(lastCopy = request(Op.COPY, o, how))) return;
     const whole = taken.pop();
     if (lastCopy !== Copy.SHALLOW || !Array.isArray(whole[0])) return whole;
-    for (let all = whole[0], portion = all; portion.length === COPIED_ELEMENTS; ) {
+    for (let all = whole[0], portion = all; portion.length === COPIED_ELEMENTS;) {
       if (!request(Op.COPY, o, -all.length)) return;
       portion = taken.pop()[0];
       for (let n = 0; n < portion.length; n++) all[all.length] = portion[n];

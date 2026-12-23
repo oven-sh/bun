@@ -18,7 +18,7 @@ const NAMESPACES = new Set("Math Object Array Number String JSON Symbol Reflect 
 const READS_CODE = new Set(["charCodeAt", "codePointAt"]);
 
 function leastGradeOfRead(flow: Flow, read: RegInstr, forecast?: Forecast) {
-  const [{ node }, [object, key]] = [read, read.args.map(r => flow.constants[r]?.x)];
+  const [{ node = {} }, [object, key]] = [read, read.args.map(r => flow.constants[r]?.x)];
   if (object?.name === "pglobalThis" || NAMESPACES.has((node.callee ?? node).object?.name)) return ANYWHERE;
   if (typeof key !== "string") return key?.name ? NEVER : UNLESS_IDLE;
   if (READS_CODE.has(key)) return ANYWHERE;
@@ -50,13 +50,13 @@ export class Bargains {
     switch (op) {
       case "get": {
         const grade = leastGradeOfRead(flow, i, forecast);
-        return (i.node.type === "CallExpression" && this.#reads.set(i.dst, grade), grade);
+        return (i.node?.type === "CallExpression" && this.#reads.set(i.dst, grade), grade);
       }
       case "set":
         return leastGradeOfStore(flow, i, forecast);
       case "call":
-        if (i.node.callee?.property) {
-          if (NAMESPACES.has(i.node.callee.object.name)) return ANYWHERE;
+        if (i.node?.callee?.property) {
+          if (NAMESPACES.has(i.node.callee.object?.name)) return ANYWHERE;
           return this.#reads.get(args[0]) ?? NEVER;
         }
         return x.known || flow.constants[args[0]] ? NEVER : UNLESS_IDLE;

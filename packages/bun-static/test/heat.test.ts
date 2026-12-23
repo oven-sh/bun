@@ -47,6 +47,9 @@ var fillers = [${times(length, n => `filler${n},`)}];
 console.log(fillers[process.argv.length]({ a: 2, b: 3 }));`;
 
 describe.concurrent.skipIf(!hasTier)("without a profile", () => {
+  test("a callee may have a property and no object", async () => {
+    await build(`function F(n) { if (n) console.log(new.target(0)); return 1; } new F(1);`);
+  });
   test("fast paths go to what is likely to run", async () => {
     const body = `(o) { ${WORK} }`;
     const source = `${fillers(100)}

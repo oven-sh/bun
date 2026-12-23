@@ -120,6 +120,7 @@ macro_rules! new_evp {
             }
 
             #[mordant::trusted("calls BoringSSL")]
+            #[mordant::leaf]
             #[mordant::ensures(true)]
             pub fn hash(bytes: &[u8], out: &mut [u8; $digest_size]) {
                 let md = ffi::$md_fn();

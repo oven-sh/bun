@@ -6,7 +6,7 @@ pub struct Positive(u8);
 pub fn forgotten(mut all: Vec<Positive>) -> *const Positive {
     let first = all.as_ptr();
     all[0].0 = 0;
-    forget(all); //~ the invariant of `alloc::vec::Vec<leaked_with_broken_invariant::Positive>` may not hold //~ counterexample
+    forget(all); //~ the invariant of `alloc::vec::Vec<leaked_with_broken_invariant::Positive>` may not hold, because an earlier call may write behind a reference (`as_ptr`) //~ counterexample
     first
 }
 

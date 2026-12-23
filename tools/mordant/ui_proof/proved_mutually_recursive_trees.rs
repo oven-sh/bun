@@ -53,4 +53,4 @@ pub fn make() -> C {
 }
 //~ note: `proved_mutually_recursive_trees`: proved 3 function(s), and checked 0 caller(s)
 //~ trusted: `make`
-//~ assumed: the attributes of proved_mutually_recursive_trees::make, and that it writes only to cells and through the `&mut` passed to it
+//~ assumed: the attributes of proved_mutually_recursive_trees::make

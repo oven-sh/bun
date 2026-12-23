@@ -70,7 +70,7 @@ impl<'a> Run<'a> {
                 Some(from) if side_condition.is_measure => {
                     self.side_condition(state, from, claim, true)
                 }
-                _ => _ = self.require(state, claim, Failure::ClosurePanics, None),
+                _ => self.require_for_model(state, claim, Failure::ClosurePanics)?,
             }
         }
         Ok((at, inside, value.map(|it| self.term(&it)).transpose()?))
@@ -198,6 +198,12 @@ impl<'a> Run<'a> {
             }
             "same" if self.is_opaque(types[0].0) => {
                 return self.unsupported(Construct::ComparedCells);
+            }
+            "same"
+                if self.needs_example && self.reaches(types[0].0, &|it| self.hides_fields(it)) =>
+            {
+                let name = self.program.types[self.plain(types[0].0)].name.clone();
+                return self.unsupported(Construct::HiddenFields(name));
             }
             _ => {}
         }

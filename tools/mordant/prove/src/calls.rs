@@ -21,6 +21,7 @@ use crate::sorts::Question;
 use crate::sorts::{Length, View};
 use crate::term::{FALSE, Sort, TRUE, Term, Terms};
 use crate::value::{State, Val};
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 pub struct Generated {
@@ -94,11 +95,18 @@ fn obligations_with(
         },
         measure: vec![],
         is_measuring: false,
+        needs_example: false,
         contract_types: None,
         passes_address: false,
         borrowed: HashSet::new(),
+        viewed: HashSet::new(),
+        lent: 0,
+        kept: HashSet::new(),
+        stale: Default::default(),
+        at_entry: Default::default(),
         queued: HashSet::new(),
         answers: Default::default(),
+        field_counts: Default::default(),
     };
     let inputs = if !is_second_attempt {
         run.verify_root()?
@@ -169,6 +177,7 @@ impl<'a> Run<'a> {
             return self.unsupported(Construct::ReturnedBorrow);
         }
         self.refuse_escaping_code(function.locals[0].0)?;
+        self.needs_example = true;
         for (at, ty) in self.params(root).into_iter().enumerate() {
             let name = function.locals[at + 1].1.clone().unwrap_or_default();
             let held = if let View::Borrow(to) = self.view(ty) {
@@ -190,6 +199,7 @@ impl<'a> Run<'a> {
                 state.slots.push((held, Val::Term(value)));
             }
         }
+        self.lent = state.slots.len();
         let before: Vec<Val> = inputs.iter().map(|it| Val::Term(it.1)).collect();
         for ((name, value), ty) in inputs.clone().into_iter().zip(self.params(root)) {
             let held = if let View::Borrow(to) = self.view(ty) {
@@ -217,6 +227,12 @@ impl<'a> Run<'a> {
             real.path.push(self.deeply_valid(ty, value));
         }
         self.goal(&real, FALSE, GoalKind::Reachable, Failure::NoInput, None);
+        if function.in_normal_build {
+            self.require_lasting_invariants()?;
+        }
+        if self.graph.has(root, Keyword::Leaf) && !self.graph.is_leaf(root) {
+            self.goal(&state, FALSE, GoalKind::Required, Failure::NotLeaf, None);
+        }
         if self.graph.is_trusted(root) {
             let result = self.call_by_contract(&mut state, root, args)?;
             for (ty, value) in state.slots.iter().chain([&(function.locals[0].0, result)]) {
@@ -228,6 +244,7 @@ impl<'a> Run<'a> {
             self.goal(&real, FALSE, GoalKind::Reachable, Failure::NoResult, None);
             return Ok(inputs);
         }
+        self.needs_example = false;
         if self.is_strict && self.graph.is_recursive(root) {
             let cycle = (0..self.program.fns.len())
                 .filter(|&it| self.graph.cycle(it) == self.graph.cycle(root));
@@ -365,7 +382,10 @@ impl<'a> Run<'a> {
         {
             return self.unsupported(Construct::ForeignObjectByValue);
         }
-        let mut found = vec![];
+        let (mut found, mut args) = (vec![], args.to_vec());
+        if keyword == Keyword::Ensures && self.graph.has(id, keyword) {
+            self.at_exit(state, id, &mut args)?;
+        }
         for clause in self.program.fns[id]
             .clauses
             .iter()
@@ -374,7 +394,7 @@ impl<'a> Run<'a> {
             let own = self.params(clause.closure).first().copied();
             let own = self.read(own, Construct::AttributeWithoutBody)?;
             let own = self.zero_sized(self.plain(own))?;
-            let args = [&[own], args].concat();
+            let args = [&[own], &args[..]].concat();
             let (side_conditions, value) = self.evaluate_clause(state, |run, state| {
                 run.inline_call(state, clause.closure, args)
             })?;
@@ -388,19 +408,26 @@ impl<'a> Run<'a> {
         Ok(found)
     }
 
-    /// A function value is verified where it is called, so it must not escape.
-    pub fn refuse_escaping_code(&self, ty: TyId) -> Outcome<()> {
-        let is_code = |it: TyId| {
-            matches!(
-                self.program.types[it].kind,
-                Kind::Closure { .. } | Kind::FnDef(_)
-            )
-        };
-        if self.reaches(ty, &is_code) {
-            self.unsupported(Construct::ClosureToUninlined)
-        } else {
-            Ok(())
+    /// A function value is verified where it is called, so it must not escape if it has something
+    /// to prove.
+    pub fn refuse_escaping_code(&mut self, ty: TyId) -> Outcome<()> {
+        let found = RefCell::new(vec![]);
+        self.reaches(ty, &|it| {
+            if let Kind::Closure { body: it, .. } | Kind::FnDef(it) = self.program.types[it].kind {
+                found.borrow_mut().push(it);
+            }
+            false
+        });
+        for it in found.into_inner() {
+            if !self.may_panic()
+                || !self.program.fns[it].in_normal_build
+                || self.graph.has(it, Keyword::Requires)
+            {
+                return self.unsupported(Construct::ClosureToUninlined);
+            }
+            self.queue_unverified_callees(it)?;
         }
+        Ok(())
     }
 
     /// Proofs use values that no execution has, such as an item out of bounds. So the type must be
@@ -673,7 +700,7 @@ impl<'a> Run<'a> {
         by: By,
     ) -> Outcome<Val> {
         self.assumptions.push(
-            "code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it"
+            "code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner"
                 .to_string(),
         );
         if let By::Call(callee) = by {
@@ -700,19 +727,21 @@ impl<'a> Run<'a> {
         if result.is_some_and(|it| self.is_opaque(it)) {
             allowed = 0;
         }
-        if let Some(result) = result {
+        if let Some(result) = result
+            && !matches!(by, By::Call(callee) if self.only_runs_std(callee))
+        {
             let params: Vec<TyId> = args.iter().map(|it| it.1).collect();
-            self.refuse_reference_from_pointer(&params, result)?;
+            self.refuse_made_reference(&params, result)?;
         }
         if borrowed.len() > allowed {
             return self.unsupported(Construct::BorrowToPointer);
         }
-        state
-            .cells
-            .forget(&mut self.terms, &Writes::all(self.root), by);
-        for (borrow, ty, old) in borrowed {
-            self.forget_borrowed(state, borrow, ty, old)?;
+        let writes = Writes::all(self.root);
+        self.forget_written(state, &writes, by)?;
+        for &(borrow, ty, old) in &borrowed {
+            self.forget_borrowed(state, &writes, borrow, ty, old)?;
         }
+        (borrowed.iter()).for_each(|it| self.record_kept(&writes, it.0));
         self.require_all_invariants(state)?;
         let Some(ty) = result.filter(|&it| !matches!(self.view(it), View::Empty)) else {
             return Ok(Val::Uninit);
@@ -739,18 +768,7 @@ impl<'a> Run<'a> {
             } else {
                 function.is_local.then_some(it)
             };
-            let is_shared_ref = |ty: TyId| {
-                matches!(
-                    self.program.types[ty].kind,
-                    Kind::Ref { mutable: false, .. }
-                )
-            };
-            let may_change = || {
-                function
-                    .locals
-                    .iter()
-                    .any(|it| !is_shared_ref(it.0) && self.contains_checked_invariant(it.0))
-            };
+            let may_change = || (function.locals.iter()).any(|it| self.may_change_invariant(it.0));
             if function.is_local
                 && function.in_normal_build
                 && (named
@@ -775,6 +793,7 @@ impl<'a> Run<'a> {
     fn forget_borrowed(
         &mut self,
         state: &mut State,
+        writes: &Writes,
         borrow: &Val,
         ty: TyId,
         old: Term,
@@ -787,7 +806,9 @@ impl<'a> Run<'a> {
             self.assume(state, same);
         }
         self.assume_invariants(state, ty, new)?;
-        self.store(state, borrow, Val::Term(new))?;
+        if !self.is_lost(state, writes, borrow, ty) {
+            self.store(state, borrow, Val::Term(new))?;
+        }
         Ok(new)
     }
 
@@ -867,10 +888,10 @@ impl<'a> Run<'a> {
         }
         if self.graph.is_trusted(callee) {
             if callee != self.root {
-                self.refuse_reference_from_pointer(&self.params(callee), function.locals[0].0)?;
+                self.refuse_made_reference(&self.params(callee), function.locals[0].0)?;
             }
             self.assumptions
-                .push(format!("the attributes of {}, and that it writes only to cells and through the `&mut` passed to it", function.path));
+                .push(format!("the attributes of {}", function.path));
         } else if self.is_strict && self.graph.cycle(callee) == self.graph.cycle(self.root) {
             let claim = self.decreases_at(state, callee, args.clone())?;
             self.require(state, claim, Failure::EndlessRecursion, None);
@@ -893,17 +914,16 @@ impl<'a> Run<'a> {
         if self.passes_address || passes_buffer {
             (state.cells).forget(&mut self.terms, &Writes::all(callee), By::Call(callee));
         }
-        state
-            .cells
-            .forget(&mut self.terms, writes, By::Call(callee));
+        self.forget_written(state, writes, By::Call(callee))?;
         if self.contract_types.is_some() && state.cells != cells {
             (state.cells).forget(&mut self.terms, &Writes::all(callee), By::Call(callee));
             self.forget_memory(state)?;
         }
-        for (borrow, ty, old) in borrowed {
-            let new = self.forget_borrowed(state, borrow, ty, old)?;
+        for &(borrow, ty, old) in &borrowed {
+            let new = self.forget_borrowed(state, writes, borrow, ty, old)?;
             all.push(Val::Term(new));
         }
+        (borrowed.iter()).for_each(|it| self.record_kept(writes, it.0));
         let ty = function.locals[0].0;
         let result = if self.program.types[ty].size == Some(0) {
             self.zero_sized(ty)?
@@ -969,6 +989,7 @@ impl<'a> Run<'a> {
 
     fn measure_of(&mut self, state: &State, id: FnId, args: Vec<Val>) -> Outcome<Vec<Term>> {
         let (mut state, mut head, at) = (state.clone(), LoopClauses::default(), self.at);
+        let outer = self.side_conditions.len();
         let frame = self.frame(&mut state, id, args)?;
         let count = frame.blocks[0].statements.iter().position(
             |it| matches!(it, Statement::Clause(clause, _) if clause.keyword == Keyword::Decreases),
@@ -986,6 +1007,8 @@ impl<'a> Run<'a> {
         for (claim, clause) in head.side_conditions {
             self.require(&mut state, claim, Failure::MeasurePanics, Some(clause));
         }
+        // A definition doesn't evaluate the measure, so its termination can't rest on these.
+        self.side_conditions.truncate(outer);
         Ok(head.measure)
     }
 
@@ -1027,7 +1050,7 @@ impl<'a> Run<'a> {
             (Keyword::Decreases, Some(head)) => {
                 self.evaluate_measure(state, clause, closure, ty, head)?
             }
-            (Keyword::Decreases, None) if is_first => {}
+            (Keyword::Decreases, None) | (Keyword::Leaf, _) if is_first => {}
             (Keyword::By, None) if self.pure.is_none() => {
                 let is_strict = std::mem::replace(&mut self.is_strict, true);
                 let after = self.call_value(state.clone(), closure, ty, vec![])?;

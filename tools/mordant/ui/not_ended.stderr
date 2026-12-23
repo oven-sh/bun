@@ -319,5 +319,21 @@ LL |     Sink(Receipt::new()).finish(Receipt::new())
    |
    = help: call a method that takes it by value on every path, or hand it on
 
-warning: 40 warnings emitted
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:386:5
+   |
+LL |     ping(Receipt::new(), true)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:389:5
+   |
+LL |     pong(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: 42 warnings emitted
 

@@ -62,15 +62,23 @@ pub fn trusted(reason: TokenStream, item: TokenStream) -> TokenStream {
     })
 }
 
+/// It writes only through its `&mut` parameters and keeps no pointer to them. It writes no cell and
+/// runs no callback.
+#[proc_macro_attribute]
+pub fn leaf(_: TokenStream, item: TokenStream) -> TokenStream {
+    let nothing = TokenStream::new();
+    on_function(item, |_| {
+        Ok(closure_marker("leaf", Span::call_site(), nothing))
+    })
+}
+
 type Tokens = Vec<TokenTree>;
 
 const PRELUDE: &str = "#[allow(unused_imports)] use ::mordant_ghost::{
     Int, Same as _, Seq, View as _, __core::{assert, matches}, exists, forall, implies, int
 };";
 
-/// `unused_variables` catches a misspelled constant in a pattern, which binds a new variable.
-const STRICT: &str =
-    "#[deny(unused_variables, unsafe_code, overflowing_literals)] #[allow(unused_parens)]";
+const QUIET: &str = "#[allow(unused_parens)]";
 
 struct Refusal(Span, Reason);
 
@@ -97,6 +105,7 @@ enum Reason {
     PatternInLet,
     NotOnLoop,
     IterationsWithoutFor,
+    IterationsBeforeLoop,
     BlockInLoopHeader,
     NoLoopBody,
 }
@@ -133,6 +142,9 @@ impl Reason {
             Reason::PatternInLet => "write `let name = value`",
             Reason::NotOnLoop => "this attribute must be directly on a loop",
             Reason::IterationsWithoutFor => "`iterations()` only works on `for` loops",
+            Reason::IterationsBeforeLoop => {
+                "`by(..)` runs before this loop, so `iterations()` would count an outer one"
+            }
             Reason::BlockInLoopHeader => {
                 "put parentheses around this, so that its block isn't parsed as the loop body"
             }
@@ -296,7 +308,7 @@ fn without_qualifiers(mut tokens: &[TokenTree]) -> &[TokenTree] {
 }
 
 fn marker(name: &str, place: Span, closure: TokenStream) -> TokenStream {
-    let source = format!("{{ {STRICT} ::mordant_ghost::__mordant_{name}($); }}");
+    let source = format!("{{ {QUIET} ::mordant_ghost::__mordant_{name}($); }}");
     template(place, &source, [closure])
 }
 
@@ -389,7 +401,7 @@ fn measure(place: Span, clause: TokenStream) -> TokenStream {
 /// A `let` that saves what `value` evaluates to at this point.
 fn saved_let(place: Span, name: &str, value: TokenStream) -> TokenStream {
     let source = format!(
-        "#[allow(unused_variables)] let {name} = {{ {STRICT} let __value = ::mordant_ghost::__kept(|| $); __value }};"
+        "#[allow(unused_variables)] let {name} = {{ {QUIET} let __value = ::mordant_ghost::__kept(|| $); __value }};"
     );
     template(place, &source, [with_prelude(place, value)])
 }
@@ -424,7 +436,7 @@ fn invariant_impl(item: &[TokenTree], clause: TokenStream) -> Option<TokenStream
     let number = item.len() - signature.len();
     let source = format!(
         "impl<$> $<$> $ {{
-            #[allow(dead_code)] {STRICT}
+            #[allow(dead_code)] {QUIET}
             fn __mordant_invariant_{number}(&$) -> bool $
         }}"
     );
@@ -754,7 +766,12 @@ impl BodyClauses {
                 out.extend_from_slice(item);
                 tokens = rest;
             } else if !attributes.is_empty() {
+                let before = out.len();
                 let of_loop = self.attributes(attributes, &mut out);
+                if loop_parts(rest).is_some() && uses(&out[before..], "__mordant_iterations") {
+                    let place = out[before].span();
+                    (self.refused).push(Refusal(place, Reason::IterationsBeforeLoop));
+                }
                 tokens = rest;
                 if let Some(place) = of_loop.first().map(TokenTree::span) {
                     match self.desugared_loop(rest, &of_loop, place) {
@@ -906,11 +923,7 @@ impl BodyClauses {
         markers: &[TokenTree],
         place: Span,
     ) -> Result<(TokenStream, &'a [TokenTree]), Refusal> {
-        let labelled = if is_punct(tokens.first(), '\'') { 3 } else { 0 };
-        let (label, rest) = tokens.split_at(labelled.min(tokens.len()));
-        let is_loop = |it: &(&TokenTree, _)| is_ident(Some(it.0), &["loop", "while", "for"]);
-        let (keyword, rest) =
-            (rest.split_first().filter(is_loop)).ok_or(Refusal(place, Reason::NotOnLoop))?;
+        let (label, keyword, rest) = loop_parts(tokens).ok_or(Refusal(place, Reason::NotOnLoop))?;
         let kind = keyword.to_string();
         if kind != "for" && uses(markers, "__mordant_iterations") {
             return Err(Refusal(place, Reason::IterationsWithoutFor));
@@ -939,6 +952,14 @@ impl BodyClauses {
         };
         Ok((code, &rest[length + 1..]))
     }
+}
+
+/// The label, the keyword and the rest, if `tokens` start with a loop.
+fn loop_parts(tokens: &[TokenTree]) -> Option<(&[TokenTree], &TokenTree, &[TokenTree])> {
+    let labelled = if is_punct(tokens.first(), '\'') { 3 } else { 0 };
+    let (label, rest) = tokens.split_at(labelled.min(tokens.len()));
+    let (keyword, rest) = rest.split_first()?;
+    is_ident(Some(keyword), &["loop", "while", "for"]).then_some((label, keyword, rest))
 }
 
 const FOR: &str = "

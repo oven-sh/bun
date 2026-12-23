@@ -25,4 +25,4 @@ pub fn slices(all: &[u8], range: std::ops::RangeInclusive<usize>, n: u8) -> (&[u
     (&all[range], positive(n))
 }
 //~ note: `proved_caller_may_panic`: proved 1 function(s), and checked 4 caller(s)
-//~ assumed: code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it
+//~ assumed: code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner

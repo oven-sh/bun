@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 pub const GHOST: &str = "mordant_ghost";
 /// How many places of a recursive type an example input may fill with any variant.
 const MOST_RECURSIVE_PLACES: usize = 64;
+/// With many more, the solver runs out of memory before it reads the first goal.
+const MOST_FIELDS: u64 = 4_000_000;
 
 pub fn big(number: Number) -> Big {
     Big::new(number.negative, number.size)
@@ -59,6 +61,7 @@ pub fn range(bits: u32, signed: bool) -> (Big, Big) {
 pub enum Question {
     Cell,
     CheckedInvariant,
+    DataOfStd,
     Handle,
     Inhabited,
     Invariant,
@@ -66,6 +69,7 @@ pub enum Question {
     Pinned,
     Pointer,
     Recursive,
+    ReferenceInto(Option<TyId>),
 }
 
 impl<'a> Run<'a> {
@@ -237,8 +241,30 @@ impl<'a> Run<'a> {
             (View::Borrow(_), _) => true,
             (_, Kind::Ref { .. }) => self.is_recursive_type(ty),
             (_, Kind::Array(..)) => it.size.is_none(),
-            _ => false,
+            _ => self.fields_in(ty) > MOST_FIELDS,
         }
+    }
+
+    /// Counts as the solver does when it declares the sort: a nested type each time it is used, and
+    /// a type that leads back to an enclosing one once.
+    fn fields_in(&self, ty: TyId) -> u64 {
+        const UNFINISHED: u64 = 0;
+        let ty = self.plain(ty);
+        if !matches!(self.view(ty), View::Fields(_) | View::Enum(_)) {
+            return 1;
+        }
+        if let Some(&known) = self.field_counts.borrow().get(&ty) {
+            return known;
+        }
+        self.field_counts.borrow_mut().insert(ty, UNFINISHED);
+        let each = self.inner_types(ty).into_iter();
+        let each: Vec<u64> = each.map(|it| self.fields_in(it)).collect();
+        let count = match each.contains(&UNFINISHED) {
+            true => 1,
+            false => each.into_iter().fold(1, u64::saturating_add),
+        };
+        self.field_counts.borrow_mut().insert(ty, count);
+        count
     }
 
     pub fn sort(&mut self, ty: TyId) -> Outcome<Sort> {
@@ -251,7 +277,10 @@ impl<'a> Run<'a> {
         // Checked first, so that no sort is left incomplete.
         if self.reaches(ty, &|it| self.has_no_sort(it)) {
             let name = self.program.types[ty].name.clone();
-            return self.unsupported(Construct::TypeWithoutSort(name));
+            return self.unsupported(match self.fields_in(ty) > MOST_FIELDS {
+                true => Construct::TypeWithTooManyFields(name),
+                false => Construct::TypeWithoutSort(name),
+            });
         }
         let sort = self.new_sort(ty);
         self.sorts.insert(ty, sort);
@@ -363,14 +392,10 @@ impl<'a> Run<'a> {
         above.push(ty);
         let valid = match self.view(ty) {
             View::Number(Some((least, most))) => self.terms.within(least, value, most),
-            View::Empty => FALSE,
-            // An empty enum is an old way to declare a C object, so a reference to one can exist.
-            View::Transparent(to)
-                if matches!(self.view(to), View::Empty)
-                    && matches!(self.program.types[ty].kind, Kind::Ref { .. }) =>
-            {
-                TRUE
-            }
+            // An empty enum is an old way to declare a C object, so a pointer to one can exist.
+            View::Empty => self.terms.bool(above.iter().any(
+                |&it| matches!(self.view(it), View::Transparent(to) if !self.is_inhabited(to)),
+            )),
             View::Transparent(to) => self.valid(to, value, runs, above),
             View::List {
                 length: Length::Fixed(count),
@@ -450,6 +475,22 @@ impl<'a> Run<'a> {
         depths
     }
 
+    /// Whether `deeply_valid` may accept fields that no value of the type has.
+    pub fn hides_fields(&self, ty: TyId) -> bool {
+        const KNOWN: [&str; 7] = [
+            "alloc::string::String",
+            "core::mem::manually_drop::ManuallyDrop",
+            "core::mem::maybe_dangling::MaybeDangling",
+            "core::net::ip_addr::Ipv",
+            "core::num::niche_types::NonZero",
+            "core::ops::range::RangeInclusive",
+            "core::pin::Pin",
+        ];
+        let is_known = |adt: &Adt| adt.is_std && KNOWN.iter().any(|it| adt.path.starts_with(it));
+        matches!((self.view(ty), &self.program.types[ty].kind), (View::Fields(_), Kind::Adt(adt)) if adt.hides_fields && !is_known(adt))
+            && self.non_zero(ty).is_none()
+    }
+
     /// A sufficient condition for the value and everything nested in it to be valid.
     pub fn deeply_valid(&mut self, ty: TyId, value: Term) -> Term {
         let depths = self.least_depths(ty);
@@ -502,6 +543,11 @@ impl<'a> Run<'a> {
                     self.terms.within(0xe000.into(), value, 0x10_ffff.into()),
                 );
                 all.push(self.terms.or(low, high));
+            }
+            View::Fields(_) if matches!(&self.program.types[ty].kind, Kind::Adt(adt) if adt.is_std && adt.path == "core::ops::range::RangeInclusive") =>
+            {
+                let is_exhausted = self.terms.part(value, 0, 2);
+                all.push(self.terms.not(is_exhausted));
             }
             View::List { item, .. } => {
                 let (at, length) = (self.terms.bound(Sort::Int), self.terms.length(value));

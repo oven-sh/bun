@@ -15,4 +15,4 @@ pub fn is_not_negative(n: i16) -> bool {
 }
 //~ note: `proved_on_trust`: proved 1 function(s), and checked 0 caller(s)
 //~ trusted: `size`
-//~ assumed: the attributes of proved_on_trust::size, and that it writes only to cells and through the `&mut` passed to it
+//~ assumed: the attributes of proved_on_trust::size

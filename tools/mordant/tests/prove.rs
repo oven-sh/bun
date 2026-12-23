@@ -432,6 +432,37 @@ fn callers_behind_a_non_member_are_checked() {
 }
 
 #[test]
+fn a_module_cannot_leave_through_a_non_member() {
+    for (publish, said) in [(true, "`top` could re-export"), (false, "Make it a member")] {
+        let root = workspace("prove_module", "abort");
+        let below = "pub mod it { #[mordant::requires(n > 0)] pub fn less(n: u8) -> u8 { n - 1 } }";
+        package(&root.join("cases/below"), "below", below);
+        package(&root.join("cases/top"), "top", "pub use outside::it;");
+        package(&root.join("outside"), "outside", "");
+        fs::write(root.join("outside/outside.rs"), "pub use below::it;").expect("write the source");
+        for (of, from, to) in [
+            ("", "resolver", "exclude = ['outside']\nresolver"),
+            ("cases/below", "[lib]", "publish = false\n[lib]"),
+            ("cases/top", "[lib]", &format!("publish = {publish}\n[lib]")),
+        ] {
+            let manifest = root.join(of).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).expect("read the manifest");
+            fs::write(manifest, text.replace(from, to)).expect("write the manifest");
+        }
+        for (of, on, path) in [
+            ("outside", "below", "../cases/below"),
+            ("cases/top", "outside", "../../outside"),
+        ] {
+            let more = format!("[dependencies]\n{on} = {{ path = '{path}', version = '0.0.0' }}");
+            append(&root.join(of).join("Cargo.toml"), &more);
+        }
+        let out = cargo_mordant(&root, &["prove"], None);
+        assert!(stderr(&out).contains(said), "{}", stderr(&out));
+        assert!(!out.status.success());
+    }
+}
+
+#[test]
 fn a_host_build_does_not_count_as_checked() {
     let root = workspace("prove_host", "abort");
     let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui_proof/member_ignores_requires");
@@ -554,6 +585,62 @@ fn options_that_do_not_apply_are_refused() {
     assert!(out.status.success(), "{}", stderr(&out));
 }
 
+#[test]
+fn std_from_source_follows_the_profile() {
+    let root = workspace("prove_std", "abort");
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui_proof/prebuilt_std_poisons.rs");
+    let text = fs::read_to_string(case).expect("read a case");
+    package(&root.join("cases/locked"), "locked", &text);
+    let out = cargo_mordant(
+        &root,
+        &["prove", "-Zbuild-std", "--target=host-tuple"],
+        None,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = cargo_mordant(&root, &["prove", "-Z", "build-std"], None);
+    assert!(stderr(&out).contains("one argument"), "{}", stderr(&out));
+    assert!(!out.status.success());
+}
+
+#[test]
+fn flags_without_a_target_are_refused() {
+    let root = workspace("prove_host_flags", "abort");
+    package(&root.join("cases/host"), "host", &rounding(2, 0));
+    let config = [
+        "--config",
+        "target.'cfg(all())'.rustflags = ['--cfg=given']",
+    ];
+    for (args, env) in [
+        (&config[..], None),
+        (&[], Some(("RUSTFLAGS", "--cfg=given"))),
+    ] {
+        let mut prove = Command::new(env!("CARGO_BIN_EXE_cargo-mordant"));
+        prove.arg("prove").args(args).current_dir(&root);
+        let out = prove.env_remove("CARGO_BUILD_TARGET").envs(env).output();
+        let out = out.expect("run cargo-mordant");
+        assert!(
+            stderr(&out).contains("without `--target`"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!out.status.success());
+    }
+}
+
+#[test]
+fn random_layouts_are_refused() {
+    let root = workspace("prove_layouts", "abort");
+    package(&root.join("cases/layouts"), "layouts", &rounding(2, 0));
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read the manifest");
+    let manifest = format!(
+        "cargo-features = [\"profile-rustflags\"]\n{manifest}rustflags = [\"-Zrandomize-layout\"]\n"
+    );
+    fs::write(root.join("Cargo.toml"), manifest).expect("write the manifest");
+    let out = cargo_mordant(&root, &["prove"], None);
+    assert!(stderr(&out).contains("layouts differ"), "{}", stderr(&out));
+    assert!(!out.status.success());
+}
+
 /// rustc refuses to mix crates that differ in this flag.
 #[cfg(target_arch = "x86_64")]
 #[test]
@@ -561,11 +648,12 @@ fn configured_flags_reach_the_standard_library() {
     let root = workspace("prove_flags", "abort");
     package(&root.join("cases/flags"), "flags", &rounding(2, 0));
     let flags = "build.rustflags = ['-Zretpoline']";
-    let without = cargo_mordant(&root, &["prove"], None);
-    let by_option = cargo_mordant(&root, &["prove", "--config", flags], None);
+    let prove = ["prove", "-Zbuild-std", "--target=host-tuple"];
+    let without = cargo_mordant(&root, &prove, None);
+    let by_option = cargo_mordant(&root, &[&prove[..], &["--config", flags]].concat(), None);
     fs::create_dir(root.join(".cargo")).expect("create a folder");
     fs::write(root.join(".cargo/config.toml"), flags).expect("write the configuration");
-    let by_file = cargo_mordant(&root, &["prove"], None);
+    let by_file = cargo_mordant(&root, &prove, None);
     for out in [without, by_option, by_file] {
         assert!(out.status.success(), "{}", stderr(&out));
     }

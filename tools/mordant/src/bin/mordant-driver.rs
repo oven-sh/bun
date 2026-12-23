@@ -27,10 +27,9 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use rustc_attr_ir::OptimizeAttr;
+use rustc_attr_ir::{InlineAttr, OptimizeAttr};
 use rustc_driver::Compilation;
 use rustc_interface::{DEFAULT_QUERY_PROVIDERS, interface};
-use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{ErrorOutputType, OutputType, OutputTypes};
 use rustc_session::{EarlyDiagCtxt, Session};
@@ -217,12 +216,18 @@ impl rustc_driver::Callbacks for ProofCallbacks {
         if *self == Self::Prove {
             config.file_loader = Some(Box::new(proof::Loader));
         }
-        // Neither flags nor `#[optimize]` may turn on more MIR passes.
+        // The check for reflection has to see each constant being evaluated.
+        config.opts.incremental = None;
+        // Neither flags nor attributes may turn on more MIR passes.
         (config.opts.unstable_opts.mir_enable_passes).retain(|(_, is_on)| !is_on);
         config.override_queries = Some(|_, providers| {
-            providers.queries.codegen_fn_attrs = |tcx, def| CodegenFnAttrs {
-                optimize: OptimizeAttr::Default,
-                ..(DEFAULT_QUERY_PROVIDERS.queries.codegen_fn_attrs)(tcx, def)
+            providers.queries.codegen_fn_attrs = |tcx, def| {
+                let mut written = (DEFAULT_QUERY_PROVIDERS.queries.codegen_fn_attrs)(tcx, def);
+                written.optimize = OptimizeAttr::Default;
+                if let InlineAttr::Force { .. } = written.inline {
+                    written.inline = InlineAttr::Hint;
+                }
+                written
             };
         });
     }
@@ -239,6 +244,9 @@ impl rustc_driver::Callbacks for ProofCallbacks {
     }
 
     fn after_expansion(&mut self, _: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        if let Self::Prove | Self::CheckCallers { .. } = self {
+            proof::check_flags(tcx);
+        }
         if let Self::CheckCallers { .. }
         | Self::RecordHostCrate {
             may_register: false,

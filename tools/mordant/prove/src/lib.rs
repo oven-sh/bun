@@ -41,8 +41,10 @@ mod intrinsics;
 pub mod ir;
 mod lists;
 mod loops;
+mod made;
 mod numbers;
 mod obligations;
+mod references;
 mod refusal;
 mod run;
 mod smt;
@@ -80,6 +82,7 @@ pub struct Options {
 
 pub struct Verdict {
     pub function: FnId,
+    pub is_leaf: bool,
     /// Empty if it is proved.
     pub refusals: Vec<Refusal>,
     pub goals: usize,
@@ -156,6 +159,7 @@ fn verify(
         why,
     };
     let Function { name, path, at, .. } = &program.fns[function];
+    let is_leaf = graph.is_leaf(function);
     let prepare = |is_retry| {
         let mut found = calls::obligations(program, graph, all, function, is_retry)?;
         let goals = found.obligations.goals.len();
@@ -168,6 +172,7 @@ fn verify(
             also_verify.lock().unwrap().extend(found.also_verify);
             Verdict {
                 function,
+                is_leaf,
                 refusals: budget::limited(path, || refusals(found.obligations, name, options))
                     .unwrap_or_else(|| vec![refusal(*at, Why::TOO_LARGE)]),
                 goals,
@@ -177,6 +182,7 @@ fn verify(
         }
         Err(run::Unsupported { at, what, calls }) => Verdict {
             function,
+            is_leaf,
             refusals: vec![refusal(at, Why::Unsupported { what, calls })],
             goals: 0,
             evaluated: 0,
@@ -211,6 +217,7 @@ fn verify(
     });
     result.unwrap_or_else(|_| Verdict {
         function,
+        is_leaf,
         refusals: vec![refusal(*at, Why::Internal)],
         goals: 0,
         evaluated: 0,

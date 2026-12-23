@@ -40,8 +40,10 @@ pub(super) fn of_crate(tcx: TyCtxt<'_>) -> Vec<String> {
     let with_unsafe = (tcx.hir_body_owners())
         .filter(|&it| origin::has_unsafe_block(tcx, it))
         .map(|it| unsafe_block_in(tcx, it.to_def_id()));
-    let reexports = (cfg::names_of_obligations(tcx).filter(|it| it.1))
-        .map(|it| format!("{}\t{}", record::OBLIGATION, it.0));
+    let reexports = (cfg::names_of_obligations(tcx).filter(|it| it.1)).map(|it| it.0.to_string());
+    // They can be re-exported without being named, as part of a module.
+    let inherited = obligations_of_dependencies(tcx);
+    let reexports = (reexports.chain(inherited)).map(|it| format!("{}\t{it}", record::OBLIGATION));
     let lines = (dependencies.chain(of_sources(tcx)).chain(with_unsafe)).chain(reexports);
     lines.chain([record::TARGET.to_string()]).collect()
 }
@@ -58,6 +60,14 @@ pub(super) fn of_sources(tcx: TyCtxt<'_>) -> Vec<String> {
 
 fn unsafe_block_in(tcx: TyCtxt<'_>, def: DefId) -> String {
     format!("unsafe\t{}", tcx.def_path_hash(def).0.to_hex())
+}
+
+pub(super) fn of_leaf(tcx: TyCtxt<'_>, def: DefId) -> String {
+    format!("leaf\t{}", tcx.def_path_hash(def).0.to_hex())
+}
+
+pub(super) fn is_leaf(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    !def.is_local() && has_line(tcx, def.krate, &of_leaf(tcx, def))
 }
 
 fn read<T>(metadata: &Path, with: impl FnOnce(&BTreeSet<String>) -> T) -> T {

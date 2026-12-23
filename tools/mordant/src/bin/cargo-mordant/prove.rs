@@ -61,11 +61,67 @@ const SOURCES: &[(&str, &str)] = &[
         "model/src/lib.rs",
         include_str!("../../../model/src/lib.rs"),
     ),
-    (
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"ghost\", \"model\", \"attributes\"]\nresolver = \"3\"\n\n[profile.release]\npanic = \"abort\"\n",
-    ),
 ];
+
+/// Where the build that ships gets std from. It decides what std does, such as whether a `Mutex` can
+/// be poisoned.
+#[derive(Hash)]
+enum Std {
+    /// It unwinds, and neither the flags nor the profile of the build apply to it.
+    Prebuilt,
+    FromSource {
+        options: Vec<OsString>,
+    },
+}
+
+impl Std {
+    /// Cargo must not build std again for the workspace.
+    fn take(args: &mut Vec<OsString>) -> Std {
+        let starts = |arg: &OsString, with| arg.to_string_lossy().starts_with(with);
+        let all = args.extract_if(.., |it| starts(it, "-Zbuild-std"));
+        let (mut options, crates): (Vec<_>, Vec<_>) =
+            all.partition(|it| starts(it, "-Zbuild-std-features"));
+        if crates.is_empty() {
+            return Std::Prebuilt;
+        }
+        let profile = option_value(args, "--profile").unwrap_or("release".as_ref());
+        options.extend(["--profile".into(), profile.into()]);
+        Std::FromSource { options }
+    }
+
+    fn manifest(&self, meta: &Metadata) -> Result<String, SysrootError> {
+        let mut manifest: toml::Table = match self {
+            Std::Prebuilt => toml::toml! {
+                cargo-features = ["profile-rustflags"]
+                [profile.prebuilt]
+                inherits = "release"
+                panic = "unwind"
+                rustflags = []
+                package.panic_abort.rustflags = ["-Cpanic=abort"]
+            },
+            Std::FromSource { .. } => {
+                fs::read_to_string(meta.workspace_root.join("Cargo.toml"))?.parse()?
+            }
+        };
+        manifest.retain(|key, _| matches!(key, "cargo-features" | "profile"));
+        manifest.extend(toml::toml! {
+            [workspace]
+            members = ["ghost", "model", "attributes"]
+            resolver = "3"
+        });
+        Ok(manifest.to_string())
+    }
+
+    fn configure(&self, cargo: &mut Command) {
+        match self {
+            Std::Prebuilt => cargo
+                .args(["--profile", "prebuilt"])
+                .arg("-Zbuild-std-features=panic-unwind,backtrace,default")
+                .env("CARGO_ENCODED_RUSTFLAGS", "-Cdebug-assertions=off"),
+            Std::FromSource { options } => cargo.args(options),
+        };
+    }
+}
 
 pub struct Toolchain<'a> {
     pub cargo: &'a OsStr,
@@ -92,8 +148,7 @@ pub fn run(
     let mut target = match &option_values(&args, "--target")[..] {
         [target] => target.to_os_string(),
         [] => {
-            let target = default_target(tools.cargo, &args);
-            let target = target.ok_or(Error::SeveralConfiguredTargets)?;
+            let target = default_target(tools.cargo, &option_values(&args, "--config"))?;
             // With an explicit target, build scripts keep the toolchain's own standard library.
             args.extend(["--target".into(), target.clone()]);
             target
@@ -127,8 +182,8 @@ pub fn run(
     }
 
     let output = Output::take(&mut args);
+    let std = Std::take(&mut args);
 
-    let home = meta.target_directory.join("mordant").join("proof");
     let cargo = || {
         let mut command = Command::new(tools.cargo);
         command
@@ -141,7 +196,7 @@ pub fn run(
     };
     // The driver compares the paths of crates, which rustc resolves.
     let configs = option_values(&args, "--config");
-    let base = base(cargo(), &configs, &home, &target);
+    let base = base(cargo(), &configs, meta, &target, &std);
     let base = base.and_then(|it| Ok(fs::canonicalize(it)?));
     let base = base.map_err(Error::Sysroot)?;
     let whole_workspace = callers::workspace_args(meta, &args);
@@ -220,17 +275,27 @@ fn config_get(cargo: &OsStr, configs: &[&OsStr]) -> Command {
 }
 
 /// What `cargo check` would build for.
-fn default_target(cargo: &OsStr, args: &[OsString]) -> Option<OsString> {
-    let mut get = config_get(cargo, &option_values(args, "--config"));
-    let out = get.args(["build.target", "--format=json-value"]).output();
-    let set: Option<Json> = out
-        .ok()
-        .and_then(|it| serde_json::from_slice(&it.stdout).ok());
-    let set = set.unwrap_or_else(|| "host-tuple".into());
-    let [target] = set.as_array().map_or(slice::from_ref(&set), Vec::as_slice) else {
-        return None;
+fn default_target(cargo: &OsStr, configs: &[&OsStr]) -> Result<OsString, Error> {
+    let get = |key| -> Option<Json> {
+        let mut get = config_get(cargo, configs);
+        serde_json::from_slice(&get.args([key, "--format=json-value"]).output().ok()?.stdout).ok()
     };
-    target.as_str().map(OsString::from)
+    if let Some(set) = get("build.target") {
+        return match set.as_array().map_or(slice::from_ref(&set), Vec::as_slice) {
+            [Json::String(target)] => Ok(target.into()),
+            _ => Err(Error::SeveralConfiguredTargets),
+        };
+    }
+    let has_flags = |(name, value): (OsString, OsString)| {
+        let name = name.to_string_lossy();
+        (name == "RUSTFLAGS" || name.starts_with("CARGO_") && name.ends_with("_RUSTFLAGS"))
+            && !value.is_empty()
+    };
+    let mut tables = ["build", "target"].into_iter().filter_map(get);
+    if env::vars_os().any(has_flags) || tables.any(|it| it.to_string().contains("\"rustflags\"")) {
+        return Err(Error::FlagsWithoutTarget);
+    }
+    Ok("host-tuple".into())
 }
 
 /// The files of members, other than these, with a line of code that passes the test.
@@ -308,10 +373,14 @@ impl Drop for Unfinished {
 fn base(
     mut cargo: Command,
     configs: &[&OsStr],
-    home: &Path,
+    meta: &Metadata,
     target: &OsStr,
+    std: &Std,
 ) -> Result<PathBuf, SysrootError> {
+    let home = meta.target_directory.join("mordant").join("proof");
+    let manifest = std.manifest(meta)?;
     let mut hasher = DefaultHasher::new();
+    (std, &manifest).hash(&mut hasher);
     (protocol::MIR_FLAGS, env!("MORDANT_RUSTC_VERSION")).hash(&mut hasher);
     settings(cargo.get_program(), configs)?.hash(&mut hasher);
     // Cargo does not track the flags that the driver adds.
@@ -321,7 +390,7 @@ fn base(
     if base.is_dir() {
         return Ok(base);
     }
-    for (path, text) in SOURCES {
+    for &(path, text) in SOURCES.iter().chain([&("Cargo.toml", &*manifest)]) {
         let path = source.join(path);
         fs::create_dir_all(path.parent().unwrap_or(&source))?;
         if fs::read_to_string(&path).ok().as_deref() != Some(text) {
@@ -331,11 +400,12 @@ fn base(
     for config in configs {
         cargo.arg("--config").arg(config);
     }
+    std.configure(&mut cargo);
     // Cargo looks for its configuration from the current directory, as for the workspace.
     let built = cargo
         .args(["-q", "-p", "mordant_ghost", "-p", "mordant_model"])
         .args(["--config", "build.warnings='allow'"])
-        .args(["--release", "-Zbuild-std=std,panic_abort"])
+        .arg("-Zbuild-std=std,panic_abort")
         .arg("--message-format=json-render-diagnostics")
         .arg("--target")
         .arg(target)

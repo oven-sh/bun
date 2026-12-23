@@ -61,6 +61,10 @@ pub enum Failure {
     Ensures,
     #[error("the invariant of `{0}` may not hold")]
     TypeInvariant(String),
+    #[error("the invariant of `{0}` may stop holding when what is behind a reference changes")]
+    InvariantBehindReference(String),
+    #[error("this `leaf` function may write a cell or call code that isn't `leaf`")]
+    NotLeaf,
     #[error("the invariant may not hold before the first iteration")]
     InvariantBeforeLoop,
     #[error("the invariant may not hold after an iteration")]
@@ -150,4 +154,6 @@ pub enum Effect {
     WriteAnyCell,
     #[error("write the cell")]
     WriteCell,
+    #[error("write behind a reference")]
+    WriteBehindReference,
 }

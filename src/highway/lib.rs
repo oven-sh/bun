@@ -986,6 +986,7 @@ pub fn index_of_needs_escape_for_javascript_string(slice: &[u8], quote_char: u8)
 
 #[inline(always)]
 #[mordant::trusted("calls C++")]
+#[mordant::leaf]
 #[mordant::requires(chars.len() != 1 && chars.len() <= 16)]
 pub fn index_of_any_char(haystack: &[u8], chars: &[u8]) -> Option<usize> {
     if chars.is_empty() {
@@ -1128,6 +1129,7 @@ pub fn last_index_of_slash_or_dot(path: &[u8]) -> Option<usize> {
 /// How many bytes `a` and `b` start with in common.
 #[inline(always)]
 #[mordant::trusted("calls C++")]
+#[mordant::leaf]
 #[mordant::ensures(result <= a.len() && result <= b.len())]
 pub fn common_prefix_length(a: &[u8], b: &[u8]) -> usize {
     let shorter = a.len().min(b.len());

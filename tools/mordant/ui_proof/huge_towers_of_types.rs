@@ -28,7 +28,15 @@ fn needs_example(_tower: &lists::Top, small: u8) -> u8 { //~ not supported by `p
 }
 
 #[mordant::ensures(true)]
-pub fn swaps(one: &mut boxes::Top, other: &mut boxes::Top, count: u8) {
+pub fn swaps(one: &mut boxes::Top, other: &mut boxes::Top, count: u8) { //~ not supported by `prove`: `huge_towers_of_types::boxes::Top`, because it has too many fields, with those of the types in it
+    #[mordant::invariant(true)]
+    for _ in 0..count {
+        std::mem::swap(one, other);
+    }
+}
+
+#[mordant::ensures(true)]
+pub fn swaps_lower_floors(one: &mut boxes::H, other: &mut boxes::H, count: u8) {
     #[mordant::invariant(true)]
     for _ in 0..count { //~ not supported by `prove`: a loop that changes too many fields
         std::mem::swap(one, other);
@@ -37,13 +45,29 @@ pub fn swaps(one: &mut boxes::Top, other: &mut boxes::Top, count: u8) {
 
 #[mordant::trusted("test")]
 #[mordant::ensures(true)]
-fn makes_nothing() -> nothing::Top { //~ not supported by `prove`: this takes too many steps to check. Split it, or simplify its types
+fn makes_nothing() -> nothing::Top { //~ not supported by `prove`: `huge_towers_of_types::nothing::K`, because it has too many fields, with those of the types in it
     std::process::abort()
 }
 
 #[mordant::ensures(true)]
-pub fn takes_nothing() { //~ not supported by `prove`: this takes too many steps to check. Split it, or simplify its types
-    makes_nothing();
+pub fn takes_nothing() {
+    makes_nothing(); //~ not supported by `prove`: `huge_towers_of_types::nothing::K`, because it has too many fields, with those of the types in it
+}
+
+#[mordant::ensures(true)]
+pub fn ignores(_: &bytes::Top) {} //~ not supported by `prove`: `&huge_towers_of_types::bytes::Top`, because it has too many fields, with those of the types in it
+
+#[mordant::requires(small < 5)] //~ not proved
+fn needs(small: u8) -> u8 {
+    small + 1
+}
+
+pub fn checks(_: &bytes::Top, small: u8) -> u8 {
+    needs(small % 5)
+}
+
+pub fn forgets_to_check(_: &bytes::Top, small: u8) -> u8 {
+    needs(small) //~ `requires` of `needs` may not hold //~ counterexample
 }
 
 pub union Either {
@@ -57,7 +81,15 @@ pub fn reads_union(either: &Either) -> &bytes::Top {
 
 type Pair<T> = (T, T);
 
-#[mordant::requires(small < 5)]
-fn long_type(_pairs: &Pair<Pair<Pair<Pair<Pair<Pair<Pair<Pair<u8>>>>>>>>, small: u8) -> u8 { //~ `prove` doesn't support functions that take or return closures yet //~ not supported by `prove`: an attribute whose body isn't available
+#[mordant::requires(small < 5)] //~ the types that this attribute reads are too large for `prove`
+fn long_type(_pairs: &Pair<Pair<Pair<Pair<Pair<Pair<Pair<Pair<u8>>>>>>>>, small: u8) -> u8 { //~ a type in this signature is too large for `prove` //~ not supported by `prove`: the types that this attribute reads are too large for `prove`, in `huge_towers_of_types::long_type`
     small + 1
+}
+
+pub struct Long(Pair<Pair<Pair<Pair<Pair<Pair<Pair<Pair<u8>>>>>>>>);
+
+#[mordant::trusted("test")]
+#[mordant::ensures(result < 5)] //~ the types that this attribute reads are too large for `prove`
+pub fn long_field(_long: Long) -> u8 { //~ not supported by `prove`: the types that this attribute reads are too large for `prove`, in `huge_towers_of_types::long_field`
+    0
 }

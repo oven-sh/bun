@@ -119,6 +119,12 @@ impl Records {
                 package: name.into(),
             });
         }
+        // One from a registry only gets here through a patch of this workspace.
+        let is_outside =
+            |id: &&String| id.starts_with("path+") && !meta.workspace_members.contains(id);
+        if let Some(package) = self.exporters.iter().find(is_outside).cloned() {
+            return Err(Error::OutsideDependent { package });
+        }
         if !self.exporters.is_empty() {
             let mentions_required = |line: &str| {
                 let mut words = line.split(|it: char| !it.is_alphanumeric() && it != '_');

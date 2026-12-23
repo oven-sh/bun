@@ -16,6 +16,10 @@ pub enum Error {
     TargetDir,
     #[error("`build.target` names several targets. Pass one with `--target`")]
     SeveralConfiguredTargets,
+    #[error(
+        "without `--target`, cargo also passes rustflags to build scripts and macros, which `prove` can't do. Build and prove with `--target`"
+    )]
+    FlagsWithoutTarget,
     #[error("`prove` accepts one `--target` per run")]
     SeveralTargets,
     #[error("`prove` doesn't support targets in JSON files yet")]
@@ -38,6 +42,10 @@ pub enum Error {
         "`{package}` could re-export an item with a `requires` or an invariant. Set `publish = false`"
     )]
     PublishedDependent { package: String },
+    #[error(
+        "`{package}` could re-export an item with a `requires` or an invariant. Make it a member"
+    )]
+    OutsideDependent { package: String },
     #[error("this run checked no crate that registers the tool, so nothing was proved")]
     NothingProved,
     #[error("{count} file(s) with attributes weren't compiled or checked, such as {first}")]
@@ -52,6 +60,8 @@ pub enum SysrootError {
     ConfigRefused { stderr: Vec<u8> },
     #[error(transparent)]
     ConfigMalformed(#[from] serde_json::Error),
+    #[error(transparent)]
+    ManifestMalformed(#[from] toml::de::Error),
     #[error("cargo exited with an error. Check that the rust-src component is installed")]
     Build,
 }

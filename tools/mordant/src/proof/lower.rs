@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use mordant_prove::ir::{self, FnId, FnKind, SpanId, TyId};
 use rustc_abi::Size;
+use rustc_const_eval::interpret::MemPlaceMeta;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::AllocId;
@@ -16,6 +17,7 @@ use rustc_middle::ty::print::{
 use rustc_middle::ty::{self, FnSig, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 
+use super::record;
 use super::rejection::{Rejection, refuse};
 
 mod body;
@@ -27,7 +29,9 @@ pub(super) mod origin;
 mod simplify;
 mod types;
 
-pub(crate) use types::{contains_invariant, may_contain_cell_or_mut_ref, reaches_cell};
+pub(crate) use types::{
+    contains_invariant, is_too_large, may_contain_cell_or_mut_ref, reaches_cell,
+};
 
 /// Functions that are more calls away from a root are lowered without a body.
 const MAX_CALL_DEPTH: usize = 24;
@@ -102,8 +106,8 @@ struct Lowering<'tcx> {
     clauses: HashSet<DefId>,
     spans: Vec<Span>,
     span_ids: HashMap<Span, SpanId>,
-    /// Long lists in constants, by address.
-    shared: HashMap<(AllocId, Size, Ty<'tcx>, u64), Arc<ir::Const>>,
+    /// The values in constants, by address.
+    shared: HashMap<(AllocId, Size, Ty<'tcx>, MemPlaceMeta), Arc<ir::Const>>,
     /// The call depth of the callees of the function that is being lowered.
     depth: usize,
 }
@@ -219,6 +223,7 @@ impl<'tcx> Lowering<'tcx> {
             is_local: def.is_local(),
             is_unsafe: signature.is_some_and(|it| it.safety().is_unsafe()),
             is_derived: origin::is_derived(tcx, def),
+            is_recorded_leaf: record::is_leaf(tcx, def),
             in_normal_build: origin::in_normal_build(tcx, def) && !self.is_in_clause(def),
             kind,
             at: self.span(tcx.def_span(def)),

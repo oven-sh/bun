@@ -6,7 +6,7 @@ pub struct Range {
 
 pub fn run(all: &[u8], range: &mut Range) -> bool {
     let at = &mut range.at;
-    all.iter().any(|_| { //~ not supported by `prove`: passing or returning a closure or function to code that isn't inlined
+    all.iter().any(|_| { //~ not supported by `prove`: a value that contains a `&mut` or was moved
         *at = 9;
         false
     })

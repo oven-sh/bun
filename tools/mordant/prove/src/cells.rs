@@ -45,6 +45,16 @@ impl Writes {
         }
     }
 
+    pub fn is_all(&self) -> bool {
+        self.all.is_some()
+    }
+
+    /// The types in the cells.
+    pub fn contents(&self, program: &Program) -> impl Iterator<Item = TyId> {
+        let cells = (self.types.iter().copied()).chain(self.fields.iter().map(|it| it.cell));
+        cells.filter_map(|it| content(program, it))
+    }
+
     fn add(&mut self, other: &Writes, through: Option<FnId>) -> bool {
         let before = (self.all, self.types.len(), self.fields.len());
         self.all = self.all.or(other.all.and(through).or(other.all));
@@ -236,7 +246,11 @@ pub struct WriteSets {
 impl WriteSets {
     /// A verified function is fully analyzed or rejected, so only other functions can contain an
     /// unseen write.
-    pub fn of(program: &Program, is_unverified: impl Fn(FnId) -> bool) -> WriteSets {
+    pub fn of(
+        program: &Program,
+        is_unverified: impl Fn(FnId) -> bool,
+        is_leaf: impl Fn(FnId) -> bool,
+    ) -> WriteSets {
         let (mut write_sets, mut callers) = (WriteSets::default(), vec![vec![]; program.fns.len()]);
         let described =
             |id: FnId| foreign_type(program, &program.fns[id]).filter(|_| is_unverified(id));
@@ -249,7 +263,7 @@ impl WriteSets {
             if function.in_normal_build
                 && (is_unverified(id) || function.blocks.is_none() && !function.is_std)
             {
-                own.all = Some(id);
+                own.all = Some(id).filter(|&it| !is_leaf(it));
             }
             write_sets.writes.push(own);
             (write_sets.reads)
@@ -289,7 +303,9 @@ impl WriteSets {
         }
         for block in function.blocks.iter().flatten() {
             for statement in &block.statements {
+                // In std, a built-in model replaces it.
                 if function.in_normal_build
+                    && !function.is_std
                     && matches!(statement, Statement::Unsupported(_) | Statement::Opaque(_))
                 {
                     own.all = Some(id);
@@ -512,10 +528,20 @@ impl Run<'_> {
             {
                 return self.unsupported(Construct::SavedCell);
             }
-            (true, "__then") => state
-                .now
-                .push(std::mem::replace(&mut state.cells, state.then.clone())),
-            (true, "__now") => state.cells = self.read(state.now.pop(), Construct::UseOfOld)?,
+            (true, "__then") => {
+                let slots = self.enter_old(state)?;
+                let cells = std::mem::replace(&mut state.cells, state.then.clone());
+                state.now.push((cells, slots));
+            }
+            (true, "__now") => {
+                let (cells, slots) = self.read(state.now.pop(), Construct::UseOfOld)?;
+                state.cells = cells;
+                for (slot, now, then) in slots {
+                    if state.slots[slot].1 == then {
+                        state.slots[slot].1 = now;
+                    }
+                }
+            }
             _ => {}
         }
         let step = match method(function) {
@@ -531,6 +557,12 @@ impl Run<'_> {
         }
         if self.has_invariants(function.args[0]) {
             return self.unsupported(Construct::InvariantInCell);
+        }
+        if step != Method::New
+            && !self.graph.is_trusted(self.root)
+            && self.has_reference_into(result, None)
+        {
+            return self.unsupported(Construct::ReferenceInCell);
         }
         self.assumptions.push(
             "cells are written by one thread, and not by unsafe code or an allocator, and unsafe code doesn't cast a struct with cells to another one".to_string(),
@@ -555,6 +587,11 @@ impl Run<'_> {
         if step == Method::Replace {
             let new = self.term(&args[1])?;
             state.cells.put(&mut self.terms, ty, first, new);
+            let writes = Writes {
+                types: BTreeSet::from([ty]),
+                ..Writes::default()
+            };
+            self.forget_behind_references(state, &writes, By::Call(callee))?;
         }
         Ok(Some(Val::Term(held)))
     }
@@ -563,31 +600,6 @@ impl Run<'_> {
         self.remembered(Question::Cell, ty, || {
             self.reaches(ty, &|it| content(self.program, it).is_some())
         })
-    }
-
-    /// Rejects a call that may make a reference from a pointer, or from an `UnsafeCell` of a type
-    /// outside std, because a later call may write there. Proved functions rely on `trusted` for
-    /// pointers.
-    pub fn refuse_reference_from_pointer(&self, params: &[TyId], result: TyId) -> Outcome<()> {
-        let types = &self.program.types;
-        let is_cell = |it: TyId| matches!(&types[it].kind, Kind::Adt(adt) if adt.is_std && adt.path == "core::cell::UnsafeCell" && self.has_data(adt.args[0]));
-        let has_cell = |it: TyId| match (&types[it].kind, self.view(it)) {
-            (Kind::Adt(adt), View::Fields(_)) if adt.is_std => false,
-            _ => self.inner_types(it).into_iter().any(is_cell),
-        };
-        let is_reference = |it: TyId| matches!(types[it].kind, Kind::Ref { mutable: false, to } if self.has_data(to));
-        let written = (params.iter()).filter(|&&it| matches!(self.view(it), View::Borrow(_)));
-        let any = |test: &dyn Fn(TyId) -> bool| params.iter().any(|&it| test(it));
-        // Without such an argument it leads to a static or to memory of C.
-        let has_pointer =
-            || any(&|it| self.can_store_pointer(it)) || !any(&|it| self.holds_pointer(it));
-        if self.contract_types.is_none()
-            && (any(&|it| self.reaches(it, &has_cell)) || self.may_panic() && has_pointer())
-            && (written.chain([&result])).any(|&it| self.reaches(it, &is_reference))
-        {
-            return self.unsupported(Construct::ReferenceFromPointer);
-        }
-        Ok(())
     }
 
     fn cell_symbol(&mut self, name: &str, ty: TyId, args: Vec<Term>, result: Sort) -> Term {
@@ -835,25 +847,31 @@ impl Run<'_> {
                 (true, Some(_)) => Effect::WriteAnyCell,
                 (true, None) => Effect::WriteCell,
             };
-            match by {
-                _ if !seen.contains(&time) => {}
-                By::Iteration => return Some(Cause::Iteration(effect)),
-                By::Pointer => return Some(Cause::CallThroughPointer(effect)),
-                By::Write => return Some(Cause::WriteThroughPointer(effect)),
-                By::Call(mut by) => {
-                    let mut chain = vec![self.program.fns[by].item.clone()];
-                    while let Some(next) = self.graph.write_sets.writes[by]
-                        .all
-                        .filter(|&it| it != by && reads_cell)
-                    {
-                        chain.push(self.program.fns[next].item.clone());
-                        by = next;
-                    }
-                    return Some(Cause::Call(effect, chain));
-                }
+            if seen.contains(&time) {
+                return Some(self.cause(by, effect));
             }
         }
-        None
+        let by = self.made_stale_by(claim)?;
+        Some(self.cause(by, Effect::WriteBehindReference))
+    }
+
+    fn cause(&self, by: By, effect: Effect) -> Cause {
+        match by {
+            By::Iteration => Cause::Iteration(effect),
+            By::Pointer => Cause::CallThroughPointer(effect),
+            By::Write => Cause::WriteThroughPointer(effect),
+            By::Call(mut by) => {
+                let mut chain = vec![self.program.fns[by].item.clone()];
+                while let Some(next) = self.graph.write_sets.writes[by]
+                    .all
+                    .filter(|&it| it != by && !matches!(effect, Effect::ChangeForeignObject))
+                {
+                    chain.push(self.program.fns[next].item.clone());
+                    by = next;
+                }
+                Cause::Call(effect, chain)
+            }
+        }
     }
 
     /// The contents at entry of the cells in a parameter's fields, for the counterexample.

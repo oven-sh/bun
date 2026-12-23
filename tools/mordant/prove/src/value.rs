@@ -35,13 +35,16 @@ pub enum Selector {
     Slice(Term, Term),
 }
 
+/// A slot, with its values outside and inside `old(..)`.
+pub type Changed = (usize, Val, Val);
+
 #[derive(Clone, Default)]
 pub struct State {
     pub cells: Memory,
     /// The cells as `old(..)` reads them.
     pub then: Memory,
-    /// The cells to restore at the end of each `old(..)` that is being evaluated.
-    pub now: Vec<Memory>,
+    /// What to restore at the end of each `old(..)` that is being evaluated.
+    pub now: Vec<(Memory, Vec<Changed>)>,
     pub slots: Vec<(TyId, Val)>,
     /// The path condition.
     pub path: Vec<Term>,

@@ -353,6 +353,7 @@ markers! {
     __mordant_ensures,
     __mordant_loop: Fn() -> bool,
     __mordant_ghost: Fn(),
+    __mordant_leaf: Fn(),
     __mordant_trusted: Fn() -> &'static str,
 }
 

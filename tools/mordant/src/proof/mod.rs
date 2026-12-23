@@ -13,7 +13,6 @@ use rustc_attr_ir::find_attr;
 use rustc_data_structures::profiling::get_resident_set_size;
 use rustc_hir::HirId;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
-use rustc_lint::Level;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::edit_distance::edit_distance;
 use rustc_span::{Span, sym};
@@ -22,6 +21,7 @@ use rustc_target::spec::PanicStrategy;
 use crate::protocol::record::{ATTRIBUTES, MACRO};
 use crate::protocol::{MIR_FLAGS, PROOF_BASE_ENV, PROOF_ENV, PROOF_SMT_ENV, PROOF_SOLVER_ENV};
 
+mod bypass;
 mod cfg;
 mod lower;
 mod names;
@@ -164,6 +164,18 @@ pub fn check_environment(tcx: TyCtxt<'_>) {
     }
 }
 
+/// For each crate that is compiled for the target.
+pub fn check_flags(tcx: TyCtxt<'_>) {
+    let flags = &tcx.sess.opts.unstable_opts;
+    if flags.randomize_layout {
+        refuse_crate(tcx, Rejection::RandomLayout);
+    }
+    // Cargo passes it for the crates of std.
+    if flags.force_unstable_if_unmarked && env::var_os(PROOF_BASE_ENV).is_some() {
+        tcx.dcx().fatal(Rejection::ConfiguredBuildStd.to_string());
+    }
+}
+
 pub fn record_host_crate(tcx: TyCtxt<'_>) {
     record::write(tcx, &record::of_sources(tcx));
 }
@@ -262,43 +274,41 @@ pub fn check(tcx: TyCtxt<'_>) {
             refuse(tcx, tool.span, Rejection::MisspelledTool);
         }
     }
-    names::check_names(tcx);
+    limited(tcx, LOCAL_CRATE.as_def_id(), || names::check_names(tcx));
     let roots = roots::roots(tcx);
+    let mut lines = record::of_crate(tcx);
     if roots.is_empty() && attributes.is_empty() {
         let name = tcx.crate_name(LOCAL_CRATE);
         tcx.dcx().note(format!("`{name}` has nothing to prove"));
     } else {
-        prove(tcx, &roots, &attributes);
+        let leaves = prove(tcx, &roots, &attributes);
+        lines.extend(leaves.into_iter().map(|it| record::of_leaf(tcx, it)));
     }
-    let mut lines = record::of_crate(tcx);
     lines.extend(roots::exported_obligations(tcx).map(|it| record::of_obligation(tcx, it)));
     lines.extend(macros.iter().map(|it| format!("{MACRO}\t{it}")));
     lines.push(ATTRIBUTES.to_string());
     record::write(tcx, &lines);
 }
 
-fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span, String)]) {
+/// Returns the functions that could be `leaf`.
+fn prove<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    roots: &[Instance<'tcx>],
+    attributes: &[(Span, String)],
+) -> Vec<DefId> {
     if tcx.data_layout.endian == Endian::Big {
         refuse_crate(tcx, Rejection::BigEndian);
-        return;
+        return Vec::new();
     }
     if tcx.sess.panic_strategy() == PanicStrategy::Unwind {
         refuse_crate(tcx, Rejection::Unwinding);
-        return;
-    }
-    let is_forced = |(lint, level): &(String, Level)| {
-        *level == Level::ForceWarn && matches!(lint.as_str(), "unused" | "unused_variables")
-    };
-    let mut levels = tcx.sess.opts.lint_opts.iter();
-    if !attributes.is_empty() && (tcx.sess.opts.lint_cap.is_some() || levels.any(is_forced)) {
-        refuse_crate(tcx, Rejection::CappedLints);
-        return;
+        return Vec::new();
     }
     let mut crates = tcx.crates(()).iter().chain([&LOCAL_CRATE]);
     if let Some(&it) = crates.find(|&&it| lower::origin::has_misleading_name(tcx, it)) {
         let name = tcx.crate_name(it);
         refuse_crate(tcx, Rejection::ReservedCrateName(name));
-        return;
+        return Vec::new();
     }
     let lowered = lower::program(tcx, roots);
     if tcx.dcx().has_errors().is_none() {
@@ -312,7 +322,7 @@ fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span,
     let smt_dir = env::var_os(PROOF_SMT_ENV).map(|it| Path::new(&it).join(unit));
     if let Some(Err(err)) = smt_dir.as_ref().map(fs::create_dir_all) {
         refuse_crate(tcx, Rejection::SmtFolderNotCreated(err));
-        return;
+        return Vec::new();
     }
     let solver = path_in(PROOF_SOLVER_ENV);
     // All targets share it, because the key is the whole query.
@@ -329,6 +339,10 @@ fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span,
     let _turn = turn.and_then(|it| it.lock().map(|()| it));
     let verdicts = mordant_prove::check(&lowered.program, &lowered.roots, &options);
     report(tcx, &verdicts, roots, &lowered.spans);
+    let leaves = verdicts.iter().filter(|it| it.is_leaf);
+    (leaves.map(|it| lowered.definitions[it.function]))
+        .filter(|&it| !tcx.generics_of(it).requires_monomorphization(tcx))
+        .collect()
 }
 
 fn report(tcx: TyCtxt<'_>, verdicts: &[Verdict], roots: &[Instance<'_>], spans: &[Span]) {

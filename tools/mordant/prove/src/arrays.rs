@@ -28,14 +28,16 @@ impl Run<'_> {
                 self.piece(&args[0], Selector::Slice(from, to))?
             }
             "mordant_model::arrays::build" if self.array_length(result)? <= MAX_ITEMS => {
-                let (closure, mut items) = (function.locals[1].0, vec![]);
+                // The items are in slots, where a later call can forget them.
+                let (closure, first) = (function.locals[1].0, state.slots.len());
                 for at in 0..self.array_length(result)? {
                     let at = vec![Val::Term(self.terms.int(at.into()))];
                     let called = self.call_value(state.clone(), args[0].clone(), closure, at)?;
                     let (after, item) = self.read(called, Construct::PanickingClosure)?;
                     *state = after;
-                    items.push(item);
+                    state.slots.push((function.args[0], item));
                 }
+                let items = state.slots.drain(first..).map(|it| it.1).collect();
                 self.built(result, 0, items)?
             }
             "mordant_model::arrays::build" => {

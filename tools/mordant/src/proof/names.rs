@@ -2,15 +2,19 @@
 
 use std::collections::HashSet;
 
+use rustc_ast::LitKind;
 use rustc_hir::def::Res;
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::LocalDefId;
 use rustc_hir::intravisit::{Visitor, walk_expr, walk_pat, walk_path, walk_stmt};
-use rustc_hir::{Expr, ExprKind, HirId, Node, Pat, PatKind, Path, Stmt, StmtKind};
+use rustc_hir::{
+    Expr, ExprKind, HirId, LetExpr, LetStmt, Lit, Node, Param, Pat, PatKind, Path, Stmt, StmtKind,
+    UnOp,
+};
 use rustc_middle::hir::nested_filter::OnlyBodies;
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::{Ident, Span, Symbol};
+use rustc_span::Ident;
 
-use super::lower::origin;
+use super::lower::{may_contain_cell_or_mut_ref, origin};
 use super::rejection::{Rejection, refuse};
 
 pub(super) fn check_names(tcx: TyCtxt<'_>) {
@@ -25,20 +29,19 @@ pub(super) fn check_names(tcx: TyCtxt<'_>) {
         let mut names = Names {
             tcx,
             owner,
-            parameters: Vec::new(),
+            is_clause,
             bound: Vec::new(),
             used: HashSet::new(),
             locals: Vec::new(),
+            timeless: HashSet::new(),
         };
-        for it in body.params.iter().filter(|_| is_clause) {
-            (it.pat).each_binding(|_, _, _, name| names.parameters.push(name.name));
+        if is_clause {
+            names.add_timeless_parameters(body.params);
+            check_saved_at_entry(tcx, owner);
+            check_hoisted(tcx, owner);
         }
         names.visit_expr(body.value);
-        if is_clause {
-            check_saved_at_entry(tcx, owner);
-        }
-        // Normal builds don't lint proof modules. In attributes, rustc's own lint covers this.
-        for (id, name) in names.bound.iter().filter(|_| !is_clause) {
+        for (id, name) in &names.bound {
             if !names.used.contains(id) && !name.as_str().starts_with('_') {
                 refuse(tcx, name.span, Rejection::UnusedBinding(*name));
             }
@@ -46,12 +49,17 @@ pub(super) fn check_names(tcx: TyCtxt<'_>) {
     }
 }
 
+fn is_saved_at_entry(tcx: TyCtxt<'_>, id: HirId) -> bool {
+    let is_old = |it: &LetStmt<'_>| {
+        (it.pat.simple_ident()).is_some_and(|it| it.as_str().starts_with("__old_"))
+    };
+    (tcx.hir_parent_iter(id)).any(|it| matches!(it.1, Node::LetStmt(it) if is_old(it)))
+}
+
 /// `old(e)` in a body moves `e` to the start, where a name can mean something else.
 fn check_saved_at_entry(tcx: TyCtxt<'_>, clause: LocalDefId) {
     let around = |id| tcx.hir_parent_iter(id).map(|it| it.1);
-    let is_old = |it| matches!(it, Node::LetStmt(it) if it.pat.simple_ident().is_some_and(|it| it.as_str().starts_with("__old_")));
-    let own = tcx.local_def_id_to_hir_id(clause);
-    if !around(own).any(is_old) {
+    if !is_saved_at_entry(tcx, tcx.local_def_id_to_hir_id(clause)) {
         return;
     }
     let in_clause = |it| matches!(it, Node::Expr(&Expr { kind: ExprKind::Closure(it), .. }) if is_clause(tcx, it.def_id));
@@ -73,6 +81,62 @@ fn check_saved_at_entry(tcx: TyCtxt<'_>, clause: LocalDefId) {
     }
 }
 
+/// `old(e)` and `iterations()` in a body become variables that are declared further out.
+fn check_hoisted(tcx: TyCtxt<'_>, clause: LocalDefId) {
+    let is_item = |it: &Stmt<'_>| matches!(it.kind, StmtKind::Item(_));
+    for (&used, it) in tcx.upvars_mentioned(clause).into_iter().flatten() {
+        let declared = tcx.hir_get_enclosing_scope(used);
+        let around = tcx.hir_parent_iter(tcx.local_def_id_to_hir_id(clause));
+        let name = tcx.hir_name(used);
+        let why = around
+            .take_while(|it| Some(it.0) != declared)
+            .find_map(|it| match it.1 {
+                Node::Block(block) if name.as_str().starts_with("__old_") => {
+                    (block.stmts.iter().any(is_item)).then_some(Rejection::OldBesideItems)
+                }
+                Node::Expr(expr) if name.as_str() == "__mordant_iterations" => {
+                    matches!(expr.kind, ExprKind::Loop(..) | ExprKind::Closure(_))
+                        .then_some(Rejection::IterationsOfOuterLoop)
+                }
+                _ => None,
+            });
+        if let Some(why) = why {
+            refuse(tcx, it.span, why);
+        }
+    }
+}
+
+fn is_inside(tcx: TyCtxt<'_>, id: HirId, outer: HirId) -> bool {
+    id == outer || tcx.hir_parent_id_iter(id).any(|it| it == outer)
+}
+
+/// What the pattern belongs to, and what is around that.
+fn around_pattern(tcx: TyCtxt<'_>, id: HirId) -> impl Iterator<Item = (HirId, Node<'_>)> {
+    (tcx.hir_parent_iter(id)).skip_while(|it| matches!(it.1, Node::Pat(_) | Node::PatField(_)))
+}
+
+/// Whether another variable with this name is in scope, or may be where the pattern was written.
+fn shadows(tcx: TyCtxt<'_>, pat: HirId, variable: HirId, name: Ident) -> bool {
+    let body = tcx.hir_enclosing_body_owner(pat);
+    let scopes = tcx.region_scope_tree(body);
+    let is_moved = is_saved_at_entry(tcx, pat);
+    let is_hidden = |(local_id, _)| {
+        let other = HirId { local_id, ..pat };
+        let Node::Pat(it) = tcx.hir_node(other) else {
+            return false;
+        };
+        let both = Option::zip(scopes.var_scope(pat.local_id), scopes.var_scope(local_id));
+        // The scope of a `let` includes its value, which can't name the variable.
+        let is_in_value = |(id, it)| !matches!(it, Node::Arm(_)) && is_inside(tcx, pat, id);
+        matches!(it.kind, PatKind::Binding(_, id, it, _) if id != variable && it.name == name.name)
+            && it.span.desugaring_kind().is_none()
+            && (both.is_none_or(|(inner, outer)| scopes.is_subscope_of(inner, outer))
+                || is_moved && !is_saved_at_entry(tcx, other))
+            && !around_pattern(tcx, other).next().is_some_and(is_in_value)
+    };
+    tcx.typeck(body).pat_binding_modes().items().any(is_hidden)
+}
+
 fn is_clause(tcx: TyCtxt<'_>, owner: LocalDefId) -> bool {
     match tcx.hir_node_by_def_id(owner) {
         // Not `def_span`, which a closure that ends in `old(..)` takes from the attribute.
@@ -87,11 +151,13 @@ fn is_clause(tcx: TyCtxt<'_>, owner: LocalDefId) -> bool {
 struct Names<'tcx> {
     tcx: TyCtxt<'tcx>,
     owner: LocalDefId,
-    parameters: Vec<Symbol>,
+    is_clause: bool,
     bound: Vec<(HirId, Ident)>,
     used: HashSet<HirId>,
-    /// Each use of a variable.
-    locals: Vec<(HirId, Span)>,
+    /// Each variable that is used outside `old(..)`, and the use.
+    locals: Vec<(HirId, HirId)>,
+    /// The variables that mean the same inside `old(..)` and outside.
+    timeless: HashSet<HirId>,
 }
 
 impl<'tcx> Names<'tcx> {
@@ -99,22 +165,57 @@ impl<'tcx> Names<'tcx> {
         (self.tcx.typeck(self.tcx.hir_enclosing_body_owner(id))).node_type(id)
     }
 
-    fn is_ghost(&self, def: DefId, name: &str) -> bool {
-        origin::is_ghost(self.tcx, def.krate) && self.tcx.item_name(def).as_str() == name
+    fn calls_ghost(&self, expr: &Expr<'_>, names: &[&str]) -> bool {
+        matches!(expr.kind, ExprKind::Call(callee, _)
+            if matches!(*self.type_of(callee.hir_id).kind(), ty::FnDef(def, _)
+                if origin::is_ghost(self.tcx, def.krate)
+                    && names.contains(&self.tcx.item_name(def).as_str())))
     }
 
-    /// Only parameters have a value at entry. A number can select a part of one.
+    fn add_timeless(&mut self, variable: HirId) {
+        if !may_contain_cell_or_mut_ref(self.tcx, self.type_of(variable)) {
+            self.timeless.insert(variable);
+        }
+    }
+
+    /// All but the `&mut` parameters at exit, which are between the parameters and the result.
+    fn add_timeless_parameters(&mut self, all: &[Param<'_>]) {
+        let function = self.tcx.typeck_root_def_id_local(self.owner);
+        let count = self.tcx.hir_body_owned_by(function).params.len();
+        let (at_entry, at_exit) = all.split_at(count.min(all.len()));
+        for it in at_entry.iter().chain(at_exit.last()) {
+            it.pat.each_binding(|_, id, _, _| self.add_timeless(id));
+        }
+    }
+
+    fn has_timeless_value(&self, pat: HirId) -> bool {
+        let mut around = around_pattern(self.tcx, pat).map(|it| it.1);
+        let value = match (around.next(), around.next(), around.next()) {
+            (Some(Node::Param(_)), _, Some(Node::Expr(call))) => {
+                return self.calls_ghost(call, &["forall", "exists", "from_fn"]);
+            }
+            (Some(Node::LetStmt(it)), ..) => it.init,
+            (Some(Node::Expr(it)), ..) | (Some(Node::Arm(_)), Some(Node::Expr(it)), _) => {
+                match it.kind {
+                    ExprKind::Let(&LetExpr { init, .. }) | ExprKind::Match(init, ..) => Some(init),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        value.is_some_and(|value| {
+            let is_in = |id| is_inside(self.tcx, id, value.hir_id);
+            (self.locals.iter())
+                .all(|it| self.timeless.contains(&it.0) || is_in(it.0) || !is_in(it.1))
+        })
+    }
+
     fn visit_old(&mut self, expr: &'tcx Expr<'tcx>) {
         let (bound, first) = (self.bound.len(), self.locals.len());
         walk_expr(self, expr);
-        let is_in = |all: &[(HirId, Ident)], id| all.iter().any(|it| it.0 == id);
-        let used = &self.locals[first..];
-        let has_parameter = used.iter().any(|it| !is_in(&self.bound, it.0));
-        for &(id, at) in used.iter().filter(|it| is_in(&self.bound[..bound], it.0)) {
-            let of = self.type_of(id);
-            let is_int = (of.ty_adt_def()).is_some_and(|it| self.is_ghost(it.did(), "Int"));
-            if !has_parameter || !is_int && !of.is_integral() {
-                refuse(self.tcx, at, Rejection::BoundOutsideOld);
+        for (id, at) in self.locals.drain(first..) {
+            if self.bound[..bound].iter().any(|it| it.0 == id) && !self.timeless.contains(&id) {
+                refuse(self.tcx, self.tcx.hir_span(at), Rejection::BoundOutsideOld);
             }
         }
     }
@@ -134,10 +235,7 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
             let captured = self.tcx.upvars_mentioned(closure.def_id);
             self.used
                 .extend(captured.into_iter().flat_map(|it| it.keys()));
-        } else if let ExprKind::Call(callee, _) = expr.kind
-            && let &ty::FnDef(def, _) = self.type_of(callee.hir_id).kind()
-            && self.is_ghost(def, "__now")
-        {
+        } else if self.calls_ghost(expr, &["__now"]) {
             self.visit_old(expr);
         } else {
             walk_expr(self, expr);
@@ -156,10 +254,15 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
     }
 
     fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
-        if let PatKind::Binding(_, id, name, _) = pat.kind {
+        if let PatKind::Binding(mode, id, given, _) = pat.kind {
+            let name = given.as_str().trim_start_matches("__kept_");
+            let name = Ident::from_str_and_span(name, given.span);
             self.bound.push((id, name));
-            let why = if self.parameters.contains(&name.name) {
-                Rejection::ShadowsParameter(name)
+            if self.is_clause && mode.1.is_not() && self.has_timeless_value(pat.hir_id) {
+                self.add_timeless(id);
+            }
+            let why = if self.is_clause && shadows(self.tcx, pat.hir_id, id, given) {
+                Rejection::ShadowsVariable(name)
             } else if name.as_str().starts_with(char::is_uppercase) {
                 Rejection::UnknownConstant(name)
             } else {
@@ -170,12 +273,35 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
         walk_pat(self, pat);
     }
 
-    fn visit_path(&mut self, path: &Path<'tcx>, _: HirId) {
+    fn visit_lit(&mut self, id: HirId, literal: Lit, is_negated: bool) {
+        let is_negated = is_negated
+            || matches!(self.tcx.parent_hir_node(id), Node::Expr(it) if matches!(it.kind, ExprKind::Unary(UnOp::Neg, _)));
+        let of = self.type_of(id);
+        let fits = match (literal.node, of.kind()) {
+            (LitKind::Int(it, _), ty::Uint(_)) => {
+                it.get() <= of.primitive_size(self.tcx).unsigned_int_max()
+            }
+            (LitKind::Int(it, _), ty::Int(_)) => {
+                it.get()
+                    <= of.primitive_size(self.tcx).signed_int_max() as u128 + u128::from(is_negated)
+            }
+            (LitKind::Float(it, _), &ty::Float(kind)) => match kind {
+                ty::FloatTy::F32 => it.as_str().parse().is_ok_and(f32::is_finite),
+                _ => it.as_str().parse().is_ok_and(f64::is_finite),
+            },
+            _ => true,
+        };
+        if !fits {
+            refuse(self.tcx, literal.span, Rejection::LiteralOutOfRange(of));
+        }
+    }
+
+    fn visit_path(&mut self, path: &Path<'tcx>, at: HirId) {
         let tcx = self.tcx;
         let is_ours = |it: Option<_>| it.is_some_and(|it| origin::is_ghost(tcx, it));
         if let Res::Local(id) = path.res {
             self.used.insert(id);
-            self.locals.push((id, path.span));
+            self.locals.push((id, at));
         } else if let [word] = path.segments
             && is_ours(path.res.opt_def_id().map(|it| it.krate))
         {

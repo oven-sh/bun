@@ -37,5 +37,5 @@ fn deep(deep: &One<One<One<One<One<One<One<One<u8>>>>>>>>) -> u8 {
 //~ note: `proved_examples_need_search`: proved 3 function(s), and checked 0 caller(s)
 //~ trusted: `computed`
 //~ trusted: `contains_byte`
-//~ assumed: the attributes of proved_examples_need_search::computed, and that it writes only to cells and through the `&mut` passed to it
-//~ assumed: the attributes of proved_examples_need_search::contains_byte, and that it writes only to cells and through the `&mut` passed to it
+//~ assumed: the attributes of proved_examples_need_search::computed
+//~ assumed: the attributes of proved_examples_need_search::contains_byte

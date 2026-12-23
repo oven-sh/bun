@@ -43,7 +43,9 @@ impl<'a> Run<'a> {
                 state.slots.push((held, Val::Term(value)));
             }
         }
-        self.borrowed.extend(0..state.slots.len());
+        self.require_lasting_invariants()?;
+        self.lent = state.slots.len();
+        self.borrowed.extend(0..self.lent);
         let mut frame = self.frame(&mut state, root, args)?;
         frame.is_root = true;
         self.stack.push(root);
@@ -55,10 +57,24 @@ impl<'a> Run<'a> {
     pub fn may_break_invariant(&self, id: FnId) -> bool {
         let mut locals = self.program.fns[id].locals.iter();
         locals.any(|it| match self.program.types[it.0].kind {
-            Kind::Ref { mutable: false, .. } => false,
             Kind::Ptr { to, .. } => self.contains_checked_invariant(to),
-            _ => self.contains_checked_invariant(it.0),
+            _ => self.may_change_invariant(it.0),
         })
+    }
+
+    pub fn may_change_invariant(&self, ty: TyId) -> bool {
+        match &self.program.types[ty].kind {
+            Kind::Ref { mutable: false, .. } => false,
+            &Kind::Ref { to, .. }
+                if matches!(self.program.types[to].kind, Kind::Closure { .. }) =>
+            {
+                self.may_change_invariant(to)
+            }
+            Kind::Closure { captures, .. } => {
+                captures.iter().any(|&it| self.may_change_invariant(it))
+            }
+            _ => self.contains_checked_invariant(ty),
+        }
     }
 
     /// The types in the signatures of contracts and specifications. They need their sorts, however
@@ -239,8 +255,8 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// A cell may overlap the place.
-    pub fn before_write(&mut self, state: &mut State, place: &Val) {
+    /// A cell may overlap the place, and a reference may lead to it.
+    pub fn before_write(&mut self, state: &mut State, place: &Val) -> Outcome<()> {
         let may_overlap = |it: &&Borrow| {
             let ty = state.slots[it.slot].0;
             let is_reference = matches!(self.program.types[ty].kind, Kind::Ref { .. });
@@ -251,6 +267,14 @@ impl<'a> Run<'a> {
         if self.contract_types.is_some() && place.borrows().iter().any(may_overlap) {
             (state.cells).forget(&mut self.terms, &Writes::all(self.root), By::Write);
         }
+        for Borrow { slot, .. } in place.borrows() {
+            if self.may_be_undefined()
+                && (self.borrowed.contains(slot) || self.viewed.contains(slot))
+            {
+                self.forget_references_into(state, *slot)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn forget_slot(&mut self, state: &mut State, slot: usize) -> Outcome<()> {
@@ -281,7 +305,7 @@ impl<'a> Run<'a> {
                 self.forget_slot(state, slot)?;
             }
         }
-        Ok(())
+        self.lose_borrows(state, &Writes::all(self.root))
     }
 
     /// Forgets cells too.
@@ -319,7 +343,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn refuse_unchecked_read(&self, frame: Frame, place: &Place) -> Outcome<()> {
+    fn refuse_unchecked_read(&mut self, frame: Frame, place: &Place) -> Outcome<()> {
         self.refuse_escaping_code(place.ty)?;
         if !self.program.types[place.ty].is_copy {
             self.refuse_inside_invariant(frame, place)?;
@@ -349,7 +373,7 @@ impl<'a> Run<'a> {
         Ok(Val::Term(self.arbitrary(state, type_of(it))?))
     }
 
-    pub fn refuse_unchecked_value(&self, ty: TyId) -> Outcome<()> {
+    pub fn refuse_unchecked_value(&mut self, ty: TyId) -> Outcome<()> {
         self.refuse_escaping_code(ty)?;
         if self.has_invariants(ty) {
             return self.unsupported(Construct::CreationOfInvariant);
@@ -462,6 +486,9 @@ impl<'a> Run<'a> {
         callee: FnId,
         mut args: Vec<Val>,
     ) -> Outcome<Val> {
+        if self.may_be_undefined() && !self.graph.is_trusted(callee) {
+            self.refuse_overlap(callee)?;
+        }
         let first = state.slots.len();
         for (arg, ty) in args.iter_mut().zip(self.params(callee)) {
             if let (&Val::Term(at), View::Borrow(to)) = (&*arg, self.view(ty)) {

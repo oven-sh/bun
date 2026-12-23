@@ -8,13 +8,13 @@ use std::{iter, ptr};
 
 use mordant_prove::ir::Keyword;
 use rustc_abi::ExternAbi;
-use rustc_attr_ir::{InlineAttr, find_attr};
+use rustc_attr_ir::find_attr;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::mir::visit::{NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{
-    Body, Const, ConstOperand, Local, LocalDecl, Location, Operand, Place, ProjectionElem, Rvalue,
+    Body, ConstOperand, Local, LocalDecl, Location, Operand, Place, ProjectionElem, Rvalue,
     TerminatorKind,
 };
 use rustc_middle::ty::{self, GenericArg, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
@@ -23,7 +23,7 @@ use rustc_trait_selection::infer::InferCtxtExt;
 
 use super::lower::origin;
 use super::rejection::{Rejection, refuse};
-use super::{limited, record, visit_type};
+use super::{bypass, limited, record, visit_type};
 
 pub(super) fn roots(tcx: TyCtxt<'_>) -> Vec<Instance<'_>> {
     for item in tcx.hir_crate_items(()).definitions() {
@@ -45,7 +45,10 @@ pub(super) fn roots(tcx: TyCtxt<'_>) -> Vec<Instance<'_>> {
     };
     let is_root = |&def: &DefId| limited(tcx, def, || is_root(tcx, def, in_normal_build(def)));
     let roots = owners().filter(is_root);
-    roots.map(|it| Instance::mono(tcx, it)).collect()
+    let roots = roots.map(|it| Instance::mono(tcx, it)).collect();
+    bypass::check_unsafe_impls(tcx);
+    bypass::check_reflection(tcx);
+    roots
 }
 
 /// The trusted functions. Nothing in their bodies is verified, not even their calls.
@@ -54,7 +57,7 @@ pub(super) fn trusted(tcx: TyCtxt<'_>) -> impl Iterator<Item = DefId> {
     owners.filter(move |&it| runs(tcx, it) && markers(tcx, it).any(|it| it.0 == Keyword::Trusted))
 }
 
-fn runs(tcx: TyCtxt<'_>, def: DefId) -> bool {
+pub(super) fn runs(tcx: TyCtxt<'_>, def: DefId) -> bool {
     matches!(
         tcx.def_kind(def),
         DefKind::Fn | DefKind::AssocFn | DefKind::Closure
@@ -216,11 +219,6 @@ fn is_called_from_outside(tcx: TyCtxt<'_>, def: DefId) -> bool {
         || tcx.trait_of_assoc(def).is_some()
 }
 
-fn is_marker(tcx: TyCtxt<'_>, of: DefId) -> bool {
-    let mut items = tcx.associated_items(of).in_definition_order();
-    items.all(|it| !it.is_fn() || it.defaultness(tcx).has_value())
-}
-
 fn check_item(tcx: TyCtxt<'_>, item: LocalDefId) {
     let def = item.to_def_id();
     match tcx.def_kind(def) {
@@ -242,24 +240,6 @@ fn check_item(tcx: TyCtxt<'_>, item: LocalDefId) {
                 refuse(tcx, tcx.def_span(def), Rejection::ChangesOrdinaryCode);
             }
         }
-        DefKind::Impl { of_trait: true } if tcx.impl_trait_header(def).safety.is_unsafe() => {
-            if !tcx.trait_is_auto(tcx.impl_trait_id(def))
-                && !origin::is_from_std(tcx, tcx.def_span(def))
-                && let of = tcx.type_of(def).skip_binder()
-                && super::lower::contains_invariant(tcx, of)
-                // A trait without required methods is a claim about the fields too.
-                && (is_marker(tcx, tcx.impl_trait_id(def))
-                    || (of.ty_adt_def())
-                        .is_none_or(|it| origin::invariants(tcx, it.did()).next().is_some()))
-            {
-                refuse(tcx, tcx.def_span(def), Rejection::UnsafeImpl);
-            }
-        }
-        DefKind::Fn | DefKind::AssocFn
-            if find_attr!(tcx, item, Inline(InlineAttr::Force { .. }, _)) =>
-        {
-            refuse(tcx, tcx.def_span(def), Rejection::ForcedInline);
-        }
         // A private one can define an exported `macro_rules!`, which inherits its access.
         DefKind::Macro(_)
             if !tcx.hir_expect_item(item).expect_macro().1.macro_rules
@@ -269,46 +249,6 @@ fn check_item(tcx: TyCtxt<'_>, item: LocalDefId) {
         }
         _ => {}
     }
-}
-
-/// The function or constant that the operand names, with trait items resolved.
-fn named<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    within: DefId,
-    it: &ConstOperand<'tcx>,
-) -> Option<Instance<'tcx>> {
-    let (def, args) = match (it.const_, *it.const_.ty().kind()) {
-        (Const::Unevaluated(it, _), _) => (it.def, it.args),
-        (_, ty::FnDef(def, args)) => (def, args.no_bound_vars()?),
-        _ => return None,
-    };
-    Instance::try_resolve(tcx, TypingEnv::post_analysis(tcx, within), def, args).ok()?
-}
-
-/// Whether the item passes a type parameter on to reflection, which exposes private fields.
-fn reflects(tcx: TyCtxt<'_>, def: DefId, seen: &mut HashSet<DefId>) -> bool {
-    struct Operands<'tcx>(Vec<ConstOperand<'tcx>>);
-    impl<'tcx> Visitor<'tcx> for Operands<'tcx> {
-        fn visit_const_operand(&mut self, it: &ConstOperand<'tcx>, _: Location) {
-            self.0.push(*it);
-        }
-    }
-    if origin::is_std(tcx, def) {
-        return (tcx.lookup_stability(def)).is_some_and(|it| it.feature == sym::type_info);
-    }
-    if !seen.insert(def) || runs(tcx, def) && !tcx.is_mir_available(def) {
-        return false;
-    }
-    let body = tcx.instance_mir(ty::InstanceKind::Item(def));
-    let mut operands = Operands(Vec::new());
-    operands.visit_body(body);
-    let named = operands.0.iter().filter_map(|it| named(tcx, def, it));
-    let passed = named.filter(|it| it.args.types().any(|it| matches!(it.kind(), ty::Param(_))));
-    let closures = (body.local_decls.iter()).filter_map(|it| match *it.ty.kind() {
-        ty::Closure(it, _) => Some(it),
-        _ => None,
-    });
-    (passed.map(|it| it.def_id()).chain(closures)).any(|it| reflects(tcx, it, seen))
 }
 
 /// The first place where the body refers to a function with a `requires`, or builds or may change a
@@ -417,13 +357,6 @@ impl<'tcx> Visitor<'tcx> for ObligationFinder<'_, 'tcx> {
                 if ptr::eq(&**it, constant))
         });
         self.refuse_as_value(ty.walk().skip(usize::from(is_callee)), constant.span);
-        if let Some(item) = named(tcx, self.body.source.def_id(), constant)
-            && (item.args.types().filter_map(|it| it.ty_adt_def()))
-                .any(|it| origin::invariants(tcx, it.did()).next().is_some())
-            && reflects(tcx, item.def_id(), &mut HashSet::new())
-        {
-            refuse(tcx, constant.span, Rejection::Reflection);
-        }
         let ty::FnDef(def, _) = *ty.kind() else {
             if self.mentions_invariant(ty) {
                 self.record(at);
@@ -466,7 +399,7 @@ impl<'tcx> Visitor<'tcx> for ObligationFinder<'_, 'tcx> {
             if let ProjectionElem::Field(_, field) = step
                 && base.ty(self.body, self.tcx).ty.is_union()
                 && !how.is_place_assignment()
-                && super::lower::contains_invariant(self.tcx, field)
+                && super::lower::contains_invariant(self.tcx, self.env, field)
             {
                 self.record(at);
             }

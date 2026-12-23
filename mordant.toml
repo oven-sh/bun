@@ -366,6 +366,7 @@ allocate = [
 lock = [
     "Mutex::lock", "RwLock::read", "RwLock::write", "RawRwLock::lock*", "futex::wait*", "Condvar::wait*", "Condition::wait*",
     "Condition::timed_wait*", "Once::call_once", "OnceLock::get_or_init", "OnceLock::wait", "LazyLock::force", "LazyLock::deref",
+    "util::once_claim_slow",
 ]
 
 # Signal handlers, and what says that it is safe in one.

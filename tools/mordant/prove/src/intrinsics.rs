@@ -223,7 +223,7 @@ impl Run<'_> {
         if name.ends_with("_nonzero") {
             let is_zero = self.terms.eq(value, zero);
             let not_zero = self.terms.not(is_zero);
-            self.require(state, not_zero, Failure::ZeroArgument, None);
+            self.require_for_unsafe(state, not_zero, Failure::ZeroArgument);
         }
         Ok(Some(Val::Term(match name {
             "ctlz" | "ctlz_nonzero" => self.first(bits, |run, at| {
@@ -329,7 +329,7 @@ impl Run<'_> {
                         self.terms.within(0xe000.into(), value, 0x10_ffff.into()),
                     );
                     let valid = self.terms.or(low, high);
-                    self.require(state, valid, Failure::InvalidChar, None);
+                    self.require_for_unsafe(state, valid, Failure::InvalidChar);
                     value
                 }
                 (Kind::Int { signed: false, .. }, Kind::Float { .. })

@@ -4,6 +4,7 @@ use mordant_prove::ir::{Const, Kind, Operand};
 use rustc_abi::{FieldIdx, Size};
 use rustc_const_eval::const_eval::{CompileTimeMachine, mk_eval_cx_for_const_val};
 use rustc_const_eval::interpret::{Immediate, InterpCx, OpTy, Projectable};
+use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::mir::ConstOperand;
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::ty::{self, Ty};
@@ -16,6 +17,15 @@ const MAX_ITEMS: u64 = 70_000;
 const MAX_BYTES: u64 = 200_000;
 /// A static can refer to itself.
 const MAX_LEVELS: usize = 24;
+
+/// Whether the linker, or a tool that edits the binary, can find the static.
+fn may_be_patched(it: &CodegenFnAttrs) -> bool {
+    let used = CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER;
+    it.contains_extern_indicator()
+        || it.linkage.is_some()
+        || it.link_section.is_some()
+        || it.flags.intersects(used)
+}
 
 impl<'tcx> Lowering<'tcx> {
     pub(super) fn constant(&mut self, constant: &ConstOperand<'tcx>) -> Operand {
@@ -67,7 +77,8 @@ impl<'tcx> Lowering<'tcx> {
                 variant: 0,
                 parts: self.fields(memory, at, level)?,
             },
-            ty::Array(..) | ty::Slice(_) => self.shared(memory, at, |lowering, len| {
+            ty::Array(..) | ty::Slice(_) => self.shared(at, |lowering| {
+                let len = at.len(memory).discard_err()?;
                 let items = (0..Some(len).filter(|&it| it <= MAX_ITEMS)?).map(|index| {
                     let item = memory.project_index(at, index).discard_err()?;
                     lowering.value(memory, &item, level + 1)
@@ -82,22 +93,20 @@ impl<'tcx> Lowering<'tcx> {
         })
     }
 
-    /// Lowers a long list only once.
+    /// Lowers the value at an address only once.
     fn shared(
         &mut self,
-        memory: &Memory<'tcx>,
         at: &OpTy<'tcx>,
-        lower: impl FnOnce(&mut Self, u64) -> Option<Const>,
+        lower: impl FnOnce(&mut Self) -> Option<Const>,
     ) -> Option<Const> {
-        let len = at.len(memory).discard_err()?;
-        let place = at.as_mplace_or_imm().left().filter(|_| len >= 32);
+        let place = at.as_mplace_or_imm().left();
         let Some((Some(within), offset)) = place.map(|it| it.ptr().into_raw_parts()) else {
-            return lower(self, len);
+            return lower(self);
         };
-        let key = (within.alloc_id(), offset, at.layout.ty, len);
+        let key = (within.alloc_id(), offset, at.layout.ty, at.meta());
         if !self.shared.contains_key(&key) {
-            let value = Arc::new(lower(self, len)?);
-            self.shared.insert(key, value);
+            let value = lower(self)?;
+            self.shared.entry(key).or_insert_with(|| Arc::new(value));
         }
         Some(Const::Shared(self.shared[&key].clone()))
     }
@@ -134,7 +143,7 @@ impl<'tcx> Lowering<'tcx> {
                 GlobalAlloc::Static(it)
                     if !tcx.is_foreign_item(it)
                         && !tcx.is_mutable_static(it)
-                        && tcx.codegen_fn_attrs(it).linkage.is_none() => {}
+                        && !may_be_patched(tcx.codegen_fn_attrs(it)) => {}
                 GlobalAlloc::Memory(_) => {}
                 _ => return None,
             }
@@ -147,14 +156,15 @@ impl<'tcx> Lowering<'tcx> {
             ty::Slice(item) | ty::Array(item, _) => item == tcx.types.u8,
             _ => to.is_str(),
         };
-        if !is_bytes {
-            let value = self.value(memory, &place.into(), level + 1)?;
-            return Some(Const::Ref(Box::new(value)));
-        }
-        self.shared(memory, &place.clone().into(), |_, len| {
+        let value = self.shared(&place.clone().into(), |lowering| {
+            if !is_bytes {
+                return lowering.value(memory, &place.into(), level + 1);
+            }
+            let len = place.len(memory).discard_err()?;
             let size = Size::from_bytes(Some(len).filter(|&it| it <= MAX_BYTES)?);
             let bytes = memory.read_bytes_ptr_strip_provenance(place.ptr(), size);
             Some(Const::Bytes(bytes.discard_err()?.to_vec()))
-        })
+        });
+        Some(Const::Ref(Box::new(value?)))
     }
 }

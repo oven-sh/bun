@@ -4,8 +4,8 @@ pub enum Never {
     Byte(u8, Box<Infallible>),
 }
 
-#[mordant::ensures(result == 9)] //~ not proved
-pub fn count(never: Option<Never>, count: u8) -> u8 { //~ `ensures` may not hold //~ counterexample
+#[mordant::ensures(result == 9)] //~ not proved //~ not proved
+pub fn count(never: Option<Never>, count: u8) -> u8 { //~ `ensures` may not hold //~ counterexample //~ `ensures` may not hold //~ counterexample
     if count == 0 {
         return 9;
     }

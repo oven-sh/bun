@@ -171,6 +171,7 @@ pub fn resolve_absolute_posix_latin1<'b>(
 
 #[inline(always)]
 #[mordant::trusted("calls C++")]
+#[mordant::leaf]
 #[mordant::requires(int(end) <= path.view().len())]
 #[mordant::ensures(proof::is_before(result, proof::start(path.view(), int(end))))]
 fn last_slash(path: &[u8], end: usize) -> Option<usize> {
@@ -179,6 +180,7 @@ fn last_slash(path: &[u8], end: usize) -> Option<usize> {
 
 #[inline(always)]
 #[mordant::trusted("calls C++")]
+#[mordant::leaf]
 #[mordant::requires(int(end) <= path.view().len())]
 #[mordant::ensures(proof::is_before(result, proof::mark(path.view(), int(end))))]
 fn last_slash_or_dot(path: &[u8], end: usize) -> Option<usize> {

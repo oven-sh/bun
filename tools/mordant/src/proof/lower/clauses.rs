@@ -5,7 +5,7 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_span::Span;
 
 use super::super::rejection::{Rejection, refuse};
-use super::types::reaches;
+use super::types::{is_too_large, reaches};
 use super::{Lowering, env, origin};
 
 /// The clauses at the start of the body, each with the block that its marker call terminates.
@@ -43,7 +43,7 @@ impl<'tcx> Lowering<'tcx> {
             let keyword = origin::keyword(self.tcx, it.terminator());
             matches!(
                 keyword,
-                Some(Keyword::Requires | Keyword::Ensures | Keyword::Trusted)
+                Some(Keyword::Requires | Keyword::Ensures | Keyword::Trusted | Keyword::Leaf)
             ) && !keywords.iter().any(|it| it.0 == at)
         };
         if body.basic_blocks.iter_enumerated().any(is_lost) {
@@ -79,7 +79,9 @@ impl<'tcx> Lowering<'tcx> {
         });
         let mut all = held.chain([body.return_ty()]);
         all.find_map(|it| {
-            if self.contains_callable(it) {
+            if reaches(self.tcx, it, |_| false) {
+                Some(Rejection::LargeTypeInSignature)
+            } else if self.contains_callable(it) {
                 Some(Rejection::ClosureInSignature)
             } else if reaches(self.tcx, it, |it| is_mut_ref(&it)) {
                 Some(Rejection::MutRefInSignature)
@@ -99,6 +101,7 @@ impl<'tcx> Lowering<'tcx> {
         at: Span,
     ) -> Result<Clause, Construct> {
         let read = match *closure.kind() {
+            _ if is_too_large(closure) => Err(Construct::AttributeOnLargeTypes),
             ty::Closure(def, args) => self
                 .check_closure_signature(keyword, args.as_closure(), of)
                 .map(|()| (def, args)),
@@ -137,9 +140,12 @@ impl<'tcx> Lowering<'tcx> {
             // Nothing can be written through a shared reference, but a `&mut` may be stored there.
             let lends = params().any(|it| is_mut_ref(&it));
             let is_value = |it: &Ty<'tcx>| !is_mut_ref(it) && (lends || !it.is_ref());
-            let mut values = params().filter(is_value).chain([of.return_ty()]);
-            if values.any(|it| reaches(self.tcx, it, |it| is_mut_ref(&it))) {
-                return Err(Construct::EnsuresWithBorrow);
+            for value in params().filter(is_value).chain([of.return_ty()]) {
+                if reaches(tcx, value, |_| false) {
+                    return Err(Construct::AttributeOnLargeTypes);
+                } else if reaches(tcx, value, |it| is_mut_ref(&it)) {
+                    return Err(Construct::EnsuresWithBorrow);
+                }
             }
             expected.extend(params().filter(is_mut_ref).map(shared));
             expected.push(of.return_ty());

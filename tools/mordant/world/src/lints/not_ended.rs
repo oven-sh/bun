@@ -75,6 +75,13 @@ enum Owed {
     AnyParam,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Open,
+    Yes,
+    No,
+}
+
 struct Walk<'a> {
     world: &'a World,
     listed: FastSet<Def>,
@@ -86,7 +93,7 @@ struct Walk<'a> {
     keepers: FastSet<Def>,
     empty: FastSet<Def>,
     holds: RefCell<FastMap<(Ty, Owed), bool>>,
-    lets_go: RefCell<FastMap<(Def, Sym), bool>>,
+    lets_go: RefCell<FastMap<(Def, Sym), Answer>>,
 }
 
 /// The locals that owe, each with a bit for every part that has moved out.
@@ -175,15 +182,20 @@ impl Walk<'_> {
 
     fn lets_param_go(&self, def: Def, param: Sym) -> bool {
         if let Some(known) = self.lets_go.borrow().get(&(def, param)) {
-            return *known;
+            return *known == Answer::Yes;
         }
-        self.lets_go.borrow_mut().insert((def, param), false);
+        self.lets_go.borrow_mut().insert((def, param), Answer::Open);
         let closures = self.closures.get(&def).into_iter().flatten();
         let does = [&def].into_iter().chain(closures).any(|&it| {
             let body = self.world.func(it).zip(self.world.body(it));
             body.is_none_or(|(func, body)| !self.walk(func, &body, Owed::Param(param)).is_empty())
         });
-        self.lets_go.borrow_mut().insert((def, param), does);
+        let mut known = self.lets_go.borrow_mut();
+        if does {
+            // A `No` may rest on this function, which counted as one while it was open.
+            known.retain(|_, it| *it != Answer::No);
+        }
+        known.insert((def, param), if does { Answer::Yes } else { Answer::No });
         does
     }
 

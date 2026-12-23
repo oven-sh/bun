@@ -106,6 +106,7 @@ pub(crate) fn keyword_of_marker(tcx: TyCtxt<'_>, marker: DefId) -> Option<Keywor
         "decreases" => Keyword::Decreases,
         "ghost" => Keyword::By,
         "trusted" => Keyword::Trusted,
+        "leaf" => Keyword::Leaf,
         _ => return None,
     };
     is_ghost(tcx, marker.krate).then_some(keyword)

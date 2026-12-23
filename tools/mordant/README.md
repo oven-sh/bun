@@ -164,9 +164,10 @@ The prover is new, and nothing proves the prover. [`ui_proof/`](ui_proof) has pr
 | `invariant(p)`     | struct, enum, loop | `p` is true of every value, or before every iteration. Code that builds the value or writes a field must prove it. |
 | `decreases(e, ..)` | function, loop     | Proves termination. `e` is never negative and drops before the loop repeats or the function recurses. Several values are ordered lexicographically. |
 | `by(..)`           | statement          | Hints for the solver: `assert!`, lemma calls and `let`, separated by `;`. Each `assert!` and each lemma's `requires` is proved. |
-| `trusted("why")`   | function           | The body isn't checked, and the other attributes are assumed. Without others it promises nothing, so a proved function can't call it. |
+| `trusted("why")`   | function           | The body isn't checked, and the other attributes are assumed. Without `requires` or `ensures`, a proved function can't call it. |
+| `leaf`             | function           | It writes only through its `&mut` parameters and keeps no pointer to them. It writes no cell and runs no callback. |
 
-An attribute is false if it panics, overflows, indexes out of bounds, divides a negative `Int` or divides by one that isn't positive. Names in the attributes of a function resolve outside its body. Other attribute macros go above them.
+An attribute is false if it panics, overflows, indexes out of bounds, divides a negative `Int` or divides by one that isn't positive. Names in the attributes of a function resolve outside its body. An attribute can't shadow a variable. Other attribute macros go above them.
 
 `trusted_without_proof` counts `trusted` functions in the baseline, except in proof modules, under `#[allow]` or under a `cfg` that the lint run doesn't enable.
 
@@ -220,13 +221,15 @@ mod proof {
 | `Seq`, `slice.view()`                    | An unbounded sequence. |
 | `forall(from, to, test)`, `exists`       | Range over `from..to`. |
 | `implies!(a, b)`, `a.same(&b)`           | Implication and structural equality. |
-| `iterations()`                           | The finished iterations of the nearest `for` loop that has an attribute. |
+| `iterations()`                           | The finished iterations of the innermost loop, which is a `for` with an `invariant` or `decreases`. |
 
 A loop without attributes is unrolled if the function isn't proved otherwise. That needs a condition at the start of the loop that is constant in each iteration, at most 63 iterations, and at most 512 tests of such conditions in the function.
 
 ### State that a callback can change
 
 Attributes read a `Cell` with `get()`. After a call, the prover forgets the cells that the callee may write, and all cells if the callee is trusted, foreign or called through a pointer. So a check made before a callback doesn't count after it.
+
+`unsafe` code can make a reference into a cell, or keep a raw pointer. So the prover also forgets what is behind each reference, `Vec` and `Box`. Mark a `trusted` function `leaf` if it can't call back.
 
 A `trusted` specification function does the same for an object that lives in C. Its type has to be zero-sized, have an `UnsafeCell` field and be neither `Send` nor `Sync`.
 
@@ -246,7 +249,7 @@ Use it for state that only foreign, `trusted` or other unanalyzed calls change, 
 
 ### Across crates
 
-A crate that sets `publish = false` can have a `requires` on a `pub` function, and `pub` fields or variants on a type with an invariant. Proving such a crate checks the whole workspace, including members that don't register the tool. Members can use each other's attributes, specification functions and lemmas.
+A crate that sets `publish = false` can have a `requires` on a `pub` function, and `pub` fields or variants on a type with an invariant. Proving such a crate checks the whole workspace, including members that don't register the tool. Its dependents have to be members that can't be published. Members can use each other's attributes, specification functions and lemmas.
 
 ### Proved
 
@@ -255,13 +258,13 @@ A crate that sets `publish = false` can have a `requires` on a `pub` function, a
 | A function with attributes that isn't `trusted` | Called as its `requires` allows, it terminates, doesn't panic, doesn't overflow and satisfies its `ensures`. |
 | A function without attributes                   | It meets the `requires` and invariants that it touches. It may panic. |
 | A specification function                        | It terminates. Where it would panic, its result is unknown. One that isn't recursive is only checked where it is used. |
-| A `requires`, or a `trusted` `ensures`          | One example satisfies it. The search doesn't know how the private fields of a std type without a model relate, such as the length of a `BTreeSet`. |
+| A `requires`, or a `trusted` `ensures`          | One example satisfies it. |
 
 A goal that z3 can't decide within its limits is an error, and so is a function that takes too many steps or more than 10 minutes, or a crate that takes more than 10 GiB. The result of float arithmetic is unknown. A goal without unknowns, such as a `forall` over the rows of a constant table, is evaluated without z3, and each run counts those.
 
 Three checks are only searches within a small limit: for a function that never returns, for a `trusted` call that no result satisfies, and for an example that contradicts a definition or a `trusted` specification function.
 
-A function without attributes may use an unsupported construct if its only obligations are the `requires` of its callees. The construct then gives an arbitrary value, and the prover forgets all cells and each local that is borrowed mutably or holds data behind a pointer.
+A function without attributes may use an unsupported construct if its only obligations are the `requires` of its callees. The construct then gives an arbitrary value, and the prover forgets all cells and each local that is borrowed mutably or holds data behind a pointer. Such a function can't pass a proved function both a `&mut` and a reference that may overlap it.
 
 ### Assumed
 
@@ -271,25 +274,25 @@ Each run lists its main assumptions.
 | ----------------------------------------------------------- | ---------- |
 | rustc, z3 and this tool                                     | They are correct, including the [models](model/src/lib.rs) that replace parts of std. |
 | `trusted` functions                                         | They satisfy their attributes, terminate, don't panic and meet the `requires` and invariants of what they use. A false one can make anything provable in its callers. |
-| `trusted` functions and other code that isn't analyzed      | They write only to cells and through the `&mut` passed to them. |
-| Cells                                                       | One thread writes them, and neither `unsafe` code nor an allocator does. A reference parameter doesn't lead into an `UnsafeCell` that is written during the call. |
+| Cells                                                       | One thread writes them, and neither `unsafe` code nor an allocator does. |
+| std, called from a function without attributes             | Its safe functions have no undefined behavior. |
 | A function without attributes, with an unsupported construct | It has no undefined behavior, and each allocation has one owner. |
 | A `pub` function with `requires`                            | Only the libraries and binaries of the workspace call it, and they ship with the features and `cfg` values of the run. |
 | Build scripts, proc macros and crates outside the workspace | They behave as in a normal build. |
-| The build                                                   | std is built from source with `panic = "abort"`, and statics aren't patched after linking. If overflow checks are on, no code reads a value after one fails. |
+| The build                                                   | After linking, only statics with `link_section`, `used` or an exported name are patched. |
 | Memory                                                      | The process aborts when memory or stack runs out. A `Vec` that would grow beyond `isize::MAX` bytes counts as that, also if the optimizer removes the allocation. |
 
 `unsafe` code, assembly and C follow the aliasing rules, respect the attributes and preserve type invariants. They don't:
 
-- write through a raw pointer to memory that a live `&` leads to, such as the buffer of a `&Vec`, during a call or a callback
-- write through another pointer while a `&mut` is in use
-- keep a `&mut` argument after a call, as an integer, in a container built from raw parts or under a forged lifetime
+- pass a `&mut` or an owned buffer that overlaps another live reference
+- build a `Vec` or `Box` over memory that has another owner
+- free memory that a live reference leads to
 - read a value that was leaked while its invariant was broken
 - place a cell over other data, or cast a struct with cells to another one
 
 ### Not checked
 
-A run covers what `cargo check --release` sees for one `--target`, with Mordant's nightly, `RUSTFLAGS` and the union of the features that the workspace enables. `bun run rust:prove` uses the rustflags and the generated sources of Bun's release build.
+A run covers what `cargo check --release` sees for one `--target`, with Mordant's nightly, `RUSTFLAGS` and the union of the features that the workspace enables. Pass `--target` and `-Zbuild-std` if the build that ships does, because both change what is compiled. `bun run rust:prove` uses the flags and the generated sources of Bun's release build.
 
 | What                                                                     | The run says |
 | ------------------------------------------------------------------------ | ------------ |
@@ -310,10 +313,13 @@ Results are cached under `target/mordant/proof`. Don't restore them from a cache
 Each of these is an error that names the construct. The common ones:
 
 - Attributes on generic functions (other than a bare `trusted`), `async` functions and code that only some targets compile.
-- In a function with attributes: `unsafe`, raw pointers, `RefCell`, `dyn`, function pointers, foreign calls, `format!` and returning a `&mut`.
+- In a function with attributes: `unsafe`, raw pointers, `RefCell`, `dyn`, function pointers, foreign calls, `format!`, returning a `&mut`, and a `&` that comes from a `trusted` function or a `Cell`.
 - `requires` on a function that C or a trait can call, or that is used as a value.
-- A closure that has to prove something, goes to code that isn't analyzed, or may panic in `any`, `all` or `position`.
+- A `requires`, a type invariant or a `trusted` `ensures` that depends on the private fields of a type from a crate without attributes, such as the length of a `BTreeSet`.
+- A closure that has to prove something.
+- In a function with attributes: a closure that goes to code that isn't analyzed, or may panic in `any`, `all` or `position`.
 - Invariants on generic types, inside recursive types and on types that contain a cell, a `&mut`, a pointer or a `dyn`.
+- Reflection on a type with an invariant, and an `unsafe impl` for a type that holds one, unless the impl has a `trusted` method.
 - Attributes that call the crate's ordinary code, other than derived impls.
 - Parts of std that reach `unsafe` and have no model. The common methods of slices, arrays, `Vec`, `Box`, `Cell` and integers have one.
 - In any crate that a run checks, a language feature that [`cfg.rs`](src/proof/cfg.rs) doesn't list.

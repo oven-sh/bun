@@ -374,4 +374,18 @@ pub fn good_other_parameter() {
 pub fn bad_this_parameter() {
     Sink(Receipt::new()).finish(Receipt::new())
 }
+fn ping<T>(x: T, again: bool) {
+    if again {
+        pong(x)
+    }
+}
+fn pong<T>(x: T) {
+    ping(x, false)
+}
+pub fn bad_ping() {
+    ping(Receipt::new(), true)
+}
+pub fn bad_pong() {
+    pong(Receipt::new())
+}
 fn main() {}

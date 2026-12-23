@@ -100,12 +100,12 @@ function z3Env(): Record<string, string> {
 }
 
 /** A proof is about the build that ships. Its flags do not depend on where the tools and sysroots are. */
-function releaseRustflags(platform: (typeof PLATFORMS)[number]): string {
+function releaseBuild(platform: (typeof PLATFORMS)[number]) {
   const tools = "cc cxx hostCc hostCxx ar ld ld64Lld strip llvmStrip dsymutil clangResourceDir".split(" ");
   const toolchain = Object.fromEntries(tools.map(tool => [tool, tool])) as unknown as Toolchain;
   const sysroots = { linuxSysroot: "/none", winsysroot: "/none" };
   const cfg = resolveConfig({ ...platform, ...sysroots, buildType: "Release", ci: true }, toolchain);
-  return cargoBuildInvocation(cfg).rustflags.join("\x1f");
+  return cargoBuildInvocation(cfg);
 }
 
 const args = process.argv.slice(2);
@@ -170,8 +170,10 @@ if (isProve) {
   const env = { ...z3Env(), BUN_CODEGEN_DIR: join(repo, "build/prove/codegen") };
   const statuses = PLATFORMS.map((platform, i) => {
     if (named.length > 0 && !named.includes(TARGETS[i])) return 0;
-    const words = ["mordant", "prove", "--target", TARGETS[i], ...given];
-    return run(join(bin, "cargo-mordant"), words, { ...env, CARGO_ENCODED_RUSTFLAGS: releaseRustflags(platform) });
+    const { args, rustflags } = releaseBuild(platform);
+    const std = args.filter(arg => arg.startsWith("-Zbuild-std"));
+    const words = ["mordant", "prove", "--target", TARGETS[i], ...std, ...given];
+    return run(join(bin, "cargo-mordant"), words, { ...env, CARGO_ENCODED_RUSTFLAGS: rustflags.join("\x1f") });
   });
   process.exit(Math.max(...statuses));
 }

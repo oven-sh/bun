@@ -35,7 +35,7 @@ impl Run<'_> {
         match outside {
             Outside::IsNone => {}
             Outside::Panics => _ = self.pass(state, test, failure)?,
-            Outside::IsUndefined => _ = self.require(state, test, failure, None),
+            Outside::IsUndefined => self.require_for_unsafe(state, test, failure),
         }
         Ok(())
     }
@@ -134,7 +134,11 @@ impl Run<'_> {
         let length = self.terms.length(all);
         let (from, to) = self.bounds(state, self.term(&args[1 - list])?, by, length)?;
         let mut inside = self.inside(from, to, length);
-        if let (None, Some(to)) = (item, to) {
+        let outside = Self::outside_of(&function.item);
+        // Cutting a character isn't undefined behavior, so it can't be assumed away.
+        if let (None, Some(to)) = (item, to)
+            && !(outside == Outside::IsUndefined && self.trusts_std())
+        {
             let (starts, ends) = (self.is_boundary(all, from), self.is_boundary(all, to));
             inside = self.terms.all(&[inside, starts, ends]);
         }
@@ -147,7 +151,6 @@ impl Run<'_> {
             let value = self.terms.at(all, from);
             self.assume_item(&within, item, value);
         }
-        let outside = Self::outside_of(&function.item);
         self.allowed(state, inside, outside, Failure::IndexOutOfBounds)?;
         self.answer(function.locals[0].0, inside, outside, found)
     }

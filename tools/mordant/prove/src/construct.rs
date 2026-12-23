@@ -55,6 +55,10 @@ pub enum Construct {
     ThreadLocal,
     #[error("the fields of a standard library type that the prover replaces with a model")]
     FieldsOfModel,
+    #[error(
+        "the private fields of `{0}` in a `requires`, a type invariant or a `trusted` `ensures`"
+    )]
+    HiddenFields(String),
     #[error("this use of `MaybeUninit`")]
     UseOfMaybeUninit,
     #[error("reading a `MaybeUninit`")]
@@ -67,6 +71,8 @@ pub enum Construct {
         "`{0}`, because it contains a `&mut`, a type that refers to itself through `&`, or an array that is too large"
     )]
     TypeWithoutSort(String),
+    #[error("`{0}`, because it has too many fields, with those of the types in it")]
+    TypeWithTooManyFields(String),
     #[error("dropping `{0}`")]
     DropOf(String),
     #[error("dropping a `dyn` value")]
@@ -133,7 +139,7 @@ pub enum Construct {
     WriteThroughSharedOrLost,
     #[error("a `&mut` through a reference that is shared or that the prover lost track of")]
     BorrowThroughSharedOrLost,
-    #[error("a `&mut` or `Box` of a type that isn't `Unpin`")]
+    #[error("a `&mut`, `Box` or `Vec` of a type that isn't `Unpin`")]
     BorrowOfPinned,
     #[error("returning a value that contains a `&mut`")]
     ReturnedBorrow,
@@ -144,7 +150,11 @@ pub enum Construct {
     #[error("a reference that outlives the local it points to")]
     DanglingReference,
     #[error("a call that may make a reference from a pointer or an `UnsafeCell`")]
-    ReferenceFromPointer,
+    MadeReference,
+    #[error("a reference that is read from a `Cell`")]
+    ReferenceInCell,
+    #[error("passing a `&mut` and a reference that may overlap it")]
+    OverlappingArguments,
     #[error("this `Box`")]
     Box,
     #[error("a `Box` that contains a `&mut`")]
@@ -339,6 +349,8 @@ pub enum Construct {
         "`prove` doesn't support `ensures` on functions with a `&mut` in the result or inside a parameter yet"
     )]
     EnsuresWithBorrow,
+    #[error("the types that this attribute reads are too large for `prove`")]
+    AttributeOnLargeTypes,
 
     // Limits
     #[error("a loop that changes too many fields")]

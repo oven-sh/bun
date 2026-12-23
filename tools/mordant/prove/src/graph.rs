@@ -1,6 +1,7 @@
 //! The dependency graph of functions, and the control flow of each body.
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -23,6 +24,8 @@ pub struct Shape {
     pub live: Vec<Vec<bool>>,
     /// The locals that are borrowed mutably or whose address is taken.
     pub borrowed: Vec<bool>,
+    /// The locals that are borrowed at all.
+    pub viewed: Vec<bool>,
     /// No loop and no call that returns is reachable from the block, and few paths leave it.
     pub tail: Vec<bool>,
 }
@@ -71,9 +74,14 @@ impl Graph {
             .map(|it| sizes[cycles[it]] > 1 || edges[it].contains(&it))
             .collect();
         Graph {
-            write_sets: crate::cells::WriteSets::of(program, |it| {
-                has_trusted(&keywords[it]) || !keywords[it].is_empty() && !program.fns[it].is_local
-            }),
+            write_sets: crate::cells::WriteSets::of(
+                program,
+                |it| {
+                    has_trusted(&keywords[it])
+                        || !keywords[it].is_empty() && !program.fns[it].is_local
+                },
+                |it| keywords[it].contains(&Keyword::Leaf) || program.fns[it].is_recorded_leaf,
+            ),
             edges,
             cycles,
             recursive,
@@ -108,6 +116,12 @@ impl Graph {
     /// Its body is not verified.
     pub fn is_trusted(&self, function: FnId) -> bool {
         has_trusted(&self.keywords[function])
+    }
+
+    /// It has a contract, and writes only through its `&mut` parameters.
+    pub fn is_leaf(&self, function: FnId) -> bool {
+        self.roles[function] == Role::Contracted
+            && *self.write_sets.writes(function) == Default::default()
     }
 
     /// `None` if it has no body or irreducible control flow.
@@ -295,6 +309,7 @@ impl<'a> TypeRefs<'a> {
         let function = &self.program.fns[id];
         let mut found = self.in_locals(id, role, usize::MAX);
         found.extend(function.clauses.iter().map(|it| it.closure));
+        let mut shared = HashSet::new();
         for block in function.blocks.iter().flatten() {
             for statement in &block.statements {
                 if let Statement::Clause(clause, _) = statement {
@@ -311,7 +326,7 @@ impl<'a> TypeRefs<'a> {
             for operand in operands(block) {
                 if let Operand::Const(value, ty) = operand {
                     self.add(*ty, function.in_normal_build, &mut found);
-                    items(value, &mut found);
+                    items(value, &mut shared, &mut found);
                 }
             }
         }
@@ -321,12 +336,12 @@ impl<'a> TypeRefs<'a> {
     }
 }
 
-fn items(value: &Const, to: &mut Vec<FnId>) {
+fn items(value: &Const, seen: &mut HashSet<*const Const>, to: &mut Vec<FnId>) {
     match value {
         Const::Fn(it) => to.push(*it),
-        Const::Aggregate { parts, .. } => parts.iter().for_each(|it| items(it, to)),
-        Const::Ref(it) => items(it, to),
-        Const::Shared(it) => items(it, to),
+        Const::Aggregate { parts, .. } => parts.iter().for_each(|it| items(it, seen, to)),
+        Const::Ref(it) => items(it, seen, to),
+        Const::Shared(it) if seen.insert(Arc::as_ptr(it)) => items(it, seen, to),
         _ => {}
     }
 }
@@ -467,12 +482,13 @@ fn shape(program: &Program, function: &Function) -> Option<Shape> {
             && !loops.values().any(|it| it[block])
             && next[block].iter().all(|&to| tail[to]);
     }
-    let (live, borrowed) = live(program, function, blocks, &ranked, &next);
+    let (live, [borrowed, viewed]) = live(program, function, blocks, &ranked, &next);
     Some(Shape {
         order,
         loops,
         live,
         borrowed,
+        viewed,
         tail,
     })
 }
@@ -575,8 +591,9 @@ fn live(
     blocks: &[Block],
     ranked: &[BlockId],
     next: &[Vec<BlockId>],
-) -> (Vec<Vec<bool>>, Vec<bool>) {
+) -> (Vec<Vec<bool>>, [Vec<bool>; 2]) {
     let mut borrowed = vec![false; function.locals.len()];
+    let mut viewed = borrowed.clone();
     let is_reference = |ty: TyId| matches!(program.types[ty].kind, Kind::Ref { .. });
     let is_in_local = |it: &Place| {
         !matches!(it.projections.first(), Some(Projection::Deref))
@@ -596,6 +613,9 @@ fn live(
             ) = statement
             {
                 borrowed[place.local] |= is_in_local(place);
+            }
+            if let Statement::Assign(_, Rvalue::Ref { place, .. }, _) = statement {
+                viewed[place.local] |= is_in_local(place);
             }
             if let Statement::Opaque(it) = statement {
                 it.changed.iter().for_each(|it| borrowed[it.local] = true);
@@ -653,5 +673,5 @@ fn live(
             }
         }
     }
-    (live, borrowed)
+    (live, [borrowed, viewed])
 }

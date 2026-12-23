@@ -49,7 +49,7 @@ impl Udp {
 //~ trusted: `Socket::join`
 //~ trusted: `Udp::socket`
 //~ assumed: cells are written by one thread, and not by unsafe code or an allocator, and unsafe code doesn't cast a struct with cells to another one
-//~ assumed: code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it
-//~ assumed: the attributes of proved_foreign_state::Socket::join, and that it writes only to cells and through the `&mut` passed to it
-//~ assumed: the attributes of proved_foreign_state::Udp::socket, and that it writes only to cells and through the `&mut` passed to it
+//~ assumed: code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner
+//~ assumed: the attributes of proved_foreign_state::Socket::join
+//~ assumed: the attributes of proved_foreign_state::Udp::socket
 //~ assumed: the result of proved_foreign_state::proof::is_open only changes during calls from this thread to foreign or trusted code other than the allocator

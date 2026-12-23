@@ -1015,6 +1015,7 @@ unsafe extern "C" {
 /// `WTF::parseDouble` rejects `inf`/`nan` (JS-number semantics); those are
 /// special-cased here.
 #[mordant::trusted("calls C++")]
+#[mordant::leaf]
 #[mordant::ensures(result.same(&proof::double(s.view())))]
 pub fn parse_f64(s: &[u8]) -> Option<f64> {
     if s.is_empty() {

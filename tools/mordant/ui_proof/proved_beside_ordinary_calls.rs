@@ -25,4 +25,4 @@ pub fn lends_two(map: &mut HashMap<u8, u8>) -> u8 {
     next(3)
 }
 //~ note: `proved_beside_ordinary_calls`: proved 2 function(s), and checked 1 caller(s)
-//~ assumed: code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it
+//~ assumed: code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner

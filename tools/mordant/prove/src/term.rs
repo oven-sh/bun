@@ -702,6 +702,14 @@ impl Terms {
         self.raw(Op::Build(case), parts, sort)
     }
 
+    /// Whether each branch builds the value from parts.
+    pub fn is_built(&self, term: Term) -> bool {
+        match self.op(term) {
+            Op::Ite => self.is_built(self.arg(term, 1)) && self.is_built(self.arg(term, 2)),
+            op => matches!(op, Op::Build(_)),
+        }
+    }
+
     /// A field is read only where its variant is known, so a branch that builds another variant is
     /// dropped.
     pub fn part(&mut self, whole: Term, case: u32, at: u32) -> Term {

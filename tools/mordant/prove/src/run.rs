@@ -7,7 +7,7 @@ use crate::graph::{Graph, Role, Shape, types_along};
 use crate::ir::*;
 use crate::obligations::{Fact, Goal, GoalKind, Termination};
 use crate::refusal::Failure;
-use crate::sorts::{GHOST, Question, View, big};
+use crate::sorts::{GHOST, Length, Question, View, big};
 use crate::term::{FALSE, Sort, TRUE, Term, Terms};
 use crate::value::{Selector, State, Val, may_be_unset};
 use std::cell::RefCell;
@@ -92,15 +92,28 @@ pub struct Run<'a> {
     pub model_conditions: ModelConditions,
     pub measure: Vec<Term>,
     pub is_measuring: bool,
+    /// Set while evaluating the clauses that an example has to satisfy.
+    pub needs_example: bool,
     /// The types in the signatures of functions with attributes. Set for a root without attributes.
     pub contract_types: Option<HashSet<TyId>>,
     /// The current call has an untracked `&mut` argument.
     pub passes_address: bool,
     /// The slots that a reference may lead to.
     pub borrowed: HashSet<usize>,
+    /// The slots that are ever borrowed at all.
+    pub viewed: HashSet<usize>,
+    /// How many of the first slots are behind `&mut` parameters of the checked function.
+    pub lent: usize,
+    /// The slots that were lent to code that isn't analyzed.
+    pub kept: HashSet<usize>,
+    /// The unknowns that replace what was behind a reference, with the cause.
+    pub stale: HashMap<Term, By>,
+    /// The values at entry of those that `ensures` reads.
+    pub at_entry: HashMap<Term, Term>,
     /// The callees whose obligations are in `also_verify`.
     pub queued: HashSet<FnId>,
     pub answers: RefCell<HashMap<(Question, TyId), bool>>,
+    pub field_counts: RefCell<HashMap<TyId, u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -261,6 +274,24 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    /// The condition of an unsafe operation. A function without attributes doesn't have to prove
+    /// that the safe functions of std are correct.
+    pub fn require_for_unsafe(&mut self, state: &mut State, claim: Term, failure: Failure) {
+        if !self.trusts_std() {
+            self.require(state, claim, failure, None);
+        } else if claim != TRUE && !state.holds(claim) {
+            self.assumptions
+                .push("the safe functions of std have no undefined behavior".to_string());
+            state.enter(&mut self.terms, claim);
+        }
+    }
+
+    pub fn trusts_std(&self) -> bool {
+        let called = self.stack.iter().map(|&it| &self.program.fns[it]);
+        let entered = called.rev().take_while(|it| it.is_std).last();
+        self.may_panic() && entered.is_some_and(|it| !it.is_unsafe)
+    }
+
     /// Whether a panic is allowed here, as in a function without attributes.
     pub fn may_panic(&self) -> bool {
         !self.is_strict && self.pure.is_none()
@@ -271,11 +302,16 @@ impl<'a> Run<'a> {
         if !self.may_panic() {
             return Ok(self.require(state, test, failure, None));
         }
+        self.panic_unless(state, test)?;
+        Ok(state.enter(&mut self.terms, test))
+    }
+
+    fn panic_unless(&mut self, state: &State, test: Term) -> Outcome<()> {
         let (mut failed, fails) = (state.clone(), self.terms.not(test));
         if failed.enter(&mut self.terms, fails) {
             self.require_all_invariants(&mut failed)?;
         }
-        Ok(state.enter(&mut self.terms, test))
+        Ok(())
     }
 
     /// Requires the invariants of all values in the state, because an exit handler or unanalyzed
@@ -299,6 +335,10 @@ impl<'a> Run<'a> {
             (Val::Uninit | Val::Borrow(_) | Val::Either(..), _) => {}
             // It only has shared references to values with an invariant.
             _ if self.contract_types.is_some() => {}
+            (Val::Untracked, _) if self.has_invariants(ty) => {
+                let failure = Failure::TypeInvariant(self.program.types[ty].name.clone());
+                self.require(state, FALSE, failure, None);
+            }
             (&Val::Term(it), _) if self.has_invariants(ty) && may_be_unset(&self.terms, it) => {
                 spend(1_000);
                 if let &[test, then, otherwise] = &self.terms.node(it).args[..] {
@@ -357,7 +397,7 @@ impl<'a> Run<'a> {
     }
 
     pub fn store(&mut self, state: &mut State, borrow: &Val, new: Val) -> Outcome<()> {
-        self.before_write(state, borrow);
+        self.before_write(state, borrow)?;
         let done = state.store(&mut self.terms, borrow, new);
         self.read(done, Construct::WriteThroughLost)
     }
@@ -437,6 +477,14 @@ impl<'a> Run<'a> {
                     if !matches!(self.view(ty), View::Fields(_) | View::Enum(_)) {
                         return self
                             .unsupported(Construct::FieldOf(self.program.types[ty].name.clone()));
+                    }
+                    if self.needs_example
+                        && self.hides_fields(ty)
+                        && let Val::Term(whole) = self.get(state, &location)?
+                        && !self.terms.is_built(whole)
+                    {
+                        let name = self.program.types[ty].name.clone();
+                        return self.unsupported(Construct::HiddenFields(name));
                     }
                     ty = inner;
                     Selector::Part(std::mem::take(&mut case), at as u32)
@@ -595,10 +643,7 @@ impl<'a> Run<'a> {
             }
             (Const::Zst, _) | (Const::Fn(_), Kind::FnDef(_)) => self.zero_sized(ty),
             (Const::Ref(inner), &Kind::Ref { mutable: false, to }) => self.constant(inner, to),
-            (
-                Const::Bytes(bytes),
-                Kind::Ref { mutable: false, .. } | Kind::Array(..) | Kind::Slice(_) | Kind::Str,
-            ) => {
+            (Const::Bytes(bytes), Kind::Array(..) | Kind::Slice(_) | Kind::Str) => {
                 let items = bytes.iter().map(|&it| self.terms.int(it.into())).collect();
                 let sort = self.sort(ty)?;
                 Ok(Val::Term(self.terms.items(sort, items)))
@@ -713,7 +758,7 @@ impl<'a> Run<'a> {
                     }
                     Overflow::Undefined => {
                         let fits = self.terms.not(outside);
-                        self.require(state, fits, Failure::UncheckedOverflow, None);
+                        self.require_for_unsafe(state, fits, Failure::UncheckedOverflow);
                         state.decided(&mut self.terms, value)
                     }
                 }
@@ -722,11 +767,11 @@ impl<'a> Run<'a> {
                 let width = self.width(ty)?;
                 let is_zero = self.terms.eq(other, zero);
                 let not_zero = self.terms.not(is_zero);
-                self.require(state, not_zero, Failure::DivisionByZero, None);
+                self.require_for_unsafe(state, not_zero, Failure::DivisionByZero);
                 let quotient = self.division(Binary::Div, width.1, one, other);
                 if width.1 {
                     let fits = self.fits(width, quotient);
-                    self.require(state, fits, Failure::DivisionOverflow, None);
+                    self.require_for_unsafe(state, fits, Failure::DivisionOverflow);
                 }
                 self.division(step, width.1, one, other)
             }
@@ -736,7 +781,7 @@ impl<'a> Run<'a> {
                     let fits = self
                         .terms
                         .within(Big::ZERO, other, i128::from(width.0 - 1).into());
-                    self.require(state, fits, Failure::UncheckedShiftOverflow, None);
+                    self.require_for_unsafe(state, fits, Failure::UncheckedShiftOverflow);
                 }
                 self.shift(matches!(step, Binary::Shl { .. }), width, one, other)
             }
@@ -1094,7 +1139,7 @@ impl<'a> Run<'a> {
                 _ if self.allows_unsupported() => {
                     self.statement_or_forget(state, frame, statement)?
                 }
-                Statement::Assume(_) if self.may_be_undefined() => {}
+                Statement::Assume(_) if self.may_be_undefined() && !self.trusts_std() => {}
                 Statement::Opaque(it) => {
                     self.here(frame, it.at);
                     return self.unsupported(it.what.clone());
@@ -1106,7 +1151,7 @@ impl<'a> Run<'a> {
                 }
                 Statement::Assume(test) => {
                     let test = self.operand_term(state, frame, test)?;
-                    self.require(state, test, Failure::Assumption, None);
+                    self.require_for_unsafe(state, test, Failure::Assumption);
                 }
                 Statement::Clause(clause, closure) => {
                     let value = self.operand(state, frame, closure)?;
@@ -1191,7 +1236,7 @@ impl<'a> Run<'a> {
                 Ok(vec![])
             }
             Terminator::Unreachable => {
-                self.require(&mut state, FALSE, Failure::Unreachable, None);
+                self.require_for_unsafe(&mut state, FALSE, Failure::Unreachable);
                 Ok(vec![])
             }
             Terminator::Abort => self.unsupported(Construct::Abort),
@@ -1221,10 +1266,13 @@ impl<'a> Run<'a> {
                 self.here(frame, *at);
                 let test = self.argument(&mut state, frame, test)?;
                 let test = self.terms.eq(self.term(&test)?, self.terms.bool(*expected));
-                // Release builds have no overflow check, so a function without attributes continues
-                // with the wrapped value.
                 let goes_on = match check {
-                    Check::Overflow if self.may_panic() => true,
+                    // It depends on the profile whether this panics or continues with the wrapped
+                    // value.
+                    Check::Overflow if self.may_panic() => {
+                        self.panic_unless(&state, test)?;
+                        true
+                    }
                     Check::Overflow => self.require(&mut state, test, Failure::Overflow, None),
                     Check::Quotient => self.pass(&mut state, test, Failure::Overflow)?,
                     Check::Bounds => self.pass(&mut state, test, Failure::IndexOutOfBounds)?,
@@ -1252,7 +1300,7 @@ impl<'a> Run<'a> {
                     && function.is_std
                     && function.path == "core::hint::unreachable_unchecked"
                 {
-                    self.require(&mut state, FALSE, Failure::Unreachable, None);
+                    self.require_for_unsafe(&mut state, FALSE, Failure::Unreachable);
                     return Ok(vec![]);
                 }
                 let panics = [
@@ -1372,9 +1420,15 @@ impl<'a> Run<'a> {
             return self.unsupported(Construct::CallOf(function.path.clone()));
         }
         let is_shared = |it: TyId| match (self.view(it), &self.program.types[it].kind) {
-            (View::Borrow(to), _) | (View::Transparent(to), Kind::Adt(_)) => {
-                self.program.types[to].is_pinned && self.has_data(to)
-            }
+            (View::Borrow(to), _)
+            | (
+                View::Transparent(to)
+                | View::List {
+                    item: Some(to),
+                    length: Length::InMemory,
+                },
+                Kind::Adt(_),
+            ) => self.program.types[to].is_pinned && self.has_data(to),
             _ => false,
         };
         let is_shared = |it| self.remembered(Question::Pinned, it, || self.reaches(it, &is_shared));
@@ -1385,6 +1439,8 @@ impl<'a> Run<'a> {
         if self.may_panic() {
             let borrowed = shape.borrowed.iter().enumerate().filter(|it| *it.1);
             self.borrowed.extend(borrowed.map(|it| base + it.0));
+            let viewed = shape.viewed.iter().enumerate().filter(|it| *it.1);
+            self.viewed.extend(viewed.map(|it| base + it.0));
         }
         state
             .slots
@@ -1414,6 +1470,7 @@ impl<'a> Run<'a> {
         returned
             .iter_mut()
             .for_each(|it| it.slots.truncate(frame.base + 1));
+        self.kept.retain(|&it| it < frame.base);
         if !frame.is_root {
             returned = State::merged(&mut self.terms, returned)
                 .into_iter()

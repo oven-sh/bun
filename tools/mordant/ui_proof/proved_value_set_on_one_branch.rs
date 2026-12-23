@@ -15,4 +15,4 @@ pub fn caller(builds: bool, other: fn()) {
     }
 }
 //~ note: `proved_value_set_on_one_branch`: proved 1 function(s), and checked 1 caller(s)
-//~ assumed: code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it
+//~ assumed: code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner

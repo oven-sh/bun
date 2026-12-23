@@ -9,7 +9,7 @@ use rustc_middle::ty::print::{
 };
 use rustc_middle::ty::{
     self, AdtDef, FieldDef, GenericArgs, Instance, Ty, TyCtxt, TypeSuperVisitable,
-    TypeVisitableExt, TypeVisitor,
+    TypeVisitableExt, TypeVisitor, TypingEnv,
 };
 
 use super::super::visit_type;
@@ -140,6 +140,9 @@ impl<'tcx> Lowering<'tcx> {
                 .collect(),
             has_cell: !of.is_freeze(tcx, env()),
             has_drop_impl: adt.has_dtor(tcx),
+            hides_fields: adt.all_fields().any(|it| !it.vis.is_public())
+                && !origin::registers_tool(tcx, def.krate)
+                && !origin::is_model(tcx, def.krate),
             is_std: origin::is_model(tcx, def.krate) || origin::is_plain_std(tcx, def, args),
         })
     }
@@ -217,7 +220,7 @@ pub(crate) fn may_contain_cell_or_mut_ref<'tcx>(tcx: TyCtxt<'tcx>, from: Ty<'tcx
 }
 
 /// A generic type can refer to itself with ever larger arguments.
-pub(super) fn is_too_large(of: Ty<'_>) -> bool {
+pub(crate) fn is_too_large(of: Ty<'_>) -> bool {
     struct Left(usize);
     impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for Left {
         type Result = ControlFlow<()>;
@@ -239,18 +242,27 @@ pub(crate) fn reaches_cell<'tcx>(tcx: TyCtxt<'tcx>, of: Ty<'tcx>) -> bool {
     })
 }
 
-/// Whether the bytes of a value include a value with an invariant.
-pub(crate) fn contains_invariant<'tcx>(tcx: TyCtxt<'tcx>, of: Ty<'tcx>) -> bool {
+/// Whether a value owns or borrows a value with an invariant.
+pub(crate) fn contains_invariant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    of: Ty<'tcx>,
+) -> bool {
     let (mut seen, mut left) = (HashSet::new(), vec![of]);
     while let Some(next) = left.pop() {
         visit_type();
         match *next.kind() {
             _ if !seen.insert(next) => {}
+            _ if is_too_large(next) => return true,
             ty::Adt(adt, _) if origin::invariants(tcx, adt.did()).next().is_some() => return true,
+            // `Box` and `Vec` say what they own with it.
+            ty::Adt(adt, args) if adt.is_phantom_data() => left.extend(args.types()),
             ty::Adt(adt, args) => {
-                left.extend(adt.all_fields().filter_map(|it| field_type(tcx, it, args)))
+                left.extend(adt.all_fields().filter_map(|it| {
+                    (tcx.try_normalize_erasing_regions(env, it.ty(tcx, args))).ok()
+                }))
             }
-            ty::Array(item, _) | ty::Slice(item) => left.push(item),
+            ty::Array(item, _) | ty::Slice(item) | ty::Ref(_, item, _) => left.push(item),
             ty::Tuple(parts) => left.extend(parts),
             _ => {}
         }

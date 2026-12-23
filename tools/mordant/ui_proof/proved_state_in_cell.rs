@@ -27,4 +27,4 @@ pub fn close(client: &Client) {
 }
 //~ note: `proved_state_in_cell`: proved 1 function(s), and checked 1 caller(s)
 //~ assumed: cells are written by one thread, and not by unsafe code or an allocator, and unsafe code doesn't cast a struct with cells to another one
-//~ assumed: code that isn't analyzed preserves type invariants, and writes only to cells and through the `&mut` references passed to it
+//~ assumed: code that isn't analyzed preserves type invariants, has no undefined behavior, and gives each allocation one owner

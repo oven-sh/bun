@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_span::{ErrorGuaranteed, Ident, Span, Symbol};
 
 use super::{MAX_GIBIBYTES, MAX_MINUTES};
@@ -37,10 +37,12 @@ pub(super) enum Rejection<'a> {
     BigEndian,
     #[error("`prove` doesn't model unwinding. Set `panic = \"abort\"` in the profile")]
     Unwinding,
+    #[error("`prove` doesn't support `-Zrandomize-layout`, because layouts differ between builds")]
+    RandomLayout,
     #[error(
-        "`prove` can't run with `--cap-lints` or `--force-warn unused`, because it needs `unused_variables` to reject misspelled constants in patterns"
+        "`prove` builds std itself. Pass `-Zbuild-std` as one argument, not in a configuration"
     )]
-    CappedLints,
+    ConfiguredBuildStd,
 
     #[error(
         "`prove` only checks workspace members that are compiled for the target and register the tool in their root file"
@@ -108,8 +110,8 @@ pub(super) enum Rejection<'a> {
     MarkerCalledDirectly,
     #[error("this pattern matches any value, and `{0}` is unused")]
     UnusedBinding(Ident),
-    #[error("this pattern matches any value, because `{0}` shadows the parameter")]
-    ShadowsParameter(Ident),
+    #[error("this pattern matches any value, because `{0}` shadows another variable")]
+    ShadowsVariable(Ident),
     #[error("this pattern matches any value, because `{0}` isn't a constant or variant in scope")]
     UnknownConstant(Ident),
     #[error("this is the parameter, but the function binds the name again")]
@@ -118,6 +120,14 @@ pub(super) enum Rejection<'a> {
         "this is bound outside `old(..)`, which doesn't affect it. Put `old(..)` around a parameter"
     )]
     BoundOutsideOld,
+    #[error(
+        "`old(..)` is evaluated at the start of the function, where it can't see the items of this block"
+    )]
+    OldBesideItems,
+    #[error("this counts the iterations of an outer loop. Put an `invariant` on the inner `for`")]
+    IterationsOfOuterLoop,
+    #[error("this literal is out of range for `{0}`")]
+    LiteralOutOfRange(Ty<'a>),
     #[error("this value is unused, so nothing is proved about it. Use `assert!`")]
     UnusedValue,
     #[error("this name is ambiguous, because the module defines it too")]
@@ -155,15 +165,21 @@ pub(super) enum Rejection<'a> {
     InvariantWithCell,
     #[error("this `unsafe impl` may let safe code create a value that breaks an invariant")]
     UnsafeImpl,
-    #[error("forced inlining would hide this function from `prove`")]
-    ForcedInline,
+    #[error(
+        "an `unsafe impl` relies on this trait, so this may let safe code create a value that breaks an invariant"
+    )]
+    ImplBehindUnsafeImpl,
     #[error("this kind of macro can let other crates reach private items")]
     MacroExposesPrivateItems,
     #[error("this exposes the fields of a type with an invariant through reflection")]
     Reflection,
+    #[error("a constant exposes the fields of this type through reflection")]
+    Reflected,
 
     #[error("`prove` doesn't support generic functions yet")]
     GenericFunction,
+    #[error("a type in this signature is too large for `prove`")]
+    LargeTypeInSignature,
     #[error("`prove` doesn't support functions that take or return closures yet")]
     ClosureInSignature,
     #[error("`prove` doesn't support functions that return or may store a `&mut` yet")]

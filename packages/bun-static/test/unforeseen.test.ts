@@ -33,6 +33,13 @@ function agrees(name: string, modes: string[][], files: Files) {
       expect(actual).toEqual(expected);
     });
 }
+function staysClosed(name: string, files: Files) {
+  test(`${name} stays closed`, async () => {
+    const { build, expected, actual } = await outcomes(files, []);
+    expect(build.stdout).not.toContain("dynamic objects");
+    expect(actual).toEqual(expected);
+  });
+}
 const [USUAL, OPEN, PARTS] = [[], ["--without", "closed"], ["--without", "inference"]];
 const [SEALED, PREBUILT] = [["--sealed"], ["--sealed", "--without", "linker"]];
 /** What follows this runs at run time. */
@@ -134,6 +141,32 @@ group("calls", () => {
       use({ then(resolve) { resolve(Promise.resolve(1)); } }).then(() => console.log(jobs));
       await new Promise(resolve => setTimeout(resolve));
     }`),
+  );
+  agrees(
+    "a thenable that another gives is asked in the context of the await",
+    [USUAL, OPEN, SEALED],
+    esm(`import { AsyncLocalStorage } from "node:async_hooks"; ${LATE}
+    const storage = new AsyncLocalStorage(), query = { then(resolve) { resolve(storage.getStore()); } };
+    const ask = async () => await { then(resolve) { storage.run("pool", resolve, query); } };
+    console.log(await storage.run("request", ask), await ask());`),
+  );
+  agrees(
+    "the jobs of an engine's promise from a thenable or finally",
+    [USUAL, PARTS],
+    esm(`${LATE}
+    const wait = (0, eval)(late("/* bun:jsc */ async n => { while (n--) await 0; }"));
+    for (const use of [async () => void (await { then(resolve) { resolve(wait(3)); } }), () => Promise.resolve().finally(() => wait(0))]) {
+      let jobs = 0;
+      const count = () => { if (jobs++ < 20) Promise.resolve().then(count); };
+      count(), use().then(() => console.log(jobs));
+      await new Promise(resolve => setTimeout(resolve));
+    }`),
+  );
+  staysClosed(
+    "a minified test for new",
+    cjs(
+      `${LATE} function Box(v) { if (this instanceof Box == !1) return new Box(v); this.v = v; } console.log(Box(1).v);`,
+    ),
   );
   test("the audit follows an iterator in the frame of a coroutine", async () => {
     const program = esm(`${LATE}
@@ -291,10 +324,35 @@ group("scopes", () => {
     for (const text of ["a + own", "a++, own++", "var a = 3; a", "typeof this + a", "f()", "undeclared = a", "1"])
       try { console.log(run({ a: 1, own: 0, f() { return this.a; } }, late(text))); } catch (error) { console.log(error.name); }`),
   );
+  agrees(
+    "a strict eval inside of with, before super or as a member",
+    [USUAL],
+    cjs(`${LATE}
+    with ({ a: 1 }) new (class extends Object { constructor(a) { console.log(eval(late("a + 1"))); super(); } })(5);
+    with ({ eval: () => "member" }) (function () { "use strict"; console.log(eval(late("1"))); })();`),
+  );
   agrees("another file describes a namespace", [USUAL], {
     "main.mjs": `import * as all from "./all.mjs"; import { methods } from "./tools.mjs"; console.log(methods(all));`,
     "all.mjs": `export function f() {} export let n = 1;`,
     "tools.mjs": `export const methods = o => Object.keys(o).filter(key => Object.getOwnPropertyDescriptor(o, key).value?.call);`,
+  });
+  staysClosed("a namespace that is passed to a file that describes other objects", {
+    "main.mjs": `import * as all from "./all.mjs"; import { names, first } from "./tools.mjs"; ${LATE} console.log(names(all), first([1]));`,
+    "all.mjs": `export function f() {}`,
+    "tools.mjs": `export const names = o => Object.keys(o), first = o => Object.getOwnPropertyDescriptor(o, 0).value;`,
+  });
+  agrees("a namespace is described wherever it gets", [USUAL, PARTS, SEALED, PREBUILT], {
+    "main.mjs": `import { routes } from "./index.mjs"; import { methods } from "package"; import { describe, guarded } from "./tools.mjs";
+    const early = methods(routes); ${LATE} routes.count();
+    for (const o of [routes, Object.freeze({ __proto__: null, [Symbol.toStringTag]: "Module", get n() { return 1; } })])
+      console.log(early, methods(o), JSON.stringify(describe(o, "n")), describe(o, "absent"), Object.keys(guarded(o)));
+    console.log(String(describe).includes("Reflect.get"));`,
+    "index.mjs": `export * as routes from "./routes.mjs";`,
+    "routes.mjs": `export const count = () => n++; export let n = 1;`,
+    "tools.mjs": `export const describe = (o, key) => Reflect.getOwnPropertyDescriptor(o, key);
+    export const guarded = o => new Proxy(o, { getOwnPropertyDescriptor: (target, key) => Reflect.getOwnPropertyDescriptor(target, key) });`,
+    "node_modules/package/index.js": `exports.methods = o =>
+      Object.entries(Object.getOwnPropertyDescriptors(o)).filter(([, d]) => typeof d.value === "function").map(([key]) => key);`,
   });
   agrees(
     "eval in the head of a switch",
@@ -446,6 +504,25 @@ group("built-ins", () => {
     const plugin = require("vm").runInThisContext(late("({ install() { Array.prototype.la") + "st = () => 1; } })");
     plugin.install();
     console.log(typeof [].last);`),
+  );
+  agrees(
+    "additions by any function of a script, at any time",
+    [USUAL, PARTS],
+    cjs(`${LATE}
+    const plugin = {}, text = "e => { const P = Ar|ray.proto|type; e.add = (n, done) => { P.la|st = () => n; done?.(); };" +
+      "e.drop = () => delete P.la|st; e.later = done => setTimeout(() => { Str|ing.proto|type.lo|ud = () => 3; done(); }); }";
+    new (require("vm").Script)(late(text).replaceAll("|", "")).runInThisContext()(plugin);
+    const show = () => console.log([].last?.(), "".loud?.());
+    show(), plugin.add(1, show), plugin.add(2), show(), plugin.drop(), show(), plugin.later(show);`),
+  );
+  agrees(
+    "the program's own changes are none of a script",
+    [USUAL, SEALED],
+    cjs(`${LATE}
+    const vm = require("vm"), { now } = Date;
+    const cross = new vm.Script(late("Date.now = Math.other = () => 1")).runInNewContext();
+    (Date.now = () => 5), (Math.own = 1), cross(), (Date.now = now), cross();
+    console.log(Math.own, Math.other);`),
   );
   agrees(
     "delete of an optional chain",

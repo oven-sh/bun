@@ -32,12 +32,16 @@ class Handle {
     this.bytesRead += bytes.length;
     this.reader ? this.reader.onData(bytes) : this.handlers.data(this, bytes);
   }
-  onEnd() {
+  /** What the handler throws is an error of the socket. */
+  tell(handler, value) {
     try {
-      this.handlers.end(this);
+      handler(this, value);
     } catch (error) {
       this.handlers.error(this, error);
     }
+  }
+  onEnd() {
+    this.tell(this.handlers.end);
   }
   onDrain(errno) {
     if (this.isWriting) ((this.isWriting = false), this.handlers.writeComplete(this, errno));
@@ -49,7 +53,7 @@ class Handle {
     this.reader?.onClose();
     if (!isOpen) return (errno || channel) && this.handlers.connectError(this, { errno: errno || ECANCELED });
     this.#cancelWrite();
-    this.handlers.close(this, errno ? require("./errors").systemError(errno, "read") : undefined);
+    this.tell(this.handlers.close, errno ? require("./errors").systemError(errno, "read") : undefined);
   }
   #cancelWrite() {
     const { handlers } = this;

@@ -12,7 +12,7 @@ import { root as ca, key, leaf, middle } from "../../system/peers/network.json";
 
 const NAMES = `0 1 length make get set value ref newListener removeListener secure keylog response
   ERR_STREAM_WRITE_AFTER_END stopWaiting onRecords onLoss onEarlyEnd onEstablished onDestroy finishEvent destroySoon retry
-  takeOver end write uncork`.split(/\s+/);
+  takeOver end write uncork isHttp`.split(/\s+/);
 
 const [host, identity] = ["127.0.0.1", { key, cert: leaf + middle }];
 const portOf = server => new Promise(resolve => server.listen(0, host, () => resolve(server.address().port)));

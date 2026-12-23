@@ -756,9 +756,9 @@ Object.assign(EventEmitter.prototype, {
   emit(type, ...args) {
     const events = this._events;
     if (__mentions.emitterOptions && type === "error") monitorError(this, events, ...args);
-    const found = events?.[type];
+    const found = events === undefined ? undefined : events[type];
     if (typeof found === "function") found.call(this, ...args);
-    else if (found !== undefined) for (let n = 0; n < found.length; n++) found[n].call(this, ...args);
+    else if (found !== undefined) for (let n = 0, count = found.length; n < count; n++) found[n].call(this, ...args);
     else if (type === "error") unhandledEvent(...args);
     return found !== undefined;
   },

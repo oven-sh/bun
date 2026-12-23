@@ -201,9 +201,6 @@ impl<'a> TargetTranspilers<'a> {
     }
 }
 
-bun_core::declare_scope!(Bundle, visible);
-bun_core::declare_scope!(scan_counter, visible);
-
 /// Dedups by module key during a single `on_parse_task_complete` pass.
 pub(crate) type ResolveQueue<'a> = ModuleMap<Box<ParseTask<'a>>>;
 

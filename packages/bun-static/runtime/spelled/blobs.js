@@ -112,6 +112,8 @@ const textOf = bytes =>
       : bytes.toString("utf8", bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0),
   );
 const readBytes = reader(bytes => new Uint8Array(bytes.buffer));
+/** The program may go on to change them. */
+const copyOf = bytes => resized(bytes, bytes.length);
 /** The engine gets what is not a regular file, and words an error. */
 function writeOnThread(write, path, data) {
   const [promise, size] = [newPromise(), data.length];
@@ -191,7 +193,8 @@ if (__mixed) {
         !engineLeads
       ) {
         // Bun writes fewer at once too.
-        if (!inlinesFiles() && data.length >= 2 ** 18) return writeOnThread(write, textOnly(path), dataToWrite(data));
+        if (!inlinesFiles() && data.length >= 2 ** 18)
+          return writeOnThread(write, textOnly(path), typeof data === "string" ? dataToWrite(data) : copyOf(bytesOf(data)));
         const bytes = bytesOf(data);
         const fd = mayBlock(path) ? -1 : $c_sys_file(FileCall.OPEN, textOnly(path), "", OVERWRITING, 0o664);
         try {

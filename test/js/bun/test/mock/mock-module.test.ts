@@ -3899,6 +3899,500 @@ describe.concurrent("an export the factory did not return", () => {
   });
 });
 
+describe.concurrent("require() of an ES module that mock.module() has patched in place", () => {
+  const dep = `export const a = "real-a"; export const b = "real-b"; export function c() { return "real-c"; }`;
+  const files = {
+    "dep.ts": dep,
+    "lazy.ts": `import { a } from "./dep"; export const eager = () => a; export const lazy = () => require("./dep");`,
+    "lazy.cjs": `exports.lazy = () => require("./dep");`,
+  };
+
+  test.each(isolationFlags)("returns its namespace object, with the exports the factory left out %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "1.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+
+          mock.module("./dep", () => ({ a: "mocked-a" }));
+          const required = require("./dep");
+
+          test("like import()", async () => {
+            expect(required).toBe(dep);
+            expect(await import("./dep")).toBe(dep);
+            expect([required.a, required.b, required.c()]).toEqual(["mocked-a", "real-b", "real-c"]);
+          });
+
+          test("the next mock.module() updates what it returned", () => {
+            mock.module("./dep", () => ({ a: "mocked-again" }));
+            expect([required.a, required.b]).toEqual(["mocked-again", "real-b"]);
+          });
+        `,
+        "1-again.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          test("as for import, an export that the next mock.module() leaves out keeps what the last one gave it", () => {
+            mock.module("./dep", () => ({ a: "mocked-a", b: "mocked-b" }));
+            mock.module("./dep", () => ({ a: "mocked-again" }));
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-again", "mocked-b"]);
+          });
+        `,
+        "typed.ts": dep,
+        "1-typed.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as typed from "./typed";
+          test("also with a type, which require() of a loaded ES module ignores", () => {
+            mock.module("./typed", () => ({ a: "mocked-a" }));
+            expect(require("./typed", { type: "text" })).toBe(typed);
+          });
+        `,
+        "outer.ts": `export * from "./dep";`,
+        "1-shared.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as outer from "./outer";
+          test("as for import, a later mock of the module that it re-exports writes over the patch", () => {
+            mock.module("./outer", () => ({ a: "mocked-outer" }));
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            expect(require("./outer")).toBe(outer);
+            expect([outer.a, outer.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
+        "2.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          import { eager, lazy } from "./lazy";
+          test("to an ES module that loads it later", () => {
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            expect(lazy()).toBe(dep);
+            expect([eager(), dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
+        "3.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          test("to a CommonJS module that loads it later", () => {
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            expect(require("./lazy.cjs").lazy()).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
+        "calls.ts": `import { c } from "./dep"; export const call = () => c();`,
+        "3-spy.test.ts": `
+          import { expect, mock, spyOn, test } from "bun:test";
+          import * as dep from "./dep";
+          import { call } from "./calls";
+          test("a spy on what it returns is called by the modules that imported it", () => {
+            mock.module("./dep", () => ({ c: () => "mocked-c" }));
+            const spy = spyOn(require("./dep"), "c").mockReturnValue("spied-c");
+            expect(call()).toBe("spied-c");
+            expect(spy).toHaveBeenCalledTimes(1);
+            spy.mockRestore();
+            expect(call()).toBe("mocked-c");
+          });
+          test("a spy on the namespace object is called through what it returns", () => {
+            const spy = spyOn(dep, "c").mockReturnValue("spied-c");
+            expect(require("./lazy.cjs").lazy().c()).toBe("spied-c");
+            expect(spy).toHaveBeenCalledTimes(1);
+          });
+        `,
+        "4.test.ts": `
+          import { expect, test } from "bun:test";
+          test("the next file gets the original", async () => {
+            const dep = require("./dep");
+            expect([dep.a, dep.b, dep.c()]).toEqual(["real-a", "real-b", "real-c"]);
+            expect(await import("./dep")).toBe(dep);
+          });
+        `,
+      },
+      10,
+      args,
+    );
+  });
+
+  test.each(isolationFlags)("returns the namespace object of a module that a preload has loaded %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "preload.ts": `import * as dep from "./dep"; globalThis.dep = dep;`,
+        "1.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          test("returns the preload's", () => {
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
+        "2.test.ts": `
+          import { expect, test } from "bun:test";
+          test("the next file gets the original", () => {
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["real-a", "real-b"]);
+          });
+        `,
+      },
+      2,
+      ["--preload", "./preload.ts", ...args],
+    );
+  });
+
+  test.each(isolationFlags)("returns the module that a preload has mocked, while it has the patch %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "displaced.ts": dep,
+        "unmocked.ts": dep,
+        "read-once.ts": dep,
+        "preload.ts": `
+          import { mock } from "bun:test";
+          import * as dep from "./dep";
+          import * as displaced from "./displaced";
+          import * as unmocked from "./unmocked";
+          import * as patchedOnce from "./read-once";
+          let reads = 0;
+          const readOnce = {
+            get a() {
+              if (reads++) throw new Error("read again");
+              return "mocked-a";
+            },
+          };
+          Object.assign(globalThis, { dep, displaced, unmocked, patchedOnce, readOnce });
+          mock.module("./dep", () => ({ a: "mocked-a" }));
+          mock.module("./displaced", () => ({ a: "mocked-a" }));
+          mock.module("./unmocked", () => ({ a: "mocked-a" }));
+          mock.module("./read-once", () => readOnce);
+        `,
+        "1.test.ts": `
+          import { expect, mock, test, vi } from "bun:test";
+          test("returns the preload's", () => {
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+          test("this file ends the patches of three of the preload's mocks", () => {
+            mock.module("./displaced", () => ({ a: "mocked-again" }));
+            vi.doUnmock("./unmocked");
+            mock.module("./read-once", () => ({ a: "mocked-again" }));
+            expect([displaced.a, unmocked.a, patchedOnce.a]).toEqual(["mocked-again", "real-a", "mocked-again"]);
+          });
+        `,
+        "2.test.ts": `
+          import { expect, jest, test } from "bun:test";
+          test.each(["displaced", "unmocked"])("returns the module that the preload's mock has patched again: %s", name => {
+            expect(require("./" + name)).toBe(globalThis[name]);
+            expect([globalThis[name].a, globalThis[name].b]).toEqual(["mocked-a", "real-b"]);
+          });
+          test("returns what the factory returned where that patch has failed", () => {
+            // With --isolate, the first patch is still there.
+            expect(patchedOnce.a).toBe("${args.length ? "mocked-a" : "real-a"}");
+            expect(require("./read-once")).toBe(${args.length ? "patchedOnce" : "readOnce"});
+          });
+          test("returns what the factory returns after jest.resetModules()", () => {
+            jest.resetModules();
+            expect({ ...require("./dep") }).toEqual({ a: "mocked-a" });
+          });
+        `,
+        "3.test.ts": `
+          import { expect, test } from "bun:test";
+          test("the next file gets the mock", () => {
+            expect(require("./dep").a).toBe("mocked-a");
+          });
+        `,
+      },
+      7,
+      ["--preload", "./preload.ts", ...args],
+    );
+  });
+
+  test.each(isolationFlags)("returns it after an async factory and after an unmock %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "async.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          test("an async factory", async () => {
+            await mock.module("./dep", async () => (await Promise.resolve(), { a: "mocked-a" }));
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
+        "unmock.test.ts": `
+          import { expect, mock, test, vi } from "bun:test";
+          import * as dep from "./dep";
+          test("vi.doUnmock()", () => {
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            const required = require("./dep");
+            vi.doUnmock("./dep");
+            expect(require("./dep")).toBe(dep);
+            expect([required.a, required.b]).toEqual(["real-a", "real-b"]);
+          });
+        `,
+      },
+      2,
+      args,
+    );
+  });
+
+  test.each(isolationFlags)("returns what the factory returned in every other case %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "own-default.ts": dep,
+        "default.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          import * as ownDefault from "./own-default";
+          test("the default export of a factory's object marked __esModule", () => {
+            const fake = { a: "mocked-a" };
+            mock.module("./dep", () => ({ __esModule: true, default: fake, a: "mocked-a" }));
+            expect(dep.a).toBe("mocked-a");
+            expect(require("./dep")).toBe(fake);
+          });
+          test("also when that default export is the factory's object", () => {
+            const exports = { __esModule: true, a: "mocked-a" };
+            exports.default = exports;
+            mock.module("./own-default", () => exports);
+            expect(ownDefault.a).toBe("mocked-a");
+            expect(require("./own-default")).toBe(exports);
+          });
+        `,
+        "cached.ts": dep,
+        "again.ts": dep,
+        "cached.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as cached from "./cached";
+          import * as again from "./again";
+          test("of a module that require.cache held when it was mocked", () => {
+            expect(require("./cached")).toBe(cached);
+            const exports = { a: "mocked-a" };
+            mock.module("./cached", () => exports);
+            expect(require("./cached")).toBe(exports);
+          });
+          test("of a module that require.cache held when it was mocked again", () => {
+            mock.module("./again", () => ({ a: "mocked-a" }));
+            expect(require("./again")).toBe(again);
+            const exports = { a: "mocked-again" };
+            mock.module("./again", () => exports);
+            expect(require("./again")).toBe(exports);
+          });
+        `,
+        ...Object.fromEntries(
+          ["vi", "jest"].map(name => [
+            `reset-${name}.test.ts`,
+            `
+              import { expect, mock, test, ${name} } from "bun:test";
+              import * as dep from "./dep";
+              test("after ${name}.resetModules(), when the module is loaded as the mock", async () => {
+                const exports = { a: "mocked-a" };
+                mock.module("./dep", () => exports);
+                expect(require("./dep")).toBe(dep);
+                ${name}.resetModules();
+                expect(require("./dep")).toBe(exports);
+                expect({ ...(await import("./dep")) }).toEqual({ a: "mocked-a" });
+              });
+            `,
+          ]),
+        ),
+        "graph.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          test("in a Bun.ModuleGraph, which has not loaded the module", async () => {
+            const exports = { a: "mocked-a" };
+            mock.module("./dep", () => exports);
+            expect(dep.a).toBe("mocked-a");
+            using graph = new Bun.ModuleGraph();
+            expect((await graph.import("./lazy.cjs")).lazy()).toBe(exports);
+          });
+          test("in a Bun.ModuleGraph, which has loaded an instance of its own", async () => {
+            using graph = new Bun.ModuleGraph();
+            const own = await graph.import("./own-instance");
+            await import("./own-instance");
+            const exports = { a: "mocked-a" };
+            mock.module("./own-instance", () => exports);
+            expect(own.a).toBe("real-a");
+            expect((await graph.import("./lazy-own-instance.cjs")).lazy()).toBe(exports);
+          });
+          test("in a Bun.ModuleGraph that the factory disposes", async () => {
+            const graph = new Bun.ModuleGraph();
+            const { lazy } = await graph.import("./lazy-disposed.cjs");
+            const exports = { a: "mocked-a" };
+            mock.module("./disposed", () => (graph[Symbol.dispose](), exports));
+            expect(lazy()).toBe(exports);
+          });
+        `,
+        "own-instance.ts": dep,
+        "disposed.ts": dep,
+        "lazy-disposed.cjs": `exports.lazy = () => require("./disposed");`,
+        "lazy-own-instance.cjs": `exports.lazy = () => require("./own-instance");`,
+        "function.ts": dep,
+        "function.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as ns from "./function";
+          test("of a factory that returns a function", () => {
+            const exports = Object.assign(() => "called", { a: "mocked-a" });
+            mock.module("./function", () => exports);
+            expect(ns.a).toBe("mocked-a");
+            expect(require("./function")).toBe(exports);
+          });
+          test("the default export of a function marked __esModule", () => {
+            const exports = Object.assign(() => "called", { __esModule: true, default: { a: "mocked-a" } });
+            mock.module("./function-default", () => exports);
+            expect(require("./function-default")).toBe(exports.default);
+          });
+        `,
+        "function-default.ts": dep,
+        "throws.ts": `export const a = "real-a"; throw new Error("failed to evaluate");`,
+        "throws.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          test("of a module that failed to evaluate", async () => {
+            await expect(import("./throws")).rejects.toThrow("failed to evaluate");
+            const exports = { a: "mocked-a" };
+            mock.module("./throws", () => exports);
+            expect(require("./throws")).toBe(exports);
+          });
+        `,
+        "builtin.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as jsc from "bun:jsc";
+          test("of a builtin", () => {
+            const exports = { heapSize: () => "mocked" };
+            mock.module("bun:jsc", () => exports);
+            expect([jsc.heapSize(), typeof jsc.heapStats]).toEqual(["mocked", "function"]);
+            expect(require("bun:jsc")).toBe(exports);
+          });
+        `,
+        "part.mjs": `export const kind = "real";`,
+        "text.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import text from "./part.mjs" with { type: "text" };
+          test("of a file that was imported as text alone", async () => {
+            const exports = { kind: "mocked" };
+            mock.module("./part.mjs", () => exports);
+            expect(text).toBe('export const kind = "real";');
+            expect(require("./part.mjs")).toBe(exports);
+            expect((await import("./part.mjs")).kind).toBe("mocked");
+          });
+        `,
+        "data.json": `{ "a": "real-a", "b": "real-b" }`,
+        "data.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as data from "./data.json";
+          test("of a file of data", () => {
+            const exports = { a: "mocked-a" };
+            mock.module("./data.json", () => exports);
+            expect([data.a, data.b]).toEqual(["mocked-a", "real-b"]);
+            expect(require("./data.json")).toBe(exports);
+          });
+        `,
+        "module-exports.mjs": `export function a() { return "real-a"; } const api = { a }; export { api as "module.exports" };`,
+        "module-exports.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as ns from "./module-exports.mjs";
+          test('of a module with an export named "module.exports", which the patch leaves as it is', () => {
+            const exports = { a: () => "mocked-a" };
+            mock.module("./module-exports.mjs", () => exports);
+            expect(ns.a()).toBe("mocked-a");
+            expect(require("./module-exports.mjs")).toBe(exports);
+          });
+        `,
+        "copied.ts": `export default "real-default"; ${dep}`,
+        "copied.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as copied from "./copied";
+          test("of a factory that copies the module, with its default export", () => {
+            const exports = { __esModule: true, ...copied, a: "mocked-a", added: "mocked" };
+            mock.module("./copied", () => exports);
+            expect(copied.a).toBe("mocked-a");
+            expect(require("./copied")).toBe(exports);
+          });
+        `,
+        "jest-mock.ts": dep,
+        "jest-do-mock.ts": dep,
+        "vi-mock.ts": dep,
+        "others.test.ts": `
+          import { expect, jest, test, vi } from "bun:test";
+          import * as jestMock from "./jest-mock";
+          import * as jestDoMock from "./jest-do-mock";
+          import * as viMock from "./vi-mock";
+          test.each([
+            ["jest.mock", jest.mock, "./jest-mock", jestMock],
+            ["jest.doMock", jest.doMock, "./jest-do-mock", jestDoMock],
+            ["vi.mock", vi.mock, "./vi-mock", viMock],
+          ])("%s() has patched it", (name, mockIt, path, ns) => {
+            const exports = { a: "mocked-a" };
+            mockIt(path, () => exports);
+            expect([ns.a, ns.b]).toEqual(["mocked-a", "real-b"]);
+            expect(require(path)).toBe(exports);
+          });
+        `,
+        "pending.ts": dep,
+        "pending.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          import "./pending";
+          test("not what an earlier mock patched in, while the patch of an async factory is pending", async () => {
+            mock.module("./pending", () => ({ a: "first" }));
+            const didPatch = jest.fn();
+            mock.module("./pending", async () => (await Promise.resolve(), { a: "second" })).then(didPatch);
+            const seen = new Set();
+            for (let tick = 0; tick < 100 && !didPatch.mock.calls.length; tick++) {
+              seen.add(require("./pending").a);
+              await Promise.resolve();
+            }
+            expect([...seen]).toEqual(["real-a", "second"]);
+          });
+        `,
+        "mocks-linked.ts": `
+          import { mock } from "bun:test";
+          globalThis.returned = { a: "mocked-a" };
+          mock.module("./linked", () => returned);
+          globalThis.required = require("./linked");
+          globalThis.ranEarly = globalThis.ran === true;
+        `,
+        "linked.ts": `import "./mocks-linked"; globalThis.ran = true; export const a = "real-a";`,
+        "linked.test.ts": `
+          import { expect, test } from "bun:test";
+          import "./mocks-linked";
+          import "./linked";
+          test("of a module that is linked and has yet to run", () => {
+            expect(required).toBe(returned);
+            expect([ranEarly, ran]).toEqual([false, true]);
+          });
+        `,
+        "mocks-assigned.ts": `
+          import { mock } from "bun:test";
+          globalThis.assignedOver = { a: "mocked-a" };
+          mock.module("./assigned", () => assignedOver);
+        `,
+        "assigned.ts": `import "./mocks-assigned"; export const a = "real-a";`,
+        "cycle.ts": `import "./mocks-cycle"; export const a = "real-a";`,
+        "mocks-cycle.ts": `
+          import { mock } from "bun:test";
+          import "./cycle";
+          globalThis.inCycle = { a: "mocked-a" };
+          mock.module("./cycle", () => inCycle);
+        `,
+        "assigned.test.ts": `
+          import { expect, test } from "bun:test";
+          import "./mocks-assigned";
+          import * as assigned from "./assigned";
+          import * as cycle from "./cycle";
+          test("of a module whose body has assigned over the patch", () => {
+            expect(assigned.a).toBe("real-a");
+            expect(require("./assigned")).toBe(assignedOver);
+          });
+          test("also in an import cycle", () => {
+            expect(cycle.a).toBe("real-a");
+            expect(require("./cycle")).toBe(inCycle);
+          });
+        `,
+      },
+      24,
+      args,
+    );
+  });
+});
+
 describe.concurrent("import cycles through a mocked module", () => {
   // m0 imports m1, m1 imports m2, and so on. The last one imports m0, which is the mocked module.
   function cycleOf(length: number, only?: string[]) {

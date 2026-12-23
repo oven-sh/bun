@@ -565,6 +565,8 @@ public:
     // These outlive the patched module's eviction, so unmocking still restores it for whatever stays linked to it (a preload, say).
     WriteBarrier<JSC::JSModuleNamespaceObject> patchedNamespace;
     WriteBarrier<JSObject> originalExportsOfEvictedModule;
+    // What require() returns, like import(): the module that has this mock's own patch, while it is loaded. Null if require() gets what the factory returned.
+    WriteBarrier<JSC::JSModuleNamespaceObject> namespaceForRequire;
     // Patches are undone newest first: two modules can export one variable (`export *`), and each patch saved what it found there.
     unsigned patchOrder { 0 };
     State state { State::NotCalled };
@@ -3431,10 +3433,29 @@ __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* glo
     return hasSameDefault && !isFunction;
 }
 
+static bool canRequireReturnPatchedNamespace(JSC::JSGlobalObject* globalObject, JSModuleMock* mock, JSC::JSModuleNamespaceObject* patched)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // jest.mock() and vi.mock() patch a module only to reach its importers: as in Jest, require() gets what the factory returned.
+    if (mock->function != ModuleMockFunction::MockModule)
+        return false;
+    // Null for a builtin and for a file of data such as JSON, whose records are of another kind: require() gets what the factory returned.
+    auto* record = dynamicDowncast<JSC::JSModuleRecord>(patched->moduleRecord());
+    // The body of any other record has yet to assign over the patch, or require() would throw again what it threw.
+    if (!record || record->status() != JSC::CyclicModuleRecord::Status::Evaluated || record->evaluationError())
+        return false;
+    // require() returns that export in place of the namespace object, and the patch of the other exports doesn't reach it.
+    auto moduleExports = record->resolveExport(globalObject, JSC::Identifier::fromString(vm, "module.exports"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    return moduleExports.type != JSC::AbstractModuleRecord::Resolution::Type::Resolved;
+}
+
 __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObject* globalObject, JSModuleMock* mock, const LoadedModule& loaded)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    mock->namespaceForRequire.clear();
     JSObject* exports = mock->result.get();
     auto* commonJSExports = dynamicDowncast<Bun::JSCommonJSModule>(exports);
     String specifier = mock->specifier->value(globalObject);
@@ -3612,6 +3633,10 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
         }
 #endif
     }
+    bool canRequireReturnIt = moduleNamespaceObject && canRequireReturnPatchedNamespace(globalObject, mock, moduleNamespaceObject);
+    RETURN_IF_EXCEPTION(scope, );
+    if (canRequireReturnIt)
+        mock->namespaceForRequire.set(vm, mock, moduleNamespaceObject);
 
     if (auto* moduleObject = loaded.commonJSModule) {
         // A getter above may have evicted it, and a patch on an evicted module could never be undone.
@@ -4364,6 +4389,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
                     mock->originalExportsOfEvictedModule.setMayBeNull(vm, mock, mock->originalExports.get());
                 mock->originalExports.clear();
                 mock->originalNamespace.clear();
+                mock->namespaceForRequire.clear();
             }
             if (leavesRequireCache)
                 mock->originalCommonJSExports.clear();
@@ -9266,6 +9292,7 @@ void JSModuleMock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(mock->originalNamespace);
     visitor.append(mock->patchedNamespace);
     visitor.append(mock->originalExportsOfEvictedModule);
+    visitor.append(mock->namespaceForRequire);
 #if ENABLE(AOT)
     visitor.append(mock->lateFactoryError);
     visitor.append(mock->errorOwedToImports);
@@ -10138,6 +10165,15 @@ JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)
 {
     auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
     return mock && mock->state == Zig::JSModuleMock::State::Settled ? mock->result.get() : nullptr;
+}
+
+bool requireReturnsPatchedESModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& key, JSC::JSObject* moduleMock)
+{
+    auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
+    auto* patched = mock ? mock->namespaceForRequire.get() : nullptr;
+    // A Bun.ModuleGraph has its own instance of the module or none, and an import with a type such as "text" makes an entry of that type.
+    auto* entry = patched ? loader->getRegisteredMayBeNull(JSC::Identifier::fromString(globalObject->vm(), key), JSC::ScriptFetchParameters::Type::JavaScript) : nullptr;
+    return entry && entry->record() == patched->moduleRecord();
 }
 
 bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMock, JSC::JSValue defaultValue)

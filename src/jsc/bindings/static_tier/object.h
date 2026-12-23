@@ -414,6 +414,15 @@ static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
   if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
 }
+static void far_thin(P a, TableRef* ref, u32* far, u64 rep, u64 deleted) {
+  auto thin = [&]<typename T>(T hole) {
+    if (!is_thin(a, hole)) return;
+    for (u64 n = MIN_FAR + 1; n < LEN(a); n++)
+      if (T bits = ((T*)DATA(a))[n]; bits != hole) stray_set(ref, f64_V(n), rep == AS_N32 ? N_V(N32_N(bits)) : rep == AS_N ? N_V(bits) : bits), ((T*)DATA(a))[n] = hole;
+    *far = i64_max(*far, LEN(a)), cut_thin(a, sizeof(T));
+  };
+  rep >= AS_N ? thin(((u64*)DATA(a))[deleted]) : thin(((u32*)DATA(a))[deleted]);
+}
 static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
   WTF::Vector<Key> removed;
   if (need_table(ref); length < *far) EACH_ENTRY(e, TABLE(ref)) {

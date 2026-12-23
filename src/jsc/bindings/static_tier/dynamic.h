@@ -969,6 +969,13 @@ static void gather_elements(P a) {
   s->flags &= s->flags & ODD ? ~SPILLED : ~(SPILLED | IRREGULAR);
   if (HAS_PARTS && length > FREELY_PADDED && s->flags == UNIQUE && !s->count) restore_empty_shape(b);
 }
+// The opposite.
+OUTLINE void thin_out(P a) {
+  if (TAG(a) != ARRAY_TAG || shape_of(a)->flags & ~(+UNIQUE | WATCHED | IRREGULAR | SPILLED) || !is_thin<V>(a, HOLE)) return;
+  spill(a);
+  for (u64 n = MIN_FAR + 1; n < LEN(a); n++) if (ELEMENT(a, n) != HOLE) add_property(body_of(a), 2 * n + 1, ELEMENT(a, n), 0), ELEMENT(a, n) = HOLE;
+  cut_thin(a, 8);
+}
 // It stops at an element that cannot be deleted.
 static void set_length(P a, u64 length) {
   Body* b = body_of(a);
@@ -1153,8 +1160,8 @@ INLINE B remove_own(P o, Key key, B may_be_pattern = false) {
   if (flags & PERMANENT || is_typed_index(o, key)) return false;
   if (is_declared(o) && !is_hidden(key) && is_unchangeable(o, key)) return true;
   if (TAG(o) == ARGUMENTS_TAG && is_protocol_key(key)) spill(o);
-  if (own_element(o, key) != HOLE) replace_at(DATA(o) + 8ul * (key >> 1), HOLE);
-  else remove_property(body_of(o), shape_find(shape_of(o), key));
+  if (own_element(o, key) == HOLE) remove_property(body_of(o), shape_find(shape_of(o), key));
+  else if (replace_at(DATA(o) + 8ul * (key >> 1), HOLE); may_be_thin(o, key >> 1)) thin_out(o);
   return true;
 }
 static B dyn_remove(P o, V name) { return remove_own(o, key_of(name)); }
@@ -1737,6 +1744,13 @@ INLINE void set_quickly(V v, Key key, V value, B defines, Site* site) {
 }
 static void dyn_set_at(V v, Site* site, V value) { set_quickly(v, site->answer.key, value, false, site); }
 static void dyn_define_at(V v, Site* site, V value) { set_quickly(v, site->answer.key, value, true, site); }
+// False unless that is behind all elements of a plain array that stays sparse.
+OUTLINE B append_far(P a, u64 index, V value) {
+  if ((list_flags(a) & ~WATCHED) != (+UNIQUE | IRREGULAR | SPILLED) || index <= LEN(a) || index >= 1 << 30 || !is_far(index + 1, LEN(a), shape_of(a)->count)) return false;
+  Body* b = body_of(a);
+  i64 length = shape_search(SHAPE(b), REALM->far_key);
+  return index >= (u64)V_i64(SLOT(b, length)) && (SLOT(b, length) = f64_V(index + 1), add_property(b, 2 * index + 1, value, 0), true);
+}
 OUTLINE void set_computed(V v, V name, V value, B defines) {
   if (u64 n = V_i64(name); V_is_number(name) && has_tag(v, ARRAY_TAG, BYTES_TAG) && n <= LEN(V_P(v)) && (i64)n == V_f64(name)) {
     P a = V_P(v);
@@ -1748,6 +1762,7 @@ OUTLINE void set_computed(V v, V name, V value, B defines) {
     }
   } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))))
     return resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value);
+  else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && i64_V(n) == name && append_far(V_P(v), n, value)) return;
   if (V_is_number(name) && has_tag(v, OBJECT_TAG, OBJECT_TAG) && V_i64(name) == V_f64(name) && !dyn_state(v))
     if (i64 n = find_index(V_P(v), V_i64(name)); n >= 0) return replace_at(R_P(body_of(V_P(v))->slots) + 8 * n, value);
   Key atom = 0;

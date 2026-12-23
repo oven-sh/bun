@@ -11,6 +11,7 @@ import {
   keyOf,
   mayPassDense,
   mayStray,
+  mayThin,
   type Arm,
   type Class,
   type Field,
@@ -217,6 +218,9 @@ export const argument = (n: number, rep: Rep) => shaped(rep, (kind, word) => par
 const pointerTo = (c: Class, code: Node): Value => ({ code, rep: "P", type: T.instanceOf(c) });
 const addressOf = (p: Place) => add(p.base, p.offset);
 const inBounds = (array: Value, index = INDEX) => below(index, lengthOf(array.code));
+/** As in heap.h. */
+const mayBeThin = ({ code }: Value) =>
+  and(ge(lengthOf(code), RUNTIME.MIN_THINNED), ge(add(INDEX, shr(lengthOf(code), 7)), lengthOf(code)));
 const hasRoom = (array: Value, index: Node) => below(index, shr(load(EXTRA(array.code)), 2));
 export const isRare = (f: Instance) => hasDirective(f.fn, "use rare");
 const fails = (b: Block) =>
@@ -1874,7 +1878,13 @@ export class Emitter {
               index(),
               when(
                 inBounds(o),
-                this.#storeElement(o, cls, HOLE),
+                [
+                  this.#storeElement(o, cls, HOLE),
+                  cls.sparse &&
+                    !cls.attributed &&
+                    mayThin(i, cls) &&
+                    when(unlikely(mayBeThin(o)), this.#onFar("thin", o, cls, INDEX)),
+                ],
                 cls.strays && native("stray_set", addressOf(this.#table(o, cls)), as(b, "V"), HOLE.code),
               ),
             ];

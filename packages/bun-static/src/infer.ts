@@ -284,6 +284,9 @@ const isChosen = (key: Instr) => base(key).op === "phi" && base(key).args.every(
 /** Whether such a key may name a property in the side table of an array. A typed array ignores the numbers. */
 export const mayBeFar = (key: Type) => !!(key.bits & (T.DOUBLE | T.STR) || key.hi > T.MAX_LENGTH);
 export const mayPassDense = (key: Type) => mayBeFar(key) || key.hi > RUNTIME.MIN_FAR;
+/** Whether this may delete the elements under ever new ids, which makes the array sparse. */
+export const mayThin = ({ instance, args: [, { type }] }: Instr, c: Class) =>
+  !instance.fn.prelude && !c.isArguments && !!(type.bits & (T.DOUBLE | T.STR) || type.hi >= 2 ** 30 - 1);
 /** Whether it goes in small steps from a small number or a length, and so leaves no large gaps. */
 function isCounter(position: Instr) {
   const sources = new Set([position]);
@@ -1500,9 +1503,11 @@ export class Inference {
       if (arm.how === "computed") {
         this.#reflect(c, keys, false);
         this.#learn(c, "deletesComputed", true);
-      } else if (arm.how === "element")
-        c.kind === "array" ? this.#changeElements(c, make(T.HOLE)) : this.#refuse(arm, "deleteFromPrimitive");
-      else if (arm.how === "length" || c.accessors.get(key!)?.configurable === false) this.#refuse(arm);
+      } else if (arm.how === "element") {
+        if (c.kind !== "array") return this.#refuse(arm, "deleteFromPrimitive");
+        if (mayThin(i, c)) (this.#learn(c, "strays", true), this.#learn(c, "sparse", true));
+        this.#changeElements(c, make(T.HOLE), mayThin(i, c));
+      } else if (arm.how === "length" || c.accessors.get(key!)?.configurable === false) this.#refuse(arm);
       else if (c.accessors.has(key!)) this.fail("deleting an accessor", arm);
       else {
         this.#assign((arm.field = this.field(c, key!)), NEVER);

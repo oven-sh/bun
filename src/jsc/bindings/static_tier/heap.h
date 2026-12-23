@@ -812,6 +812,24 @@ OUTLINE void array_trim(P a, u64 size) {
   if (trimming.pause && EXTRA(a) >> 2 <= 2048) trimming.pause--;
   else give_up_room(a, size, known);
 }
+// An array under ever new ids has holes in all but its last part. "delete" in src/emit.ts has the same test.
+INLINE B may_be_thin(P a, u64 deleted) { return UNLIKELY(LEN(a) >= MIN_THINNED) && deleted + LEN(a) / 128 >= LEN(a); }
+// It has to have grown since it was first found so: one that is only emptied may be filled again.
+template<typename T> static B is_thin(P a, T hole) {
+  static u64 credit;
+  static struct { R array; u32 length; } found[251];
+  if ((credit += 32) < LEN(a) || is_prebuilding) return false;
+  u64 left = LEN(a) / 128;
+  if (credit = 0; !std::ranges::all_of(std::span((T*)DATA(a), LEN(a)), [&](T item) { return item == hole || left--; })) return false;
+  auto& first = found[P_R(a) % std::size(found)];
+  if (first.array != P_R(a) || first.length > LEN(a)) first = { P_R(a), LEN(a) };
+  return LEN(a) > first.length && std::exchange(first.array, 0);
+}
+// Its elements behind MIN_FAR are elsewhere now.
+static void cut_thin(P a, u64 size) {
+  Trimmed unknown;
+  LEN(a) = MIN_FAR + 1, give_up_room(a, size, unknown);
+}
 // For long arrays of R or V.
 static void array_pad(P a, u64 count, u64 size) {
   auto pad = [&](auto* elements) { std::fill(elements + LEN(a), elements + count, HOLE); };

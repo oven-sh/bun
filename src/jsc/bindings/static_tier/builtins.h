@@ -258,8 +258,14 @@ SHORTCUT(is_array) {
   NEED(!is_tagged(a, OBJECT_TAG, HOST_TAG) || !(SHAPE(BODY(a))->flags & EXOTIC));
   return boolean(is_tagged(a, ARRAY_TAG, ARRAY_TAG));
 }
+OUTLINE V push_far(SIX) {
+  NEED(state.call == 1 && is_tagged(self, ARRAY_TAG, ARRAY_TAG));
+  u64 length = dyn_length(V_P(self));
+  NEED(append_far(V_P(self), length, a));
+  return f64_V(length + 1);
+}
 SHORTCUT(array_push) {
-  NEED(is_changeable(self));
+  if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
   array_reserve(V_P(self), (u64)LEN(self) + (u32)state.call, 8);

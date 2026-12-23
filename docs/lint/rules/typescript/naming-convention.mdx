@@ -61,7 +61,7 @@ The options are a list of entries. Each entry picks names with `selector` (and `
 | Key | What it does |
 | --- | --- |
 | `selector` | Which kind of name, or a list of kinds. See below. |
-| `format` | The allowed formats: `camelCase`, `strictCamelCase`, `PascalCase`, `StrictPascalCase`, `snake_case`, `UPPER_CASE`. `null` skips the format check. The strict ones don't allow two capitals in a row: `userId`, not `userID`. |
+| `format` | The allowed formats: `camelCase`, `strictCamelCase`, `PascalCase`, `StrictPascalCase`, `snake_case`, `UPPER_CASE`. `null` or an empty list skips the format check. The strict ones don't allow two capitals in a row: `userId`, not `userID`. |
 | `leadingUnderscore`, `trailingUnderscore` | `"forbid"`, `"allow"`, `"require"`, `"requireDouble"`, `"allowDouble"`, `"allowSingleOrDouble"`. If not set, an underscore is checked as part of the name, so `_id` isn't `camelCase`. |
 | `prefix`, `suffix` | The name must start or end with one of these strings. |
 | `custom` | `{ "regex": "...", "match": true }`: the name must match the pattern, or must not with `false`. |
@@ -131,6 +131,17 @@ Skip variables that take their name from the property they destructure:
 {/* good {"options": [{"selector": "variable", "format": ["camelCase"]}, {"selector": "variable", "modifiers": ["destructured"], "format": null}]} */}
 ```ts
 const { user_id } = await fetchUser();
+```
+
+`bunfig.toml` has no `null`. Use an empty list there:
+
+```toml bunfig.toml
+[lint.rules]
+"@typescript-eslint/naming-convention" = [
+  "error",
+  { selector = "variable", format = ["camelCase"] },
+  { selector = "variable", modifiers = ["destructured"], format = [] },
+]
 ```
 
 ## When not to use it

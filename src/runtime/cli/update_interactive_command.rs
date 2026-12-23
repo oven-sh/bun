@@ -255,6 +255,7 @@ impl UpdateInteractiveCommand {
         }
 
         let cli = CommandLineArguments::parse(Subcommand::Update)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
 
         let (manager, original_cwd) = match PackageManager::init(ctx, &cli, Subcommand::Update) {
             Ok(v) => v,

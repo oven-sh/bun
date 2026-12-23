@@ -8,6 +8,7 @@ pub(crate) struct PruneCommand;
 impl PruneCommand {
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         let cli = CommandLineArguments::parse(Subcommand::Prune)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
 
         // positionals[0] is "prune" itself
         if cli.positionals.len() > 1 {

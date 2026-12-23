@@ -1037,14 +1037,11 @@ function opendirSync(path, options) {
   return new Dir(1, path, options);
 }
 
-let uvErrorMap: Map<number, [code: string, description: string]> | undefined;
-
 // Reshape a stat error as node's eager opendir error.
 function opendirStatError(err, path) {
   err.syscall = "opendir";
-  uvErrorMap ??= process.binding("uv").getErrorMap() as Map<number, [code: string, description: string]>;
-  const description = uvErrorMap.$get(err.errno)?.[1] ?? "unknown error";
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  const describeErrno = $bindgen("node_fs_binding.bind.ts", "describeErrno");
+  err.message = `${err.code}: ${describeErrno(err.errno)}, opendir '${path}'`;
   return err;
 }
 

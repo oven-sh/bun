@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ebd778f336d7da2f32697a248a35d1552bc826bf0fddf98da148ce52fd4e1496.
+// Written against that file with the SHA-256 605d98dff1adc563c03ab82b8cb9d464852ea0aeaa000e821b1397e88a672ac5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1106,8 +1106,6 @@ function opendirSync(path, options?) {
   return new Dir(1, path, options);
 }
 
-let uvErrorMap: Map<number, [code: string, description: string]> | undefined;
-
 // Reshape a stat error as node's eager opendir error.
 interface SystemError extends Error {
   errno?: number;
@@ -1117,9 +1115,8 @@ interface SystemError extends Error {
 
 function opendirStatError(err: SystemError, path: PathLike) {
   err.syscall = "opendir";
-  uvErrorMap ??= process.binding("uv").getErrorMap() as Map<number, [code: string, description: string]>;
-  const description = uvErrorMap.$get(err.errno!)?.[1] ?? "unknown error";
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  const describeErrno = $bindgen("node_fs_binding.bind.ts", "describeErrno") as (errno: number) => string;
+  err.message = `${err.code}: ${describeErrno(err.errno!)}, opendir '${path}'`;
   return err;
 }
 

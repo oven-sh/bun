@@ -1,5 +1,6 @@
 import { constants } from "node:os";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, opendirSync } from "node:fs";
+opendirSync(".").closeSync();
 console.log(
   typeof constants.signals.SIGINT,
   typeof fsConstants.O_RDONLY,

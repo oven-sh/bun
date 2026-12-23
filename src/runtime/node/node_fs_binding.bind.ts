@@ -183,6 +183,9 @@ export const findEmbeddedFile = b.fn({
   throws: true,
 });
 
+/** Of the `errno` of an error, such as "no such file or directory". */
+export const describeErrno = b.fn({ args: { errno: b.i32 }, returns: b.string });
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

@@ -472,6 +472,15 @@ pub(crate) fn find_embedded_file(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<
     }
 }
 
+pub(crate) fn describe_errno(errno: i32) -> bun_core::String {
+    #[cfg(windows)]
+    let errno = bun_errno::uv_to_errno(errno).unwrap_or(bun_sys::E::EUNKNOWN);
+    #[cfg(not(windows))]
+    let errno = bun_sys::e_from_negated(errno);
+    let found = bun_sys::Error::from_code(errno, bun_sys::Tag::open).uv_code_label();
+    bun_core::String::static_(found.map_or("unknown error", |(_, label)| label))
+}
+
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the
 /// exact argument parser `fs.rm` uses and return the parsed options, so node's
 /// `internal/fs/utils` `validateRmOptionsSync` tests exercise the production

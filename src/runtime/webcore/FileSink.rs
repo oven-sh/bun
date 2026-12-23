@@ -568,21 +568,12 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open();
-        if options.mkdirp {
-            if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
-                (&result, &io_path)
-            {
-                if err.get_errno() == sys::E::ENOENT {
-                    result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(),
-                        Err(err) => Err(err),
-                    };
-                }
+        let opened = match &io_path {
+            bun_io::PathOrFileDescriptor::Path(path) => {
+                webcore::blob::creating_parents(&mut { options.mkdirp }, path, open)?
             }
-        }
-
-        let opened = result?;
+            bun_io::PathOrFileDescriptor::Fd(_) => open()?,
+        };
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
             let is_whole = options.flags() & sys::O::TRUNC != 0;

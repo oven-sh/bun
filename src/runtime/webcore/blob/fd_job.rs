@@ -3,7 +3,7 @@
 use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
 use bun_jsc::job::{OwnedJob, Running, Suspended};
 use bun_jsc::{Job, JsResult, JsThread, SystemError};
-use bun_sys::{E, Fd, File, O};
+use bun_sys::{E, Fd, File, O, Tag};
 
 use crate::node::fs as node_fs;
 use crate::node::types::PathLikeExt as _;
@@ -130,6 +130,9 @@ pub(super) fn open(
     });
     opened.map(JobFd::opened).map_err(|err| {
         // mkdir failed: a compiled program reports the resolved path, not the one in the script.
+        if err.syscall == Tag::mkdir {
+            return err.into();
+        }
         if mkdirp && err.get_errno() == E::ENOENT {
             return err.with_path(path.slice()).into();
         }

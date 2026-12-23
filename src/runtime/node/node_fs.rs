@@ -65,6 +65,8 @@ impl<R> MaybeSysResultExt<R> for Maybe<R> {
     }
 }
 
+#[cfg(unix)]
+use crate::webcore::blob::creating_parents;
 use bun_event_loop::ConcurrentTask;
 
 /// The largest size. `BlobSizeType::MAX` is `u64::MAX`, which wraps to `-1` under `as i64` and breaks bounds checks.
@@ -1034,6 +1036,7 @@ impl CpPendingDirs {
 }
 
 /// `a/` for `a/b`. Unlike `a`, it can only be a directory.
+#[cfg(windows)]
 fn up_to_last_sep(path: &[OSPathChar]) -> &[OSPathChar] {
     let sep = path.iter().rposition(|&unit| paths::is_sep(unit));
     &path[..sep.map_or(0, |sep| sep + 1)]
@@ -4589,7 +4592,7 @@ impl NodeFS {
                     let written = sys::write(*fd, data)?;
                     data = &data[written..];
                 }
-                Ok(())
+                flush_written(*fd, args)
             }
             PathOrFileDescriptor::Path(path) => {
                 if let Some(error) = refuse_open_for_write(path.slice(), args.flag.as_int()) {
@@ -4602,7 +4605,7 @@ impl NodeFS {
                     let written = sys::write(file.fd(), data)?;
                     data = &data[written..];
                 }
-                Ok(())
+                flush_written(file.fd(), args)
             }
         }
     }
@@ -6728,11 +6731,7 @@ impl NodeFS {
             return Err(err);
         }
 
-        if args.flush {
-            let _ = sys::fsync(file.fd());
-        }
-
-        Ok(())
+        flush_written(file.fd(), args)
     }
 
     pub(crate) fn write_file(
@@ -7608,7 +7607,7 @@ impl NodeFS {
                     flags |= sys::O::EXCL;
                 }
 
-                let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+                let dest_file = cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
                 let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
@@ -7632,24 +7631,14 @@ impl NodeFS {
                 mode_ |= bun_sys::c::COPYFILE_EXCL;
             }
 
-            let first_try = Maybe::<ret::CopyFile>::errno_sys_p(
-                bun_sys::c::copyfile_rc(src, dest, mode_),
-                sys::Tag::copyfile,
-                src.as_bytes(),
-            );
-            match first_try {
-                None => return Ok(()),
-                Some(err) if err.get_errno() == E::ENOENT => {
-                    let _ = sys::Dir::cwd().make_path(paths::dirname_or_root(dest.as_bytes()));
-                    return Maybe::<ret::CopyFile>::errno_sys_p(
-                        bun_sys::c::copyfile_rc(src, dest, mode_),
-                        sys::Tag::copyfile,
-                        src.as_bytes(),
-                    )
-                    .unwrap_or(Ok(()));
-                }
-                Some(err) => return err,
-            }
+            return creating_parents(&mut true, dest.as_bytes(), || {
+                Maybe::<ret::CopyFile>::errno_sys_p(
+                    bun_sys::c::copyfile_rc(src, dest, mode_),
+                    sys::Tag::copyfile,
+                    src.as_bytes(),
+                )
+                .unwrap_or(Ok(()))
+            });
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -7691,7 +7680,7 @@ impl NodeFS {
                 flags |= sys::O::EXCL;
             }
 
-            let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+            let dest_file = cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
@@ -7841,7 +7830,7 @@ impl NodeFS {
                 flags |= sys::O::EXCL;
             }
 
-            let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+            let dest_file = cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
             let dest_fd = dest_file.fd();
 
             // No O_TRUNC at open: if src and dest resolve to the same inode,
@@ -7935,8 +7924,16 @@ impl NodeFS {
             if stat_ & sys::c::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                 let mut result = windows::CopyFileW(src, dest, mode.shouldnt_overwrite());
                 if result == Err(windows::Win32Error::PATH_NOT_FOUND) {
-                    let _ = sys::make_path::make_path(&sys::Dir::cwd(), up_to_last_sep(dest));
+                    let parent = up_to_last_sep(dest);
+                    let made = sys::make_path::make_path(&sys::Dir::cwd(), parent);
                     result = windows::CopyFileW(src, dest, mode.shouldnt_overwrite());
+                    if result == Err(windows::Win32Error::PATH_NOT_FOUND)
+                        && let Err(cause) = made
+                        && !matches!(cause.get_errno(), E::ENOENT | E::EEXIST)
+                    {
+                        let parent = path_to_show(paths::without_trailing_sep(parent));
+                        return Err(cause.with_path_and_syscall(&parent, sys::Tag::mkdir));
+                    }
                 }
                 if let Err(err) = result {
                     return Self::should_ignore_ebusy(
@@ -7993,32 +7990,6 @@ impl NodeFS {
         {
             let _ = (src, dest, mode, reuse_stat);
             Err(sys::Error::todo())
-        }
-    }
-
-    /// Shared `dest_fd:` block from the mac/linux/freebsd branches of
-    /// `copy_single_file_sync`.
-    /// Tries `open(dest, flags, mode)`; on ENOENT creates the
-    /// parent directory and retries once. Any other error is annotated with `dest`.
-    #[cfg(not(windows))]
-    fn cp_open_dest_with_mkdir(&mut self, dest: &ZStr, flags: i32, mode: Mode) -> Maybe<sys::File> {
-        match sys::open(dest, flags, mode) {
-            Ok(result) => Ok(sys::File::from_fd(result)),
-            Err(err) => {
-                if err.get_errno() == E::ENOENT {
-                    // Create the parent directory if it doesn't exist
-                    let mkdir_result = self.mkdir_recursive(&args::Mkdir {
-                        path: PathLike::borrowed(up_to_last_sep(dest)),
-                        recursive: true,
-                        ..Default::default()
-                    });
-                    mkdir_result?;
-                    if let Ok(result) = sys::open(dest, flags, mode) {
-                        return Ok(sys::File::from_fd(result));
-                    }
-                }
-                Err(err.with_path(dest.as_bytes()))
-            }
         }
     }
 
@@ -8494,6 +8465,32 @@ fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
 #[inline]
 fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+/// `{ flush: true }`. A pipe or a terminal has nothing to flush.
+fn flush_written(fd: FD, args: &args::WriteFile) -> Maybe<()> {
+    if !args.flush {
+        return Ok(());
+    }
+    // It would wait for the reader of a pipe.
+    #[cfg(windows)]
+    if let Ok(sys::FileKind::NamedPipe | sys::FileKind::CharacterDevice) =
+        sys::File::borrow(&fd).kind()
+    {
+        return Ok(());
+    }
+    match sys::fsync(fd) {
+        #[cfg(not(windows))]
+        Err(err) if [E::EINVAL, E::ENOTSUP, E::EOPNOTSUPP].contains(&err.get_errno()) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn cp_open_dest_with_mkdir(dest: &ZStr, flags: i32, mode: Mode) -> Maybe<sys::File> {
+    creating_parents(&mut true, dest.as_bytes(), || {
+        sys::File::open(dest, flags, mode)
+    })
 }
 
 #[cfg(unix)]

@@ -24,7 +24,7 @@ use core::ptr::NonNull;
 use bun_collections::HashMap;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, Strong, virtual_machine::VirtualMachine};
 use bun_lint_driver::js_plugin::{
-    Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
+    Demand, Engine, HEAVY, PluginError, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
     has_long_answer, is_last_call, is_same_for_all_files, program, rules_in_message,
 };
 use bun_options_types::schema::api::TransformOptions;
@@ -126,16 +126,16 @@ unsafe extern "C" {
 }
 
 /// Converts the thrown value to text. It can be any value, and the conversion runs plugin code, which can throw again.
-fn message_of(global: &JSGlobalObject, error: JSValue) -> Vec<u8> {
+fn error_of(global: &JSGlobalObject, error: JSValue) -> PluginError {
     if error.is_termination_exception() {
-        return b"JavaScript was stopped.".to_vec();
+        return PluginError::Stopped;
     }
     // `take_exception` returns the `JSC::Exception`, a cell that isn't a value. The thrown value is inside it.
     match error.to_error().unwrap_or(error).to_bun_string(global) {
-        Ok(text) => text.to_utf8().slice().to_vec(),
+        Ok(text) => PluginError::Thrown(text.to_utf8().slice().to_vec()),
         Err(_) => {
             global.clear_exception();
-            b"An exception was thrown.".to_vec()
+            PluginError::Unprintable
         }
     }
 }
@@ -204,7 +204,7 @@ pub(crate) fn ask(
 }
 
 /// Runs the program in this thread's new VM.
-fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
+fn start_program(vm: &VirtualMachine) -> Result<LintVm, PluginError> {
     let global = vm.global();
     crate::read_ahead::enable(vm, false);
     // Strict, so that a plugin's function can't reach the program's functions through `caller`.
@@ -219,7 +219,7 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
     let mut exception = JSValue::UNDEFINED;
     let program = jsc::cpp::Bun__REPL__evaluate(global, &source, name, &mut exception);
     if !exception.is_undefined() {
-        return Err(message_of(global, exception));
+        return Err(error_of(global, exception));
     }
     match program.call(
         global,
@@ -235,7 +235,7 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
                 allocated: Cell::new(0),
             })
         }
-        Err(error) => Err(message_of(global, global.take_exception(error))),
+        Err(error) => Err(error_of(global, global.take_exception(error))),
     }
 }
 
@@ -244,15 +244,8 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
 fn start_vm(
     log: &'static bun_ast::Log,
     cli_args: Option<&Arc<TransformOptions>>,
-) -> Result<(), Vec<u8>> {
+) -> Result<(), PluginError> {
     bun_core::scoped_log!(lint_js, "a VM begins");
-    let failed = |what: &str| {
-        [
-            b"Could not start JavaScript for the plugins: ",
-            what.as_bytes(),
-        ]
-        .concat()
-    };
     bun_ast::initialize_store();
     static ARGV: std::sync::LazyLock<Vec<Box<[u8]>>> =
         std::sync::LazyLock::new(|| bun_core::argv().iter().skip(1).map(Box::from).collect());
@@ -262,7 +255,8 @@ fn start_vm(
         thread: jsc::virtual_machine::VmThread::Auxiliary,
         ..Default::default()
     };
-    let vm = VirtualMachine::init(log, options).map_err(|error| failed(error.name()))?;
+    let vm =
+        VirtualMachine::init(log, options).map_err(|error| PluginError::NoVm(Arc::new(error)))?;
     // Transpile on this thread. It would only wait for the result anyway.
     vm.transpiler_store.enabled.set(false);
     vm.transpiler
@@ -275,14 +269,14 @@ fn start_vm(
             t.resolver.opts.packages_require_like_node();
             t.configure_defines()
         })
-        .map_err(|error| failed(error.name()))?;
+        .map_err(|error| PluginError::NoVm(Arc::new(error)))?;
     vm.load_extra_env();
     Ok(())
 }
 
 /// Returns `vm`'s `LintVm`, and runs the program first if it hasn't run yet. `vm` is this thread's VM, and the caller
 /// holds its lock.
-fn program_of(vm: &VirtualMachine) -> Result<&'static LintVm, Vec<u8>> {
+fn program_of(vm: &VirtualMachine) -> Result<&'static LintVm, PluginError> {
     let slot = crate::jsc_hooks::lint_vm();
     match slot.get() {
         Some(state) => Ok(&**state),
@@ -297,7 +291,12 @@ fn program_of(vm: &VirtualMachine) -> Result<&'static LintVm, Vec<u8>> {
 struct ThreadVm;
 
 impl Vm for ThreadVm {
-    fn call(&mut self, kind: u32, content: &[u8], serve: &mut Serve) -> Result<Vec<u8>, Vec<u8>> {
+    fn call(
+        &mut self,
+        kind: u32,
+        content: &[u8],
+        serve: &mut Serve,
+    ) -> Result<Vec<u8>, PluginError> {
         let vm = VirtualMachine::get();
         vm.run_with_api_lock(|| {
             let global = vm.global();
@@ -309,7 +308,7 @@ impl Vm for ThreadVm {
             let result = {
                 let _scope = vm.enter_event_loop_scope();
                 (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
-                    .map_err(|error| message_of(global, global.take_exception(error)))?
+                    .map_err(|error| error_of(global, global.take_exception(error)))?
             };
             let mut returned = result;
             if let Some(promise) = result.as_any_promise() {
@@ -324,20 +323,18 @@ impl Vm for ThreadVm {
                     // count isn't 0.
                     vm.unhandled_error_counter.set(0);
                     if !vm.is_event_loop_alive() {
-                        return Err(
-                            b"A promise never settled, and nothing is left to wait for.".to_vec()
-                        );
+                        return Err(PluginError::NeverSettled);
                     }
                     vm.auto_tick();
                 }
                 returned = promise.result(global.vm());
                 if promise.status() == jsc::js_promise::Status::Rejected {
-                    return Err(message_of(global, returned));
+                    return Err(error_of(global, returned));
                 }
             }
             match returned.to_bun_string(global) {
                 Ok(text) => Ok(text.to_utf8().slice().to_vec()),
-                Err(error) => Err(message_of(global, global.take_exception(error))),
+                Err(error) => Err(error_of(global, global.take_exception(error))),
             }
         })
     }
@@ -408,7 +405,7 @@ impl Start {
     }
 
     /// As [`start_vm`].
-    fn start_vm(&self, log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
+    fn start_vm(&self, log: &'static bun_ast::Log) -> Result<(), PluginError> {
         let mut first = None;
         self.initialize.call_once(|| {
             // A no-op if a regular expression in a config has already started JSC (`bun_yarr`).
@@ -637,7 +634,7 @@ enum Said {
     Request(Request),
     Answer(Vec<u8>),
     /// And [`SPARE`]
-    Returned(Result<Vec<u8>, Vec<u8>>, Vec<u8>),
+    Returned(Result<Vec<u8>, PluginError>, Vec<u8>),
 }
 
 impl Line {
@@ -666,7 +663,12 @@ struct Remote<'c> {
 }
 
 impl Vm for Remote<'_> {
-    fn call(&mut self, kind: u32, content: &[u8], serve: &mut Serve) -> Result<Vec<u8>, Vec<u8>> {
+    fn call(
+        &mut self,
+        kind: u32,
+        content: &[u8],
+        serve: &mut Serve,
+    ) -> Result<Vec<u8>, PluginError> {
         let (crew, by) = (self.crew, self.by);
         let rules = rules_in_message(kind, content);
         let likely = rules.and_then(|rules| {
@@ -749,8 +751,8 @@ enum Activity {
 struct Member {
     /// `None` until it runs.
     thread: Option<ThreadId>,
-    /// Why it failed to get a VM. It still takes work, and fails it with this message.
-    failure: Option<Vec<u8>>,
+    /// Why it failed to get a VM. It still takes work, and fails it with this.
+    failure: Option<PluginError>,
     /// How many calls its VM has answered.
     calls: u8,
     activity: Activity,
@@ -846,11 +848,16 @@ struct Crew {
 struct Own<'c> {
     crew: &'c Arc<Crew>,
     at: usize,
-    failure: Option<Vec<u8>>,
+    failure: Option<PluginError>,
 }
 
 impl Vm for Own<'_> {
-    fn call(&mut self, kind: u32, content: &[u8], serve: &mut Serve) -> Result<Vec<u8>, Vec<u8>> {
+    fn call(
+        &mut self,
+        kind: u32,
+        content: &[u8],
+        serve: &mut Serve,
+    ) -> Result<Vec<u8>, PluginError> {
         let returned = match &self.failure {
             Some(failure) => Err(failure.clone()),
             None => ThreadVm.call(kind, content, serve),
@@ -869,7 +876,7 @@ impl Crew {
 
     /// Starts members while there's work that no member is going to take soon, and another VM is worth it and fits.
     /// `Err` if a thread couldn't be started.
-    fn start_more(crew: &Arc<Crew>, state: &mut CrewState) -> Result<(), Vec<u8>> {
+    fn start_more(crew: &Arc<Crew>, state: &mut CrewState) -> Result<(), PluginError> {
         loop {
             let free =
                 |it: &&Member| !it.is_freed && (it.activity == Activity::Idle || it.is_starting());
@@ -897,7 +904,7 @@ impl Crew {
                     bun_ast::Log::default()
                         .with_static(|log| Crew::run_member(&for_thread, at, log))
                 })
-                .map_err(|_| b"Could not start a thread for the plugins.".to_vec())?;
+                .map_err(|_| PluginError::NoThread)?;
             if state.all.is_empty() {
                 state.memory.begin(crew.demand.left());
             }
@@ -1229,7 +1236,7 @@ impl Crew {
         crew: &Arc<Crew>,
         size: usize,
         then: &mut (dyn FnMut(&mut dyn Vm) + Send),
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), PluginError> {
         let mut job = Job(then);
         let ticket = Arc::<Ticket>::default();
         let mut state = crew.state.lock();
@@ -1254,7 +1261,7 @@ impl Crew {
         crew: &Arc<Crew>,
         work: &dyn Work,
         meanwhile: &mut dyn FnMut(),
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), PluginError> {
         let mut state = crew.state.lock();
         debug_assert!(state.shared.is_none());
         state.calls += 1;
@@ -1320,14 +1327,18 @@ impl Engine for Engines {
         HELPER.get().is_some() || self.0.here().is_some()
     }
 
-    fn with_vm_here(&self, size: usize, then: &mut dyn FnMut(&mut dyn Vm)) -> Result<(), Vec<u8>> {
+    fn with_vm_here(
+        &self,
+        size: usize,
+        then: &mut dyn FnMut(&mut dyn Vm),
+    ) -> Result<(), PluginError> {
         if let Some(helper) = HELPER.get() {
             Crew::with_vm_for(&self.0, helper, size, then);
             return Ok(());
         }
         match self.0.here() {
             Some(at) => Crew::with_vm_of(&self.0, at, size, then),
-            None => return Err(b"This thread cannot run the plugins.".to_vec()),
+            None => return Err(PluginError::WrongThread),
         }
         Ok(())
     }
@@ -1336,7 +1347,7 @@ impl Engine for Engines {
         &self,
         size: usize,
         then: &mut (dyn FnMut(&mut dyn Vm) + Send),
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), PluginError> {
         if let Some(helper) = HELPER.get() {
             Crew::with_vm_for(&self.0, helper, size, then);
             return Ok(());
@@ -1348,7 +1359,7 @@ impl Engine for Engines {
         Ok(())
     }
 
-    fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), Vec<u8>> {
+    fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), PluginError> {
         Crew::work_off(&self.0, work, meanwhile)
     }
 

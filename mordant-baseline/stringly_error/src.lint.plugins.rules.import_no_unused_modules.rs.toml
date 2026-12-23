@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/rules/import_no_unused_modules.rs" = 1

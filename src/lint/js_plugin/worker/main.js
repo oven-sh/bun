@@ -79,7 +79,8 @@ function thrownInCreate(error) {
   if (typeof error !== "object" && typeof error !== "function") {
     return [null, `Cannot create property 'message' on ${typeof error} '${String(error)}'`, null];
   }
-  return [currentRule.position, messageOf(error, it => `${it.message}`), "create"];
+  const message = messageOf(error, it => `${it.message}`);
+  return failureOf(error, currentRule.position, message, "create");
 }
 
 const LOAD = 1;
@@ -90,6 +91,7 @@ const DONE = "0";
 const FAILED = "1";
 const NEEDS_PLUGINS = "2";
 const NEEDS_SETTINGS = "6";
+const NOT_FOUND = "8";
 
 // The content of the message that is being handled.
 const MESSAGE = 0;
@@ -201,6 +203,9 @@ async function locatedPlugin(location, prefix) {
 
 const isPathOfPlugin = specifier => /^\.{0,2}[\\/]/u.test(specifier) || nodePath.isAbsolute(specifier);
 
+// What `fileOfPlugin` has thrown for a name that nothing has.
+const notFound = new WeakSet();
+
 // The file that `specifier` is: a path, relative to `directory`, or a package that is looked for from there.
 function fileOfPlugin(directory, specifier) {
   const wanted = isPathOfPlugin(specifier) ? nodePath.resolve(directory, specifier) : specifier;
@@ -212,11 +217,21 @@ function fileOfPlugin(directory, specifier) {
     try {
       file = Bun.resolveSync(wanted, directory);
     } catch {
+      // Bun has the same code for a URL and for a name that is too long.
+      const isMissing =
+        error instanceof ResolveMessage
+          ? error.requireStack && error.specifier === specifier
+          : error?.code === "MODULE_NOT_FOUND";
+      if (isMissing) notFound.add(error);
       throw error;
     }
   }
   // `fs` is what it is called.
-  if (!nodePath.isAbsolute(file)) throw new Error(`Cannot find module '${specifier}'`);
+  if (!nodePath.isAbsolute(file)) {
+    const error = new Error(`Cannot find module '${specifier}'`);
+    notFound.add(error);
+    throw error;
+  }
   // One file is one plugin, however it is written.
   return realpathSync(file);
 }
@@ -277,8 +292,8 @@ function exportedObjects() {
   return exported;
 }
 
-// Why the last module of a rule could not be loaded.
-let whyNoRule = "";
+// Why the last module of a rule could not be loaded: `{ module, error }`.
+let whyNoRule = null;
 
 // What `lint` returns if there is something in `toImport`.
 const NEEDS_MODULES = Symbol("modules");
@@ -300,11 +315,11 @@ async function importAll(modules) {
 // The rule that is there. `undefined`: it cannot be had without its plugin.
 function ruleAt(location) {
   const started = performance.now();
-  whyNoRule = "";
+  whyNoRule = null;
   try {
     return exportedAt(require(location.module), location.export);
   } catch (error) {
-    whyNoRule = ` ${location.module}: ${messageOf(error)}`;
+    whyNoRule = { module: location.module, error };
     return undefined;
   } finally {
     loadingTime += performance.now() - started;
@@ -366,10 +381,34 @@ async function loadPlugin([location, position, firstRule]) {
 
 // ------------- types -------------
 
-// What a rule reads from the types and isn't known here. The other side knows this text: `UNKNOWN_TYPE_INFORMATION` in `host.rs`.
+// By what is thrown here at a rule that wants types: `wanted` of `FAILED` in `wire.rs`.
+const wantedTypes = new WeakMap();
+function throwForTypes(error, wanted) {
+  wantedTypes.set(error, wanted);
+  throw error;
+}
+
+// What `getParserServices` of `@typescript-eslint/utils` throws, in every version. For oxlint the class precedes the message.
+const ofGetParserServices = /^(?:Error: )?You have used a rule which requires /;
+
+// `wanted` for an error that isn't thrown here. A rule can catch a `Refusal` and throw its message in an error of its own.
+function wantedBy(message) {
+  if (!ofGetParserServices.test(message)) return false;
+  return lastRefusal !== null && message.includes(lastRefusal.message) ? lastRefusal.what : true;
+}
+
+// See `FAILED` in `wire.rs`.
+function failureOf(error, position, message, line) {
+  return [position, message, line, wantedTypes.get(error) ?? wantedBy(message)];
+}
+
+// What a rule reads from the types and isn't known here.
 class Refusal extends Error {}
+let lastRefusal = null;
 function refuse(what) {
-  throw new Refusal(`You have used a rule which requires type information that bun lint does not have: ${what}`);
+  const message = `You have used a rule which requires type information that bun lint does not have: ${what}`;
+  lastRefusal = { what, message };
+  throwForTypes(new Refusal(message), what);
 }
 
 // What `refuse` threw on the file and the rule didn't catch, by the position of the rule. Such a rule is not called again, and the
@@ -380,7 +419,8 @@ let refusals = new Map();
 // that can be refused.
 function continuesAfter(entry, error) {
   if (!(error instanceof Refusal)) return false;
-  refusals.set(entry.position, fileSettings.freezes ? saidByOxlint(error) : error.message);
+  const message = fileSettings.freezes ? saidByOxlint(error) : error.message;
+  refusals.set(entry.position, failureOf(error, entry.position, message, null));
   return refusals.size < (typed?.asked.size ?? 0);
 }
 
@@ -463,7 +503,7 @@ function readTypes() {
   };
   const getTypeAtLocation = node => {
     // The file is linted again, with types.
-    if (words[1] === 0) throw new Error("You have used a rule which requires type information.");
+    if (words[1] === 0) throwForTypes(new Error("You have used a rule which requires type information."), true);
     const kind = [node, node.parent ?? node].map(it => native.typeId(it.type));
     const at = find(node.range[0], node.range[1], kind[0]);
     if (at === -1) {
@@ -972,8 +1012,10 @@ function configure(id, position) {
   }
   const found = ofPlugin !== undefined ? ofPlugin.plugin.rules[ofPlugin.name] : location && ruleAt(location);
   if (found === undefined || found === null) {
-    if (loadedPlugins.has(pluginPosition))
-      throw new Error(`The plugin no longer has the rule '${ruleId}'.${whyNoRule}`);
+    if (loadedPlugins.has(pluginPosition)) {
+      const why = whyNoRule === null ? "" : ` ${whyNoRule.module}: ${messageOf(whyNoRule.error)}`;
+      throw new Error(`The plugin no longer has the rule '${ruleId}'.${why}`);
+    }
     return pluginPosition;
   }
   // A function is a rule without `meta`, as for ESLint until version 8.
@@ -1469,7 +1511,8 @@ const lacksSomething =
 // What the other side calls, with what the message is. Returns the result, or a promise of it.
 function handle(kind) {
   if (!hasStarted) start();
-  const again = it => (it[0] === FAILED && lacksSomething.test(it) && lazy?.loadAll() ? respond(kind) : it);
+  const hasFailed = it => it[0] === FAILED || it[0] === NOT_FOUND;
+  const again = it => (hasFailed(it) && lacksSomething.test(it) && lazy?.loadAll() ? respond(kind) : it);
   let returned = respond(kind);
   returned = typeof returned === "string" ? again(returned) : returned.then(again);
   if (!measuresLoading) return returned;
@@ -1488,7 +1531,7 @@ function respond(kind) {
   if (kind === LOAD) {
     return loadPlugin(askForJson(MESSAGE)).then(
       described => DONE + stringify(described),
-      error => FAILED + describeLoadError(error),
+      error => (notFound.has(error) ? NOT_FOUND : FAILED) + describeLoadError(error),
     );
   }
   try {
@@ -1496,22 +1539,22 @@ function respond(kind) {
     if (missing === NEEDS_MODULES) return importAll(toImport.splice(0)).then(() => respond(kind));
     if (missing === NEEDS_SETTINGS) return `${NEEDS_SETTINGS}[]`;
     if (missing !== null) return NEEDS_PLUGINS + JSON.stringify(missing);
-    if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
+    if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals.values()).flat());
     const used = usedVariables();
     native.sendReports();
     return used.length === 0 ? DONE : DONE + JSON.stringify(used);
   } catch (error) {
     // Without these rules, it's thrown again.
-    if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
+    if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals.values()).flat());
     // The node is the plugin's to change.
     let line = null;
     try {
       line = Number(currentNode.loc.start.line);
     } catch {}
     if (fileSettings?.freezes)
-      return FAILED + JSON.stringify([currentRule?.position ?? null, saidByOxlint(error), line]);
+      return FAILED + JSON.stringify(failureOf(error, currentRule?.position ?? null, saidByOxlint(error), line));
     if (isCreating) return FAILED + JSON.stringify(thrownInCreate(error));
-    return FAILED + JSON.stringify([currentRule?.position ?? null, messageOf(error), line]);
+    return FAILED + JSON.stringify(failureOf(error, currentRule?.position ?? null, messageOf(error), line));
   } finally {
     reset();
   }

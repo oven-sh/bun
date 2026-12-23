@@ -2072,6 +2072,8 @@ impl RendererImpl for Builder<'_> {
             }
             // The whitespace before it isn't part of the text.
             TextType::Softbr => {
+                // The range starts at the spaces that the parser dropped. A text node starts after them.
+                self.inline_range.0 = self.inline_range.1.saturating_sub(1);
                 let so_far = match self.text_range {
                     Some((start, end)) if self.text_matches_source => {
                         &self.text[start as usize..end as usize]
@@ -2092,6 +2094,13 @@ impl RendererImpl for Builder<'_> {
                 });
                 if self.guarded_break.is_none() {
                     self.add_text(b"\n", whitespace_len == 0);
+                } else if let Some((start, end)) = self.text_range {
+                    // The words of the text are sliced from this range, and the break can turn into a blank of its
+                    // own. A blank that an entity stands for is not in the range as a blank, and stays.
+                    let source = self.text.get(start as usize..end as usize);
+                    let blanks = source.unwrap_or_default().iter().rev();
+                    let blanks = blanks.take(whitespace_len).take_while(|it| is_white(it));
+                    self.text_range = Some((start, end - blanks.count() as u32));
                 }
             }
             TextType::Br => {

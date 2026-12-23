@@ -110,7 +110,9 @@ pub trait RendererImpl {
         false
     }
     /// Before `enter_span`: where its opening marker is. Before `leave_span`:
-    /// its closing marker. Before `text` in a line: where that is written.
+    /// its closing marker. Before `text` in a line: where that is written. A
+    /// line break starts where the text before it ends: the blanks or the
+    /// backslash before the end of the line are in it.
     /// Before `enter_block` of a row of a table: the row. Of a cell: what is
     /// between its pipes.
     fn inline_source(&mut self, _beg: OFF, _end: OFF) {}

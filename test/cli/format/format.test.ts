@@ -2474,6 +2474,12 @@ describe.concurrent("bun fmt", () => {
         ["text\n     ___\n", "text ___\n", "text\n___\n"],
         ["text\n     <div>\nmore\n", "text <div>\nmore\n", "text\n<div>\nmore\n"],
         ["text\n     <!-- c -->\nmore\n", "text <!-- c -->\nmore\n", "text\n<!-- c -->\nmore\n"],
+        // With a blank at the end of the line above, there is still one space between the two. A blank that is
+        // written as an entity stays.
+        ["text \n     <div>\nmore\n", "text <div>\nmore\n", "text\n<div>\nmore\n"],
+        ["text\t\n     <div>\nmore\n", "text <div>\nmore\n", "text\n<div>\nmore\n"],
+        ["text \t\n     ___\n", "text ___\n", "text\n___\n"],
+        ["text&#9;\n     <div>\nmore\n", "text&#9; <div>\nmore\n", "text&#9;\n<div>\nmore\n"],
         [
           "| a | b |\n     | - | - |\n| c | d |\n",
           "| a | b | | - | - |\n| c | d |\n",

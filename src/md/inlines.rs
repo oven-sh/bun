@@ -426,19 +426,20 @@ impl Parser<'_> {
                             }
                             is_hard = sp == spaces
                                 || !compat::tab_before_the_blanks_is_no_hard_break(&self.flags);
-                            if is_hard {
-                                emit_end = sp;
-                            }
                         }
+                        // The blanks before a line break are not text, whether it is hard or soft.
+                        emit_end = sp;
                     }
                     flush_text!(emit_end);
-                    if is_hard {
-                        self.at(base + emit_end, base + i + 1);
-                        self.emit_text(TextType::Br, b"")?;
-                    } else {
-                        self.at(base + i, base + i + 1);
-                        self.emit_text(TextType::Softbr, b"")?;
-                    }
+                    self.at(base + emit_end, base + i + 1);
+                    self.emit_text(
+                        if is_hard {
+                            TextType::Br
+                        } else {
+                            TextType::Softbr
+                        },
+                        b"",
+                    )?;
                     i += 1;
                     text_start = i;
                     continue;

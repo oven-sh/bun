@@ -2112,6 +2112,47 @@ test("after an empty list item and a blank line in a block quote, indentation is
   expect(Markdown.html("> > -\n> >\n> >     a")).toBe(quote(quote(`${list}<pre><code>a\n</code></pre>\n`)));
 });
 
+// https://github.com/oven-sh/bun/issues/51335
+describe("the spaces at the end of a line before a soft line break", () => {
+  test.each([
+    ["foo \nbar\n", "<p>foo\nbar</p>\n"],
+    // CommonMark 0.31.2, example 649.
+    ["foo \n baz\n", "<p>foo\nbaz</p>\n"],
+    ["foo \r\nbar\n", "<p>foo\nbar</p>\n"],
+    ["*foo* \nbar\n", "<p><em>foo</em>\nbar</p>\n"],
+    ["*foo \nbar*\n", "<p><em>foo\nbar</em></p>\n"],
+    ["`a` \nbar\n", "<p><code>a</code>\nbar</p>\n"],
+    ["[a](b) \nbar\n", '<p><a href="b">a</a>\nbar</p>\n'],
+    ["[a \nb](u)\n", '<p><a href="u">a\nb</a></p>\n'],
+    ['[a](b "t \nu") \nbar\n', '<p><a href="b" title="t \nu">a</a>\nbar</p>\n'],
+    ["![a \nb](u)\n", '<p><img src="u" alt="a b" /></p>\n'],
+    ["- foo \n  bar\n", "<ul>\n<li>foo\nbar</li>\n</ul>\n"],
+    ["> foo \n> bar\n", "<blockquote>\n<p>foo\nbar</p>\n</blockquote>\n"],
+    ["Foo \nbar\n===\n", "<h1>Foo\nbar</h1>\n"],
+    // Only spaces: a tab stays, as in commonmark.js and markdown-it.
+    ["foo\t \nbar\n", "<p>foo\t\nbar</p>\n"],
+  ])("are not text: %j", (text, html) => {
+    expect(Markdown.html(text)).toBe(html);
+  });
+
+  test.each([
+    ["foo\nbar\n", "<p>foo\nbar</p>\n"],
+    ["foo\t\nbar\n", "<p>foo\t\nbar</p>\n"],
+    ["foo  \nbar\n", "<p>foo<br />\nbar</p>\n"],
+    ["foo \\\nbar\n", "<p>foo <br />\nbar</p>\n"],
+    // CommonMark 0.31.2, example 335.
+    ["`foo   bar \nbaz`\n", "<p><code>foo   bar  baz</code></p>\n"],
+    ['<a  \nhref="x">t</a>\n', '<p><a  \nhref="x">t</a></p>\n'],
+  ])("what is not such a space stays: %j", (text, html) => {
+    expect(Markdown.html(text)).toBe(html);
+  });
+
+  test("ansi() writes one space for the line break", () => {
+    expect(Bun.stripANSI(Markdown.ansi("foo \nbar\n"))).toBe("foo bar\n");
+    expect(Bun.stripANSI(Markdown.ansi("*foo* \nbar\n"))).toBe("foo bar\n");
+  });
+});
+
 // What some scan once started again for each repetition, and what is like it, weighed against as many bytes of prose by
 // the time of the processor: that holds on a busy machine and in a debug build.
 test.each([

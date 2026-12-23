@@ -6,9 +6,9 @@ pub(crate) use crate::elf_program_headers::tests::toy_elf;
 use crate::elf_program_headers::tests::{
     BASE_ADDRESS, BUILD_ID_NOTE_SIZE, CAPACITY_IN_PLACE, DATA_INDEX, DYNAMIC_INDEX, EHDR_SIZE,
     LOADER_PATH, NOTE_HEADER_SIZE, NOTES_OFFSET, PATH_OFFSET_IN_PLACE, PHDR_SIZE, PT_DYNAMIC,
-    RODATA_OFFSET, ROOM_CAPACITY, ROOM_OFFSET, STACK_INDEX, SegmentInFront, TEXT_INDEX,
-    TOY_SEGMENT_COUNT, edit_header, edit_segment, edited, is_zero_at, segments_of_type,
-    with_segment_in_front,
+    RODATA_OFFSET, ROOM_CAPACITY, ROOM_NOTE_OFFSET, STACK_INDEX, SegmentInFront, TEXT_INDEX,
+    TOY_SEGMENT_COUNT, assert_table_at_start, edit_header, edit_segment, edited, is_zero_at,
+    segments_of_type, with_segment_in_front, with_table_in_room,
 };
 use crate::elf_program_headers::{PAYLOAD_SEGMENT_COUNT, PT_NOTE, find_reserved_segment};
 use bun_sys::elf::PT_INTERP;
@@ -23,10 +23,15 @@ fn toy() -> Vec<u8> {
 pub(crate) const HEADERS_WITH_ONE_CUT: usize =
     TOY_SEGMENT_COUNT as usize + PAYLOAD_SEGMENT_COUNT + 1;
 
+/// A room that ends where the table has `header_count` headers and the note of the room has no descriptor left.
 pub(crate) fn limit_header_room(elf: &mut [u8], header_count: usize) {
-    let room_size = (header_count as u64 * PHDR_SIZE) as u32;
+    let room_end = EHDR_SIZE + header_count as u64 * PHDR_SIZE + NOTE_HEADER_SIZE;
+    let room_size = (room_end - NOTES_OFFSET - NOTE_HEADER_SIZE) as u32;
     elf[NOTES_OFFSET as usize + size_of::<u32>()..][..size_of::<u32>()]
         .copy_from_slice(&room_size.to_le_bytes());
+    edit_section(elf, ".note.bun", |section| {
+        section.sh_size = room_end - NOTES_OFFSET
+    });
 }
 
 fn for_each_toy(check: impl Fn(&[u8])) {
@@ -184,14 +189,21 @@ fn assert_dynamic_segment(original: &[u8], trimmed: &[u8]) {
 }
 
 fn assert_notes_outside_room(original: &[u8], trimmed: &[u8]) {
-    for (old, new) in pair_unsplit_segments(original, trimmed, PT_NOTE) {
-        let build_id_note = old.p_filesz - BUILD_ID_NOTE_SIZE;
-        let extents = [(0, NOTE_HEADER_SIZE), (build_id_note, BUILD_ID_NOTE_SIZE)];
-        for (distance, size) in extents {
-            let old_bytes = bytes_at(original, old.p_offset + distance, size);
-            let new_bytes = bytes_at(trimmed, new.p_offset + distance, size);
-            assert!(old_bytes.is_some() && new_bytes == old_bytes);
-        }
+    let old_segments = segments_of_type(original, PT_NOTE);
+    let new_segments = segments_of_type(trimmed, PT_NOTE);
+    assert_eq!(new_segments.len(), old_segments.len());
+    for (old, new) in old_segments.iter().zip(&new_segments) {
+        // The note of the room loses what the table takes. The notes behind it stay.
+        assert_eq!(new.p_vaddr + new.p_filesz, old.p_vaddr + old.p_filesz);
+        assert_eq!(new.p_vaddr - new.p_offset, old.p_vaddr - old.p_offset);
+        let room_note = &original[old.p_offset as usize..][..NOTE_HEADER_SIZE as usize];
+        let left = bytes_at(trimmed, new.p_offset, NOTE_HEADER_SIZE).unwrap();
+        assert!(left[size_of::<u64>()..] == room_note[size_of::<u64>()..]);
+        let old_end = old.p_offset + old.p_filesz - BUILD_ID_NOTE_SIZE;
+        let new_end = new.p_offset + new.p_filesz - BUILD_ID_NOTE_SIZE;
+        let old_bytes = bytes_at(original, old_end, BUILD_ID_NOTE_SIZE);
+        let new_bytes = bytes_at(trimmed, new_end, BUILD_ID_NOTE_SIZE);
+        assert!(old_bytes.is_some() && new_bytes == old_bytes);
     }
 }
 
@@ -303,8 +315,12 @@ fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
 
 fn remove_from_linked_toy(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
     let trimmed = remove_and_verify(original, cuts);
-    assert_table_at(&trimmed, ROOM_OFFSET);
-    assert!(is_zero_at(&trimmed, EHDR_SIZE, NOTES_OFFSET - EHDR_SIZE));
+    assert_table_at(&trimmed, EHDR_SIZE);
+    assert_table_at_start(&trimmed);
+    assert_eq!(
+        segments_of_type(&trimmed, PT_NOTE)[0].p_offset,
+        ROOM_NOTE_OFFSET
+    );
 
     let removed_size: u64 = cuts.iter().map(|cut| cut.len()).sum();
     let added_sections = sections(&trimmed).len() - sections(original).len();
@@ -441,7 +457,8 @@ fn reserves_payload_segments_without_cuts() {
         assert_notes_outside_room(original, &reserved);
         assert_reserved_segment(&reserved, &[]);
         assert_section_table(original, &reserved, &[]);
-        assert_table_at(&reserved, ROOM_OFFSET);
+        assert_table_at(&reserved, EHDR_SIZE);
+        assert_table_at_start(&reserved);
         assert_eq!(
             find_reserved_segment(&reserved).unwrap().header_count,
             PAYLOAD_SEGMENT_COUNT
@@ -516,10 +533,15 @@ fn template_with_an_occupied_segment_in_front_has_no_cuts() {
 #[test]
 fn table_that_was_in_the_room_stays_in_the_segment_in_front() {
     let linked = toy();
-    let before = remove_and_verify(&linked, &[text_pages(&linked, 1..2)]);
+    let headers = ProgramHeaderTable::read(&linked, &read_ehdr(&linked))
+        .unwrap()
+        .headers;
+    let before = remove_and_verify(
+        &with_table_in_room(&linked, &headers),
+        &[text_pages(&linked, 1..2)],
+    );
     let (original, shift) = with_segment_in_front(&before, SegmentInFront::WholePage);
     assert_eq!(read_ehdr(&original).e_phoff, EHDR_SIZE);
-    assert!(!is_zero_at(&original, shift + ROOM_OFFSET, PHDR_SIZE));
 
     let trimmed = remove_and_verify(&original, &[text_pages(&linked, 3..6)]);
     assert_table_in_front(&trimmed, shift);
@@ -567,7 +589,7 @@ fn second_call_replaces_reserved_segment() {
 
     let twice = remove_and_verify(&once, &[second]);
     assert_retained_bytes(&original, &twice, &[first, second]);
-    assert_table_at(&twice, ROOM_OFFSET);
+    assert_table_at(&twice, EHDR_SIZE);
     let reserved_address = |elf: &[u8]| find_reserved_segment(elf).unwrap().address;
     assert_eq!(reserved_address(&twice), reserved_address(&once));
     assert_eq!(segments_of_type(&twice, PT_LOAD).len(), 5);
@@ -709,7 +731,7 @@ fn previous_table_after_cuts_is_cleared() {
     let cut = text_pages(&original, 2..4);
     let trimmed = remove_and_verify(&original, &[cut]);
     let moved_table_offset = appended_table_offset - cut.len();
-    assert_table_at(&trimmed, ROOM_OFFSET);
+    assert_table_at(&trimmed, EHDR_SIZE);
     assert!(is_zero_at(
         &trimmed,
         moved_table_offset,

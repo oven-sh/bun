@@ -3916,6 +3916,37 @@ describe("fs.exists", () => {
 });
 
 describe("rm", () => {
+  it.skipIf(!isMacOS || process.getuid?.() === 0)(
+    "preserves a child permission error during recursive removal",
+    async () => {
+      using dir = tempDir("fs-rm-child-eacces", {
+        "sync/locked/file.txt": "sync",
+        "async/locked/file.txt": "async",
+      });
+      const syncRoot = join(String(dir), "sync");
+      const syncLocked = join(syncRoot, "locked");
+      const asyncRoot = join(String(dir), "async");
+      const asyncLocked = join(asyncRoot, "locked");
+      fs.chmodSync(syncLocked, 0o500);
+      fs.chmodSync(asyncLocked, 0o500);
+      try {
+        let syncError: unknown;
+        try {
+          rmSync(syncRoot, { recursive: true, force: true });
+        } catch (error) {
+          syncError = error;
+        }
+        expect(syncError).toMatchObject({ code: "EACCES" });
+        await expect(promises.rm(asyncRoot, { recursive: true, force: true })).rejects.toMatchObject({
+          code: "EACCES",
+        });
+      } finally {
+        fs.chmodSync(syncLocked, 0o700);
+        fs.chmodSync(asyncLocked, 0o700);
+      }
+    },
+  );
+
   it.skipIf(!isWindows).each(["", "\\"])("removes a directory that is written as a device path (%j)", end => {
     using dir = tempDir("rm-device-path", { "sub/a.txt": "" });
     rmSync(`\\\\.\\${dir}\\sub${end}`, { recursive: true, force: true });

@@ -1,8 +1,10 @@
 // --explain=trim says where: each way in which code that the compiler has not seen can come to run has a `blocked by` line with the place in the program,
 // each feature that is kept because the program uses it has the place where the program names the API, and so has a locale that is no constant.
+// A `uses` line has a place where the compiler found the item, if it recorded one: in the program, or in one of Bun's own modules.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
+import { withoutPlace } from "./runtime-use-harness";
 import { describe, test } from "./supported";
 
 const build = ["build", "--compile", "--aot", "--outfile", "main"];
@@ -379,3 +381,82 @@ describe.concurrent(
     });
   },
 );
+
+describe.concurrent("what the program uses has a place where the compiler found it", () => {
+  const text = [
+    `import { fileURLToPath } from "node:url";`,
+    `console.log(new Bun.Glob("*.ts").match(fileURLToPath("file:///a.ts")));`,
+    `console.log(typeof Bun.hash === "function" && Bun.hash("a"));`,
+  ].join("\n");
+  // One report for the tests.
+  let asked: ReturnType<typeof report> | undefined;
+  const usesOf = async () => (await (asked ??= report(text))).lines.filter(line => line.startsWith("uses "));
+  const used = (uses: string[], item: string) =>
+    uses.filter(line => line === `uses ${item}` || line.startsWith(`uses ${item} at `));
+
+  test("a member, its holder and a method that the program names have the place in the program", async () => {
+    const uses = await usesOf();
+    expect({
+      member: used(uses, "Bun Glob"),
+      holder: used(uses, "global Bun"),
+      method: used(uses, "console log"),
+    }).toEqual({
+      member: ["uses Bun Glob at main.ts:3:17"],
+      holder: ["uses global Bun at main.ts:3:17"],
+      method: ["uses console log at main.ts:3:1"],
+    });
+  });
+
+  // The compiler keeps the lowest place where the program names an item, whether it uses the item there or only tests it. A `kept` line has the same place.
+  test.failing(
+    "a member that the program tests before it calls it has the place of the call: not yet: the place is the test",
+    async () => {
+      expect(used(await usesOf(), "Bun hash")).toEqual(["uses Bun hash at main.ts:4:47"]);
+    },
+  );
+  test("a member that the program tests before it calls it: what the report says today", async () => {
+    expect(used(await usesOf(), "Bun hash")).toEqual(["uses Bun hash at main.ts:4:20"]);
+  });
+
+  // The compiler records no place for an import statement. What a file imports has the start of that file, as on a `kept` line.
+  const imported = (uses: string[]) => [...used(uses, "module node:url"), ...used(uses, "node:url fileURLToPath")];
+  test.failing(
+    "a module that the program imports, and what it imports of it, have the place of the import statement: not yet: the place is the start of the file",
+    async () => {
+      expect(imported(await usesOf())).toEqual([
+        "uses module node:url at main.ts:2:1",
+        expect.stringMatching(/^uses node:url fileURLToPath at main\.ts:2:\d+$/),
+      ]);
+    },
+  );
+  test("a module that the program imports: what the report says today", async () => {
+    expect(imported(await usesOf())).toEqual([
+      "uses module node:url at main.ts:1:1",
+      "uses node:url fileURLToPath at main.ts:1:1",
+    ]);
+  });
+
+  test.failing(
+    "a module that only one of Bun's own modules loads has the statement of the program that leads there: not yet: the place is in the module that loads it",
+    async () => {
+      expect(used(await usesOf(), "module internal/url")).toEqual([
+        expect.stringMatching(/^uses module internal\/url at main\.ts:\d+:\d+$/),
+      ]);
+    },
+  );
+  test("a module that only one of Bun's own modules loads: what the report says today", async () => {
+    const loaded = used(await usesOf(), "module internal/url");
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]).toMatch(/^uses module internal\/url at node:url:\d+:\d+$/);
+  });
+
+  // A member of a holder that escapes has one place for where code names it and where the holder escapes, so its line says none.
+  test("an item has one line, and a line that says that a holder escapes has no place", async () => {
+    const uses = await usesOf();
+    const seen = new Set<string>();
+    expect(uses.map(withoutPlace).filter(item => seen.size === seen.add(item).size)).toEqual([]);
+    const escapes = uses.filter(line => line.includes(" (escapes, so any member may be used)"));
+    expect(escapes).not.toBeEmpty();
+    expect(escapes.filter(line => line !== withoutPlace(line))).toEqual([]);
+  });
+});

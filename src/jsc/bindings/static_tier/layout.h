@@ -508,7 +508,7 @@ struct State {
   alignas(SEGMENT) void* functions[RUNTIME_FUNCTIONS(X)];
 #undef X
   // See chance.h.
-  u64 stack_top, gap, secrets[2];
+  u64 stack_top, gap, head_start, secrets[2];
   Desk* desk;
   const void* memos;
 };

@@ -138,8 +138,8 @@ INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
 INLINE B has_storage(const Page& page) { return page.bin >= 2 * BINS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
-  if (!(pages_in_gap = state.gap / PAGE)) return;
-  if (program.heap_size) forbid_stores(page_top * PAGE + SEGMENT, page_top * PAGE + state.gap);
+  if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
+  if (program.heap_size) forbid_stores(page_top * PAGE + SEGMENT, page_top * PAGE + forbidden_of_gap());
   allocate_from(first_own_page = page_top += pages_in_gap);
 }
 // For a loop over all pages.

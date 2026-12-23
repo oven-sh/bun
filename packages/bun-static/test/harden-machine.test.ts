@@ -104,7 +104,7 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
         const heaps = layouts.map(l => l.heap!);
         expect(new Set(heaps).size).toBeGreaterThan(isASAN ? 2 : 4);
         if (!isASAN) expect(Math.max(...heaps) - Math.min(...heaps)).toBeGreaterThan(64 << 20);
-        expect(new Set(heaps.map(start => start % (2 << 20))).size).toBe(1);
+        expect(new Set(heaps.map(start => start % (2 << 20))).size).toBeGreaterThan(2);
       }
       await run(cwd, [bunExe(), CLI, "main.mjs", "-o", "main", ...flags], { BUN_STATIC_INSPECT: "1" });
       expect(await layoutOf(chosen("7"))).toEqual(await layoutOf(chosen("7")));

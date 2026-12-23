@@ -3,11 +3,14 @@
 
 // Input that spans the gap would need no address. It is made of huge pages, so the heap fills those in the same way in each run.
 constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 20;
+// The heap starts up to this much before the end of that gap. Those are small pages of the system, so no part of a huge one is wasted.
+constexpr u64 HEAD_START = 64 * PAGE;
 
 // It stays readable, like the rest of the heap that is not in use. The loads that src/hoisting.ts moves depend on that.
 static void forbid_stores(u64 from, u64 to) {
   if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
 }
+INLINE u64 forbidden_of_gap(void) { return (state.gap - state.head_start) & -(u64)getpagesize(); }
 // See src/relocated.lds. In Bun itself, ld.so is not done with these until each function has been called.
 extern "C" char bun_relocated_begin[], bun_relocated_end[];
 INLINE void protect_relocated(void) {
@@ -44,6 +47,7 @@ static void choose_layout(void) {
   // Text spells many of these addresses, and would pass for stale words.
   B has_gap = program.heap_size < (HEAP_END - HEAP) / 4 && !(given && getenv("BUN_STATIC_STALE"));
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
+  if (has_gap && !program.lower_room) state.head_start = (dice[1] >> 32) % HEAD_START & -PAGE;
   // A test of the upper heap leaves so many bytes below it.
   if (program.lower_room && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) state.gap = (HEAP_END - SEGMENT - HEAP - roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size) - program.lower_room) & -SEGMENT;
   if (lean.is_on) map_first_of_heap();
@@ -54,5 +58,5 @@ static void choose_layout(void) {
   }
   state.secrets[0] = dice[2], state.secrets[1] = dice[3];
   // The heap of the build lies between the two gaps.
-  forbid_stores((state.stack_top + page - 1) & -page, HEAP + (program.heap_size ? 0 : state.gap));
+  forbid_stores((state.stack_top + page - 1) & -page, HEAP + (program.heap_size ? 0 : forbidden_of_gap()));
 }

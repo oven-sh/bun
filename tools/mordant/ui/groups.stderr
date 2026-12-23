@@ -22,7 +22,7 @@ warning: `.ok();` converts this `Result` to an `Option` and drops it, so the `st
 LL |     "1".parse::<u8>().ok();
    |     ^^^^^^^^^^^^^^^^^^^^^^
    |
-   = help: handle the `Err` or pass it on with `?`. If dropping it is intended, write `let _ = ...;` to say so
+   = help: handle the `Err` or pass it on with `?`. If dropping it is intended, allow this lint here with the reason
    = note: `#[warn(discarded_error)]` on by default
 
 warning: 2 warnings emitted

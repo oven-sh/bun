@@ -158,6 +158,11 @@ encoders = ["write_int_le"]
 decoders = ["read_int_le"]
 # A file descriptor is `Copy` and has no destructor.
 handle-types = ["util::Fd"]
+# Someone waits for each of these, so one of its own methods has to take it.
+must-end-types = [
+    "PendingExit", "InitialStatTask", "CpSingleTask", "ReaddirSubtask", "ConcurrentCppTask", "UninstallTask", "SaveTask",
+    "StatWatcherTimerUpdate",
+]
 # The system calls that make a descriptor, and the owners that can give up what they hold.
 acquire-fns = [
     "posix_impl::open*", "posix_impl::dup", "posix_impl::dup_at_least", "posix_impl::pipe", "posix_impl::socketpair*",
@@ -187,6 +192,54 @@ settle-fns = [
     "JSPromise::resolve", "JSPromise::reject", "JSPromise::settle", "js_promise::Strong::resolve", "js_promise::Strong::reject*",
     "js_promise::Strong::settle", "AnyPromise::resolve", "AnyPromise::reject*",
 ]
+# Errors that someone has to look at. A pending JS exception is judged by `pending_error_dropped`.
+let-go-errors = [
+    "*Error", "*ErrorCode", "SystemErrno", "InvalidOption", "!JsError",
+    # They say only that a sink refused, a wait ended or the other side is gone.
+    "!fmt::Error", "!PrintError", "!TimeoutError", "!TopLevelWaitError", "!AccessError", "!SendError",
+    # Only at compile time.
+    "!syn::**",
+]
+# Output for a person, writes into memory, and any sink behind a `Write` trait.
+best-effort-fns = [
+    "io::Write::*", "write::Write::*",
+    "bun_crash_handler::**", "bun_js_printer::**", "bun_jsc::console_object::**",
+    "bun_runtime::test_runner::pretty_format::**", "JsonWriter::*",
+    "VirtualMachine::print_*", "print_source_at_address", "State::redraw", "escape_reg_exp*",
+    "serializer::serialize_*",
+    # Backtracks: a failure means that the input is something else.
+    "Parser::try_parse",
+]
+# What changes files. Not what makes a folder: without it, the next step fails.
+writing-fns = [
+    "posix_impl::write", "posix_impl::pwrite", "posix_impl::rename*", "posix_impl::symlink*", "posix_impl::link*",
+    "posix_impl::*chmod", "posix_impl::fchmodat", "posix_impl::*chown", "posix_impl::*sync", "posix_impl::*utimens",
+    "posix_impl::*truncate", "darwin_copy::*",
+    "windows_impl::rename*", "windows_impl::symlinkat", "win_symlink_impl::symlink*", "windows::move_opened_file_at",
+    "windows::fs::write*", "windows::fs::pwrite*", "windows::fs::rename", "windows::fs::symlink*", "windows::fs::link",
+    "windows::fs::*chmod", "windows::fs::*chown", "windows::fs::*sync", "windows::fs::*utimens",
+    "windows::fs::ftruncate", "windows::fs::copy*",
+    "bun_sys::*writev", "bun_sys::write_file", "bun_sys::rename*", "bun_sys::move_*", "bun_sys::copy_*", "bun_sys::link_w",
+    "File::write*", "File::pwrite*",
+    "fs::write", "fs::rename", "fs::copy", "fs::set_permissions",
+]
+# These read patterns from a user's configuration.
+input-parsers = ["Regex::new", "Regex::from_bytes"]
+# What system calls fail with.
+system-errors = ["bun_sys::error::Error", "SystemErrno", "io::error::Error"]
+# Open or read something that may not be there. Most paths are not links.
+lookup-fns = ["open*", "read*", "pread*", "!readlink*"]
+# Work that an early return throws away.
+made-then-dropped-enabled = true
+# Copy or convert what they are given into new memory, and change nothing.
+costly-fns = [
+    "string::String::to_utf8", "string::String::to_owned_slice*", "string::String::clone_utf8", "string::String::create_format",
+    "JSStringView::to_utf8", "ZBox::from_bytes", "alloc_print", "GenericPath::join",
+]
+# A string of the engine keeps its characters.
+immutable-types = ["bun_core::string::String", "JSStringView"]
+# Throw, reject or print an error.
+failure-fns = ["JSGlobalObject::throw*", "JSPromise::reject*", "Log::add_error*", "Log::add_range_error*", "output::err*"]
 # Lints this repo has decided not to act on. Everything else in the pack is
 # on; add a lint here only with a reason.
 disabled = [
@@ -290,3 +343,74 @@ wrapper-hidden-from = [
     "!VirtualMachine::print_error*", "!JSGlobalObject::throw_value", "!JSPromise::reject*",
     "!Formatter::format", "!Formatter::print_as", "!console_object::format2",
 ]
+
+# What has which effect. `reenter` is `reentry-points`.
+[mordant.effects.by]
+allocate = [
+    "mi_malloc*", "mi_zalloc*", "mi_calloc*", "mi_realloc*", "mi_heap_malloc*", "mi_heap_zalloc*", "mi_heap_realloc*",
+    "libc::unix::malloc", "libc::unix::calloc", "libc::unix::realloc", "alloc::alloc::alloc*",
+    "alloc::alloc::realloc", "Allocator::allocate*", "Allocator::grow*", "alloc::fmt::format", "ToString::to_string",
+    "ToOwned::to_owned", "Cow::into_owned", "Cow::to_mut", "Iterator::collect", "Box::new*", "Box::try_new*",
+    "Box::pin", "Box::clone", "Box::from", "Rc::new*", "Arc::new*", "CString::new", "alloc::vec::from_elem*",
+    "Vec::with_capacity*", "Vec::push", "Vec::push_mut", "Vec::insert", "Vec::extend*", "Vec::append", "Vec::resize*",
+    "Vec::reserve*", "Vec::try_reserve*", "Vec::split_off", "Vec::clone", "Vec::from", "Vec::into_boxed_slice",
+    "Vec::shrink_to*", "slice::to_vec*", "slice::concat", "slice::join", "slice::repeat", "slice::sort",
+    "slice::sort_by*", "alloc::string::String::with_capacity", "alloc::string::String::push*",
+    "alloc::string::String::clone", "alloc::string::String::from", "alloc::string::String::from_utf8_lossy",
+    "alloc::string::String::from_utf16*", "VecDeque::push*", "VecDeque::insert", "VecDeque::reserve*",
+    "VecDeque::try_reserve*", "VecDeque::with_capacity", "HashMap::insert", "HashMap::entry", "HashMap::reserve",
+    "HashMap::try_reserve", "HashMap::with_capacity*", "HashSet::insert", "HashTable::insert_unique",
+    "HashTable::entry", "HashTable::reserve", "HashTable::try_reserve", "BTreeMap::insert", "BTreeMap::entry",
+    "BTreeSet::insert", "BinaryHeap::push",
+]
+lock = [
+    "Mutex::lock", "RwLock::read", "RwLock::write", "RawRwLock::lock*", "futex::wait*", "Condvar::wait*", "Condition::wait*",
+    "Condition::timed_wait*", "Once::call_once", "OnceLock::get_or_init", "OnceLock::wait", "LazyLock::force", "LazyLock::deref",
+    "util::once_claim_slow",
+]
+
+# Signal handlers, and what says that it is safe in one.
+[[mordant.effects.never]]
+in = [
+    "posix_signal_handler", "abort_handler::posix_handler", "repl::sigint_handler", "ctrl_c::handler",
+    "waiter_thread_posix::wakeup", "Bun__onPosixSignal", "signal::raise", "signal::unblock", "util::c_environ",
+    "Global::raise_default_action", "remove_unfinished_files", "draft::abort",
+    "stopped_builds::handle_interruption", "current_work::describe_*",
+]
+effects = ["allocate", "lock", "reenter"]
+stops-at = [
+    # Its `OnceLock` is set before there is any work to describe.
+    "current_work::milliseconds_now",
+    # Windows runs the handler on a thread of its own.
+    "sync_io::write_after_crash",
+]
+
+# The collector and the heap snapshot ask for these.
+[[mordant.effects.never]]
+in = ["*__estimatedSize", "*__memoryCost"]
+effects = ["allocate", "lock", "reenter"]
+
+# Their comments say that they, or the closures that they are given, do not allocate.
+[[mordant.effects.never]]
+in = [
+    "ModuleSymbolLinks::empty_in", "args::SliceIterator::*", "Encoding::from_bun_string", "bun_url::Scanner::next",
+    "bun_alloc::fmt_count", "bun_core::fmt::count", "Error::to_shell_system_error", "excerpt::Rule::eq",
+    "Token::has_same_value", "extract_png_data_url_base64", "utf16_eql_string", "unistr::eq_str",
+    "unistr::strip_prefix_str", "calendar::Calendar::clone", "StringHashMapKey::from", "Heap::for_each_page",
+    "ErrorCode::run_no_alloc",
+]
+effects = ["allocate"]
+
+# It gives the value back instead of waiting.
+[[mordant.effects.never]]
+in = ["util::Once::set"]
+effects = ["lock"]
+
+# Their comments say that they, or the closures that they are given, run no JavaScript.
+[[mordant.effects.never]]
+in = [
+    "connection::Sink::on_header", "SourceHandle::consumer_collected", "HTTPParser::with_parser",
+    "node_http_parser::Driver::with_parser", "bundler_plugin::with_request", "StreamTable::for_each",
+    "TestRunner::with_snapshots", "jsc_hooks::with_node_fs",
+]
+effects = ["reenter"]

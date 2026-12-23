@@ -1,0 +1,10 @@
+[package]
+name = "mordant_ghost"
+version = "0.1.0"
+description = "In scope inside the attributes of cargo mordant prove"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }

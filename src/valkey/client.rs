@@ -874,6 +874,7 @@ impl<P> Client<P> {
 
     /// `None` once `input` holds no complete reply.
     #[must_use]
+    #[mordant::trusted("generic; the reader is new, so it skips nothing")]
     pub fn next_event(&mut self, input: &mut Input<'_>) -> Option<Event<P>> {
         let value = match input {
             Input::Borrowed([]) => return None,
@@ -907,6 +908,7 @@ impl<P> Client<P> {
         Some(self.route(value))
     }
 
+    #[mordant::trusted("generic; `input` only grows until the scanner is reset")]
     fn read_buffered(&mut self) -> Result<Option<RESPValue>, RedisError> {
         let buffered = self.input.remaining();
         if buffered.is_empty() || matches!(self.scanner.scan(buffered)?, ScanResult::NeedMoreData) {

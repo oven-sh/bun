@@ -1400,6 +1400,8 @@ impl UDPSocket {
         self.open.get().is_none()
     }
 
+    #[mordant::trusted("`open` is cleared when the socket closes, before any script runs")]
+    #[mordant::ensures(match result { Some(it) => uws::udp::proof::is_open(it), None => true })]
     fn socket(&self) -> Option<&uws::udp::Socket> {
         Some(&self.open.get().as_ref()?.socket)
     }

@@ -1,0 +1,2 @@
+[bun_install]
+"error_taken_as_absent:src/install/isolated_install.rs" = 2

@@ -805,13 +805,23 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
          bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
-         derived_field\nduplicate_body\nenum_collapsed_to_bool\n\
-         error_never_returned\nerror_wrapper_escapes\nfailure_as_success\n\
-         field_valid_only_when\nforgotten_field\nfound_then_looked_up\n\
-         generic_body_not_generic\nleaked_on_exit\nnever_read\nnever_set\n\
+         derived_field\ndropped_by_default\nduplicate_body\nenum_collapsed_to_bool\n\
+         error_never_returned\n\
+         error_taken_as_absent\n\
+         error_wrapper_escapes\n\
+         failed_write_let_go\n\
+         failure_as_success\n\
+         field_valid_only_when\n\
+         forbidden_effect\n\
+         forgotten_field\nfound_then_looked_up\n\
+         generic_body_not_generic\nleaked_on_exit\n\
+         listing_ends_on_error\n\
+         made_then_dropped\n\
+         never_read\nnever_set\nnot_ended\n\
          null_means_absent\nnumber_as_enum\none_sided_call\noption_bool_as_enum\n\
          options_as_enum\npending_error_dropped\npending_error_panics\n\
          promise_abandoned\nreimplemented_helper\nrepeated_condition\n\
+         result_let_go\n\
          stringly_state\ntested_then_asserted\ntested_then_indexed\n\
          tested_then_unwrapped\nunhandled_variant\nvariant_never_arrives\n\
          unused_pub\n"

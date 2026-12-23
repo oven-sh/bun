@@ -9,6 +9,9 @@ use crate::output as Output;
 // are defined locally below (move-in subset) and re-exported at the crate root.
 use crate::strings;
 
+#[cfg(proof)]
+pub mod proof;
+
 /// SHA-512 digest length in bytes. Local constant to avoid bun_sha (T2) dependency.
 const SHA512_DIGEST: usize = 64;
 
@@ -830,6 +833,12 @@ impl ParseIntError {
 /// embedded `_` separators, rejects leading/trailing `_`, accumulates in
 /// `u128` with checked overflow.
 #[inline]
+#[mordant::ensures(radix == 0 || match (result, proof::unsigned(digits.view(), int(radix))) {
+    (Ok(got), Some(wanted)) => int(got) == wanted,
+    (Ok(_), None) => false,
+    (Err(why), Some(wanted)) => why == ParseIntError::Overflow && wanted > int(u128::MAX),
+    (Err(_), None) => true,
+})]
 fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     debug_assert!((2..=36).contains(&radix));
     if matches!(digits, [] | [b'_', ..] | [.., b'_']) {
@@ -837,7 +846,12 @@ fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     }
     let radix_u = radix as u128;
     let mut acc: u128 = 0;
+    #[mordant::invariant(proof::unsigned(digits.view(), int(radix))
+        .same(&proof::continued(int(acc), digits.view(), iterations(), int(radix))))]
     for &c in digits {
+        #[mordant::by(
+            proof::goes_above(int(u128::MAX), int(acc), digits.view(), iterations(), int(radix))
+        )]
         if c == b'_' {
             continue;
         }
@@ -861,6 +875,13 @@ fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
 /// Strip an optional `0x`/`0o`/`0b` prefix when `radix == 0`; otherwise pass
 /// through unchanged.
 #[inline]
+#[mordant::ensures(result.same(&match (radix, digits) {
+    (0, [b'0', b'x' | b'X', rest @ ..]) => (rest, 16),
+    (0, [b'0', b'o' | b'O', rest @ ..]) => (rest, 8),
+    (0, [b'0', b'b' | b'B', rest @ ..]) => (rest, 2),
+    (0, _) => (digits, 10),
+    _ => (digits, radix),
+}))]
 fn auto_radix(digits: &[u8], radix: u8) -> (&[u8], u8) {
     if radix != 0 {
         return (digits, radix);
@@ -993,6 +1014,9 @@ unsafe extern "C" {
 ///
 /// `WTF::parseDouble` rejects `inf`/`nan` (JS-number semantics); those are
 /// special-cased here.
+#[mordant::trusted("calls C++")]
+#[mordant::leaf]
+#[mordant::ensures(result.same(&proof::double(s.view())))]
 pub fn parse_f64(s: &[u8]) -> Option<f64> {
     if s.is_empty() {
         return None;

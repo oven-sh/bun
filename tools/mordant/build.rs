@@ -14,6 +14,8 @@ fn main() {
     let version = stdout(Command::new(&rustc).arg("-V")).expect("`rustc -V` names its own version");
     println!("cargo:rustc-env=MORDANT_SYSROOT={sysroot}");
     println!("cargo:rustc-env=MORDANT_RUSTC_VERSION={version}");
+    let host = std::env::var("TARGET").expect("cargo names the target");
+    println!("cargo:rustc-env=MORDANT_HOST={host}");
     if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{sysroot}/lib");
     }

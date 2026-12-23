@@ -1,0 +1,2 @@
+[bun_lint_conformance]
+"result_let_go:src/lint/conformance/lib.rs" = 1

@@ -1,0 +1,55 @@
+warning: this function must never allocate, and it can: `forbidden_effect::handler_direct` → `forbidden_effect::note` → `alloc::vec::Vec::push`
+  --> $DIR/forbidden_effect.rs:14:4
+   |
+LL | fn handler_direct(log: &mut Vec<u32>) {
+   |    ^^^^^^^^^^^^^^
+   |
+note: the last call on that way
+  --> $DIR/forbidden_effect.rs:10:5
+   |
+LL |     log.push(n);
+   |     ^^^^^^^^^^^
+   = help: break the way, or add to `stops-at` the function on it that is known not to allocate here
+   = note: `#[warn(forbidden_effect)]` on by default
+
+warning: this function must never allocate, and it can: `forbidden_effect::handler_drop` → `<forbidden_effect::Noisy as core::ops::drop::Drop>::drop` → `alloc::vec::Vec::push`
+  --> $DIR/forbidden_effect.rs:27:4
+   |
+LL | fn handler_drop(log: &mut Vec<u32>) {
+   |    ^^^^^^^^^^^^
+   |
+note: the last call on that way
+  --> $DIR/forbidden_effect.rs:22:9
+   |
+LL |         self.0.push(2);
+   |         ^^^^^^^^^^^^^^
+   = help: break the way, or add to `stops-at` the function on it that is known not to allocate here
+
+warning: this function must never reenter, and it can: `forbidden_effect::handler_with` → `forbidden_effect::main::{closure}` → `forbidden_effect::host_run`
+  --> $DIR/forbidden_effect.rs:32:4
+   |
+LL | fn handler_with(f: impl FnOnce()) {
+   |    ^^^^^^^^^^^^
+   |
+note: the last call on that way
+  --> $DIR/forbidden_effect.rs:97:21
+   |
+LL |     handler_with(|| host_run(8));
+   |                     ^^^^^^^^^^^
+   = help: break the way, or add to `stops-at` the function on it that is known not to reenter here
+
+warning: this function must never panic, and it can: `forbidden_effect::decode_byte` → `core::option::Option::expect`
+  --> $DIR/forbidden_effect.rs:37:4
+   |
+LL | fn decode_byte(bytes: &[u8]) -> u8 {
+   |    ^^^^^^^^^^^
+   |
+note: the last call on that way
+  --> $DIR/forbidden_effect.rs:38:6
+   |
+LL |     *bytes.first().expect("a byte")
+   |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: break the way, or add to `stops-at` the function on it that is known not to panic here
+
+warning: 4 warnings emitted
+

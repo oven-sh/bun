@@ -2,10 +2,15 @@
 
 use crate::{Error, Result};
 
+#[cfg(proof)]
+mod proof;
+
 const _: () = assert!(usize::BITS >= 64);
 
 /// `first` holds the prefix, and `rest` is what follows it.
 #[inline(always)]
+#[mordant::requires(4 <= prefix_bits && prefix_bits <= 7)]
+#[mordant::ensures(proof::decodes(first, prefix_bits, old(*rest).view(), result.ok(), rest.view()))]
 pub(crate) fn read(first: u8, prefix_bits: u32, rest: &mut &[u8]) -> Result<usize> {
     let full = u8::MAX >> (8 - prefix_bits);
     let prefix = first & full;

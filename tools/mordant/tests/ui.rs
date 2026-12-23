@@ -75,6 +75,19 @@ fn ui() {
             promise-fns = ["Promise::pending"]
             promise-handled-fns = ["Promise::mark_handled"]
             settle-fns = ["Promise::settle"]
+            must-end-types = ["own::Receipt", "own::Ticket"]
+            must-end-keepers = ["file_away"]
+            must-end-empty-fns = ["Receipt::none"]
+            let-go-errors = ["LetGo*", "!LetGoQuietly"]
+            best-effort-fns = ["say"]
+            writing-fns = ["commit_file"]
+            input-parsers = ["parse_pattern"]
+            system-errors = ["disk::Fault"]
+            lookup-fns = ["disk::open", "disk::read*", "!disk::read_link"]
+            made-then-dropped-enabled = true
+            costly-fns = ["Shared::to_utf8"]
+            immutable-types = ["text::Shared"]
+            failure-fns = ["report_fault"]
 
             [[mordant.full-resets]]
             by = ["Table::turn_over*"]
@@ -85,6 +98,19 @@ fn ui() {
             by = ["SideTable::turn_over"]
             of = ["SideTable"]
             holding = ["Chair"]
+
+            [mordant.effects.by]
+            allocate = ["Vec::push", "ToString::to_string"]
+            panic = ["core::panicking::panic*", "Option::expect"]
+
+            [[mordant.effects.never]]
+            in = "forbidden_effect::handler_*"
+            effects = ["allocate", "reenter"]
+            stops-at = "reserved"
+
+            [[mordant.effects.never]]
+            in = "forbidden_effect::decode_*"
+            effects = ["panic"]
 
             [[mordant.forbidden-reach]]
             from = "hot_path"

@@ -1,0 +1,15 @@
+# The z3 that "cargo mordant prove" runs. The hashes are of these wheels, in this order:
+#   macosx_13_0_arm64
+#   macosx_13_0_x86_64
+#   manylinux_2_27_x86_64
+#   manylinux_2_38_aarch64
+#   win_amd64
+#   win_arm64
+# To update, for each wheel: pip download --no-deps --only-binary=:all: --platform <name> z3-solver==<version>, then pip hash <file>.
+z3-solver==5.4.1.0 \
+  --hash=sha256:9518a4cb03f49a38d4b1895b80910a12e0b0d144300472b95562426657396e01 \
+  --hash=sha256:c9f20b69171ea0cf0d693b91bf6a13ec595a3aed107dd9d8c55e8e08b7125ebc \
+  --hash=sha256:e680ce083683abca5d07c3e55c2f620ff9a29cb91c548eeeea27ae29e8060522 \
+  --hash=sha256:f056cb9714bb7c56ad7d25d86786b5a42c8a3c80e68b11f39af5f469b5366395 \
+  --hash=sha256:4e32027ebc2077d1bb518113e370a1798746c1e7e2719144712ddd39c4e87ea6 \
+  --hash=sha256:e7598a770d67f416c8d69de4c2e2f2898e849a2252c99fc8117598eb7370efff

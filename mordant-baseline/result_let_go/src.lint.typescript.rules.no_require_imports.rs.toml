@@ -1,0 +1,2 @@
+[bun_lint_typescript]
+"result_let_go:src/lint/typescript/rules/no_require_imports.rs" = 1

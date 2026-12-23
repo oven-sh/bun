@@ -1,0 +1,89 @@
+warning: `copy` is made before the test that decides whether it is read
+  --> $DIR/made_then_dropped.rs:13:16
+   |
+LL |     let copy = name.to_vec();
+   |                ^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:14:8
+   |
+LL |     if skip {
+   |        ^^^^
+   = help: make it after the test
+   = note: `#[warn(made_then_dropped)]` on by default
+
+warning: `text` is made before the test that decides whether it is read
+  --> $DIR/made_then_dropped.rs:22:20
+   |
+LL |         let text = format!("{name}=");
+   |                    ^^^^^^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:23:12
+   |
+LL |         if !is_on {
+   |            ^^^^^^
+   = help: make it after the test
+
+warning: `joined` is made before the test that decides whether it is read
+  --> $DIR/made_then_dropped.rs:31:18
+   |
+LL |     let joined = [name, b"/"].concat();
+   |                  ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:32:5
+   |
+LL |     wanted && look(&joined)
+   |     ^^^^^^
+   = help: make it after the test
+
+warning: `message` is made every time, and only a failure reads it
+  --> $DIR/made_then_dropped.rs:36:19
+   |
+LL |     let message = path.to_owned();
+   |                   ^^^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:37:8
+   |
+LL |     if size < 10 {
+   |        ^^^^^^^^^
+   = help: make it where the failure is known
+
+warning: nothing reads `kept`
+  --> $DIR/made_then_dropped.rs:44:21
+   |
+LL |     let kept = Some(name.to_vec());
+   |                     ^^^^^^^^^^^^^
+   |
+   = help: remove it
+
+warning: `copy` is made before the test that decides whether it is read
+  --> $DIR/made_then_dropped.rs:56:16
+   |
+LL |     let copy = options.clone();
+   |                ^^^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:57:8
+   |
+LL |     if options.depth == 0 {
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: make it after the test
+
+warning: `utf8` is made before the test that decides whether it is read
+  --> $DIR/made_then_dropped.rs:92:16
+   |
+LL |     let utf8 = name.to_utf8();
+   |                ^^^^^^^^^^^^^^
+   |
+note: one way from here drops it unread
+  --> $DIR/made_then_dropped.rs:93:8
+   |
+LL |     if acts(count) {
+   |        ^^^^^^^^^^^
+   = help: make it after the test
+
+warning: 7 warnings emitted
+

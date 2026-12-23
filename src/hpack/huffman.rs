@@ -2,6 +2,9 @@
 
 use crate::{Error, Result, wrapped};
 
+#[cfg(proof)]
+mod proof;
+
 /// How far both directions may write past their result.
 pub(crate) const SLACK: usize = 8;
 

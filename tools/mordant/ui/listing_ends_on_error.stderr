@@ -1,0 +1,35 @@
+warning: an error of `advance` ends this loop like the last item does
+  --> $DIR/listing_ends_on_error.rs:9:32
+   |
+LL |     while let Ok(Some(name)) = listing.advance() {
+   |                                ^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or give it an arm that says what is missing
+   = note: `#[warn(listing_ends_on_error)]` on by default
+
+warning: an error of `next` ends this loop like the last item does
+  --> $DIR/listing_ends_on_error.rs:17:32
+   |
+LL |     while let Some(Ok(name)) = listing.next() {
+   |                                ^^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or give it an arm that says what is missing
+
+warning: an error of `advance` ends this loop like the last item does
+  --> $DIR/listing_ends_on_error.rs:27:36
+   |
+LL |         while let Ok(Some(name)) = listing.advance() {
+   |                                    ^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or give it an arm that says what is missing
+
+warning: an error of `advance` ends this loop like the last item does
+  --> $DIR/listing_ends_on_error.rs:37:15
+   |
+LL |         match listing.advance() {
+   |               ^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or give it an arm that says what is missing
+
+warning: 4 warnings emitted
+

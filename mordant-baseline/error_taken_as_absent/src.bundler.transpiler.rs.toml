@@ -1,0 +1,2 @@
+[bun_bundler]
+"error_taken_as_absent:src/bundler/transpiler.rs" = 1

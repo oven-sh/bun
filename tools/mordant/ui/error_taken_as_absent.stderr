@@ -1,0 +1,43 @@
+warning: every error of `read` counts as "not there"
+  --> $DIR/error_taken_as_absent.rs:8:20
+   |
+LL |     let Ok(text) = disk::read(name) else {
+   |                    ^^^^^^^^^^^^^^^^
+   |
+   = help: match the error that means "not found", and pass on or report the others
+   = note: `#[warn(error_taken_as_absent)]` on by default
+
+warning: every error of `read` counts as "not there"
+  --> $DIR/error_taken_as_absent.rs:17:24
+   |
+LL |         let Ok(text) = disk::read(name) else { continue };
+   |                        ^^^^^^^^^^^^^^^^
+   |
+   = help: match the error that means "not found", and pass on or report the others
+
+warning: every error of `read` counts as "not there"
+  --> $DIR/error_taken_as_absent.rs:24:23
+   |
+LL |     if let Ok(text) = disk::read(name) {
+   |                       ^^^^^^^^^^^^^^^^
+   |
+   = help: match the error that means "not found", and pass on or report the others
+
+warning: every error of `read` counts as "not there"
+  --> $DIR/error_taken_as_absent.rs:31:11
+   |
+LL |     match disk::read(name) {
+   |           ^^^^^^^^^^^^^^^^
+   |
+   = help: match the error that means "not found", and pass on or report the others
+
+warning: every error of `open` counts as "not there"
+  --> $DIR/error_taken_as_absent.rs:38:20
+   |
+LL |     let Ok(size) = disk::open(name).map(|it| it.0) else {
+   |                    ^^^^^^^^^^^^^^^^
+   |
+   = help: match the error that means "not found", and pass on or report the others
+
+warning: 5 warnings emitted
+

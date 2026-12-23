@@ -1,3 +1,5 @@
+#![feature(register_tool, stmt_expr_attributes)]
+#![register_tool(mordant)]
 #![feature(core_io_borrowed_buf)]
 
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
@@ -256,6 +258,7 @@ pub mod vlq {
 
         pub const ZERO: VLQ = VLQ_LOOKUP_TABLE[0];
 
+        #[mordant::ensures(1 <= result.len && result.len <= 7)]
         #[inline]
         pub const fn encode(value: i32) -> VLQ {
             if value >= 0 && value <= 255 {
@@ -293,6 +296,7 @@ pub mod vlq {
     //   V    V
     //   101011
     //
+    #[mordant::ensures(1 <= result.len && result.len <= 7)]
     const fn encode_slow_path(value: i32) -> VLQ {
         let mut len: u8 = 0;
         let mut digits: u64 = 0;
@@ -307,6 +311,8 @@ pub mod vlq {
             (value.unsigned_abs() << 1) | 1
         };
 
+        #[mordant::invariant(len <= 6 && (len == 0 || vlq >> (32 - 5 * len as u32) == 0))]
+        #[mordant::decreases(7 - len)]
         loop {
             let mut digit = vlq & 31;
             vlq >>= 5;

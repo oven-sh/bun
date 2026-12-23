@@ -1,0 +1,2 @@
+[bun_lint_eslint]
+"result_let_go:src/lint/eslint/rules/no_restricted_imports.rs" = 2

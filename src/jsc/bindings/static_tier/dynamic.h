@@ -1011,7 +1011,7 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
     if (B *own = has_views + first_own_page, *gap = own - pages_in_gap; at <= gap) at = (B*)memchr(at, true, gap - at) ?: own;
     return (B*)memchr(at, true, has_views + page_top - at);
   };
-  view_index.pages = 0;
+  view_index.pages = view_index.idle_collections = 0;
   for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++, view_index.pages++) {
     u64 n = at - has_views;
     if (view_epochs[n] < epoch || !std::exchange(*at, false) || page_state[n] != USED || !has_objects(state.pages[n])) continue;

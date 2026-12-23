@@ -1464,6 +1464,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     auto keyString = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto key = JSC::Identifier::fromString(vm, keyString);
+    if (Bun::isBunTest) [[unlikely]]
+        defaultGlobalObject(globalObject)->onLoadPlugins.modulesImportedByTestFile.add(key.string());
 
     // The loader the requirer's require() binds ES modules to (CommonJS.ts requireESM).
     auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
@@ -4499,6 +4501,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
+    if (Bun::isBunTest) [[unlikely]]
+        globalObject->onLoadPlugins.modulesImportedByTestFile.add(key.string());
     auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);

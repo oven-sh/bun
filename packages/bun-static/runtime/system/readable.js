@@ -579,12 +579,12 @@ class ReadableStream {
     this.#source.start(start && Reflect.apply(start, given, [controller]));
   }
   static from(items) {
-    const asynchronous = items?.[Symbol.asyncIterator];
-    const method = asynchronous ?? items?.[Symbol.iterator];
+    const asynchronous = $asyncIteratorForCaller(items);
+    const method = asynchronous ?? $iteratorForCaller(items);
     if (typeof method !== "function") return $prelude.original("ReadableStream").from(items);
     const iterator = Reflect.apply(method, items, []);
     if (!$isObject(iterator)) throw invalidState("The iterator method must return an object");
-    const { next } = iterator;
+    const next = $nextForCaller(iterator);
     const own = asynchronous ? iterator : new AsyncFromSync(iterator, next);
     function step(f, args, take) {
       try {

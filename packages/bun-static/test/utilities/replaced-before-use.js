@@ -24,6 +24,7 @@ const classes = { Map, Set, WeakRef };
 globalThis.Map = globalThis.Set = class {};
 const channel = require("node:diagnostics_channel").channel("a");
 channel.subscribe(() => {});
+channel.bindStore({ run: (value, f) => f() });
 Object.assign(globalThis, classes);
 log(channel.hasSubscribers);
 

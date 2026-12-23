@@ -193,7 +193,10 @@ function makeRealDecoder() {
   const state = this.$$splitter;
   if (state.other) return state.other;
   const other = (state.other = hostOnly(engine("new", decoderClass(), state.encoding)));
-  return (other.write(bytesOf(state.held, "latin1")), other);
+  // Given three bytes of UTF-16 at once, it would only keep the last.
+  const held = $c_bytes_text(keptBytes(state, 4, 4), 0, state.held & 3, 0);
+  for (const piece of [held.slice(0, 2), held.slice(2)]) other.write(bytesOf(piece, "latin1"));
+  return other;
 }
 function decoderEncoding(given) {
   if (given == null || given === "utf8") return "utf8";
@@ -204,11 +207,11 @@ function decoderEncoding(given) {
   if (name === "hex" || name === "ascii" || name === "base64" || name === "base64url") return name;
   throw new CodedTypeError(`Unknown encoding: ${given}`, "ERR_UNKNOWN_ENCODING");
 }
-/** Of the character, or the group of Base64, that starts with these bytes. */
-function sizeOfSequence(encoding, start) {
-  if (!start) return 0;
-  if (encoding === "utf8") return start < "\xe0" ? 2 : start < "\xf0" ? 3 : 4;
-  return encoding === "utf16le" ? (start.length > 1 ? 4 : 2) : 3;
+/** Of the character, or the group of Base64, that starts with the held bytes. */
+function sizeOfSequence({ encoding, held, last }) {
+  if (!held) return 0;
+  if (encoding === "utf8") return (last & 255) < 0xe0 ? 2 : (last & 255) < 0xf0 ? 3 : 4;
+  return encoding === "utf16le" ? (held > 1 ? 4 : 2) : 3;
 }
 /** How many bytes at the end begin a sequence that is cut off. */
 function sizeOfTail(encoding, bytes, from) {
@@ -221,25 +224,35 @@ function sizeOfTail(encoding, bytes, from) {
   }
   return 0;
 }
-/** "lastChar" is never cleared. */
-const noteSequence = (state, start) => (state.last = start + textOnly(state.last).slice(start.length));
-/** Splitter::split in Bun's splitter.rs. The state changes first, since the text can be too long. */
+/** "last" has the four bytes of "lastChar", which is never cleared. "held" says how many of those are not decoded yet. */
+const keepByte = (state, n, byte) => (state.last = (state.last & ~(255 << (8 * n))) | (byte << (8 * n)));
+function keptBytes(state, count, size) {
+  if (size > HUGE) needRoom(size);
+  const bytes = $typed("Buffer", size);
+  for (let n = 0; n < count; n++) bytes[n] = state.last >> (8 * n);
+  return bytes;
+}
+/** Splitter::split in Bun's splitter.rs. The state changes before the text is made, since that can be too long. */
 function decodeNext(state, bytes, offset, isLast) {
-  const encoding = textOnly(state.encoding);
-  let [head, from] = [textOnly(state.held), $min(offset, bytes.length)];
-  if (head) {
-    const size = sizeOfSequence(encoding, head);
-    while (head.length < size && from < bytes.length && (encoding !== "utf8" || bytes[from] >> 6 === 2))
-      head += $c_str_unit(bytes[from++] & 255);
-    noteSequence(state, head);
-    if (head.length < size && from === bytes.length && !isLast) return ((state.held = head), "");
+  const [encoding, held, start] = [textOnly(state.encoding), state.held & 3, $min(offset, bytes.length)];
+  let from = start;
+  if (held) {
+    let [count, size] = [held, sizeOfSequence(state)];
+    while (count < size && from < bytes.length && (encoding !== "utf8" || bytes[from] >> 6 === 2))
+      keepByte(state, count++, bytes[from++]);
+    if (count < size && from === bytes.length && !isLast) return ((state.held = count), "");
   }
-  const end = (bytes.length - sizeOfTail(encoding, bytes, from)) | 0;
-  const tail = end < bytes.length ? $c_bytes_text(bytes, end, bytes.length, 0) : "";
-  if (tail) noteSequence(state, tail);
-  state.held = isLast ? "" : tail;
-  const body = textOnly(textOfBytes(bytes, from | 0, isLast ? bytes.length : end, encoding));
-  return head ? withEnd(textOnly(textOfBytes(bytesOf(head, "latin1"), 0, head.length, encoding)), body) : body;
+  const tail = sizeOfTail(encoding, bytes, from);
+  const end = isLast ? bytes.length : bytes.length - tail;
+  const joined = held ? keptBytes(state, held, held + end - start) : bytes;
+  for (let n = 0; n < tail; n++) keepByte(state, n, bytes[bytes.length - tail + n]);
+  state.held = isLast ? 0 : tail;
+  if (MAX_BYTES > 2 ** 29 && end - start >= 2 ** 29) refuseLargeFile();
+  if (held) $c_bytes_move(joined, held, bytes, start | 0, end | 0);
+  const [first, last] = [held ? 0 : start | 0, held ? joined.length : end | 0];
+  return encoding === "utf8" && last <= HUGE
+    ? $c_bytes_text(joined, first, last, 1)
+    : textOnly(textOfBytes(joined, first, last, encoding));
 }
 function splitterOf(decoder, method) {
   const state = ($runtimeOnly(), decoder?.$$splitter);
@@ -247,8 +260,15 @@ function splitterOf(decoder, method) {
   if (state && (!__open || (state.owner ?? decoder) === decoder)) return state;
   throw new CodedTypeError(`Can only call StringDecoder.${method} on instances of StringDecoder`, "ERR_INVALID_THIS");
 }
-const isAttachedView = x =>
-  $is(x, "typed") ? !isEmptied(x) : ArrayBuffer.isView(x) && !(__open && x.buffer?.detached);
+/** The engine decodes it, since its text may still be short enough. */
+const isHugeView = x =>
+  $is(x, "typed") ? x.length >= 2 ** 29 : $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) >>> 0 >= 2 ** 29;
+function isAttachedView(x) {
+  if ($is(x, "typed")) return !isEmptied(x);
+  if (!ArrayBuffer.isView(x)) return false;
+  if (__open && $is(x, "host")) return $c_host_view_size(idOf(x) | 0, 0) > 0 || !x.buffer?.detached;
+  return !(__open && isEmptied(x.$$view ?? x.$$words));
+}
 const viewToDecode = x => (isAttachedView(x) ? x : throwTypeError("Expected Uint8Array"));
 /** Whether a chunk of UTF-8 leaves the decoder as it is. */
 function endsWhole(state, bytes) {
@@ -279,7 +299,7 @@ provideClass(
       });
       if (this.$$splitter?.owner === this) return this;
     }
-    setSplitter(this, { held: "", last: "\0\0\0\0", encoding, owner, other: undefined });
+    setSplitter(this, { held: 0, last: 0, encoding, owner, other: undefined });
     if (__open && new.target === decoderClass()) makeSlot(this, makeRealDecoder);
     if (__open) return this;
   },
@@ -289,10 +309,13 @@ provideClass(
       if (__open && $is(this, "host")) return arguments.length ? forward(write, this, data) : forward(write, this);
       const state = splitterOf(this, "write");
       if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
+      if ($is(data, "typed") && isBytes(data) && data.length && data.length <= HUGE && !(__open && state.other))
+        return decodeNext(state, data, 0, false);
       if (data === undefined) needArguments(arguments.length, 1);
       if (typeof data === "string") return data;
       if (!isAttachedView(data))
         return __open ? engine("new", decoderClass()).write(data) : refuse("string decoder", "write", data);
+      if (__open && isHugeView(data)) realOf(this);
       return __open && state.other ? textOnly(state.other.write(data)) : decodeNext(state, bytesOf(data), 0, false);
     },
     end: function end(...args) {
@@ -300,6 +323,7 @@ provideClass(
       if (__open && $is(this, "host")) return forward(end, this, ...args);
       const [state, data] = [splitterOf(this, "end"), args[0]];
       if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
+      if (__open && isHugeView(data)) realOf(this);
       if (__open && state.other) return textOnly(state.other.end(...args));
       return decodeNext(state, bytesOf(args.length ? viewToDecode(args[0]) : ""), 0, true);
     },
@@ -324,9 +348,8 @@ for (const name of ["lastChar", "lastNeed", "lastTotal", "encoding"])
       if (name === "encoding") return state.encoding;
       $runtimeOnly();
       if (__open && state.other) return state.other[name];
-      if (name === "lastChar") return bytesOf(textOnly(state.last), "latin1");
-      const held = textOnly(state.held);
-      return sizeOfSequence(state.encoding, held) - (name === "lastNeed" ? held.length : 0);
+      if (name === "lastChar") return keptBytes(state, 4, 4);
+      return sizeOfSequence(state) - (name === "lastNeed" ? state.held : 0);
     },
   });
 

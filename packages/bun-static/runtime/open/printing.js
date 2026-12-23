@@ -88,6 +88,10 @@ Object.assign(SYSTEM, {
   /** In the order in which they were added, without those of dense elements. */
   addedKeys: o => $c_dyn_added_keys(objectOnly(o)),
   prototypeOf: o => prototypeOf(objectOnly(o)),
+  /** Of an object that stands for a native one, if it has been given another since. */
+  firstPrototype: o => ($hasOwn(o, "$$firstPrototype") ? o.$$firstPrototype : undefined),
+  /** Or that of a URLSearchParams, whatever its prototype. */
+  textOfURL: o => ($hasOwn(o, "$$href") ? hrefOf(o) : $hasOwn(o, "$$pairs") ? textOfQuery(o) : undefined),
   /** Where a built-in is, as '["Error","prototype"]'. */
   pathOf: o => (isBuiltin(o) ? o.$$path : undefined),
   /** Whether the first function is in the source, ahead of the second. */

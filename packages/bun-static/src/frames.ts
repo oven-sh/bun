@@ -143,7 +143,7 @@ export class FrameTable {
   #files = new Map<string, number>();
   #find: (position: number) => Origin | null;
   #systemFiles: Set<string>;
-  /** Where code of the system library starts and ends, in turn. */
+  /** At each of these addresses, code of the next of the three kinds of readers starts. */
   #borders: number[] = [];
   #commonJS: Set<string>;
 
@@ -215,8 +215,8 @@ export class FrameTable {
     return true;
   }
   /** For the return addresses above this one. In ascending order. */
-  addReader(address: number, readsOriginals = false) {
-    if (+readsOriginals !== this.#borders.length % 2) this.#borders.push(address);
+  addReader(address: number, reader = 0) {
+    while (reader !== this.#borders.length % 3) this.#borders.push(address);
   }
   /**
    * The number of borders and each of them. The number of blocks, the first key of each, where each starts and the last ends, the blocks,

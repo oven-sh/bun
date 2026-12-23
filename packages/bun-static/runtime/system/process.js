@@ -15,7 +15,7 @@ function emit(name, ...args) {
   if (name === "error" && !list.length) uncaught(args[0]);
   for (const entry of list) {
     // An earlier listener may have started the engine.
-    if (entry.isOnce) isShared ? removeListener(name, entry.listener) : removeEntry(name, entry);
+    if (entry.isOnce) entry.keptAt < 0 ? removeEntry(name, entry) : $sys.removeKeptListener(entry.keptAt);
     try {
       Reflect.apply(entry.listener, process, args);
     } catch (error) {
@@ -41,11 +41,16 @@ const removeEntry = (name, entry) =>
 const adder = (method, isOnce, isFirst) =>
   function (name, listener) {
     if (typeof listener !== "function") return $leaveToEngine(`process.${method}`, ...arguments);
-    isShared ? $leaveToEngine(`process.${method}`, name, listener) : emit("newListener", name, listener);
+    if (isShared) $leaveToEngine(`process.${method}`, name, listener);
+    else {
+      emit("newListener", name, listener);
+      // One of those listeners may have started the engine.
+      if (isShared) addQuietly(method, name, listener);
+    }
     if (isShared && name === "exit") uncorkLast();
     // Such a one is not kept here, so the engine emits that event.
     if (isShared && (isOnce || $isObject(name))) return process;
-    const entry = { listener, isOnce };
+    const entry = { listener, isOnce, keptAt: -1 };
     return (replaceList(name, isFirst ? [entry, ...listOf(name)] : [...listOf(name), entry]), process);
   };
 function removeListener(name, listener) {
@@ -71,7 +76,8 @@ function setMaxListeners(n) {
   listenerLimit = n >>> 0;
 }
 const listenerCount = name => (isHeardInEngine(name) ? listenersInEngine(name) : listOf(name)).length;
-const eventNames = () => [...(isShared ? $leaveToEngine("process.eventNames") : events.keys())].filter(listenerCount);
+const eventNames = () =>
+  [...new Set([...(isShared ? $leaveToEngine("process.eventNames") : []), ...events.keys()])].filter(listenerCount);
 const getMaxListeners = () => listenerLimit;
 
 /** For any other receiver, the engine makes an emitter and keeps it in `_events`. */
@@ -128,7 +134,18 @@ const listenersInEngine = name => [...$leaveToEngine("process.listeners", name)]
 const uncork = () => hooks.uncork?.();
 /** A listener of "exit" may write to a connection. */
 function uncorkLast() {
-  for (const method of ["process.off", "process.on"]) $leaveToEngine(method, "exit", uncork);
+  $leaveToEngine("process.off", "exit", uncork);
+  addQuietly("on", "exit", uncork);
+}
+/** Without emitting "newListener". */
+function addQuietly(method, name, listener) {
+  const key = typeof name === "symbol" ? name : `${name}`;
+  $sys.addQuietly(true);
+  try {
+    $leaveToEngine(`process.${method}`, key, listener);
+  } finally {
+    $sys.addQuietly(false);
+  }
 }
 let sharesExit = false;
 hooks.handOver = () => {
@@ -137,14 +154,15 @@ hooks.handOver = () => {
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
   $leaveToEngine("process.removeAllListeners", "warning");
+  // The engine may have some of its own.
+  $sys.keepLastListeners();
   const outer = $sys.context();
-  // Those of "newListener" have heard of the others already.
-  for (const [name, list] of [...events].sort(([a], [b]) => (a === "newListener") - (b === "newListener"))) {
+  for (const [name, list] of [...events]) {
     if (name === "exit" && !sharesExit) continue;
     $sys.setContext(signalContexts.get(name));
     for (const entry of list) {
-      $leaveToEngine(entry.isOnce ? "process.once" : "process.on", name, entry.listener);
-      if (entry.isOnce) removeEntry(name, entry);
+      addQuietly(entry.isOnce ? "once" : "on", name, entry.listener);
+      if (entry.isOnce) (removeEntry(name, entry), (entry.keptAt = $sys.keepLastListeners() - 1));
     }
     if (name === "exit") uncorkLast();
   }
@@ -196,8 +214,9 @@ function watchSignal(number) {
 $provide("process._kill", function _kill(pid, signal) {
   if (isShared || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
   const errno = $sys.sendSignal(pid | 0, signal | 0);
-  // One that the process sends itself is a task at once.
-  return (hooks.takeSignals?.(), errno);
+  // One that the process sends itself is a task at once. That does not start the loop again.
+  if (!isDrained) hooks.takeSignals?.();
+  return errno;
 });
 $provide("process.kill", function kill(pid, signal) {
   const number =
@@ -245,7 +264,12 @@ $provideAccessor(
   () => isExiting || (isShared && $inEngine("process._exiting")),
   () => {},
 );
-hooks.drained = () => void emit("beforeExit", process.exitCode ?? 0);
+let isDrained = false;
+hooks.drained = () => {
+  isDrained = true;
+  emit("beforeExit", process.exitCode ?? 0);
+  isDrained = false;
+};
 hooks.finish = () => {
   emitExit(process.exitCode ?? 0);
   // A listener has started it, and it would run what they have left behind.
@@ -314,7 +338,7 @@ function onWarning(warning) {
   (printWarning ??= require("builtins/ProcessObjectInternals").createOnWarning(process))(warning);
 }
 if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
-  events.set("warning", [{ listener: onWarning, isOnce: false }]);
+  events.set("warning", [{ listener: onWarning, isOnce: false, keptAt: -1 }]);
 
 module.exports = { SIGNALS, uncaught, rejected, openChannel };
 if ($prelude.engineLeads()) hooks.handOver();

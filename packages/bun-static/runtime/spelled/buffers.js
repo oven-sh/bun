@@ -13,12 +13,12 @@ HOST.Buffer = Object.assign(
         askModule("globalThis", "Buffer", source, ...rest);
       return alloc(numberOnly(source) || 0);
     }
+    if (!__open || typeof source === "string" || $is(source, "typed") || isAnyBuffer(source))
+      return from(source, ...rest);
+    if ($is(source, "host") || ArrayBuffer.isView(source)) return engine("new", Buffer, source, ...rest);
+    if (typeof primitiveIn(source) === "string") return from(`${source}`, ...rest);
     // Unlike "from", it takes any other object for a list.
-    return __open && typeof source !== "string" && !$is(source, "typed") && !isAnyBuffer(source)
-      ? $is(source, "array") && source.valueOf === Object.prototype.valueOf
-        ? from(source)
-        : engine("new", Buffer, source, ...rest)
-      : from(source, ...rest);
+    return from($is(source, "array") && source.valueOf === Object.prototype.valueOf ? source : new Uint8Array(source));
   },
   HOST.Buffer,
   {

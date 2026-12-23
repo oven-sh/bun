@@ -221,7 +221,7 @@ const fieldsOfEngine = headers => require("./enginebodies").fieldsOfEngine(heade
 const toText = x => `${x}`;
 /** New ones for an object that the constructor takes. */
 function fieldsFrom(init) {
-  const iterate = init[Symbol.iterator];
+  const iterate = $iteratorForCaller(init);
   const other = iterate === entries && isHeaders(init) && (fieldsIn(init)?.copy() ?? fieldsOfEngine(init));
   if (other) return other;
   if ($isEngineInstance(init, "Headers") && iterate === readInEngine("Headers", "entries", init))

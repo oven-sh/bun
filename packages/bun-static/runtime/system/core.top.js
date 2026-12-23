@@ -119,6 +119,27 @@ function $codesWarned() {
   return $prelude.codesWarned;
 }
 
+// For what the program passes in. A function with such a name sees what the program has put in the place of a built-in.
+
+function $iteratorForCaller(x) {
+  return x?.[Symbol.iterator];
+}
+function $asyncIteratorForCaller(x) {
+  return x?.[Symbol.asyncIterator];
+}
+function $nextForCaller(iterator) {
+  return iterator.next;
+}
+/** Up to the first for which the function returns true. */
+function $itemsForCaller(x, isLast) {
+  const items = [];
+  for (const item of x) if (($addItem(items, item), isLast?.(item))) break;
+  return items;
+}
+function $addItem(items, item) {
+  items.push(item);
+}
+
 // Intrinsics
 
 function $makeError(...args) {

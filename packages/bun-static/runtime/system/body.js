@@ -351,7 +351,7 @@ function bodyFrom(x) {
   if (x instanceof URLSearchParams)
     return new Body(BLOB, new Part(encodeText(URLSearchParams.prototype.toString.call(x))).typed(FORM_TYPE));
   const isGenerator = typeof x === "function" && x[Symbol.toStringTag] === "AsyncGeneratorFunction";
-  const iterate = isGenerator ? x : $isObject(x) && x[Symbol.asyncIterator];
+  const iterate = isGenerator ? x : $isObject(x) && $asyncIteratorForCaller(x);
   if (typeof iterate === "function")
     return bodyOfStream(require("./direct").streamOfIterable(iterate, isGenerator ? undefined : x));
   if (!Array.isArray(x)) {

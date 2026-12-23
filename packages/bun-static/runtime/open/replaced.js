@@ -11,13 +11,21 @@ const PROTOCOL_KEYS = ["next", "return", "add", "set", "exec", "flags", Symbol.i
 PROTOCOL_KEYS.push(Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split);
 const COMMON_CLASSES = ["Array", "String", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Function", "Buffer"];
 const ASKED_KEYS = ["has", "keys", "size", "join", "toString", "toLocaleString"];
-/** 1 for a protocol. 2 more if none reads it by name for its caller, so that the prelude gets the original whatever it knows of the receiver. */
+const CLASSES_WITH_PRIVATE_NAMES = ["Function", "Map", "Set", "WeakMap", "WeakSet", "Object", "Promise", "String"];
+const PRIVATE_NAMES =
+  " call apply get set has add delete clear forEach size resolve reject charCodeAt keys create defineProperty getPrototypeOf getOwnPropertyDescriptor getOwnPropertyNames getOwnPropertySymbols ";
+/**
+ * 1 for a protocol. 2 more if none reads it by name for its caller, so that the prelude gets the original whatever it knows of the receiver.
+ * 4 more if src/js has it under a private name, or in a "Safe" class.
+ */
 function useByBuiltins(o, key) {
-  const isInternal =
-    typeof key === "string" &&
-    !ASKED_KEYS.includes(key) &&
-    COMMON_CLASSES.some(name => pathOfHolder(o).startsWith(`["${name}",`));
-  return +PROTOCOL_KEYS.includes(key) + 2 * isInternal;
+  const isOf = name => pathOfHolder(o).startsWith(`["${name}",`);
+  const isInternal = typeof key === "string" && !ASKED_KEYS.includes(key) && COMMON_CLASSES.some(isOf);
+  const hasPrivateName =
+    pathOfHolder(o) === '["globalThis"]'
+      ? key !== "Date"
+      : typeof key === "string" && PRIVATE_NAMES.includes(` ${key} `) && CLASSES_WITH_PRIVATE_NAMES.some(isOf);
+  return +PROTOCOL_KEYS.includes(key) + 2 * isInternal + 4 * hasPrivateName;
 }
 /** Native code calls these too. */
 const HOOK_KEYS = ["constructor", "prepareStackTrace", "toJSON", "valueOf"];

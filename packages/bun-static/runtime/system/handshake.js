@@ -10,12 +10,12 @@ const HANDSHAKE_TIME = 120e3;
 const CHANNELS = "websocket:open websocket:close websocket:socket_error websocket:ping websocket:pong";
 const OFFER = "permessage-deflate; client_max_window_bits";
 
-const textsOf = x => ($isObject(x) ? Array.from([...x], item => `${item}`) : [`${x}`]);
+const textsOf = x => ($isObject(x) ? Array.from($itemsForCaller(x), item => `${item}`) : [`${x}`]);
 /** They may not be valid. */
 function pairsFrom(headers) {
   if (!$isObject(headers)) return headers;
   if (headers[Symbol.toStringTag] === "Headers") return pairsOf(fieldsFrom(headers), true);
-  const list = require("./records").flatPairs(headers, headers[Symbol.iterator], x => `${x}`);
+  const list = require("./records").flatPairs(headers, $iteratorForCaller(headers), x => `${x}`);
   return list.flatMap((name, n) => (n & 1 ? [] : [name === undefined ? [] : [name, list[n + 1]]]));
 }
 /** The engine takes the result too, so that nothing is read twice. */

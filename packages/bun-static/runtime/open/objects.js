@@ -134,6 +134,8 @@ function changePrototype(o, proto) {
   if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   (keepSteps(o), keepTimer(o));
   keepKind(o, proto);
+  if (__inParts && ($hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied")) && !$hasOwn(o, "$$firstPrototype"))
+    o.$$firstPrototype = $prototypeOf(o);
   if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);

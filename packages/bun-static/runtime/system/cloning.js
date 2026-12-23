@@ -288,7 +288,7 @@ function cloneWithOptions(x, options, hasOptions) {
   if (!$isObject(options)) return;
   const { transfer } = options;
   if ($isObject(transfer) && !Array.isArray(transfer) && typeof transfer[Symbol.iterator] === "function")
-    return [structuredClone(x, { transfer: [...transfer] })];
+    return [structuredClone(x, { transfer: $itemsForCaller(transfer) })];
   const list = transferList(transfer);
   if (!list?.every(types.isArrayBuffer)) return;
   const result = (!list.length && plainClone(x)) || clone(x, list);

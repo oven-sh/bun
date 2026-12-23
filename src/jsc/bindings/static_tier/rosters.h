@@ -91,12 +91,26 @@ template<auto store> INLINE V store_with_spares(V v, V key, V value, V, V, V) { 
 // "f" is the roster of a method.
 template<u32 n> INLINE V invoke_claimed(SIX) { TAIL invoke_with<n>(((Roster*)f)->keys().data()->key, self, a, b, c, d); }
 constexpr auto part_get_unlisted = unlisted<part_get, 0, 2>, part_set_unlisted = unlisted<store_with_spares<part_set>, 0, 3>, part_offer_unlisted = unlisted<store_with_spares<part_offer>, 0, 3>;
-constexpr auto part_get_at_unlisted = unlisted<part_get_at, 0, 2>, part_get_accessor_at_unlisted = unlisted<part_get_accessor_at, 0, 2>;
+constexpr auto part_get_accessor_at_unlisted = unlisted<part_get_accessor_at, 0, 2>;
 template<u32 n> constexpr auto invoke_unlisted_with = unlisted<invoke_claimed<n>, 1, 0>;
 BY_COUNT(invoke_unlisted)
 
-// The same where it has tried a site too.
-constexpr auto part_set_at_unlisted = unlisted<store_with_spares<part_set_at>, 0, 3>, part_offer_at_unlisted = unlisted<store_with_spares<part_offer_at>, 0, 3>;
+// The same where it has tried a site too. That stays empty until the roster refuses a shape.
+// Code that finds an evicted shape there would not come here again, and so would keep to its slow way for good.
+template<auto with_site, auto without_site, u32 roster> OUTLINE V before_first_answer(SIX) {
+  V all[] = { f, self, a, b };
+  R& entry = ((Roster*)all[roster])->entry_for(f);
+  if (is_due(entry))
+    if (enroll(f, (Roster*)all[roster]); entry != (R)LEN(f)) TAIL with_site(f, self, a, b, c, d);
+  TAIL without_site(f, ((Site*)self)->answer.key, a, b, c, d);
+}
+template<auto with_site, auto without_site, u32 roster> static V unlisted_at(SIX) {
+  if (UNLIKELY(((Site*)self)->answer.shape == NO_SHAPE) && is_tagged(f, OBJECT_TAG, OBJECT_TAG)) TAIL before_first_answer<with_site, without_site, roster>(f, self, a, b, c, d);
+  TAIL unlisted<with_site, 0, roster>(f, self, a, b, c, d);
+}
+constexpr auto part_get_at_unlisted = unlisted_at<part_get_at, part_get, 2>;
+constexpr auto part_set_at_unlisted = unlisted_at<store_with_spares<part_set_at>, store_with_spares<part_set>, 3>;
+constexpr auto part_offer_at_unlisted = unlisted_at<store_with_spares<part_offer_at>, store_with_spares<part_offer>, 3>;
 
 // A menu has the method that each shape inherits under one key.
 struct MenuEntry { R shape, method; };

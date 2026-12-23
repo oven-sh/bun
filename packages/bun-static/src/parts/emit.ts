@@ -2137,12 +2137,12 @@ export class PartEmitter {
   }
   /** The library shares no site and no cell with the program. See static_tier/replaced.h. */
   get #reader() {
-    return +this.flow.lowering.readsOriginals;
+    return this.flow.lowering.reader;
   }
   /** Whether the library may be reading an own member of a built-in, which it must not take from its place. */
   #mayWantOriginal({ node }: RegInstr) {
     const { lowering } = this.flow;
-    return lowering.readsOriginals && (lowering.runsOnce(lowering.fn) || mayBeBuiltin(node?.object?.name));
+    return lowering.reader > 0 && (lowering.runsOnce(lowering.fn) || mayBeBuiltin(node?.object?.name));
   }
   #builtinCell(path: string[]) {
     return this.#address(`B${this.#reader}${JSON.stringify(path)}`);

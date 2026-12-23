@@ -1,2 +1,2 @@
 [bun_runtime]
-"stringly_error:src/runtime/cli/pack_command.rs" = 4
+"stringly_error:src/runtime/cli/pack_command.rs" = 5

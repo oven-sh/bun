@@ -146,6 +146,83 @@ fn one_path_among_many_has_a_space(a: &str, b: &str, c: &str, d: &str) -> Result
     open(a).or(open(b)).or(open(c)).or(open(d)).or(open("Program Files"))
 }
 
+enum Connect {
+    Converted(String),
+    Mapped(String),
+    Caught(&'static str),
+}
+
+struct Retry {
+    last: Option<Connect>,
+}
+
+impl From<String> for Connect {
+    fn from(it: String) -> Self {
+        Connect::Converted(it)
+    }
+}
+
+fn connect(port: u32) -> Result<u32, Connect> {
+    str_is_flagged(port).map_err(Connect::Caught)?;
+    match validate_port(port).map(Connect::Mapped) {
+        Some(it) => Err(it),
+        None => Err(format!("port {port} is taken").into()),
+    }
+}
+
+fn out_parameter(port: u32, error: &mut String) {
+    *error = format!("port {port} is taken");
+}
+
+fn in_a_foreign_error(port: u32) -> std::io::Error {
+    std::io::Error::other(format!("port {port} is taken"))
+}
+
+fn function_is_flagged(_: fn(u32) -> Result<u32, String>) {}
+
+trait Convert {
+    type Err;
+    fn implementation_is_flagged(&self) -> Result<u32, Self::Err>;
+}
+
+impl Convert for Job {
+    type Err = String;
+    fn implementation_is_flagged(&self) -> Result<u32, String> {
+        Ok(0)
+    }
+}
+
+enum Read {
+    Stdin,
+    Missing(String),
+    SaidByGitIsFine(Vec<u8>),
+}
+
+impl Read {
+    fn path(&self) -> &str {
+        match self {
+            Read::Missing(it) => it,
+            _ => "stdin",
+        }
+    }
+}
+
+fn read(home: &str, run: &dyn Fn(&str) -> Vec<u8>) -> Result<OpenError, Read> {
+    match home {
+        "" => Ok(OpenError { path_is_fine: Read::Stdin.path().into() }),
+        "/" => Err(Read::SaidByGitIsFine(run("git status"))),
+        _ => Err(Read::Missing(format!("{home}/Library/Application Support"))),
+    }
+}
+
+fn ping() -> impl Copy {
+    pong
+}
+
+fn pong() -> impl Copy {
+    ping
+}
+
 struct PortedError {
     #[allow(stringly_error)]
     reason: &'static str,

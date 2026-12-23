@@ -49,7 +49,7 @@ note: a message is written here
   --> $DIR/stringly_error.rs:30:14
    |
 LL |     done(Err("it broke".into()));
-   |              ^^^^^^^^^^^^^^^^^
+   |              ^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: this field holds a failure as a message
@@ -109,10 +109,10 @@ LL |     Written(String),
    |             ^^^^^^
    |
 note: a message is written here
-  --> $DIR/stringly_error.rs:98:5
+  --> $DIR/stringly_error.rs:98:22
    |
 LL |     written.push_str("it is empty");
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                      ^^^^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: this field holds a failure as a message
@@ -148,10 +148,10 @@ LL |     error: Option<&'static str>,
    |     ^^^^^
    |
 note: a message is written here
-  --> $DIR/stringly_error.rs:116:55
+  --> $DIR/stringly_error.rs:116:60
    |
 LL |     Download { title_is_fine: "the first one", error: Some("no network") }
-   |                                                       ^^^^^^^^^^^^^^^^^^
+   |                                                            ^^^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: this fails with a message
@@ -174,10 +174,10 @@ LL |     Err((2, "too large"))
    |     ^^^^^^^^^^^^^^^^^^^^^
    |
 note: a message is written here
-  --> $DIR/stringly_error.rs:121:9
+  --> $DIR/stringly_error.rs:121:13
    |
 LL |     Err((2, "too large"))
-   |         ^^^^^^^^^^^^^^^^
+   |             ^^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
 warning: this fails with a message
@@ -206,5 +206,86 @@ LL |     (port > 65535).then(|| format!("port {port} is out of range"))
    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: 19 warnings emitted
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:150:15
+   |
+LL |     Converted(String),
+   |               ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:169:21
+   |
+LL |         None => Err(format!("port {port} is taken").into()),
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:151:12
+   |
+LL |     Mapped(String),
+   |            ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:130:28
+   |
+LL |     (port > 65535).then(|| format!("port {port} is out of range"))
+   |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:152:12
+   |
+LL |     Caught(&'static str),
+   |            ^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:165:4
+   |
+LL | fn connect(port: u32) -> Result<u32, Connect> {
+   |    ^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this gives a failure back as a message
+  --> $DIR/stringly_error.rs:173:29
+   |
+LL | fn out_parameter(port: u32, error: &mut String) {
+   |                             ^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:174:14
+   |
+LL |     *error = format!("port {port} is taken");
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:178:5
+   |
+LL |     std::io::Error::other(format!("port {port} is taken"))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:178:27
+   |
+LL |     std::io::Error::other(format!("port {port} is taken"))
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `function_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:181:4
+   |
+LL | fn function_is_flagged(_: fn(u32) -> Result<u32, String>) {}
+   |    ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `implementation_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:190:8
+   |
+LL |     fn implementation_is_flagged(&self) -> Result<u32, String> {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: 26 warnings emitted
 

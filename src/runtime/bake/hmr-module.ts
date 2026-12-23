@@ -534,7 +534,10 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
-      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) cjs.exports = {};
+      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) {
+        cjs.exports = {};
+        mod.exports = null; // the ES view of the earlier object
+      }
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -600,7 +603,10 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
-      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) cjs.exports = {};
+      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) {
+        cjs.exports = {};
+        mod.exports = null; // the ES view of the earlier object
+      }
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -1465,7 +1471,17 @@ function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | und
   let changed = false;
   for (const id in modules) {
     const mod = registry.get(id);
-    if (mod && mod.state === State.Stale && mod.importers.size > 0 && findLinkError(id)) (resaved ??= []).push(mod);
+    // In the browser the update runs it, or loads the page again if nothing accepts it, unless `findBoundaries`
+    // leaves it out.
+    if (
+      mod &&
+      mod.state === State.Stale &&
+      mod.importers.size > 0 &&
+      (side === "server" || linkOnly.has(mod)) &&
+      findLinkError(id)
+    ) {
+      (resaved ??= []).push(mod);
+    }
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
@@ -1525,12 +1541,14 @@ function findRelinkedModules({ sources, unlinked, resaved }: LinkChanges): HMRMo
  * them. `toDispose` gets the ones that have dispose callbacks. `importers` also has the modules that imported a
  * module once, so this can run more than is needed.
  */
-function invalidateAbove(from: Iterable<HMRModule>, toDispose: Set<HMRModule>, reloads: Set<HMRModule>) {
+function invalidateAbove(from: HMRModule[], toDispose: Set<HMRModule>, reloads: Set<HMRModule>) {
   const above = new Set(from);
+  let origins = above.size;
   for (const it of above) {
+    const isOrigin = origins-- > 0;
     if (reloads.has(it)) {
-      // The update runs it. If it also ran before, it accepts the update for the modules above it.
-      if (it.state !== State.Stale) continue;
+      // The update runs it. One above `from` that ran before accepts the update for the modules above it.
+      if (!isOrigin && it.state !== State.Stale && it.state !== State.Error) continue;
     } else if (it.state === State.Loaded || it.state === State.Error) {
       // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
       it.state = State.Stale;

@@ -1681,6 +1681,125 @@ for (const [how, load, before] of [
   }
 }
 
+// `mid.ts` has the error of its own `import()`, and the update runs it. The route above it has the error too.
+devTest("server: a route runs again when one save adds the export and changes a module that got the error", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "mid.ts": `
+      const { text } = await import("./part");
+      export { text };
+    `,
+    "routes/index.ts": `
+      const { text } = await import("../mid");
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    {
+      await using _ = await dev.batchChanges();
+      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+      await dev.write("mid.ts", `const { text } = await import("./part"); export { text }; // saved`);
+    }
+    await dev.fetch("/").equals("ab");
+  },
+});
+
+// The update runs `pool.ts`, which accepts it, and `pool.ts` does not load. The route has the exports of the run
+// that the update disposed of.
+devTest("server: a route above a module that accepts an update and then does not link fails to load", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a"; export const b = "b";`,
+    "pool.ts": `
+      import { a, b } from "./lib";
+      let open = true;
+      export const query = () => (open ? "open " : "closed ") + a + b;
+      import.meta.hot.accept();
+      import.meta.hot.dispose(() => { open = false; });
+    `,
+    "routes/index.ts": `
+      import { query } from "../pool";
+      export default () => new Response(query());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("open ab");
+    await dev.write("lib.ts", `export const a = "a";`);
+    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "pool\.ts"\)/);
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
+    await dev.fetch("/").equals("open AB");
+  },
+});
+
+// `view.ts` loads while `store.cjs` runs again, and reads `store.cjs` through an ES view of `module.exports`.
+devTest("server: a module in a cycle with a CommonJS module that runs again for a request reads the new exports", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a"; export const b = "b";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "store.cjs": `
+      exports.read = void 0;
+      const view = require("./view.ts");
+      const part = require("./part.ts");
+      globalThis.stores = (globalThis.stores ?? 0) + 1;
+      const run = globalThis.stores;
+      exports.read = () => "store " + run + " " + part.text();
+      exports.render = () => view.render();
+    `,
+    "view.ts": `
+      import { read } from "./store.cjs";
+      export const render = () => "view of " + read();
+    `,
+    "routes/index.ts": `
+      import store from "../store.cjs";
+      export default () => new Response(store.render());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("view of store 1 ab");
+    await dev.write("lib.ts", `export const a = "a";`);
+    await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
+    await dev.fetch("/").equals("view of store 2 AB");
+  },
+});
+
+// `app.js` accepts the update, so the loader runs `part.js` and `app.js` again and the page keeps its state.
+devTest("a save of a module that did not link is accepted by a module that caught the failed import()", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      import.meta.hot.accept();
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    // The client fails the test for a page reload.
+    await dev.write("part.js", `import { a } from "./lib.js"; export const text = a;`);
+    await c.expectMessage("loaded Apple");
+  },
+});
+
 // The loader stops at the first import that does not link, so it did not ask for `other.ts` yet.
 devTest("server: a route above a module with two imports that do not link runs again after a save for each", {
   framework: minimalFramework,
@@ -1998,15 +2117,17 @@ devTest("server: a module above an importer that links again keeps the accept ca
       export const read = () => a + " " + text + " accepted: " + (globalThis.accepted ?? 0);
       import.meta.hot.accept(() => { globalThis.accepted = (globalThis.accepted ?? 0) + 1; });
     `,
+    // `guard.ts` accepts the update for the route, which does not run again.
     "routes/index.ts": `
       import { read } from "../guard";
-      export default () => new Response(read());
+      globalThis.routeRuns = (globalThis.routeRuns ?? 0) + 1;
+      export default () => new Response(read() + " route runs: " + globalThis.routeRuns);
     `,
   },
   async test(dev) {
-    await dev.fetch("/").equals("a1 fallback accepted: 0");
+    await dev.fetch("/").equals("a1 fallback accepted: 0 route runs: 1");
     await dev.write("lib.ts", `export const a = "a2"; export const b = "b";`);
-    await dev.fetch("/").equals("a2 a2b accepted: 1");
+    await dev.fetch("/").equals("a2 a2b accepted: 1 route runs: 1");
   },
 });
 

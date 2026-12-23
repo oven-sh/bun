@@ -50,7 +50,7 @@ const QUALITIES: &str = "first last async open closed done visible hidden read w
 /// A name with one of these asks a question.
 const QUESTIONS: &str = "is are was has can does";
 
-fn lists(list: &str, word: &str) -> bool {
+pub fn lists(list: &str, word: &str) -> bool {
     list.split_ascii_whitespace().any(|it| it == word)
 }
 

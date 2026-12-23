@@ -545,7 +545,11 @@ fn main() -> ExitCode {
             finished["success"] = Json::Bool(false);
         }
         print_finished(&output, finished);
-        return fail(format_args!("could not write {err}"));
+        return fail(format_args!(
+            "could not write {}: {}",
+            err.path.display(),
+            err.cause
+        ));
     }
     print_finished(&output, finished);
     // What cargo exits with when a crate fails to compile.

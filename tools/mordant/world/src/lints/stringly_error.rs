@@ -6,7 +6,7 @@ use crate::{Config, FieldId, Finding, Lint, Pass, World};
 /// A failure that travels as a message: a `Result` whose error is a text, or an error with a
 /// field that gets a sentence. Whoever receives it can show it, but cannot tell what went wrong.
 ///
-/// Stays quiet on a text that is data, such as a path or what another program said.
+/// Stays quiet on a text that the workspace did not write, such as what another program said.
 pub const STRINGLY_ERROR: Lint = Lint {
     name: "stringly_error",
     group: "errors",
@@ -27,14 +27,18 @@ pub struct StringlyError<'a>(pub &'a Config);
 impl Pass for StringlyError<'_> {
     fn check(&mut self, world: &World, found: &mut Vec<Finding>) {
         let types = Types::new(world, &self.0.text_types);
-        let is_boxed_error = |ty| {
-            let inner = world.first_arg(ty).map(|it| world.ty(it));
-            matches!(inner, Some(TyKind::Dyn(Some(it))) if world.path(*it) == "core::error::Error")
+        let says_nothing = |it| {
+            types.is_text(it) || self.0.stringly_error_include_box_dyn && types.is_any_error(it)
         };
-        let says_nothing =
-            |it| types.is_text(it) || self.0.stringly_error_include_box_dyn && is_boxed_error(it);
-        let fails_with_text =
-            |ty| world.mentions(ty, &|it| error_of(world, it).is_some_and(says_nothing));
+        let returned = |ty| match *world.ty(ty) {
+            TyKind::FnPtr(_, it) => it,
+            _ => ty,
+        };
+        let fails_with_text = |ty| {
+            world.mentions(ty, &|it| {
+                error_of(world, returned(it)).is_some_and(says_nothing)
+            })
+        };
         let has_message = |id: FieldId| {
             let name = world.field(id).map_or("", |it| world.str(it.name));
             types.is_of_failure(id) || words(name).iter().any(|it| it == "message" || it == "msg")
@@ -61,10 +65,24 @@ impl Pass for StringlyError<'_> {
         for func in world.funcs().filter(|it| world.is_member(it.def)) {
             let (info, name) = (world.def(func.def), world.name(func.def));
             if !matches!(info.kind, DefKind::Fn | DefKind::Method)
-                || func.implements.is_some_and(|it| world.is_member(it))
-                || name == "main"
+                || (func.implements.and_then(|it| world.func(it))).is_some_and(is_reported)
+                || world.path(func.def).split("::").skip(1).eq(["main"])
             {
                 continue;
+            }
+            for (param, _) in (1..).zip(&func.inputs).filter(|it| types.lends(*it.1)) {
+                if let Some(written) = held.get(&Slot::Local(func.def, param))
+                    && let Some(body) = world.body(func.def)
+                    && let LocalDecl {
+                        name: Some(name),
+                        span,
+                        ..
+                    } = body.locals[param as usize]
+                    && names_failure(world.str(name))
+                {
+                    let message = "this gives a failure back as a message";
+                    report(span, message.into(), Some(written));
+                }
             }
             let returned = held.get(&Slot::Local(func.def, RETURN));
             if is_reported(func) {
@@ -75,7 +93,8 @@ impl Pass for StringlyError<'_> {
                 );
             } else if world.adt_path(func.output) == "core::option::Option"
                 && (names_failure(name) || name.starts_with("validate"))
-                && !func.inputs.first().is_some_and(|&it| types.is_error(it))
+                && !func.inputs.iter().any(|&it| types.is_error(it))
+                && !func.implements.is_some_and(|it| world.is_member(it))
                 && returned.is_some()
             {
                 report(
@@ -93,9 +112,10 @@ impl Pass for StringlyError<'_> {
                         variant,
                         index,
                     };
-                    let written = held
-                        .get(&Slot::Field(id))
-                        .filter(|_| types.is_of_failure(id));
+                    let written = held.get(&Slot::Field(id)).filter(|_| {
+                        types.is_of_failure(id)
+                            || has_message(id) && names_failure(world.name(adt.def))
+                    });
                     if written.is_some() || fails_with_text(field.ty) {
                         report(
                             field.span,

@@ -11,7 +11,7 @@ use crate::css_parser::ParserFlags;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommentPosition {
-    /// Only comments are before it.
+    /// Only comments and `@charset` are before it.
     Leading,
     AmongRules,
 }
@@ -47,6 +47,11 @@ impl crate::ParserOptions<'_> {
 }
 
 impl<'bump> Comments<'bump> {
+    /// The `@charset` that starts the sheet ends at `end`.
+    pub(crate) fn skip_charset(&mut self, end: usize) {
+        self.last_comment_end = end;
+    }
+
     /// `source` ends with the comment, which begins at `start`.
     pub(crate) fn add(
         &mut self,

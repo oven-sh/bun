@@ -2,11 +2,45 @@ use crate::mal_prelude::*;
 use bun_core::string_joiner::{StringJoiner, Watcher};
 use bun_sourcemap::{LineColumnOffset, LineColumnOffsetOptional};
 
-use crate::chunk::ChunkOutput;
+use crate::bun_css::css_parser::{CHARSET_RULE, Encoding};
+use crate::chunk::{ChunkOutput, Content, CssImportOrder, CssImportOrderKind};
 use crate::legal_comments::LegalCommentList;
 use crate::linker_context_mod::LinkerOptionsMode;
 use crate::source_map::CompileResultsForSourceMap;
 use crate::{Chunk, Index, LinkerContext, options};
+
+/// Without the rule, the page still decides how a sheet in another encoding is read. In a `<style>` it always does.
+pub(crate) fn declares_utf8(
+    c: &LinkerContext<'_, '_>,
+    log: &bun_ast::Log,
+    imports: &[CssImportOrder<'_>],
+) -> bool {
+    if c.options.compile_mode.is_standalone_html() {
+        return false;
+    }
+    let graph = c.parse_graph();
+    let find = |encoding| {
+        imports.iter().find_map(|import| match import.kind {
+            CssImportOrderKind::SourceIndex(index) => Some(index.get() as usize).filter(|&it| {
+                (graph.css_asts[it].as_ref()).is_some_and(|it| it.encoding == encoding)
+            }),
+            _ => None,
+        })
+    };
+    let is_declared = find(Encoding::Utf8).is_some();
+    let Some(other) = find(Encoding::Other).filter(|_| is_declared) else {
+        return is_declared;
+    };
+    log.add_warning_fmt(
+        None,
+        bun_ast::Loc::EMPTY,
+        format_args!(
+            "@charset \"UTF-8\" is left out, since {} in the same output is not UTF-8",
+            bun_core::fmt::quote(graph.input_files.items_source()[other].path.pretty),
+        ),
+    );
+    false
+}
 
 /// This runs after we've already populated the compile results
 pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
@@ -39,10 +73,15 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     //     j.AddString("\n")
     // }
 
-    // TODO: (this is where we would put the imports)
-    // Generate any prefix rules now
-    // (THIS SHOULD BE SET WHEN GENERATING PREFIX RULES!)
-    // newline_before_comment = true;
+    if matches!(&chunk.content, Content::Css(css) if css.declares_utf8) {
+        j.push_static(CHARSET_RULE);
+        line_offset.advance(CHARSET_RULE);
+        if !c.options.minify_whitespace {
+            j.push_static(b"\n");
+            line_offset.advance(b"\n");
+        }
+        newline_before_comment = true;
+    }
 
     // TODO: meta
 

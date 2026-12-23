@@ -1,4 +1,7 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import { itBundled } from "./expectBundled";
 
 // `BUN_JSC_dumpOptions=2` prints every JSC option as `   name=value` on stderr
@@ -544,4 +547,55 @@ describe("bundler", () => {
       validate: expectFullJSCConfiguration,
     },
   });
+});
+
+// The executable would exit before the program starts, whatever its arguments.
+test.concurrent.each([
+  ["--smol -x --inspect", "-x", "is not an option of Bun"],
+  ["--smol=1", "--smol=1", "does not take a value"],
+  ["--smol --title", "--title", "requires a value"],
+])("--compile-exec-argv=%j fails the build", async (execArgv, word, problem) => {
+  using dir = tempDir("compile-exec-argv-malformed", { "entry.ts": "" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--compile", `--compile-exec-argv=${execArgv}`, "entry.ts"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe(`error: ${word} in --compile-exec-argv ${problem}\n`);
+  expect(exitCode).toBe(1);
+
+  const compile = { execArgv: execArgv.split(" "), outfile: join(String(dir), "out") };
+  expect(() => Bun.build({ entrypoints: [join(String(dir), "entry.ts")], compile })).toThrow(
+    `${word} in compile.execArgv ${problem}`,
+  );
+  expect(readdirSync(String(dir))).toEqual(["entry.ts"]);
+});
+
+const otherPlatform = isWindows ? "bun-linux-x64" : "bun-windows-x64";
+test.concurrent.each([
+  ["checked for another platform", `--target=${otherPlatform}`, undefined],
+  ["not checked for a tarball", `--target=${otherPlatform}`, "/tarball"],
+  ...(process.arch === "x64"
+    ? [["not checked for a tarball of this platform", "--target=bun-baseline", "/tarball"]]
+    : []),
+  ["not checked for another version", `--target=${otherPlatform}-v1.0.0`, undefined],
+  ["not checked for another executable", "--compile-executable-path=other", undefined],
+])("--compile-exec-argv is %s", async (title, flag, tarball) => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
+  using dir = tempDir("compile-exec-argv-other-bun", { "entry.ts": "syntax error" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--compile", flag, "--compile-exec-argv=-x", "entry.ts"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_COMPILE_TARGET_TARBALL_URL: tarball && new URL(tarball, server.url).href },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(
+    title.startsWith("not") ? 'error: Expected ";" but found "error"' : "error: -x in --compile-exec-argv",
+  );
+  expect(exitCode).toBe(1);
 });

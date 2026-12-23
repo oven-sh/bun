@@ -180,6 +180,7 @@ pub(crate) fn compute_chunks<'a>(
                     entry_bits: entry_point_chunk_bits,
                     content: chunk::Content::Css(chunk::CssChunk {
                         imports_in_chunk_in_order: order,
+                        declares_utf8: false,
                     }),
                     flags: make_flags(
                         has_html_chunk,
@@ -264,6 +265,7 @@ pub(crate) fn compute_chunks<'a>(
                         entry_bits: entry_bits.clone()?,
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
+                            declares_utf8: false,
                         }),
                         files_with_parts_in_chunk: css_files_with_parts_in_chunk,
                         flags: make_flags(

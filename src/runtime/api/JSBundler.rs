@@ -705,6 +705,7 @@ pub(crate) mod js_bundler {
                     .chain(with_key("record-order", &self.record_order))
                     .collect(),
                 is_cross_compile: !compile.compile_target.is_this_bun(),
+                target_has_same_options: compile.compile_target.has_options_of_this_bun(),
                 exec_argv: &compile.exec_argv.list,
             }
         }

@@ -209,9 +209,11 @@ fn list(path: &[u8]) -> Folder {
     let mut entries = bun_sys::dir_iterator::iterate(folder.fd());
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        match entry.kind() {
-            bun_sys::EntryKind::File => found.files.push(name.to_vec()),
-            bun_sys::EntryKind::Directory if name != b"node_modules" && !name.starts_with(b".") => {
+        match entry.kind_in(folder.fd()) {
+            Ok(bun_sys::EntryKind::File) => found.files.push(name.to_vec()),
+            Ok(bun_sys::EntryKind::Directory)
+                if name != b"node_modules" && !name.starts_with(b".") =>
+            {
                 found.folders.push(name.to_vec());
             }
             _ => {}

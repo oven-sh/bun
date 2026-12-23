@@ -1855,6 +1855,185 @@ describe.concurrent("modules that fail to print", () => {
   });
 });
 
+describe.concurrent("--no-bundle with an entry point that gives no output", () => {
+  const image = "data:image/png;base64,iVBORw0KGgo=";
+  const files = {
+    "package.json": JSON.stringify({
+      browser: { "./disabled.ts": false },
+      imports: { "#fs": "node:fs", "#fs/*": "node:fs" },
+    }),
+    "a.ts": "export const a: number = 1;\n",
+    "bad.ts": "const = ;\n",
+    "disabled.ts": "export const disabled: number = 1;\n",
+    "folder.ts/readme.txt": "",
+    "out/a.js": "stale",
+  };
+
+  async function build(args: string[], more: Record<string, string> = {}) {
+    using dir = tempDir("no-bundle-no-output", { ...files, ...more });
+    if (!isWindows) fs.symlinkSync("nowhere", path.join(String(dir), "link"));
+    const list = () => fs.readdirSync(String(dir), { recursive: true }).map(name => name.replaceAll("\\", "/"));
+    const before = list();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return {
+      stdout,
+      stderr,
+      exitCode,
+      created: list()
+        .filter(name => !before.includes(name))
+        .sort(),
+      stale: fs.readFileSync(path.join(String(dir), "out", "a.js"), "utf8"),
+    };
+  }
+
+  const failsWith = (...messages: string[]) => ({
+    stdout: "",
+    stderr: messages.map(message => `error: ${message}\n`).join("\n"),
+    exitCode: 1,
+    created: [],
+    stale: "stale",
+  });
+  const notFound = (entryPoint: string) => `Could not find the entry point "${entryPoint}"`;
+  const builtin = (entryPoint: string) =>
+    `Cannot use "${entryPoint}" as an entry point: it resolves to a builtin module`;
+
+  test.each([
+    ["a file that does not exist", ["./missing.ts"], [notFound("./missing.ts")]],
+    ["the same with --outfile", ["./missing.ts", "--outfile=o/x.js"], [notFound("./missing.ts")]],
+    [
+      "the same beside a file that exists",
+      ["./a.ts", "./missing.ts", "--outdir=out", "--metafile=meta.json"],
+      [notFound("./missing.ts")],
+    ],
+    ["two of them", ["./m1.ts", "./m2.ts", "--outdir=o"], [notFound("./m1.ts"), notFound("./m2.ts")]],
+    ["an empty argument", ["./a.ts", "", "--outdir=o"], [notFound("")]],
+    ["a package that is not installed", ["not-installed"], [notFound("not-installed")]],
+    ["a builtin with no polyfill for the browser", ["--target=browser", "fs"], [builtin("fs")]],
+    ['an "imports" alias of a builtin', ["--target=bun", "./a.ts", "#fs", "--outdir=o"], [builtin("#fs")]],
+    ["a data: URL that is not code", ["./a.ts", image, "--outdir=o"], [notFound(image)]],
+  ])("fails and writes nothing: %s", async (_, args, messages) => {
+    expect(await build(args)).toEqual(failsWith(...messages));
+  });
+
+  test.each([
+    ["*.tsx", notFound("*.tsx")],
+    ["{b,c}.tsx", notFound("{b,c}.tsx")],
+    ["folder.ts", notFound("folder.ts")],
+    ...(isWindows ? [] : [["link", notFound("link")]]),
+    ["disabled.ts", 'Cannot use "disabled.ts" as an entry point: the "browser" field in package.json disables it'],
+  ])("what a glob can leave only fails if there is nothing else: %s", async (entryPoint, message) => {
+    const [beside, alone] = await Promise.all([
+      build(["--target=browser", "a.ts", entryPoint, "--outdir=o"]),
+      build(["--target=browser", entryPoint, "--outdir=o"]),
+    ]);
+    expect(beside).toMatchObject({ stderr: `warn: ${message}\n`, exitCode: 0, created: ["o", "o/a.js"] });
+    expect(alone).toEqual(failsWith(message));
+  });
+
+  test.each([
+    ["browser", "fs/*.tsx"],
+    ["bun", "#fs/*.tsx"],
+  ])("a pattern that resolves to a builtin for %s is skipped too: %s", async (target, pattern) => {
+    expect(await build([`--target=${target}`, "a.ts", pattern, "--outdir=o"])).toMatchObject({
+      stderr: `warn: ${notFound(pattern)}\n`,
+      exitCode: 0,
+      created: ["o", "o/a.js"],
+    });
+  });
+
+  test
+    .skipIf(isWindows)
+    .each([
+      ["a broken link under fs/", "fs/link"],
+      ["a folder above a link", "inner/../beside"],
+      ...(isRoot ? [] : [["a name in a folder that can only be listed", "listed/name"]]),
+    ])("%s is skipped too", async (_, entryPoint) => {
+    using dir = tempDir("no-bundle-no-output-links", {
+      "a.ts": files["a.ts"],
+      "fs/readme.txt": "",
+      "outer/inner/readme.txt": "",
+      "outer/beside/readme.txt": "",
+      "listed/name/readme.txt": "",
+    });
+    fs.symlinkSync("nowhere", join(String(dir), "fs", "link"));
+    fs.symlinkSync("outer/inner", join(String(dir), "inner"));
+    fs.chmodSync(join(String(dir), "listed"), 0o444);
+    try {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.ts", entryPoint, "--outdir=o"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe(`warn: ${notFound(entryPoint)}\n`);
+      expect(fs.readdirSync(join(String(dir), "o"))).toEqual(["a.js"]);
+      expect(exitCode).toBe(0);
+    } finally {
+      fs.chmodSync(join(String(dir), "listed"), 0o755);
+    }
+  });
+
+  test.each([
+    ["deep.yaml", ""],
+    ["deep.toml", "a = "],
+    ["deep.json5", ""],
+  ])("%s, which is nested too deep to parse", async (name, prefix) => {
+    const deep = { [name]: prefix + Buffer.alloc(1_000_000, "[").toString() };
+    expect(await build(["./a.ts", `./${name}`, "--outdir=o"], deep)).toEqual({
+      ...failsWith(),
+      stderr: expect.stringContaining("error: Nesting is too deep\n"),
+    });
+  });
+
+  test("the errors of the other entry points are reported too", async () => {
+    const { stderr, ...rest } = await build(["./missing.ts", "./bad.ts", "--outdir=o"]);
+    expect({ errors: stderr.split(/\r?\n/).filter(line => line.startsWith("error: ")), ...rest }).toEqual({
+      errors: [
+        `error: ${notFound("./missing.ts")}`,
+        'error: Expected identifier but found "="',
+        "error: This constant must be initialized",
+      ],
+      stdout: "",
+      exitCode: 1,
+      created: [],
+      stale: "stale",
+    });
+  });
+
+  test("an entry point that is listed twice is not one of them", async () => {
+    expect(await build(["./a.ts", "./a.ts", "--outdir=o"])).toEqual({
+      stdout: expect.stringContaining("a.js"),
+      stderr: "",
+      exitCode: 0,
+      created: ["o", "o/a.js"],
+      stale: "stale",
+    });
+  });
+
+  test("--watch prints the error", async () => {
+    using dir = tempDir("no-bundle-no-output-watch", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--watch", "./missing.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    // The process does not exit, so read the first line that either stream prints.
+    const first = await Promise.race([forEachLine(proc.stdout).next(), forEachLine(proc.stderr).next()]);
+    expect(first.value).toBe(`error: ${notFound("./missing.ts")}`);
+  });
+});
+
 describe.concurrent("diagnostic markup", () => {
   // Two composed classes from different files set the same property. The
   // diagnostic names the property and the class, and the message template

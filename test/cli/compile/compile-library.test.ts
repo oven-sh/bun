@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import {
+  bunEnv,
+  bunExe,
+  dtUnknownReaddir,
+  isCI,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  unprivilegedSpawnOptions,
+} from "harness";
 import { basename, dirname, extname, join } from "path";
 
 async function run(cwd: string, cmd: string[]) {
@@ -2702,6 +2711,65 @@ export { default as json } from "./a.json" with { type: "json" };`,
     expect(built.exitCode).toBe(1);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
   });
+});
+
+test.skipIf(isWindows).each([
+  ["LICENSE", 0o000, /^warn: "LICENSE" is not in the package: Permission denied/m],
+  [".", 0o311, /^warn: Could not look for a README or LICENSE in ".*": Permission denied/m],
+])("--library warns if it cannot read %j", async (name, mode, warning) => {
+  using dir = tempDir("library-unreadable-license", {
+    "package.json": `{ "name": "a" }`,
+    "LICENSE": "MIT\n",
+    "src/index.js": `export const one = 1;\n`,
+  });
+  using unprivileged = unprivilegedSpawnOptions(String(dir));
+  chmodSync(join(String(dir), name), mode);
+  try {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--library", "index.js"],
+      cwd: join(String(dir), "src"),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+      ...unprivileged,
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toMatch(warning);
+    expect(exitCode).toBe(0);
+  } finally {
+    chmodSync(join(String(dir), name), 0o755);
+  }
+});
+
+test.skipIf(isWindows)("--library warns that it does not follow a link to the LICENSE", async () => {
+  using dir = tempDir("library-linked-license", {
+    "LICENSE": "MIT\n",
+    "a/package.json": `{ "name": "a" }`,
+    "a/index.js": `export const one = 1;\n`,
+  });
+  symlinkSync("../LICENSE", join(String(dir), "a/LICENSE"));
+  const { stderr, exitCode } = await run(join(String(dir), "a"), [bunExe(), "build", "--library"]);
+  expect(stderr).toContain('warn: "LICENSE" is not in the package: it is a symbolic link');
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!dtUnknownReaddir.available)("--library finds the LICENSE where readdir reports no kinds", async () => {
+  using dir = tempDir("library-dt-unknown", {
+    "index.js": `export const one = 1;\n`,
+    "LICENSE": "MIT\n",
+    "README": {},
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--library"],
+    cwd: String(dir),
+    env: await dtUnknownReaddir.env(),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(dtUnknownReaddir.marker);
+  expect(readdirSync(join(String(dir), "dist")).filter(it => /^[A-Z]/.test(it))).toEqual(["LICENSE"]);
+  expect(exitCode).toBe(0);
 });
 
 describe.concurrent("the .aot.ts file that bun build --library writes", () => {

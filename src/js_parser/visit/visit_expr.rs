@@ -495,7 +495,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     dot.expect("infallible: variant checked").name.slice()
                 });
                 let record = &self.import_records.items()[macro_ref_data.import_record_id as usize];
-                return host.call_macro(
+                let result = host.call_macro(
                     self.arena,
                     record.path.text,
                     path.source_dir(),
@@ -504,7 +504,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     record.range,
                     caller,
                     name,
-                );
+                )?;
+                for class in &result.omitted_classes {
+                    if self.warns_about_weird_code() {
+                        log.add_warning_fmt(
+                            Some(self.source),
+                            caller.loc,
+                            format_args!(
+                                "A macro cannot return a {}: it is replaced by an empty value",
+                                bstr::BStr::new(class),
+                            ),
+                        );
+                    }
+                }
+                return Ok(result.value);
             }
         };
         log.add_error(Some(self.source), loc, message);

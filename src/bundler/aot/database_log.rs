@@ -5,6 +5,7 @@ mod tests;
 
 const HEADER_LENGTH: usize = 32;
 const FRAME_HEADER_LENGTH: usize = 24;
+const SMALLEST_PAGE_SIZE: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ByteOrder {
@@ -44,14 +45,39 @@ fn read_word(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The database `contents`, the file at `path`, with what its log has committed. Returns `None` for any other file, and where the log holds nothing.
-pub fn read_database_with_log(path: &[u8], contents: &[u8]) -> Option<Vec<u8>> {
+pub fn read_database_with_log(path: &[u8], contents: &[u8]) -> bun_sys::Result<Option<Vec<u8>>> {
+    use bun_sys::E;
     let is_in_write_ahead_mode =
         contents.starts_with(b"SQLite format 3\0") && contents.get(19) == Some(&2);
     if !is_in_write_ahead_mode {
-        return None;
+        return Ok(None);
     }
-    let log = bun_sys::File::read_from(bun_sys::Fd::cwd(), &[path, b"-wal"].concat()).ok()?;
-    apply_log(contents, &log)
+    let log_path = [path, b"-wal"].concat();
+    match bun_sys::File::read_from(bun_sys::Fd::cwd(), &log_path) {
+        Ok(log) => Ok(apply_log(contents, &log)),
+        Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG) => Ok(None),
+        Err(_) if has_no_frame(&log_path) => Ok(None),
+        Err(err) => Err(err.with_path(&log_path)),
+    }
+}
+
+fn has_no_frame(log_path: &[u8]) -> bool {
+    bun_sys::stat(&bun_core::ZBox::from_bytes(log_path)).is_ok_and(|it| {
+        bun_sys::is_regular_file(it.st_mode as _)
+            && (it.st_size as usize) < HEADER_LENGTH + FRAME_HEADER_LENGTH + SMALLEST_PAGE_SIZE
+    })
+}
+
+pub(crate) fn report_unreadable_database_log(err: &bun_sys::Error, log: &bun_ast::Log) {
+    log.add_error_fmt(
+        None,
+        bun_ast::Loc::EMPTY,
+        format_args!(
+            "Could not read {}: {}",
+            bun_core::fmt::quote(&err.path),
+            bun_core::coreutils_error_map::Described(err.name()),
+        ),
+    );
 }
 
 /// What a checkpoint would write.
@@ -60,7 +86,7 @@ fn apply_log(database: &[u8], log: &[u8]) -> Option<Vec<u8>> {
     let page_size = read_word(log, 8)? as usize;
     if magic & !1 != 0x377f_0682
         || !page_size.is_power_of_two()
-        || !(512..=1 << 16).contains(&page_size)
+        || !(SMALLEST_PAGE_SIZE..=1 << 16).contains(&page_size)
     {
         return None;
     }

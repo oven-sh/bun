@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, readFileSync, rmSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isRoot, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
 
@@ -214,6 +214,63 @@ describe("bundler", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return { onDisk, stdout, stderr, exitCode };
     };
+
+    test.each([
+      ["error", "--target=bun", "imports.ts", "--outdir=out"],
+      ["error", "--compile", "--aot", "imports.ts"],
+      ["error", "--compile", "--aot", "--asset=node_modules/a/messages.sqlite", "empty.ts"],
+      ["warn", "--compile", "--aot", "package.ts"],
+    ])(
+      "gives this if the log cannot be read: %s, for %s %s %s",
+      async (level, ...args) => {
+        using dir = tempDir("compile-sqlite-log-unreadable", {
+          "imports.ts": `import db from "a/messages.sqlite" with { type: "sqlite", embed: "true" }; console.log(db);`,
+          "empty.ts": "",
+          "package.ts": `import "a";`,
+          "node_modules/a/package.json": `{ "name": "a" }`,
+          "node_modules/a/index.js": `require("fs").readFileSync(require("path").join(__dirname, "messages.sqlite"));`,
+          "node_modules/a/messages.sqlite-wal": {},
+        });
+        const cwd = String(dir);
+        {
+          using db = new Database(join(cwd, "open.sqlite"));
+          db.run("pragma journal_mode = wal");
+          db.run("create table messages (message text)");
+          copyFileSync(join(cwd, "open.sqlite"), join(cwd, "node_modules/a/messages.sqlite"));
+        }
+        await using build = Bun.spawn({
+          cmd: [bunExe(), "build", ...args],
+          cwd,
+          env: bunEnv,
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [errors, built] = await Promise.all([build.stderr.text(), build.exited]);
+        expect({ errors, built }).toEqual({
+          errors: expect.stringMatching(new RegExp(`^${level}: .*messages\\.sqlite-wal`, "m")),
+          built: level === "error" ? 1 : 0,
+        });
+      },
+      120_000,
+    );
+
+    // Mode 000 doesn't stop root, and Windows has no such mode.
+    test.skipIf(isWindows || isRoot).each([
+      [32 + 24 + 511, true],
+      [32 + 24 + 512, false],
+    ])("needs a log of %d bytes only if a commit fits", async (size, success) => {
+      using dir = tempDir("compile-sqlite-log-short", {
+        "entry.ts": `import db from "./a.sqlite" with { type: "sqlite", embed: "true" }; console.log(db);`,
+      });
+      {
+        using db = new Database(join(String(dir), "a.sqlite"));
+        db.run("pragma journal_mode = wal");
+      }
+      rmSync(join(String(dir), "a.sqlite-wal"), { force: true });
+      writeFileSync(join(String(dir), "a.sqlite-wal"), Buffer.alloc(size), { mode: 0 });
+      const entrypoints = [join(String(dir), "entry.ts")];
+      expect(await Bun.build({ entrypoints, target: "bun", throw: false })).toMatchObject({ success });
+    });
 
     test.each([[], ["--aot"]])(
       "is embedded with that commit as a database %j",

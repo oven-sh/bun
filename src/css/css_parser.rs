@@ -1084,7 +1084,6 @@ pub trait RuleBodyItemParser<'bump>:
 pub struct StyleSheetParser<'i, 't, 'bump, P: AtRuleParser<'bump> + QualifiedRuleParser<'bump>> {
     pub input: &'i mut Parser<'t, 'bump>,
     pub(crate) parser: &'i mut P,
-    pub(crate) any_rule_so_far: bool,
 }
 
 impl<'i, 't, 'bump, P> StyleSheetParser<'i, 't, 'bump, P>
@@ -1093,61 +1092,45 @@ where
         + QualifiedRuleParser<'bump, QualifiedRule = <P as AtRuleParser<'bump>>::AtRule>,
 {
     pub(crate) fn new(input: &'i mut Parser<'t, 'bump>, parser: &'i mut P) -> Self {
-        Self {
-            input,
-            parser,
-            any_rule_so_far: false,
+        Self { input, parser }
+    }
+
+    fn at_keyword(&mut self, start: &ParserState) -> Option<&'bump [u8]> {
+        if self.input.next_byte()? != b'@' {
+            return None;
         }
+        if let Ok(Token::AtKeyword(name)) = self.input.next_including_whitespace_and_comments() {
+            return Some(*name);
+        }
+        self.input.reset(start);
+        None
+    }
+
+    /// Before the first [`Self::next`]: skips the `@charset` that starts the sheet, and returns its label.
+    fn charset(&mut self) -> Option<(&'bump [u8], SourceLocation)> {
+        self.input.skip_cdc_and_cdo();
+        let start = self.input.state();
+        if !strings::eql_case_insensitive_ascii(self.at_keyword(&start)?, b"charset", true) {
+            self.input.reset(&start);
+            return None;
+        }
+        let delimiters = Delimiters::SEMICOLON | Delimiters::CLOSE_CURLY_BRACKET;
+        let label = (self.input).parse_until_after(delimiters, |input| input.expect_string());
+        let tokenizer = &mut self.input.input.tokenizer;
+        tokenizer.comments.skip_charset(tokenizer.position);
+        label.ok().map(|label| (label, start.source_location()))
     }
 
     pub(crate) fn next(&mut self) -> Option<CssResult<'bump, <P as AtRuleParser<'bump>>::AtRule>> {
-        loop {
-            self.input.skip_cdc_and_cdo();
-
-            let start = self.input.state();
-            let at_keyword: Option<&'bump [u8]> = match self.input.next_byte()? {
-                b'@' => 'brk: {
-                    let at_keyword: &Token =
-                        match self.input.next_including_whitespace_and_comments() {
-                            Ok(vv) => vv,
-                            Err(_) => {
-                                self.input.reset(&start);
-                                break 'brk None;
-                            }
-                        };
-                    if let Token::AtKeyword(kw) = at_keyword {
-                        break 'brk Some(*kw);
-                    }
-                    self.input.reset(&start);
-                    None
-                }
-                _ => None,
-            };
-
-            if let Some(name) = at_keyword {
-                let first_stylesheet_rule = !self.any_rule_so_far;
-                self.any_rule_so_far = true;
-
-                if first_stylesheet_rule
-                    && strings::eql_case_insensitive_ascii(name, b"charset", true)
-                {
-                    let delimiters = Delimiters::SEMICOLON | Delimiters::CLOSE_CURLY_BRACKET;
-                    let _ = self
-                        .input
-                        .parse_until_after(delimiters, Parser::parse_empty);
-                } else {
-                    return Some(parse_at_rule(&start, name, self.input, self.parser));
-                }
-            } else {
-                self.any_rule_so_far = true;
-                return Some(parse_qualified_rule(
-                    &start,
-                    self.input,
-                    self.parser,
-                    Delimiters::CURLY_BRACKET,
-                ));
+        self.input.skip_cdc_and_cdo();
+        self.input.next_byte()?;
+        let start = self.input.state();
+        Some(match self.at_keyword(&start) {
+            Some(name) => parse_at_rule(&start, name, self.input, self.parser),
+            None => {
+                parse_qualified_rule(&start, self.input, self.parser, Delimiters::CURLY_BRACKET)
             }
-        }
+        })
     }
 }
 
@@ -1554,6 +1537,7 @@ mod rule_parsers {
                         this.options.reject("@import is only valid at the top level", input.current_source_location(), Box::default());
                     },
                     b"layer" => {
+                        let is_anonymous = input.is_exhausted();
                         let names: SmallList<LayerName, 1> =
                             match input.parse_comma_separated(LayerName::parse) {
                                 Ok(vv) => SmallList::<LayerName, 1>::from_list(vv),
@@ -1562,6 +1546,10 @@ mod rule_parsers {
                                         e.kind,
                                         errors_::ParserErrorKind::basic(BasicParseErrorKind::end_of_input)
                                     ) {
+                                        if !is_anonymous {
+                                            let SourceLocation { line, column } = e.location;
+                                            this.options.warn_fmt(format_args!("Expected a layer name after the comma"), line, column);
+                                        }
                                         SmallList::default()
                                     } else {
                                         return Err(e);
@@ -2356,6 +2344,7 @@ pub struct StyleSheet<'bump, AtRule> {
     pub rules: CssRuleList<'bump, AtRule>,
     pub(crate) sources: Vec<Box<[u8]>>,
     pub comments: Comments<'bump>,
+    pub encoding: Encoding,
     /// [`ParserOptions::css_modules`] of the parse.
     pub(crate) css_modules: Option<css_modules::Config>,
     /// [`ParserOptions::flags`] of the parse.
@@ -2379,6 +2368,7 @@ impl<AtRule> StyleSheet<'_, AtRule> {
             rules: CssRuleList::default(),
             sources: Vec::new(),
             comments: Comments::default(),
+            encoding: Encoding::Unstated,
             css_modules: None,
             flags: ParserFlags::default(),
             layer_names: Vec::new(),
@@ -2388,6 +2378,46 @@ impl<AtRule> StyleSheet<'_, AtRule> {
             composes: ComposesMap::default(),
         }
     }
+}
+
+/// Has an effect only as the first bytes of a file, and only in this spelling.
+pub const CHARSET_RULE: &[u8] = b"@charset \"UTF-8\";";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// Reads right as UTF-8, and has no `@charset` that says so.
+    Unstated,
+    Utf8,
+    /// Its bytes are printed as they are, so [`CHARSET_RULE`] would garble them.
+    Other,
+}
+
+/// A browser that can read the rule as ASCII takes UTF-16 for UTF-8.
+fn is_utf8_label(label: &[u8]) -> bool {
+    use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE};
+    encoding_rs::Encoding::for_label(label)
+        .is_some_and(|it| [UTF_8, UTF_16BE, UTF_16LE].contains(&it))
+}
+
+/// A browser ignores any other spelling, place or name.
+fn is_label_in_effect(code: &[u8], label: &[u8]) -> bool {
+    encoding_rs::Encoding::for_label(label).is_some()
+        && code.starts_with(&[b"@charset \"", label, b"\";"].concat())
+}
+
+fn holds_outside_comments(code: &[u8], arena: &Bump, holds: fn(&[u8]) -> bool) -> bool {
+    if holds(code) {
+        return true;
+    }
+    let mut tokenizer = Tokenizer::init_with_arena(code, arena);
+    let mut start = 0;
+    while let Ok(token) = tokenizer.next() {
+        if !matches!(token, Token::Comment(_)) && !holds(tokenizer.slice_from(start)) {
+            return false;
+        }
+        start = tokenizer.position;
+    }
+    true
 }
 
 /// Positions are `i32`, and a column at the end of the input is `len + 1`.
@@ -2491,6 +2521,14 @@ mod stylesheet_impl {
             Ok(())
         }
 
+        fn charset_to_css(&self, printer: &mut Printer<'_>) -> Result<(), PrintErr> {
+            if self.encoding == Encoding::Utf8 {
+                printer.write_str(CHARSET_RULE)?;
+                printer.newline()?;
+            }
+            Ok(())
+        }
+
         /// Prints what precedes the rules, and sets `printer` up for them.
         pub fn header_to_css<'a>(
             &'a self,
@@ -2535,7 +2573,8 @@ mod stylesheet_impl {
             );
             printer.mappings = options.add_source_mappings.then_some(&mut mappings);
             let printed = self
-                .header_to_css(&mut printer, options.project_root)
+                .charset_to_css(&mut printer)
+                .and_then(|()| self.header_to_css(&mut printer, options.project_root))
                 .and_then(|()| self.rules.to_css(&mut printer, None));
             printer.finish(printed)?;
             return Ok(ToCssResult {
@@ -2621,6 +2660,8 @@ mod stylesheet_impl {
                     .insert(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK);
             }
             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
+            let charset = (rule_list_parser.charset())
+                .filter(|it| is_utf8_label(it.0) || is_label_in_effect(code, it.0));
 
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
@@ -2637,6 +2678,33 @@ mod stylesheet_impl {
                 return Err(Err::from_parse_error(e));
             }
 
+            // An imported sheet falls back on the encoding of the one that imports it.
+            let has_imports = || rules.v.iter().any(|it| matches!(it, CssRule::Import(_)));
+            // ISO-2022-JP writes its text in 7 bits, after an ESC.
+            let is_ascii = || {
+                holds_outside_comments(code, arena, |it| {
+                    strings::is_all_ascii(it) && !strings::contains_char(it, 0x1B)
+                })
+            };
+            let is_utf8 = holds_outside_comments(code, arena, strings::is_valid_utf8);
+            let encoding = match charset {
+                Some((label, _)) if is_utf8 && is_utf8_label(label) => Encoding::Utf8,
+                None if is_utf8 => Encoding::Unstated,
+                None => Encoding::Other,
+                Some(_) if !has_imports() && is_ascii() => Encoding::Unstated,
+                Some((label, at)) => {
+                    let label = bun_core::fmt::quote(label);
+                    options.warn_fmt(
+                        format_args!(
+                            "@charset {label} is left out. Save this file as UTF-8, with @charset \"UTF-8\""
+                        ),
+                        at.line,
+                        at.column,
+                    );
+                    Encoding::Other
+                }
+            };
+
             let sources: Vec<Box<[u8]>> = vec![Box::<[u8]>::from(options.filename)];
 
             // Dispatch through the `CustomAtRuleParser::take_layer_names` hook
@@ -2652,6 +2720,7 @@ mod stylesheet_impl {
                     rules,
                     sources,
                     comments,
+                    encoding,
                     css_modules: options.css_modules,
                     flags: options.flags,
                     layer_names,

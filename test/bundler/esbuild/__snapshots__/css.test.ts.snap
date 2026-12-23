@@ -23,7 +23,9 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/001/rel
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-charset/001/style.css 1`] = `
-"/* at-charset/001/a.css */
+"@charset "UTF-8";
+
+/* at-charset/001/a.css */
 .box {
   background-color: red;
 }

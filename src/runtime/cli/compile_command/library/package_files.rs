@@ -4,6 +4,8 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::{E, Expr, ExprData, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
+use bun_core::coreutils_error_map::Described;
+use bun_core::fmt::quote;
 use bun_core::strings::index_of_any;
 use bun_core::{Global, Output};
 use bun_options_types::Format;
@@ -16,6 +18,7 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{ENDS_OF_MAIN, subpath_named_after};
 use bun_sema_driver::typed_files::typed_path_beside;
 use bun_sort::SortByNumber;
+use bun_sys::FileKind;
 
 use super::declarations::declaration_path_beside;
 use super::{LibraryError, Project, URL_SYNTAX, absolute_path};
@@ -75,7 +78,14 @@ pub(crate) fn add_package_files(
     let working_directory = ctx.args.absolute_working_dir.as_deref().unwrap_or_default();
     let project = Project::find(working_directory);
     let outdir = absolute_path(working_directory, &ctx.bundler_options.outdir);
-    add_documents(&project.directory, output_files);
+    if let Err(error) = add_documents(&project.directory, log, output_files) {
+        let (directory, reason) = (quote(&project.directory), Described(error.name()));
+        log.add_warning_fmt(
+            None,
+            Loc::EMPTY,
+            format_args!("Could not look for a README or LICENSE in {directory}: {reason}"),
+        );
+    }
     let request = PackageRequest {
         project: &project,
         outdir: &outdir,
@@ -98,25 +108,47 @@ pub(crate) fn add_package_files(
     }
 }
 
-fn add_documents(project_directory: &[u8], output_files: &mut Vec<OutputFile>) {
-    let Ok(fd) = bun_sys::open_dir_for_iteration(bun_core::Fd::cwd(), project_directory) else {
-        return;
+fn add_documents(
+    project_directory: &[u8],
+    log: &Log,
+    output_files: &mut Vec<OutputFile>,
+) -> bun_sys::Result<()> {
+    let left_out = |name: &[u8], reason: &dyn fmt::Display| {
+        let name = quote(name);
+        log.add_warning_fmt(
+            None,
+            Loc::EMPTY,
+            format_args!("{name} is not in the package: {reason}"),
+        );
     };
+    let fd = bun_sys::open_dir_for_iteration(bun_core::Fd::cwd(), project_directory)?;
     let directory = bun_sys::Dir { fd };
     let mut entries = bun_sys::dir_iterator::iterate(directory.fd);
     let mut names: Vec<Vec<u8>> = Vec::new();
-    while let Ok(Some(entry)) = entries.next() {
+    let listed = loop {
+        let entry = match entries.next() {
+            Ok(Some(entry)) => entry,
+            end => break end.map(|_| ()),
+        };
         let name = entry.name.slice_u8();
-        if entry.kind() == bun_sys::FileKind::File && is_document(name) {
-            names.push(name.to_vec());
+        if !is_document(name) {
+            continue;
         }
-    }
+        match entry.kind_in(directory.fd) {
+            Ok(FileKind::File) => names.push(name.to_vec()),
+            Ok(FileKind::SymLink) => left_out(name, &"it is a symbolic link"),
+            Ok(_) => {}
+            Err(error) => left_out(name, &Described(error.name())),
+        }
+    };
     names.shared_sort();
     for name in names {
-        if let Ok(bytes) = bun_sys::File::read_from(directory.fd, &name) {
-            output_files.push(asset_output_file(name, bytes));
+        match bun_sys::File::read_from(directory.fd, &name) {
+            Ok(bytes) => output_files.push(asset_output_file(name, bytes)),
+            Err(error) => left_out(&name, &Described(error.name())),
         }
     }
+    listed
 }
 
 pub(super) fn is_document(file_name: &[u8]) -> bool {

@@ -13,6 +13,7 @@ use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_js_parser::MacroResult;
 use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
@@ -49,7 +50,7 @@ fn call_macro(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
-) -> crate::Result<Expr> {
+) -> crate::Result<MacroResult> {
     if bun_jsc::compiled_program::compiled_program()
         .is_some_and(|program| !bun_jsc::compiled_program::admits_unknown_javascript(program))
     {
@@ -160,7 +161,7 @@ fn call_macro(
 
     let last_argument = host.macro_last_argument;
     match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
-        Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
+        Ok(nodes) => result_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
         Err(Failure::Message(text)) => {
             log.add_error(Some(source), caller.loc, text.into_bytes());
@@ -181,7 +182,7 @@ fn __bun_call_macro(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
-) -> Result<Expr, bun_js_parser::Error> {
+) -> Result<MacroResult, bun_js_parser::Error> {
     let caller_loc = caller.loc;
     bun_removable_features::call_removable_or!(
         Macros,
@@ -235,6 +236,12 @@ enum Node {
     Blob {
         bytes: Vec<u8>,
         content_type: Vec<u8>,
+        /// Of a blob whose bytes are not in memory.
+        unread_class: Option<&'static [u8]>,
+    },
+    /// An instance of a native class that has no form as code.
+    Opaque {
+        class_name: Vec<u8>,
     },
 }
 
@@ -576,15 +583,18 @@ impl Conversion {
                     Node::Blob {
                         bytes: blob.shared_view().to_vec(),
                         content_type: blob.content_type_slice().to_vec(),
+                        unread_class: (blob.needs_to_read_file().then_some(&b"BunFile"[..]))
+                            .or_else(|| blob.is_s3().then_some(&b"S3File"[..])),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
                     let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                     return Err(Error::MacroFailed.into());
                 } else {
-                    Node::String(Vec::new())
+                    Node::Opaque {
+                        class_name: value.get_class_info_name().unwrap_or(b"unknown").to_vec(),
+                    }
                 }
             }
-            Tag::Private => Node::String(Vec::new()),
             Tag::Array => {
                 let items = JSArrayIterator::init(value, global)?;
                 self.next_cells.push(Strong::create(value, global));
@@ -670,14 +680,20 @@ impl Conversion {
 }
 
 /// Containers are filled once every node has its `Expr`, because they can form cycles.
-fn expr_from_nodes(
+fn result_from_nodes(
     nodes: &[Node],
     bump: &bun_alloc::Arena,
     log: &Log,
     caller: Expr,
-) -> crate::Result<Expr> {
+) -> crate::Result<MacroResult> {
     let loc = caller.loc;
     let mut exprs = Vec::with_capacity(nodes.len());
+    let mut omitted_classes: Vec<Vec<u8>> = Vec::new();
+    let mut omit = |class: &[u8]| {
+        if !omitted_classes.iter().any(|it| it == class) {
+            omitted_classes.push(class.to_vec());
+        }
+    };
     for node in nodes {
         exprs.push(match node {
             Node::Caller => caller,
@@ -708,8 +724,18 @@ fn expr_from_nodes(
             Node::Blob {
                 bytes,
                 content_type,
-            } => expr_from_blob(bytes, bump, content_type, log, loc)
-                .map_err(|_| Error::MacroFailed)?,
+                unread_class,
+            } => {
+                if let Some(class) = unread_class {
+                    omit(class);
+                }
+                expr_from_blob(bytes, bump, content_type, log, loc)
+                    .map_err(|_| Error::MacroFailed)?
+            }
+            Node::Opaque { class_name } => {
+                omit(class_name);
+                Expr::init(E::EString::init_utf16(&[]), loc)
+            }
         });
     }
 
@@ -739,7 +765,10 @@ fn expr_from_nodes(
             _ => {}
         }
     }
-    Ok(exprs[0])
+    Ok(MacroResult {
+        value: exprs[0],
+        omitted_classes,
+    })
 }
 
 /// Lives here, not on `bun_ast::Expr`, because it parses JSON via `bun_parsers`

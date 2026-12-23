@@ -2681,10 +2681,6 @@ pub(crate) fn inject(
                 bun_core::pretty_errorln!("Error truncating temporary file: {}", err);
                 return None;
             }
-            #[cfg(not(windows))]
-            {
-                bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
-            }
             return Some(());
         }
         CompileTargetOs::Windows => {
@@ -2757,11 +2753,6 @@ pub(crate) fn inject(
             ) {
                 bun_core::pretty_errorln!("Error truncating PE file: {}", err);
                 return None;
-            }
-            // Set executable permissions when running on POSIX hosts, even for Windows targets
-            #[cfg(not(windows))]
-            {
-                bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
             return Some(());
         }
@@ -2856,10 +2847,6 @@ pub(crate) fn inject(
                 }
             };
 
-            #[cfg(not(windows))]
-            {
-                bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
-            }
             return Some(());
         }
         _ => {
@@ -2932,10 +2919,6 @@ pub(crate) fn inject(
 
             // the final 8 bytes in the file are the length of the module graph with padding, excluding the trailer and offsets
             let _ = Syscall::write(cloned_executable_fd, &total_byte_count.to_ne_bytes());
-            #[cfg(not(windows))]
-            {
-                bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
-            }
 
             return Some(());
         }
@@ -3344,8 +3327,8 @@ pub fn to_executable(
         Ok(path) => path,
         Err(e) => return Ok(CompileResult::Err(e)),
     };
-    // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
-    let mode = 0o600;
+    // Writable, since WSL2 DrvFS re-checks the mode on ftruncate() (#40111). Executable, since a file system can refuse fchmod().
+    let mode = 0o755;
     let temporary =
         match TemporaryExecutable::create_beside(&output_path, root_dir, Some(&self_exe), mode) {
             Ok(temporary) => temporary,
@@ -3372,8 +3355,16 @@ pub fn to_executable(
 
     #[cfg(unix)]
     {
-        // Set executable permissions (0o755 = rwxr-xr-x) - makes it executable for owner, readable/executable for group and others
-        let _ = Syscall::fchmod(fd, 0o755);
+        // Whatever the umask, or the mode of a cloned template, is.
+        if let Err(err) = Syscall::fchmod(fd, mode)
+            && Syscall::fstat(fd).is_ok_and(|it| it.st_mode as bun_sys::Mode & 0o100 == 0)
+        {
+            bun_core::warn!(
+                "failed to make {} executable: {}",
+                bun_core::fmt::quote(outfile),
+                bstr::BStr::new(err.name())
+            );
+        }
     }
 
     if let Err(e) = temporary.move_to(&output_path, root_dir, outfile) {

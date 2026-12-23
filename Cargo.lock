@@ -546,6 +546,7 @@ dependencies = [
  "bun_paths",
  "bun_sort",
  "bun_wyhash",
+ "encoding_rs",
  "strum",
 ]
 

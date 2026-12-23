@@ -367,6 +367,12 @@ impl Options<'_, '_> {
     }
 }
 
+pub struct MacroResult {
+    pub value: Expr,
+    /// Native classes whose instances `value` has something empty in place of.
+    pub omitted_classes: Vec<Vec<u8>>,
+}
+
 /// Implemented by `bun_bundler::transpiler::ParserHost`, which this crate cannot name.
 pub trait Host {
     /// The strings of the result are in `arena`.
@@ -380,7 +386,7 @@ pub trait Host {
         import_range: bun_ast::Range,
         caller: Expr,
         function_name: &[u8],
-    ) -> Result<Expr, Error>;
+    ) -> Result<MacroResult, Error>;
 
     /// (absolute directory, glob relative to it)
     fn resolve_glob_alias(

@@ -1819,24 +1819,14 @@ fn update_package_json_after_migration(
             // Quoted and block scalars are copied into the parse arena, which outlives the print.
             let contents: &[u8] = bump.alloc_slice_copy(&contents);
             let yaml_source = bun_ast::Source::init_path_string(b"pnpm-workspace.yaml", contents);
-            let ws_root = match bun_parsers::yaml::YAML::parse(
+            let Ok(ws_root) = bun_parsers::yaml::YAML::parse(
                 &yaml_source,
                 log,
                 &bump,
                 bun_parsers::yaml::CyclicAliases::Reject,
-            ) {
-                Ok(ws_root) => ws_root,
-                Err(err) => {
-                    // A syntax error is in `log` already.
-                    if matches!(err, bun_parsers::yaml::YamlParseError::StackOverflow) {
-                        log.add_error(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            b"pnpm-workspace.yaml is nested too deeply",
-                        );
-                    }
-                    break 'read_pnpm_workspace_yaml;
-                }
+            ) else {
+                // The error is in `log` already.
+                break 'read_pnpm_workspace_yaml;
             };
 
             if let Some(mut packages) = ws_root.get(b"packages").and_then(|p| p.as_array()) {

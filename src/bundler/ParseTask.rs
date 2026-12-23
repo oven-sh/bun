@@ -1415,6 +1415,9 @@ pub mod parse_worker {
                         if loader == Loader::SqliteEmbedded
                             && let Some(contents) =
                                 crate::aot::read_database_with_log(file_path.text, entry.contents)
+                                    .inspect_err(|err| {
+                                    crate::aot::report_unreadable_database_log(err, log)
+                                })?
                         {
                             entry.contents = bump.alloc_slice_copy(&contents);
                         }

@@ -79,6 +79,8 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   "isFinite",
+  // A stretch asks it about the properties of a number.
+  "Number.prototype",
   ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter", "lastSynced"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),

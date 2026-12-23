@@ -30,7 +30,9 @@ static InText place_in_text(const Evaluation&), place_in_text(V frame);
 static Frame frame_in_text(InText);
 static V without_variables(V function);
 
-INLINE const u32* frame_table(void) { return (const u32*)(notes + program.frames); }
+// Where code of the system library starts and ends, in turn.
+INLINE std::span<const u32> library_borders(void) { return { (const u32*)(notes + program.frames) + 1, UNTYPED(u32, notes + program.frames) }; }
+INLINE const u32* frame_table(void) { return library_borders().data() + library_borders().size(); }
 INLINE const u8* frame_bytes(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
 // A place in the table, and the sums up to there.
 struct FrameCursor {

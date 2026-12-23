@@ -22,12 +22,13 @@ function withMembers(C) {
   for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
     const key = `${name}Ms`;
     function set(value) {
-      Reflect.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+      if ($isObject(this))
+        Reflect.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
     }
     function get() {
       if (!$isObject(this)) return;
       const date = new Date(Number(this[key]));
-      return (this !== C.prototype && set.call(this, date), date);
+      return (this !== C.prototype && !$prelude.partsOfProxy(this) && set.call(this, date), date);
     }
     Object.defineProperty(C.prototype, name, { get, set, enumerable: true, configurable: true });
   }
@@ -80,7 +81,7 @@ class Dirent {
   static {
     for (const [name, , kind] of KINDS)
       this.prototype[name] = function () {
-        return #kind in this && this.#kind === kind;
+        return $isObject(this) && #kind in this && this.#kind === kind;
       };
   }
 }

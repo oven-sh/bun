@@ -5,6 +5,7 @@ const { from, alloc, allocUnsafeSlow } = HOST.Buffer;
 HOST.Buffer = Object.assign(
   function Buffer(source, ...rest) {
     "use factory";
+    if (!arguments.length) return alloc(0);
     if (__open && new.target && new.target !== Buffer) return engine("construct", new.target, Buffer, source, ...rest);
     if (typeof source !== "string" && !$is(source, "object")) {
       // The engine throws for most of these.
@@ -12,7 +13,12 @@ HOST.Buffer = Object.assign(
         askModule("globalThis", "Buffer", source, ...rest);
       return alloc(numberOnly(source) || 0);
     }
-    return from(source, ...rest);
+    // Unlike "from", it takes any other object for a list.
+    return __open && typeof source !== "string" && !$is(source, "typed") && !isAnyBuffer(source)
+      ? $is(source, "array") && source.valueOf === Object.prototype.valueOf
+        ? from(source)
+        : engine("new", Buffer, source, ...rest)
+      : from(source, ...rest);
   },
   HOST.Buffer,
   {

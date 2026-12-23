@@ -143,6 +143,8 @@ export class FrameTable {
   #files = new Map<string, number>();
   #find: (position: number) => Origin | null;
   #systemFiles: Set<string>;
+  /** Where code of the system library starts and ends, in turn. */
+  #borders: number[] = [];
   #commonJS: Set<string>;
 
   constructor(source: string, origins: Origins, system?: SystemLibrary) {
@@ -212,10 +214,18 @@ export class FrameTable {
     last.line = origin.line;
     return true;
   }
-  /** The number of blocks, the first key of each, where each starts and the last ends, the blocks, then the owners. */
+  /** For the return addresses above this one. In ascending order. */
+  addReader(address: number, readsOriginals = false) {
+    if (+readsOriginals !== this.#borders.length % 2) this.#borders.push(address);
+  }
+  /**
+   * The number of borders and each of them. The number of blocks, the first key of each, where each starts and the last ends, the blocks,
+   * then the owners.
+   */
   finish() {
     const words = Uint32Array.from([this.#blocks.length].concat(this.#firstKeys, this.#blocks, this.#calls.length));
     return Buffer.concat([
+      new Uint8Array(Uint32Array.from([this.#borders.length].concat(this.#borders)).buffer),
       new Uint8Array(words.buffer),
       this.#calls.bytes.subarray(0, this.#calls.length),
       this.#owners.bytes.subarray(0, this.#owners.length),

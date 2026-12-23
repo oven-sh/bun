@@ -22,7 +22,7 @@ function $typedArrayOf(x) {
   if ($prelude.isHost(x)) return $prelude.isHost((x = $prelude.localBytes(x))) ? undefined : x;
   if ($prelude.sizeOfBuffer(x) !== undefined) return new Uint8Array(x);
   if (!ArrayBuffer.isView(x)) return;
-  return $prelude.wordsOf(x) ?? (x instanceof DataView ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : x);
+  return $prelude.wordsOf(x) ?? ($prelude.isTypedArray(x) ? x : $prelude.plainViewOf(x));
 }
 /** For the helpers that copy a module. With an accessor, a member of a built-in is not read until it is used. */
 function $describeExport(module, key) {

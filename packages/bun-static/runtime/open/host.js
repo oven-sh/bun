@@ -114,14 +114,14 @@ function sendObject(o) {
   $c_host_number(Tag.STATIC);
   $c_host_number(id);
   const prototype = $prototypeOf(o);
-  if ($is(o, "typed")) sendView(o, prototype === Buffer.prototype && o.$$size === 1 ? "Buffer" : o.$$kindOfArray);
+  if ($is(o, "typed")) sendView(o, prototype === Buffer.prototype && isBytes(o) ? "Buffer" : o.$$kindOfArray);
   else if (isProxy(o) && !$hasOwn(o, "$$primitive")) sendProxy(o);
   else if ($is(o, "array"))
     ($c_host_text(prototype === Array.prototype ? "usual array" : "array"), $c_host_number(o.length));
   else if ($hasOwn(o, "$$twinAt")) sendCopy("twin", o.$$twinIn, o.$$twinAt);
   else if (typeof o === "function" && prototype !== Function.prototype && isForeign(innermostOf(o))) sendBound(o);
   else if (typeof o === "function") $c_host_text($c_dyn_is_constructor(o) ? "function" : "method");
-  else if (prototype === Object.prototype) $c_host_text("usual object");
+  else if (isUsualObject(o)) $c_host_text("usual object");
   else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
   else if ($hasOwn(o, "$$detached") && o.$$detached) sendCopy("detached");
   else if ($hasOwn(o, "$$bytes")) sendBuffer(o, id);
@@ -209,18 +209,16 @@ function revokeProxy(proxy) {
 }
 /** The engine makes its own object from the slots of such a one, and has to ask for the rest. */
 const isCopiedKind = o =>
-  $is(o, "typed") ||
-  (typeof o === "object" &&
-    !$is(o, "list") &&
-    $prototypeOf(o) !== Object.prototype &&
-    $c_dyn_has_slots(o) &&
-    ($hasOwn(o, "$$handled") ||
-      $hasOwn(o, "$$bytes") ||
-      $hasOwn(o, "$$time") ||
-      $hasOwn(o, "$$pattern") ||
-      $hasOwn(o, "$$view") ||
-      $hasOwn(o, "$$primitive") ||
-      ($hasOwn(o, "$$isCopied") && !$hasOwn(o, "$$number") && !$hasOwn(o, "$$file") && !!o.$$send)));
+  $is(o, "typed") || (typeof o === "object" && !$is(o, "list") && !isUsualObject(o) && hasCopiedSlots(o));
+const hasCopiedSlots = o =>
+  $c_dyn_has_slots(o) &&
+  ($hasOwn(o, "$$handled") ||
+    $hasOwn(o, "$$bytes") ||
+    $hasOwn(o, "$$time") ||
+    $hasOwn(o, "$$pattern") ||
+    $hasOwn(o, "$$view") ||
+    $hasOwn(o, "$$primitive") ||
+    ($hasOwn(o, "$$isCopied") && !$hasOwn(o, "$$number") && !$hasOwn(o, "$$file") && !!o.$$send));
 /** After a timeout or an overflow in the middle of one, the engine may have another prototype than static code. */
 let unfinishedReparentings = 0;
 /** A context of node:vm may have the engine's object already, so that is cut off from the main realm first, and joined to it last. */
@@ -283,7 +281,22 @@ const keysToSend = o =>
 const flagsToSend = (o, key) => $c_dyn_flags(o, key);
 const onlyWrapped = () => o => ($is(o, "object") && !$is(o, "typed") && !isExotic(o) ? o : undefined);
 const isRealError = o => $hasOwn(o, "$$error");
-const flavorOf = f => $max(FUNCTION_PROTOTYPES.indexOf($prototypeOf(f)), 0);
+const flavorOf = f =>
+  $hasOwn(f, "$$firstFlavor") ? numberOnly(f.$$firstFlavor) : $max(FUNCTION_PROTOTYPES.indexOf($prototypeOf(f)), 0);
+function keepFlavor(f, proto) {
+  if (!$hasOwn(f, "$$boundTarget") && (flavorOf(f) || FUNCTION_PROTOTYPES.indexOf(proto) > 0))
+    f.$$firstFlavor = flavorOf(f);
+}
+/** Comes before an object gets another prototype. As a rule, one of a built-in tells what the object is. */
+function keepKind(o, proto) {
+  "use shared";
+  if (typeof o === "function") return keepFlavor(o, proto);
+  if (!proto || !isBuiltin(proto)) return;
+  if (isBytes(o) && (proto === Buffer.prototype || proto === Uint8Array.prototype)) return;
+  if ($is(o, "typed") || hasCopiedSlots(o) || (proto === Object.prototype && isRealError(o)))
+    hasDecorated = o.$$wasDecorated = true;
+}
+const isUsualObject = o => $prototypeOf(o) === Object.prototype && !(hasDecorated && $hasOwn(o, "$$wasDecorated"));
 function contentsOf(o) {
   "use shared";
   if (!isMap(o) && !isSet(o)) return weakTargetOf(o) || (isCursor(o) && restOf(o));
@@ -506,9 +519,14 @@ function serveKey(request, count, given, name, value, last) {
       // The engine's getter would not take the wrapper for an instance.
       if (__mentions.wasm && key === "exports" && $hasOwn(o, "$$wasmExports")) return $c_dyn_get_for(o, key, value);
       // The engine's Object.prototype.toString has no other way to tell.
-      if (key === Symbol.toStringTag && $is(o, "list") && !$is(o, "array") && !(key in o)) return "Arguments";
+      if (key === Symbol.toStringTag && o === value && $is(o, "list") && !$is(o, "array") && !(key in o))
+        return "Arguments";
       const holder = holderOf(o, key);
-      return isOurs(holder) ? $c_dyn_get_for(holder, key, value) : (memberForEngine(o, key) ?? inherit(holder));
+      // The engine's Array.prototype gets no elements.
+      const isElement = holder === Array.prototype && typeof key !== "symbol" && +key >= 0;
+      return isOurs(holder) || isElement
+        ? $c_dyn_get_for(holder, key, value)
+        : (memberForEngine(o, key) ?? inherit(holder));
     }
     case Op.STORE: {
       const holder = holderOf(o, key);
@@ -561,7 +579,9 @@ function keepChange(change) {
   $c_dyn_changes_builtin();
   // The engine may never start, so a member or a variable that is set again and again has only its first change and its last.
   const [kind, o, key, d] = [change[0], change[1], change[2], change[3]];
-  const isSame = other => other[0] === kind && other[1] === o && (kind === "environment" || other[2] === key);
+  // An invalid zone leaves the one before it, so that goes for each zone, of which there are fewer than this.
+  const isOneVariable = () => kind === "environment" && (o !== "TZ" || named.length > 2048);
+  const isSame = other => other[0] === kind && other[1] === o && (other[2] === key || isOneVariable());
   const name = kind === "environment" ? o : key;
   if (kind === "environment" && name === "TZ") $c_dyn_sets_zone();
   const named = ((changesByName ??= Object.create(null))[typeof name === "symbol" ? name : textOnly(name)] ??= []);
@@ -602,6 +622,7 @@ function amendsSetting(key, value) {
 const changedEarly = (...change) => changes.push(change);
 const hasOwnExit = () => changes.some(change => change[1] === process && change[2] === "reallyExit");
 const keepImport = (o, key) => {};
+const keepOriginal = (o, key, d) => {};
 /** Whether compiled code takes that member of a built-in for a constant. */
 const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$folded).includes(`\n${String(key)}\n`);
 /** Those above the stand-ins for the engine's kinds of streams. */
@@ -630,6 +651,7 @@ function changeBuiltin(o, key, d, old) {
   refuseIfSealed(o, key, d);
   if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
   keepImport(o, key);
+  keepOriginal(o, key, d);
   noteChange(o, key);
   tellEngine("change", o, key, d && fromDescriptor(d), old);
 }

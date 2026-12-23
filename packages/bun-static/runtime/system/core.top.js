@@ -51,7 +51,7 @@ function $start() {
   $firstEnv = process.env;
   $optional("./external");
   if ($hasEngineOptions()) $startWithEngine();
-  if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
+  $optional("./clustered");
 }
 
 /** These two start the engine, the second when its result is called. */
@@ -129,7 +129,9 @@ function $isPromise(x) {
   return x instanceof Promise;
 }
 function $isTypedArrayView(x) {
-  return ArrayBuffer.isView(x) && !(x instanceof DataView);
+  return $prelude.isHost(x)
+    ? ArrayBuffer.isView(x) && !(x instanceof DataView)
+    : $prelude.isTypedArray(x) || !!$prelude.wordsOf(x);
 }
 function $isUndefinedOrNull(x) {
   return x == null;

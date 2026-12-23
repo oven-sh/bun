@@ -18,7 +18,7 @@ const isBoxedText = o => typeof $prelude.primitiveIn(o) === "string";
 function kindOf(o) {
   const kind = $prelude.kindToPrint(o);
   if (kind === "Builtin") return "Function";
-  if (kind === "View") return o instanceof DataView || $prelude.wordsOf(o) ? undefined : "Typed";
+  if (kind === "View") return $prelude.isTypedArray(o) ? "Typed" : undefined;
   if (kind === "ArrayBuffer") return o.detached ? undefined : kind;
   // The classes of the library have tags.
   if (kind === "Object" && Symbol.toStringTag in o) return;
@@ -101,6 +101,9 @@ class Comparison {
     if (kind === "Wrapper" && !Object.is($prelude.primitiveIn(a), $prelude.primitiveIn(b))) return false;
     if (kind === "Object" || kind === "Wrapper") return this.records(a, b);
     if (!this.contents(a, b, kind)) return false;
+    // With any other property, Bun goes on to the names of the classes.
+    if (kind === "Typed" && this.isStrict && this.comparesNames)
+      return namedKeys(a).length + namedKeys(b).length ? undefined : true;
     const [keys, others] = [addedKeys(a, kind), addedKeys(b, kind)];
     if (!keys.length && !others.length) return true;
     if (this.isOfNode) return this.properties(a, keys, b, others);

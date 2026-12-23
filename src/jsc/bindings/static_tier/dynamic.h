@@ -274,8 +274,20 @@ INLINE void limit_retired_shapes(void) {
   if (UNLIKELY(retired_shapes.length > 4096)) forget_everything();
 }
 // A member of a built-in, or a hole. "holder" is the cell of that built-in. A change to any built-in empties them all.
-typedef struct BuiltinCell { u32 value[2]; R holder; Key key; R next; } BuiltinCell;
+typedef struct BuiltinCell { u32 value[2]; R holder; Key key; R next; u32 is_of_library; } BuiltinCell;
 static R builtin_cells, environment_handler;
+// See replaced.h. The original is the member of that name of another object.
+struct Replaced { P holder, original; B is_of_protocol, is_unseen_by_builtins; };
+static R replaced_members;
+static Replaced find_replaced(P start, Key);
+static V get_replaced(P start, Key, V receiver, Site*);
+static void fill_replaced_cell(BuiltinCell*, P holder);
+static B dyn_is_for_library(void);
+// Whether the library has come upon an element that the program has given to Array.prototype or Object.prototype.
+INLINE B is_unseen_element(P start, Key key, P holder) {
+  return UNLIKELY(key & 1) && holder && holder != start && is_list(start) && shape_of(holder)->flags & BUILTIN && dyn_is_for_library();
+}
+INLINE B is_replaced(P start, Key key) { return UNLIKELY(replaced_members) && find_replaced(start, key).holder; }
 // The layout of a new promise, while that is known to inherit the original "then" and "constructor". See "are_promises_plain".
 constexpr u64 NO_LAYOUT = ~0ul;
 static u64 plain_promises = NO_LAYOUT;
@@ -339,9 +351,12 @@ static void remember(Access access, const Body* b, Key key, u32 where, B is_unus
 INLINE Answer store_answer(const Memo* m) {
   return { m->shape, m->proto, is_own(m) ? 0 : m->where, is_own(m) ? m->where : 8 * ((Shape*)R_P(m->where))->count - 8, m->key & ~UNUSUAL };
 }
-OUTLINE void refill_site(Site* site, const Memo* m) {
-  set_answer(&site->answer, m >= memos + MEMOS ? store_answer(m) : Answer { m->shape, m->proto, -is_own(m), m->where, m->key & ~UNUSUAL });
+INLINE void answer_site_with(Site* site, Answer answer) {
+  set_answer(&site->answer, answer);
   if (UNLIKELY(!site->next)) site->next = std::exchange(BUCKET(site->answer.key).sites, P_R((P)site)) ?: 1;
+}
+OUTLINE void refill_site(Site* site, const Memo* m) {
+  answer_site_with(site, m >= memos + MEMOS ? store_answer(m) : Answer { m->shape, m->proto, -is_own(m), m->where, m->key & ~UNUSUAL });
 }
 // A site that sees many shapes changes its mind only now and then.
 static u8& site_misses = state.site_misses;
@@ -1284,7 +1299,7 @@ static void watch_up_to(P o, P holder) {
 RARE B may_mislead_instanceof(Shape* s) { return shape_find(s, REALM->bound_key) >= 0 && (s->flags & UNIQUE || shape_find(s, REALM->prototype_key) >= 0); }
 static void remember_read(P start, Key key, P holder, u32 n, B is_accessor) {
   if (UNLIKELY(key == REALM->has_instance_key) && may_mislead_instanceof(shape_of(start))) return;
-  if ((is_accessor && is_packed(holder)) || !is_cacheable(start, key)) return;
+  if ((is_accessor && is_packed(holder)) || is_replaced(start, key) || !is_cacheable(start, key)) return;
   watch_up_to(start, holder);
   remember(READS, body_of(start), key, !holder ? REALM->undefined : 8 * n + (holder == start ? 0 : body_of(holder)->slots), is_accessor);
 }
@@ -1302,7 +1317,8 @@ INLINE P plain_target(P o) {
 }
 // See proxies.h. They give a hole for what is left to the prelude.
 static V get_in_proxy(P, Key, V receiver), has_in_proxy(P, Key), set_in_proxy(P, Key, V value, V receiver, B may_refuse);
-OUTLINE V get_slowly(P start, Key key, V receiver) {
+OUTLINE V get_slowly(P start, Key key, V receiver, Site* site = 0) {
+  if (V found = UNLIKELY(replaced_members) ? get_replaced(start, key, receiver, site) : HOLE; found != HOLE) return found;
   if (P target = plain_target(start); target && is_atom(key) && !is_hidden(key)) {
     // That one never changes, so the target is as good as a prototype.
     if (SLOT(body_of(start), 1) == environment_handler) {
@@ -1321,11 +1337,12 @@ OUTLINE V get_slowly(P start, Key key, V receiver) {
       V found = HAS_PARTS ? get_in_proxy(o, key, receiver) : HOLE;
       return found != HOLE ? found : hook(ON_GET, P_V(o), key_value(key), receiver);
     }
-    if (V element = own_element(o, key); element != HOLE) return element;
+    if (V element = own_element(o, key); element != HOLE) return is_unseen_element(start, key, o) && key_index(key) >= LEN(start) ? 0 : element;
     if (is_typed_index(o, key)) return 0;
     if (const Field* f = field_of(o, key)) return list_field(o, f);
     if ((n = find_own(o, key)) >= 0) break;
   }
+  if (is_unseen_element(start, key, o) && key_index(key) >= LEN(start)) return 0;
   B is_accessor = o && PROPERTIES(shape_of(o))[n].flags & ACCESSOR;
   remember_read(start, key, o, n, is_accessor);
   return !o ? 0 : is_accessor ? call_getter(SLOT(body_of(o), n), receiver) : SLOT(body_of(o), n);
@@ -1333,7 +1350,7 @@ OUTLINE V get_slowly(P start, Key key, V receiver) {
 INLINE V get_key(P o, Key key, V receiver, Site* site) {
   Body* b = body_of(o);
   Memo* m = find_memo(READS, b, key);
-  if (UNLIKELY(!m)) return get_slowly(o, key, receiver);
+  if (UNLIKELY(!m)) return get_slowly(o, key, receiver, site);
   if (UNLIKELY(m->key != key)) return call_getter(value_by(m, b), receiver);
   if (site) refill_site(site, m);
   return value_by(m, b);
@@ -1579,6 +1596,7 @@ OUTLINE void set_slowly(V v, Key key, V value, B defines) {
   i64 flags = -1;
   for (; o && (flags = own_flags(o, key)) < 0; o = defines ? 0 : R_P(body_of(o)->proto))
     if (!hidden && (shape_of(o)->flags & EXOTIC || is_typed_index(o, key))) return leave();
+  if (is_unseen_element(start, key, o)) o = 0, flags = -1;
   if (o && flags & ACCESSOR && !defines) {
     i64 n = find_own(o, key);
     V set = ELEMENT(V_P(SLOT(body_of(o), n)), 1);

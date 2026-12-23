@@ -1,0 +1,63 @@
+// clang-format off
+// Members of built-ins that the program has replaced. The system library stands for native code, so it goes on with the originals.
+//
+// What a read of such a member finds depends on whose code it is in. So no memo has it, and no site or cell is shared by both.
+
+// See "keepOriginal" in runtime/open/replaced.js.
+static void dyn_note_replaced(P members, P holder, V name) {
+  Key key = key_of(name);
+  // The memos of a shared shape are never cleared.
+  watch(own_body(holder));
+  if (replaced_members = P_R(members); is_atom(key)) clear_bucket(key_hash(key) % BUCKETS);
+}
+OUTLINE Replaced find_replaced(P start, Key key) {
+  Body* members = body_of(R_P(replaced_members));
+  i64 n = shape_find(SHAPE(members), key);
+  if (n < 0) return {};
+  for (P o = start, list = V_P(SLOT(members, n)); o && !(shape_of(o)->flags & EXOTIC); o = R_P(body_of(o)->proto)) {
+    for (u32 at = 0; at < LEN(list); at += 3)
+      if (ELEMENT(list, at) == P_V(o) && ELEMENT(list, at + 1)) return { o, V_P(ELEMENT(list, at + 1)), V_i64(ELEMENT(list, at + 2)) % 2 != 0, V_i64(ELEMENT(list, at + 2)) >= 2 };
+    if (field_of(o, key) || shape_find(shape_of(o), key) >= 0) break;
+  }
+  return {};
+}
+static B is_in_library(u32 pc) {
+  auto borders = library_borders();
+  return (std::ranges::lower_bound(borders, pc) - borders.begin()) & 1;
+}
+// The innermost function that is no built-in, and whether no built-in is above it.
+struct Reader { B is_library, is_direct, is_builtin; };
+OUTLINE Reader find_reader(void) {
+  if (is_prebuilding) return {};
+  for (u64 depth : { 1, 16 }) {
+    u32 place = 0;
+    each_call(depth, [&](u32 pc, u64) { place = place ?: is_in_part(pc) ? pc : 0; }, [&](const Evaluation&) { place = place ?: IN_TEXT; });
+    if (place) return { place != IN_TEXT && is_in_library(place), depth == 1, depth > 1 };
+  }
+  return { false, false, true };
+}
+static B dyn_is_for_library(void) { return find_reader().is_library; }
+// Or a hole, to read it like any other.
+OUTLINE V get_replaced(P start, Key key, V receiver, Site* site) {
+  auto [holder, original, is_of_protocol, is_unseen_by_builtins] = find_replaced(start, key);
+  if (!holder) return HOLE;
+  auto [is_library, is_direct, is_builtin] = find_reader();
+  // With no site, the key is one that a built-in was given.
+  B is_internal = site && is_builtin && is_unseen_by_builtins;
+  P from = is_internal || (is_library && (is_direct || is_of_protocol)) ? original : holder;
+  i64 n = find_own(from, key);
+  if (n < 0) return HOLE;
+  if (PROPERTIES(shape_of(from))[n].flags & ACCESSOR) return call_getter(SLOT(body_of(from), n), receiver);
+  if (site && (is_direct || is_internal) && is_cacheable(start, key)) {
+    watch_up_to(start, holder), watch(own_body(from));
+    answer_site_with(site, { body_of(start)->shape, body_of(start)->proto, 0, body_of(from)->slots + 8 * (u32)n, key });
+  }
+  return SLOT(body_of(from), n);
+}
+OUTLINE void fill_replaced_cell(BuiltinCell* cell, P holder) {
+  Replaced replaced = find_replaced(holder, cell->key);
+  if (replaced.holder != holder) return;
+  P from = cell->is_of_library ? replaced.original : holder;
+  if (i64 n = shape_find(shape_of(from), cell->key); n >= 0 && !(PROPERTIES(shape_of(from))[n].flags & ACCESSOR))
+    STORED(cell) = +SLOT(body_of(from), n), cell->next = std::exchange(builtin_cells, P_R((P)cell));
+}

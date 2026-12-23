@@ -418,13 +418,15 @@ export class Linker {
         : [typeof x === "string" ? place(this.#numbers.get(x)!) : x, 0];
     const { graph } = this.front.outline;
     const cells = new Map<string, number>();
-    /** A "BuiltinCell" of dynamic.h, for an object of the prelude and keys. */
-    function cellOf(path: string[]): number {
+    /** A "BuiltinCell" of dynamic.h, for an object of the prelude and keys. The library has its own. */
+    function cellOf(isOfLibrary: number, ...path: string[]): number {
       const words = () =>
         path.length === 1
           ? [prelude(path[0]), 0]
-          : [4, 0, cellOf(path.slice(0, -1)), image.dynamicKey(path.at(-1)!), 0];
-      return cells.getOrInsertComputed(JSON.stringify(path), () => image.holds(image.array(words()), "V"));
+          : [4, 0, cellOf(isOfLibrary, ...path.slice(0, -1)), image.dynamicKey(path.at(-1)!), 0, isOfLibrary];
+      return cells.getOrInsertComputed(isOfLibrary + JSON.stringify(path), () =>
+        image.holds(image.array(words()), "V"),
+      );
     }
     this.#section("modules");
     // There is no module 0, so it has run.
@@ -552,7 +554,7 @@ export class Linker {
         for (let n = 0; n < words.length; n += 2) image.holds(at + 4 * n, "V");
         return at;
       },
-      B: path => cellOf(JSON.parse(path)),
+      B: cell => cellOf(+cell[0], ...JSON.parse(cell.slice(1))),
       c: site => image.array([-1, 0, 0, 0, image.dynamicKey(site.slice(site.indexOf(" ") + 1)), 0]),
       // They overlap. An entry of another column differs in the bits of its shape above the position, and so is a miss.
       K: () => {
@@ -1014,9 +1016,19 @@ export class Linker {
       const [{ pieces, frames }, known] = [assembled[partOf[n]], functions[partOf[n]]];
       // The last addresses with a tail call, and with another frame that is left out. What remains of both is no tail call.
       let [tail, cut] = [0, 0];
+      const { readsOriginals } = described[n];
+      let innermost = readsOriginals;
+      traces.addReader(RUNTIME.CODE + starts[n], readsOriginals);
       for (let frame = pieces[rows[n] + FRAMES], end = pieces[rows[n] + COLUMNS + FRAMES]; frame < end; frame += 3) {
         const [address, number] = [RUNTIME.CODE + starts[n] + frames[frame], frames[frame + 1]];
-        const owner = number >= FIRST_FUNCTION && known[number - FIRST_FUNCTION]?.owner;
+        const f = number >= FIRST_FUNCTION ? known[number - FIRST_FUNCTION] : undefined;
+        // The program's code may be inlined in the library's, or the reverse.
+        if (f) innermost = f.readsOriginals;
+        if (innermost !== readsOriginals && (frame + 3 === end || frames[frame + 3] !== frames[frame])) {
+          traces.addReader(address - 1, innermost);
+          traces.addReader(address, (innermost = readsOriginals));
+        }
+        const owner = f?.owner;
         const isAdded = owner
           ? traces.addFrame(address, owner, frames[frame + 2])
           : number < FIRST_FUNCTION && traces.addFrame(address, ...SHORTCUT_FRAMES[number - 1]);

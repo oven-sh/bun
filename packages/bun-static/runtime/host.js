@@ -897,11 +897,14 @@ function kindOf(o) {
   if ($is(o, "list")) return $is(o, "array") ? "Array" : "Arguments";
   if (isMap(o) || isSet(o)) return isMap(o) ? "Map" : "Set";
   if (isRealError(o)) return "Error";
-  if ($hasOwn(o, "constructor") || (__open && !$c_dyn_has_slots(o))) return "Object";
-  if (o instanceof WeakMap || o instanceof WeakSet) return o instanceof WeakMap ? "WeakMap" : "WeakSet";
+  if ($hasOwn(o, "constructor") || (__inParts && !$c_dyn_has_slots(o))) return "Object";
+  if (__inParts ? $hasOwn(o, "$$weakMap") : __open ? isWeakMap(o) : o instanceof WeakMap) return "WeakMap";
+  if (__inParts ? $hasOwn(o, "$$weakSet") : __open ? isWeakSet(o) : o instanceof WeakSet) return "WeakSet";
+  if (__open && !__inParts && !$c_dyn_has_slots(o)) return "Object";
   if (__open && weakTargetOf(o)) return "WeakRef";
   if (o instanceof Generator) return "Generator";
   if (o instanceof AsyncGenerator) return "AsyncGenerator";
+  if (__open && $hasOwn(o, "$$frame")) return isGenerator(o) ? "Generator" : "AsyncGenerator";
   if (isCursor(o)) return `${isMap(o.$$map) ? "Map" : "Set"} ${listedBy(o)}`;
   if (o instanceof IndexSteps) return "Array Iterator";
   if (o instanceof TextSteps) return "String Iterator";

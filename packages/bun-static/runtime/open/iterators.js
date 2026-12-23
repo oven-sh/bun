@@ -107,10 +107,13 @@ function closeSteps(steps) {
   const close = $isDynamic(steps) ? steps.return : undefined;
   if (close != null) iteratorResult($call(close, steps));
 }
+const isPlainForLibrary = iterator => false;
 function stepsOf(iterator) {
   if (isGenerator(iterator)) return generatorSteps(iterator);
   const { next } = iteratorResult(iterator);
-  return iterator instanceof Steps && isPlainSteps(iterator, next) ? iterator : new ProtocolSteps(iterator, next);
+  return iterator instanceof Steps && (isPlainSteps(iterator, next) || isPlainForLibrary(iterator))
+    ? iterator
+    : new ProtocolSteps(iterator, next);
 }
 
 __native(Iterator, function () {

@@ -136,6 +136,8 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_show_tables: pure("oo", VOID),
   dyn_copy_pattern: pure("v", ANY),
   dyn_note_instance_test: pure("o", VOID),
+  dyn_note_replaced: pure("oov", VOID),
+  dyn_is_for_library: pure("", BOOLEAN),
   dyn_note_absent_global: pure("ov", VOID),
   dyn_forget_absent_globals: pure("", VOID),
   dyn_plain_copy: pure("v", ANY),

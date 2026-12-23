@@ -100,7 +100,8 @@ impl Histogram {
         self.record_n(value, 1)
     }
 
-    fn record_n(&mut self, value: u64, n: u64) -> bool {
+    /// As [`Self::record`], `n` times. `n` is not 0.
+    pub fn record_n(&mut self, value: u64, n: u64) -> bool {
         if value <= self.highest_trackable_value
             && let Some(count) = self.count.checked_add(n)
         {

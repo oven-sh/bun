@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isPosix, isWindows } from "harness";
 import { execSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { constants } from "node:os";
 import { join } from "node:path";
 
 const CHILD_PROCESS_FILE = import.meta.dir + "/spawned-child.js";
@@ -165,6 +166,215 @@ describe("child.stdin", () => {
       ret: false,
       cbCode: "ERR_STREAM_DESTROYED",
     });
+  });
+});
+
+describe.concurrent("_handle of a child's piped stdio", () => {
+  async function runParent(script) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it("has the descriptor, setBlocking() and hasRef() until the stream closes", async () => {
+    const child = spawn(bunExe(), ["-e", "process.stdin.resume()"], { env: bunEnv, stdio: ["pipe", "pipe", "pipe"] });
+    try {
+      const streams = [child.stdin, child.stdout, child.stderr];
+      const handles = streams.map(stream => stream._handle);
+      const live = handles.map(handle => ({
+        fd: isWindows ? handle.fd : Number.isInteger(handle.fd) && handle.fd >= 0,
+        setBlocking: [handle.setBlocking(true), handle.setBlocking(false)],
+        hasRef: handle.hasRef(),
+      }));
+      const closed = Promise.all([once(child, "close"), ...streams.map(stream => once(stream, "close"))]);
+      child.stdin.end();
+      await closed;
+
+      expect({
+        live,
+        handles: streams.map(stream => stream._handle),
+        fds: handles.map(handle => handle.fd),
+        setBlocking: handles.map(handle => handle.setBlocking(true)),
+      }).toEqual({
+        live: Array(3).fill({ fd: isWindows ? -1 : true, setBlocking: [0, 0], hasRef: true }),
+        handles: [null, null, null],
+        fds: Array(3).fill(isWindows ? -4071 : -constants.errno.EINVAL),
+        setBlocking: [undefined, undefined, undefined],
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  });
+
+  it("is gone as soon as the stream is destroyed", async () => {
+    const child = spawn(bunExe(), ["-e", "process.stdin.resume()"], { env: bunEnv, stdio: ["pipe", "pipe", "ignore"] });
+    try {
+      const streams = [child.stdin, child.stdout];
+      const handles = streams.map(stream => stream._handle);
+      const closed = Promise.all([once(child, "close"), ...streams.map(stream => once(stream, "close"))]);
+      for (const stream of streams) stream.destroy();
+      const destroyed = {
+        handles: streams.map(stream => stream._handle),
+        fds: handles.map(handle => handle.fd),
+        setBlocking: handles.map(handle => handle.setBlocking(true)),
+      };
+      await closed;
+      expect(destroyed).toEqual({
+        handles: [null, null],
+        fds: [-1, -1],
+        setBlocking: Array(2).fill(isWindows ? 0 : -constants.errno.EBADF),
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  });
+
+  // On Windows a child's pipes have no descriptor: _handle.fd is -1, as in Node.
+  it.skipIf(isWindows)("child.stdin._handle.fd is -1 once a write to the pipe fails", async () => {
+    const child = spawn(
+      bunExe(),
+      ["-e", `require("node:fs").closeSync(0); console.log("closed"); setInterval(() => {}, 1000);`],
+      { env: bunEnv, stdio: ["pipe", "pipe", "inherit"] },
+    );
+    try {
+      const handle = child.stdin._handle;
+      const open = Number.isInteger(handle.fd) && handle.fd >= 0;
+      child.stdout.setEncoding("utf8");
+      const [line] = await once(child.stdout, "data");
+      child.stdin.on("error", () => {});
+      // A small write is flushed later; its EPIPE closes the descriptor while the stream stays undestroyed.
+      child.stdin.write("hello");
+      const deadline = Date.now() + 2000;
+      while (handle.fd !== -1 && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+      expect({ open, line, destroyed: child.stdin.destroyed, fd: handle.fd }).toEqual({
+        open: true,
+        line: "closed\n",
+        destroyed: false,
+        fd: -1,
+      });
+    } finally {
+      child.kill();
+    }
+  });
+
+  // On Windows a child's pipes have no descriptor: _handle.fd is -1, as in Node.
+  it.skipIf(isWindows)("child.stdin._handle.fd is -1 when a backpressured write fails", async () => {
+    const child = spawn(
+      bunExe(),
+      [
+        "-e",
+        `process.once("message", () => { require("node:fs").closeSync(0); process.disconnect(); }); setInterval(() => {}, 1000); console.log("ready");`,
+      ],
+      { env: bunEnv, stdio: ["pipe", "pipe", "inherit", "ipc"] },
+    );
+    try {
+      const handle = child.stdin._handle;
+      child.stdout.setEncoding("utf8");
+      const [line] = await once(child.stdout, "data");
+      child.stdin.on("error", () => {});
+      const { promise, resolve } = Promise.withResolvers();
+      // Larger than the pipe buffer, so the rest waits on the writable poll until the child closes its end.
+      child.stdin.write(Buffer.alloc(4 * 1024 * 1024), err =>
+        resolve({
+          code: err?.code,
+          destroyed: child.stdin.destroyed,
+          fd: handle.fd,
+          setBlocking: handle.setBlocking(true),
+        }),
+      );
+      child.send("close");
+      expect({ line, result: await promise }).toEqual({
+        line: "ready\n",
+        result: { code: "EPIPE", destroyed: false, fd: -1, setBlocking: -constants.errno.EBADF },
+      });
+    } finally {
+      child.kill();
+    }
+  });
+
+  // On Windows a child's pipes have no descriptor: _handle.fd is -1, as in Node.
+  it.skipIf(isWindows)("lets the parent read and write the descriptors synchronously", async () => {
+    const echo = `let rest = ""; process.stdin.setEncoding("utf8").on("data", chunk => { const lines = (rest + chunk).split("\\n"); rest = lines.pop(); for (const line of lines) process.stdout.write(line.toUpperCase() + "\\n"); });`;
+    const result = await runParent(`
+      const { spawn } = require("node:child_process");
+      const { readSync, writeSync } = require("node:fs");
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(echo)}], { stdio: ["pipe", "pipe", "inherit"] });
+      process.on("exit", () => child.kill());
+      const readFd = child.stdout._handle.fd;
+      const writeFd = child.stdin._handle.fd;
+      const results = [child.stdout._handle.setBlocking(true), child.stdin._handle.setBlocking(true)];
+      child.stdout.pause();
+      child.stdout.unref();
+      child.stdin.unref();
+      child.unref();
+      const buffer = Buffer.alloc(64);
+      for (const word of ["one", "two"]) {
+        writeSync(writeFd, word + "\\n");
+        let line = "";
+        while (!line.endsWith("\\n")) {
+          const n = readSync(readFd, buffer);
+          if (n === 0) break;
+          line += buffer.toString("utf8", 0, n);
+        }
+        results.push(line);
+      }
+      console.log(JSON.stringify(results));
+    `);
+    expect(result).toEqual({
+      stdout: JSON.stringify([0, 0, "ONE\n", "TWO\n"]) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("child.stdin.ref() and unref() keep the writes that are queued", async () => {
+    const countBytes = `let n = 0; process.stdin.on("data", chunk => (n += chunk.length)).on("end", () => console.log(n));`;
+    const result = await runParent(`
+      const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(countBytes)}], { stdio: ["pipe", "inherit", "inherit"] });
+      const stdin = child.stdin;
+      const results = [stdin.unref() === stdin, stdin._handle.hasRef(), stdin.ref() === stdin, stdin._handle.hasRef()];
+      console.log(JSON.stringify(results));
+      // Re-ref the child only after the write has flushed, so the parent outlives the child printing its count.
+      stdin.once("close", () => child.ref());
+      // Only the queued write keeps this process alive until the child has every byte.
+      stdin.unref();
+      child.unref();
+      stdin.end(Buffer.alloc(${4 * 1024 * 1024}));
+    `);
+    expect(result).toEqual({
+      stdout: "[true,false,true,true]\n" + 4 * 1024 * 1024 + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("child.stdout.ref() and unref() hold the event loop while it reads", async () => {
+    const result = await runParent(`
+      const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20_000)"], { stdio: ["ignore", "pipe", "pipe"] });
+      process.on("exit", () => child.kill());
+      const stdout = child.stdout;
+      stdout.on("data", () => {});
+      const results = [stdout.unref() === stdout, stdout._handle.hasRef(), stdout.ref() === stdout, stdout._handle.hasRef()];
+      console.log(JSON.stringify(results));
+      stdout.unref();
+      child.stderr.unref();
+      child.unref();
+    `);
+    expect(result).toEqual({ stdout: "[true,false,true,true]\n", stderr: "", exitCode: 0 });
+  });
+
+  it("does not make a child's piped stdout the stdio of another child", async () => {
+    const child = spawn(bunExe(), ["-e", ""], { env: bunEnv, stdio: ["ignore", "pipe", "ignore"] });
+    const closed = once(child, "close");
+    try {
+      expect(() => spawn(bunExe(), ["-e", ""], { env: bunEnv, stdio: [child.stdout, "ignore", "ignore"] })).toThrow(
+        "Passing a stream.Readable without an underlying file descriptor as stdio[0] is not yet implemented in Bun",
+      );
+    } finally {
+      await closed;
+    }
   });
 });
 

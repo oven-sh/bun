@@ -512,6 +512,10 @@ export class PartEmitter {
   #checksStack = false;
   /** Whether one of its calls may close a cycle in which no other function checks the stack. */
   #mayRecurse = false;
+  /** A test of the depth has just passed, which also does for a check of the stack. */
+  #isShallow = false;
+  /** Whether that goes for all the calls so far, if there are any. */
+  #callsOnlyShallow?: boolean;
   #holder?: { read: RegInstr; key: string };
   #rarely = 0;
   #rareChecks = 0;
@@ -606,6 +610,7 @@ export class PartEmitter {
     for (const b of blocks) this.#emitBlock(b);
     this.#endStorage();
     this.#census?.write();
+    if (this.#callsOnlyShallow && !around.without.includes("recursion")) this.#mayRecurse = false;
     if (check >= 0 && !this.#mayRecurse)
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
     // The next round would overwrite what this one has made in the frame.
@@ -857,6 +862,7 @@ export class PartEmitter {
   }
   #countRun({ id, instrs }: Block) {
     const [{ code, lowering }, returns] = [this.flow, instrs.at(-1)!.op === "ret"];
+    const first = this.lines.length;
     const isRoot = lowering.part.sealed && code.flags & IS_ROOT;
     if (isRoot && (returns || instrs.some(i => i.op === "runtime" && /^(end_)?step$/.test(i.x))))
       this.#invoke(STUBS.get("between_steps")!.id, [], false);
@@ -867,6 +873,7 @@ export class PartEmitter {
       [counters, id ? this.#int(id) : this.#address("N")],
       false,
     );
+    for (let n = first; !isRoot && n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
@@ -1067,7 +1074,9 @@ export class PartEmitter {
     for (let n = first; n < this.lines.length; n++) lines.push(n);
   }
   #noteTop(scope: number) {
+    const first = this.lines.length;
     this.#withTop(scope, (variable, top) => this.#line(`Set ${this.#load(top, 0)} ${variable}`));
+    for (let n = first; n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
   #putBack(scope: number) {
     if (this.around.checks)
@@ -1082,6 +1091,16 @@ export class PartEmitter {
     if (closes.has(b) && (op === "ret" || op === "suspend" || (op === "throw" && !b.handler))) this.#putBack(WHOLE);
     for (let n = first; op === "ret" && n < this.lines.length; n++) this.#harmless.drops.add(n);
     for (const to of b.succs) if (loops.get(to)?.has(b) === false) this.#noteTop(to.id);
+  }
+  get #mayGoRound() {
+    const site = this.#owned;
+    return site?.mayGoRound || (site?.home === "caller" && this.#body.owner?.site.mayGoRound);
+  }
+  /** Around each use of `#inFrame`. */
+  #framedUnlessDeep(make: () => Value): Value {
+    if (!this.#mayGoRound || !this.#fitsFrame(this.#owned!, this.#block)) return make();
+    const whole = () => this.#filled(make()).line!;
+    return this.#made(this.#unlessDeep(whole, () => this.#onHeap(whole)));
   }
   /** Makes the result of the current instruction in the frame, if it may. `first` is the shape or the description. */
   #inFrame(
@@ -1430,7 +1449,9 @@ export class PartEmitter {
     let operands = args.length ? "" : " ";
     for (const a of args) operands += " " + (typeof a === "object" ? this.#as(a, "V") : a);
     this.#census?.calls(id);
-    if (throws && this.#checksStack && !this.#mayRecurse && this.#mayCloseCycle(id)) {
+    if (this.#isShallow) this.#callsOnlyShallow ??= true;
+    else if (throws && (id >= FIRST_FUNCTION || this.#mayCloseCycle(id))) this.#callsOnlyShallow = false;
+    if (throws && this.#checksStack && !this.#mayRecurse && !this.#isShallow && this.#mayCloseCycle(id)) {
       const isRare = this.#rarely || 16 * this.#count < this.#entries;
       isRare && !this.around.outlastsLimits && this.#rareChecks++ < 12 ? this.#checkStack() : (this.#mayRecurse = true);
     }
@@ -2877,6 +2898,9 @@ export class PartEmitter {
     return value ? UNDEFINED : this.#made(result);
   }
   #packed(struct: Struct, values: Value[]): Value {
+    return this.#framedUnlessDeep(() => this.#packedAsPlanned(struct, values));
+  }
+  #packedAsPlanned(struct: Struct, values: Value[]): Value {
     const declaration = () => this.#address(`D${struct.number}`);
     const store = (o: Line) => {
       if (struct.rare) this.#storeField(o, struct.rare, UNDEFINED, true);
@@ -3774,7 +3798,10 @@ export class PartEmitter {
     const owner: Body["owner"] = depth
       ? {
           // A callback runs many times.
-          site: site.maker === this.#instr.op && this.#fitsFrame(site, this.#block) ? { ...site, home: "frame" } : site,
+          site:
+            site.maker === this.#instr.op && this.#fitsFrame(site, this.#block)
+              ? { ...site, home: "frame", mayGoRound: this.#mayGoRound }
+              : site,
           takes: this.#body.storage!.takers.has(this.#instr),
         }
       : undefined;
@@ -3822,12 +3849,18 @@ export class PartEmitter {
   #enter(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     const started = this.#enterGenerator(id, [f, self, ...args]);
     if (started) return started;
-    const directly = () => this.#enterDirectly(id, f, self, args, known);
-    if (!this.#mayCloseRing(id)) return directly();
+    if (!this.#mayCloseRing(id)) return this.#enterDirectly(id, f, self, args, known);
+    const directly = () => {
+      this.#isShallow = !this.around.stops;
+      const result = this.#enterDirectly(id, f, self, args, known);
+      return ((this.#isShallow = false), result);
+    };
     const key = this.#unreadMethods.get(this.#instr);
-    return this.#unlessDeep(directly, () =>
-      this.#callAny("call", key ? { type: ANY, rep: "V", line: this.#stub("get", self, key) } : f, self, args),
-    );
+    return this.#unlessDeep(directly, () => {
+      // A closure on the stack would keep the frame.
+      const free = args.map((v): Value => (v.lent ? { type: v.type, rep: "V", line: this.#stub("escaped", v) } : v));
+      return this.#callAny("call", key ? { type: ANY, rep: "V", line: this.#stub("get", self, key) } : f, self, free);
+    });
   }
   #unlessDeep(usually: () => Line, otherwise: () => Line): Line {
     const quickly = (need: Need) => {
@@ -4096,9 +4129,10 @@ export class PartEmitter {
     );
   }
   #runtime(name: string, args: Value[]): Line {
-    const framed =
-      /^(cell|record)$/.test(name) && this.#inFrame(name, name === "cell" ? args : padded([], args[0].constant));
-    if (framed) return framed;
+    if (/^(cell|record)$/.test(name)) {
+      const values = name === "cell" ? args : padded([], args[0].constant);
+      return this.#framedUnlessDeep(() => this.#made(this.#inFrame(name, values) ?? this.#make(name, ...args))).line!;
+    }
     const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
     const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
@@ -4117,6 +4151,10 @@ export class PartEmitter {
     return this.#either("i", quickly, slowly);
   }
   #construct(name: string, values: Value[], first: Operand[] = [], room = values.length): Value {
+    const make = () => this.#constructAsPlanned(name, values, first, room);
+    return name in FRAMED ? this.#framedUnlessDeep(make) : make();
+  }
+  #constructAsPlanned(name: string, values: Value[], first: Operand[], room: number): Value {
     const { op, x } = this.#instr;
     const waits =
       op === "object" &&
@@ -4572,7 +4610,7 @@ export class PartEmitter {
         return void this.#replace(this.#as(a, "V"), i.x, b, place);
       }
       case "make":
-        return this.#record(args);
+        return this.#framedUnlessDeep(() => this.#record(args));
       case "field":
         return this.#made(this.#load(this.#addressOfRecord(a), b.constant));
       case "put":

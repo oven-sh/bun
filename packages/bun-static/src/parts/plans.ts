@@ -4,7 +4,6 @@ import type { Reg } from "../lower";
 import type { Body } from "./bodies";
 import { leafOf, madeBy, Prover, sortOf, Summary, Walk, type Hold } from "./borrows";
 import { dropsOf } from "./coroutines";
-import type { Target } from "./facts";
 import {
   flagsOf,
   IS_ASYNC,
@@ -91,8 +90,6 @@ function lastCallsOf({ fn }: Body) {
     return n >= 0 && isReturned(b.instrs[n].dst, b, n + 1) ? b.instrs[n] : [];
   });
 }
-
-const isGiven = (body: Body, r: Reg) => /^(param|argument|closure)$/.test(body.setterOf(r)?.op!);
 
 export class Planner {
   /** Callees come first. */
@@ -205,18 +202,18 @@ export class Planner {
       for (const hold of this.#results.getOrInsertComputed(target, resultsOf))
         found(i, op === "runtime" ? x : target, hold);
   }
-  /** Whether only tail calls may lead from one of these back to its function. They may get a closure to call. */
-  #closesRing(first: Body, calls: IrInstr[], closure?: Target) {
-    const bodies = new Map([[first, 0]]);
-    for (const [body, distance] of bodies)
+  /** Whether only tail calls may lead from one of these back to its function. */
+  #closesRing(first: Body, calls: IrInstr[]) {
+    const bodies = new Set([first]);
+    for (const body of bodies)
       for (const i of this.#lastCalls.getOrInsertComputed(body, lastCallsOf)) {
         if (body === first && !calls.includes(i)) continue;
-        const probe = new Walk(this.prover, body, new Summary());
-        const guess = () => probe.guessOf(i) || (distance < 2 && isGiven(body, i.args[0]) ? closure : undefined);
-        for (const target of probe.targetsOf(i) ?? [guess()]) {
-          if (!target || target === first.fn.id || /\.(call|apply)$/.test(`${target}`)) return true;
-          const next = typeof target === "number" && bodies.size < MAX_RING && this.prover.bodyOf(target);
-          if (next) bodies.getOrInsert(next, distance + 1);
+        const targets = new Walk(this.prover, body, new Summary()).targetsOf(i);
+        if (!targets || bodies.size > MAX_RING) return true;
+        for (const target of targets) {
+          if (target === first.fn.id || /\.(call|apply)$/.test(`${target}`)) return true;
+          const next = typeof target === "number" && this.prover.bodyOf(target);
+          if (next) bodies.add(next);
         }
       }
     return false;
@@ -262,8 +259,7 @@ export class Planner {
       const isInside = summary.isInside || from?.summary.isInside;
       if (isInside && instr.op === "call") calls.push(instr);
       // Each round would keep a frame.
-      if (calls.length && !body.facts.cannotRecurse && this.#closesRing(body, calls, (made as Hold).sort?.target))
-        lot.mayGoRound = summary.needsRegion = true;
+      if (calls.length && !body.facts.cannotRecurse && this.#closesRing(body, calls)) lot.mayGoRound = true;
       else if (isInside) lot.pins = [instr, ...calls].map(i => i.dst);
     }
     const isSingle = !overlaps && !lot.isInner && !summary.needsRegion;
@@ -390,6 +386,7 @@ function siteOf(lots: Lot[]): Site {
     grows: lots.some(lot => lot.summary.grows),
     isPruned: lots.some(lot => lot.summary.isPruned) || undefined,
     box: lots[0].box,
+    mayGoRound: lots.some(lot => lot.mayGoRound) || undefined,
     pins: lots.some(lot => lot.pins) ? lots.flatMap(lot => lot.pins ?? []) : undefined,
   };
 }

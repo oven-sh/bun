@@ -32,7 +32,7 @@ export function goesRound(flow: Flow, value: Reg, id: number, other: (id: number
   return false;
 }
 
-/** The lines that put back the region, which the loop has released by then, and those that give a value another representation. */
+/** The lines that note or put back the region, which the loop has released by then, or count a run, and those that give a value another representation. */
 type Harmless = Record<"drops" | "conversions", Set<number>>;
 
 /** Whether nothing but copies, jumps and those is between a line and the return of its value. */

@@ -88,6 +88,8 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       expect(await megabytes("empty")).toBeLessThan(80);
       // About 55. With a shape each, they would take 150.
       expect(await megabytes("gaps")).toBeLessThan(75);
+      // About 63. If steps could cancel each other's votes, they would take up to 100.
+      expect(await megabytes("turns")).toBeLessThan(75);
       // About 65. With a shape for each order, and then none left for the records, they would take 240.
       expect(await megabytes("orders")).toBeLessThan(120);
       // About 45. With a shape each, they would take 95.

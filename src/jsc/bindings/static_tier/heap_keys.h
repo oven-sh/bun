@@ -100,7 +100,7 @@ INLINE i64 search_by_text(Shape* s, Key key) { return s->flags & UNIQUE ? search
 // Anyone may have chosen the keys, and a shared shape is never freed. So a step has to be asked for a number of times first,
 // and that number doubles with every few kilobytes that such shapes and their keys take. That leaves room for one more that is asked for often enough.
 
-constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 24, MAX_LASTING_LENGTH = 96;
+constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 23, MAX_LASTING_LENGTH = 96;
 static_assert(2 * MAX_LASTING_LENGTH <= MAX_SHORT_TEXT);
 // A shared shape has no index, so an object with more keys is better off with a shape of its own.
 constexpr u32 MAX_LATE_KEYS = 128;
@@ -109,7 +109,10 @@ INLINE u32 room_for_record(u64 count) { return count <= MAX_LATE_KEYS ? count : 
 PROCESS_VARIABLES
 static u32 bytes_of_late_shapes;
 // A step takes a vote from another that has the same entry, so those that never come again do not add up.
+// It gives itself several, or two that take turns would cancel each other forever.
+constexpr u32 VOTES_PER_REQUEST = 4;
 // Neither half is large enough to look like an address.
+static_assert(VOTES_PER_REQUEST * FIRST_PRICE << MAX_DOUBLINGS < HEAP);
 static struct { u32 step, count; } votes_for_steps[256];
 KEPT_VARIABLES
 static void charge_for_shape(u64 bytes) { bytes_of_late_shapes += bytes; }
@@ -120,7 +123,7 @@ INLINE B earns_shape(Shape* from, Key key, u32 flags) {
   if (votes.step != step && votes.count) return votes.count--, false;
   // Where a step has only just been granted, the next one is most likely as regular.
   u32 price = STRESSING ? 1 + step % 2 : is_late(from) && !from->index ? FIRST_PRICE / 8 : FIRST_PRICE;
-  if (votes.step = step; doublings > MAX_DOUBLINGS || ++votes.count < price << doublings) return false;
+  if (votes.step = step; doublings > MAX_DOUBLINGS || (votes.count += VOTES_PER_REQUEST) < VOTES_PER_REQUEST * price << doublings) return false;
   return votes.count = 0, true;
 }
 // The key has to be earned first, like the step.

@@ -64,6 +64,16 @@ function gaps() {
     return node;
   });
 }
+/** So many shapes take turns that some of their steps share an entry for their votes. */
+function turns() {
+  const [firsts, seconds] = [[..."abcdefghij"], [..."klmnopqrstuvwxy"]];
+  return Array.from({ length: 1_000_000 }, (_, n) => {
+    const node = {};
+    node.z = node[firsts[n % 10]] = node[seconds[Math.floor(n / 10) % 15]] = n;
+    delete node[firsts[n % 10]];
+    return node;
+  });
+}
 /** Keys of the image in every order, after a delete. */
 function orders() {
   const names = [..."abcdefghijklmnopqrstuvwxyz"];
@@ -100,6 +110,7 @@ const cases = {
   prototypes,
   empty,
   gaps,
+  turns,
   orders,
   grown: () => grown(50_000, () => true),
   optional: () => grown(300_000, (n, at) => at < 12 && (n >> at) & 1),

@@ -315,6 +315,7 @@ struct PatternGraph {
         JSC::Yarr::YarrPattern pattern(source, flags, error);
         if (!(is_refused = hasError(error) || pattern.hasDuplicateNamedCaptureGroups())) is_unicode = pattern.eitherUnicode(), add_alternatives(*pattern.m_body);
       });
+    if (STRESSING && p->mark == YARR_MARK) Natives::onThreadStack(scrub_thread_stack, nullptr);
     return save(1), jump(DONE), !is_refused;
   }
 };

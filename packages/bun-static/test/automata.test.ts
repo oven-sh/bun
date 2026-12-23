@@ -55,9 +55,9 @@ describe.skipIf(!hasTier).concurrent.each(Object.entries(MODES))("%s", (_, flags
         const rounds = check.length ? "4" : "150";
         expect((await compare("ambiguous", rounds)).automata).toBeGreaterThan(0);
         expect((await compare("rules", rounds)).clues).toBeGreaterThan(0);
-        // The automaton leaves the file to backtracking. With --check, there are no races.
+        // The automaton leaves the file to backtracking. With --check or under stress, there are no races.
         const { shortened } = await compare("mixed", rounds);
-        if (!check.length) expect(shortened).toBeGreaterThan(0);
+        if (!check.length && !process.env.BUN_STATIC_STRESS) expect(shortened).toBeGreaterThan(0);
         for (const name of ["passing", "crowded", "states", "nested", "long"]) await compare(name, rounds);
       }),
     TIMEOUT,

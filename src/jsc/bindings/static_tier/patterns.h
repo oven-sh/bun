@@ -49,6 +49,11 @@ INLINE void with_yarr_options(auto run) {
 }
 // It also checks the thread's own stack.
 INLINE void in_yarr(auto run) { with_yarr_options([&] { Natives::onThreadStack(run); }); }
+// Yarr saves registers there. The engine would copy them along with the padding of its structures, where BUN_STATIC_STALE takes them for references.
+static UNSANITIZED void scrub_thread_stack(void*) {
+  volatile u64 words[8192];
+  for (auto& word : words) word = 0;
+}
 // Whether a valid source has a class, but none that needs the flag "v". With that flag, Yarr goes through each code point of a class.
 static B has_only_plain_classes(StringView source) {
   B has_class = false, is_inside = false;

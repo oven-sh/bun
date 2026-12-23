@@ -1912,3 +1912,69 @@ devTest("server: a module in a top-level await does not complete with its old co
     await dev.fetch("/").equals("three ab");
   },
 });
+
+// The route is loaded, with what its code did about the error. A hot update on the server runs only the modules
+// that accept it, so the loader has to make the route run again.
+for (const [what, onError, before] of [
+  ["goes on without the module", `text = () => "fallback";`, "fallback"],
+  ["throws another error", `throw new Error("wrapped");`, null],
+] as const) {
+  devTest(`server: a route that catches a failed import() and ${what} runs again when a save adds the export`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a";`,
+      "part.ts": `
+        import { a, b } from "./lib";
+        export const text = () => a + b;
+      `,
+      "routes/index.ts": `
+        let text;
+        try {
+          ({ text } = await import("../part"));
+        } catch {
+          ${onError}
+        }
+        export default () => new Response(text());
+      `,
+      "routes/uses.ts": `
+        import { a } from "../lib";
+        export default () => new Response("uses " + a);
+      `,
+    },
+    async test(dev) {
+      // The server applies an update of a file when a route with it has loaded.
+      await dev.fetch("/uses").equals("uses a");
+      if (before === null) expect((await dev.fetch("/")).status).toBe(500);
+      else await dev.fetch("/").equals(before);
+      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+      await dev.fetch("/").equals("ab");
+    },
+  });
+}
+
+devTest("server: a route that fails for the link error of an import() is disposed of before each time it runs again", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "routes/index.ts": `
+      globalThis.open = (globalThis.open ?? 0) + 1;
+      import.meta.hot.dispose(() => { globalThis.open--; });
+      const { text } = await import("../part");
+      export default () => new Response(text() + " open: " + globalThis.open);
+    `,
+    "routes/uses.ts": `
+      import { a } from "../lib";
+      export default () => new Response("uses " + a);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/uses").equals("uses a");
+    for (let i = 0; i < 3; i++) expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    await dev.fetch("/").equals("ab open: 1");
+  },
+});

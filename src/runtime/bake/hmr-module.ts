@@ -287,6 +287,23 @@ function findUnlinkedImport(mod: HMRModule): Id | undefined {
   }
 }
 
+/**
+ * `failed` did not link, and links now. The modules above it got the error of its load: one caught it and went on
+ * without the module, one threw an error of its own. They run again at the next load. On the server nothing
+ * else makes them: an update runs only the modules that accept it.
+ */
+function rerunAbove(failed: HMRModule, toDispose: Set<HMRModule>) {
+  const above = new Set(failed.importers);
+  for (const mod of above) {
+    if (mod.state !== State.Loaded && mod.state !== State.Error) continue;
+    mod.state = State.Stale;
+    if (mod.onDispose) toDispose.add(mod);
+    for (const importer of mod.importers) {
+      if (importsNow(importer, mod)) above.add(importer);
+    }
+  }
+}
+
 /** A hot update runs a module that accepts it, also one that no page or route imports now. Its imports need no export then. */
 function isLinkErrorOfOrphan(mod: HMRModule, error: unknown): boolean {
   return typeof error === "object" && error !== null && linkErrors.has(error) && !isReachable(mod);
@@ -1033,6 +1050,8 @@ function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
     // as after `abandon`, the next load runs it again, and that module links then or throws again.
     if (typeof e === "object" && e !== null && linkErrors.has(e)) {
       mod.state = State.Stale;
+      // The body runs again from the top. First what it asked to dispose of before it got the error.
+      if (mod.onDispose) disposeAndSettle(new Set([mod]));
     } else {
       mod.state = State.Error;
       mod.failure = e;
@@ -1399,6 +1418,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
     // After the modules that loaded `key`: the walk ends at a root that does not accept.
     const unlinked = linkFailures.size > 0 ? takeLinkFailures(key) : undefined;
+    if (unlinked) for (const importer of unlinked) rerunAbove(importer, toDispose);
     let boundary = key;
 
     // Discover all HMR boundaries

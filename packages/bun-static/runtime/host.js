@@ -375,7 +375,8 @@ function retireFollower(follower) {
 function sendFollower(handle, settled, isGift) {
   "use shared";
   const follower = spareFollowers.length ? $pop(spareFollowers) : $create(null);
-  follower.$$onSettled = settled;
+  // It stays until the engine has collected its wrapper, and the value may be large.
+  follower.$$onSettled = (isFulfilled, value) => ((follower.$$onSettled = undefined), settled(isFulfilled, value));
   return (engine("watch", handle, follower, isGift), follower);
 }
 /** Where a function of the engine leads, past bound functions and the proxies of other realms. */

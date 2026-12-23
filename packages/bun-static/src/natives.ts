@@ -57,6 +57,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   weak_trace: native("t", VOID),
   weak_watch: native("pp", VOID),
   weak_link: native("tti", VOID),
+  weak_is_dead: native("p", T.make(T.BOOL)),
   weak_next_dead: native("pi", POSITION),
   str_code: native("si", T.int(0, 65535)),
   str_unit: native("i", T.make(T.ATOM)),

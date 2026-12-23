@@ -756,6 +756,8 @@ function runInEngine(unit, variables, isUnique, callee, self, ...args) {
 /** A built-in comes back from the engine as an object of the engine. */
 function strictEquals(a, b) {
   if (typeof a === "bigint") return typeof b === "bigint" && a.$$value === b.$$value;
+  // The dead key of a weak collection has no class, so it passes for the one that is not tested for.
+  if (($is(a, "host") && $c_weak_is_dead(a)) || ($is(a, "shared") && $c_weak_is_dead(a))) return false;
   if ($is(a, "shared") && $is(b, "shared")) return a.$$path === b.$$path;
   if ($is(a, "host") && $is(b, "shared")) return ask("same", a.$$value, b.$$path) === "true";
   if ($is(a, "shared") && $is(b, "host")) return ask("same", b.$$value, a.$$path) === "true";

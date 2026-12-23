@@ -21,6 +21,7 @@ struct Elements {
   V key(u64 n) { return steps.empty() && size >= 4 ? +UNTYPED(R, at(n)) : first(n); }
   void each(u64 n, auto visit) { for (auto step : steps) visit(follow(at(n), step)); }
 };
+static B weak_is_dead(P key) { return (V)key == DEAD_KEY; }
 // Or -1.
 static i64 weak_next_dead(P list, u64 from) {
   // Or the room that dead entries take would put off the collection that finds them.

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, nodeExe, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, parse } from "node:path";
@@ -171,6 +171,75 @@ describe.concurrent("names", () => {
     expect(await origins("async a", "get b", "set c", "*d", "[Symbol")).toEqual(
       [2, 3, 4, 5, 6].map(line => expect.stringMatching(new RegExp(`:${line}:\\d+$`))),
     );
+  });
+
+  test.each([
+    ["a static field", `a = other; static b = use();`, "static", []],
+    ["a static block", `#secret; static { use(); }`, "static", []],
+    ["a computed field", `static a = other; [key] = use();`, "[key", []],
+    ["a computed field after a moved method", `static a = other; m() {} [key] = use();`, "[key", ["--keep-names"]],
+  ])("%s does not start in the name before it", async (_, members, start, flags) => {
+    using dir = tempDir("sourcemap", { "a.js": `const other = use();\nexport class Long { ${members} }` });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out", ...flags);
+    expect(await (await load(dir, "out/a.js")).origins(start)).toEqual([expect.stringMatching(/:2:\d+$/)]);
+  });
+
+  test("a computed field that loses its brackets has one mapping", async () => {
+    using dir = tempDir("sourcemap", {
+      "kind.ts": `export enum Kind { Save = "save" }`,
+      "a.ts": `import { Kind } from "./kind"; const other = use();\nexport class Long { a = other;\n[Kind.Save] = use(); }`,
+    });
+    await build(dir, "a.ts", "--sourcemap", "--minify", "--outdir=out");
+    const { code, map } = await load(dir, "out/a.js");
+    const atKey: string[] = [];
+    await SourceMapConsumer.with(map, null, consumer =>
+      consumer.eachMapping(m => {
+        if (m.generatedColumn === code.indexOf("save=")) atKey.push(`${m.originalLine}:${m.originalColumn}`);
+      }),
+    );
+    expect(atKey).toEqual(["3:1"]);
+  });
+
+  test("the block of --keep-names does not start in the name before it", async () => {
+    using dir = tempDir("sourcemap", {
+      "a.js": `const other = use();\nexport class Long { a = other; static b = use(); }`,
+    });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out", "--keep-names");
+    expect(await (await load(dir, "out/a.js")).origins("static")).toEqual([expect.stringMatching(/:\d+:\d+$/)]);
+  });
+
+  test("the declaration of a first private field has its name", async () => {
+    using dir = tempDir("sourcemap", { "a.js": `export class Long {\n#count = 0; }` });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out");
+    expect(await (await load(dir, "out/a.js")).origins("#")).toEqual(["../a.js:2:0 #count"]);
+  });
+
+  test.skipIf(!nodeExe()).each([
+    [
+      "#onClick",
+      `class View { constructor() { this.run = this.#onClick } async #onClick() { trace() } } new View().run();`,
+    ],
+    [
+      "save",
+      `export const save = () => { trace() }; const all = { save }; globalThis.run = save => all[save](); run("save");`,
+    ],
+    ["<static_initializer>", `const database = {}; export class A { a = database; static b = trace() }`],
+    [
+      "<instance_members_initializer>",
+      `const database = {}, key = Symbol(); export class A { static a = database; [key] = trace() } new A();`,
+    ],
+  ])("Node.js names the frame of %s as it does for the source", async (name, code) => {
+    using dir = tempDir("sourcemap", {
+      "package.json": `{ "type": "module" }`,
+      "a.js": `globalThis.trace = () => console.log(new Error().stack.split("\\n")[2].match(/([#<>\\w]+) [([]/)[1]);\n${code}`,
+    });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--target=bun", "--outdir=out");
+    for (const file of ["a.js", "out/a.js"]) {
+      const cmd = [nodeExe()!, "--enable-source-maps", file];
+      await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${name}\n`, stderr: "", exitCode: 0 });
+    }
   });
 
   test("without minification, only a name that collides is there", async () => {
@@ -600,6 +669,14 @@ describe.concurrent("input source maps", () => {
     });
     const { logs, map } = await bundle(dir, "node_modules/pkg/lib.js");
     expect([logs, map.sources]).toEqual([[], ["node_modules/pkg/lib.js"]]);
+  });
+
+  test.each(["static a = use(123);", "[a] = use(123);"])("%s stays unmapped on a line after a name", async member => {
+    using dir = tempDir("sourcemap", {
+      "lib.js": `named();\nexport class A {\n${member}\n}\n//# sourceMappingURL=m`,
+      "m": json({ names: ["name"], mappings: "AAAAA" }),
+    });
+    expect(await (await bundle(dir, "lib.js")).origins("named", "(123")).toEqual(["orig.ts:1:0 name", null]);
   });
 
   test("a file whose map is missing keeps its own contents", async () => {

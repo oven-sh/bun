@@ -90,7 +90,7 @@ pub(crate) use eslintrc::InvalidParserOptions;
 pub use eslintrc::{
     Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadError, LoadLegacy,
 };
-pub use flat::{LoadLocatedPlugin, NamedPlugin};
+pub use flat::{LoadLocatedPlugin, NamedPlugin, Note, OlderPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
 pub(crate) use merge::Written;
@@ -713,8 +713,8 @@ pub struct Config {
     oxlintrc_options: Vec<(Vec<u8>, Json)>,
     /// [`Config::oxlint_print_config`]
     oxlint_print_config: Vec<(Vec<u8>, Json)>,
-    notes: Vec<Vec<u8>>,
-    advice: Vec<Vec<u8>>,
+    notes: Vec<Note>,
+    advice: Vec<OlderPlugin>,
     unknown_rules: Vec<Box<[u8]>>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
     /// Each one's index in `js_locations`.
@@ -995,7 +995,7 @@ fn oxlint_js_options_error(
 
 impl Config {
     /// Notes for the user about parts of the config that couldn't be applied.
-    pub fn notes(&self) -> &[Vec<u8>] {
+    pub fn notes(&self) -> &[Note] {
         &self.notes
     }
 
@@ -1021,8 +1021,8 @@ impl Config {
         self.infers_globals = how;
     }
 
-    /// Things the user may want to know even though nothing is wrong, one line each.
-    pub fn advice(&self) -> &[Vec<u8>] {
+    /// Things the user may want to know even though nothing is wrong.
+    pub fn advice(&self) -> &[OlderPlugin] {
         &self.advice
     }
 

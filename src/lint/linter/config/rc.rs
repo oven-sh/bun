@@ -11,7 +11,7 @@
 mod categories;
 
 use super::error::ConfigError;
-use super::flat::Reader;
+use super::flat::{Note, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::oxlint_options::SerdeError;
@@ -623,11 +623,7 @@ impl Rc<'_, '_> {
                 .or_else(|| plugin.get(b"specifier").and_then(Json::as_str))
                 .unwrap_or(b"?");
             let Some(load) = &mut self.load_plugin else {
-                self.reader.note(&[
-                    b"\"jsPlugins\" is not supported here, so the rules of \"",
-                    specifier,
-                    b"\" were skipped",
-                ]);
+                self.reader.note(Note::JsPluginSkipped(specifier.into()));
                 continue;
             };
             let alias = plugin.get(b"name").and_then(Json::as_str);
@@ -1238,14 +1234,7 @@ impl Config {
             rc.without_rules(&rc.categories, &|it| rc.has_plugin(it));
         let lacking = rc.missing_category_rules();
         if !lacking.is_empty() {
-            rc.reader.note(&[
-                lacking.len().to_string().as_bytes(),
-                match lacking.len() {
-                    1 => &b" rule enabled by \"categories\" is not supported yet and did not run: "[..],
-                    _ => b" rules enabled by \"categories\" are not supported yet and did not run: ",
-                },
-                &lacking.join(&b", "[..]),
-            ]);
+            rc.reader.note(Note::MissingCategoryRules(lacking));
         }
         let oxlint_print_config = rc.printed(json, categories_at);
         // A setting for a rule of a plugin that isn't on has no effect.

@@ -134,6 +134,16 @@ fn uloc_getCountry(locale_id: NulStr<u8>, (country, _): Dest<u8>, err: ErrorCode
 }
 
 #[capi]
+fn uloc_getVariant(locale_id: NulStr<u8>, (variant, _): Dest<u8>, err: ErrorCode) -> i32 {
+    write_for_locale(locale_id, variant, err, ulocimp_get_variant_to)
+}
+
+#[capi]
+fn uloc_getName(locale_id: NulStr<u8>, (name, _): Dest<u8>, err: ErrorCode) -> i32 {
+    write_for_locale(locale_id, name, err, ulocimp_get_name_to)
+}
+
+#[capi]
 fn uloc_getBaseName(locale_id: NulStr<u8>, (name, _): Dest<u8>, err: ErrorCode) -> i32 {
     write_for_locale(locale_id, name, err, ulocimp_get_base_name_to)
 }

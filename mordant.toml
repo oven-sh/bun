@@ -29,8 +29,7 @@ cell-types = ["JsCell", "RacyCell", "AtomicCell"]
 # Stores each field in an array of its own.
 column-types = ["MultiArrayList"]
 # `bun bake` and macros have VMs of their own, and a file that calls a macro is not cached.
-# The AOT tests hand objects from one file to the next through `Bun.s3`.
-fields-left-out-on-purpose = ["VirtualMachine::bake_*", "VirtualMachine::macros", "Features::no_macros", "RareData::s3_default_client"]
+fields-left-out-on-purpose = ["VirtualMachine::bake_*", "VirtualMachine::macros", "Features::no_macros"]
 # Empty without debug assertions.
 debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*", "DebugOnlyDisabler::*"]
 # Compute a result from the bytes that they are given, and nothing else.

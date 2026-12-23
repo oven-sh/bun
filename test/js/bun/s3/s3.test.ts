@@ -1612,6 +1612,17 @@ describe.concurrent("s3 missing credentials", () => {
   });
 });
 
+it.concurrent("Bun.s3 is a client of its own realm after a ShadowRealm read it", async () => {
+  const isOwn = "Bun.s3 instanceof Bun.S3Client";
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.log(new ShadowRealm().evaluate("${isOwn}"), ${isOwn})`],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+});
+
 // Archive + S3 integration tests
 describe("Archive with S3", () => {
   const credentials = localCredentials;

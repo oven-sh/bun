@@ -1,16 +1,21 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { without } from "./harness/capabilities";
+import { makeCarrier } from "./harness/carrier";
 import { run } from "./harness/run";
-import { test } from "./supported";
+import { test as testIfSupported } from "./supported";
+
+const test = testIfSupported.skipIf(!!without("C compiler"));
+const carrier = makeCarrier();
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm evaluates the modules anew: `Symbol("mark")` at the top of a module makes one symbol in each realm.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too. A native addon that keeps a reference carries values the same way.
+// `carrier` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
 // Every realm runs the same compiled image. A call of Symbol that runs once had one symbol in the image, so both realms got the same one.
 const asks = `import { test } from "bun:test";
 import * as ours from "./kit.mjs";
 import * as mine from "./more.mjs";
 test("symbols", () => {
-  const theirs = Bun.s3.kept;
+  const theirs = ${carrier}.kept;
   const tell = (label, run) => console.log("SEEN", label, String(run()));
   tell("ours:", () => [ours.read(new ours.Keyed()), ours.has(new ours.Keyed()), ours.read(ours.literal()), ours.read(ours.write({})), new ours.Keyed()[ours.methodKey](), ours.mark.description, ours.bare.description, String(ours.made), Object.getOwnPropertySymbols(new ours.Keyed())[0] === ours.mark]);
   if (theirs !== undefined) {
@@ -23,10 +28,10 @@ test("symbols", () => {
     tell("own symbols:", () => [Object.getOwnPropertySymbols(new theirs.Keyed())[0] === theirs.mark, Object.getOwnPropertySymbols(new theirs.Keyed())[0] === ours.mark, Reflect.ownKeys(theirs.literal())[0] === ours.mark]);
     tell("in a switch and a map:", () => { let hit; switch (theirs.mark) { case ours.mark: hit = "ours"; break; default: hit = "other"; } return [hit, new Map([[ours.mark, 1]]).get(theirs.mark), new Map([[ours.mark, 1]]).get(ours.mark)]; });
   }
-  Bun.s3.kept = ours;
+  ${carrier}.kept = ours;
 });
 test("what is done with them", () => {
-  const theirs = Bun.s3.keptMore;
+  const theirs = ${carrier}.keptMore;
   const tell = (label, run) => { let said; try { said = String(run()); } catch (error) { said = "throws " + error.name; } console.log("SEEN", label, said); };
   const names = x => Object.getOwnPropertySymbols(x).map(s => (s === mine.mark ? "ours" : theirs && s === theirs.mark ? "theirs" : "other")).join("+");
   tell("00", () => [names(new mine.Keyed()), names(mine.literal()), names({ ...new mine.Keyed() }), names(Object.assign({}, mine.literal())), mine.rest(mine.literal())]);
@@ -48,7 +53,7 @@ test("what is done with them", () => {
     }
   }
   tell("50 a snapshot of the heap", () => { const held = mine.write({}, { inner: 1 }); return [typeof Bun.generateHeapSnapshot(), new mine.Holder()[mine.mark].inner, held[mine.mark].inner]; });
-  Bun.s3.keptMore = mine;
+  ${carrier}.keptMore = mine;
 });
 `;
 

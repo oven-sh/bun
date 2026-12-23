@@ -108,6 +108,7 @@ export class Summary {
         this.#supply(place);
         continue;
       }
+      if (fn.flags & IS_SYSTEM && UNFOLLOWED.has(fn.name)) continue;
       for (const instr of place.block.instrs) {
         const result = this.#translate(instr) ?? Local.Nothing;
         const operands = OBSERVED.has(instr.op)
@@ -661,6 +662,8 @@ export class Summary {
   }
 }
 
+/** They hardly ever have an effect, and would seem to load and to mix all modules of the network. */
+const UNFOLLOWED = new Set(["__system_mirror", "__system_takeMirrored"]);
 const LISTENS = new Set(["on", "once", "addListener", "prependListener", "prependOnceListener"]);
 const MAX_TESTS = 16;
 const MAX_TEXTS = 40;

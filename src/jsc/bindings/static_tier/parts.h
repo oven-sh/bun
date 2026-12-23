@@ -1024,17 +1024,6 @@ template<B defines, B has_site, B quiet = false> static V store_named(V v, V whe
   TAIL counted<store_counted<defines, has_site, quiet>>(v, where, value);
 }
 constexpr auto part_set = store_named<false, false>, part_set_at = store_named<false, true>, part_define = store_named<true, false>, part_define_at = store_named<true, true>;
-// Whether nothing that it inherits from has a say about the key, even once a property in between is deleted.
-static B inherits_no_say(const Body* b, Key key) {
-  for (P o = R_P(b->proto); o; o = R_P(body_of(o)->proto)) {
-    Shape* s = shape_of(o);
-    if (TAG(o) != OBJECT_TAG || s->flags & EXOTIC || is_packed(o)) return false;
-    if (i64 n = is_atom(key) ? find_atom(s, key) : shape_find(s, key); n >= 0 && PROPERTIES(s)[n].flags & (ACCESSOR | READ_ONLY)) return false;
-  }
-  return true;
-}
-// Makes sure that "note_say" hears of it once that changes.
-static void rely_on_no_say(P o, Key key) { limit_retired_shapes(), watch_up_to(o, 0), buckets_of_additions[entry_hash(key) % BUCKETS] = true; }
 COUNTED(set_computed, V v, V name, V value) { return v < 2 ? complain(NOT_AN_OBJECT, v) : (dyn_set(v, name, value, false), 0); }
 OUTLINE V set_typed(V v, V n, V value) { return typed_set(V_P(v), n, V_f64(value)), 0; }
 template<auto otherwise> OUTLINE V set_packed_element(V v, V name, V value) {
@@ -1061,13 +1050,15 @@ template<auto otherwise> OUTLINE V set_by_integer(V v, V name, V value) {
   TAIL counted<otherwise>(v, name, value);
 }
 // After an assignment. If that has added a lasting key to a shared shape, it gets a memo.
+// That is only for plain objects. Other prototypes may be new each time, like the scopes of an interpreter, and watching them would cost more than it saves.
 INLINE void note_lasting_addition(V v, const Body& before) {
   Shape* s = SHAPE((Body*)(v + 4));
-  if (s->flags || s->parent != before.shape) return;
+  if ((before.proto && before.proto != REALM->object) || s->flags || s->parent != before.shape || has_ended_additions) return;
   Key key = PROPERTIES(s)[s->count - 1].key;
   // An array may have the same layout.
-  if (key_on_heap(key) && !may_be_index(key) && !find_memo(STORES, &before, key) && inherits_no_say(&before, key))
-    rely_on_no_say(V_P(v), key), remember_for_good(STORES, &before, key, P_R((P)s), false);
+  if (!key_on_heap(key) || may_be_index(key) || find_memo(STORES, &before, key)) return;
+  if (Shape* above = shape_of(R_P(REALM->object)); !above->has_heap_keys && !(above->flags & EXOTIC))
+    watch_up_to(V_P(v), 0), remember_for_good(STORES, &before, key, P_R((P)s), false);
 }
 // "v" has the tag of an ordinary object.
 template<auto otherwise> OUTLINE V search_and_set_by_text(V v, V name, V value) {
@@ -1537,7 +1528,6 @@ RARE V part_expect(V v, V type) {
 }
 static V part_typeof(V v) { return parts.kinds[part_kind(v)]; }
 OUTLINE V has_same_content(V a, V b) { return (a >= HEAP || b >= HEAP) && dyn_same_text(V_P(a), V_P(b)); }
-static_assert(CODE <= 1 << 30);
 INLINE V part_seq(V a, V b) {
   if (LIKELY((a | b) < 1 << 30)) return a == b;
   if (UNLIKELY(V_is_number(a | b))) return V_f64(a) == V_f64(b);

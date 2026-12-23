@@ -25,6 +25,7 @@ for (let round = 0; round < 20; round++) {
     },
     o => keys.forEach((key, n) => note(o[spell(n)] === o[key], JSON.stringify(o[spell(n)]))),
   ];
-  exercise(keys, o => pick(uses)(o));
+  // Once Object.prototype has had such a key, no memo adds one.
+  exercise(keys, o => pick(uses)(o), round > 15 && !process.env.SEALED);
   report();
 }

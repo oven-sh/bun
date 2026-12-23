@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { bunExe, tempDir } from "../../../test/harness";
+import { bunExe, isASAN, tempDir } from "../../../test/harness";
 import { buildInParts, hasTier, run } from "./comparing";
 
 describe.concurrent.skipIf(!hasTier)("lookups", () => {
@@ -27,4 +27,16 @@ describe.concurrent.skipIf(!hasTier)("lookups", () => {
       },
       600_000,
     );
+
+  test.skipIf(isASAN)(
+    "adding a key does not watch a chain of scopes",
+    async () => {
+      using directory = tempDir("bun-static-lookups", {});
+      const exe = await buildInParts(join(import.meta.dir, "lookups/scopes.cjs"), `${directory}`);
+      const { stdout, ...rest } = await run([exe], `${directory}`);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+      expect(parseFloat(stdout)).toBeLessThan(10);
+    },
+    300_000,
+  );
 });

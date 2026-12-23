@@ -261,19 +261,14 @@ INLINE void forget_key(Shape* s, Key key) {
 static void forget_keys(Shape* s) {
   for (u32 n = 0; s->flags & WATCHED && n < s->count; n++) forget_key(s, PROPERTIES(s)[n].key);
 }
-// The buckets of the keys that some memo adds, although it is on none of their lists. See "rely_on_no_say".
-static std::bitset<BUCKETS> buckets_of_additions;
-RARE void forget_additions(void) {
-  for (Memo& m : std::span(memos + MEMOS, memo_masks[STORES] / 16 + 1)) if (m.where >= IMAGE) m = {};
-  buckets_of_additions.reset();
-}
-// With such flags, the property has a say in stores to the objects that inherit it.
-INLINE void note_say(const Shape* s, Key key, u32 flags) {
-  if (UNLIKELY(flags & (ACCESSOR | READ_ONLY)) && s->flags & WATCHED && buckets_of_additions[entry_hash(key) % BUCKETS]) forget_additions();
+// A memo that adds a lasting key holds until Object.prototype gets any key of the heap. From then on there are none.
+static B has_ended_additions;
+RARE void end_additions(void) {
+  if (std::exchange(has_ended_additions, true)) return;
+  for (Memo& m : std::span(memos + MEMOS, memo_masks[STORES] / 16 + 1)) if (m.key >= HEAP) m = {};
 }
 RARE void forget_everything(void) {
   listing_changes++;
-  if (buckets_of_additions.any()) forget_additions();
   if (environment) std::ranges::fill(unset_variables, 0);
   if (watched_entries.length) forget_entries();
   forget_descents();
@@ -626,7 +621,7 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
   }
   forget_tally(s = make_unique(b)), s->has_plain_names = false;
   for (Property* p = PROPERTIES(s) + from; p < PROPERTIES(s) + to; p++)
-    if (p->key) forget_key(s, p->key), p->flags = change(*p), note_say(s, p->key, p->flags);
+    if (p->key) forget_key(s, p->key), p->flags = change(*p);
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
 INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
@@ -715,7 +710,8 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (UNLIKELY(s->name == ASCENDING) && s->count > 1 && !ascends(PROPERTIES(s)[s->count - 2].key, key)) s->name = NOT_ASCENDING;
   if (UNLIKELY(s->has_plain_names)) s->has_plain_names = !flags && is_text_key(key) && !may_be_index(key);
   if (s->index) shape_index(s, s->count - 1);
-  check_guard(b, key), note_say(s, key, flags);
+  check_guard(b, key);
+  if (UNLIKELY(s->flags & WATCHED) && key_on_heap(key) && P_R((P)b) == REALM->object + 4) end_additions();
   // A lookup that has gone on to a proxy is in no cache. For a built-in, see dyn_note_absent_global.
   if ((s->flags & (WATCHED | BUILTIN)) == WATCHED && b->proto && shape_of(R_P(b->proto))->flags & (EXOTIC ^ DECOY) && !is_hidden(key)) forget_listing(s);
   else forget_key(s, key);

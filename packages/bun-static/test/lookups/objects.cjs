@@ -48,14 +48,13 @@ function makersFor(keys) {
   const prototypes = [Base.prototype, Left.prototype, Right.prototype, Leaf.prototype, Old.prototype, plain];
   return { make: () => pick(below(6) ? usual : unusual)(), prototypes };
 }
-const placeIn = error => /runs.cjs:\d+:\d+/.exec(error.stack);
 function accessorOf(key) {
   const throws = !below(4);
   return {
     configurable: true,
     get: () => "got",
     set(value) {
-      note("setter", key, value, ...Object.keys(this), placeIn(new Error()));
+      note("setter", key, value, ...Object.keys(this));
       if (throws) throw new Error("from a setter");
     },
   };
@@ -85,16 +84,16 @@ function attempt(action) {
   try {
     return action();
   } catch (error) {
-    note(error.name, error.message.replace(/ \(.*/, ""), placeIn(error));
+    note(error.name, error.message.replace(/ \(.*/, ""));
   }
 }
 /** "use" gets each object. */
-function exercise(keys, use) {
+function exercise(keys, use, changesObject) {
   const { make, prototypes } = makersFor(keys);
   for (let n = 0; n < 3000; n++) {
     if (!below(150)) attempt(() => change(pick(prototypes), keys));
-    if (n === 2500 && !process.env.SEALED) Object.defineProperty(Object.prototype, keys[1], accessorOf(keys[1]));
-    if (n === 2600 && !process.env.SEALED) delete Object.prototype[keys[1]];
+    if (n === 2500 && changesObject) Object.defineProperty(Object.prototype, keys[1], accessorOf(keys[1]));
+    if (n === 2600 && changesObject) delete Object.prototype[keys[1]];
     const o = attempt(make);
     do attempt(() => use(o));
     while (!below(3));

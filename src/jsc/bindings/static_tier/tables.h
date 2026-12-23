@@ -34,7 +34,7 @@ INLINE B is_hashed_table(P p) { return TABLE_SIZE(p) - 1u < IMAGE - 1 && EXTRA(p
 constexpr u32 PRINT_MASK = 63;
 static_assert((PRINT_MASK + 1ul) << 24 <= HEAP);
 // A longer string need not be read to its end.
-constexpr u32 MAX_PRINTED_BY_HASH = 16;
+INLINE B is_printed_by_hash(V key) { return LEN(key) - 1 < 16u; }
 INLINE u32 print_by_hash(u32 hash) { return std::max(hash >> 23, 1u); }
 INLINE u32 print_by_samples(V key) {
   u64 length = LEN(key), wide = IS_WIDE(key);
@@ -44,7 +44,7 @@ INLINE u32 print_by_samples(V key) {
   return std::max(sample * 0x9e3779b1 >> 26, 1u);
 }
 INLINE u32 print_of(V key) {
-  return UNLIKELY(SHORT_TAG(key) != STRING_TAG) ? PRINT_MASK : LEN(key) <= MAX_PRINTED_BY_HASH ? print_by_hash(str_hash(V_P(key))) : print_by_samples(key);
+  return UNLIKELY(SHORT_TAG(key) != STRING_TAG) ? PRINT_MASK : is_printed_by_hash(key) ? print_by_hash(str_hash(V_P(key))) : print_by_samples(key);
 }
 // Eight of the bits between the prints tell the lengths of the keys, which is quicker to ask.
 INLINE u64 length_bit(V key) {

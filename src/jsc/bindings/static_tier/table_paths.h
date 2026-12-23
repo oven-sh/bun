@@ -22,7 +22,7 @@ template<u32 kind> OUTLINE V add_to_full(V o, V key, V value) {
     // All entries keep their places, and so their prints and serial numbers.
     t = empty_table(kind, MAX_UNINDEXED << width);
     memcpy(DATA(t), DATA(full), 8 * least << width), memset(DATA(full), 0, 8 * least << width);
-    LEN(t) = least << width, TABLE_SIZE(t) = least, PRINTS(t) = PRINTS(full), SERIALS(t) = SERIALS(full), set_field(o, 0, t);
+    LEN(t) = least << width, TABLE_SIZE(t) = TABLE_SIZE(full), PRINTS(t) = PRINTS(full), SERIALS(t) = SERIALS(full), set_field(o, 0, t);
   } else t = widen_table(o, kind, full);
   return append_entry(t, key, kind == WEAK_SET_TABLE ? 0 : value, width), o;
 }
@@ -90,13 +90,19 @@ ACCESS INLINE V access_by_print(V o, V t, V key, V value, u32 print) {
   }
   return lack_entry<op, kind>(o, t, key, value, [=](u32 n) { add_print(t, n, key, print); });
 }
+// Such keys often have the same print, as paths do.
+ACCESS OUTLINE V access_by_samples(V o, V key, V value, V t) {
+  if (P at = find_same_bits(t, key, width_of(kind))) return use_entry<op, kind>(o, at, value);
+  return access_by_print<op, kind>(o, t, key, value, print_by_samples(key));
+}
 // It has its hash, or needs none.
 ACCESS INLINE V access_by_text(V o, V t, V key, V value) {
   if (has_index(t, kind)) return access_by_index<op, kind>(o, t, key, value, EXTRA(key) >> 3, true);
-  return access_by_print<op, kind>(o, t, key, value, LIKELY(LEN(key) <= MAX_PRINTED_BY_HASH) ? print_by_hash(EXTRA(key) >> 3) : print_by_samples(key));
+  if (UNLIKELY(!is_printed_by_hash(key))) return access_by_samples<op, kind>(o, key, value, t);
+  return access_by_print<op, kind>(o, t, key, value, print_by_hash(EXTRA(key) >> 3));
 }
 ACCESS OUTLINE V access_by_new_text(V o, V key, V value, V t) {
-  if (LEN(key) <= MAX_PRINTED_BY_HASH || has_index(t, kind)) {
+  if (is_printed_by_hash(key) || has_index(t, kind)) {
     if (UNLIKELY(!is_easy_to_hash(V_P(key)))) return access_any_entry<op, kind>(o, key, value);
     hash_easily(V_P(key));
   }

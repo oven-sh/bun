@@ -66,3 +66,9 @@ The rule only looks at the attributes written on the element. It doesn't know th
 const dark = <input type="checkbox" role="switch" checked={isDark} />;
 const wifi = <span role="switch" {...switchProps} />;
 ```
+
+With an ESLint config, as in `eslint-plugin-jsx-a11y`:
+
+- An element that has the role by itself isn't reported: the `<input type="checkbox" role="switch">` above, or `<h2 role="heading">`.
+- `treeitem` needs `aria-selected` too.
+- A component such as `<Toggle role="switch" />` isn't checked, unless `settings["jsx-a11y"].components` maps it to an element.

@@ -107,7 +107,8 @@ pub(super) fn write_results(out: &mut Vec<u8>, results: &[FileResult], meta: &Me
     out.push(b']');
 }
 
-/// `rulesMeta` holds what's known here about the `meta` of each reported rule.
+/// `rulesMeta` holds what's known here about the `meta` of each reported rule, as the rule is with the config of the
+/// first file that it's reported in.
 pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     out.extend_from_slice(b"{\"results\":");
     write_results(out, results, meta);
@@ -125,10 +126,13 @@ pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], met
     json_stringify(&crate::paths::to_native(meta.cwd.to_vec()), out);
     out.extend_from_slice(b",\"rulesMeta\":{");
     let mut seen: Vec<Vec<u8>> = Vec::new();
-    for message in results
+    let linted = results
         .iter()
-        .flat_map(|it| it.messages.iter().chain(&it.suppressed))
-    {
+        .filter_map(|it| Some((it, it.linted.as_ref()?.config.language.flavor)));
+    let messages = linted.flat_map(|(it, flavor)| {
+        (it.messages.iter().chain(&it.suppressed)).map(move |message| (message, flavor))
+    });
+    for (message, flavor) in messages {
         use bun_lint::linter::RuleId;
         let Some(id @ (RuleId::Known(rule) | RuleId::Named(rule, _))) = &message.rule_id else {
             continue;
@@ -143,20 +147,21 @@ pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], met
         json_stringify(&id, out);
         out.extend_from_slice(b":{");
         let start = out.len();
-        out.extend_from_slice(match rule.kind {
+        let declared = rule.declared(flavor);
+        out.extend_from_slice(match declared.kind {
             bun_lint::rule::Kind::Problem => b",\"type\":\"problem\"",
             bun_lint::rule::Kind::Suggestion => b",\"type\":\"suggestion\"",
             bun_lint::rule::Kind::Layout => b",\"type\":\"layout\"",
             bun_lint::rule::Kind::None => b"",
         });
-        match rule.fixable {
+        match declared.fixable {
             bun_lint::rule::Fixable::No => {}
             bun_lint::rule::Fixable::Code => out.extend_from_slice(b",\"fixable\":\"code\""),
             bun_lint::rule::Fixable::Whitespace => {
                 out.extend_from_slice(b",\"fixable\":\"whitespace\"")
             }
         }
-        if rule.suggestions != bun_lint::rule::Suggestions::No {
+        if declared.suggestions != bun_lint::rule::Suggestions::No {
             out.extend_from_slice(b",\"hasSuggestions\":true");
         }
         if rule.is_deprecated {

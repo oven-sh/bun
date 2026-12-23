@@ -30,6 +30,47 @@ function objectId(object) {
   return typeof version === "string" && version ? `${name}@${version}` : name;
 }
 
+// `Registry::floors`, by package: the oldest version whose rules those that are built in say again. An older one runs its
+// own. What evaluates a configuration sets it from its argument.
+let floors = {};
+
+// The version of the package called `name` that has the file `module`: what the nearest `package.json` above the file says, of
+// those that have a name. One without says what kind of modules a directory has. Not `meta.version` of the plugin, which
+// `@next/eslint-plugin-next` has not got, and not what is found from where the configuration is: that can be another copy.
+function versionOf(module, name) {
+  const { dirname, join } = require("node:path");
+  for (let directory = dirname(module), above; ; directory = above) {
+    let found;
+    try {
+      found = JSON.parse(fs.readFileSync(join(directory, "package.json"), "utf8"));
+    } catch {}
+    if (typeof found?.name === "string")
+      return found.name === name && typeof found.version === "string" ? found.version : undefined;
+    above = dirname(directory);
+    if (above === directory) return undefined;
+  }
+}
+
+// `Plugin::reproduces`: whether the rules that are built in say what those of `version` of the package `name` say.
+function reproduces(name, version) {
+  if (!Object.hasOwn(floors, name)) return true;
+  // What comes before a release, `15.0.0-canary.3`, is older than it.
+  const release = it => {
+    const found = /^(\d+)\.(\d+)\.(\d+)(-)?/.exec(it ?? "");
+    return found && [+found[1], +found[2], +found[3], found[4] ? 0 : 1];
+  };
+  const isBefore = (a, b) => {
+    const at = a.findIndex((part, index) => part !== b[index]);
+    return at >= 0 && a[at] < b[at];
+  };
+  const [installed, floor, ...changes] = [version, ...floors[name]].map(release);
+  if (!installed || isBefore(installed, floor)) return false;
+  // Nor one that comes before a release with a change, or with one since the minor version before: it has that or hasn't yet.
+  const [major, minor, patch, isRelease] = installed;
+  const first = [major, Math.max(minor - 1, 0), minor > 0 ? 1 : 0, 0];
+  return isRelease === 1 || !changes.some(it => !isBefore(it, first) && !isBefore([major, minor, patch, 1], it));
+}
+
 // How a worker for JavaScript plugins gets hold of a plugin: `{ module, export }`, the file of a module that is loaded and
 // the path to the plugin in what it exports. `null` if there is no such module: then it is where the configuration has it.
 const located = new Map();

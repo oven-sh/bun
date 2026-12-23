@@ -26,6 +26,14 @@
     "version": "7.37.5",
     "commit": "2c98b83c451a4297edf1787d9a616e50687e27e8"
   },
+  "eslint-plugin-jsx-a11y": {
+    "version": "6.10.2",
+    "commit": "7f3d698f40d697471555e1dae74bfc7ee94d0b86"
+  },
+  "@next/eslint-plugin-next": {
+    "version": "16.5.3",
+    "commit": "975316f40fa35190800c810527eeeeba42f09310"
+  },
   "oxc": {
     "version": "1.70.0",
     "commit": "a4212152daf9908a93c9b1c433e68f8d79a19a1e"
@@ -96,5 +104,29 @@
   },
   "redux": {
     "version": "3.7.2"
+  },
+  "aria-query": {
+    "version": "5.3.2"
+  },
+  "axobject-query": {
+    "version": "4.1.0"
+  },
+  "jsx-ast-utils": {
+    "version": "3.3.5"
+  },
+  "damerau-levenshtein": {
+    "version": "1.0.8"
+  },
+  "fast-glob": {
+    "version": "3.3.1"
+  },
+  "micromatch": {
+    "version": "4.0.8"
+  },
+  "braces": {
+    "version": "3.0.3"
+  },
+  "picomatch": {
+    "version": "2.3.2"
   }
 }

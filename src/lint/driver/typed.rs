@@ -1039,8 +1039,9 @@ pub(crate) fn lint(
                 crate::lint::order_fixes_as_oxlint(&mut result.messages);
             }
             let was_rejected = result.messages.iter().any(|it| it.is_fatal);
+            let flavor = file.config.language.flavor;
             let fixed = apply_fixes(text, std::mem::take(&mut result.messages), &|message| {
-                context.should_fix(message)
+                context.should_fix(message, flavor)
             });
             result.messages = fixed.remaining;
             if file.config.language.is_oxlint() {

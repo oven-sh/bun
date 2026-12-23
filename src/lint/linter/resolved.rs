@@ -431,7 +431,7 @@ impl ResolvedConfig {
         // oxlint config nothing is validated and the rule gets the options as they are.
         if severity == Severity::Off
             || self.error.is_some()
-            || entry.meta.follows_oxlint
+            || entry.meta.is_only_oxlints()
             || self.prefers_typescript_rules()
             // The driver has already validated these options and prints its own error messages.
             || self.has_every_rule()

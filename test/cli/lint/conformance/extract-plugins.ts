@@ -5,7 +5,10 @@
 //   export REACT_DIR=<facebook/react> ESLINT_PLUGIN_IMPORT_DIR=<import-js/eslint-plugin-import, installed>
 //   export ESLINT_PLUGIN_IMPORT_X_DIR=<un-ts/eslint-plugin-import-x> ESLINT_PLUGIN_N_DIR=<eslint-community/eslint-plugin-n, installed>
 //   export ESLINT_PLUGIN_REACT_DIR=<jsx-eslint/eslint-plugin-react, installed>
-//   node extract-plugins.ts [--out <fixtures>] [<plugin>/<rule>..]
+//   export ESLINT_PLUGIN_JSX_A11Y_DIR=<eslint-plugin-jsx-a11y as published, installed: it has its tests>
+//   export NEXT_DIR=<vercel/next.js> ESLINT_PLUGIN_NEXT_DIR=<@next/eslint-plugin-next as published, installed>
+//   export ESLINT_CONFIG_NEXT_DIR=<eslint-config-next of the same version, installed next to `next`>   # for `jsx-a11y/*`, `nextjs/*`
+//   node extract-plugins.ts [--out <fixtures>] [<plugin>/<rule>..]            # `jsx-a11y/*`, `nextjs/*`: all that are recorded
 //   node extract-plugins.ts --cases <cases.json> --out <dir> <plugin>/<rule>     # your own inputs, see `extra-cases.ts`
 //
 // A rule's cases come from these sources, valid cases first:
@@ -49,6 +52,8 @@ interface Raw {
   code: string;
   options?: unknown[];
   filename?: string;
+  /** The directory of the project that the case is linted in, if not the project's root. */
+  cwd?: string;
   settings?: Config;
   /** `ecmaVersion`, `sourceType`, `globals`, `parserOptions`, and `parser`: "espree" or "typescript". */
   languageOptions?: Config;
@@ -85,6 +90,7 @@ const eslintDir = realpathSync(requiredEnv("ESLINT_DIR"));
 const requireFromEslint = createRequire(join(eslintDir, "package.json"));
 const { Linter, SourceCodeFixer } = requireFromEslint("./lib/linter");
 const { interpolate } = requireFromEslint("./lib/linter/interpolate");
+const { FlatConfigArray } = requireFromEslint("./lib/config/flat-config-array");
 const espree = requireFromEslint("espree");
 const typescriptParser = requireFromEslint("@typescript-eslint/parser");
 const scratch = mkdtempSync(join(tmpdir(), "extract-plugins-"));
@@ -151,9 +157,9 @@ function requireWithStubs(
 }
 
 /** Bundles a module (possibly TypeScript) into one CommonJS file. Pass `directory` if it has to resolve packages. */
-function bundleFile(entry: string, name: string, directory = scratch): string {
+function bundleFile(entry: string, name: string, directory = scratch, external = ["eslint"]): string {
   const file = join(directory, `${name}.cjs`);
-  const packages = directory === scratch ? ["--external=eslint"] : ["--packages=external"];
+  const packages = directory === scratch ? external.map(it => `--external=${it}`) : ["--packages=external"];
   execFileSync("bun", ["build", entry, "--target=node", "--format=cjs", `--outfile=${file}`, ...packages], {
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -463,11 +469,223 @@ function reactPlugin(rule: string): { rule: RuleModule; cases: Raw[] } {
 }
 
 // ---------------------------------------------------------------------------
+// jsx-a11y
+// ---------------------------------------------------------------------------
+
+/** The rules that `eslint-config-next` turns on. The others are oxlint's, and the package runs them. */
+const JSX_A11Y = [
+  "alt-text",
+  "aria-props",
+  "aria-proptypes",
+  "aria-unsupported-elements",
+  "role-has-required-aria-props",
+  "role-supports-aria-props",
+];
+
+/** `defaultLanguageOptions` in `__tests__/__util__/parserOptionsMapper.js` */
+const JSX_A11Y_PARSER_OPTIONS = { ecmaFeatures: { experimentalObjectRestSpread: true, jsx: true } };
+
+function jsxA11yPlugin(rule: string): { rule: RuleModule; cases: Raw[] } {
+  const root = realpathSync(requiredEnv("ESLINT_PLUGIN_JSX_A11Y_DIR"));
+  const requireFromPlugin = createRequire(join(root, "package.json"));
+  const module: RuleModule = requireFromPlugin(`./lib/rules/${rule}`);
+  if (casesFile) return { rule: module, cases: [] };
+  // The tests import `src`, which the package doesn't have. `lib` is what it was compiled to.
+  const tests = join(root, "__tests__/src/rules");
+  // `all` is a package here, so that it isn't bundled and can be replaced.
+  const source = readFileSync(join(tests, `${rule}-test.js`), "utf8")
+    .replaceAll("'../../../src/", "'../../../lib/")
+    .replace("'../../__util__/helpers/parsers'", "'jsx-a11y-tests/parsers'");
+  const test = join(tests, `.extract-${rule}.js`);
+  writeFileSync(test, source);
+  runs.length = 0;
+  /**
+   * Upstream's `all` makes a case per parser, but `parserOptionsMapper` then drops the parser, so each is parsed by
+   * espree. Here such a case is marked, and parsed by espree and by typescript-eslint. A case that doesn't go through
+   * `all` is one of the thousands that a test generates from the tables of aria-query: only espree parses it.
+   */
+  const all = (tests: (string | Config)[]) =>
+    tests.map(given => {
+      const item = typeof given === "string" ? { code: given } : given;
+      return { ...item, languageOptions: { ...item.languageOptions, allParsers: true } };
+    });
+  try {
+    requireWithStubs(bundleFile(test, `.extract-${rule}`, tests), {
+      eslint: { RuleTester: RecordingRuleTester },
+      "eslint/package.json": { version: requireFromEslint("./package.json").version },
+      "jsx-a11y-tests/parsers": { all },
+      // Its cases are those of the `RuleTester`, checked one by one.
+      tape: () => {},
+    });
+  } finally {
+    rmSync(test);
+    rmSync(join(tests, `.extract-${rule}.cjs`), { force: true });
+  }
+  const cases: Raw[] = [];
+  for (const run of runs) {
+    for (const valid of [true, false]) {
+      for (const given of valid ? run.valid : run.invalid) {
+        const item = typeof given === "string" ? { code: given } : given;
+        const { ecmaVersion, sourceType, parserOptions, allParsers, ...others } = item.languageOptions ?? {};
+        if (Object.keys(others).length > 0) throw new Error(`language options: ${Object.keys(others)}`);
+        const base = {
+          valid,
+          code: item.code,
+          options: item.options,
+          settings: nullIfEmpty(item.settings) ?? undefined,
+          upstream: item,
+        };
+        const languageOptions = {
+          ecmaVersion,
+          sourceType,
+          parserOptions: { ...JSX_A11Y_PARSER_OPTIONS, ...parserOptions },
+        };
+        cases.push({ ...base, name: item.name ?? null, languageOptions: { ...languageOptions, parser: "espree" } });
+        if (!allParsers) continue;
+        const name = "with the parser of typescript-eslint";
+        cases.push({ ...base, name, languageOptions: { ...languageOptions, parser: "typescript" } });
+      }
+    }
+  }
+  return { rule: module, cases };
+}
+
+// ---------------------------------------------------------------------------
+// @next/next
+// ---------------------------------------------------------------------------
+
+/** The rules that `eslint-config-next` turns on: all of the plugin's. */
+const NEXT = [
+  "google-font-display",
+  "google-font-preconnect",
+  "inline-script-id",
+  "next-script-for-ga",
+  "no-assign-module-variable",
+  "no-async-client-component",
+  "no-before-interactive-script-outside-document",
+  "no-css-tags",
+  "no-document-import-in-page",
+  "no-duplicate-head",
+  "no-head-element",
+  "no-head-import-in-document",
+  "no-html-link-for-pages",
+  "no-img-element",
+  "no-location-assign-relative-destination",
+  "no-page-custom-font",
+  "no-script-component-in-head",
+  "no-styled-jsx-in-document",
+  "no-sync-scripts",
+  "no-title-in-document-head",
+  "no-typos",
+  "no-unwanted-polyfillio",
+];
+
+/** The projects that the cases of `no-html-link-for-pages` are linted in. */
+const NEXT_PROJECTS = ["with-app-dir", "with-custom-pages-dir", "with-nested-pages-dir", "without-pages-dir"];
+
+/** Copies the directories that `no-html-link-for-pages` finds pages in. The other rules only read a file's path. */
+function copyNextProject(tests: string): string {
+  const project = join(out, "nextjs-project");
+  if (casesFile) return join(import.meta.dirname, "fixtures/nextjs-project");
+  for (const name of NEXT_PROJECTS) {
+    rmSync(join(project, name), { recursive: true, force: true });
+    cpSync(join(tests, name), join(project, name), { recursive: true });
+  }
+  return realpathSync(project);
+}
+
+/** Everything a test calls on what `expect()` and `jest.spyOn()` return. Nothing is asserted here. */
+const ANYTHING: any = new Proxy(() => ANYTHING, { get: () => ANYTHING });
+
+function nextPlugin(rule: string): { rule: RuleModule; cases: Raw[]; cwd: string } {
+  const tests = join(realpathSync(requiredEnv("NEXT_DIR")), "test/unit/eslint-plugin-next");
+  const package_ = realpathSync(requiredEnv("ESLINT_PLUGIN_NEXT_DIR"));
+  const plugin = createRequire(join(package_, "package.json"))("./");
+  const module: RuleModule = plugin.rules[rule];
+  const cwd = copyNextProject(tests);
+  if (casesFile) return { rule: module, cases: [], cwd };
+  const cases: Raw[] = [];
+  /** `no-html-link-for-pages` is tested with a `Linter` for each project, and the old kind of config. */
+  class RecordingLinter {
+    cwd: string;
+    constructor(options: { cwd: string }) {
+      this.cwd = relative(tests, options.cwd);
+    }
+    defineRules() {}
+    verify(code: string, config: Config, options: { filename: string }) {
+      const { ecmaVersion, sourceType, ...parserOptions } = config.parserOptions;
+      cases.push({
+        valid: true,
+        name: null,
+        code,
+        options: config.rules[rule].slice(1),
+        filename: options.filename,
+        cwd: this.cwd,
+        settings: config.settings,
+        languageOptions: { ecmaVersion, sourceType, parserOptions },
+      });
+      // The tests look at the first message.
+      return [{}];
+    }
+  }
+  const each = (run: (name: string, body: Function) => void) =>
+    Object.assign(run, {
+      each: (rows: unknown[][]) => (name: string, body: Function) => rows.forEach(row => run(name, () => body(...row))),
+    });
+  const run = each((_, body) => body());
+  runs.length = 0;
+  const external = ["eslint", "@next/eslint-plugin-next", "assert"];
+  requireWithStubs(
+    bundleFile(join(tests, `${rule}.test.ts`), `${rule}.test`, scratch, external),
+    {
+      eslint: { RuleTester: RecordingRuleTester, Linter: RecordingLinter },
+      "@next/eslint-plugin-next": plugin,
+      assert: ANYTHING,
+    },
+    { describe: run, it: run, expect: ANYTHING, jest: ANYTHING, __dirname: tests },
+  );
+  const inProject = (value: unknown) =>
+    value === undefined
+      ? undefined
+      : JSON.parse(JSON.stringify(value).replaceAll(JSON.stringify(tests).slice(1, -1), cwd));
+  for (const it of cases)
+    ((it.options = inProject(it.options) as unknown[]), (it.settings = inProject(it.settings) as Config));
+  for (const run of runs) {
+    for (const valid of [true, false]) {
+      for (const given of valid ? run.valid : run.invalid) {
+        const item = typeof given === "string" ? { code: given } : given;
+        const merged = { ...run.config.languageOptions, ...item.languageOptions };
+        const { ecmaVersion, sourceType, globals, parserOptions } = merged;
+        const base = {
+          valid,
+          code: item.code,
+          options: item.options,
+          filename: item.filename,
+          settings: item.settings,
+          upstream: item,
+        };
+        const languageOptions = { ecmaVersion, sourceType, globals, parserOptions };
+        // A case with a name is parsed by what its extension says.
+        if (item.filename) {
+          cases.push({ ...base, name: item.name ?? null, languageOptions });
+          continue;
+        }
+        cases.push({ ...base, name: item.name ?? null, languageOptions: { ...languageOptions, parser: "espree" } });
+        const name = "with the parser of typescript-eslint";
+        cases.push({ ...base, name, languageOptions: { ...languageOptions, parser: "typescript" } });
+      }
+    }
+  }
+  return { rule: module, cases, cwd };
+}
+
+// ---------------------------------------------------------------------------
 // oxlint's tests
 // ---------------------------------------------------------------------------
 
 function oxlintCases(path: string): Raw[] {
   const root = join(realpathSync(requiredEnv("OXC_DIR")), "crates/oxc_linter/src/rules");
+  if (!existsSync(join(root, path))) return [];
   // extract-oxc.ts uses TypeScript syntax that Node.js can't strip, so run it with Bun.
   const program = `
     import { casesOfFile } from ${JSON.stringify(join(import.meta.dirname, "extract-oxc.ts"))};
@@ -530,9 +748,15 @@ function optionsToLintWith(id: string, options: unknown[]): unknown[] {
   return [others];
 }
 
-function record(id: string, rule: RuleModule, raw: Raw, cwd?: string): FixtureCase {
-  const slash = id.indexOf("/");
+/**
+ * `project` is the directory that a case's file is in. With `readsCwd`, it's also what a rule gets as `context.cwd`,
+ * or the case's own directory in it is.
+ */
+function record(id: string, rule: RuleModule, raw: Raw, project?: string, readsCwd = false): FixtureCase {
+  // The prefix of `@next/next/no-img-element` is `@next/next`.
+  const slash = id.startsWith("@") ? id.indexOf("/", id.indexOf("/") + 1) : id.indexOf("/");
   const [prefix, name] = [id.slice(0, slash), id.slice(slash + 1)];
+  const cwd = project && raw.cwd ? join(project, raw.cwd) : project;
   const options = raw.options ?? [];
   const given = raw.languageOptions ?? {};
   let last: { attempt: Attempt; messages: LintMessage[]; parserOptions: Config } | undefined;
@@ -561,7 +785,14 @@ function record(id: string, rule: RuleModule, raw: Raw, cwd?: string): FixtureCa
     if (cwd) process.chdir(cwd);
     let messages: LintMessage[];
     try {
-      messages = linter.verify(raw.code, [config], { filename });
+      if (readsCwd) {
+        // As the `RuleTester` does it, the config also applies to a file outside of the working directory.
+        const configs = new FlatConfigArray([config], { basePath: "/" });
+        configs.normalizeSync();
+        messages = new Linter({ configType: "flat", cwd }).verify(raw.code, configs, { filename });
+      } else {
+        messages = linter.verify(raw.code, [config], { filename });
+      }
     } finally {
       process.chdir(before);
     }
@@ -590,6 +821,7 @@ function record(id: string, rule: RuleModule, raw: Raw, cwd?: string): FixtureCa
     name: raw.name,
     code: raw.code,
     filename: attempt.filename,
+    ...(raw.cwd ? { cwd: raw.cwd } : {}),
     options: jsonOptions,
     languageOptions: {
       parser: attempt.parser,
@@ -723,15 +955,41 @@ function ownCases(): Raw[] {
   });
 }
 
+/** The prefix of a plugin's rules in an ESLint config, where it isn't the name of the plugin's directory here. */
+const PREFIXES: Record<string, string> = { nextjs: "@next/next" };
+
 function unique(cases: Raw[]): Raw[] {
   const seen = new Set<string>();
   return cases.filter(it => {
-    const key = JSON.stringify([it.code, it.options ?? [], it.filename, it.settings ?? {}, it.languageOptions ?? {}]);
+    const at = [it.filename, it.cwd];
+    const key = JSON.stringify([it.code, it.options ?? [], at, it.settings ?? {}, it.languageOptions ?? {}]);
     return !seen.has(key) && seen.add(key);
   });
 }
 
-for (const id of wanted.length > 0 ? wanted : ALL) {
+/**
+ * Throws unless `rules` are the rules with `prefix` that `eslint-config-next/core-web-vitals` turns on. Those are the
+ * ones `bun lint` has ports of: with one more, a project with that config would run the plugin in JavaScript again.
+ */
+function checkPreset(prefix: string, rules: string[]) {
+  const preset: Config[] = createRequire(join(realpathSync(requiredEnv("ESLINT_CONFIG_NEXT_DIR")), "package.json"))(
+    "eslint-config-next/core-web-vitals",
+  );
+  const on = preset.flatMap(it => Object.keys(it.rules ?? {}).filter(id => id.startsWith(`${prefix}/`)));
+  const [has, expected] = [[...new Set(on)].sort(), rules.map(name => `${prefix}/${name}`).sort()];
+  if (has.join() !== expected.join())
+    throw new Error(`eslint-config-next turns on ${has}, the list here is ${expected}`);
+}
+
+/** `jsx-a11y/*` and `nextjs/*` are the rules of those plugins that are recorded. */
+const expanded = wanted.flatMap(it => {
+  if (it === "jsx-a11y/*") return (checkPreset("jsx-a11y", JSX_A11Y), JSX_A11Y.map(name => `jsx-a11y/${name}`));
+  if (it === "nextjs/*") return (checkPreset("@next/next", NEXT), NEXT.map(name => `nextjs/${name}`));
+  return [it];
+});
+let projectOfNext = "";
+
+for (const id of expanded.length > 0 ? expanded : ALL) {
   const slash = id.indexOf("/");
   const [plugin, name] = [id.slice(0, slash), id.slice(slash + 1)];
   let meta: FixtureMeta;
@@ -742,7 +1000,7 @@ for (const id of wanted.length > 0 ? wanted : ALL) {
     cases = recordWithOxlint(name, unique(raws));
     meta = { ...toFixtureMeta({ create() {} }), type: "suggestion", messages: OXC_MESSAGES[name], schema: [] };
   } else {
-    let loaded: { rule: RuleModule; cases: Raw[]; cwd?: string };
+    let loaded: { rule: RuleModule; cases: Raw[]; cwd?: string; readsCwd?: boolean };
     if (plugin === "react-hooks") {
       loaded = reactHooks(name);
       if (!casesFile) loaded.cases.push(...oxlintCases(`react/${name.replaceAll("-", "_")}.rs`));
@@ -753,13 +1011,33 @@ for (const id of wanted.length > 0 ? wanted : ALL) {
       loaded = nodePlugin(name);
     } else if (plugin === "react") {
       loaded = reactPlugin(name);
+    } else if (plugin === "jsx-a11y") {
+      loaded = jsxA11yPlugin(name);
+      if (!casesFile) loaded.cases.push(...oxlintCases(`jsx_a11y/${name.replaceAll("-", "_")}.rs`));
+    } else if (plugin === "nextjs") {
+      loaded = { ...nextPlugin(name), readsCwd: true };
+      projectOfNext = JSON.stringify(loaded.cwd).slice(1, -1);
+      // oxlint's cases for `no-html-link-for-pages` have no project with pages, so the plugin's rule does nothing.
+      if (!casesFile && name !== "no-html-link-for-pages")
+        loaded.cases.push(...oxlintCases(`nextjs/${name.replaceAll("-", "_")}.rs`));
     } else {
       throw new Error(`unknown: ${id}`);
     }
     const raws = unique(casesFile ? ownCases() : loaded.cases);
     raws.sort((a, b) => Number(b.valid) - Number(a.valid));
-    cases = raws.map((raw, index) => {
-      const made = record(id, loaded.rule, raw, loaded.cwd);
+    const eslintId = PREFIXES[plugin] ? `${PREFIXES[plugin]}/${name}` : id;
+    // oxlint's rule takes options that the plugin's schema refuses. ESLint throws for those.
+    const isRecordable = (raw: Raw) => {
+      if (raw.upstream || casesFile || (plugin !== "jsx-a11y" && plugin !== "nextjs")) return true;
+      try {
+        record(eslintId, loaded.rule, raw, loaded.cwd, loaded.readsCwd);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    cases = raws.filter(isRecordable).map((raw, index) => {
+      const made = record(eslintId, loaded.rule, raw, loaded.cwd, loaded.readsCwd);
       if (raw.upstream && !made.skip) {
         const problems = compareWithUpstream(raw.upstream as any, raw.valid, made, loaded.rule, interpolate);
         // The files it imports are Flow.
@@ -775,6 +1053,8 @@ for (const id of wanted.length > 0 ? wanted : ALL) {
   }
   const file = join(out, plugin, `${name}.json`);
   mkdirSync(dirname(file), { recursive: true });
+  // The runner puts the directory of the project where this is.
+  if (plugin === "nextjs") cases = JSON.parse(JSON.stringify(cases).replaceAll(projectOfNext, "/__project__"));
   writeJson(file, { plugin, rule: name, meta, cases });
   const skipped = cases.filter(it => it.skip).length;
   console.log(

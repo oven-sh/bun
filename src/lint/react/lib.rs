@@ -1,17 +1,34 @@
 //! The `react`, `react-perf`, `jsx-a11y` and `nextjs` rules, and the React Compiler's rules. With an oxlint config each
 //! rule is a port of oxlint 1.87's rule of the same name, otherwise of the ESLint plugin's rule: same options, same
-//! messages, same locations. The `react-perf`, `jsx-a11y` and `nextjs` rules only exist with an oxlint config.
+//! messages, same locations. The `react-perf` rules only exist with an oxlint config. So do the `jsx-a11y` and
+//! `nextjs` rules, except those that are [two ports in one](bun_lint::rule::Meta::oxlint_without_eslint): the rules
+//! that `eslint-config-next` turns on. With an ESLint config those are eslint-plugin-jsx-a11y's and
+//! @next/eslint-plugin-next's rules.
 //! - https://github.com/oxc-project/oxc (Copyright VoidZero Inc. and contributors, MIT License)
 //! - https://github.com/jsx-eslint/eslint-plugin-react (Copyright Yannick Croissant, MIT License),
 //!   https://github.com/cvazac/eslint-plugin-react-perf (Copyright Charles Vazac, MIT License),
 //!   https://github.com/jsx-eslint/eslint-plugin-jsx-a11y (Copyright Ethan Cohen, MIT License) and
 //!   https://github.com/vercel/next.js/tree/canary/packages/eslint-plugin-next (Copyright Vercel, Inc., MIT License)
+//! - What the rules of those two call: https://github.com/jsx-eslint/jsx-ast-utils (Copyright Ethan Cohen, MIT
+//!   License), https://github.com/A11yance/aria-query and https://github.com/A11yance/axobject-query (Copyright
+//!   A11yance, Apache License 2.0), https://github.com/tad-lispy/node-damerau-levenshtein (Copyright Tadeusz Łazurski,
+//!   BSD 2-Clause License), https://github.com/mrmlnc/fast-glob (Copyright Denis Malinochkin, MIT License) and
+//!   https://github.com/micromatch/picomatch, https://github.com/micromatch/braces (Copyright Jon Schlinkert, MIT
+//!   License)
 
 #![forbid(unsafe_code)]
 #![deny(clippy::iter_over_hash_type)]
 
 mod a11y;
+mod a11y_get_element_type;
+mod a11y_get_suggestion;
+mod a11y_implicit_roles;
+mod aria_query_data;
+mod aria_query_props;
+mod aria_query_roles;
+mod fast_glob;
 mod jsx;
+mod jsx_ast_utils;
 mod nextjs;
 mod react;
 mod util_annotations;
@@ -91,6 +108,7 @@ bun_lint::rules! {
     nextjs_no_head_import_in_document::NoHeadImportInDocument,
     nextjs_no_html_link_for_pages::NoHtmlLinkForPages,
     nextjs_no_img_element::NoImgElement,
+    nextjs_no_location_assign_relative_destination::NoLocationAssignRelativeDestination,
     nextjs_no_page_custom_font::NoPageCustomFont,
     nextjs_no_script_component_in_head::NoElementInHead,
     nextjs_no_styled_jsx_in_document::NoStyledJsxInDocument,

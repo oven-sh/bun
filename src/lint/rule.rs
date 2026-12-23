@@ -42,6 +42,7 @@ use crate::ast::{
     Node, Param, Pat, PatTag, Prop, Stmt, StmtTag, TypeNode, TypeParam, TypeTag, UnOp, VarDecl,
 };
 use crate::context::Cx;
+use crate::language::ConfigFlavor;
 use crate::literal::Literal;
 use crate::options::Options;
 use crate::semantic::Symbol;
@@ -166,9 +167,9 @@ plugins! {
     /// `react-perf/jsx-no-new-object-as-prop`
     ReactPerf: ["react-perf", "react_perf"], Package, Part;
     /// `jsx-a11y/alt-text`
-    JsxA11y: ["jsx-a11y", "jsx_a11y"], Package, Part;
+    JsxA11y: ["jsx-a11y", "jsx_a11y"], Replaces(Some("eslint-plugin-jsx-a11y"), "6.10.2"), Part;
     /// `@next/next/no-img-element`
-    Nextjs: ["@next/next", "nextjs"], Package, Part;
+    Nextjs: ["@next/next", "nextjs"], Replaces(Some("@next/eslint-plugin-next"), "16.5.3"), Part;
     /// `promise/param-names`
     Promise: ["promise"], Package, Part;
     /// `jest/no-focused-tests`
@@ -280,6 +281,64 @@ impl Plugin {
         }
     }
 
+    /// The oldest version of the [package](Plugin::package) whose rules the built-in ones reproduce. With an ESLint
+    /// config they replace the package from this version on, and report what the installed version reports. An older
+    /// package, or one whose version isn't known, runs its own rules. `None`: they replace every version, and follow
+    /// [one](Plugin::follows).
+    pub const fn floor(self) -> Option<&'static str> {
+        match self {
+            Plugin::JsxA11y => Some("6.10.2"),
+            Plugin::Nextjs => Some("15.0.0"),
+            _ => None,
+        }
+    }
+
+    /// The versions of the [package](Plugin::package) after the [floor](Plugin::floor) in which one of its rules began
+    /// to report something else. The built-in rule compares the installed version with the one that changed it:
+    /// [`LanguageOptions::next_plugin`](crate::language::LanguageOptions::next_plugin).
+    pub const fn changes(self) -> &'static [&'static str] {
+        match self {
+            Plugin::Nextjs => &["15.1.0", "15.1.5", "15.4.0", "16.1.0", "16.5.0"],
+            _ => &[],
+        }
+    }
+
+    /// Why the built-in rules don't reproduce those of the package that an ESLint config registers as `prefix`, if
+    /// they don't. `version` is the one in the package.json of the package that the config loaded.
+    pub(crate) fn is_not_reproduced(
+        prefix: &[u8],
+        version: Option<&[u8]>,
+    ) -> Option<NotReproduced> {
+        let mut all = Plugin::ALL.iter();
+        let plugin = all.find(|it| it.prefix().as_bytes() == prefix)?;
+        let floor = release_of(plugin.floor()?.as_bytes())?;
+        let Some(installed) = version.and_then(release_of) else {
+            return Some(NotReproduced::BelowFloor);
+        };
+        // A prerelease comes before its release.
+        if installed < floor {
+            return Some(NotReproduced::BelowFloor);
+        }
+        let (major, minor, patch, is_release) = installed;
+        // A prerelease has the changes since the minor version before its own, or it doesn't have them yet. Those
+        // of a patch went into the prereleases of the next minor version first.
+        let first = (major, minor.saturating_sub(1), u32::from(minor > 0));
+        let is_since_last_minor =
+            |change: (u32, u32, u32)| first <= change && change <= (major, minor, patch);
+        let mut changes = plugin
+            .changes()
+            .iter()
+            .filter_map(|it| release_of(it.as_bytes()));
+        let may_have_it = |(major, minor, patch, _)| is_since_last_minor((major, minor, patch));
+        (!is_release && changes.any(may_have_it)).then_some(NotReproduced::Prerelease)
+    }
+
+    /// True if the built-in rules reproduce those of the package that an ESLint config registers as `prefix`: the
+    /// package has no [floor](Plugin::floor), or [nothing is in the way](Plugin::is_not_reproduced).
+    pub(crate) fn reproduces(prefix: &[u8], version: Option<&[u8]>) -> bool {
+        Plugin::is_not_reproduced(prefix, version).is_none()
+    }
+
     /// The package that the built-in rules replace, if they only replace that specific package.
     pub fn package(self) -> Option<&'static str> {
         match self.names().under_eslint {
@@ -358,6 +417,25 @@ impl Frameworks {
     ];
 }
 
+/// [`Plugin::is_not_reproduced`]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum NotReproduced {
+    /// The package is older than the [floor](Plugin::floor), or its version isn't known.
+    BelowFloor,
+    /// The package is a prerelease of a version with a [change](Plugin::changes), or of the minor version after one
+    /// in a patch. It can be from before the change or from after it.
+    Prerelease,
+}
+
+/// The major, minor and patch version in `version`, and false if it's a prerelease, which comes before its release.
+pub fn release_of(version: &[u8]) -> Option<(u32, u32, u32, bool)> {
+    let end = bun_core::strings::index_of_any(version, b"-+").unwrap_or(version.len());
+    let (numbers, rest) = version.split_at(end);
+    let mut parts = bun_core::strings::split(numbers, b".");
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+    Some((number()?, number()?, number()?, !rest.starts_with(b"-")))
+}
+
 /// The major and minor version in `version`.
 pub fn minor_of(version: &[u8]) -> Option<(u32, u32)> {
     let mut parts = bun_core::strings::split(version, b".");
@@ -393,6 +471,25 @@ pub enum Suggestions {
     Yes,
     /// Upstream sets `hasSuggestions`, but the rule never attaches a suggestion.
     OnlyDeclared,
+}
+
+/// What a rule's `meta` declares with a config of some flavor: [`Meta::declared`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Declared {
+    pub kind: Kind,
+    pub fixable: Fixable,
+    pub suggestions: Suggestions,
+}
+
+/// Whose rule a built-in rule is a port of.
+#[derive(Copy, Clone, Debug)]
+enum Port {
+    /// The original's: ESLint's, typescript-eslint's or a plugin package's. Bun's own rules count as that too.
+    Original,
+    /// [`Meta::oxlint`]
+    Oxlint,
+    /// [`Meta::oxlint_without_eslint`]. `package` is set by [`Meta::package_declares`].
+    OxlintWithoutEslint { package: Option<Declared> },
 }
 
 /// What a rule does with types.
@@ -452,9 +549,10 @@ pub struct Meta {
     /// Without the plugin's prefix.
     pub name: &'static str,
     pub plugin: Plugin,
-    pub kind: Kind,
-    pub fixable: Fixable,
-    pub suggestions: Suggestions,
+    /// These three are [`Meta::declared`].
+    kind: Kind,
+    fixable: Fixable,
+    suggestions: Suggestions,
     pub presets: Presets,
     pub(crate) types: TypeUse,
     pub is_deprecated: bool,
@@ -462,9 +560,8 @@ pub struct Meta {
     pub extends_base_rule: Option<&'static str>,
     /// The rule looks at several files. See [`modules`](crate::modules).
     pub needs_modules: bool,
-    /// The rule is a port of oxlint's version, not of the ESLint plugin's, so the messages, locations, fixes and options are
-    /// oxlint's. It doesn't exist with an ESLint config. The project's installed package runs there instead.
-    pub follows_oxlint: bool,
+    /// [`Meta::is_only_oxlints`], [`Meta::is_oxlints_with`]
+    port: Port,
     /// The rule only replaces a package's rule for some files. For the others it calls `File::hand_back`, and the
     /// package's rule runs.
     pub hands_back: bool,
@@ -494,7 +591,7 @@ impl Meta {
             is_deprecated: false,
             extends_base_rule: None,
             needs_modules: false,
-            follows_oxlint: false,
+            port: Port::Original,
             hands_back: false,
             never_fixes: false,
             has_hints: false,
@@ -518,11 +615,75 @@ impl Meta {
         Meta::new(plugin, name, kind)
     }
 
-    /// A rule from a plugin that's built into oxlint, ported from oxlint's version: [`Meta::follows_oxlint`].
+    /// A rule from a plugin that's built into oxlint, ported from oxlint's version: [`Meta::is_only_oxlints`].
     pub const fn oxlint(plugin: Plugin, name: &'static str, kind: Kind) -> Meta {
         let mut meta = Meta::new(plugin, name, kind);
-        meta.follows_oxlint = true;
+        meta.port = Port::Oxlint;
         meta
+    }
+
+    /// The rule is two ports in one. With an ESLint config it's the package's rule, with the package's messages,
+    /// locations and options. With an oxlint config and with no config it's oxlint's, as [`Meta::oxlint`] is: it has
+    /// oxlint's help and no schema. The rule asks [`LanguageOptions::follows_package`] which one to be. The kind and
+    /// the other builders describe oxlint's rule. See [`Meta::package_declares`].
+    pub const fn oxlint_without_eslint(mut self) -> Meta {
+        assert!(
+            matches!(self.port, Port::Original),
+            "starts from `Meta::plugin`"
+        );
+        self.port = Port::OxlintWithoutEslint { package: None };
+        self
+    }
+
+    /// After [`Meta::oxlint_without_eslint`], for a package whose rule doesn't declare what oxlint's does: its `meta`
+    /// has this `type`, and like a new `Meta` neither `fixable` nor `hasSuggestions`.
+    pub const fn package_declares(mut self, kind: Kind) -> Meta {
+        assert!(
+            matches!(self.port, Port::OxlintWithoutEslint { .. }),
+            "follows `oxlint_without_eslint`"
+        );
+        let package = Declared {
+            kind,
+            fixable: Fixable::No,
+            suggestions: Suggestions::No,
+        };
+        self.port = Port::OxlintWithoutEslint {
+            package: Some(package),
+        };
+        self
+    }
+
+    /// True if the rule is a port of oxlint's version and of nothing else, so the messages, locations, fixes and
+    /// options are oxlint's. It doesn't exist with an ESLint config. The project's installed package runs there
+    /// instead. False for [`Meta::oxlint_without_eslint`].
+    pub const fn is_only_oxlints(&self) -> bool {
+        matches!(self.port, Port::Oxlint)
+    }
+
+    /// True if the rule is a port of oxlint's version with a config of this flavor.
+    pub const fn is_oxlints_with(&self, flavor: ConfigFlavor) -> bool {
+        match self.port {
+            Port::Original => false,
+            Port::Oxlint => true,
+            Port::OxlintWithoutEslint { .. } => {
+                matches!(flavor, ConfigFlavor::Oxlint | ConfigFlavor::BuiltIn)
+            }
+        }
+    }
+
+    /// `meta.type`, `meta.fixable` and `meta.hasSuggestions` of the rule that this is with a config of this flavor.
+    /// [`ConfigFlavor::BuiltIn`] is the rule that `--rules`, `--explain` and the docs describe.
+    pub const fn declared(&self, flavor: ConfigFlavor) -> Declared {
+        match self.port {
+            Port::OxlintWithoutEslint {
+                package: Some(package),
+            } if matches!(flavor, ConfigFlavor::Eslint | ConfigFlavor::EslintRc) => package,
+            _ => Declared {
+                kind: self.kind,
+                fixable: self.fixable,
+                suggestions: self.suggestions,
+            },
+        }
     }
 
     pub const fn fixable(mut self, fixable: Fixable) -> Meta {

@@ -21,7 +21,8 @@ const nodePath = require("node:path");
 // `pluginsFrom`: the directory that plugins are looked for from. `content`: what the file says, if it is none that can be read.
 // `cwd`: the working directory of the run, which is that of the programs. `rulesdir`: what `--rulesdir` names. It comes with a
 // `content` that names nothing. `loadsTypescriptEslint`: the rules of that package are to run, and not those that are built in.
-const { pluginsFrom, content, cwd, rulesdir, loadsTypescriptEslint } = JSON.parse(argument);
+const { pluginsFrom, content, cwd, rulesdir, loadsTypescriptEslint, floors: givenFloors = {} } = JSON.parse(argument);
+floors = givenFloors;
 if (cwd !== undefined) process.chdir(cwd);
 // Any text can be a key.
 const map = () => ({ __proto__: null });
@@ -301,7 +302,9 @@ for (const [request, found] of Object.entries(out.plugins[pluginsFrom])) {
   try {
     if (Object.keys(found.loaded?.rules ?? {}).length === 0) continue;
     const described = stringify(describeForEslint8(shorthandName(request, "eslint-plugin"), found.loaded));
-    found.location = { module: found.file, export: [], described };
+    // Of a package that what is built in stands for from a version on.
+    const version = Object.hasOwn(floors, request) ? versionOf(found.file, request) : undefined;
+    found.location = { module: found.file, export: [], described, version };
   } catch (error) {
     Object.assign(found, why(textOf(error)));
   }

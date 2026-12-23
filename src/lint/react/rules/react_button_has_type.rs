@@ -1,4 +1,5 @@
-use crate::jsx::{Child, children, get_jsx_attribute_name, get_string_literal_prop_value, has_jsx_prop_ignore_case};
+use crate::jsx::{get_string_literal_prop_value, has_jsx_prop_ignore_case};
+use crate::jsx_ast_utils;
 use crate::react::{is_create_element_call, is_jsx};
 use crate::util_ast::name_of_key;
 use crate::util_is_create_element::is_create_element;
@@ -114,9 +115,11 @@ impl ButtonHasType {
         };
         let tool = cx.language().tool();
         // oxlint doesn't look into `{...{ type: .. }}`.
-        let Some(type_prop) =
-            (if tool == Tool::Oxlint { has_jsx_prop_ignore_case(jsx, "type") } else { get_prop(jsx) })
-        else {
+        let type_prop = match tool {
+            Tool::Oxlint => has_jsx_prop_ignore_case(jsx, "type"),
+            Tool::Eslint => jsx_ast_utils::get_prop(jsx, "type", true),
+        };
+        let Some(type_prop) = type_prop else {
             report_missing(e, identifier.span(), cx);
             return;
         };
@@ -128,7 +131,10 @@ impl ButtonHasType {
             Some(_) if tool == Tool::Oxlint => {
                 Some(Cow::Borrowed(get_string_literal_prop_value(type_prop).unwrap_or_default()))
             }
-            Some(value) => get_literal_prop_value(value, type_prop.is_jsx_attribute()),
+            // A property of a `{...{ type: .. }}`, which `getProp` puts in braces unless it's a `Literal`.
+            Some(_) if jsx_ast_utils::is_in_container(type_prop) => None,
+            // `String(getLiteralPropValue(typeProp))`
+            Some(_) => Some(jsx_ast_utils::get_literal_prop_value(type_prop).into_js_string()),
         };
         match (literal, type_prop.value()) {
             (Some(literal), _) => {
@@ -274,73 +280,4 @@ fn report_missing<'a>(node: Expr<'a>, oxlint_at: Span, cx: &mut Cx<'a, ButtonHas
     } else {
         cx.state.found.push(Found { node: node.span(), at: node.span(), message: MISSING_TYPE, value: None });
     }
-}
-
-/// jsx-ast-utils' `getProp(attributes, "type")`: returns the attribute, or the property of a spread object literal.
-fn get_prop(jsx: Jsx<'_>) -> Option<Prop<'_>> {
-    let is_prop_to_find = |name: Option<&[u8]>| name.is_some_and(|it| it.eq_ignore_ascii_case(b"type"));
-    jsx.attrs().iter().find_map(|attribute| match attribute.kind() {
-        PropKind::Spread => match attribute.value()?.kind() {
-            ExprKind::Object(properties) => {
-                properties.iter().find(|it| is_prop_to_find(it.key().and_then(name_of_key)))
-            }
-            _ => None,
-        },
-        _ => is_prop_to_find(get_jsx_attribute_name(attribute)).then_some(attribute),
-    })
-}
-
-/// jsx-ast-utils' `String(getLiteralPropValue(prop))`, for a `value` that isn't in braces. Returns `None` for a
-/// property value that isn't a `Literal`, which `getProp` wraps in braces.
-fn get_literal_prop_value(value: Expr<'_>, is_attribute: bool) -> Option<Cow<'_, [u8]>> {
-    match value.kind() {
-        ExprKind::Jsx(jsx) if is_attribute && jsx.is_fragment() => {
-            let mut extracted = Vec::new();
-            extract_value_from_jsx(jsx, value.file(), &mut extracted);
-            Some(Cow::Owned(extracted))
-        }
-        ExprKind::Jsx(_) if is_attribute => Some(Cow::Borrowed(&b"null"[..])),
-        _ if ast_utils::is_literal(value) => {
-            let value = ast_utils::get_static_string_value(value)?;
-            // `"TRUE"` becomes `true`.
-            let boolean = [&b"true"[..], b"false"].into_iter().find(|it| value.eq_ignore_ascii_case(it));
-            Some(boolean.map_or(value, Cow::Borrowed))
-        }
-        _ => None,
-    }
-}
-
-/// jsx-ast-utils' `extractValueFromJSXFragment` and `extractValueFromJSXElement`. Expressions in braces aren't
-/// evaluated.
-fn extract_value_from_jsx<'a>(jsx: Jsx<'a>, file: &'a File<'a>, extracted: &mut Vec<u8>) {
-    // `openingElement.name.name`
-    let tag: &[u8] = match jsx.tag().map(Expr::kind) {
-        None => b"",
-        Some(ExprKind::Ident(name)) => name.bytes(),
-        Some(ExprKind::String(name)) if strings::contains_char(name.bytes(), b':') => b"[object Object]",
-        Some(ExprKind::String(name)) => name.bytes(),
-        Some(ExprKind::Dot { .. }) => b"undefined",
-        Some(_) => b"this",
-    };
-    extracted.push(b'<');
-    extracted.extend_from_slice(tag);
-    if jsx.is_self_closing() {
-        extracted.extend_from_slice(b" />");
-        return;
-    }
-    extracted.push(b'>');
-    for child in children(file, jsx) {
-        match child {
-            Child::Text(raw) => extracted.extend_from_slice(raw),
-            Child::Element(jsx) | Child::Fragment(jsx) => extract_value_from_jsx(jsx, file, extracted),
-            Child::ExpressionContainer(e) => {
-                let value = ast_utils::get_static_string_value(e);
-                extracted.extend_from_slice(&value.unwrap_or_else(|| Cow::Borrowed(e.text())));
-            }
-            Child::Spread => {}
-        }
-    }
-    extracted.extend_from_slice(b"</");
-    extracted.extend_from_slice(tag);
-    extracted.push(b'>');
 }

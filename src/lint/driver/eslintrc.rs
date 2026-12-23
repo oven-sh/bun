@@ -102,6 +102,7 @@ impl Modules<'_> {
         let mut argument = vec![
             (&b"pluginsFrom"[..], plugins_from),
             (b"cwd", Json::String(self.environment.cwd.clone())),
+            (b"floors", self.registry.floors()),
         ];
         if self.command_line.0 == path {
             argument.push((b"content", self.command_line.1.clone()));

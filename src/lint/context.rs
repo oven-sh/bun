@@ -295,8 +295,9 @@ impl<'a> CxBase<'a> {
     fn report(&self, span: Span, node: Option<Packed>, message: &'static Message) -> Report<'a> {
         let (language, sink) = (self.file.language(), &self.file.sink);
         // The `bun:test` rules use oxlint's texts whatever the configuration.
-        let has_help =
-            language.is_oxlint() || self.meta.follows_oxlint || self.meta.plugin == Plugin::BunTest;
+        let has_help = language.is_oxlint()
+            || self.meta.is_oxlints_with(language.flavor)
+            || self.meta.plugin == Plugin::BunTest;
         let wants_help = has_help && sink.wants_help.get();
         let wants_text = !sink.drops_messages.get();
         let message = match language.tool() {

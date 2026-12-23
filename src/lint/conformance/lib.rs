@@ -177,10 +177,11 @@ const PLUGINS: [(&str, Plugin); 19] = [
 ];
 
 /// The bundle directories that are written to disk.
-const PROJECTS: [&[u8]; 6] = [
+const PROJECTS: [&[u8]; 7] = [
     b"import-project/",
     b"oxlint-import-project/",
     b"n-project/",
+    b"nextjs-project/",
     b"prettier-project/",
     b"typescript-eslint-project/",
     b"node_modules/",
@@ -195,6 +196,7 @@ fn project_of(plugin: Plugin, is_oxlint_suite: bool) -> &'static [u8] {
     match plugin {
         _ if is_oxlint_suite => b"oxlint-import-project",
         Plugin::Node => b"n-project",
+        Plugin::Nextjs => b"nextjs-project",
         Plugin::Prettier => b"prettier-project",
         _ => b"import-project",
     }
@@ -251,6 +253,12 @@ pub fn config_of(registry: &Registry, entry: &'static RuleEntry, case: &Json) ->
     // Only the first error is kept, and `null` in the recorded language options causes one. Clear it so that a
     // rejection of the rule's options shows up.
     config.error = None;
+    // A case recorded with an earlier version of `@next/eslint-plugin-next`.
+    if let Some((major, minor, patch, _)) =
+        string_of(case, b"packageVersion").and_then(bun_lint::rule::release_of)
+    {
+        config.language.next_plugin = (major, minor, patch);
+    }
     config.language_name = language.map(Into::into);
     config.dialect = dialect;
     config.configure(entry, Severity::Error, options.unwrap_or_default());
@@ -336,7 +344,9 @@ fn kind_of(entry: &RuleEntry, case: &Json, is_oxlint_suite: bool) -> Kind {
         None | Some(b"parser: custom")
             if entry.meta.needs_modules
                 || entry.meta.plugin == Plugin::Prettier
-                || (entry.meta.plugin == Plugin::Node && !entry.meta.follows_oxlint)
+                || (entry.meta.plugin == Plugin::Node && !entry.meta.is_only_oxlints())
+                // The package's rules read the path of the file in the working directory.
+                || (entry.meta.plugin == Plugin::Nextjs && !is_oxlint_suite)
                 // Some rules read the `package.json` files in the file's parent directories.
                 || (entry.meta.plugin == Plugin::Import && !is_oxlint_suite) =>
         {
@@ -426,10 +436,15 @@ fn run_case(
                 fixture.oxlint_plugin_directory().is_some(),
             );
             // A fixture that isn't in the bundle yet still has the file names as recorded.
-            let project = match fixture.json.get(b"root").and_then(Json::as_str) {
+            let mut project = match fixture.json.get(b"root").and_then(Json::as_str) {
                 Some(root) => root.to_vec(),
                 None => [flags.projects.ok_or(())?, b"/", directory].concat(),
             };
+            // The case is linted from a directory of its own in the project.
+            if let Some(cwd) = string_of(case, b"cwd") {
+                project.extend_from_slice(b"/");
+                project.extend_from_slice(cwd);
+            }
             let path = match filename.first() {
                 Some(b'<' | b'/') => filename.to_vec(),
                 _ => [&project[..], b"/", filename].concat(),

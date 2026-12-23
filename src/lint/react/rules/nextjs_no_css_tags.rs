@@ -6,9 +6,11 @@ use bun_lint::rule::Plugin;
 pub struct NoCssTags;
 
 const NO_CSS_TAGS: &Message = &Message::new("", "Do not include stylesheets manually.");
+const PACKAGE_NO_CSS_TAGS: &Message =
+    &Message::new("", "Do not include stylesheets manually. See: https://nextjs.org/docs/messages/no-css-tags");
 
 impl Rule for NoCssTags {
-    const META: Meta = Meta::oxlint(Plugin::Nextjs, "no-css-tags", Kind::Problem);
+    const META: Meta = Meta::plugin(Plugin::Nextjs, "no-css-tags", Kind::Problem).oxlint_without_eslint();
     const ON: On = On::new().exprs(&[ExprTag::Jsx]);
     type State<'a> = ();
 
@@ -30,6 +32,12 @@ impl Rule for NoCssTags {
         let Some(name) = jsx.tag().filter(|it| it.is_ident("link")) else {
             return;
         };
+        if cx.language().follows_package() {
+            if is_manual_stylesheet(jsx) {
+                cx.report(jsx.opening_span(), PACKAGE_NO_CSS_TAGS);
+            }
+            return;
+        }
         // If an attribute is repeated, the last one counts.
         let value_of = |name: &[u8]| {
             let attribute = jsx.attrs().iter().rfind(|it| get_jsx_attribute_name(*it) == Some(name));
@@ -41,4 +49,24 @@ impl Rule for NoCssTags {
             cx.report(name, NO_CSS_TAGS);
         }
     }
+}
+
+/// True if the package reports the `<link>`.
+fn is_manual_stylesheet(jsx: Jsx<'_>) -> bool {
+    // `attributes.find((attr) => attr.name.name === name && test(attr.value))`, where `test` is false for anything
+    // but a `Literal`.
+    let find = |name: &[u8], test: fn(&[u8]) -> bool| {
+        for attribute in jsx.attrs().iter().filter(|it| get_jsx_attribute_name(*it) == Some(name)) {
+            // Upstream throws for an attribute without a value.
+            let Some(value) = attribute.value() else {
+                return false;
+            };
+            let is_literal = value.jsx_container_span().is_none();
+            if matches!(value.kind(), ExprKind::String(text) if is_literal && test(text.bytes())) {
+                return true;
+            }
+        }
+        false
+    };
+    find(b"rel", |rel| rel == b"stylesheet") && find(b"href", |href| !href.starts_with(b"http"))
 }

@@ -9,10 +9,14 @@
 //!   the line. Comments right outside the braces move with the first or last name, because that's where the formatter puts
 //!   them anyway.
 //! - An import with its own comment (above it or after it on the same line) is never merged away. Other imports can merge
-//!   into it.
+//!   into it. The comments that stay at the top of the file ([`end_of_header`]) are the first import's own only if
+//!   sorting leaves that import below them.
 //! - Nothing merges across a side-effect import, a `prettier-ignore`d import, or any other statement.
 
+use super::Sorted;
 use super::compare::natord;
+use super::header::end_of_header;
+use super::oxfmt::{Options, stays_first};
 use bun_core::strings;
 use bun_lint::ast::{File, Import, ImportPhase, ImportSpec, Stmt, StmtKind};
 use bun_lint::span::Span;
@@ -67,6 +71,11 @@ impl Pieces {
 struct Tidy<'a> {
     file: &'a File<'a>,
     text: &'a [u8],
+    /// The file's first import, and where the comments that stay at the top of the file end.
+    first_import: Option<(Stmt<'a>, u32)>,
+    /// Sorting moves the first import away from those comments, so it's an import without a comment.
+    leaves_header: bool,
+    is_first_import_removed: bool,
     /// Replacements to apply to the source text.
     changes: Vec<(Span, Vec<u8>)>,
 }
@@ -265,9 +274,11 @@ impl<'a> Tidy<'a> {
             None => self.has_comments(span),
         };
         // A comment directly above, with no blank line in between.
+        let header_end = self.first_import.map_or(0, |it| it.1);
         let leads = self.file.comments_in(before).last().is_some_and(|it| {
             let gap = self.slice(it.span().between(span));
-            strings::count_char(gap, b'\n').max(strings::count_char(gap, b'\r')) < 2
+            (it.span().end > header_end || !self.leaves_header)
+                && strings::count_char(gap, b'\n').max(strings::count_char(gap, b'\r')) < 2
         });
         let can_grow = import.namespace().is_none()
             && import.phase() == ImportPhase::Evaluation
@@ -365,6 +376,7 @@ impl<'a> Tidy<'a> {
 
     /// Deletes `statement`, and the whole line if nothing else is on it.
     fn remove(&mut self, statement: Stmt<'a>) {
+        self.is_first_import_removed |= self.first_import.is_some_and(|it| it.0 == statement);
         let mut span = statement.span();
         let (before, after) = (
             self.slice(Span::before(0, span)),
@@ -512,18 +524,45 @@ impl<'a> Tidy<'a> {
     }
 }
 
-/// Returns the text of `file` with sorted names and merged imports, or `None` if nothing changes.
-pub(super) fn preprocess<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
+/// Returns the text of `file` with sorted names and merged imports, or `None` if nothing changes. If the first import
+/// is gone from that text, another one has its place, with comments of its own above it, so what's returned says where
+/// the header ends.
+pub(super) fn preprocess<'a>(file: &'a File<'a>, options: &Options) -> Option<Sorted> {
     let text = file.text();
     let mut tidy = Tidy {
         file,
         text,
+        first_import: None,
+        leaves_header: false,
+        is_first_import_removed: false,
         changes: Vec::new(),
     };
     if !tidy.may_be_untidy() {
         return None;
     }
     let body = file.body();
+    let is_import = |it: Stmt<'a>| matches!(it.kind(), StmtKind::Import(_));
+    if let Some(first) = body.iter().position(is_import)
+        && let Some(statement) = body.get(first)
+    {
+        let header_end = end_of_header(file);
+        let is_ignored = |index: usize| {
+            let before = index.checked_sub(1).and_then(|index| body.get(index));
+            let (Some(statement), next) = (body.get(index), body.get(index + 1)) else {
+                return false;
+            };
+            let span = statement.span();
+            let previous_end = before.map_or(0, |it| tidy.rest_of_line(it.span(), span.start).end);
+            let next_start = next.map_or(text.len() as u32, |it| it.span().start);
+            tidy.has_ignore_comment([
+                Span::before(previous_end, span),
+                tidy.rest_of_line(span, next_start),
+            ])
+        };
+        let leaves_header = header_end > 0 && !stays_first(file, first, options, is_ignored);
+        tidy.first_import = Some((statement, header_end));
+        tidy.leaves_header = leaves_header;
+    }
     let mut entries = Vec::new();
     let mut previous_end = 0;
     for (index, statement) in body.iter().enumerate() {
@@ -547,6 +586,9 @@ pub(super) fn preprocess<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
         }
     }
     tidy.tidy(&entries);
+    let header_end = (tidy.first_import)
+        .filter(|_| tidy.is_first_import_removed)
+        .map(|it| it.1);
     let mut changes = tidy.changes;
     if changes.is_empty() {
         return None;
@@ -560,7 +602,10 @@ pub(super) fn preprocess<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
         from = span.end as usize;
     }
     out.extend_from_slice(text.get(from..)?);
-    Some(out)
+    Some(Sorted {
+        text: out,
+        header_end,
+    })
 }
 
 /// Every binding `file` imports, plus all of its comments.

@@ -34,6 +34,7 @@ async function format(files: Record<string, string>, args: string[] = []) {
 }
 
 const bunfig = { "bunfig.toml": "[fmt]\nsortImports = true\n" };
+const oxfmtrc = { ".oxfmtrc.json": `{ "sortImports": true }` };
 
 // oxfmt 0.72.0 moves each of these down with `z`. TypeScript, Flow and Bun only read a pragma that comes before all
 // code, and a linter applies `eslint-disable` from its position onward.
@@ -77,8 +78,11 @@ const fileComments = [
 const unsorted = `import z from "z";\nimport a from "a";\n`;
 const sorted = `import a from "a";\nimport z from "z";\n`;
 
-const cases: [name: string, input: string, output: string][] = [
-  ...fileComments.map((comment): [string, string, string] => [
+type Case = [name: string, input: string, output: string];
+
+// Comments that are about the file by what they say. These stay above the imports with every sorter.
+const aboutTheFile: Case[] = [
+  ...fileComments.map((comment): Case => [
     `keeps ${comment} above the imports`,
     `${comment}\n${unsorted}`,
     `${comment}\n${sorted}`,
@@ -113,6 +117,13 @@ const cases: [name: string, input: string, output: string][] = [
     `// Copyright (c) Someone.\n// @deno-types="./z.d.ts"\n${unsorted}`,
     `// Copyright (c) Someone.\nimport a from "a";\n// @deno-types="./z.d.ts"\nimport z from "z";\n`,
   ],
+  ["changes nothing if the first import stays first", `// @ts-nocheck\n${sorted}`, `// @ts-nocheck\n${sorted}`],
+];
+
+// With `sortImports` from an `.oxfmtrc.json`, any other comment directly above the first import moves with it, as in
+// oxfmt 0.72.0.
+const oxfmtCases: Case[] = [
+  ...aboutTheFile,
   [
     "moves a comment that's an empty line below a license with the first import",
     `// Copyright (c) Someone.\n\n// first\n${unsorted}`,
@@ -128,7 +139,6 @@ const cases: [name: string, input: string, output: string][] = [
     `// (a) one\n// (b) two\n// (c) three\n${unsorted}`,
     `import a from "a";\n// (a) one\n// (b) two\n// (c) three\nimport z from "z";\n`,
   ],
-  ["changes nothing if the first import stays first", `// @ts-nocheck\n${sorted}`, `// @ts-nocheck\n${sorted}`],
   [
     "moves a comment about the first import with it",
     `// about z\n${unsorted}`,
@@ -138,6 +148,221 @@ const cases: [name: string, input: string, output: string][] = [
     "moves a comment about the first import with it, below a comment about the file",
     `// @ts-nocheck\n// about z\n${unsorted}`,
     `// @ts-nocheck\nimport a from "a";\n// about z\nimport z from "z";\n`,
+  ],
+  [
+    "doesn't mistake a package name for a pragma",
+    `// the types are in @bun/types\n${unsorted}`,
+    `import a from "a";\n// the types are in @bun/types\nimport z from "z";\n`,
+  ],
+  [
+    "doesn't mistake @jest/globals for a pragma",
+    `// the mocks are in @jest/globals\n${unsorted}`,
+    `import a from "a";\n// the mocks are in @jest/globals\nimport z from "z";\n`,
+  ],
+];
+
+// A directive for the next line that `bun lint --fix` doesn't list. The built-in sorter goes by how tools name them.
+const nextLineDirectives = [
+  '// @ts-types="./z.d.ts"',
+  "// flowlint-next-line untyped-import:off",
+  "// nosemgrep",
+  "// cSpell:disable-next-line",
+  "// spell-checker: disable-next-line",
+  "// Stryker disable next-line all",
+  "// type-coverage:ignore-next-line",
+  "// trunk-ignore(eslint)",
+  "// deno-coverage-ignore",
+  "// skipcq: JS-0002",
+  "// deepcode ignore SomeRule: a reason",
+  "/* why\n   @ts-expect-error */",
+];
+
+// With `sortImports` from bunfig.toml, what's above the first import is the file's header, whatever it says. Only a
+// directive for the next line goes where the import goes.
+const cases: Case[] = [
+  ...aboutTheFile,
+  ...nextLineDirectives.flatMap((directive): Case[] => [
+    [
+      `moves ${directive} with the first import`,
+      `${directive}\n${unsorted}`,
+      `import a from "a";\n${directive}\nimport z from "z";\n`,
+    ],
+    [
+      `moves ${directive} with the first import, below a header`,
+      `// The header.\n${directive}\n${unsorted}`,
+      `// The header.\nimport a from "a";\n${directive}\nimport z from "z";\n`,
+    ],
+  ]),
+  [
+    "moves a directive that a scanner reads below a license with the first import",
+    `// Copyright (c) Someone.\n// nosemgrep\n${unsorted}`,
+    `// Copyright (c) Someone.\nimport a from "a";\n// nosemgrep\nimport z from "z";\n`,
+  ],
+  [
+    "keeps JetBrains's directive for the file above the imports",
+    `// noinspection JSUnusedGlobalSymbols\n${unsorted}`,
+    `// noinspection JSUnusedGlobalSymbols\n${sorted}`,
+  ],
+  [
+    "keeps Snyk's directive for the file above the imports",
+    `// file deepcode ignore SomeRule: a reason\n${unsorted}`,
+    `// file deepcode ignore SomeRule: a reason\n${sorted}`,
+  ],
+  [
+    "keeps Datadog's directive above the imports on the first line, where it's for the file",
+    `// no-dd-sa\n${unsorted}`,
+    `// no-dd-sa\n${sorted}`,
+  ],
+  [
+    "moves Datadog's directive with the first import below the first line",
+    `// The header.\n// no-dd-sa:javascript-code-style/no-default-export\n${unsorted}`,
+    `// The header.\nimport a from "a";\n// no-dd-sa:javascript-code-style/no-default-export\nimport z from "z";\n`,
+  ],
+  [
+    "doesn't split a header at a line that only reads like a directive",
+    `// Helpers for the stream.\n// Values ignored next to the cursor are dropped.\n// Case-ignore matching of keys.\n// The end.\n${unsorted}`,
+    `// Helpers for the stream.\n// Values ignored next to the cursor are dropped.\n// Case-ignore matching of keys.\n// The end.\n${sorted}`,
+  ],
+  [
+    "keeps a directive for the file above the imports, whatever its name ends in",
+    `// deno-coverage-ignore-file\n${unsorted}`,
+    `// deno-coverage-ignore-file\n${sorted}`,
+  ],
+  [
+    "keeps a comment that's an empty line below a license above the imports",
+    `// Copyright (c) Someone.\n\n// first\n${unsorted}`,
+    `// Copyright (c) Someone.\n\n// first\n${sorted}`,
+  ],
+  [
+    "keeps a block comment below a license above the imports",
+    `// Copyright (c) Someone.\n/* first */\n${unsorted}`,
+    `// Copyright (c) Someone.\n/* first */\n${sorted}`,
+  ],
+  [
+    "keeps a list above the first import at the top",
+    `// (a) one\n// (b) two\n// (c) three\n${unsorted}`,
+    `// (a) one\n// (b) two\n// (c) three\n${sorted}`,
+  ],
+  ["keeps a comment above the first import at the top", `// about z\n${unsorted}`, `// about z\n${sorted}`],
+  [
+    "keeps a comment above the first import at the top, below a comment about the file",
+    `// @ts-nocheck\n// about z\n${unsorted}`,
+    `// @ts-nocheck\n// about z\n${sorted}`,
+  ],
+  [
+    "keeps a header of two lines at the top",
+    `// Helpers for reading the input stream.\n// Keeps the decoder state between calls.\nimport { b } from "./b";\nimport { a } from "./a";\n\nexport const x = a + b;\n`,
+    `// Helpers for reading the input stream.\n// Keeps the decoder state between calls.\nimport { a } from "./a";\nimport { b } from "./b";\n\nexport const x = a + b;\n`,
+  ],
+  [
+    "keeps a header at the top after a shebang",
+    `#!/usr/bin/env bun\n// The header.\n${unsorted}`,
+    `#!/usr/bin/env bun\n// The header.\n${sorted}`,
+  ],
+  [
+    "keeps a header at the top after a directive",
+    `"use client";\n// The header.\n${unsorted}`,
+    `"use client";\n// The header.\n${sorted}`,
+  ],
+  [
+    "keeps a header that's a doc comment at the top",
+    `/**\n * The header.\n */\n${unsorted}`,
+    `/**\n * The header.\n */\n${sorted}`,
+  ],
+  [
+    "keeps a header at the top when the first import is a side-effect import",
+    `// The header.\nimport "./setup";\n${unsorted}`,
+    `// The header.\nimport "./setup";\n${sorted}`,
+  ],
+  [
+    "keeps a header at the top and moves the directive below it",
+    `// The header.\n// @ts-ignore\n${unsorted}`,
+    `// The header.\nimport a from "a";\n// @ts-ignore\nimport z from "z";\n`,
+  ],
+  [
+    "keeps a comment about the file at the top even below a directive",
+    `// @ts-ignore\n// @ts-nocheck\n${unsorted}`,
+    `// @ts-ignore\n// @ts-nocheck\n${sorted}`,
+  ],
+  [
+    "moves a comment below a directive with the first import",
+    `// @ts-ignore\n// the types are in @bun/types\n${unsorted}`,
+    `import a from "a";\n// @ts-ignore\n// the types are in @bun/types\nimport z from "z";\n`,
+  ],
+  [
+    "keeps a header at the top below a directive with a comment for the next line on its line",
+    `"use client"; // @ts-ignore\n// The header.\n${unsorted}`,
+    `"use client"; // @ts-ignore\n// The header.\n${sorted}`,
+  ],
+  [
+    "keeps a comment about the file at the top if it's on the first import's line",
+    `"use client"; /* eslint-disable */ import z from "z";\nimport a from "a";\n`,
+    `"use client";\n/* eslint-disable */ import a from "a";\nimport z from "z";\n`,
+  ],
+  [
+    "moves a comment on the first import's line with it",
+    `/* about z */ import z from "z";\nimport a from "a";\n`,
+    `import a from "a";\n/* about z */ import z from "z";\n`,
+  ],
+  [
+    "moves a comment above the first import with it if code comes first",
+    `const x = 1;\n// about z\n${unsorted}`,
+    `const x = 1;\nimport a from "a";\n// about z\nimport z from "z";\n`,
+  ],
+  [
+    "doesn't take a license on a line of code for the start of a license above the first import",
+    `const x = 1; // Copyright (c) Someone.\n// about z\n${unsorted}`,
+    `const x = 1; // Copyright (c) Someone.\nimport a from "a";\n// about z\nimport z from "z";\n`,
+  ],
+  [
+    "merges the first import into a later one below a comment about the file, if code comes first",
+    `const x = 1;\n// @ts-nocheck\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `const x = 1;\n// @ts-nocheck\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "leaves a header above a first import that's ignored",
+    `// The header.\n// prettier-ignore\nimport z   from "z";\nimport a from "a";\n`,
+    `// The header.\n// prettier-ignore\nimport z   from "z";\nimport a from "a";\n`,
+  ],
+  [
+    "merges the first import into a later one and keeps the header at the top",
+    `// The header.\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "merges the first import into a later one below a comment about the file",
+    `// @ts-nocheck\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// @ts-nocheck\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "merges the first import into a later one in a file with CRLF line endings",
+    `// The header.\r\nimport { b1 } from "./b";\r\n// about b2\r\nimport { b2 } from "./b";\r\nimport { a } from "./a";\r\n`,
+    `// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file at the top when the first import is merged into the import below it",
+    `import { b1 } from "./b";\n/* eslint-disable */\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `/* eslint-disable */\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file below the header at the top when the first import is merged into the import below it",
+    `// The header.\nimport { b1 } from "./b";\n// about b2\n// oxlint-disable\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// The header.\n// about b2\n// oxlint-disable\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "doesn't take a later import's comment for a line of the license when the first import is merged into it",
+    `// Copyright 2024 Someone\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// Copyright 2024 Someone\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file below a license at the top when the first import is merged into the import below it",
+    `// Copyright 2024 Someone\nimport { b1 } from "./b";\n// about b2\n// oxlint-disable\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// Copyright 2024 Someone\n// about b2\n// oxlint-disable\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "doesn't take a later import's comment for the header when the first import is merged into it",
+    `import { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `import { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
   ],
   [
     "moves @ts-expect-error with the first import",
@@ -153,16 +378,6 @@ const cases: [name: string, input: string, output: string][] = [
     "moves eslint-disable-next-line with the first import",
     `// eslint-disable-next-line no-restricted-imports\n${unsorted}`,
     `import a from "a";\n// eslint-disable-next-line no-restricted-imports\nimport z from "z";\n`,
-  ],
-  [
-    "doesn't mistake a package name for a pragma",
-    `// the types are in @bun/types\n${unsorted}`,
-    `import a from "a";\n// the types are in @bun/types\nimport z from "z";\n`,
-  ],
-  [
-    "doesn't mistake @jest/globals for a pragma",
-    `// the mocks are in @jest/globals\n${unsorted}`,
-    `import a from "a";\n// the mocks are in @jest/globals\nimport z from "z";\n`,
   ],
   [
     "moves deno-lint-ignore with the first import",
@@ -403,6 +618,38 @@ import { a } from "x";
 import { b } from "x";
 // about a
 import { a } from "x";
+`,
+  ],
+  [
+    "doesn't merge two imports that both have a comment above them when they become the first imports",
+    `import { z } from "z";
+// about b
+import { b } from "x";
+// about a
+import { a } from "x";
+`,
+    `// about b
+import { b } from "x";
+// about a
+import { a } from "x";
+import { z } from "z";
+`,
+  ],
+  [
+    "doesn't merge two imports that both have a comment above them when they move up below a header",
+    `// The header.
+import z from "z";
+// about a
+import { a } from "x";
+// about b
+import { b } from "x";
+`,
+    `// The header.
+// about a
+import { a } from "x";
+// about b
+import { b } from "x";
+import z from "z";
 `,
   ],
   [
@@ -848,10 +1095,13 @@ import {
   ],
 ];
 
-describe("sortImports", () => {
+describe.each([
+  ["sortImports", bunfig, cases],
+  ["sortImports in .oxfmtrc.json", oxfmtrc, oxfmtCases],
+] as const)("%s", (_, config, cases) => {
   // All cases share one run.
   const name = (index: number) => `${index}.ts`;
-  const done = format({ ...bunfig, ...Object.fromEntries(cases.map((it, index) => [name(index), it[1]])) });
+  const done = format({ ...config, ...Object.fromEntries(cases.map((it, index) => [name(index), it[1]])) });
 
   test("formats every case without errors", async () => {
     const { stderr, exitCode, second } = await done;
@@ -888,7 +1138,7 @@ describe.concurrent("sortImports sources", () => {
   });
 
   test("sortImports in .oxfmtrc.json keeps oxfmt's behavior unless --sort-imports is passed", async () => {
-    const files = { ".oxfmtrc.json": `{ "sortImports": true }`, "a.ts": input };
+    const files = { ...oxfmtrc, "a.ts": input };
     const [oxfmt, flag] = await Promise.all([format(files), format(files, ["--sort-imports"])]);
     expect(oxfmt.files["a.ts"]).toBe(asOxfmt);
     expect(flag.files["a.ts"]).toBe(tidy);
@@ -906,6 +1156,91 @@ describe.concurrent("sortImports sources", () => {
       expect(result.files["a.ts"]).toBe(`// @ts-nocheck\n${sorted}`);
       expect(result.second.files).toEqual(result.files);
     }
+  });
+
+  test("a header stays above the imports, however bunfig.toml or the flag turns sorting on", async () => {
+    const header = "// Helpers for reading the input stream.\n// Keeps the decoder state between calls.\n";
+    const files = { "a.ts": header + unsorted };
+    const [key, table, flag, both, oxfmt] = await Promise.all([
+      format({ ...bunfig, ...files }),
+      format({ "bunfig.toml": "[fmt.sortImports]\nnewlinesBetween = false\n", ...files }),
+      format(files, ["--sort-imports"]),
+      format({ ...oxfmtrc, ...files }, ["--sort-imports"]),
+      format({ ...oxfmtrc, ...files }),
+    ]);
+    for (const result of [key, table, flag, both]) {
+      expect(result.files["a.ts"]).toBe(header + sorted);
+      expect(result.second.files).toEqual(result.files);
+    }
+    // oxfmt moves it, and so does its config.
+    expect(oxfmt.files["a.ts"]).toBe(`import a from "a";\n${header}import z from "z";\n`);
+    expect(oxfmt.second.files).toEqual(oxfmt.files);
+  });
+
+  test("the header stays the first import's comment if no import can move above that import", async () => {
+    // The second import has a comment of its own, so the first one is merged into it only if it has none.
+    const code = (between: string) =>
+      `// The header.\nimport { b1 } from "./b";\n${between}// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`;
+    const [moves, stays] = await Promise.all([
+      format({ "bunfig.toml": "[fmt.sortImports]\nnewlinesBetween = false\n", "a.ts": code("") }),
+      format({
+        "bunfig.toml": "[fmt.sortImports]\nnewlinesBetween = false\npartitionByNewline = true\n",
+        "a.ts": code("\n"),
+      }),
+    ]);
+    expect(moves.files["a.ts"]).toBe(
+      `// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+    );
+    expect(stays.files["a.ts"]).toBe(
+      `// The header.\nimport { b1 } from "./b";\n\nimport { a } from "./a";\n// about b2\nimport { b2 } from "./b";\n`,
+    );
+    for (const result of [moves, stays]) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(result.second.files).toEqual(result.files);
+    }
+  });
+
+  test("a range of a file has no header", async () => {
+    // The first import is merged into the second, so the header's end goes from one pass of the sorter to the other.
+    // It's not the end of a header in the range, which is formatted as a text of its own.
+    const header = "// The header of this file. It is longer than the code before the imports in the range.\n";
+    const above = `${header}import { q1 } from "q";\n// about q2\nimport { q2 } from "q";\nimport { p } from "p";\n\n`;
+    const range = `const y = "12345";\nconst x = 1;\n\n// @ts-ignore\n${unsorted}`;
+    using dir = tempDir("bun-format-sort-imports-range", { "a.ts": above + range });
+    const start = String(above.length);
+    const { stderr, exitCode } = await run(String(dir), ["--sort-imports", "--range-start", start, "a.ts"]);
+    expect(stderr).toBe("");
+    expect(readFileSync(join(String(dir), "a.ts"), "utf8")).toBe(
+      `${header}// about q2\nimport { q1, q2, } from "q";\nimport { p } from "p";\n\n` +
+        `const y = "12345";\nconst x = 1;\n\nimport a from "a";\n// @ts-ignore\nimport z from "z";\n`,
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test("a range from the top of a file has the file's header", async () => {
+    // The first import is merged into the second, whose comment is not the header's.
+    const imports = `import { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`;
+    const above = `"use client";\n// The header.\n${imports}`;
+    const below = `\nconst first = 1;\nconst second = 2;\nconst third = 3;\nconst fourth = 4;\n`;
+    using dir = tempDir("bun-format-sort-imports-range", { "a.ts": above + below });
+    const end = String(above.length);
+    const { stderr, exitCode } = await run(String(dir), ["--sort-imports", "--range-end", end, "a.ts"]);
+    expect(stderr).toBe("");
+    expect(readFileSync(join(String(dir), "a.ts"), "utf8")).toStartWith(
+      `"use client";\n// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n\nconst first = 1;\n`,
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test("a header stays at the top of a Vue script and of a code block in Markdown", async () => {
+    const code = `// The header.\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`;
+    const tidy = `// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`;
+    const vue = (code: string) => `<script setup lang="ts">\n${code}</script>\n`;
+    const markdown = (code: string) => "# Title\n\n```ts\n" + code + "```\n";
+    const result = await format({ ...bunfig, "a.vue": vue(code), "a.md": markdown(code) });
+    expect(result.stderr).toBe("");
+    expect(result.files).toMatchObject({ "a.vue": vue(tidy), "a.md": markdown(tidy) });
+    expect(result.second.files).toEqual(result.files);
   });
 
   test("an import keeps its phase, whichever sorter moves it", async () => {

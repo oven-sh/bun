@@ -60,16 +60,6 @@ fn in_backticks(ty: Type) -> Vec<u8> {
     [&b"`"[..], &ty.to_text()[..], b"`"].concat()
 }
 
-/// The range of an `ArrayPattern`'s element, or of the `value` of an `ObjectPattern`'s `Property`, including the
-/// default value.
-fn span_of_value(element: &TargetElement) -> Span {
-    match element.node {
-        Node::PatProp(it) => Span::new(it.value().span().start, it.span().end),
-        Node::Prop(it) => it.value().map_or_else(|| it.span(), |value| value.span()),
-        node => node.span(),
-    }
-}
-
 /// `String(key.value)` for a bracketed key that's a literal but neither a string nor a number.
 fn name_of_keyword(key: Expr) -> Option<&'static [u8]> {
     match key.kind() {
@@ -105,9 +95,10 @@ enum Sender<'a> {
 
 /// An array pattern's element or the value of an object pattern's property.
 struct Destructured<'a> {
-    /// [`span_of_value`]
-    span: Span,
+    /// [`TargetElement::node`]
+    node: Node<'a>,
     has_default: bool,
+    is_shorthand: bool,
     target: Target<'a>,
     sender: Sender<'a>,
     message: &'static Message,
@@ -120,37 +111,67 @@ impl<'a> Destructured<'a> {
         sender: Sender<'a>,
         message: &'static Message,
     ) -> Self {
-        // tsgolint looks at a binding element's name, whatever its default is.
-        let uses_name_only = matches!(target, Target::Pat(pat) if pat.file().language().is_oxlint());
         Destructured {
-            span: if uses_name_only { target.span() } else { span_of_value(element) },
-            has_default: element.default.is_some() && !uses_name_only,
+            node: element.node,
+            has_default: element.default.is_some(),
+            is_shorthand: element.is_shorthand,
             target,
             sender,
             message,
         }
     }
-}
 
-/// tsgolint's `assignmentRelationRange`: the `=` or `:` before the assigned value, inside `whole`.
-fn relation_span(sender_node: Expr, whole: Span) -> Span {
-    let file = sender_node.file();
-    let sender = sender_node
-        .jsx_container_span()
-        .unwrap_or_else(|| sender_node.outer_span());
-    let end = file.end_of_token_before(sender.start);
-    match file.text().get(end.wrapping_sub(1) as usize) {
-        Some(b'=' | b':') if end > whole.start => Span::new(end - 1, end),
-        _ => whole,
+    /// tsgolint looks at the name of a binding element or of a shorthand property, whatever its default is.
+    fn uses_name_only(&self, cx: &Context<'a>) -> bool {
+        (self.is_shorthand || matches!(self.target, Target::Pat(_))) && cx.language().is_oxlint()
+    }
+
+    /// The range of an `ArrayPattern`'s element, or of the `value` of an `ObjectPattern`'s `Property`, including the
+    /// default value. In an assignment, tsgolint's node for it also has the parentheses around it.
+    fn span(&self, cx: &Context<'a>) -> Span {
+        if self.uses_name_only(cx) {
+            return self.target.span();
+        }
+        let span_of = |e: Expr| if cx.language().is_oxlint() { e.outer_span() } else { e.span() };
+        match self.node {
+            Node::PatProp(it) => Span::new(it.value().span().start, it.span().end),
+            Node::Prop(it) => it.value().map_or_else(|| it.span(), span_of),
+            // tsgolint's range for a hole starts at the `,` after it and ends before the whitespace in front of that
+            // `,`.
+            Node::Expr(it) if it.is_missing() => Span::empty(it.span().start),
+            Node::Expr(it) => span_of(it),
+            node => node.span(),
+        }
     }
 }
 
-/// Where a report is shown, and where disable comments apply to it. For oxlint these differ.
-#[derive(Copy, Clone)]
-struct ReportSpans {
-    primary: Span,
-    for_comments: Span,
+/// `receives` is the type's text.
+#[cold]
+fn destructure_help(sender_type: Type, receives: &dyn std::fmt::Display) -> String {
+    let sender = diagnostic_type_text(sender_type);
+    format!(
+        "The destructured value has type `{sender}`, and this binding receives `{receives}`. Use a safely typed source or narrow the value before destructuring it."
+    )
 }
+
+#[cold]
+fn spread_help(rest_type: Type) -> String {
+    let value = diagnostic_type_text(rest_type);
+    format!("The spread value has type `{value}`. Use a safely typed array or narrow the value before spreading it.")
+}
+
+/// `is_inferred` is upstream's `comparisonType === ComparisonType.None`.
+#[cold]
+fn assignment_help(sender_type: Type, receiver_type: Type, is_inferred: bool, advice: &str) -> String {
+    let (sender, receiver) = (diagnostic_type_text(sender_type), diagnostic_type_text(receiver_type));
+    match is_inferred {
+        true => format!("Assigned value has type `{sender}`, so the target is also inferred as `{receiver}`. {advice}"),
+        false => format!("Assigned value has type `{sender}`; the target has type `{receiver}`. {advice}"),
+    }
+}
+
+const USE_A_SAFE_VALUE: &str = "Use a safely typed value or `unknown`, and narrow it before use.";
+pub(crate) const TYPE_THIS: &str = "Enable `noImplicitThis` or add an explicit `this` parameter to the function.";
 
 fn check_destructure<'a>(
     cx: &Context<'a>,
@@ -159,25 +180,10 @@ fn check_destructure<'a>(
     sender_type: Type<'a>,
     sender_node: Expr<'a>,
 ) {
-    // oxlint points at the assigned value.
-    let report_spans = |span: Span| ReportSpans {
-        primary: if cx.language().is_oxlint() {
-            sender_node.outer_span()
-        } else {
-            span
-        },
-        for_comments: span,
-    };
     // Iterative, because a pattern can be nested as deeply as the parser allows. The next part to process is at the
     // end.
     let mut parts = Vec::new();
-    check_pattern(
-        cx,
-        receiver_node,
-        report_spans(receiver_span),
-        sender_type,
-        &mut parts,
-    );
+    check_pattern(cx, receiver_node, receiver_span, sender_type, &mut parts);
     while let Some(part) = parts.pop() {
         let sender_type = match part.sender {
             Sender::Type(ty) => ty,
@@ -185,23 +191,11 @@ fn check_destructure<'a>(
         };
         // The any type comes first, to handle `[[[x]]] = [any]` and `{ x: { y: z } } = { x: any }`.
         if is_type_any_type(sender_type) {
-            cx.report(report_spans(part.span).primary, part.message)
-                .comments_apply_at(part.span)
+            cx.report(part.span(cx), part.message)
                 .data("sender", describe_sender(sender_type, cx))
-                .labels_with(|labels| {
-                    let ty = diagnostic_type_text(sender_type);
-                    labels.first(format!("Destructured source provides type `{ty}`."));
-                    labels.push(part.span, format!("This binding receives type `{ty}`."));
-                    labels.push(part.span, "");
-                });
-        } else if !part.has_default {
-            check_pattern(
-                cx,
-                part.target,
-                report_spans(part.target.span()),
-                sender_type,
-                &mut parts,
-            );
+                .oxlint_help_with(|| destructure_help(sender_type, &diagnostic_type_text(sender_type)));
+        } else if !part.has_default || part.uses_name_only(cx) {
+            check_pattern(cx, part.target, part.target.span(), sender_type, &mut parts);
         }
     }
 }
@@ -210,7 +204,7 @@ fn check_destructure<'a>(
 fn check_pattern<'a>(
     cx: &Context<'a>,
     receiver_node: Target<'a>,
-    receiver_span: ReportSpans,
+    receiver_span: Span,
     sender_type: Type<'a>,
     parts: &mut Vec<Destructured<'a>>,
 ) {
@@ -230,21 +224,17 @@ fn check_pattern<'a>(
 fn check_array_destructure<'a>(
     cx: &Context<'a>,
     receiver_node: Target<'a>,
-    receiver_span: ReportSpans,
+    receiver_span: Span,
     sender_type: Type<'a>,
     parts: &mut Vec<Destructured<'a>>,
 ) {
     // `const [x] = [] as any[];`
     if is_type_any_array_type(sender_type) {
-        cx.report(receiver_span.primary, UNSAFE_ARRAY_PATTERN)
-            .comments_apply_at(receiver_span.for_comments)
+        // tsgolint's node for the whole pattern doesn't have the type annotation.
+        let receiver_span = if cx.language().is_oxlint() { receiver_node.span() } else { receiver_span };
+        cx.report(receiver_span, UNSAFE_ARRAY_PATTERN)
             .data("sender", describe_sender(sender_type, cx))
-            .labels_with(|labels| {
-                let ty = diagnostic_type_text(sender_type);
-                labels.first(format!("Destructured source provides type `{ty}`."));
-                labels.push(receiver_span.for_comments, "This binding receives type `any`.");
-                labels.push(receiver_span.for_comments, "");
-            });
+            .oxlint_help_with(|| destructure_help(sender_type, &"any"));
         return;
     }
     if !sender_type.is_tuple_type() {
@@ -263,15 +253,9 @@ fn check_array_destructure<'a>(
                     parts.push(Destructured::new(receiver_element, target, sender, message));
                 }
                 // tsgolint checks the `OmittedExpression` that represents a hole in an array literal.
-                (None, Node::Expr(hole)) if cx.language().is_oxlint() => parts.push(Destructured {
-                    // tsgolint's range for it starts at the `,` after it and ends before the whitespace in front of
-                    // that `,`.
-                    span: Span::empty(hole.span().start),
-                    has_default: false,
-                    target: Target::Expr(hole),
-                    sender,
-                    message,
-                }),
+                (None, Node::Expr(hole)) if cx.language().is_oxlint() => {
+                    parts.push(Destructured::new(receiver_element, Target::Expr(hole), sender, message));
+                }
                 (None, _) => {}
             }
         }
@@ -322,14 +306,6 @@ fn check_object_destructure<'a>(
     }
 }
 
-/// tsgolint's span for the assigned value: including its parentheses, except for a property's value.
-fn sender_span(sender_node: Expr) -> Span {
-    match sender_node.parent() {
-        Node::Prop(property) if !property.is_jsx_attribute() => sender_node.span(),
-        _ => sender_node.outer_span(),
-    }
-}
-
 /// tsgolint's `diagnosticTypeText`
 fn diagnostic_type_text(ty: Type) -> bstr::BString {
     match is_intrinsic_error_type(ty) {
@@ -338,45 +314,26 @@ fn diagnostic_type_text(ty: Type) -> bstr::BString {
     }
 }
 
-/// `target` is tsgolint's `localTargetRange`: the assignment target's type annotation, or the target itself.
 fn report_any_assignment<'a>(
     cx: &Context<'a>,
     sender_node: Expr<'a>,
     sender_type: Type<'a>,
-    reporting_node: Span,
+    reporting_node: &dyn Fn() -> Span,
     receiver_type: Type<'a>,
-    target: Span,
     compares: bool,
 ) {
     let options = cx.file().type_checker().compiler_options();
     // `var foo = this`
-    let any_this = get_this_expression(sender_node)
-        .filter(|_| !is_strict_compiler_option_enabled(options, CompilerOption::NoImplicitThis))
-        .filter(|&this| is_type_any_type(get_constrained_type_at_location(this)));
-    let message = if any_this.is_some() {
-        ANY_ASSIGNMENT_THIS
-    } else {
-        ANY_ASSIGNMENT
+    let is_this_any = !is_strict_compiler_option_enabled(options, CompilerOption::NoImplicitThis)
+        && get_this_expression(sender_node)
+            .is_some_and(|this| is_type_any_type(get_constrained_type_at_location(this)));
+    let (message, advice) = match is_this_any {
+        true => (ANY_ASSIGNMENT_THIS, TYPE_THIS),
+        false => (ANY_ASSIGNMENT, USE_A_SAFE_VALUE),
     };
-    // oxlint points at the assigned value, or at the `this`.
-    let report_span = match cx.language().tool() {
-        Tool::Oxlint => any_this.map_or_else(|| sender_span(sender_node), |this| this.span()),
-        Tool::Eslint => reporting_node,
-    };
-    cx.report(report_span, message)
-        .comments_apply_at(relation_span(sender_node, reporting_node))
+    cx.report(reporting_node(), message)
         .data("sender", describe_sender(sender_type, cx))
-        .labels_with(|labels| {
-            labels.first(match any_this {
-                Some(this) => {
-                    format!("`this` has type `{}`.", diagnostic_type_text(get_constrained_type_at_location(this)))
-                }
-                None => format!("Assigned value has type `{}`.", diagnostic_type_text(sender_type)),
-            });
-            let how = if compares { "Target expects type" } else { "Target is inferred as" };
-            labels.push(target, format!("{how} `{}`.", diagnostic_type_text(receiver_type)));
-            labels.push(relation_span(sender_node, reporting_node), "");
-        });
+        .oxlint_help_with(|| assignment_help(sender_type, receiver_type, !compares, advice));
 }
 
 /// Returns true if it reported. `compares` is upstream's `comparisonType !== ComparisonType.None`.
@@ -385,8 +342,7 @@ fn check_assignment_of_type<'a>(
     receiver_type: &dyn Fn() -> Type<'a>,
     sender_node: Expr<'a>,
     sender_type: Type<'a>,
-    reporting_node: Span,
-    target: Span,
+    reporting_node: &dyn Fn() -> Span,
     compares: bool,
 ) -> bool {
     if is_type_any_type(sender_type) {
@@ -395,18 +351,10 @@ fn check_assignment_of_type<'a>(
         if is_type_unknown_type(receiver_type) {
             return false;
         }
-        report_any_assignment(cx, sender_node, sender_type, reporting_node, receiver_type, target, compares);
+        report_any_assignment(cx, sender_node, sender_type, reporting_node, receiver_type, compares);
         return true;
     }
-    compares
-        && report_unsafe_assignment(
-            cx,
-            receiver_type(),
-            sender_node,
-            sender_type,
-            reporting_node,
-            target,
-        )
+    compares && report_unsafe_assignment(cx, receiver_type(), sender_node, sender_type, reporting_node)
 }
 
 /// Returns true if it reported.
@@ -415,26 +363,15 @@ fn report_unsafe_assignment<'a>(
     receiver_type: Type<'a>,
     sender_node: Expr<'a>,
     sender_type: Type<'a>,
-    reporting_node: Span,
-    target: Span,
+    reporting_node: &dyn Fn() -> Span,
 ) -> bool {
     let Some(result) = is_unsafe_assignment(sender_type, receiver_type, sender_node) else {
         return false;
     };
-    let report_span = if cx.language().is_oxlint() {
-        sender_span(sender_node)
-    } else {
-        reporting_node
-    };
-    cx.report(report_span, UNSAFE_ASSIGNMENT)
-        .comments_apply_at(relation_span(sender_node, reporting_node))
+    cx.report(reporting_node(), UNSAFE_ASSIGNMENT)
         .data("receiver", in_backticks(result.receiver))
         .data("sender", in_backticks(result.sender))
-        .labels_with(|labels| {
-            labels.first(format!("Assigned value has type `{}`.", diagnostic_type_text(result.sender)));
-            labels.push(target, format!("Target expects type `{}`.", diagnostic_type_text(result.receiver)));
-            labels.push(relation_span(sender_node, reporting_node), "");
-        });
+        .oxlint_help_with(|| assignment_help(result.sender, result.receiver, false, USE_A_SAFE_VALUE));
     true
 }
 
@@ -442,8 +379,7 @@ fn check_assignment<'a>(
     cx: &Context<'a>,
     receiver_type: &dyn Fn() -> Type<'a>,
     sender_node: Expr<'a>,
-    reporting_node: Span,
-    target: Span,
+    reporting_node: &dyn Fn() -> Span,
     compares: bool,
 ) -> bool {
     // These are neither `any` nor a type with type arguments.
@@ -460,33 +396,24 @@ fn check_assignment<'a>(
     {
         return false;
     }
-    check_assignment_of_type(
-        cx,
-        receiver_type,
-        sender_node,
-        sender_node.ty(),
-        reporting_node,
-        target,
-        compares,
-    )
+    check_assignment_of_type(cx, receiver_type, sender_node, sender_node.ty(), reporting_node, compares)
 }
 
 /// Handles an `AssignmentExpression`, an `AssignmentPattern` and a `VariableDeclarator`. `left_span` is the range of
-/// `left` including its type annotation.
+/// `left` including its type annotation. `node` is only called for a report.
 fn check_assignment_to_target<'a>(
     cx: &Context<'a>,
     left: Target<'a>,
     left_span: Span,
     right: Expr<'a>,
-    node: Span,
-    target: Span,
+    node: &dyn Fn() -> Span,
     compares: bool,
 ) {
     let receiver_type = || match left {
         Target::Pat(it) => it.ty(),
         Target::Expr(it) => it.ty(),
     };
-    if !check_assignment(cx, &receiver_type, right, node, target, compares)
+    if !check_assignment(cx, &receiver_type, right, node, compares)
         && matches!(left.kind(), TargetKind::Array | TargetKind::Object)
     {
         check_destructure(cx, left, left_span, right.ty(), right);
@@ -505,7 +432,15 @@ fn check_property<'a>(cx: &Context<'a>, node: Prop<'a>, value: Expr<'a>) {
     match node.kind() {
         PropKind::Spread => {}
         // `{ a = 1 }` is an `AssignmentPattern`.
-        PropKind::Shorthand if value.tag() == ExprTag::Assign => {}
+        PropKind::Shorthand if value.tag() == ExprTag::Assign => {
+            // Where tsgolint doesn't visit the object as a pattern, it checks the name as the value.
+            if file.language().is_oxlint()
+                && let Some((_, name, _)) = value.as_assign()
+            {
+                let receiver_type = || value.contextual_type().unwrap_or_else(type_of_name);
+                check_assignment(cx, &receiver_type, name, &|| node.span(), true);
+            }
+        }
         PropKind::Init | PropKind::Shorthand => {
             // `getContextualType(checker, key)` is the property's contextual type if the key is an identifier, and
             // nothing otherwise.
@@ -520,23 +455,14 @@ fn check_property<'a>(cx: &Context<'a>, node: Prop<'a>, value: Expr<'a>) {
                 };
                 contextual_type.unwrap_or_else(type_of_name)
             };
-            let target = key.map_or_else(|| node.span(), |it| it.span(file));
-            check_assignment(cx, &receiver_type, value, node.span(), target, true);
+            check_assignment(cx, &receiver_type, value, &|| node.span(), true);
         }
         // tsgolint only listens for a `PropertyAssignment` and a `ShorthandPropertyAssignment`.
         PropKind::Method | PropKind::Getter | PropKind::Setter if file.language().is_oxlint() => {}
         PropKind::Method | PropKind::Getter | PropKind::Setter => {
             if node.func().is_some_and(Func::has_body) {
                 // TypeScript's node for the function is the method or the accessor.
-                check_assignment_of_type(
-                    cx,
-                    &type_of_name,
-                    value,
-                    node.type_at_location(),
-                    node.span(),
-                    key.map_or_else(|| node.span(), |it| it.span(file)),
-                    true,
-                );
+                check_assignment_of_type(cx, &type_of_name, value, node.type_at_location(), &|| node.span(), true);
             }
         }
     }
@@ -551,15 +477,7 @@ impl NoUnsafeAssignment {
             value,
         } = node.kind()
         {
-            check_assignment_to_target(
-                cx,
-                Target::Expr(target),
-                target.span(),
-                value,
-                node.span(),
-                target.outer_span(),
-                true,
-            );
+            check_assignment_to_target(cx, Target::Expr(target), target.span(), value, &|| node.span(), true);
         }
     }
 
@@ -583,18 +501,9 @@ impl NoUnsafeAssignment {
         }
         let rest_type = argument.ty();
         if is_type_any_type(rest_type) || is_type_any_array_type(rest_type) {
-            let report_span = if cx.language().is_oxlint() {
-                argument.outer_span()
-            } else {
-                node.span()
-            };
-            cx.report(report_span, UNSAFE_ARRAY_SPREAD)
-                .comments_apply_at(node)
+            cx.report(node, UNSAFE_ARRAY_SPREAD)
                 .data("sender", describe_sender(rest_type, cx))
-                .labels_with(|labels| {
-                    labels.first(format!("Spread value has type `{}`.", diagnostic_type_text(rest_type)));
-                    labels.push(Span::new(node.span().start, node.span().start + 3), "");
-                });
+                .oxlint_help_with(|| spread_help(rest_type));
         }
     }
 }
@@ -628,15 +537,9 @@ impl NoUnsafeAssignment {
     fn check_param<'a>(node: Param<'a>, cx: &mut Cx<'a, Self>) {
         if let Some(right) = node.default() {
             let left = Target::Pat(node.pat());
-            check_assignment_to_target(
-                cx,
-                left,
-                node.binding_span(),
-                right,
-                node.span_without_modifiers(),
-                node.ty().map_or_else(|| node.pat().span(), |it| it.outer_span()),
-                true,
-            );
+            // tsgolint's `Parameter` has the modifiers.
+            let whole = || if cx.language().is_oxlint() { node.span() } else { node.span_without_modifiers() };
+            check_assignment_to_target(cx, left, node.binding_span(), right, &whole, true);
         }
     }
 
@@ -645,15 +548,7 @@ impl NoUnsafeAssignment {
             PatKind::Array(elements) => {
                 for element in elements {
                     if let (Some(left), Some(right)) = (element.pat(), element.default()) {
-                        check_assignment_to_target(
-                            cx,
-                            Target::Pat(left),
-                            left.span(),
-                            right,
-                            element.span(),
-                            left.span(),
-                            true,
-                        );
+                        check_assignment_to_target(cx, Target::Pat(left), left.span(), right, &|| element.span(), true);
                     }
                 }
             }
@@ -661,16 +556,12 @@ impl NoUnsafeAssignment {
                 for property in properties {
                     if let Some(right) = property.default() {
                         let left = property.value();
-                        let node = Span::new(left.span().start, property.span().end);
-                        check_assignment_to_target(
-                            cx,
-                            Target::Pat(left),
-                            left.span(),
-                            right,
-                            node,
-                            left.span(),
-                            true,
-                        );
+                        // tsgolint's `BindingElement` has the key.
+                        let node = || match cx.language().is_oxlint() {
+                            true => property.span(),
+                            false => Span::new(left.span().start, property.span().end),
+                        };
+                        check_assignment_to_target(cx, Target::Pat(left), left.span(), right, &node, true);
                     }
                 }
             }
@@ -683,15 +574,7 @@ impl NoUnsafeAssignment {
         if let Some(init) = node.init() {
             // Without an annotation the variable's type is inferred, and therefore equal.
             let compares = node.ty().is_some();
-            check_assignment_to_target(
-                cx,
-                Target::Pat(node.pat()),
-                node.binding_span(),
-                init,
-                node.span(),
-                node.ty().map_or_else(|| node.pat().span(), |it| it.outer_span()),
-                compares,
-            );
+            check_assignment_to_target(cx, Target::Pat(node.pat()), node.binding_span(), init, &|| node.span(), compares);
         }
     }
 }
@@ -757,9 +640,7 @@ impl Rule for NoUnsafeAssignment {
         }
         let file = cx.file();
         let receiver_type = || type_of_key(file, node.key(), || NameOf(node).ty());
-        let name = || node.key().map_or_else(|| node.span(), |it| it.span(file));
-        let target = node.ty().map_or_else(name, |it| it.outer_span());
-        check_assignment(cx, &receiver_type, value, node.span(), target, node.ty().is_some());
+        check_assignment(cx, &receiver_type, value, &|| node.span(), node.ty().is_some());
     }
 
     fn expr<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -814,15 +695,15 @@ impl Rule for NoUnsafeAssignment {
             && value.jsx_container_span().is_some()
             && !value.is_missing()
         {
-            let target = node.key().map_or_else(|| node.span(), |it| it.span(cx.file()));
-            // tsgolint uses the value's contextual type, and puts its diagnostic at the `=`.
+            // tsgolint uses the value's contextual type.
             let is_oxlint = cx.language().is_oxlint();
             let receiver_type = || {
                 let contextual_type = if is_oxlint { value.contextual_type() } else { None };
                 contextual_type.unwrap_or_else(|| NameOf(node).ty())
             };
-            let whole = if is_oxlint { node.span() } else { value.span() };
-            check_assignment(cx, &receiver_type, value, whole, target, true);
+            // For tsgolint the parentheses around the value are a node.
+            let whole = || if is_oxlint { value.outer_span() } else { value.span() };
+            check_assignment(cx, &receiver_type, value, &whole, true);
         }
     }
 }

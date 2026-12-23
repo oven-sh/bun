@@ -170,7 +170,7 @@ struct Growth {
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= TOO_LONG / 2 ? i64_max(TOO_LONG - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
-    if (UNLIKELY(length > HUGE_TEXT) && growing && length < MAX_LENGTH) room = lasting_room(length, wide, room);
+    if (UNLIKELY(length > HUGE_TEXT) && growing && length < TOO_LONG) room = lasting_room(length, wide, room);
     if (UNLIKELY(room > 1 << 20) && lean.is_on) room = affordable_room(length << wide, room << wide) >> wide;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);

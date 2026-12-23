@@ -59,7 +59,7 @@ struct Twins {
       return is_part && PAGE_OF(twin->cell)->used != EVICTABLE ? str_view(twin->cell, twin->data + (theirs - twin->theirs()), text.length()) : 0;
     }
     // Other memory could be that of a file.
-    if (is_refused || all.size() >= MOST || length >= MAX_LENGTH || bytes < 2 * page || (u64)theirs & wide || !mi_is_in_heap_region(theirs) || !keeps_characters(text)) return 0;
+    if (is_refused || all.size() >= MOST || length >= TOO_LONG || bytes < 2 * page || (u64)theirs & wide || !mi_is_in_heap_region(theirs) || !keeps_characters(text)) return 0;
     if (++attempts % 2048 == 0) mappings = count_mappings();
     if (mappings >= MOST_MAPPINGS) return 0;
     u64 head = -(u64)theirs % page, size = (bytes - head) & -page;

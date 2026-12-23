@@ -165,7 +165,7 @@ static void forget_storage(P p) {
   u32 cell = page->size ? P_R(p) : page->head << PAGE_BITS;
   B is_marked = (unfence(p), unmark(cell));
   if (STRESSING && page->size && !is_marked) memset(p, 0xdb, page->size);
-  if (UNLIKELY(is_span(*page))) return is_marked ? (void)0 : drop_in_span(p);
+  if (UNLIKELY(is_span(*page))) return drop_in_span(p, is_marked);
   if (page->size) return is_marked || census ? (void)0 : LIKELY(!is_prebuilding) ? recycle(p) : zones ? (void)0 : recycle_wiped(p);
   IS_BULK(*PAGE_OF(cell)) ? (is_marked ? marked_bulk : young_bulk) -= size_of_cell(cell) : until_collection += size_of_cell(cell);
   state.allocated -= size_of_cell(cell), free_pages(page->head, PAGE_OF(cell)->count);
@@ -973,16 +973,28 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
 }
 // Takes its last page, and returns its first.
 OUTLINE u64 sweep_span(Marker& m, u64 last, Usage& usage) {
-  u64 size = state.pages[last].size, count = span_pages(size), first = last + 1 - count, live = 0;
-  for (u64 n = first; n <= last; n++) {
-    Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage { count_bits(live_bits, n) };
-    for (u64 at = n * WORDS_OF_PAGE; !HAS_PARTS && !m.is_young() && at < (n + 1) * WORDS_OF_PAGE; at++) cells.newcomers += std::popcount(live_bits[at] & ~older_bits[at]);
-    live += cells.live * size, usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+  u64 size = state.pages[last].size, count = span_pages(size), first = last + 1 - count;
+  u32& alive = live_cells_of_span(first);
+  if (!alive || !m.is_young() || (HAS_PARTS && std::any_of(state.pages + first, state.pages + last + 1, [](Page& page) { return page.has_young; }))) {
+    for (u64 n = first; HAS_PARTS && n <= last; n++) {
+      Usage cells = age_survivors(n, m.reason);
+      usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+    }
+    u32 found = 0, older = 0;
+    for (u64 cell = (last + 1) * PAGE; cell > first * PAGE;)
+      cell -= size, found = 2 * found + has_bit(live_bits, cell), older = 2 * older + (HAS_PARTS || m.is_young() || has_bit(older_bits, cell));
+    alive = found, usage.newcomers += std::popcount(found & ~older) * size;
   }
+  u64 live = std::popcount(alive) * size;
   for (P p = PAGE_START(first); STRESSING && p < PAGE_START(last + 1); p += size) if (!has_bit(live_bits, P_R(p))) memset(p, 0xdb, size), HEADER(p) = 0;
   if (!live) return free_pages(first, count), first;
   if (live < count * PAGE) vector_push(&spans_for(size).partial, first);
-  return usage.live += live, usage.used += count * PAGE, first;
+  u64 purged = 0;
+  if (2 * live <= count * PAGE) {
+    sparse_spans.free_pages += count - live / PAGE, purged = std::popcount(purged_cells_of_span(first) & ~alive) * size;
+    if (live + purged < count * PAGE) vector_push(&sparse_spans.firsts, first);
+  }
+  return usage.live += live, usage.used += count * PAGE - purged, first;
 }
 static Usage sweep_pages(Marker& m) {
   Usage usage {}, of_spans {};

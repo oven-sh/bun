@@ -677,8 +677,8 @@ OUTLINE P name_without_owner(P s) {
   if (is_rope(s) || LEN(s) > MAX_COPIED || OWNER(s) < HEAP + program.heap_size) return s;
   // Each row of a table may get the same slices. So the copies from one text take an eighth of its length at most.
   Page* pages = PAGE_OF(OWNER(s));
-  if (pages->size || pages->count < 2 || pages[1].copied + size > LEN(R_P(OWNER(s))) / 8) return s;
-  pages[1].copied += size;
+  if (size_of_cell(OWNER(s)) <= MAX_SMALL || (is_span(*pages) ? pages->free - PAGE : pages[1].copied) + size > LEN(R_P(OWNER(s))) / 8) return s;
+  is_span(*pages) ? pages->free += size : pages[1].copied += size;
   if (u32 bin = bin_of(with_fence(size)); !has_cell(bin)) next_run(bin, NEVER);
   P copy = str_new(LEN(s), IS_WIDE(s));
   return str_copy(copy, 0, s), EXTRA(copy) = EXTRA(s) & ~VIEW, copy;

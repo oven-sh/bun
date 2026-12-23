@@ -827,7 +827,7 @@ Parsed data and short slices are made for speed at first. While a heap of more t
 
 ### Spans
 
-A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move. A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used, unless the memory will run out first.
+A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move, so the holes of a span that is half empty are given back when the heap grows or rests (`purge_spans`). A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used, unless the memory will run out first.
 
 ### Turns
 

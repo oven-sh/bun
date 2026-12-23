@@ -51,6 +51,17 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     test.each(["4100-4500", "8200-9000"])("pieces of %s bytes waste little", async name => {
       expect(await peakOf(name, 150)).toBeLessThanOrEqual(150);
     });
+    describe("spans", () => {
+      beforeAll(() => build("spans"), 600_000);
+      const measure = async (name: string) => parseFloat(await run(["./spans", name]));
+      test("do not make appending slow", async () => expect(await measure("appends")).toBeLessThan(2), 120_000);
+      test("leave new buffers untouched", async () => expect(await measure("blanks")).toBeLessThan(120));
+      test("are not kept by a few survivors", async () => expect(await measure("waves")).toBeLessThan(300));
+      // The tables of a closed program keep the slices themselves.
+      test.skipIf(without === "parts")("are not kept for a name", async () => {
+        expect(await measure("names")).toBeLessThan(120);
+      });
+    });
     test.each(["pairs", "values", "rows", "results", "sums", "edits"])("many %s are compact", async name => {
       // The dynamic records of an open program keep their room.
       expect(await peakOf(name)).toBeLessThan(

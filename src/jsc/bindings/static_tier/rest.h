@@ -95,7 +95,7 @@ static void sys_rest(void) {
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);
   doubt_clean_pages();
   // Moving takes memory of its own.
-  purge(), collect_between_jobs(FULLY | TIGHTLY), purge();
+  purge(), collect_between_jobs(FULLY | TIGHTLY), purge(), purge_spans();
   advise(page_top << PAGE_BITS, i64_min((page_top << PAGE_BITS) + (2 << 20), HEAP_END), MADV_DONTNEED);
   // Of these, only a part is in use between two turns.
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);

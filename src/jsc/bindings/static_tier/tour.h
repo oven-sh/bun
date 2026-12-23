@@ -350,7 +350,7 @@ static Seconds quiet_for_rest(void) {
 static void begin_nap(void) { if (!is_touring) begin_tour(); is_napping = true; }
 static void end_nap(void) {
   int error = errno;
-  advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE), purge(), rest_tracing();
+  advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE), purge(), purge_spans(), rest_tracing();
   pages_since_rest = 0, pages_at_rest = state.used_pages, rest_cost = tour.time.milliseconds(), rested_at = thread_time();
   // Clients may never stay away, and only a rest merges and compresses strings. Such pauses get well under 1% of the time.
   if (!owed_rest) rest_deadline = MonotonicTime::now() + quiet_for_rest() * 25;

@@ -12,7 +12,7 @@ static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - p
 // Neither this heap nor malloc can use what the other has freed.
 static MemoryLevel give_back(i64 coming) {
   int error = errno;
-  refilled_pages = 0, purge(), mi_collect(true), errno = error;
+  refilled_pages = 0, purge(), purge_spans(), mi_collect(true), errno = error;
   return Natives::Memory::measure(coming);
 }
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.

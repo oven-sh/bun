@@ -298,12 +298,17 @@ RARE void reach_huge_page(u64 first, u64 to, B zeroed) {
   if (u64 full = first - PER_HUGE_PAGE; !has_large_build() && full * PAGE >= start_of_huge_pages() && fills_huge_page(full))
     if (int error = errno; madvise(PAGE_START(full), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
 }
+// See spans.h. No other cells have that bin.
+constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
+NO_ROOT B uses_spans;
+INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
+RARE void purge_spans(u64 pages = PAGE_LIMIT);
 // Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
 RARE UNSANITIZED B has_blank_buffers(void) {
   constexpr u64 samples = 32, step = HUGE_PAGE / samples - 1576;
   u64 blank = 0;
   for (u64 at = page_top * PAGE - step, left = samples; left-- && at / PAGE >= first_own_page; at -= step)
-    if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && !page.size && state.pages[page.head].is_bytes) blank += !*(u64*)at;
+    if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && (page.size ? is_span(page) && page.is_bytes : state.pages[page.head].is_bytes)) blank += !*(u64*)at;
   return blank > samples / 3;
 }
 // Of free pages, by samples. Clearing them would then cost more than the few faults of the next buffer.
@@ -345,6 +350,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak();
   if (to <= page_top) return;
+  if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; HAS_PARTS && last >= page_top * PAGE)
     if ((zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
@@ -409,15 +415,11 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 static B has_leisure;
 static i64 haste;
 INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
-// See spans.h. No other cells have that bin.
-constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
-NO_ROOT B uses_spans;
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;
 // Whether the memory will run out before the heap does.
 NO_ROOT B memory_ends_first;
-OUTLINE P take_from_span(u64 bytes), alloc_in_span(u64 bytes);
-INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
+OUTLINE P take_from_span(u64 bytes, B zeroed = false), alloc_in_span(u64 bytes);
 INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }
 INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - (p % (u32)PAGE + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
 INLINE u64 size_of_cell(R cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
@@ -519,7 +521,7 @@ OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? 
 INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
 static B has_only_numbers(P array);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
-  if (P p = is_typed && suits_span(size) ? take_from_span(size) : 0) return zeroed ? (P)memset(p, 0, size) : p;
+  if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
   P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;

@@ -321,7 +321,10 @@ impl Emitter<'_, '_> {
         }
         let modifiers = flag::ACCESSIBILITY | flag::OVERRIDE | flag::READONLY;
         let has_modifiers = params.iter().any(|&it| self.node(it).has(modifiers));
-        let has_rest = self.node(last).has(flag::REST);
+        let parent = self.node(node.parent);
+        let is_setter = matches!(parent.kind, K::Method | K::Prop | K::MethodSignature)
+            && parent.op == T::Set;
+        let no_trailing_comma = self.node(last).has(flag::REST) || is_setter;
         self.soft_block_indent(|e| {
             e.items(
                 node.params(),
@@ -334,7 +337,7 @@ impl Emitter<'_, '_> {
                 |e, param| e.shortcut(param, |e| e.formal_parameter(param, false)),
                 |e, _, is_last| match is_last {
                     false => e.token(","),
-                    true if has_rest => {}
+                    true if no_trailing_comma => {}
                     true => e.trailing_comma(FormatTrailingCommas::Arguments),
                 },
             );

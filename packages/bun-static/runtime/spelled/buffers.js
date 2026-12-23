@@ -18,11 +18,11 @@ HOST.Buffer = Object.assign(
   {
     of: (...items) => from(items),
     copyBytesFrom: function copyBytesFrom(view, offset, length) {
-      const [at, count] = [offset === undefined ? 0 : offset, length === undefined ? 2 ** 31 - 1 : length];
+      const [at, count] = [offset === undefined ? 0 : offset, length === undefined ? MAX_BUFFER : length];
       return ($runtimeOnly(), $is(view, "typed")) &&
         isBytes(view) &&
-        isUpTo(at, 2 ** 31 - 1) &&
-        isUpTo(count, 2 ** 31 - 1)
+        isOffset(at, MAX_BUFFER) &&
+        isOffset(count, MAX_BUFFER)
         ? from($call(Uint8Array.prototype.subarray, view, numberOnly(at), numberOnly(at) + numberOnly(count)))
         : ownBytes(onBytes(copyBytesFrom, Buffer, view, offset, length));
     },
@@ -55,17 +55,17 @@ for (const encoding of ["utf8", "latin1", "ascii", "hex", "base64", "base64url",
   provide("Buffer.prototype", {
     [`${encoding}Slice`]: function slice(start = 0, end) {
       const to = end === undefined && $is(this, "typed") ? this.length : end;
-      return $is(this, "typed") && isBytes(this) && isUpTo(to, this.length) && isUpTo(start, to)
-        ? textOfBytes(this, numberOnly(start) | 0, numberOnly(to) | 0, encoding)
+      return $is(this, "typed") && isBytes(this) && isOffset(to, this.length) && isOffset(start, to)
+        ? textOfBytes(this, numberOnly(start) >>> 0, numberOnly(to) >>> 0, encoding)
         : textOnly(onBytes(slice, this, start, end));
     },
     [`${encoding}Write`]: function write(text, at = 0, most) {
       return $is(this, "typed") &&
         isBytes(this) &&
         typeof text === "string" &&
-        isUpTo(at, this.length) &&
-        (most === undefined || isUpTo(most, this.length - numberOnly(at)))
-        ? $c_bytes_encode(this, numberOnly(at) | 0, numberOnly(most ?? this.length) | 0, text, code)
+        isOffset(at, this.length) &&
+        (most === undefined || isOffset(most, this.length - numberOnly(at)))
+        ? $c_bytes_encode(this, numberOnly(at) >>> 0, numberOnly(most ?? this.length) >>> 0, text, code)
         : numberOnly(onBytes(write, this, text, at, most));
     },
   });

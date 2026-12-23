@@ -23,7 +23,7 @@ export const STRING = ATOM | STR;
 
 export const MAX_LENGTH = 2 ** 29;
 /** Of a view of bytes, in a program that is seen to have any. Sums of its positions do not fit 32 bits, so other programs keep to MAX_LENGTH. */
-export const MAX_BYTES = 2 ** 31 - 2 ** 15;
+export const MAX_BYTES = 2 ** 32 - 2 ** 15;
 /** Of an ArrayBuffer, which may have wider views. */
 export const MAX_BUFFER = 2 ** 32 - 1;
 export const SAFE = Number.MAX_SAFE_INTEGER;
@@ -303,9 +303,9 @@ export function arithmetic(op: string, left: Type, right: Type): Type {
   extra |= a.bits & (op === "+" ? b.bits : ~0) & NEGZERO;
   const t = op === "+" ? int(a.lo + b.lo, a.hi + b.hi, extra) : int(a.lo - b.hi, a.hi - b.lo, extra);
   if (magnitude(t) <= SAFE) return t;
-  // A counter stays an integer: the emitted add rounds as a double would, and 2^62 is 2^33 such steps away, or 2^31 of the largest buffers.
+  // A counter stays an integer: the emitted add rounds as a double would, and 2^62 is 2^33 such steps away, or 2^30 of the largest buffers.
   const step = Math.min(magnitude(a), magnitude(b));
-  if (step > MAX_LENGTH && step !== MAX_BYTES) return make(DOUBLE);
+  if (step > MAX_LENGTH && (step > MAX_BYTES || MAX_BYTES % step)) return make(DOUBLE);
   return int(t.lo < -SAFE ? -WIDE : Math.min(t.lo, SAFE), t.hi > SAFE ? WIDE : Math.max(t.hi, -SAFE), extra);
 }
 

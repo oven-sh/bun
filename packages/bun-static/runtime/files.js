@@ -90,7 +90,7 @@ function readAll(fd, size = sizeOfFile(fd)) {
   if (size > HUGE) needRoomForBytes(size);
   let bytes = $typed("Buffer", size >>> 0);
   const next = $typed("Buffer", 1);
-  for (let length = 0, count; ; length = (length + count) | 0) {
+  for (let length = 0, count; ; length = (length + count) >>> 0) {
     const isFull = length === bytes.length;
     count = isFull
       ? $c_sys_transfer(0, fd, next, 0, 1, -1)
@@ -110,7 +110,7 @@ function resized(bytes, wanted) {
 function writeAll(fd, bytes) {
   if (typeof bytes === "string") return void succeeded($c_sys_write_text(fd, bytes), "write");
   for (let at = 0; at < bytes.length;)
-    at = (at + succeeded($c_sys_transfer(1, fd, bytes, at, bytes.length - at, -1), "write")) | 0;
+    at = (at + succeeded($c_sys_transfer(1, fd, bytes, at, bytes.length - at, -1), "write")) >>> 0;
 }
 /** As in Bun, a file is cut afterwards. One that ext4 has seen emptied and written again goes to the disk when it is closed. */
 const OVERWRITING = 0o101;
@@ -231,7 +231,7 @@ const onName = (call, syscall) => [
 const isRange = (bytes, from, count, position) =>
   isBytes(bytes) &&
   bytes.length > 0 &&
-  isUpTo(from, bytes.length) &&
+  isOffset(from, bytes.length) &&
   isUpTo(count, bytes.length - from) &&
   (position == null || isUpTo(position, 2 ** 31));
 /** For each function: whether it takes these arguments, and what it does. */
@@ -351,8 +351,8 @@ const SYNCHRONOUS_FILE_FUNCTIONS = {
               0,
               fd | 0,
               bytesOf(bytes),
-              from | 0,
-              (count ?? bytesOf(bytes).length) | 0,
+              from >>> 0,
+              (count ?? bytesOf(bytes).length) >>> 0,
               +(position ?? -1),
             ),
             "read",
@@ -364,7 +364,7 @@ const SYNCHRONOUS_FILE_FUNCTIONS = {
     (fd, data, from, count, position) => {
       const bytes = bytesOf(data);
       return succeeded(
-        $c_sys_transfer(1, fd | 0, bytes, from | 0, (count ?? bytes.length) | 0, +(position ?? -1)),
+        $c_sys_transfer(1, fd | 0, bytes, from >>> 0, (count ?? bytes.length) >>> 0, +(position ?? -1)),
         "write",
       );
     },

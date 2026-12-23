@@ -1526,7 +1526,7 @@ export class Emitter {
       this.#dispatch(a, i.arms, (arm, array) => body(array, arm.type.cls[0]));
     // A guess that misses has no more use for the index. A negative one is out of bounds either way, as long as the
     // constant limit of lengths is no higher than it is.
-    const isShort = this.#integers?.hits.has(i) && T.MAX_BYTES <= 2 ** 31;
+    const isShort = this.#integers?.hits.has(i) && a.type.cls.every(c => plan.inference.maxLength(c) <= 2 ** 31);
     const index = (v = b, n = this.index(v)) => set(INDEX, isShort && n.op === "SExt32" ? unsigned(low(n)) : n);
     const checkBounds = (array: Value, n = INDEX) => when(unlikely(not(inBounds(array, n))), native("out_of_bounds"));
     const checkedIndex = (array: Value) => [index(), checkBounds(array)];

@@ -110,7 +110,7 @@ function attach(view, buffer, offset, count) {
 function toIndex(given, what) {
   const n = +given;
   const index = indexOf(n);
-  if (!(index >>> 29)) return index;
+  if (!(index >>> 29) && (MAX_BYTES < 2 ** 31 || index >= 0)) return index;
   return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : n < 2 ** 32 ? n >>> 0 : 2 ** 32 + (n & 7);
 }
 /** Whether a view of that length would be. */

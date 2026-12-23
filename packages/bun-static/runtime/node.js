@@ -5,6 +5,8 @@ const askModule = (module, name, ...args) => ask("this input to a host API", mod
 /** For arguments that the function is known to reject. */
 const refuse = (module, name, ...args) => throwTypeError(askModule(module, name, ...args));
 const isUpTo = (x, limit) => typeof x === "number" && x === (x | 0) && x >= 0 && x <= limit;
+/** The same for a position in a view. */
+const isOffset = MAX_BYTES < 2 ** 31 ? isUpTo : (x, limit) => typeof x === "number" && x === x >>> 0 && x <= limit;
 /** The engine's version of a function, for arguments that the static one does not take. */
 const fallBack = (f, self, ...args) =>
   __mixed ? forward(f, self, ...args) : $c_sys_trap("these arguments of a host API");
@@ -213,7 +215,7 @@ Object.assign(HOST.Buffer, {
     const out = allocUnsafe(
       length === undefined || !list.length
         ? total
-        : isUpTo(length, 2 ** 31)
+        : isOffset(length, MAX_BUFFER)
           ? length
           : +ask("joining buffers", -1, length),
     );
@@ -221,7 +223,7 @@ Object.assign(HOST.Buffer, {
     let at = 0;
     for (const given of list) {
       const part = localBytes(given);
-      if ($is(part, "typed")) at = (at + $c_bytes_move(out, at, part, 0, part.length)) | 0;
+      if ($is(part, "typed")) at = (at + $c_bytes_move(out, at, part, 0, part.length)) >>> 0;
     }
     return out;
   },
@@ -248,7 +250,7 @@ function repeatInto(bytes, value, a, b, c) {
   const isToEnd = isWhole || b === undefined || (isText && typeof b === "string");
   const [from, to] = [isWhole ? 0 : a, isToEnd ? bytes.length : b];
   const encoding = (isWhole ? a : typeof b === "string" ? b : c) ?? "utf8";
-  if (!$is(bytes, "typed") || !isBytes(bytes) || !isUpTo(from, bytes.length) || !isUpTo(to, bytes.length)) return false;
+  if (!$is(bytes, "typed") || !isBytes(bytes) || !isOffset(from, bytes.length) || !isOffset(to, bytes.length)) return false;
   if (encodingOf(encoding) < 0 || (isWhole && (b ?? c) !== undefined)) return false;
   const part = isText
     ? value
@@ -257,17 +259,17 @@ function repeatInto(bytes, value, a, b, c) {
     : $is(value, "typed") && isBytes(value)
       ? $c_bytes_text(value, 0, value.length, 0)
       : "";
-  const [start, count] = [numberOnly(from) | 0, (numberOnly(to) - numberOnly(from)) | 0];
+  const [start, count] = [numberOnly(from) >>> 0, (numberOnly(to) >>> 0) - (numberOnly(from) >>> 0)];
   if (part && count > 0) $c_bytes_write(bytes, start, part.slice(0, count));
-  for (let done = part.length; part && done < count; done = (2 * done) >>> 0)
-    $c_bytes_move(bytes, (start + done) | 0, bytes, start, (start + $min(done, count - done)) | 0);
+  for (let done = part.length; part && done < count; done = $min(2 * done, count) >>> 0)
+    $c_bytes_move(bytes, (start + done) >>> 0, bytes, start, (start + $min(done, count - done)) >>> 0);
   return !!part;
 }
 /** Undefined for unusual arguments. */
 function compareRanges(a, b, start = 0, end = b.length, from = 0, to = a.length) {
   if (!$is(a, "typed") || !$is(b, "typed")) return;
-  if (!isUpTo(start, b.length) || !isUpTo(end, b.length) || !isUpTo(from, a.length) || !isUpTo(to, a.length)) return;
-  let [i, j] = [numberOnly(from) | 0, numberOnly(start) | 0];
+  if (!isOffset(start, b.length) || !isOffset(end, b.length) || !isOffset(from, a.length) || !isOffset(to, a.length)) return;
+  let [i, j] = [numberOnly(from) >>> 0, numberOnly(start) >>> 0];
   for (; i < to && j < end; i++, j++) if (a[i] !== b[j]) return a[i] < b[j] ? -1 : 1;
   return (i < to) - (j < end);
 }
@@ -283,11 +285,11 @@ Object.assign(HOST["Buffer.prototype"], {
       typeof text === "string" &&
       isBytes(this) &&
       encodingOf(encoding) >= 0 &&
-      isUpTo(at, this.length) &&
-      isUpTo(most, this.length) &&
+      isOffset(at, this.length) &&
+      isOffset(most, this.length) &&
       (c === undefined || typeof b === "number" || (b === undefined && typeof a === "number" && isUTF8(c)))
     )
-      return $c_bytes_encode(this, numberOnly(at) | 0, numberOnly(most) | 0, text, encodingOf(encoding));
+      return $c_bytes_encode(this, numberOnly(at) >>> 0, numberOnly(most) >>> 0, text, encodingOf(encoding));
     return numberOnly(onBytes(write, this, text, ...rest));
   },
   copy: function copy(target, at = 0, from = 0, to = this.length) {
@@ -295,15 +297,15 @@ Object.assign(HOST["Buffer.prototype"], {
       $is(target, "typed") &&
       isBytes(this) &&
       isBytes(target) &&
-      isPosition(at, 2 ** 31 - 1) &&
+      isPosition(at, MAX_BUFFER) &&
       isPosition(from, this.length) &&
       isPosition(to, 2 ** 32)
       ? $c_bytes_move(
           target,
-          numberOnly(at) | 0,
+          numberOnly(at) >>> 0,
           this,
-          numberOnly(from) | 0,
-          $min(numberOnly(to) || 0, this.length) | 0,
+          numberOnly(from) >>> 0,
+          $min(numberOnly(to) || 0, this.length) >>> 0,
         )
       : numberOnly(onBytes(copy, this, target, at, from, to));
   },
@@ -312,11 +314,11 @@ Object.assign(HOST["Buffer.prototype"], {
     if (
       isBytes(this) &&
       typeof value === "number" &&
-      isUpTo(from, this.length) &&
-      isUpTo(to, this.length) &&
+      isOffset(from, this.length) &&
+      isOffset(to, this.length) &&
       (rest[0] !== undefined || rest[1] === undefined)
     )
-      $is(this, "typed") && $c_bytes_fill(this, numberOnly(from) | 0, numberOnly(to) | 0, value & 255);
+      $is(this, "typed") && $c_bytes_fill(this, numberOnly(from) >>> 0, numberOnly(to) >>> 0, value & 255);
     else if (typeof value !== "number" && repeatInto(this, value, ...rest)) return this;
     else if (__mixed) forward(fill, this, value, ...rest);
     else if (typeof value !== "number") $unsupported("filling a Buffer with this");
@@ -360,9 +362,9 @@ for (const [kind, size] of [
       [reader](at = 0) {
         if (!$is(this, "typed"))
           return __open || $is(this, "host") ? accessBytes(access, read, this, at, 0) : badReceiver();
-        if (!isUpTo(at, this.length - size)) throwTypeError(ask("this access to a Buffer", this.length, reader, at));
-        if (isFloat) return $c_bytes_get_float(this, numberOnly(at) | 0, size, big);
-        const bits = $c_bytes_get(this, numberOnly(at) | 0, size, big);
+        if (!isOffset(at, this.length - size)) throwTypeError(ask("this access to a Buffer", this.length, reader, at));
+        if (isFloat) return $c_bytes_get_float(this, numberOnly(at) >>> 0, size, big);
+        const bits = $c_bytes_get(this, numberOnly(at) >>> 0, size, big);
         return isSigned ? (bits << spare) >> spare : bits;
       },
       [writer](given, at = 0) {
@@ -371,9 +373,9 @@ for (const [kind, size] of [
             ? accessBytes(access + Access.WRITING, write, this, +given, at)
             : badReceiver();
         const value = +given;
-        if (!isUpTo(at, this.length - size) || value < least || value > most)
+        if (!isOffset(at, this.length - size) || value < least || value > most)
           throwTypeError(ask("this access to a Buffer", this.length, writer, value, at));
-        const position = numberOnly(at) | 0;
+        const position = numberOnly(at) >>> 0;
         isFloat
           ? $c_bytes_set_float(this, position, size, big, value)
           : $c_bytes_set(this, position, size, big, value | 0);
@@ -390,31 +392,31 @@ const valuesIn = size => (1 << (4 * size)) * (1 << (4 * size));
 for (const kind of ["Int", "UInt"])
   for (const order of ["LE", "BE"]) {
     const [isBig, isSigned] = [order === "BE", kind === "Int"];
-    const fits = (bytes, at, size) => isBytes(bytes) && isUpTo(size, 8) && size > 0 && isUpTo(at, bytes.length - size);
+    const fits = (bytes, at, size) => isBytes(bytes) && isUpTo(size, 8) && size > 0 && isOffset(at, bytes.length - size);
     const methods = {
       [`read${kind}${order}`]: function read(at, size) {
         if (!$is(this, "typed") || !fits(this, at, size) || numberOnly(size) > 6)
           return numberOnly(onBytes(read, this, at, size));
-        const [from, count] = [at | 0, size | 0];
+        const [from, count] = [at >>> 0, size | 0];
         let x = 0;
         for (let i = 0; i < count; i++)
-          x = 256 * x + $c_bytes_get(this, (from + (isBig ? i : count - 1 - i)) | 0, 1, 0);
+          x = 256 * x + $c_bytes_get(this, (from + (isBig ? i : count - 1 - i)) >>> 0, 1, 0);
         return isSigned && x >= valuesIn(count) / 2 ? x - valuesIn(count) : x;
       },
       [`write${kind}${order}`]: function write(value, at, size) {
-        const [from, count, x] = [numberOnly(at) | 0, numberOnly(size) | 0, numberOnly(value)];
+        const [from, count, x] = [numberOnly(at) >>> 0, numberOnly(size) | 0, numberOnly(value)];
         const least = isSigned ? valuesIn(count) / -2 : 0;
         const isInRange = Math.floor(x) === x && x >= least && x < least + valuesIn(count);
         if (!$is(this, "typed") || !fits(this, at, size) || count > 6 || !isInRange)
           return numberOnly(onBytes(write, this, value, at, size));
         const [low, high] = [x | 0, Math.floor(x / 2 ** 32) | 0];
         for (let i = 0; i < count; i++)
-          $c_bytes_set(this, (from + (isBig ? count - 1 - i : i)) | 0, 1, 0, (i < 4 ? low : high) >> (8 * i));
+          $c_bytes_set(this, (from + (isBig ? count - 1 - i : i)) >>> 0, 1, 0, (i < 4 ? low : high) >> (8 * i));
         return from + count;
       },
       [`readBig${kind}64${order}`]: function read(at = 0) {
         return $is(this, "typed") && fits(this, at, 8)
-          ? readBigInt(this, at | 0, isBig, isSigned)
+          ? readBigInt(this, at >>> 0, isBig, isSigned)
           : toBigInt(onBytes(read, this, at));
       },
       [`writeBig${kind}64${order}`]: function write(x, at = 0) {
@@ -422,7 +424,7 @@ for (const kind of ["Int", "UInt"])
           fits(this, at, 8) &&
           typeof x === "bigint" &&
           $c_big_truncate(x.$$value, 64, +isSigned) === x.$$value
-          ? (writeBigInt(this, at | 0, isBig, x), +at + 8)
+          ? (writeBigInt(this, at >>> 0, isBig, x), +at + 8)
           : numberOnly(onBytes(write, this, x, at));
       },
     };

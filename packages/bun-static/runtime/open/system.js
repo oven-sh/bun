@@ -1396,7 +1396,7 @@ const SYSTEM = {
     // The range may end behind the bytes.
     const copy = allocZeroed(to - from);
     if ($is(copy, "typed") && $is(bytes, "typed"))
-      $c_bytes_move(copy, 0, bytes, numberOnly(from) | 0, numberOnly(to) | 0);
+      $c_bytes_move(copy, 0, bytes, numberOnly(from) >>> 0, numberOnly(to) >>> 0);
     else copy.set(bytes.subarray(from, to));
     return copy;
   },
@@ -1412,7 +1412,7 @@ const SYSTEM = {
   },
   hasBytesAt(bytes, from, part) {
     if (!$is(bytes, "typed") || !$is(part, "typed")) return false;
-    const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) | 0);
+    const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) >>> 0);
     return !$c_bytes_compare(attach($typed("Uint8Array", 0), bufferOf(bytes), offset, part.length), part);
   },
   /** Runs the ticks and the promise jobs in the middle of a turn. */

@@ -1256,7 +1256,7 @@ export class Inference {
               : c?.kind === "typed"
                 ? T.int(
                     0,
-                    c.name === "Bytes" ? T.MAX_BUFFER : /32|64/.test(c.name) ? T.MAX_LENGTH : this.snapshot.maxBytes,
+                    this.maxLength(c),
                   )
                 : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
@@ -1331,6 +1331,11 @@ export class Inference {
       this.fail("an array with a prototype or protocol of its own", arm);
     return arm.how !== "trap" && arm.how !== "host";
   }
+  maxLength({ kind, name }: Class) {
+    if (kind !== "typed") return T.MAX_LENGTH;
+    if (name === "Bytes") return T.MAX_BUFFER;
+    return Math.max(T.MAX_LENGTH, this.snapshot.maxBytes / (+(/\d+/.exec(name)?.[0] ?? 8) / 8));
+  }
   /** Whether a read of `length` may give more than the storage has. Any other makes the array dense. */
   seesSparse({ instance: { fn } }: Instr) {
     return !fn.prelude || hasDirective(fn, "use inherited") || hasDirective(fn, "use sparse");
@@ -1355,9 +1360,10 @@ export class Inference {
       t.hi >= 2 ** 26 &&
       (args[0].type.bits & (T.DOUBLE | T.STR) || args[0].type.hi === 2 ** 32 - 1) &&
       !isCounter(args[0]);
-    const isReduced = isScaled || x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const isOfViews = t.hi < 2 ** 34 - 2 ** 20 && (t.hi + 2 ** 12) % T.MAX_BYTES < 2 ** 13;
+    const isReduced = isScaled || x === "&" || (x !== ">>" && !isOfViews && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
     const isLikely =
-      t.bits & (T.DOUBLE | T.STR) || t.hi >= 2 ** 31 - 1 || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
+      t.bits & (T.DOUBLE | T.STR) || (t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);

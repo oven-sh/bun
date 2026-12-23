@@ -1179,6 +1179,7 @@ const SYSTEM = {
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
   shedLoad: () => $c_shed_load(),
+  hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   needRoomToCopy: count => needRoomToCopy(numberOnly(count)),

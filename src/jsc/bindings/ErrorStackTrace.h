@@ -258,5 +258,11 @@ public:
 String functionName(JSC::VM& vm, JSC::CodeBlock* codeBlock);
 String functionName(JSC::VM& vm, JSC::JSObject* callee);
 String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* flags);
+// For a frame of a method, a getter or a setter of a class: the name of the class that declares it. V8 prints the
+// name of the receiver's class there, and a JSC::StackFrame has no receiver. Null for every other frame.
+String declaringClassName(const JSC::StackFrame& frame);
+// Whether the frame of a function that the class declares is printed as `className.functionName`. As in V8: when the
+// function's name is an identifier other than the name of the class.
+bool printsDeclaringClassName(StringView className, StringView functionName);
 
 }

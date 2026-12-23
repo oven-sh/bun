@@ -29,6 +29,7 @@
 #include "ErrorStackFrame.h"
 
 #include <array>
+#include <unicode/uchar.h>
 #include <bit>
 
 using namespace JSC;
@@ -774,5 +775,43 @@ String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* fla
     }
 
     return functionName;
+}
+
+template<typename Executable>
+static String declaringClassNameOf(Executable* executable)
+{
+    // A WebKit that does not record the class yet prints these frames as before.
+    if constexpr (requires { executable->declaringClassNameWithoutGC(); })
+        return executable->declaringClassNameWithoutGC();
+    else
+        return String();
+}
+
+bool printsDeclaringClassName(StringView className, StringView functionName)
+{
+    if (className.isEmpty() || functionName.isEmpty() || functionName == className)
+        return false;
+    bool isStart = true;
+    for (char32_t character : functionName.codePoints()) {
+        bool isIdentifierCharacter;
+        if (isASCII(character))
+            isIdentifierCharacter = isASCIIAlpha(character) || character == '$' || character == '_' || (!isStart && isASCIIDigit(character));
+        else
+            isIdentifierCharacter = u_hasBinaryProperty(character, isStart ? UCHAR_ID_START : UCHAR_ID_CONTINUE) || (!isStart && (character == 0x200C || character == 0x200D));
+        if (!isIdentifierCharacter)
+            return false;
+        isStart = false;
+    }
+    return true;
+}
+
+String declaringClassName(const JSC::StackFrame& frame)
+{
+    JSC::FunctionExecutable* executable = nullptr;
+    if (auto* codeBlock = frame.codeBlock())
+        executable = dynamicDowncast<JSC::FunctionExecutable>(codeBlock->ownerExecutable());
+    else
+        executable = suspendedFunctionWithoutCode(frame);
+    return executable ? declaringClassNameOf(executable) : String();
 }
 }

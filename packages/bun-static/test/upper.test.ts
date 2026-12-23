@@ -104,6 +104,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 30 * 2 ** 30)(
+    "has an array of over 4 GB of inline objects",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("rows"), "parts");
+      expect(await run(cwd, ["./main", "3e8"])).toBe("true");
+    },
+    600_000,
+  );
+
   test.skipIf(!Bun.which("cc"))(
     "where memory may not become executable",
     async () => {

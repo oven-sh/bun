@@ -848,7 +848,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
     array_free(a);
     set_data(a, data);
   }
-  EXTRA(a) = i64_min(size & (size - 1) ? (u32)bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
+  EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
 }
 OUTLINE void array_grow(P a, u64 count, u32 size) {
   if (count > 32 || (size != 4 && size != 8) || EXTRA(a) & SHIFTED) return array_move(a, count, size);

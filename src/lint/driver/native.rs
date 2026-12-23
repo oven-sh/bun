@@ -294,9 +294,9 @@ fn check(
                 Some(Severity::Off) => continue,
                 Some(_) => match rule.validate(given) {
                     Ok(()) => continue,
-                    Err(lines) => {
+                    Err(why) => {
                         // ESLint indents with tabs.
-                        let lines: Vec<u8> = (strings::trim(&lines, b"\n").iter())
+                        let lines: Vec<u8> = (strings::trim(&why.message(), b"\n").iter())
                             .flat_map(|it| {
                                 if *it == b'\t' {
                                     &b"  "[..]
@@ -355,14 +355,14 @@ fn check(
                 });
             let path: Vec<Step> = after_severity.collect();
             return Err(Mistake {
-                message: mistake.message,
+                message: mistake.message(),
                 at: rule_location.map(|it| it.offsets.find(&path, mistake.part)),
             });
         }
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
             return Err(Mistake {
-                message: [b"Invalid options for ", &id[..], b"\n  ", &thrown].concat(),
+                message: [b"Invalid options for ", &id[..], b"\n  ", &thrown.message()].concat(),
                 at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
             });
         }

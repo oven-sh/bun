@@ -641,6 +641,13 @@ describe.concurrent("an eslint.config.js", () => {
     expect(problems).toEqual(["a.js:1:1 no-var"]);
   });
 
+  test("a mistake in the file isn't blamed on --rule because its message has the rule's name", async () => {
+    const config = `export default [{ name: 'Key "rules": Key "no-var"', nonsense: 1 }];`;
+    const { stderr, exitCode } = await lint({ "eslint.config.mjs": config, "a.js": "" }, ["--rule", "no-var: error"]);
+    expect(stderr).toStartWith("error: Invalid config in eslint.config.mjs\n");
+    expect(exitCode).toBe(2);
+  });
+
   test("without a default export is an error", async () => {
     const { problems, stderr, exitCode } = await lint({ "eslint.config.mjs": "export const a = 1;\n", "a.js": code });
     expect(problems).toEqual([]);
@@ -1174,6 +1181,16 @@ describe.concurrent("the note about an older installed version of a built-in plu
     ]);
     expect(await notes(hooks)).toEqual([
       "note: eslint-plugin-react-hooks 7.0.0 is installed, but bun lint's built-in rules match 7.1.1",
+    ]);
+  });
+
+  test("none of a stale meta.version is left if it has a space", async () => {
+    const files = {
+      ...flat({ n: { name: "eslint-plugin-n", version: "16.0.0 beta" } }),
+      "node_modules/eslint-plugin-n/package.json": `{ "name": "eslint-plugin-n", "version": "17.0.0" }`,
+    };
+    expect(await notes(files)).toEqual([
+      "note: eslint-plugin-n 17.0.0 is installed, but bun lint's built-in rules match 18.4.1",
     ]);
   });
 
@@ -2511,6 +2528,10 @@ describe.concurrent("an .oxlintrc.json", () => {
   test.each([
     [{ nonsense: 1 }, "unknown field `nonsense`, expected one of `$schema`, `plugins`,"],
     [{ root: true }, "unknown field `root`"],
+    [{ 'a"b': 1 }, 'unknown field `a\\"b`'],
+    [{ "x\ny": 1 }, "unknown field `x\\ny`"],
+    [{ categories: { 'a"b': "error" } }, 'unknown variant `a\\"b`'],
+    [{ plugins: ['a"b\\c'] }, `Unknown plugin: 'a\\"b\\\\c'.`],
     [
       { overrides: [{ files: ["*.js"], settings: {} }] },
       "unknown field `settings`, expected one of `files`, `excludeFiles`,",
@@ -2655,6 +2676,15 @@ describe.concurrent("an .oxlintrc.json", () => {
     expect(stdout).toContain("Cannot use the configuration file <dir>/.oxlintrc.json:\n");
     // The message has backslashes, which `stdout` turns into slashes, so check the raw output.
     expect(raw).toContain(why);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a lone surrogate in a name doesn't escape the quotes around it", async () => {
+    const { raw, exitCode } = await lint({
+      "oxlint.config.ts": `export default { plugins: ["\\ud800"] };`,
+      "a.js": "",
+    });
+    expect(raw).toMatch(/"Unknown plugin: '\ufffd+'\."/);
     expect(exitCode).toBe(1);
   });
 
@@ -5068,6 +5098,15 @@ export const p = \`a\${/* c */ 'x'}\`;
     expect(stderr).toContain(".eslintrc.json#overrides[0]:");
     expect(stderr).toContain('Configuration for rule "eqeqeq" is invalid:');
     expect(stderr).toContain('Value "sometimes" should be equal to one of the allowed values.');
+    expect(exitCode).toBe(2);
+  });
+
+  test("ESLint 8's message leaves out an unexpected property, also one with a line break", async () => {
+    const { stderr, exitCode } = await lint({
+      ".eslintrc.json": JSON.stringify({ root: true, rules: { "no-console": ["error", { "a\nb": 1 }] } }),
+      "a.js": "",
+    });
+    expect(stderr).toEndWith("should NOT have additional properties.");
     expect(exitCode).toBe(2);
   });
 

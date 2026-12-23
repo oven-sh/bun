@@ -19,7 +19,8 @@ use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
 use bun_lint::language::{Parser, Tool};
 use bun_lint::linter::{
-    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
+    ConfigError, FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule,
+    is_parse_error,
 };
 use bun_sema::resolve::ScriptKind;
 use bun_sema::util::FxHashSet;
@@ -154,12 +155,12 @@ fn is_agent_for_oxlint() -> bool {
 
 /// Error text for `error`, an invalid config found while resolving a file that uses `loaded`. With an oxlint config the
 /// message goes to stdout and has to match oxlint's, so it isn't changed.
-fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Vec<u8> {
+fn invalid_config(loader: &Loader, loaded: &Loaded, error: &ConfigError) -> Vec<u8> {
     match loaded.flavor {
         Flavor::Eslint | Flavor::EslintRc => {
             loader.prefix_with_source(loaded.file.as_deref(), error)
         }
-        Flavor::Oxlint | Flavor::BuiltIn => error.to_vec(),
+        Flavor::Oxlint | Flavor::BuiltIn => error.message(),
     }
 }
 
@@ -1705,7 +1706,7 @@ impl Run<'_> {
         let thrown = results.iter().filter(|it| it.thrown.is_some());
         let first = thrown.min_by(|a, b| strings::order_utf16(&a.path, &b.path));
         if let Some(thrown) = first.and_then(|it| it.thrown.as_ref()) {
-            return self.fail(thrown);
+            return self.fail(&thrown.message());
         }
 
         let (mut fixed, mut fixes) = (0, 0);

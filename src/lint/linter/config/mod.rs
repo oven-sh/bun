@@ -50,6 +50,7 @@
 //! of the array.
 
 mod cache;
+mod error;
 pub(crate) mod eslint8;
 mod eslintrc;
 mod flat;
@@ -71,7 +72,7 @@ use super::resolved::{
     ConfiguredJsRule, ConfiguredRule, FormattingRule, LinterOptions, ResolvedConfig, Skipped,
     find_formatting_rule, find_js_rule,
 };
-use super::schema;
+use super::schema::{self, InvalidOptions};
 use crate::context::Severity;
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
@@ -84,8 +85,10 @@ use crate::runner::RuleEntry;
 use bun_glob::Candidate;
 use bun_sort::SortByNumber;
 use cache::Cache;
+pub use error::{ConfigError, RuleProblem};
+pub(crate) use eslintrc::InvalidParserOptions;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
-pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
+pub use flat::{LoadLocatedPlugin, NamedPlugin, Note, OlderPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
 pub(crate) use merge::Written;
@@ -347,8 +350,8 @@ struct ConfigObject {
     /// All plugins as `--print-config` prints them: `prefix:name@version`, or only the prefix for a plugin without a
     /// name.
     printed_plugins: Vec<Box<[u8]>>,
-    /// The object is invalid. This is ESLint's message, which it reports when the object is merged.
-    error: Option<Vec<u8>>,
+    /// The object is invalid. ESLint reports that when the object is merged.
+    error: Option<ConfigError>,
     language: Option<Box<[u8]>>,
     processor: Option<Box<[u8]>>,
     /// `$processor`
@@ -356,8 +359,8 @@ struct ConfigObject {
     /// `$source`: `{ config, index }`, the config file and this object's index in its export. An object with `settings`
     /// has it.
     source: Option<Json>,
-    /// `$parser`
-    parser_location: Option<Json>,
+    /// `$parser`. `Err` is what ESLint 8 throws for a file that uses the parser.
+    parser_location: Option<Result<Json, ConfigError>>,
     /// `$changesLinter`: see [`ResolvedConfig::changes_linter`].
     changes_linter: bool,
     /// `$framework`: skip this object unless the project uses this framework. Empty means it always applies.
@@ -708,8 +711,8 @@ pub struct Config {
     oxlintrc_options: Vec<(Vec<u8>, Json)>,
     /// [`Config::oxlint_print_config`]
     oxlint_print_config: Vec<(Vec<u8>, Json)>,
-    notes: Vec<Vec<u8>>,
-    advice: Vec<Vec<u8>>,
+    notes: Vec<Note>,
+    advice: Vec<OlderPlugin>,
     unknown_rules: Vec<Box<[u8]>>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
     /// Each one's index in `js_locations`.
@@ -970,36 +973,27 @@ pub struct ShadowedBuiltinPlugin<'c> {
     pub others: usize,
 }
 
-/// oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
-/// [`schema::validate_js`].
-fn oxlint_js_options_error(rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
-    let start: &[u8] = b"Failed to setup JS plugin options:\nError: ";
+/// oxlint's error for options that the schema of a JavaScript plugin's rule rejects.
+fn oxlint_js_options_error(
+    rule: &js_plugin::Rule,
+    options: &[Json],
+    why: InvalidOptions,
+) -> ConfigError {
     let takes_none = match &rule.about().schema {
         js_plugin::Schema::None => true,
         js_plugin::Schema::Json(Json::Array(items)) => items.is_empty(),
         _ => false,
     };
     if takes_none {
-        return [start, b"Rule '", &rule.id, b"' does not accept options"].concat();
+        return ConfigError::JsRuleTakesNoOptions(rule.id.clone());
     }
-    let mut printed = Vec::new();
     let options = Json::Array(schema::with_js_defaults(rule, options));
-    super::message::write_json_indented(&mut printed, &options, 0);
-    [
-        start,
-        b"Options validation failed for rule '",
-        &rule.id,
-        b"':\nOptions:\n",
-        &printed,
-        b"\nErrors:\n",
-        bun_core::strings::trim_js_whitespace_end(lines),
-    ]
-    .concat()
+    ConfigError::InvalidJsOptions(rule.id.clone(), options, why)
 }
 
 impl Config {
     /// Notes for the user about parts of the config that couldn't be applied.
-    pub fn notes(&self) -> &[Vec<u8>] {
+    pub fn notes(&self) -> &[Note] {
         &self.notes
     }
 
@@ -1008,7 +1002,7 @@ impl Config {
         let parsers = self
             .objects
             .iter()
-            .filter_map(|it| it.parser_location.as_ref());
+            .filter_map(|it| it.parser_location.as_ref()?.as_ref().ok());
         let plugins = self.js_locations.iter().map(|it| &it.1);
         parsers
             .chain(plugins)
@@ -1025,8 +1019,8 @@ impl Config {
         self.infers_globals = how;
     }
 
-    /// Things the user may want to know even though nothing is wrong, one line each.
-    pub fn advice(&self) -> &[Vec<u8>] {
+    /// Things the user may want to know even though nothing is wrong.
+    pub fn advice(&self) -> &[OlderPlugin] {
         &self.advice
     }
 
@@ -1435,8 +1429,8 @@ impl Config {
     }
 
     /// ESLint's `throwRuleNotFoundError` for a plugin that exists. `plugins` are the prefixes of the file's plugins.
-    fn missing_js_rule(&self, registry: &Registry, id: &[u8], plugins: &[&[u8]]) -> Vec<u8> {
-        let (prefix, name) = super::registry::parse_rule_id(id);
+    fn missing_js_rule(&self, registry: &Registry, id: &[u8], plugins: &[&[u8]]) -> ConfigError {
+        let name = super::registry::parse_rule_id(id).1;
         let has_rule = |other: &&&[u8]| match **other {
             b"@" => registry.get(Plugin::Eslint, name).is_some() || formatting_rule(name).is_some(),
             other => match find_js_rule(&self.js_plugins, &[other, b"/", name].concat()) {
@@ -1446,28 +1440,20 @@ impl Config {
                 }
             },
         };
-        let mut message = [
-            b"Key \"rules\": Key \"",
-            id,
-            b"\": Could not find \"",
-            name,
-            b"\" in plugin \"",
-            prefix,
-            b"\".",
-        ]
-        .concat();
-        if let Some(&other) = plugins.iter().find(has_rule) {
-            message.extend_from_slice(&[b" Did you mean \"", other, b"/", name, b"\"?"].concat());
-        }
-        message
+        let other = plugins.iter().find(has_rule).map(|&it| it.into());
+        ConfigError::Rule(id.into(), RuleProblem::NotInPlugin(other))
     }
 
-    /// ESLint's or oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
-    /// [`schema::validate_js`].
-    fn js_options_error(&self, rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
+    /// ESLint's or oxlint's error for options that the schema of a JavaScript plugin's rule rejects.
+    fn js_options_error(
+        &self,
+        rule: &js_plugin::Rule,
+        options: &[Json],
+        why: InvalidOptions,
+    ) -> ConfigError {
         match self.flavor.tool() {
-            Tool::Oxlint => oxlint_js_options_error(rule, options, lines),
-            Tool::Eslint => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
+            Tool::Oxlint => oxlint_js_options_error(rule, options, why),
+            Tool::Eslint => ConfigError::Rule(rule.id.clone(), RuleProblem::Options(why)),
         }
     }
 
@@ -1522,9 +1508,9 @@ impl Config {
         if severity != Severity::Off
             && is_checked
             && config.error.is_none()
-            && let Err(lines) = &validated
+            && let Err(why) = &validated
         {
-            config.error = Some(self.js_options_error(rule, &options, lines));
+            config.error = Some(self.js_options_error(rule, &options, why.clone()));
         }
         let configured = self.cache.js_rule(rule, &options, || {
             let options = validated.unwrap_or_else(|_| schema::with_js_defaults(rule, &options));
@@ -1580,8 +1566,7 @@ impl Config {
                 if let Some(prefix) =
                     prefix_at(plugin_index).filter(|_| plugin_indices.iter().any(is_twin))
                 {
-                    let start = b"Key \"plugins\": Cannot redefine plugin \"";
-                    config.error = Some([&start[..], &prefix[..], &b"\"."[..]].concat());
+                    config.error = Some(ConfigError::PluginRedefined(prefix[..].into()));
                     return config;
                 }
                 plugin_indices.push(plugin_index);
@@ -1633,12 +1618,14 @@ impl Config {
                 (config.processor_location).clone_from(&object.processor_location);
             }
         }
+        let parser = (indices.iter().rev())
+            .find_map(|index| self.objects.get(*index as usize)?.parser_location.as_ref());
         let resolved = (self.flavor == ConfigFlavor::EslintRc)
-            .then(|| eslintrc::resolve(&mut language_options, self.eslint_major));
+            .then(|| eslintrc::resolve(&mut language_options, parser, self.eslint_major));
         let eslint_8 = match resolved {
             Some(Ok(eslint_8)) => Some(Arc::new(eslint_8)),
-            Some(Err(message)) => {
-                config.error = Some(message);
+            Some(Err(error)) => {
+                config.error = Some(error);
                 return config;
             }
             None => None,
@@ -1656,8 +1643,8 @@ impl Config {
                     language,
                     configured,
                 }),
-                Err(Rejection::Invalid(message)) => {
-                    config.error = Some([&b"Key \"languageOptions\": "[..], &message].concat());
+                Err(Rejection::Invalid(why)) => {
+                    config.error = Some(ConfigError::LanguageOptions(why));
                     None
                 }
                 Err(Rejection::NeedsPackage) => None,
@@ -1688,13 +1675,12 @@ impl Config {
         let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn
             && match config.language.resolve_source_type(&language_options) {
                 Ok(decides_by_syntax) => decides_by_syntax,
-                Err(message) => {
-                    config.error.get_or_insert(message);
+                Err(why) => {
+                    (config.error).get_or_insert(ConfigError::LanguageOptions(why));
                     false
                 }
             };
-        let parser_location = (indices.iter().rev())
-            .find_map(|index| self.objects.get(*index as usize)?.parser_location.as_ref());
+        let parser_location = parser.and_then(|it| it.as_ref().ok());
         // Excludes the plugins that the file replaces with another plugin of the same name.
         let belongs_to_file = |plugin_index: u32| {
             plugin_indices.contains(&plugin_index)
@@ -1742,33 +1728,16 @@ impl Config {
                 && config.error.is_none()
             {
                 let problem = match &setting.plugin[..] {
-                    b"" => super::registry::replacement_of(&setting.id).map(|replacement| {
-                        let by =
-                            bun_core::strings::replace_owned(replacement.as_bytes(), b", ", b",");
-                        [
-                            b"Rule \"",
-                            &setting.id[..],
-                            b"\" was removed and replaced by \"",
-                            &by,
-                            b"\".",
-                        ]
-                        .concat()
-                    }),
+                    b"" => super::registry::replacement_of(&setting.id).map(RuleProblem::Removed),
                     plugin if plugins.contains(&plugin) => None,
                     plugin
                         if Plugin::from_prefix(plugin).is_some_and(Plugin::is_always_available) =>
                     {
                         None
                     }
-                    plugin => Some(
-                        [b"Could not find plugin \"", plugin, b"\" in configuration."].concat(),
-                    ),
+                    plugin => Some(RuleProblem::PluginNotConfigured(plugin.into())),
                 };
-                if let Some(problem) = problem {
-                    config.error = Some(
-                        [b"Key \"rules\": Key \"", &setting.id[..], b"\": ", &problem].concat(),
-                    );
-                }
+                config.error = problem.map(|it| ConfigError::Rule(setting.id.clone(), it));
             }
             // In ESLint 8 that's a message in every file.
             let eslint_8 = config.language.eslint_8.as_ref();
@@ -1839,9 +1808,9 @@ impl Config {
                 if self.flavor != ConfigFlavor::EslintRc
                     && setting.severity != Severity::Off
                     && config.error.is_none()
-                    && let Err(lines) = schema::validate_js(old, &setting.options)
+                    && let Err(why) = schema::validate_js(old, &setting.options)
                 {
-                    config.error = Some(self.js_options_error(old, &setting.options, &lines));
+                    config.error = Some(self.js_options_error(old, &setting.options, why));
                 }
                 // No schema allows a second option. It tells the rule which name it runs under.
                 let mark = Json::Object(vec![(b"hasOldName".to_vec(), Json::Bool(true))]);
@@ -1987,16 +1956,7 @@ impl Config {
         let on = || (config.rules.iter()).filter(|it| it.severity != Severity::Off);
         // ESLint 10 and later reject a rule that doesn't support the file's language.
         let unsupported = on().filter(|it| !config.supports_language(it.entry.meta));
-        let unsupported: Vec<Vec<u8>> = unsupported
-            .map(|it| {
-                [
-                    b"\n\t- \"",
-                    &RuleId::Known(it.entry.meta).to_vec()[..],
-                    b"\"",
-                ]
-                .concat()
-            })
-            .collect();
+        let unsupported: Vec<_> = unsupported.map(|it| RuleId::Known(it.entry.meta)).collect();
         // A rule that isn't specific to the language belongs to a package, or expects JavaScript that isn't there.
         let is_fully_native = on().all(|it| !it.entry.meta.languages.is_empty())
             && unsupported.is_empty()
@@ -2004,15 +1964,8 @@ impl Config {
             && config.skipped == Skipped::None
             && config.missing_rules.is_empty();
         if !unsupported.is_empty() && config.error.is_none() && self.eslint_major >= 10 {
-            config.error = Some(
-                [
-                    b"Key \"rules\": The following rules do not support the language \"",
-                    config.normalized_language_name(),
-                    b"\":",
-                    &unsupported.concat(),
-                ]
-                .concat(),
-            );
+            let language = config.normalized_language_name().into();
+            config.error = Some(ConfigError::UnsupportedLanguage(language, unsupported));
         }
         config.dialect = dialect.filter(|_| is_fully_native);
         config

@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/lib.rs" = 1

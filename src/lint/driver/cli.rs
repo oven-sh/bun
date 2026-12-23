@@ -10,7 +10,7 @@ use bun_clap as clap;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
-use bun_lint::linter::{NativePlugins, parse_rule_id};
+use bun_lint::linter::{NativePlugins, UnknownPlugin, parse_rule_id};
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
 
@@ -941,7 +941,7 @@ impl Options {
             b"allow-unsupported" => self.allow_unsupported = is_on,
             b"native-plugin-rules" => match NativePlugins::parse(text) {
                 Ok(which) => self.native_plugin_rules = which,
-                Err(name) => {
+                Err(UnknownPlugin(name)) => {
                     return error(&[
                         b"Unknown plugin \"",
                         name,

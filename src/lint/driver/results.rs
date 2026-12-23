@@ -1,7 +1,7 @@
 //! The report for one file: ESLint's `LintResult`.
 
 use bun_lint::context::Severity;
-use bun_lint::linter::{LintMessage, ResolvedConfig};
+use bun_lint::linter::{LintMessage, ResolvedConfig, Thrown};
 use bun_lint::source::LineStarts;
 use std::sync::Arc;
 
@@ -56,7 +56,7 @@ pub(crate) struct FileResult {
     pub(crate) messages: Vec<LintMessage>,
     pub(crate) suppressed: Vec<LintMessage>,
     /// The error ESLint throws while linting the file. If set, nothing else is printed.
-    pub(crate) thrown: Option<Vec<u8>>,
+    pub(crate) thrown: Option<Box<Thrown>>,
     /// True if it was linted with types.
     pub(crate) had_types: bool,
     pub(crate) counts: Counts,

@@ -78,7 +78,7 @@ impl Rule for NoMissingLinkFragments {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Self::new(options).allow_pattern.map(|_| ())
     }
 }

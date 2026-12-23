@@ -1,2 +1,0 @@
-[bun_lint_markdown]
-"stringly_error:src/lint/markdown/rules/no_missing_link_fragments.rs" = 1

@@ -1,5 +1,6 @@
 //! Reads ESLint's flat config from JSON.
 
+use super::error::{ConfigError, InvalidBase, RuleProblem};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
@@ -21,24 +22,76 @@ use std::sync::Arc;
 /// from `plugins` in bunfig.toml and from `--plugin`.
 pub type NamedPlugin = (Arc<js_plugin::Plugin>, Json);
 
-/// Why a config can't be used. The text is ESLint's where ESLint has one.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ConfigError {
-    pub message: Vec<u8>,
-}
-
-impl ConfigError {
-    pub(super) fn new(parts: &[&[u8]]) -> ConfigError {
-        ConfigError {
-            message: parts.concat(),
-        }
-    }
-}
-
 /// Loads a JavaScript plugin: [`Host::load_located`](crate::js_plugin::Host). It gets the plugin's `$jsPlugins` entry
 /// and the prefix of its rules.
 pub type LoadLocatedPlugin<'l> =
     dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, js_plugin::PluginError> + 'l;
+
+/// A part of the config that couldn't be applied.
+#[derive(PartialEq, Eq)]
+pub enum Note {
+    /// With the closest rule name, if any is close enough.
+    UnknownDisabledRule(Box<[u8]>, Option<Vec<u8>>),
+    JsPluginSkipped(Box<[u8]>),
+    MissingCategoryRules(Vec<Vec<u8>>),
+    OlderTypescriptEslint(Vec<u8>),
+}
+
+impl Note {
+    pub fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Note::UnknownDisabledRule(id, close) => &[
+                b"Unknown rule \"",
+                id,
+                b"\" is turned off in the oxlint config\n  ",
+                &match close {
+                    Some(close) => [b"Did you mean \"", &close[..], b"\"?"].concat(),
+                    None => b"It has no effect. Fix the name or remove it.".to_vec(),
+                },
+            ],
+            Note::JsPluginSkipped(specifier) => &[
+                b"\"jsPlugins\" is not supported here, so the rules of \"",
+                specifier,
+                b"\" were skipped",
+            ],
+            Note::MissingCategoryRules(ids) => &[
+                &ids.len().to_string().into_bytes(),
+                match ids.len() {
+                    1 => b" rule enabled by \"categories\" is not supported yet and did not run: ",
+                    _ => b" rules enabled by \"categories\" are not supported yet and did not run: ",
+                },
+                &ids.join(&b", "[..]),
+            ],
+            Note::OlderTypescriptEslint(version) => &[
+                b"typescript-eslint ",
+                version,
+                b" is installed. bun lint runs version 8 of its rules, with the default options of the installed version.",
+            ],
+        };
+        parts.concat()
+    }
+}
+
+/// The built-in rules that replace `package` follow a later version than the installed one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OlderPlugin {
+    pub package: Box<[u8]>,
+    pub installed: Box<[u8]>,
+    pub ours: &'static str,
+}
+
+impl OlderPlugin {
+    pub fn message(&self) -> Vec<u8> {
+        [
+            &self.package[..],
+            b" ",
+            &self.installed,
+            b" is installed, but bun lint's built-in rules match ",
+            self.ours.as_bytes(),
+        ]
+        .concat()
+    }
+}
 
 /// State collected while the objects are read.
 pub(super) struct Reader<'r> {
@@ -46,9 +99,9 @@ pub(super) struct Reader<'r> {
     pub(super) base_path: Vec<u8>,
     pub(super) flavor: ConfigFlavor,
     pub(super) objects: Vec<ConfigObject>,
-    pub(super) notes: Vec<Vec<u8>>,
+    pub(super) notes: Vec<Note>,
     /// [`Config::advice`]
-    pub(super) advice: Vec<Vec<u8>>,
+    pub(super) advice: Vec<OlderPlugin>,
     pub(super) unknown_rules: Vec<Box<[u8]>>,
     /// The loaded JavaScript plugins.
     pub(super) js_plugins: Vec<Arc<js_plugin::Plugin>>,
@@ -233,16 +286,13 @@ const WARN_BY_DEFAULT: [&[u8]; 29] = [
     b"no-useless-backreference",
 ];
 
-/// `Config "name": ` or `Config (unnamed): `, the prefix of a `ConfigError`'s message.
-fn config_name(json: &Json) -> Vec<u8> {
-    match json.get(b"name").and_then(Json::as_str) {
-        Some(name) if !name.is_empty() => [b"Config \"", name, b"\": "].concat(),
-        _ => b"Config (unnamed): ".to_vec(),
-    }
+fn in_object(json: &Json, error: ConfigError) -> ConfigError {
+    let name = (json.get(b"name").and_then(Json::as_str)).filter(|it| !it.is_empty());
+    ConfigError::InObject(name.map(Box::from), Box::new(error))
 }
 
 /// The error that `structuredClone` throws for a rule's options. See `serializeOption` in evaluate-describe.js.
-fn uncloneable_option(json: &Json) -> Option<Vec<u8>> {
+fn uncloneable_option(json: &Json) -> Option<ConfigError> {
     fn why(json: &Json) -> Option<&[u8]> {
         match json {
             Json::Array(items) => items.iter().find_map(why),
@@ -253,7 +303,8 @@ fn uncloneable_option(json: &Json) -> Option<Vec<u8>> {
     }
     let rules = json.get(b"rules")?.as_object()?;
     let (id, why) = rules.iter().find_map(|it| Some((&it.0, why(&it.1)?)))?;
-    Some([b"Key \"rules\": Key \"", &id[..], b"\": ", why].concat())
+    let why = RuleProblem::Uncloneable(why.into());
+    Some(ConfigError::Rule(id[..].into(), why))
 }
 
 /// `ValidationStrategy.object`
@@ -262,24 +313,23 @@ fn is_object(value: &Json) -> bool {
 }
 
 /// How `flatConfigSchema` validates `linterOptions`.
-fn validate_linter_options(value: &Json) -> Option<Vec<u8>> {
+fn validate_linter_options(value: &Json) -> Option<ConfigError> {
     if !is_object(value) {
-        return Some(b"Expected an object.".to_vec());
+        return Some(ConfigError::NotAnObject);
     }
     let is_severity = |it: &Json| crate::linter::severity_of(it).is_some();
     for (key, value) in value.as_object().unwrap_or_default() {
-        let problem: Option<&[u8]> = match &key[..] {
-            b"noInlineConfig" => value.as_bool().is_none().then_some(b"Expected a boolean."),
+        let problem = match &key[..] {
+            b"noInlineConfig" => (value.as_bool().is_none()).then_some(ConfigError::NotABoolean),
             b"reportUnusedDisableDirectives" => (!is_severity(value) && value.as_bool().is_none())
-                .then_some(
-                    b"Expected one of: \"error\", \"warn\", \"off\", 0, 1, 2, or a boolean.",
-                ),
-            b"reportUnusedInlineConfigs" => (!is_severity(value))
-                .then_some(b"Expected one of: \"error\", \"warn\", \"off\", 0, 1, or 2."),
-            _ => return Some([b"Unexpected key \"", &key[..], b"\" found."].concat()),
+                .then_some(ConfigError::NotASeverityOrBoolean),
+            b"reportUnusedInlineConfigs" => {
+                (!is_severity(value)).then_some(ConfigError::NotASeverity)
+            }
+            _ => return Some(ConfigError::UnexpectedKey(key[..].into())),
         };
         if let Some(problem) = problem {
-            return Some([b"Key \"", &key[..], b"\": ", problem].concat());
+            return Some(ConfigError::InKey(key[..].into(), Box::new(problem)));
         }
     }
     None
@@ -287,57 +337,55 @@ fn validate_linter_options(value: &Json) -> Option<Vec<u8>> {
 
 /// `ObjectSchema.validate` with `flatConfigSchema`. Returns what's wrong with a config object. ESLint only validates an
 /// object when it's merged, so only if it matches a file.
-fn validate_object(entries: &[(Vec<u8>, Json)]) -> Option<Vec<u8>> {
-    let expected_object = || Some(b"Expected an object.".to_vec());
+fn validate_object(entries: &[(Vec<u8>, Json)]) -> Option<ConfigError> {
     for (key, value) in entries {
-        let problem: Option<Vec<u8>> = match &key[..] {
+        let problem = match &key[..] {
             b"basePath" | b"files" | b"ignores" | b"language" | b"processor" => None,
-            b"name" if value.as_str().is_none() => Some(b"Property must be a string.".to_vec()),
+            b"name" if value.as_str().is_none() => Some(ConfigError::NotAString),
             b"name" => None,
-            b"settings" | b"languageOptions" if !is_object(value) => expected_object(),
+            b"settings" | b"languageOptions" if !is_object(value) => Some(ConfigError::NotAnObject),
             b"settings" | b"languageOptions" => None,
             b"linterOptions" => validate_linter_options(value),
             b"plugins" => match value {
                 Json::Object(_) => None,
-                Json::Array(_) => Some(
-                    b"This appears to be in eslintrc format (array of strings) rather than flat config format (object)."
-                        .to_vec(),
-                ),
-                _ => expected_object(),
+                Json::Array(_) => Some(ConfigError::EslintrcPlugins),
+                _ => Some(ConfigError::NotAnObject),
             },
             // Bun's own keys. See `Config::from_flat_json_with_plugins`.
-            b"$changesLinter" | b"$defaultOptions" | b"$framework" | b"$gitignoreLines" | b"$globsOfBun"
-            | b"$ignorePatterns" | b"$jsPlugins" | b"$otherPlugins" | b"$packageType" | b"$parser" | b"$pluginModules" | b"$processor"
-            | b"$severityByKind" | b"$source"
-            | b"$withoutWarnings" => None,
-            b"rules" if !is_object(value) => expected_object(),
-            b"rules" => (value.as_object().unwrap_or_default().iter())
+            b"$changesLinter" | b"$defaultOptions" | b"$framework" | b"$gitignoreLines"
+            | b"$globsOfBun" | b"$ignorePatterns" | b"$jsPlugins" | b"$otherPlugins"
+            | b"$packageType" | b"$parser" | b"$pluginModules" | b"$processor"
+            | b"$severityByKind" | b"$source" | b"$withoutWarnings" => None,
+            b"rules" if !is_object(value) => Some(ConfigError::NotAnObject),
+            b"rules" => match (value.as_object().unwrap_or_default().iter())
                 .find(|it| it.0 != b"__proto__" && RuleSetting::new(&it.0, &it.1).is_none())
-                .map(|(id, _)| {
-                    [
-                        b"Key \"",
-                        &id[..],
-                        b"\": Expected severity of \"off\", 0, \"warn\", 1, \"error\", or 2.",
-                    ]
-                    .concat()
-                }),
-            b"env" | b"extends" | b"globals" | b"ignorePatterns" | b"noInlineConfig"
-            | b"overrides" | b"parser" | b"parserOptions" | b"reportUnusedDisableDirectives"
-            | b"root" => Some(
-                b"This appears to be in eslintrc format rather than flat config format.".to_vec(),
-            ),
-            _ => return Some([b"Unexpected key \"", &key[..], b"\" found."].concat()),
+            {
+                Some((id, _)) => {
+                    return Some(ConfigError::Rule(id[..].into(), RuleProblem::Severity));
+                }
+                None => None,
+            },
+            b"env"
+            | b"extends"
+            | b"globals"
+            | b"ignorePatterns"
+            | b"noInlineConfig"
+            | b"overrides"
+            | b"parser"
+            | b"parserOptions"
+            | b"reportUnusedDisableDirectives"
+            | b"root" => Some(ConfigError::EslintrcKey),
+            _ => return Some(ConfigError::UnexpectedKey(key[..].into())),
         };
         if let Some(problem) = problem {
-            return Some([b"Key \"", &key[..], b"\": ", &problem].concat());
+            return Some(ConfigError::InKey(key[..].into(), Box::new(problem)));
         }
     }
     None
 }
 
 impl Reader<'_> {
-    pub(super) fn note(&mut self, parts: &[&[u8]]) {
-        let note = parts.concat();
+    pub(super) fn note(&mut self, note: Note) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
         }
@@ -346,19 +394,12 @@ impl Reader<'_> {
     /// Warns that an oxlint config turns off `id`, which isn't a rule. oxlint rejects such a config. Bun has the rules
     /// of one oxlint version, so a config for a later version can list a rule that Bun doesn't know.
     fn note_unknown_disabled_rule(&mut self, id: &[u8]) {
-        let hint = match self.registry.why_missing(id) {
+        let close = match self.registry.why_missing(id) {
             Missing::PluginHasNoRules(_) => return,
-            Missing::Unknown(Some(close)) => [b"Did you mean \"", &close[..], b"\"?"].concat(),
-            Missing::Unknown(None) | Missing::Formatting => {
-                b"It has no effect. Fix the name or remove it.".to_vec()
-            }
+            Missing::Unknown(close) => close,
+            Missing::Formatting => None,
         };
-        self.note(&[
-            b"Unknown rule \"",
-            id,
-            b"\" is turned off in the oxlint config\n  ",
-            &hint,
-        ]);
+        self.note(Note::UnknownDisabledRule(id.into(), close));
     }
 
     /// Adds advice if the built-in rules that replace the plugin registered as `prefix` follow a later version than the
@@ -375,16 +416,13 @@ impl Reader<'_> {
         if minor_of(installed).is_none_or(|it| Some(it) >= minor_of(ours.as_bytes())) {
             return;
         }
-        let line = [
-            package,
-            b" ",
-            installed,
-            b" is installed, but bun lint's built-in rules match ",
-            ours.as_bytes(),
-        ]
-        .concat();
-        if !self.advice.contains(&line) {
-            self.advice.push(line);
+        let older = OlderPlugin {
+            package: package.into(),
+            installed: installed.into(),
+            ours,
+        };
+        if !self.advice.contains(&older) {
+            self.advice.push(older);
         }
     }
 
@@ -403,15 +441,10 @@ impl Reader<'_> {
             // There's no way to tell which files a function matches. Linting fewer files than ESLint and finding no
             // problems is worse than not linting.
             _ => {
-                let index = self.objects.len().saturating_sub(self.defaults).to_string();
-                Err(ConfigError::new(&[
-                    &config_name(json),
-                    b"Key \"",
-                    key.as_bytes(),
-                    b"\": Functions are not supported, at user-defined index ",
-                    index.as_bytes(),
-                    b".\nFlatCompat from @eslint/eslintrc creates one for each \"overrides\" and \"ignorePatterns\" entry.",
-                ]))
+                let index = self.objects.len().saturating_sub(self.defaults);
+                let error = Box::new(ConfigError::FunctionPattern(index));
+                let error = ConfigError::InKey(key.as_bytes().into(), error);
+                Err(in_object(json, error))
             }
         });
         patterns.collect()
@@ -444,13 +477,9 @@ impl Reader<'_> {
                 continue;
             }
             let id = &id[..];
-            let (prefix, name) = parse_rule_id(id);
+            let prefix = parse_rule_id(id).0;
             let Some(mut setting) = RuleSetting::new(id, value) else {
-                return Err(ConfigError::new(&[
-                    b"Key \"rules\": Key \"",
-                    id,
-                    b"\": Expected severity of \"off\", 0, \"warn\", 1, \"error\", or 2.",
-                ]));
+                return Err(ConfigError::Rule(id.into(), RuleProblem::Severity));
             };
             let is_about_layout = self.formatting_rule(id).is_some();
             if !is_about_layout && let Some(found) = find_js_rule(&self.js_plugins, id) {
@@ -459,23 +488,16 @@ impl Reader<'_> {
                     if self.flavor != ConfigFlavor::Oxlint && setting.severity == Severity::Off {
                         continue;
                     }
-                    return Err(ConfigError::new(&[
-                        b"Rule '",
-                        name,
-                        b"' not found in plugin '",
-                        prefix,
-                        b"'",
-                    ]));
+                    return Err(ConfigError::RuleNotInPlugin(id.into()));
                 };
                 // oxlint checks every entry's options before it lints, even if the entry is off or in an override that
                 // matches no file. ESLint only checks them for the files where the rule is on. oxlint doesn't check an
                 // entry without options, even if the schema asks for some.
                 if self.flavor == ConfigFlavor::Oxlint
                     && !setting.options.is_empty()
-                    && let Err(lines) = crate::linter::schema::validate_js(rule, &setting.options)
+                    && let Err(why) = crate::linter::schema::validate_js(rule, &setting.options)
                 {
-                    let message = super::oxlint_js_options_error(rule, &setting.options, &lines);
-                    return Err(ConfigError { message });
+                    return Err(super::oxlint_js_options_error(rule, &setting.options, why));
                 }
                 // A worker only gets JSON.
                 let kind = setting
@@ -483,13 +505,8 @@ impl Reader<'_> {
                     .iter()
                     .find_map(crate::linter::schema::placeholder);
                 if let (Some(kind), true) = (kind, setting.severity != Severity::Off) {
-                    return Err(ConfigError::new(&[
-                        b"Key \"rules\": Key \"",
-                        id,
-                        b"\": Options for a rule that runs in JavaScript must be JSON, not ",
-                        kind,
-                        b".",
-                    ]));
+                    let why = RuleProblem::NotJson(kind.into());
+                    return Err(ConfigError::Rule(id.into(), why));
                 }
                 setting.plugin = prefix.into();
                 settings.push(setting);
@@ -569,52 +586,36 @@ impl Reader<'_> {
     /// `assertValidBaseConfig`, plus what `wrapConfigErrorWithDetails` adds.
     fn validate_base(&self, json: &Json) -> Result<(), ConfigError> {
         let is_matcher = |it: &Json| it.as_str().is_some() || it.get(b"$unserializable").is_some();
-        let only_matchers: &[u8] = b"Expected array to only contain strings and functions";
-        let problem: Option<(&[u8], &[u8])> = match json {
-            Json::Null => Some((b"", b"Unexpected null config")),
+        let problem = match json {
+            Json::Null => Some(InvalidBase::Null),
             Json::Object(_) => None,
-            _ => Some((b"", b"Unexpected non-object config")),
+            _ => Some(InvalidBase::NotAnObject),
         };
         let problem = problem.or_else(|| {
             let base_path = json.get(b"basePath")?;
-            (base_path.as_str().is_none())
-                .then_some((&b"basePath"[..], &b"Expected value to be a string"[..]))
+            (base_path.as_str().is_none()).then_some(InvalidBase::BasePath)
         });
         let problem = problem.or_else(|| {
             let Some(files) = json.get(b"files")?.as_array().filter(|it| !it.is_empty()) else {
-                return Some((b"files", b"Expected value to be a non-empty array"));
+                return Some(InvalidBase::Files);
             };
             files.iter().find_map(|item| match item {
                 Json::Array(all) if all.iter().all(is_matcher) => None,
-                Json::Array(_) => Some((&b"files"[..], only_matchers)),
+                Json::Array(_) => Some(InvalidBase::ListInFiles),
                 item if is_matcher(item) => None,
-                _ => Some((
-                    b"files",
-                    b"Items must be a string, a function, or an array of strings and functions",
-                )),
+                _ => Some(InvalidBase::ItemOfFiles),
             })
         });
         let problem = problem.or_else(|| match json.get(b"ignores")?.as_array() {
-            None => Some((&b"ignores"[..], &b"Expected value to be an array"[..])),
+            None => Some(InvalidBase::Ignores),
             Some(all) if all.iter().all(is_matcher) => None,
-            Some(_) => Some((b"ignores", only_matchers)),
+            Some(_) => Some(InvalidBase::ItemOfIgnores),
         });
-        let Some((key, message)) = problem else {
+        let Some(problem) = problem else {
             return Ok(());
         };
-        let key = match key {
-            b"" => Vec::new(),
-            key => [b"Key \"", key, b"\": "].concat(),
-        };
-        let index = self.objects.len().saturating_sub(self.defaults).to_string();
-        Err(ConfigError::new(&[
-            &config_name(json),
-            &key,
-            message,
-            b" at user-defined index ",
-            index.as_bytes(),
-            b".",
-        ]))
+        let index = self.objects.len().saturating_sub(self.defaults);
+        Err(in_object(json, ConfigError::InvalidBase(problem, index)))
     }
 
     /// Reads one object of a flat config, without its `extends`.
@@ -651,8 +652,8 @@ impl Reader<'_> {
                 lines: Some(IgnoreLines::of_bunfig(&strings_of(Some(lines)))),
             });
         }
-        if let Some(message) = validate_object(entries).or_else(|| uncloneable_option(json)) {
-            object.error = Some([&config_name(json)[..], &message].concat());
+        if let Some(error) = validate_object(entries).or_else(|| uncloneable_option(json)) {
+            object.error = Some(in_object(json, error));
             return Ok(object);
         }
         for (prefix, name) in json
@@ -729,7 +730,7 @@ impl Reader<'_> {
         object.language = json.get(b"language").and_then(Json::as_str).map(Box::from);
         object.processor = json.get(b"processor").and_then(Json::as_str).map(Box::from);
         object.source = json.get(b"$source").cloned();
-        object.parser_location = json.get(b"$parser").cloned();
+        object.parser_location = json.get(b"$parser").cloned().map(Ok);
         object.changes_linter = json.get(b"$changesLinter").is_some();
         let framework = json.get(b"$framework").and_then(Json::as_str);
         let mut packages = Frameworks::PACKAGES.iter();
@@ -755,9 +756,7 @@ impl Reader<'_> {
             return Ok(());
         };
         let Some(extends) = extends.as_array() else {
-            return Err(ConfigError::new(&[
-                b"The `extends` property must be an array.",
-            ]));
+            return Err(ConfigError::ExtendsIsNotAnArray);
         };
         let own: Vec<(Vec<u8>, Json)> = (json.as_object().unwrap_or_default().iter())
             .filter(|it| it.0 != b"extends")
@@ -774,13 +773,7 @@ impl Reader<'_> {
             match element {
                 Json::String(name) => match presets::find(name) {
                     Some(preset) => extensions.extend(preset),
-                    None => {
-                        return Err(ConfigError::new(&[
-                            b"Plugin config \"",
-                            name,
-                            b"\" not found.",
-                        ]));
-                    }
+                    None => return Err(ConfigError::PresetNotFound(name[..].into())),
                 },
                 Json::Array(items) => extensions.extend(items.iter().cloned()),
                 element => extensions.push(element.clone()),
@@ -788,15 +781,13 @@ impl Reader<'_> {
         }
         for extension in extensions {
             let Some(mut entries) = extension.into_object() else {
-                return Err(ConfigError::new(&[b"Unexpected non-object config."]));
+                return Err(ConfigError::NonObjectConfig);
             };
             if entries.iter().any(|it| it.0 == b"basePath") {
-                return Err(ConfigError::new(&[
-                    b"'basePath' in `extends` is not allowed.",
-                ]));
+                return Err(ConfigError::BasePathInExtends);
             }
             if entries.iter().any(|it| it.0 == b"extends") {
-                return Err(ConfigError::new(&[b"Nested 'extends' is not allowed."]));
+                return Err(ConfigError::NestedExtends);
             }
             let find = |entries: &[(Vec<u8>, Json)], key: &[u8]| {
                 entries.iter().find(|it| it.0 == key).map(|it| it.1.clone())
@@ -1032,11 +1023,7 @@ impl Reader<'_> {
         };
         let mut named = self.js_locations.iter().take(self.named);
         match named.any(|it| *it.0 == *prefix && !is_same(&it.1)) {
-            true => Err(ConfigError::new(&[
-                b"The plugin \"",
-                prefix,
-                b"\" is loaded twice: here, and by plugins in bunfig.toml or --plugin",
-            ])),
+            true => Err(ConfigError::PluginLoadedTwice(prefix.into())),
             false => Ok(()),
         }
     }
@@ -1084,10 +1071,8 @@ impl Reader<'_> {
                 || self.plugins_handing_back.contains(prefix)
                 || location.get(b"described").is_some()
             {
-                self.js_plugins.push(load(location, prefix).map_err(|why| {
-                    let why = why.message();
-                    ConfigError::new(&[b"Failed to load the plugin \"", prefix, b"\": ", &why])
-                })?);
+                let not_loaded = |why| ConfigError::PluginNotLoaded(prefix.clone(), why);
+                (self.js_plugins).push(load(location, prefix).map_err(not_loaded)?);
                 self.js_plugin_location_indices.push(location_index as u32);
             }
             // From here on only its location is needed.

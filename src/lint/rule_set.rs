@@ -65,7 +65,7 @@ pub trait RuleSet: Starts + Sized + 'static {
     /// [`Rule::new`](crate::rule::Rule::new). `None` if no rule has the number.
     fn build(rule: u16, options: &Options) -> Option<Self>;
     /// [`Rule::validate`](crate::rule::Rule::validate)
-    fn validate(rule: u16, options: &Options) -> Result<(), Vec<u8>>;
+    fn validate(rule: u16, options: &Options) -> Result<(), crate::rule::OptionsError>;
     /// The rule's number.
     fn number(&self) -> u16;
 }
@@ -251,7 +251,7 @@ macro_rules! rules_as_a_set {
             }
 
             #[inline]
-            pub fn validate(local_index: u16, options: &$crate::options::Options) -> Result<(), Vec<u8>> {
+            pub fn validate(local_index: u16, options: &$crate::options::Options) -> Result<(), $crate::rule::OptionsError> {
                 $(if local_index == LocalIndex::$module as u16 {
                     return <rules::$module::$rule as $crate::rule::Rule>::validate(options);
                 })*
@@ -374,7 +374,7 @@ macro_rules! rule_sets {
             }
 
             #[inline]
-            fn validate(rule: u16, options: &$crate::options::Options) -> Result<(), Vec<u8>> {
+            fn validate(rule: u16, options: &$crate::options::Options) -> Result<(), $crate::rule::OptionsError> {
                 $(if let Some(local_index) = (rule as usize).checked_sub(Crate::$name.offset())
                     && local_index < $from::Rules::COUNT
                 {

@@ -624,6 +624,24 @@ pub(super) fn finalize_bundle(
         )?;
     }
 
+    // Pass 2 visits all client importers, including each affected framework entry point.
+    for bundle in &mut dev.route_bundles {
+        let route_bundle::Data::Framework(framework) = &bundle.data else {
+            continue;
+        };
+        if bundle.client_bundle.is_none() && framework.cached_client_bundle_url.get().is_none() {
+            continue;
+        }
+        let route = dev.router.route_ptr(framework.route_index);
+        let Some(client_file) = dev.router.type_ptr_const(route.r#type).client_file else {
+            continue;
+        };
+        let client_file = from_opaque_file_id::<{ bake::Side::Client }>(client_file);
+        if ctx.gts.client_bits.is_set(client_file.get() as usize) {
+            bundle.invalidate_client_bundle(&mut dev.source_maps);
+        }
+    }
+
     dev.offer_unchanged_files();
 
     // Index all failed files now that the incremental graph has been updated.
@@ -957,6 +975,10 @@ pub(super) fn finalize_bundle(
 
             // Send the JS chunk
             if dev.graphs.client.current_chunk_len > 0 {
+                if dev.graphs.incremental_result.had_adjusted_edges {
+                    ctx.gts.clear();
+                    dev.graphs.include_cached_imports(ctx.gts);
+                }
                 let script_id = 'h: {
                     // Matches the bundler's `ContentHasher` hash (XxHash64).
                     let mut source_map_hash = bun_hash::XxHash64Streaming::new(0x4b12);

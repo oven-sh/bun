@@ -105,11 +105,9 @@ const isIndex = key => `${key >>> 0}` === key && key !== "4294967295";
 const hasOnlyElements = x =>
   $prelude.isRegular(x) && $prelude.addedKeys(x).every(key => key === "length") && !includes.call(x, undefined);
 /** Its members may be elsewhere too, so the engine must not clone it by itself. */
-function isContainerOfEngine(x) {
-  if (!$prelude.isHost(x) || types.isProxy(x)) return false;
-  if (Array.isArray(x) || types.isMap(x) || types.isSet(x)) return true;
-  return (Object.getPrototypeOf(x) ?? Object.prototype) === Object.prototype && !(Symbol.toStringTag in x);
-}
+const isContainerOfEngine = x =>
+  $prelude.isHostRecord(x) ||
+  ($prelude.isHost(x) && !types.isProxy(x) && (Array.isArray(x) || types.isMap(x) || types.isSet(x)));
 /** Whether "copyOfError" runs no code of the program. */
 const isInertError = error =>
   ["name", "message", "stack"].every(key => {
@@ -145,6 +143,7 @@ class Copier {
   #object(x) {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
     if ($prelude.isNative(x) && !(this.calls && isContainerOfEngine(x))) return this.#keep(x, this.#native(x));
+    if ($prelude.isHostRecord(x)) return this.#properties(x, this.#keep(x, {}));
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
     if (types.isMap(x)) {
       const copy = this.#keep(x, new Map());

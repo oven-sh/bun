@@ -75,6 +75,8 @@ With no config, `bun lint` turns on the rules that catch real bugs:
 
 Likely bugs are errors. Unused code, style suggestions, and code that people often write on purpose, like `while (match = re.exec(text))`, are warnings. A warning doesn't fail the run.
 
+If your `package.json` depends on `oxlint` or `vite-plus`, `bun lint` uses oxlint's defaults instead, so it reports what oxlint reports. The React rules are off in oxlint's defaults. To turn one on, list the `react` plugin and the rule in an oxlint config, as you would for oxlint. `bun lint --doctor` says which defaults a project gets. See [Migrate from oxlint](/guides/lint/migrate-from-oxlint).
+
 A few defaults differ from ESLint's, so that ordinary code isn't reported:
 
 - `require()` is allowed in TypeScript files. Bun runs `import` and `require()` in the same file.

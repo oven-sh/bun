@@ -862,10 +862,14 @@ impl Run<'_> {
             By::Pointer => Cause::CallThroughPointer(effect),
             By::Write => Cause::WriteThroughPointer(effect),
             By::Call(mut by) => {
+                let is_write = match effect {
+                    Effect::ChangeForeignObject => false,
+                    Effect::WriteAnyCell | Effect::WriteCell | Effect::WriteBehindReference => true,
+                };
                 let mut chain = vec![self.program.fns[by].item.clone()];
                 while let Some(next) = self.graph.write_sets.writes[by]
                     .all
-                    .filter(|&it| it != by && !matches!(effect, Effect::ChangeForeignObject))
+                    .filter(|&it| it != by && is_write)
                 {
                     chain.push(self.program.fns[next].item.clone());
                     by = next;

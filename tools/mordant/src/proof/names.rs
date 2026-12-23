@@ -127,7 +127,7 @@ fn shadows(tcx: TyCtxt<'_>, pat: HirId, variable: HirId, name: Ident) -> bool {
         };
         let both = Option::zip(scopes.var_scope(pat.local_id), scopes.var_scope(local_id));
         // The scope of a `let` includes its value, which can't name the variable.
-        let is_in_value = |(id, it)| !matches!(it, Node::Arm(_)) && is_inside(tcx, pat, id);
+        let is_in_value = |(outer, it)| !matches!(it, Node::Arm(_)) && is_inside(tcx, pat, outer);
         matches!(it.kind, PatKind::Binding(_, id, it, _) if id != variable && it.name == name.name)
             && it.span.desugaring_kind().is_none()
             && (both.is_none_or(|(inner, outer)| scopes.is_subscope_of(inner, outer))

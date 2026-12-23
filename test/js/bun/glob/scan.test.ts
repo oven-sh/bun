@@ -25,6 +25,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import fg from "fast-glob";
 import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tempDirWithFiles, tmpdirSync } from "harness";
+import { mkfifo } from "mkfifo";
 import * as fs from "node:fs";
 import * as path from "path";
 import { createTempDirectoryWithBrokenSymlinks, prepareEntries, tempFixturesDir } from "./util";
@@ -1346,4 +1347,298 @@ test.skipIf(isWindows)("closes a directory that got the number of a closed stand
 test.skipIf(!isWindows)("./* from the root gives absolute paths below the root", () => {
   const entries = [...new Glob("./*").scanSync({ cwd: "/", absolute: true, onlyFiles: false })];
   expect(new Set(entries.map(entry => path.dirname(entry)))).toEqual(new Set([path.sep]));
+});
+
+// scan() walks on a thread of the pool. A relative cwd is resolved against the working directory when scan() is
+// called, not when that thread gets to it.
+describe.concurrent("scan() with a relative cwd", () => {
+  // a/sub and b/sub hold one file each, so a scan of "sub" tells in which directory it began.
+  const files = {
+    "a/sub/in-a.txt": "",
+    "b/sub/in-b.txt": "",
+    "b/only-in-b/in-only.txt": "",
+    "fixture.js": `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const root = process.cwd();
+      const a = path.join(root, "a");
+      const b = path.join(root, "b");
+      const fifos = fs.readdirSync(root).filter(name => name.startsWith("fifo")).map(name => path.join(root, name));
+
+      // Runs "during" while every thread of the pool waits in a read of a FIFO, so that nothing it queues can
+      // start. Without FIFOs the pool is free. "during" gives back what it queued in an object: a promise of
+      // its own would be awaited here, with the pool still held.
+      async function withPoolHeld(during) {
+        const reads = fifos.map(fifo => fs.promises.readFile(fifo));
+        const writers = [];
+        try {
+          const deadline = Date.now() + 30_000;
+          for (const fifo of fifos) {
+            for (;;) {
+              try {
+                // ENXIO until a thread of the pool has the FIFO open.
+                writers.push(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+                break;
+              } catch (error) {
+                if (error.code !== "ENXIO" || Date.now() > deadline) throw error;
+                await new Promise(resolve => setImmediate(resolve));
+              }
+            }
+          }
+          return await during();
+        } finally {
+          // A read ends when its FIFO has had a writer.
+          const unopened = fifos.slice(writers.length);
+          for (const writer of writers) fs.closeSync(writer);
+          for (const fifo of unopened) fs.closeSync(fs.openSync(fifo, "w"));
+          await Promise.all(reads);
+        }
+      }
+
+      const shown = found => (path.isAbsolute(found) ? "<root>/" + path.relative(root, found) : found).replaceAll("\\\\", "/");
+      const list = scan => Array.fromAsync(scan).then(found => found.map(shown).sort().join());
+
+      const scenarios = {
+        async chdir(rounds) {
+          const scans = {
+            "options": () => new Bun.Glob("*").scan({ cwd: "sub" }),
+            "string": () => new Bun.Glob("*").scan("sub"),
+            "with ./": () => new Bun.Glob("*").scan({ cwd: "./sub" }),
+            "dot": () => new Bun.Glob("sub/*").scan({ cwd: "." }),
+            "absolute: true": () => new Bun.Glob("*").scan({ cwd: "sub", absolute: true }),
+            "no cwd": () => new Bun.Glob("sub/*").scan(),
+          };
+          const listed = {};
+          for (const [name, start] of Object.entries(scans)) {
+            const results = new Set();
+            for (let round = 0; round < Number(rounds); round++) {
+              const scan = await withPoolHeld(async () => {
+                process.chdir(a);
+                const scan = list(start());
+                process.chdir(b);
+                return { listed: scan };
+              });
+              results.add(await scan.listed);
+            }
+            listed[name] = [...results];
+          }
+          return listed;
+        },
+
+        async worker() {
+          const worker = new Worker(path.join(root, "worker.js"));
+          const message = () =>
+            new Promise((resolve, reject) => {
+              worker.onmessage = event => resolve(event.data);
+              worker.onerror = event => reject(new Error(event.message));
+            });
+          try {
+            await message();
+            const scan = await withPoolHeld(async () => {
+              process.chdir(a);
+              const queued = message();
+              worker.postMessage("scan");
+              await queued;
+              process.chdir(b);
+              return { listed: message() };
+            });
+            return await scan.listed;
+          } finally {
+            worker.terminate();
+          }
+        },
+
+        // The directory of the call has no such cwd. The later one has.
+        async missing() {
+          const scan = await withPoolHeld(async () => {
+            process.chdir(a);
+            const scan = list(new Bun.Glob("*").scan({ cwd: "only-in-b" }));
+            process.chdir(b);
+            return { listed: scan.catch(({ code, syscall, path }) => ({ code, syscall, path })) };
+          });
+          return await scan.listed;
+        },
+
+        // The scan is of the parent, and the working directory of the call is gone before the walk starts.
+        async left() {
+          fs.mkdirSync("work");
+          const scan = await withPoolHeld(async () => {
+            process.chdir("work");
+            const scan = list(new Bun.Glob("*.js").scan({ cwd: ".." }));
+            process.chdir(path.join(a, "sub"));
+            fs.rmdirSync(path.join(root, "work"));
+            return { listed: scan };
+          });
+          return await scan.listed;
+        },
+
+        // More scans than the pool has threads, from a working directory that has no path any more.
+        async removed() {
+          fs.mkdirSync("gone");
+          process.chdir("gone");
+          fs.rmdirSync(path.join(root, "gone"));
+          const scans = await withPoolHeld(async () => ({
+            listed: Array.from({ length: 6 }, () => list(new Bun.Glob("*.js").scan({ cwd: ".." }))),
+          }));
+          return await Promise.all(scans.listed);
+        },
+
+        // The name that the working directory had goes to another directory.
+        async renamed() {
+          process.chdir(a);
+          fs.renameSync(a, path.join(root, "moved"));
+          fs.mkdirSync(path.join(a, "sub"), { recursive: true });
+          fs.writeFileSync(path.join(a, "sub", "in-another.txt"), "");
+          return await list(new Bun.Glob("*").scan({ cwd: "sub" }));
+        },
+
+        // The working directory is below a directory that the process cannot search.
+        async unsearchable() {
+          fs.mkdirSync("above/below/sub", { recursive: true });
+          fs.writeFileSync("above/below/sub/in-sub.txt", "");
+          process.chdir("above/below");
+          fs.chmodSync(path.join(root, "above"), 0o000);
+          try {
+            return await list(new Bun.Glob("*").scan({ cwd: "sub" }));
+          } finally {
+            fs.chmodSync(path.join(root, "above"), 0o755);
+          }
+        },
+
+        // A relative cwd that exists, and that is too long once the working directory is in front of it.
+        async long() {
+          let relative = "";
+          for (const length of [...Array(20).fill(200), 60]) {
+            relative = path.join(relative, "d".repeat(length));
+            fs.mkdirSync(relative);
+          }
+          fs.writeFileSync(path.join(relative, "deep.txt"), "");
+          try {
+            return await list(new Bun.Glob("*").scan({ cwd: relative }));
+          } finally {
+            // By its absolute path the tree is too long to remove.
+            fs.rmSync("d".repeat(200), { recursive: true });
+          }
+        },
+      };
+
+      scenarios[process.argv[2]](...process.argv.slice(3)).then(result => console.log(JSON.stringify(result)));
+    `,
+    "worker.js": `
+      onmessage = () => {
+        const scan = Array.fromAsync(new Bun.Glob("*").scan({ cwd: "sub" }));
+        postMessage("queued");
+        scan.then(found => postMessage(found.join()));
+      };
+      postMessage("ready");
+    `,
+  };
+  const poolThreads = 2;
+
+  // With `holdPool` the child has one FIFO for each thread of its pool, and holds them all while it queues a scan.
+  // FIFOs need POSIX.
+  async function run(scenario: string[], { holdPool }: { holdPool: boolean }) {
+    using dir = tempDir("glob-scan-relative-cwd", files);
+    if (holdPool) for (let i = 0; i < poolThreads; i++) mkfifo(path.join(String(dir), `fifo${i}`));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.js", ...scenario],
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: String(poolThreads) },
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { result: stdout && JSON.parse(stdout), stderr, exitCode };
+  }
+
+  const callTimeDirectory = {
+    "options": ["in-a.txt"],
+    "string": ["in-a.txt"],
+    "with ./": ["in-a.txt"],
+    "dot": ["sub/in-a.txt"],
+    "absolute: true": ["<root>/a/sub/in-a.txt"],
+    "no cwd": ["sub/in-a.txt"],
+  };
+
+  test.skipIf(isWindows)("lists the directory of the call when the pool is busy until after a chdir", async () => {
+    expect(await run(["chdir", "1"], { holdPool: true })).toEqual({
+      result: callTimeDirectory,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // With a free pool the walk races the chdir.
+  test("lists the directory of the call in every round of scan and chdir", async () => {
+    expect(await run(["chdir", "10"], { holdPool: false })).toEqual({
+      result: callTimeDirectory,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("a scan that a Worker starts lists the directory of the call after a chdir", async () => {
+    expect(await run(["worker"], { holdPool: true })).toEqual({ result: "in-a.txt", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isWindows)("a cwd that only the later directory has rejects after a chdir", async () => {
+    expect(await run(["missing"], { holdPool: true })).toEqual({
+      result: { code: "ENOENT", syscall: "open", path: "only-in-b" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("lists the parent of the call after the working directory is left and removed", async () => {
+    expect(await run(["left"], { holdPool: true })).toEqual({
+      result: "fixture.js,worker.js",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The ones below are what resolving the cwd at the call must not change.
+
+  // A removed directory has no path. Only Linux is known to resolve ".." from one.
+  test.skipIf(!isLinux)("lists the parent of a working directory that is removed", async () => {
+    expect(await run(["removed"], { holdPool: true })).toEqual({
+      result: Array(6).fill("fixture.js,worker.js"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Windows does not rename the working directory of a process.
+  test.skipIf(isWindows)("lists below the working directory after another directory took its name", async () => {
+    expect(await run(["renamed"], { holdPool: false })).toEqual({ result: "in-a.txt", stderr: "", exitCode: 0 });
+  });
+
+  // Root ignores the mode bits, and chmod on Windows cannot make a directory unsearchable.
+  test.skipIf(isWindows || isRoot)("lists below a working directory that has an unsearchable ancestor", async () => {
+    expect(await run(["unsearchable"], { holdPool: false })).toEqual({
+      result: "in-sub.txt",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Only Linux opens a relative path of 4,000 bytes.
+  test.skipIf(!isLinux)("lists a cwd that is too long as an absolute path", async () => {
+    expect(await run(["long"], { holdPool: false })).toEqual({ result: "deep.txt", stderr: "", exitCode: 0 });
+  });
+
+  test("a relative cwd that does not exist rejects with the relative path", async () => {
+    const scan = new Glob("*").scan({ cwd: "./glob-scan-missing-cwd/nested" });
+    await expect(Array.fromAsync(scan)).rejects.toMatchObject({
+      code: "ENOENT",
+      syscall: "open",
+      path: path.join("glob-scan-missing-cwd", "nested"),
+    });
+  });
+
+  test("an absolute pattern or an empty one does not open a relative cwd", async () => {
+    using dir = tempDir("glob-scan-unused-cwd", { "a.txt": "" });
+    const inDirectory = new Glob(path.join(String(dir), "*.txt")).scan({ cwd: "glob-scan-missing-cwd" });
+    expect(await Array.fromAsync(inDirectory)).toEqual([path.join(String(dir), "a.txt")]);
+    expect(await Array.fromAsync(new Glob("").scan({ cwd: "glob-scan-missing-cwd" }))).toEqual([]);
+  });
 });

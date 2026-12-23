@@ -618,8 +618,10 @@ function squeezeEntries(map) {
   map.$$table = table;
   map.$$buckets = table === old ? before : buckets;
 }
+const weakenSymbol = key => {};
+__native(weakenSymbol, key => void (typeof key === "symbol" && $c_symbol_weaken(key)));
 function weakKey(key, what) {
-  if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return key;
+  if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return (weakenSymbol(key), key);
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }
 class WeakMap {

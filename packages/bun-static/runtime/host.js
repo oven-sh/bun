@@ -24,8 +24,6 @@ const exposedIds = new Map();
 const shown = new Map();
 const shownIds = new Map();
 const environments = new Map();
-const symbols = new Map();
-const symbolIds = new Map();
 const takeInteger = () => $c_host_take_number() | 0;
 /** No id between the latest and this one has been used. A busy program runs out of them within hours. */
 let freshIds = MAX_ID;
@@ -36,7 +34,7 @@ function idToReuse() {
   "use rare";
   let id = nextId;
   do id = (id + 1) & MAX_ID;
-  while (!id || exposed.has(id) || shown.has(~id) || symbols.has(id) || environments.has(id));
+  while (!id || exposed.has(id) || shown.has(~id) || environments.has(id));
   return ((freshIds = 0), id);
 }
 
@@ -158,7 +156,7 @@ function symbolFor(key, description) {
   if (!registry.size)
     for (let n = 0, s; (s = $c_symbol_at(Symbol.iterator, n)) !== undefined; n++)
       if (s?.$$key) registry.set(s.$$key, s);
-  if (!registry.has(key) && registry.size < 4096) registry.set(key, newSymbol(description, key));
+  if ((registry.size < 4096 || key[0] !== "@") && !registry.has(key)) registry.set(key, newSymbol(description, key));
   return registry.get(key) ?? passingSymbol(key, description);
 }
 /** The rest of the registry has the distances of its symbols from Symbol.iterator, which do not keep them. */
@@ -229,9 +227,8 @@ function sendCopy(kind, a, b, c) {
 }
 function sendSymbol(x) {
   "use reserve";
-  if (!symbolIds.has(x)) (symbolIds.set(x, newId()), symbols.set(nextId, x));
   $c_host_number(Tag.SYMBOL);
-  $c_host_number(symbolIds.get(x));
+  $c_host_symbol(x);
   $c_host_text(x.$$key);
   sendPrimitive(x.$$description);
 }
@@ -281,14 +278,12 @@ function receive() {
   const id = takeInteger();
   if (tag === Tag.STATIC) return exposed.get(id) ?? $c_sys_trap("the engine keeping an object that it was only shown");
   if (tag === Tag.SYMBOL) {
-    const known = symbols.get(id);
+    const known = $c_symbol_with_id(Symbol.iterator, id);
     if (known !== undefined) return known;
     const key = $c_host_take_text();
     const description = takeInteger() === Tag.STRING ? $c_host_take_text() : undefined;
     const symbol = key ? symbolFor(key, description) : newSymbol(description, key);
-    symbolIds.set(symbol, id);
-    symbols.set(id, symbol);
-    return symbol;
+    return ($c_symbol_pair(symbol, id), symbol);
   }
   if (__mentions.gifts && tag === Tag.GIFT) return receiveGift(id);
   if (tag === Tag.BUILTIN) return builtinAt(id);

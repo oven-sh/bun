@@ -17,13 +17,15 @@ struct Elements {
   }
   P at(u64 n) { return data + n * size; }
   V first(u64 n) { return steps.empty() ? 0 : follow(at(n), steps[0]); }
+  // A list of symbols has no steps.
+  V key(u64 n) { return steps.empty() && size >= 4 ? UNTYPED(R, at(n)) : first(n); }
   void each(u64 n, auto visit) { for (auto step : steps) visit(follow(at(n), step)); }
 };
 // Or -1.
 static i64 weak_next_dead(P list, u64 from) {
   // Or the room that dead entries take would put off the collection that finds them.
   if (!from && LEN(list) >= 4096 && 256l * LEN(list) > full_work) collect(FULLY);
-  for (Elements keys(list); from < LEN(list); from++) if (keys.first(from) == DEAD_KEY) return from;
+  for (Elements keys(list); from < LEN(list); from++) if (keys.key(from) == DEAD_KEY) return from;
   return -1;
 }
 // Fills a table of a Map with those of the first entries of another that are not deleted. They may be the same.
@@ -65,8 +67,51 @@ static void drop_loose_targets(std::span<const u8> is_alive) {
     if (V t = loose_targets.items[n]; t && !is_alive[loose_targets.items[n + 1]] && ELEMENT(t, 0) != HOLE) remove_entry(t, DATA(t), 1);
 }
 
+// The marker does not see symbols. So it sets aside the entries of those that are not known to be in use, and notes what only their values lead to.
+static struct SymbolSearch {
+  WTF::Vector<B> is_used;
+  WTF::Vector<Waiting> entries {};
+  // As "live_bits", from "first_own" on.
+  WTF::Vector<u64> aside {};
+}* symbol_search;
+static void clear_entry(Waiting w) {
+  Elements keys(R_P(w.keys)), values(R_P(w.values ?: w.keys));
+  if (w.values) UNTYPED(R, keys.at(w.at)) = DEAD_KEY, memset(values.at(w.at), 0, values.size);
+  // An array of the image may have been visited twice.
+  else if (keys.first(w.at) != HOLE) remove_entry(w.keys, keys.at(w.at), 1);
+}
+// A full collection has to follow before any symbol is used again, since a weak reference may still lead to one of the values.
+RARE void drop_symbol_entries(void) {
+  SymbolSearch search { WTF::Vector<B>(symbol_bytes / 16, [](size_t) { return false; }) };
+  // The engine may still have these.
+  if (the_bridge) for (R own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
+  auto is_used = [&](Waiting w) { return search.is_used[symbol_number(w.key)]; };
+  auto is_searched = [](R cell) {
+    u64 n = (cell - first_own()) / GRANULE;
+    return is_marked_cell(cell) && !(n / 64 < symbol_search->aside.size() && symbol_search->aside[n / 64] >> n % 64 & 1);
+  };
+  symbol_search = &search;
+  // Each round follows one more step from a value to a key. The last takes all values for alive.
+  for (u32 rounds = 6; rounds--;) {
+    search.entries.shrink(0), collect(AMID_OBJECT | FULLY);
+    if (search.entries.isEmpty()) break;
+    if (!rounds) search.aside.clear();
+    WTF::Vector<std::pair<P, R>> blanked;
+    auto blank = [&](R list, u32 at) {
+      Elements all(R_P(list));
+      for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4) if (R was = UNTYPED(R, word); is_new_symbol(was)) blanked.append({ word, was }), UNTYPED(R, word) = 0;
+    };
+    for (Waiting w : search.entries) if (blank(w.keys, w.at); rounds) blank(w.values ?: w.keys, w.at + !w.values);
+    note_used_symbols(search.is_used.mutableSpan(), (P)__builtin_frame_address(0), is_searched);
+    for (auto [word, was] : blanked) UNTYPED(R, word) = was;
+    if (rounds && std::ranges::any_of(search.entries, is_used)) continue;
+    for (rounds = 0; Waiting w : search.entries) if (!is_used(w)) clear_entry(w);
+  }
+  symbol_search = nullptr;
+}
+
 static void hide_weak_lists(Marker& m) {
-  if (question) m.idle_limit = 0;
+  if (question || symbol_search) m.idle_limit = 0;
   if (m.is_young()) return;
   hidden_lists = { (Hidden*)Scratch::malloc(weak_lists.length * sizeof(Hidden)), weak_lists.length };
   for (u64 n = 0; n < weak_lists.length; n++) hidden_lists[n] = hide(m, weak_lists.items[n]);
@@ -86,8 +131,10 @@ static void settle_weakly(Marker& m) {
   List<Hidden*> unreached;
   for (u64 n = 0; n < hidden_lists.size(); n += 2) unreached.append(&hidden_lists[n]);
   auto mark = [&](V v) { m.mark(v); };
+  SymbolSearch* search = m.verifies ? nullptr : symbol_search;
   auto try_entry = [&](Waiting w) {
     if (m.work += 8; m.is_dead(w.key)) return false;
+    if (UNLIKELY(search) && is_new_symbol(w.key) && !search->is_used[symbol_number(w.key)]) return search->entries.append(w), true;
     return w.values ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)), true;
   };
   auto try_lists = [&](Hidden* h) {
@@ -96,7 +143,7 @@ static void settle_weakly(Marker& m) {
     Elements keys(R_P(h[0].list)), values(R_P(h[1].list));
     // An entry may be half made.
     u32 whole = std::min(h[0].length, h[1].length);
-    for (u32 n = 0; n < whole; n++) if (Waiting w { (R)keys.first(n), h[0].list, h[1].list, n }; !try_entry(w)) waiting.append(w);
+    for (u32 n = 0; n < whole; n++) if (Waiting w { (R)keys.key(n), h[0].list, h[1].list, n }; !try_entry(w)) waiting.append(w);
     for (u32 n = whole; n < h[0].length; n++) keys.each(n, mark);
     for (u32 n = whole; n < h[1].length; n++) values.each(n, mark);
     return true;
@@ -118,6 +165,13 @@ static void settle_weakly(Marker& m) {
     }
   };
   if (settle_entries(), m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
+  if (std::exchange(search, nullptr)) {
+    std::span bits(live_bits + first_own() / GRANULE / 64, live_bits + page_top * PAGE / GRANULE / 64);
+    symbol_search->aside = std::span<const u64>(bits);
+    for (Waiting w : symbol_search->entries) try_entry(w);
+    m.finish(), settle_entries();
+    for (u64 n = 0; n < bits.size(); n++) symbol_search->aside[n] ^= bits[n];
+  }
   if (question && !m.verifies) {
     for (Hidden h : question->lists) if (h.list) m.mark(h.list);
     m.finish();
@@ -134,12 +188,7 @@ static void settle_weakly(Marker& m) {
     m.finish(), settle_entries();
   }
   m.weak_edges.shrink(0);
-  for (Waiting w : waiting) {
-    Elements keys(R_P(w.keys)), values(R_P(w.values ?: w.keys));
-    if (w.values) UNTYPED(R, keys.at(w.at)) = DEAD_KEY, memset(values.at(w.at), 0, values.size);
-    // An array of the image may have been visited twice.
-    else if (keys.first(w.at) != HOLE) remove_entry(w.keys, keys.at(w.at), 1);
-  }
+  for (Waiting w : waiting) clear_entry(w);
 }
 
 // Empties the elements that nothing else leads to.

@@ -91,6 +91,10 @@ struct Bridge {
   HashMap<u64, JSC::Symbol*> symbols;
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
+  // Those of the program. These do not keep them: see unpair_symbols.
+  HashMap<u32, R> own_symbols;
+  HashMap<R, u32> own_symbol_ids;
+  u32 last_symbol_id { 0 };
 
   Hosts hosts;
   WTF::Vector<u32> free_ids;
@@ -427,6 +431,12 @@ static i32 host_id(JSObject* o) {
   BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
   u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
+  return id;
+}
+static i32 new_symbol_id(void) {
+  u32& id = BRIDGE.last_symbol_id;
+  do id = id % INT32_MAX + 1;
+  while (BRIDGE.symbols.contains(table_key(id)) || BRIDGE.own_symbols.contains(id));
   return id;
 }
 static void add_symbol(JSC::Symbol* symbol, i32 id) {
@@ -892,10 +902,12 @@ static void put_value(JSValue x) {
   }
   auto* symbol = JSC::asSymbol(x);
   B is_new = !BRIDGE.symbol_ids.contains(symbol);
-  if (is_new) add_symbol(symbol, ~BRIDGE.symbols.size());
+  if (is_new) add_symbol(symbol, new_symbol_id());
   put(Tag::Symbol), put(BRIDGE.symbol_ids.get(symbol));
   if (!is_new) return;
-  put_text(BRIDGE.unsent_symbols.take(symbol));
+  // The program may have lost it since "prepare_symbol".
+  String key = BRIDGE.unsent_symbols.take(symbol);
+  put_text(key.isNull() && symbol->uid().symbolRegistry() ? makeString('@', StringView(&symbol->uid())) : key);
   symbol->uid().isNullSymbol() ? put(Tag::Undefined) : (put(Tag::String), put_text(&symbol->uid()));
 }
 INLINE void start_message(void) {

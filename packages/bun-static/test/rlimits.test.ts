@@ -172,3 +172,19 @@ test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
   for (let megabytes = 448; megabytes < 800; megabytes += 16)
     expect(await within(cwd, "-v", megabytes)).toEqual(prints(true));
 });
+
+test.skipIf(!hasTier || isASAN).each(["inference", "parts"])("a crowd waits for room, --without %s", async without => {
+  using cwd = await build(
+    `async function fetch(request) {
+      const list = await request.json();
+      return await new Promise(resolve => setTimeout(resolve, 300)), new Response(String(list.length));
+    }
+    console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
+    "--without=" + without,
+  );
+  await using server = Bun.spawn(["sh", "-c", "ulimit -v 700000 && exec ./main"], { cwd: String(cwd), env: bunEnv });
+  const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+  const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
+  const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
+  expect(new Set(await Promise.all(Array.from({ length: 250 }, ask)))).toEqual(new Set(["3000"]));
+});

@@ -23,6 +23,14 @@ RARE void look_at_limits(void) {
 }
 static void look_unless_recent(Seconds age) { if (MonotonicTime::now() > growth.looked_at + age) look_at_limits(); }
 INLINE B lacks_room_beside_heap(u64 bytes) { return UNLIKELY(lean.is_on) && 4 * bytes > growth.share && still_allowed().least() < bytes; }
+// What clients send takes from the same addresses as the heap, and one read may announce megabytes.
+RARE MemoryLevel level_under_limit(void) {
+  NO_ROOT i64 most;
+  look_unless_recent(1_ms * (growth.left / 128e6));
+  most = i64_max(most, growth.left);
+  i64 reserve = i64_min(most / 4, WANTED_ROOM / 2);
+  return { (i64)growth.left - reserve / 4, STRESSING ? 0 : reserve, true };
+}
 
 // Free pieces go back to the system. They become rows of stacks, so a stray load still works, and nothing else is mapped there.
 

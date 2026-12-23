@@ -126,11 +126,11 @@ RARE void relieve_both(void) {
   end_pressure();
 }
 
-// In parts, shedding.h has the last of it, unless a limit keeps the heap small.
+RARE MemoryLevel level_under_limit(void);
+// In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
-  B sheds = HAS_PARTS && last_heap_end() == HEAP_END;
-  i64 wanted = WANTED_ROOM * (last_heap_end() - HEAP) / (HEAP_END - HEAP);
-  return { room_in_heap() - (sheds ? wanted * 3 / 4 : wanted / 8), STRESSING ? 0 : wanted / 2, !sheds };
+  if (UNLIKELY(lean.is_on)) if (auto level = level_under_limit(); last_heap_end() < HEAP_END || level.left < level.reserve) return level;
+  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
 }
 // While clients wait.
 RARE void relieve_for_clients(void) {
@@ -139,6 +139,7 @@ RARE void relieve_for_clients(void) {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
     if (!scope.exception()) relieve_both(), scope.clearExceptionExceptTermination();
   }
+  if (lean.is_on) makes_room_beside_heap(2 * level_under_limit().reserve);
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
 static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients };

@@ -124,6 +124,20 @@ static B host_is_stream_step(u64 method, u64 source) {
   B is_step = kind == "ReadableStreamAsyncIterator"_s ? name == "next"_s : kind == "ReadableStreamDefaultReader"_s && name == "read"_s;
   return is_step && (latest = f->nativeFunction().taggedPtr(), latest_kind = o->classInfo(), true);
 }
+// Whether it is the iterator of a stream, with the methods that it came with and no others.
+static B host_is_usual_iterator(u64 id) {
+  JSObject* o = BRIDGE.hosts[id].get();
+  if (!o || !o->inherits<WebCore::JSReadableStreamAsyncIterator>() || o->structure()->didTransition()) return false;
+  auto& names = *o->vm().propertyNames;
+  JSObject* prototype = o->getPrototypeDirect().getObject();
+  auto offset_of = [&](auto& name) { return prototype->structure()->getConcurrently(name.impl()); };
+  auto is_native = [&](auto& name) {
+    auto offset = offset_of(name);
+    auto* f = JSC::isValidOffset(offset) ? dynamicDowncast<JSC::JSFunction>(prototype->getDirect(offset)) : nullptr;
+    return f && f->isNonBoundHostFunction();
+  };
+  return prototype && is_native(names.next) && is_native(names.returnKeyword) && !JSC::isValidOffset(offset_of(names.throwKeyword));
+}
 
 static B host_is_form_step(u64 next) { return BRIDGE.step_in_form && BRIDGE.hosts[next].object == BRIDGE.step_in_form; }
 // As in host.js. But for the first, a message to the program has that.

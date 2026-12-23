@@ -294,6 +294,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_watch: native("i", T.make(T.BOOL)),
   host_has_crumbs: native("", T.make(T.BOOL)),
   host_is_stream_step: native("ii", T.make(T.BOOL)),
+  host_is_usual_iterator: native("i", T.make(T.BOOL)),
   host_is_form_step: native("i", T.make(T.BOOL)),
   host_step_in_form: native("i", T.INT32),
   host_serializes: native("i", T.make(T.BOOL)),

@@ -404,6 +404,7 @@ function callWithCopy(f, self, bytes, isBuffer) {
 function stepsOfStream(iterator) {
   "use shared";
   "use rare";
+  if (!$c_host_is_usual_iterator(idOf(iterator) | 0)) return iterator;
   const next = iterator.next;
   if (!isStepOfStream(next, iterator)) return iterator;
   return { next: () => stepInStream(hostOnly(next), iterator), return: x => iterator.return(x) };

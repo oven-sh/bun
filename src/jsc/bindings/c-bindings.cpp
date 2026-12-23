@@ -402,17 +402,16 @@ extern "C" void bun_set_cloexec_from(int start);
 enum class DescriptorsAtExec : uint8_t {
     KeepInherited,
     KeepStdioAndIPC,
-    NamedByCaller,
 };
 
-static void setDescriptorsThatCrossExecve(bool closeInheritedFileDescriptors)
+extern "C" void bun_set_descriptors_at_exec(DescriptorsAtExec descriptors)
 {
     unset_cloexec(STDIN_FILENO);
     unset_cloexec(STDOUT_FILENO);
     unset_cloexec(STDERR_FILENO);
 
     // Every descriptor except stdin, stdout, stderr and IPC closes at the execve.
-    if (closeInheritedFileDescriptors) {
+    if (descriptors == DescriptorsAtExec::KeepStdioAndIPC) {
 #if OS(LINUX) || OS(FREEBSD)
         // It fails on a kernel older than 5.11 and under a seccomp policy that does not allow it.
         if (bun_close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) != 0)
@@ -420,7 +419,7 @@ static void setDescriptorsThatCrossExecve(bool closeInheritedFileDescriptors)
             bun_set_cloexec_from(3);
     }
 #if OS(LINUX)
-    if (!closeInheritedFileDescriptors) {
+    if (descriptors == DescriptorsAtExec::KeepInherited) {
         for (int fd : inheritedFileDescriptors())
             unset_cloexec(fd);
     }
@@ -437,11 +436,8 @@ static void setDescriptorsThatCrossExecve(bool closeInheritedFileDescriptors)
     }
 }
 
-extern "C" void on_before_reload_process_posix(DescriptorsAtExec descriptors)
+extern "C" void on_before_reload_process_posix()
 {
-    if (descriptors != DescriptorsAtExec::NamedByCaller)
-        setDescriptorsThatCrossExecve(descriptors == DescriptorsAtExec::KeepStdioAndIPC);
-
     // Reset caught dispositions so a SIGTERM arriving between here and execve isn't queued-then-
     // lost. Inherited SIG_IGN is left alone. SIGSEGV/SIGBUS/SIGSYS/RT/sigThreadSuspendResume are left
     // for execve to reset atomically — resetting them here races JSC's sampler/GC threads fatally.

@@ -73,6 +73,7 @@ static inline void closeRangeLoop(int start, int end, bool cloexec_only)
 }
 
 // For an execve without close_range(2). No allocation: the crash handler's reload calls it.
+// As for the spawn child, getMaxFd() bounds it: a descriptor numbered 65536 or more is not marked.
 extern "C" void bun_set_cloexec_from(int start)
 {
     closeRangeLoop(start, INT_MAX, true);

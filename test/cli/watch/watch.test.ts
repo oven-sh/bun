@@ -990,12 +990,13 @@ setInterval(() => {}, 1e6);
       const out = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
 
       // What the image holds once it has opened its own fds. stdio is not
-      // counted: the test runner can itself run on a pty.
+      // counted: the test runner can itself run on a pty. Nor is the master
+      // side of the pty, which a container names /dev/pts/ptmx.
       const held = () => {
         const fds = openFds(watchee.pid).filter(({ fd }) => Number(fd) >= 3);
         return {
           marker: fds.filter(({ path }) => path === join(cwd, "marker")).length,
-          pty: fds.filter(({ path }) => /^\/dev\/(pts\/|ttys)/.test(path)).length,
+          pty: fds.filter(({ path }) => /^\/dev\/(pts\/|ttys)\d/.test(path)).length,
           passedOn: fds.filter(({ path }) => path === join(cwd, "passed-on")).length,
         };
       };
@@ -1030,18 +1031,13 @@ setInterval(() => {}, 1e6);
             },
       );
     },
-    30000,
   );
 }
 
-// Without close_range(2) the reload marks each fd close-on-exec in a loop.
-// The IPC channel is one of them and must lose the mark again.
-it.skipIf(!isLinux)("IPC to the parent survives a --watch reload when close_range is blocked", async () => {
-  const source = (i: number) => `${blockCloseRange}
-process.send("boot ${i} close_range blocked=" + blockCloseRange());
-setInterval(() => {}, 1e6);
-`;
-  using dir = tempDir("watch-ipc-reload-fallback", { "app.js": source(1) });
+// What three images of a watchee send over IPC: the first one, and the two
+// that follow a change of app.js. `source(i)` is the text of image `i`.
+async function ipcOfThreeBoots(source: (i: number) => string): Promise<string[]> {
+  using dir = tempDir("watch-ipc-reload", { "app.js": source(1) });
 
   const messages: string[] = [];
   let received = Promise.withResolvers<string>();
@@ -1063,11 +1059,65 @@ setInterval(() => {}, 1e6);
       save(join(String(dir), "app.js"), source(i + 1));
     }
   }
+  return messages;
+}
+
+// Without close_range(2) the reload marks each fd close-on-exec in a loop.
+// The IPC channel is one of them and must lose the mark again.
+it.skipIf(!isLinux)("IPC to the parent survives a --watch reload when close_range is blocked", async () => {
+  const messages = await ipcOfThreeBoots(
+    i => `${blockCloseRange}
+process.send("boot ${i} close_range blocked=" + blockCloseRange());
+setInterval(() => {}, 1e6);
+`,
+  );
   expect(messages).toEqual([
     "boot 1 close_range blocked=true",
     "boot 2 close_range blocked=true",
     "boot 3 close_range blocked=true",
   ]);
+});
+
+// macOS has no posix_spawn file action for an fd numbered OPEN_MAX (10240) or
+// more, so the reload cannot name such an IPC channel as an fd to keep.
+const highFd = 10300;
+
+function canOpenFd(fd: number): boolean {
+  if (isWindows) return false;
+  const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+  const libc = dlopen(libcPathForDlopen(), {
+    dup2: { args: ["int", "int"], returns: "int" },
+    close: { args: ["int"], returns: "int" },
+  });
+  try {
+    const opened = libc.symbols.dup2(1, fd) === fd;
+    if (opened) libc.symbols.close(fd);
+    return opened;
+  } finally {
+    libc.close();
+  }
+}
+
+it.skipIf(!canOpenFd(highFd))(`IPC to the parent survives a --watch reload on fd ${highFd}`, async () => {
+  // The first image moves the channel: each next image finds it on the high fd.
+  const messages = await ipcOfThreeBoots(
+    i => `
+const { dlopen } = require("bun:ffi");
+const libc = dlopen(process.env.LIBC_PATH, {
+  dup2: { args: ["int", "int"], returns: "int" },
+  getenv: { args: ["cstring"], returns: "cstring" },
+  setenv: { args: ["cstring", "cstring", "int"], returns: "int" },
+});
+const channel = Number(libc.symbols.getenv(Buffer.from("NODE_CHANNEL_FD\\0")));
+if (channel !== ${highFd}) {
+  libc.symbols.dup2(channel, ${highFd});
+  libc.symbols.setenv(Buffer.from("NODE_CHANNEL_FD\\0"), Buffer.from("${highFd}\\0"), 1);
+}
+process.send("boot ${i} channel=" + (channel === ${highFd} ? "high" : "low"));
+setInterval(() => {}, 1e6);
+`,
+  );
+  expect(messages).toEqual(["boot 1 channel=low", "boot 2 channel=high", "boot 3 channel=high"]);
 });
 
 // The reload names stdin, stdout and stderr as the fds to keep. macOS fails

@@ -560,8 +560,8 @@ pub mod posix_spawn {
 
     /// `execve` for `bun_core::reload_process`. The new image keeps stdin, stdout, stderr and the IPC channel that
     /// `NODE_CHANNEL_FD` names; the kernel closes every other descriptor at the exec, close-on-exec or not. Returns
-    /// the errno when the image was not replaced. Not for the crash handler: libc allocates the file actions and the
-    /// attributes from the system allocator.
+    /// only when the image was not replaced, and the caller then calls `execve`. Not for the crash handler: libc
+    /// allocates the file actions and the attributes from the system allocator.
     ///
     /// # Safety
     /// As `execve`.
@@ -571,42 +571,44 @@ pub mod posix_spawn {
         path: *const c_char,
         argv: *const *const c_char,
         envp: *const *const c_char,
-    ) -> c_int {
+    ) {
         use process::{POSIX_SPAWN_CLOEXEC_DEFAULT, POSIX_SPAWN_SETEXEC};
 
-        let exec = || -> sys::Result<c_int> {
-            let mut actions = PosixSpawnActions::init()?;
-            let mut attr = PosixSpawnAttr::init()?;
-            // No POSIX_SPAWN_SETSIGDEF: as with `execve`, a signal that this process inherited as ignored stays
-            // ignored. No POSIX_SPAWN_SETSIGMASK: `on_before_reload_process_posix` has emptied the mask.
-            attr.set((POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETEXEC) as u16)?;
-
-            let ipc = bun_core::getenv_z(bun_core::zstr!("NODE_CHANNEL_FD"))
-                .and_then(|fd| bun_core::fmt::parse_decimal::<c_int>(fd))
-                .filter(|&fd| fd >= 3);
-            for fd in [0, 1, 2].into_iter().chain(ipc) {
-                // The exec fails with EBADF when an inherit action names a descriptor that is not open. A
-                // close-on-exec one counts: POSIX_SPAWN_SETEXEC drops those before it runs the file actions.
-                // SAFETY: `fcntl` with these commands takes no pointer.
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                if flags < 0 {
-                    continue;
-                }
-                if flags & libc::FD_CLOEXEC != 0 {
-                    // SAFETY: as above.
-                    unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-                }
-                actions.inherit(Fd::from_native(fd))?;
-            }
-
-            let mut pid: pid_t = 0;
-            // SAFETY: the caller's contract.
-            Ok(unsafe { system_posix_spawn(&mut pid, path, &actions, &attr, argv, envp) })
+        let (Ok(mut actions), Ok(mut attr)) = (PosixSpawnActions::init(), PosixSpawnAttr::init())
+        else {
+            return;
         };
-        match exec() {
-            Ok(rc) => rc,
-            Err(err) => c_int::from(err.errno),
+        // No POSIX_SPAWN_SETSIGDEF: as with `execve`, a signal that this process inherited as ignored stays
+        // ignored. No POSIX_SPAWN_SETSIGMASK: `on_before_reload_process_posix` has emptied the mask.
+        let flags = (POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETEXEC) as u16;
+        if attr.set(flags).is_err() {
+            return;
         }
+
+        let ipc = bun_core::getenv_z(bun_core::zstr!("NODE_CHANNEL_FD"))
+            .and_then(|fd| bun_core::fmt::parse_decimal::<c_int>(fd))
+            .filter(|&fd| fd >= 3);
+        for fd in [0, 1, 2].into_iter().chain(ipc) {
+            // The exec fails with EBADF when an inherit action names a descriptor that is not open. A
+            // close-on-exec one counts: POSIX_SPAWN_SETEXEC drops those before it runs the file actions.
+            // SAFETY: `fcntl` with these commands takes no pointer.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 {
+                continue;
+            }
+            if flags & libc::FD_CLOEXEC != 0 {
+                // SAFETY: as above.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+            }
+            // EBADF for a descriptor numbered OPEN_MAX or more.
+            if actions.inherit(Fd::from_native(fd)).is_err() {
+                return;
+            }
+        }
+
+        let mut pid: pid_t = 0;
+        // SAFETY: the caller's contract.
+        unsafe { system_posix_spawn(&mut pid, path, &actions, &attr, argv, envp) };
     }
 
     pub(crate) fn spawn_z(

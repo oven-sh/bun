@@ -19,7 +19,7 @@ pub(crate) fn make_diff(
     diff.map_err(|e| {
         global.throw(format_args!(
             "failed to create the diff: {}",
-            bstr::BStr::new(e.as_slice())
+            bstr::BStr::new(&e.into_message())
         ))
     })
 }

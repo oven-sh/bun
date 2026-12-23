@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use crate::cli::publish_command as Publish;
 use crate::cli::run_command::{ConfigureEnvOptions, RunCommand};
 use crate::cli::{Command, cli_arena};
+use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_archive::tar;
 use bun_ast::{E, Expr, ExprData};
@@ -2363,6 +2364,28 @@ pub(crate) enum Substitution<'a> {
     Catalog(&'a [u8]),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Unresolved<'a> {
+    #[error("\"{root}\" has no workspace named \"{name}\", or its package.json has no version")]
+    NoWorkspaceVersion { root: &'a BStr, name: &'a BStr },
+    #[error("workspace \"{name}\" has no version in package.json")]
+    AliasWithoutVersion { name: &'a BStr },
+    #[error("workspace \"{name}\" in \"{dir}\" has no version in package.json")]
+    DirectoryWithoutVersion { name: &'a BStr, dir: &'a BStr },
+    #[error(
+        "\"{root}\" has no workspace named \"{name}\" and no workspace in the directory \"{dir}\""
+    )]
+    NoWorkspace {
+        root: &'a BStr,
+        name: &'a BStr,
+        dir: &'a BStr,
+    },
+    #[error("no matching catalog dependency")]
+    NotInCatalog,
+    #[error("catalog entry refers to another catalog")]
+    NestedCatalog,
+}
+
 impl<'a> Substitution<'a> {
     pub(crate) fn for_spec(spec: &'a [u8]) -> Option<Substitution<'a>> {
         let spec = bun_install::dependency::trim_literal(spec);
@@ -2381,25 +2404,20 @@ impl<'a> Substitution<'a> {
         )))
     }
 
-    /// On failure, `Err` says which protocol couldn't be resolved and why.
     pub(crate) fn published(
         self,
-        manifests: &WorkspaceManifests,
+        manifests: &'a WorkspaceManifests,
         package_dir: &[u8],
-        dependency_name: &[u8],
-    ) -> Result<Vec<u8>, (&'static str, String)> {
+        dependency_name: &'a [u8],
+    ) -> Result<Vec<u8>, Unresolved<'a>> {
         match self {
             Substitution::WorkspaceVersion(prefix) => {
                 match manifests.workspace_version(dependency_name) {
                     Some(version) => Ok(format!("{prefix}{version}").into_bytes()),
-                    None => Err((
-                        "workspace",
-                        format!(
-                            "\"{}\" has no workspace named \"{}\", or its package.json has no version",
-                            bstr::BStr::new(manifests.root_package_json_path()),
-                            bstr::BStr::new(dependency_name),
-                        ),
-                    )),
+                    None => Err(Unresolved::NoWorkspaceVersion {
+                        root: BStr::new(manifests.root_package_json_path()),
+                        name: BStr::new(dependency_name),
+                    }),
                 }
             }
             Substitution::WorkspaceRangeOrDirectory(spec) => {
@@ -2409,20 +2427,16 @@ impl<'a> Substitution<'a> {
                     dependency_name,
                     spec,
                 )
-                .map_err(|why| ("workspace", why))
             }
             Substitution::Catalog(catalog_name) => {
                 let spec = manifests
                     .catalog_version(catalog_name, dependency_name)
-                    .ok_or_else(|| ("catalog", "no matching catalog dependency".to_owned()))?;
+                    .ok_or(Unresolved::NotInCatalog)?;
                 // As in `bun install`, a catalog entry may be a `workspace:` spec but not another
                 // `catalog:` spec.
                 match Substitution::for_spec(spec) {
                     None => Ok(spec.to_vec()),
-                    Some(Substitution::Catalog(_)) => Err((
-                        "catalog",
-                        "catalog entry refers to another catalog".to_owned(),
-                    )),
+                    Some(Substitution::Catalog(_)) => Err(Unresolved::NestedCatalog),
                     Some(found) => found.published(manifests, package_dir, dependency_name),
                 }
             }
@@ -2469,12 +2483,12 @@ fn needs_workspace_manifests(package_json: Expr) -> bool {
 
 /// The alias is checked first, like the installer does. A directory is checked before a range,
 /// because only a directory has a version.
-fn publish_spec_for_workspace_range_or_directory(
-    manifests: &WorkspaceManifests,
+fn publish_spec_for_workspace_range_or_directory<'a>(
+    manifests: &'a WorkspaceManifests,
     package_dir: &[u8],
-    dependency_name: &[u8],
-    spec: &[u8],
-) -> Result<Vec<u8>, String> {
+    dependency_name: &'a [u8],
+    spec: &'a [u8],
+) -> Result<Vec<u8>, Unresolved<'a>> {
     let alias = split_workspace_alias(spec);
     if let Some((workspace_name, range)) = alias.filter(|(name, _)| manifests.has_workspace(name)) {
         let range = strings::trim(range, &strings::WHITESPACE_CHARS);
@@ -2493,10 +2507,9 @@ fn publish_spec_for_workspace_range_or_directory(
             ));
         };
         let Some(version) = manifests.workspace_version(workspace_name) else {
-            return Err(format!(
-                "workspace \"{}\" has no version in package.json",
-                bstr::BStr::new(workspace_name),
-            ));
+            return Err(Unresolved::AliasWithoutVersion {
+                name: BStr::new(workspace_name),
+            });
         };
         return Ok(publish_workspace(
             dependency_name,
@@ -2506,23 +2519,21 @@ fn publish_spec_for_workspace_range_or_directory(
     }
     if let Some(workspace_name) = manifests.workspace_name_at_path(package_dir, spec) {
         let Some(version) = manifests.workspace_version(workspace_name) else {
-            return Err(format!(
-                "workspace \"{}\" in \"{}\" has no version in package.json",
-                bstr::BStr::new(workspace_name),
-                bstr::BStr::new(spec),
-            ));
+            return Err(Unresolved::DirectoryWithoutVersion {
+                name: BStr::new(workspace_name),
+                dir: BStr::new(spec),
+            });
         };
         return Ok(publish_workspace(dependency_name, workspace_name, version));
     }
     if alias.is_none() && manifests.has_workspace(dependency_name) {
         return Ok(spec.to_vec());
     }
-    Err(format!(
-        "\"{}\" has no workspace named \"{}\" and no workspace in the directory \"{}\"",
-        bstr::BStr::new(manifests.root_package_json_path()),
-        bstr::BStr::new(alias.map_or(dependency_name, |(workspace_name, _)| workspace_name)),
-        bstr::BStr::new(spec),
-    ))
+    Err(Unresolved::NoWorkspace {
+        root: BStr::new(manifests.root_package_json_path()),
+        name: BStr::new(alias.map_or(dependency_name, |(workspace_name, _)| workspace_name)),
+        dir: BStr::new(spec),
+    })
 }
 
 /// Splits `workspace:<name>@<range>`. `<name>` may be scoped, and `../@scope/pkg` is a directory.
@@ -2584,11 +2595,14 @@ fn edit_root_package_json(
         ) {
             // `E::EString::init` keeps a pointer to the bytes, so they go into the pack arena.
             Ok(published) => bump.alloc_slice_copy(&published),
-            Err((what, why)) => {
+            Err(why) => {
                 Output::err_generic(
                     "Failed to resolve {} version for \"{}\" in `{}` ({}).",
                     (
-                        what,
+                        match why {
+                            Unresolved::NotInCatalog | Unresolved::NestedCatalog => "catalog",
+                            _ => "workspace",
+                        },
                         bstr::BStr::new(dependency_name),
                         bstr::BStr::new(dependency_group.prop()),
                         why,

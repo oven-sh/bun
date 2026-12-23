@@ -3304,9 +3304,9 @@ pub fn process_fetch_log(
 
     let msg_to_js = |msg: bun_ast::Msg| -> JSValue {
         match msg.metadata {
-            bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
-                BuildMessage::create(global_this, msg)
-            }
+            bun_ast::Metadata::Build
+            | bun_ast::Metadata::TypeScript { .. }
+            | bun_ast::Metadata::Install(_) => BuildMessage::create(global_this, msg),
             bun_ast::Metadata::Resolve(_) => {
                 ResolveMessage::create(global_this, &msg, referrer_utf8.slice())
             }

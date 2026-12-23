@@ -332,8 +332,18 @@ pub(crate) enum HeldAbout {
 pub(crate) struct ManifestFailure {
     /// The messages to log, stored as errors.
     pub(crate) msgs: Vec<bun_ast::Msg>,
+    /// `None` if the request was not sent.
+    pub(crate) error: Option<ManifestError>,
     pub(crate) cause: FailureCause,
     pub(crate) reported: FailureReport,
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum ManifestError {
+    #[error("{0}")]
+    Status(u32),
+    #[error("{}", .0.name())]
+    Failed(crate::Error),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,12 +366,19 @@ impl ManifestFailure {
             ..Default::default()
         }
     }
+
+    /// Whether `msg` is the line that says how the request `id` ended.
+    pub(crate) fn is_logged_as(id: Task::Id, msg: &bun_ast::Msg) -> bool {
+        use bun_ast::{InstallIssue::ManifestFailure, Metadata::Install};
+        matches!(msg.metadata, Install(ManifestFailure { task_id }) if task_id == id.get())
+    }
 }
 
 impl Default for ManifestFailure {
     fn default() -> Self {
         ManifestFailure {
             msgs: Vec::new(),
+            error: None,
             cause: FailureCause::Other,
             reported: FailureReport::NotYet,
         }
@@ -2652,7 +2669,7 @@ fn init_with_runtime_once(
                 None => *merged = Some(nearer),
             },
             Ok(None) => {}
-            Err(path) => unreadable = Some(path),
+            Err(invalid) => unreadable = Some(invalid.path),
         }
     }
     // This also finds a scanner in a folder between the two. `bun install` wouldn't read that file,
@@ -2667,8 +2684,8 @@ fn init_with_runtime_once(
     .into_iter()
     .flatten()
     .any(|config| config.security_scanner.is_some())
-        || has_scanner.unwrap_or_else(|path| {
-            unreadable = Some(path);
+        || has_scanner.unwrap_or_else(|invalid| {
+            unreadable = Some(invalid.path);
             false
         })
     {

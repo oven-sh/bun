@@ -16,8 +16,9 @@ use crate::lockfile::override_map::OverrideRule;
 use crate::lockfile::package::PackageColumns as _;
 use crate::npm::{FindResult, PackageManifest};
 use crate::package_manager::Options::{Do, Enable, LogLevel};
-use crate::package_manager_real::enqueue_dependency_with_main;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
+use crate::package_manager_real::{ManifestError, ManifestFailure, enqueue_dependency_with_main};
+use crate::package_manager_task as Task;
 use crate::update_transitive::{pretty_update_row, row_glyphs};
 use crate::{
     Dependency, DependencyID, OptionalPackageID, PackageID, PackageManager, PackageNameHash,
@@ -99,9 +100,8 @@ pub struct UnfixableFix {
 pub struct ManifestUnavailable {
     pub name: Box<[u8]>,
     pub from: Box<[u8]>,
-    /// `404`, the network error name, or `unknown`.
-    pub error: Box<[u8]>,
-    pub detail: Box<[u8]>,
+    /// `None` when unknown. `--silent` logs no line about it.
+    pub(crate) failure: Option<(ManifestError, Option<bun_ast::Msg>)>,
 }
 
 pub struct UnmatchedAdvisory {
@@ -113,8 +113,21 @@ pub struct UnauditedRegistry {
     /// The registry's href without URL credentials or a trailing slash.
     pub registry: Box<[u8]>,
     pub packages: Vec<Box<[u8]>>,
-    /// Status code or error name; empty when unknown.
-    pub reason: Box<[u8]>,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SkipReason {
+    #[error("{0}")]
+    Status(u32),
+    #[error("{}", .0.name())]
+    Send(bun_http::Error),
+    #[error("empty response")]
+    Empty,
+    #[error("non-JSON response")]
+    NotJson,
+    #[error("not a list of advisories")]
+    NotAdvisories,
 }
 
 pub struct FixPlan {
@@ -324,20 +337,12 @@ pub fn print_unaudited(groups: &[UnauditedRegistry]) {
             }
             packages.extend_from_slice(package);
         }
-        if group.reason.is_empty() {
-            bun_core::warn!(
-                "{} did not answer the audit request; skipped {}",
-                bun_core::fmt::redacted_npm_url(&group.registry),
-                escape_control_chars(&packages)
-            );
-        } else {
-            bun_core::warn!(
-                "{} did not answer the audit request ({}); skipped {}",
-                bun_core::fmt::redacted_npm_url(&group.registry),
-                escape_control_chars(&group.reason),
-                escape_control_chars(&packages)
-            );
-        }
+        bun_core::warn!(
+            "{} did not answer the audit request ({}); skipped {}",
+            bun_core::fmt::redacted_npm_url(&group.registry),
+            group.reason,
+            escape_control_chars(&packages)
+        );
     }
     Output::flush();
 }
@@ -389,45 +394,15 @@ fn without_ansi(text: &[u8]) -> Vec<u8> {
     plain
 }
 
-/// Matches `GET <registry>/<name> - 404` (name may be `%2f`-encoded) or `<Err> downloading package manifest <name>`.
-fn mentions_package(plain: &[u8], name: &[u8], encoded: &[u8]) -> bool {
-    for needle in [encoded, name] {
-        let mut start = 0;
-        while let Some(i) = strings::index_of(&plain[start..], needle) {
-            let at = start + i;
-            let end = at + needle.len();
-            if at > 0
-                && matches!(plain[at - 1], b'/' | b' ')
-                && plain.get(end).is_none_or(|&b| b == b' ')
-            {
-                return true;
-            }
-            start = at + 1;
-        }
-    }
-    false
-}
-
-fn take_manifest_error(msgs: &mut Vec<bun_ast::Msg>, name: &[u8]) -> (Box<[u8]>, Box<[u8]>) {
-    let encoded = strings::replace_owned(name, b"/", b"%2f");
-    for i in 0..msgs.len() {
-        let plain = without_ansi(msgs[i].data.text.trim_ascii());
-        if !mentions_package(&plain, name, &encoded) {
-            continue;
-        }
-        msgs.remove(i);
-        let mut tokens = strings::tokenize(&plain, b" ");
-        let first: &[u8] = tokens.next().unwrap_or(b"unknown");
-        let error = match tokens.last() {
-            Some(last) if last.iter().all(u8::is_ascii_digit) => last,
-            _ => first,
-        };
-        return (Box::from(error), plain.into_boxed_slice());
-    }
-    (
-        Box::from(&b"unknown"[..]),
-        Box::from(&b"manifest not fetched"[..]),
-    )
+fn take_manifest_error(
+    manager: &PackageManager,
+    name: &[u8],
+) -> Option<(ManifestError, Option<bun_ast::Msg>)> {
+    let id = Task::Id::for_manifest(name);
+    let failure = manager.manifest_failures.get(&id)?;
+    (manager.log.msgs)
+        .with_taken(|msgs| msgs.retain(|msg| !ManifestFailure::is_logged_as(id, msg)));
+    Some((failure.error?, failure.msgs.last().cloned()))
 }
 
 fn print_manifest_unavailable(manager: &PackageManager, items: &[ManifestUnavailable]) {
@@ -438,11 +413,15 @@ fn print_manifest_unavailable(manager: &PackageManager, items: &[ManifestUnavail
     }
     Output::flush();
     for item in items {
+        let detail = match &item.failure {
+            Some((_, Some(msg))) => without_ansi(msg.data.text.trim_ascii()),
+            _ => b"manifest not fetched".to_vec(),
+        };
         bun_core::warn!(
             "{}@{} was not checked for updates: {}",
             escape_control_chars(&item.name),
             escape_control_chars(&item.from),
-            escape_control_chars(&item.detail)
+            escape_control_chars(&detail)
         );
     }
     if !log.msgs.is_empty() {
@@ -678,7 +657,6 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         .set(Enable::MANIFEST_CACHE_CONTROL, false);
     let ids: Vec<PackageID> = instances.iter().map(|inst| inst.pkg_id).collect();
     populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&ids))?;
-    let log_msgs = &manager.log.msgs;
 
     let cache_ctx = manager.manifest_disk_cache_ctx();
     let min_age = manager.options.minimum_release_age_ms;
@@ -704,12 +682,10 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             for &a in &inst.advisories {
                 advisory_still_present.set(a);
             }
-            let (error, detail) = log_msgs.with_taken(|msgs| take_manifest_error(msgs, &inst.name));
             manifest_unavailable.push(ManifestUnavailable {
+                failure: take_manifest_error(manager, &inst.name),
                 name: inst.name,
                 from: inst.from,
-                error,
-                detail,
             });
             continue;
         };

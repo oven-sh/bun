@@ -21,8 +21,8 @@ use crate::tarball_stream::TarballStream;
 use bun_install::{DependencyID, ExtractTarball, NetworkTask, Repository};
 // Import the *module* under the `Task` name so `Task::Id` resolves as a path.
 use super::{
-    FailureCause, ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn,
-    Subcommand, TaskCallbackList,
+    FailureCause, ManifestError, ManifestFailure, PackageInstaller, PackageManager,
+    ProgressStrings, RemoteTurn, Subcommand, TaskCallbackList,
 };
 use super::{INBOX, THREAD_POOL, directories, enqueue};
 use crate::isolated_install::installer as store_installer;
@@ -435,11 +435,12 @@ pub(crate) fn run_tasks(
                         manager.log,
                         requirement,
                         "{} downloading package manifest <b>{}<r>",
-                        DownloadFailure(err.name(), &task.response),
+                        DownloadFailure(err, &task.response),
                         bstr::BStr::new(name),
                     );
 
                     let failure = ManifestFailure {
+                        error: Some(ManifestError::Failed(err)),
                         cause: FailureCause::Unanswered,
                         ..Default::default()
                     };
@@ -514,6 +515,7 @@ pub(crate) fn run_tasks(
                         );
                     }
                     let failure = ManifestFailure {
+                        error: Some(ManifestError::Status(metadata.status_code())),
                         cause: if metadata.status_code() == 404 {
                             FailureCause::Missing
                         } else if retry {
@@ -668,7 +670,7 @@ pub(crate) fn run_tasks(
                         manager.log,
                         requirement,
                         "{} downloading tarball <b>{}@{}<r>",
-                        DownloadFailure(err.name(), &task.response),
+                        DownloadFailure(err, &task.response),
                         bun_core::fmt::for_terminal(bstr::BStr::new(extract.name.slice())),
                         bun_core::fmt::for_terminal(
                             extract
@@ -807,6 +809,7 @@ pub(crate) fn run_tasks(
                         bstr::BStr::new(name),
                     );
                     let failure = ManifestFailure {
+                        error: Some(ManifestError::Failed(err)),
                         cause: FailureCause::Unparsable,
                         ..Default::default()
                     };
@@ -1197,11 +1200,11 @@ pub(crate) fn download_outcome(
 }
 
 /// `ProxyConnectFailed (407)`: a refused CONNECT is reported with the proxy's status.
-struct DownloadFailure<'a>(&'static str, &'a http::HTTPClientResult<'static>);
+struct DownloadFailure<'a>(crate::Error, &'a http::HTTPClientResult<'static>);
 
 impl core::fmt::Display for DownloadFailure<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.0)?;
+        f.write_str(self.0.name())?;
         match &self.1.proxy_connect_response {
             Some(reply) => write!(f, " ({})", reply.status_code()),
             None => Ok(()),
@@ -1693,8 +1696,20 @@ fn leave_failure_to_dependencies(
     log_mark: usize,
     failure: ManifestFailure,
 ) -> crate::Result<bool> {
+    manager.log.msgs.with_taken(|all| {
+        if let Some(last) = all[log_mark..].last_mut() {
+            let task_id = task_id.get();
+            last.metadata =
+                bun_ast::Metadata::Install(bun_ast::InstallIssue::ManifestFailure { task_id });
+        }
+    });
     let Some(waiting) = manager.task_queue.get_mut(&task_id).map(core::mem::take) else {
-        let _ = (manager.manifest_failures).insert(task_id, ManifestFailure::already_reported());
+        let reported = ManifestFailure {
+            msgs: (manager.log.msgs).with_taken(|all| all[log_mark..].to_vec()),
+            error: failure.error,
+            ..ManifestFailure::already_reported()
+        };
+        let _ = manager.manifest_failures.insert(task_id, reported);
         return Ok(false);
     };
     manager.keep_manifest_failure(task_id, log_mark, failure);

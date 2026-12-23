@@ -14,12 +14,83 @@
 mod aarch64;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{fmt, fs, io};
 
 use iced_x86::{Code, CpuidFeature, Decoder, DecoderOptions, Instruction, Mnemonic};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind, SymbolSection};
+
+enum Error {
+    Usage,
+    UnknownArgument(String),
+    MissingPath(String),
+    MissingTarget,
+    UnsupportedTarget(String),
+    MissingBinary,
+    ReadAllowlist(PathBuf, io::Error),
+    UnclosedBracket(PathBuf, usize),
+    ReadBinary(PathBuf, io::Error),
+    ParseBinary(PathBuf, object::Error),
+    UnsupportedArch(PathBuf, object::Architecture),
+    ReadSection(object::Result<String>, object::Error),
+    OpenPdb(PathBuf, io::Error),
+    ParsePdb(PathBuf, pdb::Error),
+    PdbAddressMap(pdb::Error),
+    PdbDbi(pdb::Error),
+    PdbModules(pdb::Error),
+    PdbNextModule(pdb::Error),
+    PdbModuleInfo(pdb::Error),
+    PdbModuleSymbols(pdb::Error),
+    PdbNextModuleSymbol(pdb::Error),
+    PdbGlobalSymbols(pdb::Error),
+    PdbNextGlobalSymbol(pdb::Error),
+    PdbContributions(pdb::Error),
+    PdbNextContribution(pdb::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage => f.write_str(
+                "usage: verify-baseline-static --binary <path> [--allowlist <path>]... [--pdb <path>]",
+            ),
+            Self::UnknownArgument(a) => write!(f, "unknown argument: {a}"),
+            Self::MissingPath(flag) => write!(f, "{flag} needs a path"),
+            Self::MissingTarget => f.write_str("--target needs a value"),
+            Self::UnsupportedTarget(t) => write!(
+                f,
+                "unsupported target '{t}' (expected 'nehalem' or 'cortex-a53')"
+            ),
+            Self::MissingBinary => f.write_str("--binary is required"),
+            Self::ReadAllowlist(p, e) => write!(f, "reading allowlist {}: {e}", p.display()),
+            Self::UnclosedBracket(p, line) => {
+                write!(f, "{}:{line}: unclosed '[' in feature list", p.display())
+            }
+            Self::ReadBinary(p, e) => write!(f, "reading {}: {e}", p.display()),
+            Self::ParseBinary(p, e) => write!(f, "parsing {}: {e}", p.display()),
+            Self::UnsupportedArch(p, arch) => write!(
+                f,
+                "{}: architecture {arch:?} not supported (have x86_64, aarch64)",
+                p.display()
+            ),
+            Self::ReadSection(name, e) => write!(f, "reading section {name:?}: {e}"),
+            Self::OpenPdb(p, e) => write!(f, "opening pdb {}: {e}", p.display()),
+            Self::ParsePdb(p, e) => write!(f, "parsing pdb {}: {e}", p.display()),
+            Self::PdbAddressMap(e) => write!(f, "pdb address_map: {e}"),
+            Self::PdbDbi(e) => write!(f, "pdb dbi: {e}"),
+            Self::PdbModules(e) => write!(f, "pdb modules: {e}"),
+            Self::PdbNextModule(e) => write!(f, "pdb modules.next: {e}"),
+            Self::PdbModuleInfo(e) => write!(f, "pdb module_info: {e}"),
+            Self::PdbModuleSymbols(e) => write!(f, "pdb module symbols: {e}"),
+            Self::PdbNextModuleSymbol(e) => write!(f, "pdb sym iter: {e}"),
+            Self::PdbGlobalSymbols(e) => write!(f, "pdb global_symbols: {e}"),
+            Self::PdbNextGlobalSymbol(e) => write!(f, "pdb iter: {e}"),
+            Self::PdbContributions(e) => write!(f, "pdb section_contributions: {e}"),
+            Self::PdbNextContribution(e) => write!(f, "pdb contrib iter: {e}"),
+        }
+    }
+}
 
 /// Nehalem's exact feature set per iced-x86's CpuidFeature taxonomy.
 ///
@@ -388,15 +459,11 @@ fn build_symbol_table(file: &object::File) -> Vec<Sym> {
 /// memory). The PE header stores the preferred image base. iced's `ip` is the
 /// full VA, which object gives us via `section.address()` = image_base + RVA.
 /// So: VA = relative_address_base() + RVA.
-fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sym>, String> {
-    let f = std::fs::File::open(pdb_path)
-        .map_err(|e| format!("opening pdb {}: {}", pdb_path.display(), e))?;
-    let mut pdb =
-        pdb::PDB::open(f).map_err(|e| format!("parsing pdb {}: {}", pdb_path.display(), e))?;
+fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sym>, Error> {
+    let f = std::fs::File::open(pdb_path).map_err(|e| Error::OpenPdb(pdb_path.into(), e))?;
+    let mut pdb = pdb::PDB::open(f).map_err(|e| Error::ParsePdb(pdb_path.into(), e))?;
 
-    let address_map = pdb
-        .address_map()
-        .map_err(|e| format!("pdb address_map: {e}"))?;
+    let address_map = pdb.address_map().map_err(Error::PdbAddressMap)?;
     let image_base = file.relative_address_base();
 
     // Bound symbols to executable sections so a public symbol in .rdata
@@ -424,15 +491,10 @@ fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sy
     // We also collect each module's object-file name while iterating, for use
     // in pass 3 below. Section contributions (pass 3) reference modules by
     // index into this same ordering.
-    let dbi = pdb
-        .debug_information()
-        .map_err(|e| format!("pdb dbi: {e}"))?;
+    let dbi = pdb.debug_information().map_err(Error::PdbDbi)?;
     let mut module_names: Vec<String> = Vec::new();
-    let mut modules = dbi.modules().map_err(|e| format!("pdb modules: {e}"))?;
-    while let Some(module) = modules
-        .next()
-        .map_err(|e| format!("pdb modules.next: {e}"))?
-    {
+    let mut modules = dbi.modules().map_err(Error::PdbModules)?;
+    while let Some(module) = modules.next().map_err(Error::PdbNextModule)? {
         // The linker records the full build-machine path:
         //   D:\build\release\foo.lib     (archive, all members collapsed)
         //   C:\...\libucrt.lib           (CRT archive)
@@ -445,16 +507,11 @@ fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sy
             .unwrap_or(&obj_name)
             .to_string();
         module_names.push(leaf);
-        let Some(info) = pdb
-            .module_info(&module)
-            .map_err(|e| format!("pdb module_info: {e}"))?
-        else {
+        let Some(info) = pdb.module_info(&module).map_err(Error::PdbModuleInfo)? else {
             continue;
         };
-        let mut syms = info
-            .symbols()
-            .map_err(|e| format!("pdb module symbols: {e}"))?;
-        while let Some(sym) = syms.next().map_err(|e| format!("pdb sym iter: {e}"))? {
+        let mut syms = info.symbols().map_err(Error::PdbModuleSymbols)?;
+        while let Some(sym) = syms.next().map_err(Error::PdbNextModuleSymbol)? {
             // S_LPROC32 (local/static) and S_GPROC32 (global) both land in
             // SymbolData::Procedure. .len is the real function body length
             // in bytes — no gap-synthesis needed for these.
@@ -480,11 +537,9 @@ fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sy
     // S_PUB32. The dedup below discards these where a DBI record already covers
     // the address; where it doesn't, the zero size gets a synthesized end in
     // the finalize pass (bounded by the next symbol of any kind).
-    let global_syms = pdb
-        .global_symbols()
-        .map_err(|e| format!("pdb global_symbols: {e}"))?;
+    let global_syms = pdb.global_symbols().map_err(Error::PdbGlobalSymbols)?;
     let mut iter = global_syms.iter();
-    while let Some(sym) = iter.next().map_err(|e| format!("pdb iter: {e}"))? {
+    while let Some(sym) = iter.next().map_err(Error::PdbNextGlobalSymbol)? {
         let parsed: Result<pdb::SymbolData, _> = sym.parse();
         let Ok(pdb::SymbolData::Public(p)) = parsed else {
             continue;
@@ -508,11 +563,8 @@ fn build_symbol_table_pdb(pdb_path: &Path, file: &object::File) -> Result<Vec<Sy
     {
         let mut contribs = dbi
             .section_contributions()
-            .map_err(|e| format!("pdb section_contributions: {e}"))?;
-        while let Some(c) = contribs
-            .next()
-            .map_err(|e| format!("pdb contrib iter: {e}"))?
-        {
+            .map_err(Error::PdbContributions)?;
+        while let Some(c) = contribs.next().map_err(Error::PdbNextContribution)? {
             let Some(rva) = c.offset.to_rva(&address_map) else {
                 continue;
             };
@@ -664,7 +716,7 @@ fn allowlist_key(symbol: &str, allowlist: &Allowlist) -> String {
     generic.cloned().unwrap_or(canon)
 }
 
-fn load_allowlist_into(path: &Path, out: &mut Allowlist) -> Result<(), String> {
+fn load_allowlist_into(path: &Path, out: &mut Allowlist) -> Result<(), Error> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -674,7 +726,7 @@ fn load_allowlist_into(path: &Path, out: &mut Allowlist) -> Result<(), String> {
             );
             return Ok(());
         }
-        Err(e) => return Err(format!("reading allowlist {}: {}", path.display(), e)),
+        Err(e) => return Err(Error::ReadAllowlist(path.into(), e)),
     };
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -686,13 +738,9 @@ fn load_allowlist_into(path: &Path, out: &mut Allowlist) -> Result<(), String> {
         let (sym_part, ceiling) = match line.split_once('[') {
             None => (line, None),
             Some((s, rest)) => {
-                let inner = rest.strip_suffix(']').ok_or_else(|| {
-                    format!(
-                        "{}:{}: unclosed '[' in feature list",
-                        path.display(),
-                        lineno + 1
-                    )
-                })?;
+                let inner = rest
+                    .strip_suffix(']')
+                    .ok_or_else(|| Error::UnclosedBracket(path.into(), lineno + 1))?;
                 let feats: HashSet<String> = inner
                     .split(',')
                     .map(|f| f.trim().to_owned())
@@ -1000,35 +1048,31 @@ struct Args {
     pdb: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args() -> Result<Args, Error> {
     let mut binary: Option<PathBuf> = None;
     let mut allowlists: Vec<PathBuf> = Vec::new();
     let mut pdb: Option<PathBuf> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--binary" => binary = Some(it.next().ok_or("--binary needs a path")?.into()),
-            "--allowlist" => allowlists.push(it.next().ok_or("--allowlist needs a path")?.into()),
-            "--pdb" => pdb = Some(it.next().ok_or("--pdb needs a path")?.into()),
+            "--binary" => binary = Some(it.next().ok_or(Error::MissingPath(a))?.into()),
+            "--allowlist" => allowlists.push(it.next().ok_or(Error::MissingPath(a))?.into()),
+            "--pdb" => pdb = Some(it.next().ok_or(Error::MissingPath(a))?.into()),
             "--target" => {
                 // Informational only. Actual target is inferred from the
                 // binary's ELF e_machine field, which is the unambiguous
                 // source of truth. Accepted for CLI symmetry with the
                 // emulator-based verify-baseline.ts.
-                let t = it.next().ok_or("--target needs a value")?;
+                let t = it.next().ok_or(Error::MissingTarget)?;
                 if !matches!(t.as_str(), "nehalem" | "cortex-a53") {
-                    return Err(format!(
-                        "unsupported target '{t}' (expected 'nehalem' or 'cortex-a53')"
-                    ));
+                    return Err(Error::UnsupportedTarget(t));
                 }
             }
-            "-h" | "--help" => {
-                return Err("usage: verify-baseline-static --binary <path> [--allowlist <path>]... [--pdb <path>]".into())
-            }
-            _ => return Err(format!("unknown argument: {a}")),
+            "-h" | "--help" => return Err(Error::Usage),
+            _ => return Err(Error::UnknownArgument(a)),
         }
     }
-    let binary = binary.ok_or("--binary is required")?;
+    let binary = binary.ok_or(Error::MissingBinary)?;
     if allowlists.is_empty() {
         allowlists.push(
             std::env::current_exe()
@@ -1051,17 +1095,16 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn run() -> Result<bool, String> {
+fn run() -> Result<bool, Error> {
     let args = parse_args()?;
     let mut allowlist = Allowlist::new();
     for path in &args.allowlists {
         load_allowlist_into(path, &mut allowlist)?;
     }
 
-    let data =
-        fs::read(&args.binary).map_err(|e| format!("reading {}: {}", args.binary.display(), e))?;
-    let file = object::File::parse(&*data)
-        .map_err(|e| format!("parsing {}: {}", args.binary.display(), e))?;
+    let data = fs::read(&args.binary).map_err(|e| Error::ReadBinary(args.binary.clone(), e))?;
+    let file =
+        object::File::parse(&*data).map_err(|e| Error::ParseBinary(args.binary.clone(), e))?;
 
     // Pick the scanner based on the ELF machine type. This is the single
     // source of truth — a linux-aarch64 binary fed to this tool will get
@@ -1070,13 +1113,7 @@ fn run() -> Result<bool, String> {
     let target_desc = match arch {
         object::Architecture::X86_64 => "x86-64 Nehalem (no AVX/AES-NI/BMI)",
         object::Architecture::Aarch64 => "aarch64 armv8-a+crc (no LSE/SVE/RCPC)",
-        other => {
-            return Err(format!(
-                "{}: architecture {:?} not supported (have x86_64, aarch64)",
-                args.binary.display(),
-                other
-            ))
-        }
+        other => return Err(Error::UnsupportedArch(args.binary, other)),
     };
 
     // PE has no in-binary .symtab — everything's in a companion .pdb.
@@ -1122,7 +1159,7 @@ fn run() -> Result<bool, String> {
         text_sections += 1;
         let bytes = section
             .data()
-            .map_err(|e| format!("reading section {:?}: {}", section.name(), e))?;
+            .map_err(|e| Error::ReadSection(section.name().map(String::from), e))?;
 
         let res = match arch {
             object::Architecture::X86_64 => {

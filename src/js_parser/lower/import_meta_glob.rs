@@ -3,8 +3,9 @@
 use bun_sort::SharedSort;
 use std::borrow::Cow;
 
+use bstr::BString;
 use bun_alloc::Arena;
-use bun_ast::expr::Data as ExprData;
+use bun_ast::expr::{Data as ExprData, Tag};
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
 use bun_collections::VecExt;
@@ -37,7 +38,81 @@ pub struct ImportMetaGlobFiles {
 
 pub struct InvalidImportMetaGlob {
     pub start: i32,
-    pub message: Vec<u8>,
+    pub error: ImportMetaGlobError,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ImportMetaGlobError {
+    #[error("\"import.meta.glob\" expects 1 or 2 arguments, but got {0}")]
+    ArgumentCount(usize),
+    #[error("Expected a glob pattern without a null byte")]
+    NullByteInPattern,
+    #[error("Expected a glob pattern to be a string literal, but got {0}")]
+    PatternNotString(Tag),
+    #[error(
+        "Expected a glob pattern in a module that is not a file to start with \"/\", but got \"{0}\""
+    )]
+    RelativePatternWithoutFile(BString),
+    #[error(
+        "Expected a glob pattern to start with \"/\", \"./\", \"../\", \"**\" or a path alias, but got \"{0}\""
+    )]
+    PatternPrefix(BString),
+    #[error("The glob pattern is too long")]
+    PatternTooLong,
+    #[error("Expected the path alias of \"{0}\" without a null byte")]
+    NullByteInAlias(BString),
+    #[error("Expected the options of \"import.meta.glob\" to be an object literal, but got {0}")]
+    OptionsNotObject(Tag),
+    #[error("Expected the options of \"import.meta.glob\" to be plain properties")]
+    OptionNotPlainProperty,
+    #[error("Expected the name of an \"import.meta.glob\" option to be a literal, but got {0}")]
+    OptionNameNotLiteral(Tag),
+    #[error("Unknown \"import.meta.glob\" option \"{0}\"")]
+    UnknownOption(BString),
+    #[error(
+        "Expected the \"import.meta.glob\" option \"{name}\" to be {expected} literal, but got {got}"
+    )]
+    OptionType {
+        name: BString,
+        expected: ImportMetaGlobOptionType,
+        got: Tag,
+    },
+    #[error("The \"import.meta.glob\" option \"caseSensitive: false\" is not supported")]
+    CaseInsensitive,
+    #[error(
+        "Expected the \"import.meta.glob\" option \"base\" to start with \"/\", \"./\" or \"../\", but got \"{0}\""
+    )]
+    BasePrefix(BString),
+    #[error("Expected the \"import.meta.glob\" option \"base\" without a null byte")]
+    NullByteInBase,
+    #[error("The \"import.meta.glob\" option \"base\" is too long")]
+    BaseTooLong,
+    #[error("The \"import.meta.glob\" options \"as\" and \"query\" cannot be used together")]
+    AsWithQuery,
+    #[error(
+        "Expected the \"import.meta.glob\" option \"import\" to be \"default\" or \"*\" when \"as\" is \"{as_}\", but got \"{import}\""
+    )]
+    AsWithNamedImport { as_: BString, import: BString },
+    #[error(
+        "Expected a value of the \"import.meta.glob\" option \"query\" to be a string, number or boolean literal, but got {0}"
+    )]
+    QueryValueType(Tag),
+    #[error("\"import.meta.glob\" could not read a directory: {0}")]
+    ReadDirectory(bun_sys::Error),
+    #[error("\"import.meta.glob\" failed: {}", .0.name())]
+    Walk(bun_core::Error),
+    #[error("The path to \"{0}\" is too long")]
+    PathTooLong(BString),
+}
+
+#[derive(Clone, Copy, Debug, strum::Display)]
+pub enum ImportMetaGlobOptionType {
+    #[strum(serialize = "a boolean")]
+    Boolean,
+    #[strum(serialize = "a string")]
+    String,
+    #[strum(serialize = "a string or an object")]
+    StringOrObject,
 }
 
 pub enum ImportMetaGlobMode<'a> {
@@ -51,7 +126,7 @@ fn record(
     mode: &mut ImportMetaGlobMode<'_>,
     loc: Loc,
     only_keys: bool,
-    expansion: &Result<Expansion<'_>, Invalid<'_>>,
+    expansion: &Result<Expansion<'_>, Invalid>,
 ) {
     let ImportMetaGlobMode::ExpandAndRecord(recorded) = mode else {
         return;
@@ -68,7 +143,7 @@ fn record(
         }),
         Err(invalid) => Err(InvalidImportMetaGlob {
             start: invalid.loc.start,
-            message: invalid.message.to_vec(),
+            error: invalid.error.clone(),
         }),
     };
     recorded.push(ExpandedImportMetaGlob {
@@ -203,10 +278,14 @@ fn is_not_an_import_path(path: &[u8], relative: &[u8], is_bundling: bool) -> boo
         || (!is_bundling && strings::contains_char(path, b'?'))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Invalid<'a> {
+#[derive(Clone)]
+pub(crate) struct Invalid {
     loc: Loc,
-    message: &'a [u8],
+    error: ImportMetaGlobError,
+}
+
+fn invalid<Valid>(loc: Loc, error: ImportMetaGlobError) -> Result<Valid, Invalid> {
+    Err(Invalid { loc, error })
 }
 
 pub(crate) struct Literals<'a> {
@@ -337,7 +416,7 @@ fn find_files(
     patterns: &[Pattern],
     exhaustive: bool,
     importer: &[u8],
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<Vec<Vec<u8>>, ImportMetaGlobError> {
     let mut files = Vec::<Vec<u8>>::new();
     // Only skip "node_modules" below the directory all patterns share, which may itself be inside one.
     let mut shared_dir: Option<&[u8]> = None;
@@ -379,12 +458,8 @@ fn find_files(
             }
             Ok(Err(err)) if matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) => {
             }
-            Ok(Err(err)) => {
-                return Err(format!(
-                    "\"import.meta.glob\" could not read a directory: {err}"
-                ));
-            }
-            Err(err) => return Err(format!("\"import.meta.glob\" failed: {}", err.name())),
+            Ok(Err(err)) => return Err(ImportMetaGlobError::ReadDirectory(err)),
+            Err(err) => return Err(ImportMetaGlobError::Walk(err)),
         }
     }
 
@@ -416,30 +491,11 @@ impl<'a> Arguments<'a, '_> {
         }
     }
 
-    fn invalid<Valid>(
-        &self,
-        loc: Loc,
-        message: core::fmt::Arguments<'_>,
-    ) -> Result<Valid, Invalid<'a>> {
-        Err(Invalid {
-            loc,
-            message: bun_alloc::arena_format!(in self.arena, "{message}")
-                .into_bump_str()
-                .as_bytes(),
-        })
-    }
-
     #[optimize(size)]
-    fn read(&mut self, call: &E::Call, loc: Loc) -> Result<Literals<'a>, Invalid<'a>> {
+    fn read(&mut self, call: &E::Call, loc: Loc) -> Result<Literals<'a>, Invalid> {
         let args = call.args.slice();
         let ([patterns] | [patterns, _]) = *args else {
-            return self.invalid(
-                loc,
-                format_args!(
-                    "\"import.meta.glob\" expects 1 or 2 arguments, but got {}",
-                    args.len()
-                ),
-            );
+            return invalid(loc, ImportMetaGlobError::ArgumentCount(args.len()));
         };
 
         let mut globs = Vec::<(&'a [u8], Loc)>::new();
@@ -453,20 +509,14 @@ impl<'a> Arguments<'a, '_> {
                 ExprData::EString(mut glob) => {
                     let glob = glob.slice(self.arena);
                     if strings::contains_char(glob, 0) {
-                        return self.invalid(
-                            item.loc,
-                            format_args!("Expected a glob pattern without a null byte"),
-                        );
+                        return invalid(item.loc, ImportMetaGlobError::NullByteInPattern);
                     }
                     globs.push((glob, item.loc));
                 }
                 _ => {
-                    return self.invalid(
+                    return invalid(
                         item.loc,
-                        format_args!(
-                            "Expected a glob pattern to be a string literal, but got {}",
-                            item.data.tag_name()
-                        ),
+                        ImportMetaGlobError::PatternNotString(item.data.tag()),
                     );
                 }
             }
@@ -489,7 +539,7 @@ impl<'a> Arguments<'a, '_> {
         mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
         resolve_dir: Option<&[u8]>,
-    ) -> Result<Expansion<'a>, Invalid<'a>> {
+    ) -> Result<Expansion<'a>, Invalid> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler doesn't resolve a path that has one.
         let import_type = match options.query {
             b"?raw" => Some(b"text".as_slice()),
@@ -525,12 +575,9 @@ impl<'a> Arguments<'a, '_> {
             .iter()
             .all(|(glob, _)| matches!(glob.first(), Some(b'.' | b'!')));
         if importer_dir.is_none() && options.base.is_empty() && is_relative {
-            return self.invalid(
+            return invalid(
                 path_loc,
-                format_args!(
-                    "Expected a glob pattern in a module that is not a file to start with \"/\", but got \"{}\"",
-                    bstr::BStr::new(first_glob)
-                ),
+                ImportMetaGlobError::RelativePatternWithoutFile(first_glob.into()),
             );
         }
         let base_dir = match options.base {
@@ -539,10 +586,7 @@ impl<'a> Arguments<'a, '_> {
             base => absolute_from(importer_dir.unwrap_or(root), &from_portable(base)),
         };
         let Some(base_dir) = base_dir else {
-            return self.invalid(
-                loc,
-                format_args!("The \"import.meta.glob\" option \"base\" is too long"),
-            );
+            return invalid(loc, ImportMetaGlobError::BaseTooLong);
         };
 
         let mut patterns = Vec::with_capacity(globs.len());
@@ -570,35 +614,21 @@ impl<'a> Arguments<'a, '_> {
                     host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)
             {
                 if strings::contains_char(&dir, 0) || strings::contains_char(&aliased, 0) {
-                    return self.invalid(
-                        glob_loc,
-                        format_args!(
-                            "Expected the path alias of \"{}\" without a null byte",
-                            bstr::BStr::new(glob)
-                        ),
-                    );
+                    return invalid(glob_loc, ImportMetaGlobError::NullByteInAlias(glob.into()));
                 }
                 Pattern::new(negated, &dir, &aliased)
             } else {
-                return self.invalid(
-                    glob_loc,
-                    format_args!(
-                        "Expected a glob pattern to start with \"/\", \"./\", \"../\", \"**\" or a path alias, but got \"{}\"",
-                        bstr::BStr::new(glob)
-                    ),
-                );
+                return invalid(glob_loc, ImportMetaGlobError::PatternPrefix(glob.into()));
             };
             let Some(pattern) = pattern else {
-                return self.invalid(glob_loc, format_args!("The glob pattern is too long"));
+                return invalid(glob_loc, ImportMetaGlobError::PatternTooLong);
             };
             patterns.push(pattern);
         }
 
         let files = match find_files(&patterns, options.exhaustive, source.path.text) {
             Ok(files) => files,
-            Err(message) => {
-                return self.invalid(path_loc, format_args!("{message}"));
-            }
+            Err(error) => return invalid(path_loc, error),
         };
 
         expansion.entries.reserve(files.len());
@@ -618,10 +648,7 @@ impl<'a> Arguments<'a, '_> {
                 })
             };
             let (Some(import_path), Some(key)) = (import_path, key) else {
-                return self.invalid(
-                    path_loc,
-                    format_args!("The path to \"{}\" is too long", bstr::BStr::new(file)),
-                );
+                return invalid(path_loc, ImportMetaGlobError::PathTooLong(file[..].into()));
             };
             let relative = importer_dir.map_or(&key, |_| &import_path);
             if is_not_an_import_path(&import_path, relative, is_bundling) {
@@ -647,38 +674,32 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         property: &G::Property,
         object_loc: Loc,
-    ) -> Result<(&'a [u8], Expr, Expr), Invalid<'a>> {
+    ) -> Result<(&'a [u8], Expr, Expr), Invalid> {
         let (G::PropertyKind::Normal, Some(key), Some(value)) =
             (property.kind, property.key, property.value)
         else {
-            return self.invalid(
+            return invalid(
                 property
                     .key
                     .or(property.value)
                     .map_or(object_loc, |e| e.loc),
-                format_args!("Expected the options of \"import.meta.glob\" to be plain properties"),
+                ImportMetaGlobError::OptionNotPlainProperty,
             );
         };
         let ExprData::EString(mut name) = key.data else {
-            return self.invalid(
+            return invalid(
                 key.loc,
-                format_args!(
-                    "Expected the name of an \"import.meta.glob\" option to be a literal, but got {}",
-                    key.data.tag_name()
-                ),
+                ImportMetaGlobError::OptionNameNotLiteral(key.data.tag()),
             );
         };
         Ok((name.slice(self.arena), key, literal(value)))
     }
 
-    fn options(&mut self, arg: Expr) -> Result<Options<'a>, Invalid<'a>> {
+    fn options(&mut self, arg: Expr) -> Result<Options<'a>, Invalid> {
         let ExprData::EObject(object) = arg.data else {
-            return self.invalid(
+            return invalid(
                 arg.loc,
-                format_args!(
-                    "Expected the options of \"import.meta.glob\" to be an object literal, but got {}",
-                    arg.data.tag_name()
-                ),
+                ImportMetaGlobError::OptionsNotObject(arg.data.tag()),
             );
         };
 
@@ -697,12 +718,7 @@ impl<'a> Arguments<'a, '_> {
                 }
                 (b"caseSensitive", ExprData::EBoolean(E::Boolean { value: true })) => continue,
                 (b"caseSensitive", ExprData::EBoolean(_)) => {
-                    return self.invalid(
-                        value.loc,
-                        format_args!(
-                            "The \"import.meta.glob\" option \"caseSensitive: false\" is not supported"
-                        ),
-                    );
+                    return invalid(value.loc, ImportMetaGlobError::CaseInsensitive);
                 }
                 (b"import", ExprData::EString(mut import)) => {
                     options.import = import.slice(self.arena);
@@ -715,21 +731,13 @@ impl<'a> Arguments<'a, '_> {
                         && !options.base.starts_with(b"./")
                         && !options.base.starts_with(b"../")
                     {
-                        return self.invalid(
+                        return invalid(
                             value.loc,
-                            format_args!(
-                                "Expected the \"import.meta.glob\" option \"base\" to start with \"/\", \"./\" or \"../\", but got \"{}\"",
-                                bstr::BStr::new(options.base)
-                            ),
+                            ImportMetaGlobError::BasePrefix(options.base.into()),
                         );
                     }
                     if strings::contains_char(options.base, 0) {
-                        return self.invalid(
-                            value.loc,
-                            format_args!(
-                                "Expected the \"import.meta.glob\" option \"base\" without a null byte"
-                            ),
-                        );
+                        return invalid(value.loc, ImportMetaGlobError::NullByteInBase);
                     }
                     continue;
                 }
@@ -745,48 +753,37 @@ impl<'a> Arguments<'a, '_> {
                     options.query = self.query(&query, value.loc)?;
                     continue;
                 }
-                (b"eager" | b"exhaustive" | b"caseSensitive", _) => "a boolean",
-                (b"import" | b"base" | b"as", _) => "a string",
-                (b"query", _) => "a string or an object",
+                (b"eager" | b"exhaustive" | b"caseSensitive", _) => {
+                    ImportMetaGlobOptionType::Boolean
+                }
+                (b"import" | b"base" | b"as", _) => ImportMetaGlobOptionType::String,
+                (b"query", _) => ImportMetaGlobOptionType::StringOrObject,
                 _ => {
-                    return self.invalid(
-                        key.loc,
-                        format_args!(
-                            "Unknown \"import.meta.glob\" option \"{}\"",
-                            bstr::BStr::new(name)
-                        ),
-                    );
+                    return invalid(key.loc, ImportMetaGlobError::UnknownOption(name.into()));
                 }
             };
-            return self.invalid(
+            return invalid(
                 value.loc,
-                format_args!(
-                    "Expected the \"import.meta.glob\" option \"{}\" to be {} literal, but got {}",
-                    bstr::BStr::new(name),
+                ImportMetaGlobError::OptionType {
+                    name: name.into(),
                     expected,
-                    value.data.tag_name()
-                ),
+                    got: value.data.tag(),
+                },
             );
         }
 
         if !r#as.is_empty() {
             if !options.query.is_empty() {
-                return self.invalid(
-                    arg.loc,
-                    format_args!(
-                        "The \"import.meta.glob\" options \"as\" and \"query\" cannot be used together"
-                    ),
-                );
+                return invalid(arg.loc, ImportMetaGlobError::AsWithQuery);
             }
             if matches!(r#as, b"raw" | b"url") {
                 if !matches!(options.import, b"" | b"default" | b"*") {
-                    return self.invalid(
+                    return invalid(
                         arg.loc,
-                        format_args!(
-                            "Expected the \"import.meta.glob\" option \"import\" to be \"default\" or \"*\" when \"as\" is \"{}\", but got \"{}\"",
-                            bstr::BStr::new(r#as),
-                            bstr::BStr::new(options.import)
-                        ),
+                        ImportMetaGlobError::AsWithNamedImport {
+                            as_: r#as.into(),
+                            import: options.import.into(),
+                        },
                     );
                 }
                 if options.import.is_empty() {
@@ -804,7 +801,7 @@ impl<'a> Arguments<'a, '_> {
         Ok(options)
     }
 
-    fn query(&mut self, query: &E::Object, loc: Loc) -> Result<&'a [u8], Invalid<'a>> {
+    fn query(&mut self, query: &E::Object, loc: Loc) -> Result<&'a [u8], Invalid> {
         let mut out = Vec::new();
         for property in query.properties.slice() {
             let (name, _, value) = self.option(property, loc)?;
@@ -817,12 +814,9 @@ impl<'a> Arguments<'a, '_> {
                 _ => value,
             };
             let ExprData::EString(mut text) = text.data else {
-                return self.invalid(
+                return invalid(
                     value.loc,
-                    format_args!(
-                        "Expected a value of the \"import.meta.glob\" option \"query\" to be a string, number or boolean literal, but got {}",
-                        value.data.tag_name()
-                    ),
+                    ImportMetaGlobError::QueryValueType(value.data.tag()),
                 );
             };
             if !out.is_empty() {
@@ -985,14 +979,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         &mut self,
         call: &E::Call,
         loc: Loc,
-    ) -> &'a Result<Literals<'a>, Invalid<'a>> {
+    ) -> Box<Result<Literals<'a>, Invalid>> {
         let arguments = Arguments {
             log: self.log(),
             source: self.source,
             arena: self.arena,
         }
         .read(call, loc);
-        self.arena.alloc(arguments)
+        Box::new(arguments)
     }
 
     fn import_meta_glob_throws(&mut self, message: &[u8], loc: Loc) -> Expr {
@@ -1009,7 +1003,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     pub(crate) fn expand_import_meta_glob(
         &mut self,
         e: &mut Expr,
-        arguments: &Result<Literals<'a>, Invalid<'a>>,
+        arguments: &Result<Literals<'a>, Invalid>,
         only_keys: bool,
     ) {
         let ExprData::ECall(mut call) = e.data else {
@@ -1037,7 +1031,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 is_bundling,
                 self.options.resolve_dir,
             ),
-            Err(invalid) => Err(*invalid),
+            Err(invalid) => Err(invalid.clone()),
         };
         record(
             &mut self.options.import_meta_glob,
@@ -1048,13 +1042,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         let expansion = match expansion {
             Ok(expansion) => expansion,
             Err(invalid) => {
-                finder.warn(
-                    invalid.loc,
-                    format_args!("{}", bstr::BStr::new(invalid.message)),
-                );
+                finder.warn(invalid.loc, format_args!("{}", invalid.error));
                 self.import_meta_glob_use =
                     self.import_meta_glob_use.max(ImportMetaGlobUse::Called);
-                call.target = self.import_meta_glob_throws(invalid.message, invalid.loc);
+                let message = invalid.error.to_string();
+                call.target = self.import_meta_glob_throws(message.as_bytes(), invalid.loc);
                 return;
             }
         };

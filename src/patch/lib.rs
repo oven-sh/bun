@@ -1400,13 +1400,28 @@ pub fn spawn_git_diff(
     })
 }
 
+pub enum GitDiffError {
+    Stderr(Vec<u8>),
+    /// git printed nothing to stderr.
+    Status(bun_spawn::Status),
+}
+
+impl GitDiffError {
+    pub fn into_message(self) -> Vec<u8> {
+        match self {
+            Self::Stderr(stderr) => stderr,
+            Self::Status(status) => format!("git exited with {}", status).into_bytes(),
+        }
+    }
+}
+
 pub fn diff_post_process(
     result: &mut bun_spawn::sync::Result,
     old_folder: &[u8],
     new_folder: &[u8],
-) -> core::result::Result<Vec<u8>, Vec<u8>> {
+) -> core::result::Result<Vec<u8>, GitDiffError> {
     let mut stdout = mem::take(&mut result.stdout);
-    let mut stderr = mem::take(&mut result.stderr);
+    let stderr = mem::take(&mut result.stderr);
 
     // git exits with 1 if there are differences, and also if it cannot read a folder, but then it
     // prints no patch. stderr is not checked, because git can print a warning with a valid patch.
@@ -1416,9 +1431,9 @@ pub fn diff_post_process(
     };
     if !succeeded {
         if stderr.is_empty() {
-            stderr = format!("git exited with {}", result.status).into_bytes();
+            return Err(GitDiffError::Status(result.status.clone()));
         }
-        return Err(stderr);
+        return Err(GitDiffError::Stderr(stderr));
     }
 
     bun_core::scoped_log!(Patch, "Before postprocess: {}\n", bstr::BStr::new(&stdout));
@@ -1433,7 +1448,7 @@ pub fn git_diff_preprocess_paths(old_folder: &[u8], new_folder: &[u8]) -> [Vec<u
 pub fn git_diff_internal(
     old_folder_: &[u8],
     new_folder_: &[u8],
-) -> crate::Result<core::result::Result<Vec<u8>, Vec<u8>>> {
+) -> crate::Result<core::result::Result<Vec<u8>, GitDiffError>> {
     let paths = git_diff_preprocess_paths(old_folder_, new_folder_);
     let old_folder = &paths[0][..];
     let new_folder = &paths[1][..];

@@ -79,9 +79,11 @@ fn eval_literal(expr: &Expr, out: &mut String) -> Result<(), syn::Error> {
 
 use bun_output_tags::{RESET, color_for};
 
+struct InvalidColorName<'a>(&'a str);
+
 /// Rewrites `<tag>` markup plus legacy format specs
 /// (`{s}`/`{d}` → `{}`, `{any}`/`{?}` → `{:?}`).
-fn rewrite(fmt: &str, is_enabled: bool) -> Result<String, String> {
+fn rewrite(fmt: &str, is_enabled: bool) -> Result<String, InvalidColorName<'_>> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(bytes.len() * 2);
     let mut i = 0usize;
@@ -139,9 +141,7 @@ fn rewrite(fmt: &str, is_enabled: bool) -> Result<String, String> {
                     is_reset = true;
                     ""
                 } else {
-                    return Err(format!(
-                        "invalid color name passed to pretty_fmt!: <{name}>"
-                    ));
+                    return Err(InvalidColorName(name));
                 };
                 if is_enabled {
                     out.push_str(if is_reset { RESET } else { seq });
@@ -178,7 +178,12 @@ pub fn pretty_fmt(input: TokenStream) -> TokenStream {
             let lit = LitStr::new(&s, Span::call_site());
             quote!(#lit).into()
         }
-        Err(msg) => syn::Error::new_spanned(&fmt, msg).to_compile_error().into(),
+        Err(InvalidColorName(name)) => syn::Error::new_spanned(
+            &fmt,
+            format_args!("invalid color name passed to pretty_fmt!: <{name}>"),
+        )
+        .to_compile_error()
+        .into(),
     }
 }
 

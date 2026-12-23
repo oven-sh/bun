@@ -4478,6 +4478,21 @@ describe("`bun audit fix`", () => {
     expect(await lock(dir)).toBe(lockBefore);
   });
 
+  test.concurrent("--json gives each version the error of the manifest they share", async () => {
+    const denyManifests = new Set<string>();
+    await using server = startRegistry({ "a-dep": [adv("<1.0.4")] }, { denyManifests });
+    using dir = await setup(server, { name: "foo", dependencies: { "a-dep": "1.0.2", "old": "npm:a-dep@1.0.1" } });
+    denyManifests.add("a-dep");
+
+    const { stdout, exitCode } = await auditFix(dir, "--json");
+    expect(JSON.parse(stdout).manifestUnavailable).toStrictEqual([
+      { name: "a-dep", from: "1.0.1", error: "404" },
+      { name: "a-dep", from: "1.0.2", error: "404" },
+    ]);
+    expect((await auditFix(dir, "--json", "--silent")).stdout).toBe(stdout);
+    expect(exitCode).toBe(1);
+  });
+
   test.concurrent("--json carries versions that are vulnerable after the install", async () => {
     const bulkHits = { count: 0 };
     await using server = startRegistry(

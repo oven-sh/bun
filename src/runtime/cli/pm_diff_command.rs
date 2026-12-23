@@ -541,16 +541,26 @@ fn materialize(
 
 /// Why a tarball was not unpacked. The main thread reports it, so that timing does not pick one of two errors.
 enum Unreadable {
-    Damaged(String),
+    Damaged { label: Vec<u8>, damage: Damage },
     Alloc(bun_alloc::AllocError),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Damage {
+    #[error("failed to read tarball")]
+    Tarball,
+    #[error("failed to read archive header")]
+    Header,
+    #[error("{}: failed to read archive data", BStr::new(.path))]
+    Data { path: Vec<u8> },
 }
 
 impl Unreadable {
     fn report(self) -> crate::Error {
         match self {
-            Unreadable::Damaged(message) => {
+            Unreadable::Damaged { label, damage } => {
                 Status::clear();
-                Output::err_generic("{}", (message.as_str(),));
+                Output::err_generic("{}: {}", (BStr::new(&label), damage));
                 Global::exit(1);
             }
             Unreadable::Alloc(err) => err.into(),
@@ -568,15 +578,18 @@ impl Tree {
 }
 
 fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
-    let fail = |err: tar::Error, message: core::fmt::Arguments<'_>| match err {
+    let fail = |err: tar::Error, damage: Damage| match err {
         tar::Error::Alloc(err) => Unreadable::Alloc(err),
-        _ => Unreadable::Damaged(format!("{}: {message}", BStr::new(&tree.label))),
+        _ => Unreadable::Damaged {
+            label: tree.label.clone(),
+            damage,
+        },
     };
     let mut reader = bun_archive::open_memory(bytes, tar::Dialect::Npm)
-        .map_err(|err| fail(err, format_args!("failed to read tarball")))?;
+        .map_err(|err| fail(err, Damage::Tarball))?;
     while let Some(entry) = reader
         .next_entry()
-        .map_err(|err| fail(err, format_args!("failed to read archive header")))?
+        .map_err(|err| fail(err, Damage::Header))?
     {
         if entry.kind() != bun_sys::FileKind::File {
             continue;
@@ -592,10 +605,8 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
         // The header can claim any size.
         (data.try_reserve_exact(size.min(bytes.len())))
             .map_err(|_| Unreadable::Alloc(bun_alloc::AllocError))?;
-        reader.read_data(size, &mut data).map_err(|err| {
-            let rel = BStr::new(&rel);
-            fail(err, format_args!("{rel}: failed to read archive data"))
-        })?;
+        (reader.read_data(size, &mut data))
+            .map_err(|err| fail(err, Damage::Data { path: rel.clone() }))?;
         tree.modes.insert(rel.clone(), perm);
         tree.files.insert(rel, data);
     }
@@ -1070,6 +1081,14 @@ enum Semantic {
     Projected,
 }
 
+#[derive(Clone, Copy, strum::Display)]
+enum NotNormalized {
+    #[strum(to_string = "too large to normalize")]
+    TooLarge,
+    #[strum(to_string = "not parsed")]
+    NotParsed,
+}
+
 #[derive(Default)]
 struct FileChange<'a> {
     path: &'a [u8],
@@ -1080,7 +1099,7 @@ struct FileChange<'a> {
     /// (old, new) permission bits when both are known and differ, or a new file arrives executable.
     mode_change: Option<(u32, u32)>,
     /// A parseable kind that was skipped (size cap or parse failure), for the header.
-    not_normalized: Option<&'static str>,
+    not_normalized: Option<NotNormalized>,
     /// New `import`/`require` specifiers and risky-API counts vs the old side, filled when both sides parsed.
     new_imports: Vec<Vec<u8>>,
     signal_deltas: Vec<(&'static str, usize)>,
@@ -1653,9 +1672,9 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     if is_parsed {
         let too_big = |b: Option<&[u8]>| b.is_some_and(|b| b.len() > normalize::MAX_BYTES);
         if too_big(old) || too_big(new) {
-            change.not_normalized = Some("too large to normalize");
+            change.not_normalized = Some(NotNormalized::TooLarge);
         } else if (old.is_some() && norm_old.is_none()) || (new.is_some() && norm_new.is_none()) {
-            change.not_normalized = Some("not parsed");
+            change.not_normalized = Some(NotNormalized::NotParsed);
         }
     }
     if let Some(n) = &norm_new {

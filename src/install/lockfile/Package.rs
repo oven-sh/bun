@@ -161,17 +161,23 @@ fn warn_ignored_patched_dependencies(
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
 ) {
+    use bun_ast::{InstallIssue::IgnoredPatchedDependencies, Kind, Metadata};
     const TEXT: &[u8] =
         b"ignoring \"patchedDependencies\" in workspace package, move it to the root package.json";
     let warned = log.msgs.with_taken(|msgs| {
         msgs.iter().any(|msg| {
-            *msg.data.text == *TEXT
+            matches!(msg.metadata, Metadata::Install(IgnoredPatchedDependencies))
                 && (msg.data.location.as_ref())
                     .is_some_and(|location| *location.file == *source.path.text)
         })
     });
-    if !warned {
-        log.add_range_warning(Some(source), source.range_of_string(key_loc), TEXT);
+    if !warned && Kind::Warn.should_print(log.level.get()) {
+        log.add_and_count(bun_ast::Msg {
+            kind: Kind::Warn,
+            data: log.tracked_range_data(Some(source), source.range_of_string(key_loc), TEXT),
+            metadata: Metadata::Install(IgnoredPatchedDependencies),
+            ..Default::default()
+        });
     }
 }
 

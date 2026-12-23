@@ -1526,10 +1526,10 @@ pub(crate) mod js_bundler {
                         )));
                     }
                     let value = value.to_utf8(global_this)?;
-                    browsers.add_targets(value.slice()).map_err(|target| {
+                    browsers.add_targets(value.slice()).map_err(|invalid| {
                         global_this.throw_invalid_arguments(format_args!(
                             "Invalid cssTarget {}. {}",
-                            bun_core::fmt::quote(target),
+                            bun_core::fmt::quote(invalid.0),
                             bun_css::targets::EXPECTED_TARGET
                         ))
                     })

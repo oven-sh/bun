@@ -1859,7 +1859,7 @@ impl Parser<'_, '_> {
         }
 
         if let Some(css_target) = serve_obj.get(b"cssTarget") {
-            use bun_bundler::bun_css::targets::{Browsers, EXPECTED_TARGET};
+            use bun_bundler::bun_css::targets::{Browsers, EXPECTED_TARGET, InvalidTarget};
             let items = match &css_target.data {
                 ExprData::EArray(array) => array.items.slice(),
                 _ => core::slice::from_ref(&css_target),
@@ -1873,7 +1873,7 @@ impl Parser<'_, '_> {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
                 let value = Box::<[u8]>::from(self.expect_utf8(item)?);
-                if let Err(target) = Browsers::default().add_targets(&value) {
+                if let Err(InvalidTarget(target)) = Browsers::default().add_targets(&value) {
                     let target = bun_core::fmt::quote(target);
                     return self.add_error_format(
                         item.loc,

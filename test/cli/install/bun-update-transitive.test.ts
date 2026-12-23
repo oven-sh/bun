@@ -1993,6 +1993,7 @@ type Tags = Record<string, Record<string, string>>;
 type RegistryKnobs = {
   times?: Record<string, Record<string, string>>;
   status?: Record<string, number>;
+  movedTo?: Record<string, string>;
   tarballOrigin?: string;
 };
 
@@ -2011,9 +2012,11 @@ async function serveRegistry(manifests: Manifests, tags: Tags = {}, knobs: Regis
     port: 0,
     fetch(request) {
       const { origin, pathname } = new URL(request.url);
-      const name = pathname.slice(1);
+      const name = decodeURIComponent(pathname.slice(1));
       const status = knobs.status?.[name];
       if (status) return new Response("registry says no", { status });
+      const location = knobs.movedTo?.[name];
+      if (location) return new Response(null, { status: 302, headers: { location } });
       const tarball = tarballs.get(pathname);
       if (tarball) return new Response(tarball);
       const entry = manifests[name];
@@ -2850,6 +2853,30 @@ test.concurrent("several unfetchable manifests are warned about once each, sorte
   expect(stderr).not.toContain("Saved lockfile");
   expect(await lockText(dir)).toBe(before);
   expect(await packageJsonOf(dir)).toStrictEqual(packageJson);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("each unfetchable manifest is warned about with its own reason", async () => {
+  const knobs: RegistryKnobs = {};
+  using server = await serveRegistry(
+    {
+      parent: { "1.0.0": { dependencies: { "@scope/leaf": "^1.0.0", leaf: "^1.0.0", twin: "^1.0.0" } } },
+      "@scope/leaf": { "1.0.0": {} },
+      leaf: { "1.0.0": {} },
+      twin: { "1.0.0": {} },
+    },
+    {},
+    knobs,
+  );
+  const dir = await installServed(server, "update-own-reason-", pkgJson({ parent: "^1.0.0" }));
+  knobs.movedTo = { "@scope/leaf": "/@scope/leaf", leaf: "/gone", twin: "/gone" };
+  const { stderr, exitCode } = await run(dir, "update");
+  expectWarnings(
+    stderr,
+    "warn: @scope/leaf@1.0.0 was not checked for updates: TooManyRedirects downloading package manifest @scope/leaf\n",
+    `warn: leaf@1.0.0 was not checked for updates: GET ${server.url.origin}/gone - 404\n`,
+    `warn: twin@1.0.0 was not checked for updates: GET ${server.url.origin}/gone - 404\n`,
+  );
   expect(exitCode).toBe(0);
 });
 

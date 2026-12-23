@@ -2558,10 +2558,10 @@ pub(crate) fn css_target(values: &[Box<[u8]>]) -> Option<bun_css::Browsers> {
     let mut browsers = None;
     for value in values {
         let browsers: &mut bun_css::Browsers = browsers.get_or_insert_default();
-        if let Err(target) = browsers.add_targets(value) {
+        if let Err(invalid) = browsers.add_targets(value) {
             bun_core::pretty_errorln!(
                 "<r><red>error<r>: Invalid --css-target {}. {}",
-                bun_core::fmt::quote(target),
+                bun_core::fmt::quote(invalid.0),
                 bun_css::targets::EXPECTED_TARGET
             );
             Global::exit(1);

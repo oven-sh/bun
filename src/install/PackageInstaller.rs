@@ -2193,11 +2193,11 @@ impl PackageInstaller<'_> {
                 && manager.lockfile.is_trusted_folder_dependency(dependency_id)
                 && let Ok(dest) = destination_dir.open_at(installer.destination_dir_subpath)
             {
-                for text in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {
+                for link in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {
                     manager.log.add_warning_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
-                        format_args!("{}", bun_core::fmt::escape_control_chars(&text)),
+                        format_args!("{}", bun_core::fmt::escape_control_chars(&link.message())),
                     );
                 }
             }

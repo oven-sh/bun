@@ -765,3 +765,51 @@ test.concurrent.each(["relative", "rooted"])("a %s source with backslashes in an
   expect(stderr.replaceAll("\\", "/")).toContain(`at ${original}:2:7`);
   expect(exitCode).toBe(1);
 });
+
+test.concurrent("de-emphasizes node_modules frames in colored stack traces", async () => {
+  using dir = tempDir("inspect-error-node-modules-dim", {
+    "node_modules/fake-lib/index.js": `export function libCall(fn) { const r = fn(); return r; }\n`,
+    "my_node_modules/helper.js": `export function helperCall() { throw new Error("boom"); }\n`,
+    "index.js": `import { libCall } from "fake-lib";\nimport { helperCall } from "./my_node_modules/helper.js";\nfunction userEntry() { const r = libCall(helperCall); return r; }\nuserEntry();\n`,
+  });
+
+  const [coloredRun, plainRun] = await Promise.all(
+    [
+      { ...bunEnv, FORCE_COLOR: "1", NO_COLOR: undefined },
+      { ...bunEnv, FORCE_COLOR: undefined, NO_COLOR: "1" },
+    ].map(async env => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "index.js"],
+        cwd: String(dir),
+        env,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      return { stderr, exitCode };
+    }),
+  );
+
+  expect(coloredRun.exitCode).toBe(1);
+  expect(plainRun.exitCode).toBe(1);
+  expect(Bun.stripANSI(coloredRun.stderr)).toBe(plainRun.stderr);
+
+  const lines = coloredRun.stderr.split(/\r?\n/);
+  const libLine = lines.find(line => Bun.stripANSI(line).includes("at libCall ("));
+  const helperLine = lines.find(line => Bun.stripANSI(line).includes("at helperCall ("));
+  const userLine = lines.find(line => Bun.stripANSI(line).includes("at userEntry ("));
+
+  expect(libLine).toBeDefined();
+  expect(helperLine).toBeDefined();
+  expect(userLine).toBeDefined();
+
+  // node_modules frame is rendered entirely dim without bright function/cyan/yellow highlights
+  expect(libLine).toContain("\x1b[2mat libCall (");
+  expect(libLine).not.toContain("\x1b[36m");
+  expect(libLine).not.toContain("\x1b[33m");
+  expect(libLine).not.toContain("\x1b[1m");
+
+  // user frames (including paths like my_node_modules/) keep normal highlighting
+  expect(helperLine).toContain("\x1b[36m");
+  expect(userLine).toContain("\x1b[36m");
+});

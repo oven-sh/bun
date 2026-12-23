@@ -1072,3 +1072,40 @@ devTest("html file and its scripts rebuilt together load by their module ids", {
     await dev.fetch("/").expect.toInclude("<h1>World</h1>");
   },
 });
+
+devTest("error overlay de-emphasizes node_modules stack frames", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      const err = new Error("overlay-nm-test");
+      err.stack = [
+        "Error: overlay-nm-test",
+        "    at userCrash (index.ts:3:9)",
+        "    at callFromLib (node_modules/fake-lib/index.js:2:10)",
+        "    at nestedLib (/app/node_modules/other-lib/dist/entry.js:12:4)",
+        "    at winLib (C:\\\\app\\\\node_modules\\\\win-lib\\\\index.js:5:1)",
+        "    at helperFn (my_node_modules/helper.ts:1:1)",
+      ].join("\\n");
+      throw err;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: ["error: overlay-nm-test"],
+    });
+    const frames = await c.js<Array<{ text: string; isNodeModules: boolean }>>`
+      Array.from(document.querySelector("bun-hmr").shadowRoot.querySelectorAll(".trace-frame")).map(el => ({
+        text: el.textContent,
+        isNodeModules: el.classList.contains("node-modules"),
+      }))
+    `;
+    const byName = (name: string) => frames.find(f => f.text.includes(name));
+    expect(byName("userCrash")?.isNodeModules).toBe(false);
+    expect(byName("callFromLib")?.isNodeModules).toBe(true);
+    expect(byName("nestedLib")?.isNodeModules).toBe(true);
+    expect(byName("winLib")?.isNodeModules).toBe(true);
+    expect(byName("helperFn")?.isNodeModules).toBe(false);
+  },
+});

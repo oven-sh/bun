@@ -1,0 +1,7 @@
+a = b |> (% as C) |> (% as const) |> (% satisfies C) |> <C>% |> %! |> %<C>();
+// prettier-ignore
+a = b |> c<d> %;
+class A { #a: B; m() { a |> #a in % } }
+// prettier-ignore
+a = b |> % + c<d>
+% e;

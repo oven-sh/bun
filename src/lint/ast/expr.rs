@@ -1,6 +1,6 @@
 //! Expressions.
 
-use super::{Class, File, Func, Ident, List, Name, Node, Prop, TypeNode, handle};
+use super::{Class, File, Func, Ident, List, Name, Node, Prop, Proposal, TypeNode, handle};
 use crate::language::Parser;
 use crate::span::Span;
 use crate::tokens::skip_trivia;
@@ -1122,13 +1122,19 @@ impl<'a> Expr<'a> {
         })
     }
 
+    /// The first name of `import.meta`, `new.target` or `function.sent`.
+    pub fn meta_property_keyword(self) -> Option<&'static str> {
+        match (self.tag(), self.proposal()) {
+            (ExprTag::ImportMeta, _) => Some("import"),
+            (ExprTag::NewTarget, None) => Some("new"),
+            (_, Some(Proposal::FunctionSent)) => Some("function"),
+            _ => None,
+        }
+    }
+
     /// The two names of `import.meta` or `new.target`: ESLint's `meta` and `property`.
     pub fn meta_property_spans(self) -> Option<(Span, Span)> {
-        let keyword = match self.tag() {
-            ExprTag::ImportMeta => "import",
-            ExprTag::NewTarget => "new",
-            _ => return None,
-        };
+        let keyword = self.meta_property_keyword()?;
         let (text, whole) = (self.file.text(), self.span());
         let meta = Span::new(whole.start, whole.start + keyword.len() as u32);
         let dot = skip_trivia(text, meta.end);

@@ -550,7 +550,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     pub(crate) fn discard_escaped_keyword_error(&mut self) {
         let at = self.lx.start;
-        if self.recovers() && !self.lx.discard_escaped_keyword_error() {
+        if (self.recovers() || self.has_proposals()) && !self.lx.discard_escaped_keyword_error() {
             (self.f.diagnostics).retain(|it| it.code != 1260 || it.start != at);
         }
     }

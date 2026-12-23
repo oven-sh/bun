@@ -25,6 +25,7 @@ pub(crate) mod object_pattern_like;
 pub(crate) mod parameters;
 pub(crate) mod patterns;
 pub(crate) mod program;
+pub(crate) mod proposals;
 pub(crate) mod return_or_throw_statement;
 pub(crate) mod semicolon;
 pub(crate) mod sequence_expression;

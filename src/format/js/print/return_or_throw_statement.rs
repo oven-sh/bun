@@ -190,6 +190,7 @@ pub(crate) fn has_argument_leading_comments<'a>(argument: Expr<'a>, f: &Formatte
     // The head of the member chain being walked. It's printed first. Every `.b`, `[b]`, `!` and `()` applied to it is
     // printed after it, along with its comments.
     let mut chain_head = None;
+    let mut is_in_bind = false;
     let mut current = argument;
     // They all ask this about their own argument, and what's further down is the same for all of them.
     let mut yields = Vec::new();
@@ -216,6 +217,17 @@ pub(crate) fn has_argument_leading_comments<'a>(argument: Expr<'a>, f: &Formatte
         if chain_head == Some(left) {
             chain_head = None;
         }
+        // Prettier goes on with the `b` of `a::b`, and misses a comment that is printed before the `a`.
+        if let Some(bind) = current.as_bind() {
+            let next = |e: &Expr<'a>| e.as_bind().map(|it| it.callee).or_else(|| left_side(*e));
+            let mut edge_of_callee = std::iter::successors(Some(bind.callee), next);
+            if !is_in_bind && edge_of_callee.any(|it| has_comment(it, false)) {
+                answer = true;
+                break;
+            }
+            is_in_bind = true;
+            is_right_after_keyword &= bind.object.is_some();
+        }
         let is_printed_first = is_right_after_keyword && chain_head.is_none();
         let is_cast = is_cast_target(left, f);
         // Each `ParenthesizedExpression` around it is a separate step.
@@ -224,11 +236,12 @@ pub(crate) fn has_argument_leading_comments<'a>(argument: Expr<'a>, f: &Formatte
                 let comments = f.comments().of_cast_parens(parentheses.start).leading;
                 any_counts(comments, is_printed_first)
             });
-        if has_comment_before_parentheses
-            || match left.tag() {
-                ExprTag::Jsx => has_leading_own_line_comment(left, f),
-                _ => has_comment(left, is_printed_first && !is_cast),
-            }
+        if (is_printed_first || !is_in_bind)
+            && (has_comment_before_parentheses
+                || match left.tag() {
+                    ExprTag::Jsx => has_leading_own_line_comment(left, f),
+                    _ => has_comment(left, is_printed_first && !is_cast),
+                })
         {
             answer = true;
             break;

@@ -3,4 +3,5 @@
 //! easier to read (`(a && b) || c`).
 
 pub(crate) mod expression;
+mod proposals;
 pub(crate) mod ts_type;

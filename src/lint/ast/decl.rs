@@ -916,7 +916,7 @@ impl<'a> Class<'a> {
             Some(last) => skip_trivia(self.file.text(), last.span().end),
             None => self.raw().start,
         };
-        Span::new(start, start + "class".len() as u32)
+        Span::new(start, start + self.keyword().text().len() as u32)
     }
 
     /// The `{ .. }` around the members.
@@ -1607,6 +1607,10 @@ impl<'a> Import<'a> {
         self.raw().has_named_imports
     }
 
+    pub(super) fn namespace_form(self) -> hir::NamespaceForm {
+        self.raw().namespace_form
+    }
+
     /// `import type ..`
     #[inline]
     pub fn is_type_only(self) -> bool {
@@ -1793,6 +1797,10 @@ impl<'a> ExportSpec<'a> {
     #[inline]
     fn raw(self) -> &'a hir::ExportSpec {
         &self.file.hir.export_specs[self.id.idx()]
+    }
+
+    pub(super) fn form(self) -> hir::ExportSpecForm {
+        self.raw().form
     }
 
     #[inline]

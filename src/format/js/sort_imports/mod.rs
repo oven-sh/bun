@@ -91,6 +91,10 @@ pub fn sorted_text<'a>(file: &'a File<'a>, how: &SortImports) -> Option<Vec<u8>>
         _ => b"\n",
     };
     if let How::Organize(options) = &how.how {
+        // TypeScript's `containsParseError`
+        if file.has_proposals() {
+            return None;
+        }
         return organize::preprocess(file, options, end_of_line);
     }
     let mut model = babel::Model::new(file)?;

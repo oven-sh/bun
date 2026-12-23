@@ -1,0 +1,95 @@
+------------------
+{ printWidth: 80 }
+------------------
+class A extends do {
+  b;
+} {}
+function f() {
+  a = do {
+    return b;
+  };
+}
+function* g() {
+  a = do {
+    yield b;
+  };
+  yield do {
+    c;
+  };
+}
+class F {
+  [do {
+    for await (a of b);
+  }];
+}
+class D extends E {
+  constructor() {
+    a = do {
+      super();
+    };
+  }
+}
+a = do {
+  await b;
+};
+a = do /* b */ {
+  /* c */
+};
+a = { async, do: 1, module };
+async;
+do {} while (a);
+f(
+  do {},
+  do {
+    b;
+  },
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+class A extends do {
+  b;
+} {}
+function f() {
+  a = do {
+    return b;
+  };
+}
+function* g() {
+  a = do {
+    yield b;
+  };
+  yield do {
+    c;
+  };
+}
+class F {
+  [do {
+    for await (a of b);
+  }];
+}
+class D extends E {
+  constructor() {
+    a = do {
+      super();
+    };
+  }
+}
+a = do {
+  await b;
+};
+a = do /* b */ {
+  /* c */
+};
+a = { async, do: 1, module };
+async;
+do {} while (a);
+f(
+  do {},
+  do {
+    b;
+  },
+);
+
+===================== End =====================

@@ -16,6 +16,68 @@ bitflags::bitflags! {
         const REPLACED_BY_PARSER = 1 << 7;
         /// Part of the value of a `--define`. Its id can be higher than its parent's.
         const WRITTEN_FOR_DEFINE = 1 << 8;
+        /// The bits that hold a [`Proposal`].
+        const PROPOSAL = 0xF << 12;
+    }
+}
+
+/// The proposal that an expression stands for, named after Babel's node where it has one. `proposals/` in
+/// `bun_sema_parser` says which kind of expression stands for which.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Proposal {
+    FunctionSent,
+    ThrowExpression,
+    ArgumentPlaceholder,
+    V8IntrinsicIdentifier,
+    VoidPattern,
+    HackPipeline,
+    TopicReference,
+    FSharpPipeline,
+    BindExpression,
+    DoExpression,
+    ModuleExpression,
+    ImportSync,
+}
+
+impl Proposal {
+    /// Indexed by discriminant.
+    const ALL: [Proposal; 12] = [
+        Proposal::FunctionSent,
+        Proposal::ThrowExpression,
+        Proposal::ArgumentPlaceholder,
+        Proposal::V8IntrinsicIdentifier,
+        Proposal::VoidPattern,
+        Proposal::HackPipeline,
+        Proposal::TopicReference,
+        Proposal::FSharpPipeline,
+        Proposal::BindExpression,
+        Proposal::DoExpression,
+        Proposal::ModuleExpression,
+        Proposal::ImportSync,
+    ];
+    const SHIFT: u32 = ExprFlags::PROPOSAL.bits().trailing_zeros();
+}
+
+const _: () = {
+    assert!(Proposal::ALL.len() <= (ExprFlags::PROPOSAL.bits() >> Proposal::SHIFT) as usize);
+    let mut at = 0;
+    while at < Proposal::ALL.len() {
+        assert!(Proposal::ALL[at] as usize == at);
+        at += 1;
+    }
+};
+
+impl From<Proposal> for ExprFlags {
+    fn from(proposal: Proposal) -> ExprFlags {
+        ExprFlags::from_bits_retain((proposal as u16 + 1) << Proposal::SHIFT)
+    }
+}
+
+impl ExprFlags {
+    #[inline]
+    pub fn proposal(self) -> Option<Proposal> {
+        let index = usize::from(self.bits() >> Proposal::SHIFT).checked_sub(1)?;
+        Proposal::ALL.get(index).copied()
     }
 }
 

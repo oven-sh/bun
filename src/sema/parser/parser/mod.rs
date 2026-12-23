@@ -14,6 +14,7 @@ mod jsx;
 mod module;
 mod oxc;
 mod pattern;
+mod proposals;
 mod pure_calls;
 mod recover;
 mod reparse;
@@ -30,6 +31,7 @@ use bun_sema::hir::*;
 use bun_sema::resolve::{FlowFile, FlowGaps, ParserFamily, ScriptKind};
 use bun_sema::util::SharedSort;
 pub(crate) use declared::Declared;
+pub(crate) use proposals::Proposals;
 pub(crate) use recover::ListKind;
 pub use recover::keyword_suggestion;
 
@@ -76,6 +78,14 @@ pub(crate) mod ctx {
     pub(crate) const OUTSIDE_BODIES: u32 = 1 << 15;
     /// The node is strict mode code as far as the parser has read: an enclosing class, or a `"use strict"` directive of the file or of an enclosing function.
     pub(crate) const STRICT: u32 = 1 << 16;
+    /// Babel's `!prodParam.hasReturn`. It tells whether a `do` expression can have a `return`.
+    pub(crate) const DISALLOW_RETURN: u32 = 1 << 17;
+    /// Babel's `inFSharpPipelineDirectBody`: a `|>` ends the expression.
+    pub(crate) const FSHARP_PIPELINE_BODY: u32 = 1 << 18;
+    /// The node is the `b.c` of `a::b.c`.
+    pub(crate) const CALLEE_OF_BIND: u32 = 1 << 19;
+    /// What is cleared along with `DISALLOW_IN`.
+    pub(crate) const CLEARED_BY_BRACKETS: u32 = FSHARP_PIPELINE_BODY | CALLEE_OF_BIND;
 }
 
 macro_rules! stacks {
@@ -187,6 +197,7 @@ pub(crate) struct Checkpoint {
     has_top_level_await: bool,
     names_await_at_top_level: bool,
     has_await_identifier: bool,
+    topic: proposals::Topic,
     declaration_scan: stmt::DeclarationScan,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
@@ -273,6 +284,7 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) parameter_question_pos: u32,
     /// See `private_name_before_in`. The position of the last one.
     pub(crate) private_name_before_in: u32,
+    pub(crate) topic: proposals::Topic,
     /// Number of speculative parses in progress.
     speculations: u32,
     /// See `reads_jsdoc()`.
@@ -456,7 +468,11 @@ pub(crate) fn run<'a>(
     lx.literals = std::mem::take(&mut file.literals);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow.is_some() && options.language.is_javascript_code();
-    let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
+    let is_general = options.recovers
+        || jsdoc.reads
+        || is_flow
+        || options.attach_comments
+        || options.proposals != Proposals::Off;
 
     let Harvest {
         file: mut f,
@@ -554,6 +570,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;
+    lx.reads_proposals = options.proposals != Proposals::Off;
 }
 
 fn set_language(lx: &mut Lexer<'_>, options: &Options) {
@@ -788,6 +805,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         {
             context |= ctx::AWAIT;
         }
+        if options.dialect.in_generator {
+            context |= ctx::YIELD;
+        }
         Parser {
             lx,
             f: file,
@@ -842,6 +862,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             jsx_child_with_stale_token: u32::MAX,
             parameter_question_pos: 0,
             private_name_before_in: u32::MAX,
+            topic: proposals::Topic::Unbound,
             not_arrows: Vec::new(),
             function_type_starts: Vec::new(),
             not_type_arguments: Vec::new(),
@@ -966,6 +987,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             Language::Tsx => FileKind::Code(ScriptKind::Tsx),
         };
         self.f.is_flow = self.is_flow();
+        if self.has_proposals() {
+            self.f.rare_syntax |= rare::PROPOSALS;
+        }
         self.next();
         let base = self.s.ids.len();
         self.lists = 1 << ListKind::SourceElements as u32;
@@ -1038,6 +1062,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             oxc::statements_in_ambient_context(&mut self.f, self.lx.src, body);
         }
         self.take_scanner_errors();
+        if self.has_proposals() && !self.has_failed() {
+            self.check_file_with_proposals();
+        }
         if self.reads_jsdoc() {
             self.finish_jsdoc();
         }
@@ -1196,7 +1223,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// TypeScript's parser doesn't clear it there.
     #[inline(always)]
     pub(crate) fn disallow_in_if_cleared_by_brackets(&self) -> u32 {
-        match self.is_ecmascript || GENERAL && self.lx.takes_all_of_ecmascript() {
+        match self.is_ecmascript
+            || GENERAL && self.lx.takes_all_of_ecmascript()
+            || self.has_proposals()
+        {
             true => ctx::DISALLOW_IN,
             false => 0,
         }
@@ -1354,6 +1384,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[inline(always)]
     pub(crate) fn enter_context(&mut self, set: u32, clear: u32) -> u32 {
         let saved = self.context;
+        let clear = match GENERAL && clear & ctx::DISALLOW_IN != 0 {
+            true => clear | ctx::CLEARED_BY_BRACKETS,
+            false => clear,
+        };
         self.context = saved & !clear | set;
         saved
     }
@@ -1419,6 +1453,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
             has_await_identifier: self.has_await_identifier,
+            topic: self.topic,
             declaration_scan: self.declaration_scan,
             declared: self.declared.mark(),
             jsdoc,
@@ -1438,6 +1473,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if !self.options.dialect.is_oxc() {
             self.has_await_identifier = to.has_await_identifier;
         }
+        self.topic = to.topic;
         self.declaration_scan = to.declaration_scan;
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {

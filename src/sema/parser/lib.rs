@@ -176,6 +176,8 @@ pub struct Options {
     /// for TypeScript's dialect and for JavaScript parsed with `compiles`.
     pub jsdoc: JsDocComments,
     pub dialect: bun_sema::resolve::Dialect,
+    /// With `Dialect::proposals`: those that this attempt reads.
+    pub(crate) proposals: parser::Proposals,
     /// Parse only this part of the text.
     pub part: Option<Part>,
     /// Records what a formatter needs to attach comments to nodes: `enclosing_node`, `preceding_node` and

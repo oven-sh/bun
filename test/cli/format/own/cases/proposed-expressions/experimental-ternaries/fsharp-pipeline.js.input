@@ -1,0 +1,2 @@
+a = !(b |> await) ? b : cccccccccccccccccccccccccccccccccccccccccccc + dddddddddddddddddddddddddddddddddddddddddddd;
+a = !!do {} ? b : cccccccccccccccccccccccccccccccccccccccccccc + dddddddddddddddddddddddddddddddddddddddddddd;

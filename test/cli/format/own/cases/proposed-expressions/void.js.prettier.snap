@@ -1,0 +1,29 @@
+------------------
+{ printWidth: 80 }
+------------------
+[void, { a: void }, ...[void]] = b;
+for ({ a: void } in b);
+for (await using void of a);
+a =
+  (b) =>
+  (void) =>
+    c;
+a = [void b, void [c]];
+function i(a, void) // b
+{}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+[void, { a: void }, ...[void]] = b;
+for ({ a: void } in b);
+for (await using void of a);
+a =
+  (b) =>
+  (void) =>
+    c;
+a = [void b, void [c]];
+function i(a, void) // b
+{}
+
+===================== End =====================

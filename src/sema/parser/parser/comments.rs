@@ -313,7 +313,9 @@ list_elements! {
         Some((NodeData::ImportSpec(ImportSpecId(index)), spec.start, spec.end))
     },
     ExportSpec => |spec, index, _file| {
-        Some((NodeData::ExportSpec(ExportSpecId(index)), spec.start, spec.end))
+        // `{ a } as b` follows the `a` in the list. It's finished as a name, like the `* as b` of `export * as b`.
+        let is_namespace = matches!(spec.form, ExportSpecForm::Namespace | ExportSpecForm::FilteredNamespace);
+        (!is_namespace).then_some((NodeData::ExportSpec(ExportSpecId(index)), spec.start, spec.end))
     },
     TupleElem => |elem, index, _file| {
         Some((NodeData::TupleElem(TupleElemId(index)), elem.start, elem.end))

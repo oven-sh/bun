@@ -17,6 +17,7 @@ pub(crate) fn has_naked_left_side(e: Expr<'_>) -> bool {
         | ExprKind::Instantiation { .. } => true,
         ExprKind::As { .. } | ExprKind::AsConst(_) => !e.is_angle_bracket_assertion(),
         ExprKind::Unary { op, .. } => matches!(op, UnOp::PostInc | UnOp::PostDec),
+        ExprKind::ImportCall { .. } => e.as_bind().is_some(),
         _ => false,
     }
 }
@@ -40,6 +41,7 @@ pub(crate) fn left_side(e: Expr<'_>) -> Option<Expr<'_>> {
             Some(operand)
         }
         ExprKind::Yield { value, .. } => value,
+        ExprKind::ImportCall { .. } => e.as_bind().map(|it| it.object.unwrap_or(it.callee)),
         ExprKind::NonNull(expr)
         | ExprKind::As { expr, .. }
         | ExprKind::AsConst(expr)

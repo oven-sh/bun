@@ -767,6 +767,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             clause_start,
             clause_end,
             namespace_start,
+            namespace_form: NamespaceForm::Star,
             named: take_span!(self, import_specs, specs),
             has_named_imports,
             type_only: true,

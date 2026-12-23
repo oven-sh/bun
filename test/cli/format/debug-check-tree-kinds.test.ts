@@ -29,6 +29,14 @@ test.concurrent.each([
   ["a?.b.c;(a?.b).c", "a.js"],
   ["class A{#a;m(){return this.#a}}", "a.js"],
   ["(a<b>)()", "a.ts"],
+  ["struct A{a;m(){}}class B{}", "a.js"],
+  ['import.sync("a",)', "a.js"],
+  ['import a,{b,"c"}as d from"e"', "a.js"],
+  ['export a,{b,"c"}as d from"e"', "a.js"],
+  ['export a,*as b from"c"', "a.js"],
+  ['export a,{}from"b"', "a.js"],
+  ['export defer{a}from"b"', "a.js"],
+  [';{a}import b from"c"', "a.js"],
 ])("the check accepts %s", async (text, name) => {
   expect(await check(name, text)).toEqual({ stdout: name, stderr: "", exitCode: 0 });
 });

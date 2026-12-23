@@ -1,0 +1,13 @@
+a = b |> % % % |> %%% |> %==% |> %.c |> %[c] |> %`c` |> new %();
+a = b + c |> % && d |> % ?? e |> % in f |> % >>> g;
+a = b |> /** @type {A} */ (% + c) |> /** @type {A} */ (f((% |> g(%))));
+a = b ? c |> f(%) : d |> g(%);
+class A { #a; m() { return #a in (b |> f(%)) } }
+function* f() { a |> (yield %); a |> (yield %==b); yield a |> g(%) }
+a |> f?.((% |> g(%)));
+a |> f(% |> g(%));
+a |> /** @type {A} */ (b + %);
+if (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |> % && b) {}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |>
+  /* b */ /* c */
+  %;

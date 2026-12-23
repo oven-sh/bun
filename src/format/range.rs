@@ -14,15 +14,20 @@ use crate::js::print::program::ends_before_semicolon;
 use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::{ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
+use bun_lint::ast::{Expr, ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
 use bun_lint::span::Span;
 use smallvec::SmallVec;
 
-fn awaits_at_top_level_of<'a>(range: Span, file: &'a File<'a>) -> bool {
-    (file.exprs_of_kind(ExprTag::Await))
+/// True if `range` has an `await` or a `yield`, but not the function that it belongs to.
+fn has_at_top_level<'a>(tag: ExprTag, range: Span, file: &'a File<'a>) -> bool {
+    (file.exprs_of_kind(tag))
         .filter(|it| range.contains(it.span()))
-        .filter_map(|it| Node::Expr(it).enclosing_function())
-        .any(|it| !range.contains(it.span()))
+        .filter_map(|it| {
+            let mut funcs = Node::Expr(it).ancestors().filter_map(Node::as_func);
+            funcs.find(|it| !it.inherits_await_and_yield())
+        })
+        .map(|it| it.proposal_of_block().map_or_else(|| it.span(), Expr::span))
+        .any(|it| !range.contains(it))
 }
 
 fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {
@@ -31,7 +36,14 @@ fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {
 
 /// How to parse the text of a range.
 #[derive(Copy, Clone)]
-pub enum ParseRange {
+pub struct ParseRange {
+    pub kind: RangeKind,
+    /// Prettier turns `yield [a, b];` into `yield[(a, b)];`.
+    pub is_in_generator: bool,
+}
+
+#[derive(Copy, Clone)]
+pub enum RangeKind {
     LikeFile,
     /// For a part of an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.
     WithTopLevelAwait,
@@ -57,7 +69,10 @@ pub fn format_with_cursor<'a>(
         statement.is_exported()
             || matches!(
                 statement.kind(),
-                StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportDefault(_)
+                StmtKind::Import(_)
+                    | StmtKind::ExportNamed(_)
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportStar { alias: Some(_), .. }
             )
     };
     if options.mdx == Some(MdxBlock::EsSyntax) && !file.body().iter().all(is_import_or_export) {
@@ -107,12 +122,17 @@ pub fn format_with_cursor<'a>(
         };
         let mut result = Err(FormatError::SyntaxError);
         // A script takes `await` for a name, and a module takes `<!--` for operators.
-        let keeps_meaning = |how: &ParseRange| match how {
-            ParseRange::LikeFile => !awaits_at_top_level_of(range, file),
-            ParseRange::WithTopLevelAwait => !has_html_comment(range, file),
+        let keeps_meaning = |kind: &RangeKind| match kind {
+            RangeKind::LikeFile => !has_at_top_level(ExprTag::Await, range, file),
+            RangeKind::WithTopLevelAwait => !has_html_comment(range, file),
         };
-        let both = [ParseRange::LikeFile, ParseRange::WithTopLevelAwait];
-        for how in both.into_iter().filter(keeps_meaning) {
+        let is_in_generator = has_at_top_level(ExprTag::Yield, range, file);
+        let both = [RangeKind::LikeFile, RangeKind::WithTopLevelAwait];
+        for kind in both.into_iter().filter(keeps_meaning) {
+            let how = ParseRange {
+                kind,
+                is_in_generator,
+            };
             parse(slice, how, &mut |slice_file| {
                 result = format_with(
                     slice_file,
@@ -376,9 +396,10 @@ fn is_source_element(node: AstNodes<'_>) -> bool {
         N::Function(func) => matches!(func.owner(), Node::Stmt(_)),
         N::Class(class) => matches!(class.owner(), Node::Stmt(_)),
         // A function body's `BlockStatement`.
-        N::FunctionBody(func) => {
-            matches!(func.body(), FnBody::Block(_)) && func.kind() != FnKind::StaticBlock
+        N::FunctionBody(func) if func.kind() == FnKind::StaticBlock => {
+            matches!(node.parent(), N::DoExpression(_))
         }
+        N::FunctionBody(func) => matches!(func.body(), FnBody::Block(_)),
         _ => false,
     }
 }

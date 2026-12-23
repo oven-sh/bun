@@ -5,8 +5,9 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, BindingKind, Bound, CommonJsVariable, Parent};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
-    BinOp, Chain, Export, ExportId, ExportSpec, ExprId, ExprKind, File, FileBuilder, Flags,
-    PatKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+    BinOp, Chain, Export, ExportId, ExportSpec, ExportSpecForm, ExprId, ExprKind, File,
+    FileBuilder, Flags, PatKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId,
+    UnOp, VarDecl, VarKind,
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
@@ -249,6 +250,7 @@ fn export_variables(file: &mut FileBuilder, variables: &[(Atom, Atom)], at: u32)
         exported,
         pos: at,
         type_only: false,
+        form: ExportSpecForm::InBraces,
         local_pos: at,
         end: at,
         export,

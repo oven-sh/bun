@@ -1,0 +1,13 @@
+------------------
+{ printWidth: 80 }
+------------------
+struct A {}
+export default from + 1;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+struct A {}
+export default from + 1;
+
+===================== End =====================

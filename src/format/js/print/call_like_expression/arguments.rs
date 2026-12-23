@@ -53,9 +53,9 @@ impl<'a> FormatArguments<'a> {
         self.args.iter()
     }
 
-    /// No comma is allowed after the last argument of `import()`.
+    /// No comma is allowed after the last argument of `import()`, but after that of `import.sync()`.
     fn trailing_commas(&self) -> Option<FormatTrailingCommas> {
-        (!matches!(self.parent, AstNodes::ImportExpression(_)))
+        (!matches!(self.parent, AstNodes::ImportExpression(e) if e.proposal().is_none()))
             .then_some(FormatTrailingCommas::Arguments)
     }
 }
@@ -140,6 +140,7 @@ impl<'a> Format<'a> for FormatArguments<'a> {
             | kind(ExprTag::AsConst)
             | kind(ExprTag::Satisfies)
             | kind(ExprTag::Fn)
+            | kind(ExprTag::ImportCall)
             | kind(ExprTag::Template)
             | kind(ExprTag::TaggedTemplate);
         if has & CAN_BE_GROUPED != 0
@@ -363,6 +364,12 @@ fn arguments_grouped_layout<'a>(
     }
     if args.len() == 2 {
         let (first, second) = (args.first()?, as_expression(args.last()?)?);
+        if matches!(first.as_ast_nodes(), AstNodes::ModuleExpression(_))
+            && is_type_module_object_expression(second)
+            && !(is_cast_target(first, f) || is_cast_target(second, f))
+        {
+            return Some(GroupedCallArgumentLayout::GroupedFirstArgument);
+        }
         let first = as_expression(first);
         if can_group_expression_argument(second, f) {
             return should_group_last_argument_impl(args, first, second, f)
@@ -378,6 +385,19 @@ fn arguments_grouped_layout<'a>(
             && should_group_last_argument_impl(args, penultimate, last, f))
         .then_some(GroupedCallArgumentLayout::GroupedLastArgument)
     }
+}
+
+/// Prettier's `isTypeModuleObjectExpression`: `{ type: "module" }`.
+fn is_type_module_object_expression(e: Expr<'_>) -> bool {
+    let Some(properties) = e.as_object().filter(|it| it.len() == 1) else {
+        return false;
+    };
+    properties.first().is_some_and(|property| {
+        matches!(property.key().map(Key::kind), Some(KeyKind::Ident(name) | KeyKind::String(name))
+            if name.bytes() == b"type")
+            && (property.value().and_then(Expr::as_string))
+                .is_some_and(|it| it.bytes() == b"module")
+    })
 }
 
 /// `setTimeout((() => { a(); }), 1)`, as minifiers write it: oxfmt looks for the `,` right after the function, finds a
@@ -447,6 +467,8 @@ fn should_group_last_argument_impl<'a>(
             | (AstNodes::TSAsExpression(_), AstNodes::TSAsExpression(_))
             | (AstNodes::TSSatisfiesExpression(_), AstNodes::TSSatisfiesExpression(_))
             | (AstNodes::ArrowFunctionExpression(_), AstNodes::ArrowFunctionExpression(_))
+            | (AstNodes::DoExpression(_), AstNodes::DoExpression(_))
+            | (AstNodes::ModuleExpression(_), AstNodes::ModuleExpression(_))
             | (AstNodes::Function(_), AstNodes::Function(_)) => true,
             // oxfmt groups `f(<A>{}, <B>{ b })`.
             (AstNodes::TSTypeAssertion(_), AstNodes::TSTypeAssertion(_)) => {
@@ -555,7 +577,7 @@ fn can_group_expression_argument<'a>(mut argument: Expr<'a>, f: &Formatter<'a>) 
                 return can_group_arrow_function_expression_argument(func, f);
             }
             ExprKind::Fn(_) => return true,
-            _ => return false,
+            _ => return argument.block_of_proposal().is_some(),
         };
     }
 }

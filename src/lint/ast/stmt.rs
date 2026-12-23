@@ -470,16 +470,20 @@ impl<'a> Stmt<'a> {
                 let close = match export.items().last() {
                     Some(last) => {
                         let after = skip_trivia(text, last.span().end);
-                        past(after, b",").unwrap_or(after)
+                        let after = past(after, b",").unwrap_or(after);
+                        // `export a, {} from`
+                        past(after, b"{").unwrap_or(after)
                     }
                     None => {
                         // Flow's `declare export {}`
                         let start = self.span().start;
                         let after = past(past(start, b"declare").unwrap_or(start), b"export")?;
-                        past(past(after, b"type").unwrap_or(after), b"{")?
+                        let word = past(after, b"type").or_else(|| past(after, b"defer"));
+                        past(word.unwrap_or(after), b"{")?
                     }
                 };
-                past(past(close, b"}")?, b"from")?
+                // `export a from`, `export { a } as b from`
+                past(past(close, b"}").unwrap_or(close), b"from")?
             }
             hir::StmtKind::ImportEquals(import) => {
                 let name = ImportEquals::new(self.file, import).name();
@@ -790,7 +794,10 @@ impl<'a> Stmt<'a> {
         }
         let siblings = match self.parent() {
             Node::File(file) => file.body(),
-            Node::Func(func) if func.kind() != super::FnKind::StaticBlock => {
+            Node::Func(func)
+                if func.kind() != super::FnKind::StaticBlock
+                    || func.is_block_of_module_expression() =>
+            {
                 func.body_statements()?
             }
             Node::Stmt(parent) if !self.file.is_flow() => parent.as_module()?.innermost().body(),

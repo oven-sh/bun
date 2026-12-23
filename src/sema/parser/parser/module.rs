@@ -374,13 +374,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `canParseModuleExportName`
-    fn can_parse_module_export_name(&self) -> bool {
-        self.token().is_identifier_or_keyword()
+    pub(super) fn can_parse_module_export_name(&self) -> bool {
+        let is_rejected_by_babel = self.has_proposals() && self.token() == T::PrivateIdentifier;
+        self.token().is_identifier_or_keyword() && !is_rejected_by_babel
             || self.token() == T::String && !self.has_gaps_of_flow_parser()
     }
 
     /// `parseModuleExportName`
-    fn module_export_name(&mut self) -> ExportName {
+    pub(super) fn module_export_name(&mut self) -> ExportName {
         if !self.can_parse_module_export_name() {
             let (text, pos) = self.missing_name();
             return ExportName {
@@ -593,17 +594,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         let (mut namespace, mut namespace_pos, mut namespace_start) = (Atom::NONE, 0, 0);
         let specs = self.s.import_specs.len();
-        let mut has_named_imports = false;
+        let (mut namespace_form, mut has_named_imports) = (NamespaceForm::Star, false);
         let declaration = ImportId(self.f.imports.len() as u32);
         let has_clause = identifier.is_some() || matches!(self.token(), T::Asterisk | T::OpenBrace);
         if has_clause && (identifier.is_none() || self.eat(T::Comma)) {
             if type_only && identifier.is_some() && self.reports_like_oxc() {
                 oxc::type_only_import_of_both(&mut self.f.diagnostics, self.lx.src, default_pos);
             }
-            if self.token() == T::Asterisk {
+            if self.token() == T::Asterisk
+                || modifiers.is_empty() && self.is_at_exports_filter(ImportOrExport::Import)
+            {
                 // `parseNamespaceImport`
                 namespace_start = self.pos();
-                self.next();
+                match self.token() {
+                    T::Asterisk => self.next(),
+                    _ => {
+                        namespace_form = NamespaceForm::Filter;
+                        self.exports_filter_of_import(declaration, type_only);
+                    }
+                }
                 self.expect(T::As);
                 (namespace, namespace_pos) = self.identifier_of_declaration();
                 // ESTree's `ImportNamespaceSpecifier`.
@@ -702,6 +711,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             clause_start,
             clause_end,
             namespace_start,
+            namespace_form,
             named,
             has_named_imports,
             type_only,
@@ -886,8 +896,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         Some(name)
     }
 
-    /// `parseExportDeclaration`, after `export`.
-    pub(crate) fn export_declaration(&mut self, start: Start, base: usize) -> StmtId {
+    /// `parseExportDeclaration`, after `export`. Its specifiers are on the stack from `specs` on.
+    pub(crate) fn export_declaration(&mut self, start: Start, base: usize, specs: usize) -> StmtId {
         // The checker reports modifiers here. In Flow: `declare`
         let modifiers = self.take_modifiers(base);
         let type_only = self.eat(T::Type);
@@ -925,8 +935,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return statement;
         }
         let declaration = ExportId(self.f.exports.len() as u32);
-        let specs = self.s.export_specs.len();
-        let has_list = self.expect(T::OpenBrace);
+        let has_list = !self.has_only_standalone_specifiers(type_only) && self.expect(T::OpenBrace);
         let unusual_locals = self.s.ids.len();
         let lists = self.enter_list(ListKind::ImportOrExportSpecifiers);
         while has_list
@@ -952,6 +961,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 exported: specifier.name.text,
                 pos: specifier.name.pos,
                 type_only: specifier.is_type_only,
+                form: ExportSpecForm::InBraces,
                 local_pos: local.pos,
                 end: specifier.end,
                 export: declaration,

@@ -176,7 +176,7 @@ fn write_object_property<'a>(property: Prop<'a>, f: &mut Formatter<'a>) {
 pub(crate) fn write_meta_property<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
     let span = e.span();
     let is_import_meta = matches!(e.kind(), ExprKind::ImportMeta);
-    let meta = if is_import_meta { "import" } else { "new" };
+    let meta = e.meta_property_keyword().unwrap_or_default();
     let property = Span::new(start_of_meta_property_name(e), span.end);
     format_name(
         Span::new(span.start, span.start + meta.len() as u32),
@@ -214,9 +214,19 @@ pub(crate) fn write_update_expression<'a>(op: UnOp, operand: Expr<'a>, f: &mut F
     }
 }
 
-/// `!a`, `typeof a`
-pub(crate) fn write_unary_expression<'a>(op: UnOp, operand: Expr<'a>, f: &mut Formatter<'a>) {
-    write!(f, [op.as_str(), op.is_keyword().then_some(space())]);
+/// `!a`, `typeof a`, `throw a`
+pub(crate) fn write_unary_expression<'a>(
+    e: Expr<'a>,
+    op: UnOp,
+    operand: Expr<'a>,
+    f: &mut Formatter<'a>,
+) {
+    let text = if e.is_throw_expression() {
+        "throw"
+    } else {
+        op.as_str()
+    };
+    write!(f, [text, op.is_keyword().then_some(space())]);
     if !f.is_quiet() && operand_gets_parentheses_for_comments(operand, f) {
         write!(
             f,
@@ -294,6 +304,10 @@ pub(crate) fn write_object_assignment_target<'a>(
 /// `await a`
 #[inline(never)]
 pub(crate) fn write_await_expression<'a>(e: Expr<'a>, argument: Expr<'a>, f: &mut Formatter<'a>) {
+    // `a |> await`
+    if argument.tag() == ExprTag::Missing {
+        return write!(f, "await");
+    }
     let format_inner = format_args!("await", space(), argument);
     let is_callee_or_object = match e.ast_parent() {
         AstNodes::StaticMemberExpression(_) | AstNodes::PrivateFieldExpression(_) => true,

@@ -270,6 +270,7 @@ lists! {
         exported: Atom::NONE,
         pos: 0,
         type_only: false,
+        form: ExportSpecForm::InBraces,
         local_pos: 0,
         end: 0,
         export: ExportId::NONE,
@@ -390,7 +391,7 @@ fields! {
     Import {
         named, stmt, attributes;
         spec, default, default_pos, namespace, namespace_pos, clause_start, clause_end, namespace_start,
-        has_named_imports, type_only, phase, mode, loaded_as
+        namespace_form, has_named_imports, type_only, phase, mode, loaded_as
     }
     ImportEquals { target, expression, stmt; name, name_pos, flags }
     Export { items, stmt, attributes; spec, has_module_specifier, type_only, mode }
@@ -406,7 +407,7 @@ fields! {
     Member { key, ty, init, func, modifiers; kind, flags, name_pos, start, loc }
     VarDecl { pat, ty, init; kind, flags, loc }
     ImportSpec { import; start, imported, local, pos, type_only, imported_pos, end }
-    ExportSpec { export; start, local, exported, pos, type_only, local_pos, end }
+    ExportSpec { export; start, local, exported, pos, type_only, form, local_pos, end }
     TupleElem { ty, written; member_type, name, form, start, end }
     Modifier { kind; pos }
     Name { ; text, packed_pos }

@@ -1,0 +1,70 @@
+------------------
+{ printWidth: 80 }
+------------------
+export /* 1 */ a /* 2 */ from /* 3 */ "m";
+export b, { c } from "m"; // 4
+export d, {
+  // 5
+  e,
+} from "m";
+export f, /* 6 */ * as /* 7 */ /* 8 */ g /* 9 */ from "m";
+export h /* 10 */ from "m";
+export /* prettier-ignore */ \u{69} from "m";
+export j, /* prettier-ignore */ *   as k from "m";
+
+export defer { /* 11 */ /* 12 */ l } from "m";
+export defer /* 13 */ /* 14 */ * as m from "m";
+export defer {} from /* 15 */ "m";
+export defer {} from "m" with { type: "json" };
+
+export /* 16 */ { n } as o from "m";
+export {
+  /* 17 */ p /* 18 */,
+  /* 19 */ "q" /* 20 */ /* 21 */,
+} as /* 22 */ r /* 23 */ from "m";
+export {
+  // 24
+  s, // 25
+
+  t,
+} as // 26
+u from "m";
+export {} as /* 27 */ v from "m";
+export /* prettier-ignore */ {w,} as x from "m";
+export y, /* 28 */ { z } as aa from "m";
+export defer /* 29 */ { ab } as ac from "m";
+
+-------------------
+{ printWidth: 100 }
+-------------------
+export /* 1 */ a /* 2 */ from /* 3 */ "m";
+export b, { c } from "m"; // 4
+export d, {
+  // 5
+  e,
+} from "m";
+export f, /* 6 */ * as /* 7 */ /* 8 */ g /* 9 */ from "m";
+export h /* 10 */ from "m";
+export /* prettier-ignore */ \u{69} from "m";
+export j, /* prettier-ignore */ *   as k from "m";
+
+export defer { /* 11 */ /* 12 */ l } from "m";
+export defer /* 13 */ /* 14 */ * as m from "m";
+export defer {} from /* 15 */ "m";
+export defer {} from "m" with { type: "json" };
+
+export /* 16 */ { n } as o from "m";
+export { /* 17 */ p /* 18 */, /* 19 */ "q" /* 20 */ /* 21 */ } as /* 22 */ r /* 23 */ from "m";
+export {
+  // 24
+  s, // 25
+
+  t,
+} as // 26
+u from "m";
+export {} as /* 27 */ v from "m";
+export /* prettier-ignore */ {w,} as x from "m";
+export y, /* 28 */ { z } as aa from "m";
+export defer /* 29 */ { ab } as ac from "m";
+
+===================== End =====================

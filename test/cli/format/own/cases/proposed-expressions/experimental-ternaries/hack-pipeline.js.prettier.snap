@@ -1,0 +1,18 @@
+-----------------------------------------------
+{ experimentalTernaries: true, printWidth: 80 }
+-----------------------------------------------
+a
+|> (!!% ? b : (
+  cccccccccccccccccccccccccccccccccccccccccccc +
+  dddddddddddddddddddddddddddddddddddddddddddd
+));
+
+------------------------------------------------
+{ experimentalTernaries: true, printWidth: 100 }
+------------------------------------------------
+a
+|> (!!% ? b : (
+  cccccccccccccccccccccccccccccccccccccccccccc + dddddddddddddddddddddddddddddddddddddddddddd
+));
+
+===================== End =====================

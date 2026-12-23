@@ -151,6 +151,8 @@ pub struct Code<'c> {
     pub text: &'c [u8],
     pub kind: ProgramKind,
     pub parser: bun_lint::language::PrettierParser,
+    /// `Dialect::proposals`
+    pub proposals: bool,
 }
 
 /// The callback that gets the file parsed from [`Code`], with or without errors.

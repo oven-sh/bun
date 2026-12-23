@@ -1,0 +1,36 @@
+struct A {}
+
+struct
+B
+struct
+{}
+struct in a
+struct instanceof a
+struct = struct.struct(struct)
+struct: for (struct of struct) break struct
+stru\u{63}t
+C
+class D { struct; static struct() {} }
+struct fro\u{6d} {}
+export class fro\u{6d} {}
+
+export defer from "m"
+export defer, { a } from "m"
+export from from "m"
+export type from "m"
+export await from "m"
+export aw\u{61}it, { yi\u{65}ld } as yi\u{65}ld from "m"
+export enum from "m"
+export typ\u{65} from "m"
+export yi\u{65}ld from "m"
+export { default } as d from "m"
+export { b }
+as
+c
+export { from } as as from "m"
+export default struct
+{}
+
+import { if, default, let, await, "a-b" } as sync from "m"
+import defer, { defer } as e from "m"
+sync(defer), a.sync(), import.meta.sync()

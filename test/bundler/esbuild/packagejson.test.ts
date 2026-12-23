@@ -1541,6 +1541,31 @@ describe("bundler", () => {
       stdout: "SUCCESS",
     },
   });
+  for (const backend of ["cli", "api"] as const) {
+    for (const [name, options, picked] of [
+      ["Browser", { target: "browser" }, "portable"],
+      ["BrowserWithCondition", { target: "browser", conditions: ["node-addons"] as string[] }, "native"],
+      ["Node", { target: "node" }, "native"],
+      ["Bun", { target: "bun" }, "native"],
+    ] as const) {
+      const map = { "node-addons": "./native.js", default: "./portable.js" };
+      itBundled(`packagejson/NodeAddonsCondition${name}-${backend}`, {
+        files: {
+          "/entry.js": `import imported from "pkg"; console.log(imported, require("pkg"), require("pkg/own"))`,
+          "/node_modules/pkg/package.json": JSON.stringify({
+            exports: { ".": map, "./own": "./own.js" },
+            imports: { "#own": map },
+          }),
+          "/node_modules/pkg/own.js": `module.exports = require("#own")`,
+          "/node_modules/pkg/native.js": `module.exports = "native"`,
+          "/node_modules/pkg/portable.js": `module.exports = "portable"`,
+        },
+        backend,
+        ...options,
+        run: { stdout: `${picked} ${picked} ${picked}` },
+      });
+    }
+  }
   itBundled("packagejson/ExportsOrderIndependent", {
     files: {
       "/Users/user/project/src/entry.js": /* js */ `

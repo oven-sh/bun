@@ -460,7 +460,7 @@ var __leadingLoad;
 /** How many ES modules are being required. */
 var __requiring = 0;
 var __loadLater = (n, gated) =>
-  NESTS ? ((__modules[n].isAskedFor = true), __loadInSteps(n, gated)) : __loadInLevels(n, gated);
+  NESTS ? ((__modules[n].isAskedFor ||= __requiring > 0), __loadInSteps(n, gated)) : __loadInLevels(n, gated);
 /** This takes as many jobs as it does in an executable of AOT. */
 async function __loadInLevels(n, gated) {
   const load = __startLoad(n, false);

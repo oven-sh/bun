@@ -31,8 +31,9 @@ import {
   type Request,
 } from "./file";
 import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
-import { loaderDeclarations, Output, STATES } from "./output";
+import { loaderDeclarations, Output } from "./output";
 
+const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
 const GLOBALS =
   "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __value __loading __isGone __dirname __filename";
@@ -682,7 +683,7 @@ class ModuleLinker {
         : `${this.#names.nameFor(file, isData ? "data" : "require")}()`;
     const mayBeGone = this.#shares && file.isOwn && !isData;
     let text = `const __value = ${mayBeGone ? "__isGone ? void 0 : " : ""}${loaded};`;
-    // A load inside of the file has made its record already. An import() of the file itself replaces that.
+    // A load inside of the file has made its record already. An import() of it from under a `require` replaces that.
     if (this.graph.nesting.length)
       text += `if (__modules[${this.#numbers.get(file)}].steps.record.isDone && !__modules[${this.#numbers.get(file)}].isAskedFor) return${copy ? " void __exportsOf(__value, false)" : ""};`;
     if (copy)

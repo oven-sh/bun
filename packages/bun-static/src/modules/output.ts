@@ -6,8 +6,6 @@ import type { Node } from "../scope";
 import type { Edit } from "../sloppy";
 import type { File } from "./file";
 
-export const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
-
 let declarations: Map<string, string> | undefined;
 /** Those of runtime/loader.js. */
 export function loaderDeclarations() {

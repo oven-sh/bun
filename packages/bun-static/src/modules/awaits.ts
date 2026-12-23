@@ -1,10 +1,9 @@
 // In a bundle, a module awaits the promises of its imports. Bun runs all that are ready in one go, in the order in which it has found them.
-// So the wrappers that await become bodies for runtime/loader.js. The outline of parts has no use for those anyway.
+// So the wrappers that await become bodies for the algorithm of the specification. The outline of parts has no use for those anyway.
 
 import { awaits, isFunction, type Node } from "../scope";
 import type { Edit } from "../sloppy";
 import { reach } from "./graph";
-import { Output, STATES } from "./output";
 
 /** The statements and declarators of a top level, also within the bundler's wrappers of modules, and what each gives a value to. */
 export function* unitsOf(statements: Iterable<Node>): Generator<{ unit: Node; id?: Node; value?: Node }> {
@@ -46,11 +45,83 @@ export function unitsReached(files: Code[]) {
   return (file: Code, at: number) => !!reached.get(file)?.some(({ start, end }) => start! <= at && at < end!);
 }
 
+/**
+ * As `__evaluate` of runtime/loader.js, but without an object for each module, of which there may be thousands.
+ * The table has where each list starts, and then the lists: whether the module awaits, and its imports. An ancestor is 0 off the stack.
+ */
+const EVALUATION = `var __State;
+function __Word(n) { return (__Table.charCodeAt(2 * n) << 15) | __Table.charCodeAt(2 * n + 1); }
+function __(n, gated) {
+  const stack = [], column = () => new Int32Array(COUNT);
+  const s = (__State ??= { visits: 0, root: column().fill(-1), ancestor: column(), order: column(), pending: column(), parents: new Map(), waiters: new Map(), errors: new Map() });
+  try {
+    __Visit(s, s.root[n] < 0 ? n : s.root[n], stack, gated.filter(k => s.order[k]));
+  } catch (error) {
+    for (const k of stack) __Reject(s, k, error);
+    throw error;
+  }
+  const root = s.root[n];
+  return new Promise((resolve, reject) => {
+    const answer = () => (s.errors.has(root) ? reject(s.errors.get(root)) : resolve());
+    s.order[root] ? __Add(s.waiters, root, answer) : answer();
+  });
+}
+async function __Later(n, gated, scripts) { await 0; scripts?.(); await __(n, gated); }
+function __Add(lists, n, item) { lists.get(n)?.push(item) ?? lists.set(n, [item]); }
+function __Take(lists, n) { const list = lists.get(n) ?? []; lists.delete(n); return list; }
+function __Visit(s, n, stack, gated) {
+  const { root, ancestor, order, pending, errors } = s;
+  if (errors.has(n)) throw errors.get(n);
+  if (root[n] >= 0) return;
+  const index = (ancestor[n] = ++s.visits);
+  stack.push((root[n] = n));
+  for (let at = __Word(n) + 1, end = __Word(n + 1); at < end; at++) {
+    const k = __Word(at);
+    __Visit(s, k, stack, gated);
+    if (errors.has(root[k])) throw errors.get(root[k]);
+    if (ancestor[k] && ancestor[k] < ancestor[n] && stack.includes(k)) ancestor[n] = ancestor[k];
+    if (order[root[k]] && !gated.includes(k)) pending[n]++, __Add(s.parents, root[k], n);
+  }
+  if (pending[n] || __Word(__Word(n))) order[n] = ++s.visits;
+  if (!pending[n]) __Run(s, n);
+  while (ancestor[n] === index) {
+    const k = stack.pop();
+    root[k] = n;
+    ancestor[k] = 0;
+  }
+}
+function __Run(s, n) { return __Body(n)?.then(() => __Fulfill(s, n), error => __Reject(s, n, error)); }
+function __Settle(s, n) {
+  s.order[n] = 0;
+  for (const waiter of __Take(s.waiters, n)) waiter();
+}
+function __Reject(s, n, error) {
+  if (s.errors.has(n)) return;
+  s.errors.set(n, error);
+  __Settle(s, n);
+  for (const k of __Take(s.parents, n)) __Reject(s, k, error);
+}
+function __Fulfill(s, n) {
+  if (s.errors.has(n)) return;
+  __Settle(s, n);
+  const ready = [n];
+  for (const done of ready)
+    if (done === n || !__Word(__Word(done)))
+      for (const k of s.parents.get(done) ?? [])
+        if (!s.errors.has(k) && !s.errors.has(s.root[k]) && !--s.pending[k]) ready.push(k);
+  for (const k of ready.slice(1).sort((a, b) => s.order[a] - s.order[b]))
+    try {
+      if (!s.errors.has(k) && !__Run(s, k)) __Settle(s, k), s.parents.delete(k);
+    } catch (error) {
+      __Reject(s, k, error);
+    }
+}`.replace(/\bnew (?=Map|Int32Array)/g, "new globalThis.");
+
 export class AwaitingModules {
   #wrappers: Set<string>;
   /** Also of the other wrappers that those import. */
   #numbers = new Map<string, number>();
-  #records = new Map<string, string>();
+  #imports = new Map<string, number[]>();
   #stem = "__awaited";
   /** Those that have an await of their own. */
   awaiting = new Set<string>();
@@ -62,9 +133,9 @@ export class AwaitingModules {
   }
   has = (wrapper = "") => this.#wrappers.has(wrapper);
   #numberOf = (name: string) => this.#numbers.getOrInsert(name, this.#numbers.size);
-  #record(name: string, imports: string[], hasAwait: boolean, run: string) {
+  #record(name: string, imports: string[]) {
     this.#numberOf(name);
-    this.#records.set(name, `[${[...new Set(imports)].map(this.#numberOf)}], ${hasAwait}, void 0, void 0, ${run}`);
+    this.#imports.set(name, [...new Set(imports)].map(this.#numberOf));
   }
   /** The wrappers that a statement runs for import statements. */
   #importedBy({ expression: n }: Node, stated: string[]): string[] {
@@ -81,22 +152,16 @@ export class AwaitingModules {
       if (names.length) (imports.push(...names), this.edits.push([s.start, s.end, ""]));
       else if (awaits(s)) this.awaiting.add(id.name);
     }
-    const [hasAwait, run] = [this.awaiting.has(id.name), `() => ${id.name}()`];
     // The outline would take an arrow for a module without imports.
-    if (!hasAwait) this.edits.push([start, body.start, "function () "]);
-    this.#record(
-      id.name,
-      imports,
-      hasAwait,
-      hasAwait ? `${this.#stem}__awaiting(${this.#numberOf(id.name)}, ${run})` : run,
-    );
+    if (!this.awaiting.has(id.name)) this.edits.push([start, body.start, "function () "]);
+    this.#record(id.name, imports);
   }
   addFlat(statements: Iterator<Node>, stated: string[]) {
     const found = [...Iterator.from(statements).filter(s => this.#importedBy(s, stated).length)];
     const names = found.flatMap(s => this.#importedBy(s, stated));
     if (!names.some(this.has)) return;
     const key = `${found[0].start}`;
-    this.#record(key, [...stated.filter(name => names.includes(name)), ...names], false, "void 0");
+    this.#record(key, [...stated.filter(name => names.includes(name)), ...names]);
     for (const [n, { start, end }] of found.entries())
       this.edits.push([start, end, n ? "" : `await ${this.#stem}(${this.#numberOf(key)}, []);`]);
   }
@@ -106,19 +171,18 @@ export class AwaitingModules {
   }
   get declarations() {
     if (!this.#wrappers.size) return "";
-    const { text } = new Output()
-      .add(
-        `function __(n, gated) { __modules.length || __addModules(); __evaluate(n, gated); return __completion(n); }\n`,
-      )
-      .add(`// __addModule __awaiting`)
-      .finish({ ...STATES, AWAITS: true, NESTS: false, DEFERS: false });
-    const stem = this.#stem;
-    const records = Array.from(
-      this.#numbers.keys(),
-      name => this.#records.get(name) ?? `[], false, void 0, void 0, () => void ${name}()`,
+    const names = [...this.#numbers.keys()];
+    const lists = names.map(name => [+this.awaiting.has(name), ...(this.#imports.get(name) ?? [])]);
+    let at = lists.length + 1;
+    const table = [at, ...lists.map(list => (at += list.length)), ...lists.flat()]
+      .flatMap(word => [word >> 15, word & 32767])
+      .map(unit => "\\u" + unit.toString(16).padStart(4, "0"));
+    const cases = names.map((name, n) =>
+      /^\d/.test(name) ? "" : `    case ${n}: return ${this.awaiting.has(name) ? "" : "void "}${name}();\n`,
     );
-    return `${text.replace(/\/\/.*$/, "").replace(/\b__(\w*)/g, (all, rest) => stem + (rest && all))}
-async function ${stem}Later(n, gated, scripts) { await 0; scripts?.(); await ${stem}(n, gated); }
-function ${stem}__addModules() {\n${records.map(record => `  ${stem}__addModule("", ${record});\n`).join("")}}\n`;
+    const stem = this.#stem;
+    return `${EVALUATION.replaceAll("__", stem).replaceAll("COUNT", `${names.length}`)}
+var ${stem}Table = "${table.join("")}";
+function ${stem}Body(${stem}Number) {\n  switch (${stem}Number) {\n${cases.join("")}  }\n}\n`;
   }
 }

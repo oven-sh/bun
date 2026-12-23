@@ -99,6 +99,14 @@ for (const info of [
   });
 }
 
+test.each(["", "é"])("the type %j clears the type of a single Blob part", type => {
+  const png = new Blob(["x"], { type: "image/png" });
+  for (const blob of [new Blob([png], { type }), new File([png], "a", { type })]) {
+    expect([blob.type, new Response(blob).headers.get("content-type")]).toEqual(["", null]);
+  }
+  expect(png.type).toBe("image/png");
+});
+
 test("new Blob", () => {
   var blob = new Blob(["Bun", "Foo"], { type: "text/foo" });
   expect(blob.size).toBe(6);

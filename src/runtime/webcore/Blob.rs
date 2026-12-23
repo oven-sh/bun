@@ -496,10 +496,8 @@ fn blob_from_parts(global: &JSGlobalObject, parts: JSValue, options: JSValue) ->
     let blob = Blob::get::<false, true>(global, parts)?;
     if let Some(content_type) = options.get_dictionary_member(global, b"type")? {
         let content_type = content_type_from_js(global, content_type)?;
-        if !content_type.is_empty() {
-            blob.content_type_was_set.set(true);
-            blob.content_type.set(content_type);
-        }
+        blob.content_type_was_set.set(true);
+        blob.content_type.set(content_type);
     }
     if blob.content_type_slice().is_empty() {
         blob.content_type.set(BlobContentType::default());

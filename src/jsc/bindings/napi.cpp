@@ -348,7 +348,7 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
     JSC::Identifier propertyName;
     if (property.utf8name != nullptr) {
         auto span = std::span { reinterpret_cast<const Latin1Character*>(property.utf8name), strlen(property.utf8name) };
-        propertyName = JSC::Identifier::fromString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(span).isolatedCopy());
+        propertyName = JSC::Identifier::fromString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(span));
     } else {
         if (!property.name) {
             return napi_name_expected;
@@ -1444,6 +1444,42 @@ extern "C" napi_status napi_create_type_error(napi_env env, napi_value code,
     return createErrorWithNapiValues(env, code, msg, JSC::ErrorType::TypeError, result);
 }
 
+// From any thread but the env's. Gives up a reference to `env`. False if the env's VM has closed: then nothing is called and the reference stays.
+extern "C" bool Bun__napi_post_finalizer(napi_env env, napi_finalize finalize_cb, void* data, void* hint);
+
+// What the env's thread needs to take back an external string that another thread held last.
+struct ExternalStringFinalizer {
+    napi_finalize callback;
+    void* hint;
+    bool isLong;
+};
+
+static void finalizeExternalStringOnJSThread(napi_env env, void* str, void* data)
+{
+    std::unique_ptr<ExternalStringFinalizer> finalizer { static_cast<ExternalStringFinalizer*>(data) };
+    if (finalizer->isLong)
+        env->charactersOfAddons->remove(str);
+    if (finalizer->callback)
+        finalizer->callback(env, str, finalizer->hint);
+}
+
+// Runs on the thread that drops the last reference to the string, which can be a compiler thread: it keeps the constant strings of its code.
+static void finalizeExternalString(Ref<NapiEnv>&& env, napi_finalize finalizeCallback, void* str, void* hint, bool isLong)
+{
+    NAPI_LOG("external string finalizer");
+    if (env->isOnJSThread()) [[likely]] {
+        if (isLong)
+            env->charactersOfAddons->remove(str);
+        env->doFinalizerOnJSThread(finalizeCallback, str, hint);
+        return;
+    }
+
+    // Only the env's thread may touch the env's VM, count and set of characters: a task there does the rest, with this reference.
+    auto* finalizer = new ExternalStringFinalizer { finalizeCallback, hint, isLong };
+    if (!Bun__napi_post_finalizer(&env.leakRef(), finalizeExternalStringOnJSThread, str, finalizer))
+        delete finalizer;
+}
+
 // On `disposeNow` the caller runs the addon's finalizer, which must not run under this function's preamble.
 template<typename ExternalChar, typename Char>
 static napi_status createExternalString(napi_env env, Char* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied, bool& disposeNow)
@@ -1473,11 +1509,8 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
     bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString;
     if (isLong)
         env->charactersOfAddons->add(str);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) {
-        NAPI_LOG("external string finalizer");
-        if (isLong)
-            env->charactersOfAddons->remove(str);
-        env->doFinalizer(finalize_callback, str, hint);
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
+        finalizeExternalString(WTF::move(env), finalize_callback, str, hint, isLong);
     });
 
     JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)).releaseImpl());
@@ -2168,7 +2201,7 @@ extern "C" napi_status napi_define_class(napi_env env,
     if (len == NAPI_AUTO_LENGTH) {
         len = strlen(utf8name);
     }
-    auto name = WTF::String::fromUTF8(std::span { utf8name, len }).isolatedCopy();
+    auto name = WTF::String::fromUTF8(std::span { utf8name, len });
     napi_status propertyStatus = napi_ok;
     NapiClass* napiClass = NapiClass::create(vm, env, name, constructor, data, property_count, properties, &propertyStatus);
     JSValue value = JSValue(napiClass);
@@ -3467,6 +3500,11 @@ extern "C" bool NapiEnv__getAndClearPendingException(napi_env env, JSC::EncodedJ
 extern "C" const ::BunVmHandleRef* NapiEnv__vmHandle(napi_env env)
 {
     return env->vmHandle();
+}
+
+extern "C" bool NapiEnv__isOnJSThread(napi_env env)
+{
+    return env->isOnJSThread();
 }
 
 extern "C" void NapiEnv__ref(napi_env env)

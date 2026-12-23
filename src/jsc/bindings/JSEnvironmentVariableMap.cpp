@@ -618,7 +618,7 @@ static ALWAYS_INLINE void syncWindowsEnv(SharedEnvStore* store, const String& ke
 // With `env: SHARE_ENV` the worker shares one live environment with the thread
 // that spawned it. JS objects can't cross VMs, so each thread gets its own
 // `process.env` object that is a thin write-through view over the tree's
-// SharedEnvStore (lock-guarded, strings copied both ways).
+// SharedEnvStore (lock-guarded, strings copied in).
 //
 // Only the JS-visible `process.env` is shared; Bun's Zig-side env map (Bun.env,
 // fetch proxy resolution) is still snapshotted per worker.

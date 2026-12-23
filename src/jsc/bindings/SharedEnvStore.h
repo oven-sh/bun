@@ -12,8 +12,7 @@ namespace Bun {
 // worker_threads `env: SHARE_ENV`. Node shares the *creating thread's* KVStore by
 // reference (node_worker.cc: `env_vars = env->env_vars()`), so disjoint SHARE_ENV
 // chains stay isolated. Refcounted: threads in a tree die in any order.
-// Strings are copied in and out, so no thread holds another's: one can be an addon's
-// external string, which its own thread has to free. String::isolatedCopy() does not copy.
+// Strings are copied in: a script's can be an addon's external string or a slice of a longer one. Readers share the copy.
 class SharedEnvStore : public ThreadSafeRefCounted<SharedEnvStore> {
 public:
     // `mainRooted` records whether the founding thread was the main thread. Node roots
@@ -28,7 +27,7 @@ public:
         auto it = m_map.find(normalizeKey(key));
         if (it == m_map.end())
             return String();
-        return StringView(it->value.value).toString();
+        return it->value.value;
     }
 
     // Key on the normalized form, keep the case first written. `add` leaves an
@@ -60,7 +59,7 @@ public:
         Vector<String> out;
         out.reserveInitialCapacity(m_map.size());
         for (const auto& entry : m_map.values())
-            out.append(StringView(entry.name).toString());
+            out.append(entry.name);
         return out;
     }
 

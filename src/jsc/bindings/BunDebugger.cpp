@@ -251,8 +251,7 @@ public:
         if (message.length() == 0)
             return;
 
-        // A copy of the characters for the other thread. String::isolatedCopy() shares the impl.
-        this->sendMessageToDebuggerThread(StringView(message).toString());
+        this->sendMessageToDebuggerThread(String { message });
     }
 
     static void runWhilePaused(JSGlobalObject& globalObject, bool& isDoneProcessingEvents)
@@ -595,12 +594,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSend, (JSC::JSGlobalObject * globalObject, JS
         return JSValue::encode(jsUndefined());
 
     if (message.isString()) {
-        jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(StringView(message.toWTFString(globalObject)).toString());
+        jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(message.toWTFString(globalObject));
     } else if (message.isCell()) {
         auto* array = uncheckedDowncast<JSArray>(message.asCell());
         Vector<WTF::String, 12> messages;
         JSC::forEachInArrayLike(globalObject, array, [&](JSC::JSValue value) -> bool {
-            messages.append(StringView(value.toWTFString(globalObject)).toString());
+            messages.append(value.toWTFString(globalObject));
             return true;
         });
         jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(WTF::move(messages));
@@ -775,8 +774,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     auto& state = nodeInspectorState();
     {
         Locker<Lock> locker(state.lock);
-        state.url = StringView(url).toString();
-        state.error = StringView(error).toString();
+        state.url = url;
+        state.error = error;
         if (controlCallbackValue.isCallable()) {
             state.controlCallback = { vm, controlCallbackValue };
         }
@@ -797,6 +796,7 @@ static bool postNodeInspectorControlMessage(const String& message)
     if (!debuggerContextIdentifier)
         return false;
 
+    // A copy: node:inspector passes what the program's JSON.stringify returns, which can be an addon's external string.
     ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [message = StringView(message).toString()](ScriptExecutionContext& context) {
         auto& state = nodeInspectorState();
         JSC::JSValue controlCallback;
@@ -890,8 +890,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         while (!state.serverStarted) {
             state.condition.wait(state.lock);
         }
-        resolvedUrl = StringView(state.url).toString();
-        error = StringView(state.error).toString();
+        resolvedUrl = state.url;
+        error = state.error;
     }
 
     if (!error.isEmpty()) {

@@ -47,8 +47,8 @@ static Memory::Level tightest()
     auto heap = Memory::runtime->levelOfHeap();
     return heap.left < Memory::level.left || !Memory::level.reserve ? heap : Memory::level;
 }
-// Bun itself would not get by with less.
-static int64_t lastResort(Memory::Level level) { return std::min<int64_t>(level.reserve / 8, 8 << 20); }
+// Collecting a large heap and closing many clients both take memory.
+static int64_t lastResort(Memory::Level level) { return std::min<int64_t>(level.reserve / 8, 32 << 20); }
 
 NEVER_INLINE static bool isExempt(int fd, bool isListener)
 {
@@ -148,7 +148,7 @@ NEVER_INLINE static void reviewPause()
         narrowUntil = now + 1_s, leader.since = leader.heardAt = now;
     if (!isNew) {
         crowd = std::max<int64_t>(lastPause.clients + lastPause.callers, 1);
-        int64_t least = std::min(2 * lastResort(level) + (crowd << 20), std::max<int64_t>(level.reserve / 4, 64 << 20));
+        int64_t least = std::min(std::min<int64_t>(level.reserve / 4, 16 << 20) + (crowd << 20), std::max<int64_t>(level.reserve / 2, 64 << 20));
         ceiling = std::max({ before / 4 * 3, 2 * (before - lastPause.deepest), least }), ceilingEnds = us_internal_coarse_ms() + 60000;
     }
     pausedAt = {};

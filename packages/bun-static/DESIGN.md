@@ -823,7 +823,7 @@ The limit is that of the tightest control group, or else the machine's memory (`
 - **A client that has waited starts its timeouts again** (`wasKeptWaiting`): those of sockets, handshakes, requests and HTTP/2. The program's own timers know nothing of it.
 - **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left. If less than 1 KB has stayed for each event, as with a cache that grows slowly, clients neither wait nor are reset. A pause also ends if the buffers of the sockets are what grows.
 - **A load that fits stops waiting.** After each pause, the next one begins later, as long as that leaves twice what the program has still taken during the last (`ceiling`).
-- **In the last 64th,** at most 8 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. Those that have had their answer are spared until the last quarter of that. That needs a limit at which the process would be killed, and a process that uses most of it.
+- **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. Those that have had their answer are spared until the last quarter of that. That needs a limit at which the process would be killed, and a process that uses most of it.
 
 Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
 

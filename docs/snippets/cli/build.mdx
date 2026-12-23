@@ -167,6 +167,12 @@ bun build <entry points>
   Resolve the imports of a symlinked file from where the link is
 </ParamField>
 
+<ParamField path="--plugin" type="string">
+  Load a <a href="/bundler/plugins#command-line">bundler plugin</a> from the default export of a module. Takes a path,
+  relative to the working directory, or a package name. Can be repeated. Cannot be used with <code>--no-bundle</code> or{" "}
+  <code>--app</code>
+</ParamField>
+
 <ParamField path="--no-bundle" type="boolean">
   Transpile only — do not bundle
 </ParamField>

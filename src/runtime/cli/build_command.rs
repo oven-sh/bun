@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use crate::cli::build_plugins::BuildPlugins;
 use crate::cli::check_command::check_and_emit_declarations_for_build_command;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
@@ -717,6 +718,7 @@ impl BuildCommand {
         let env_ptr = this_transpiler.env;
 
         let _watcher;
+        let mut plugins = None;
         let is_watch = ctx.debug.hot_reload == HotReload::Watch;
         let mut output_files: Vec<options::OutputFile> = 'brk: {
             if ctx.bundler_options.transform_only {
@@ -743,10 +745,21 @@ impl BuildCommand {
             // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
-            if ctx.debug.hot_reload == HotReload::Watch {
-                _watcher =
-                    bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
+            let mut watcher = is_watch.then(|| {
+                bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler)
+            });
+            // `bun create` and `bun update` bundle a file to read it.
+            if fetcher.is_none() {
+                let builds_pages =
+                    has_only_html_entry_points(&this_transpiler.options.entry_points);
+                let jsc = Default::default();
+                plugins =
+                    BuildPlugins::start(ctx, this_transpiler, jsc, builds_pages, &mut watcher)
+                        .unwrap_or_else(|not_loaded| {
+                            exit_or_watch(1, is_watch && not_loaded.is_watched)
+                        });
             }
+            _watcher = watcher;
 
             let analyze = fetcher.map(|it| {
                 let ctx = &mut *ctx;
@@ -758,6 +771,7 @@ impl BuildCommand {
                 this_transpiler,
                 arena,
                 &event_loop,
+                plugins.as_ref().map(BuildPlugins::setup),
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
@@ -1288,6 +1302,9 @@ impl BuildCommand {
         }
 
         log.print(Output::error_writer())?;
+        had_err |= plugins
+            .as_ref()
+            .is_some_and(BuildPlugins::has_uncaught_error);
         exit_or_watch(
             if had_err { 1 } else { 0 },
             ctx.debug.hot_reload == HotReload::Watch,

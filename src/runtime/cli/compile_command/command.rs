@@ -9,12 +9,13 @@ use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api;
 use bun_sys::Fd;
 
-use super::build::compile_to_executable;
+use super::build::{compile_to_executable, jsc_options};
 use super::configuration::{self, NamedBy, request_from_context};
 use super::printing::{exit_with_failure, print_outcome};
 use super::reports::write_metafiles;
 use super::{CompileCommand, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin};
 use crate::cli::build_command::{BuildCommand, has_only_html_entry_points};
+use crate::cli::build_plugins::BuildPlugins;
 use crate::cli::command::{Context, ContextData};
 use crate::cli::compile_options;
 
@@ -72,6 +73,12 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     }
 
     let configuration = configuration::configure(&mut *ctx, named_by)?;
+    let transpiler = &*configuration.transpiler;
+    let builds_pages = has_only_html_entry_points(&transpiler.options.entry_points);
+    let Ok(plugins) = BuildPlugins::start(ctx, transpiler, jsc_options(), builds_pages, &mut None)
+    else {
+        Global::exit(1);
+    };
     let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
     let location = configuration::output_location(
         &configuration.outfile,
@@ -85,6 +92,7 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
         ctx,
         configuration,
         &event_loop,
+        plugins.as_ref().map(BuildPlugins::setup),
         CompileProduct::Executable {
             outfile: &location.outfile,
         },
@@ -98,7 +106,13 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished),
+        Ok(outcome) => {
+            let has_failed = plugins
+                .as_ref()
+                .is_some_and(BuildPlugins::has_uncaught_error);
+            let exit_code = u8::from(has_failed);
+            print_outcome(log, outcome, &location.outfile, output, finished, exit_code)
+        }
         Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
     }
 }
@@ -133,6 +147,8 @@ pub(crate) fn compile_from_context(
         ctx,
         configuration,
         &event_loop,
+        // `bun check --aot`, `bun run --aot` and `bun test --aot` load no bundler plugin.
+        None,
         product,
         Fd::cwd(),
         RequestOrigin::BuildFlag,

@@ -553,8 +553,8 @@ export default myPlugin;
 Bun lazily resolves and loads each plugin and uses them to bundle your routes.
 
 <Note>
-  Plugins live in `bunfig.toml` so that the `bun build` CLI, once it supports them, can know statically which plugins
-  are in use. These plugins work in `Bun.build()`'s JS API, but not yet in the CLI.
+  `bun build` loads the same `[serve.static].plugins` list when every entry point is an HTML file. For any other build,
+  pass the plugins with [`--plugin`](/bundler/plugins#command-line).
 </Note>
 
 ## Inline Environment Variables

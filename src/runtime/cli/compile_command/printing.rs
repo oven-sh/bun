@@ -104,6 +104,7 @@ pub(super) fn print_outcome(
     outfile: &[u8],
     output: CompiledOutput,
     finished: i128,
+    exit_code: u8,
 ) -> ! {
     print_log(log);
 
@@ -159,5 +160,5 @@ pub(super) fn print_outcome(
     lines.extend_from_slice(&outcome.summary);
     Output::error_writer().write_all(&lines);
     Output::flush();
-    Global::exit(0);
+    Global::exit(u32::from(exit_code));
 }

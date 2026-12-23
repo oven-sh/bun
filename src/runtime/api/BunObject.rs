@@ -713,7 +713,7 @@ enum Resolved {
     NotFound(JSValue),
 }
 
-fn do_resolve_with_args<const IS_FILE_PATH: bool>(
+pub(crate) fn do_resolve_with_args<const IS_FILE_PATH: bool>(
     ctx: &JSGlobalObject,
     specifier: &BunString,
     from: &BunString,

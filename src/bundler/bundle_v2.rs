@@ -3980,6 +3980,7 @@ pub mod bv2_impl {
             transpiler: &'a mut Transpiler<'a>,
             alloc: &'a bun_alloc::Arena,
             event_loop: &'a bun_event_loop::AnyEventLoop,
+            plugins: Option<crate::aot::PluginSetup<'a>>,
             reachable_files_count: &mut usize,
             minify_duration: &mut u64,
             source_code_size: &mut u64,
@@ -3991,6 +3992,11 @@ pub mod bv2_impl {
             // The linker's `destination_dir` reads the first one.
             transpiler.options.entry_points = entry_points.iter().take(1).cloned().collect();
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
+            if let Some(setup) = plugins {
+                this.plugins = Some(setup.plugins);
+                this.plugin_context = setup.context;
+                this.completion = Some(setup.completion);
+            }
             this.unique_key = generate_unique_key();
             this.bun_watcher
                 .clone_from(&this.transpiler.resolver.watcher);

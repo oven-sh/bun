@@ -699,13 +699,24 @@ The links copy the nonce of a `<meta property="csp-nonce" nonce="...">` tag if t
 
 A list of plugins to use during bundling.
 
-```ts title="build.ts" icon="/icons/typescript.svg"
-await Bun.build({
-  entrypoints: ["./index.tsx"],
-  outdir: "./out",
-  plugins: [/* ... */],
-});
-```
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ["./index.tsx"],
+      outdir: "./out",
+      plugins: [/* ... */],
+    });
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.tsx --outdir ./out --plugin ./my-plugin.ts
+    ```
+  </Tab>
+</Tabs>
+
+`--plugin` takes a module whose default export is the plugin. Repeat the flag to load more than one plugin. See [plugins on the command line](/bundler/plugins#command-line).
 
 The runtime and the bundler share Bun's plugin system. See [plugins](/bundler/plugins).
 

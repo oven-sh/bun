@@ -4701,6 +4701,14 @@
           "multiple": false
         },
         {
+          "name": "plugin",
+          "description": "Load a bundler plugin from a module that default-exports it. Can be repeated",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
           "name": "app",
           "description": "(EXPERIMENTAL) Build a web app for production using Bun Bake.",
           "hasValue": false,

@@ -22,6 +22,7 @@
 //! | `embeddedLanguageFormatting` | `embedded_language_formatting` |
 
 use crate::ir::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Default, Clone)]
 pub struct FormatOptions {
@@ -98,12 +99,22 @@ pub struct FormatOptions {
     pub jsdoc: Option<JsdocOptions>,
     /// oxfmt's `sortTailwindcss`: how to sort Tailwind CSS classes, if at all.
     pub tailwind: Option<std::sync::Arc<crate::tailwind::Tailwind>>,
+    pub plugin_languages: Option<std::sync::Arc<PluginLanguages>>,
     /// Format TOML even in Prettier's flavor. Only the caller that detects file types reads this.
     pub toml: bool,
     /// For tests: what to output instead of the formatted text.
     pub debug_comments: DebugComments,
     /// The text is from [`crate::settled::Scratch::reduced`].
     pub is_reduced: bool,
+}
+
+/// The languages that the Prettier plugins in the config add. A printer only notes that there's code in one of them. The
+/// caller then hands the whole text to Prettier.
+#[derive(Debug, Default)]
+pub struct PluginLanguages {
+    /// What a code block or `lang` calls them.
+    pub names: Vec<&'static [u8]>,
+    pub are_used: AtomicBool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -350,6 +361,20 @@ impl Default for SvelteOptions {
 pub struct InvalidOption;
 
 impl FormatOptions {
+    /// Called where Prettier calls `inferParser(options, { language })`.
+    pub(crate) fn note_language(&self, language: &[u8]) {
+        if let Some(all) =
+            (self.plugin_languages.as_deref()).filter(|it| it.names.contains(&language))
+        {
+            all.are_used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// True if formatting with these options has come across code in one of the [`PluginLanguages`].
+    pub fn uses_plugin_language(&self) -> bool {
+        (self.plugin_languages.as_deref()).is_some_and(|it| it.are_used.load(Ordering::Relaxed))
+    }
+
     /// Sets the option that Prettier calls `name`. `value` is raw JSON, except that a string has no quotes.
     pub fn set(&mut self, name: &[u8], value: &[u8]) -> Result<(), InvalidOption> {
         let boolean = || match value {

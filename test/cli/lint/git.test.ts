@@ -863,13 +863,16 @@ exports.format = async (text, { endOfLine }) =>
     const { root } = repo;
     write(root, "tidy.astro", "<p >b</p>\r\n");
     write(root, "messy.astro", "<p   >b</p>\r\n");
+    write(root, "block.md", "```astro\r\n<p   >b</p>\r\n```\r\n");
     await git(root, "add", "-A");
     // On disk it's the other way around.
     write(root, "tidy.astro", "<p   >c</p>\r\n");
     write(root, "messy.astro", "<p >c</p>\r\n");
+    write(root, "block.md", "c\r\n");
     expect(await git(root, "show", ":tidy.astro")).toBe("<p >b</p>\n");
     const { stdout, stderr, exitCode } = await bun(root, ["fmt", "--staged", "--check"]);
     expect(stdout + stderr).toContain("messy.astro");
+    expect(stdout + stderr).toContain("block.md");
     expect(stdout + stderr).not.toContain("tidy.astro");
     expect(exitCode).toBe(1);
   });

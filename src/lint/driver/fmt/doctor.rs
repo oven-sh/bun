@@ -5,12 +5,15 @@ use super::files::{Expanded, Target};
 use crate::doctor::{
     How, Kinds, Modules, Need, Packages, is_for_formatting, sorted, texts, write_count, write_notes,
 };
-use crate::paths;
 use crate::print_config::write_indented;
 use crate::run::{Fatal, Pool};
+use crate::{fs, paths};
 use bstr::BStr;
 use bun_lint::json::{object, text};
 use bun_lint::options::Json;
+use bun_sema::atom::{Intern, Interner};
+use bun_sema::resolve::split_package_name;
+use bun_sema::session::Session;
 use bun_threading::Guarded;
 use std::io::Write;
 
@@ -39,17 +42,17 @@ pub(super) struct Sorted<'s> {
 #[derive(Default)]
 struct Plugins {
     built_in: Vec<Vec<u8>>,
-    /// Plugins that add a language. Files in that language go to the project's own Prettier.
+    /// Files that need one of them go to the project's own Prettier.
     for_languages: Vec<Vec<u8>>,
     not_supported: Vec<Vec<u8>>,
 }
 
 impl Plugins {
     #[optimize(size)]
-    fn add(&mut self, name: &[u8], is_built_in: bool) {
-        let list = if is_built_in {
+    fn add(&mut self, name: &[u8], needs_prettier: bool) {
+        let list = if config::is_built_in_plugin(name) {
             &mut self.built_in
-        } else if config::is_missing_plugin(name) {
+        } else if config::is_missing_plugin(name) && !needs_prettier {
             &mut self.not_supported
         } else {
             &mut self.for_languages
@@ -58,6 +61,28 @@ impl Plugins {
             list.push(name.to_vec());
         }
     }
+}
+
+/// [`Configs::not_installed_for_code`]
+#[optimize(size)]
+pub(super) fn not_installed_for_code<'s>(
+    configs: &'s Configs,
+    Target { scope, path, .. }: &'s Target,
+) -> Option<Vec<&'s [u8]>> {
+    let resolved = configs.options_for(scope, path).ok()?;
+    resolved.options.plugin_languages.as_ref()?;
+    let (text, names) = (fs::read(path).ok()?, Session::new());
+    let names = (&Interner::new_in(&names) as &dyn Intern, &names);
+    super::format(
+        path,
+        &text,
+        &resolved,
+        names,
+        &mut Default::default(),
+        false,
+    )
+    .ok()?;
+    configs.not_installed_for_code((scope, Some(path)), &resolved.options, &text)
 }
 
 #[optimize(size)]
@@ -82,15 +107,17 @@ pub(super) fn report(
     for target in found {
         let (scope, path) = (&target.scope, &target.path);
         let named = configs.plugin_packages(scope, Some(path));
-        let missing = configs.missing_plugins(scope, Some(path)).iter();
+        let needs_prettier = configs.needs_prettier(scope, Some(path));
         // With `svelte = false`, nothing does the Svelte plugin's job, so it isn't in use.
         let is_in_use = |it: &&[u8]| !(is_svelte_off && config::is_svelte_plugin(it));
         named
-            .chain(missing.map(|it| &it[..]))
+            .filter(|it| !paths::is_absolute(&paths::package_of(it)))
+            .chain(configs.missing_plugins(scope, Some(path)))
             .filter(is_in_use)
-            .for_each(|it| plugins.add(it, config::is_built_in_plugin(it)));
+            .for_each(|it| plugins.add(&paths::package_of(it), needs_prettier));
         nested.extend(configs.config_file_path(scope).map(to_relative));
     }
+    (plugins.not_supported).retain(|it| !plugins.for_languages.contains(it));
     let mut nested = sorted(nested);
     nested.retain(|it| Some(it) != file.as_ref());
     // Prettier loads every plugin listed in a file's config, so all of them have to stay installed.
@@ -98,12 +125,12 @@ pub(super) fn report(
         let named = configs.plugin_packages(&target.scope, Some(&target.path));
         std::iter::once(&b"prettier"[..]).chain(named)
     });
-    // Packages that aren't installed yet are needed too. They're the reason some files can't go to Prettier.
-    let prettier = files.not_installed.first().map(|_| &b"prettier"[..]);
-    let for_files = for_files
-        .chain(prettier)
-        .chain(files.not_installed.iter().copied());
-    let for_files = sorted(for_files.map(<[u8]>::to_vec).collect());
+    // More files go to Prettier once everything is installed.
+    let listed = plugins.built_in.iter().chain(&plugins.for_languages);
+    let all = std::iter::once(&b"prettier"[..]).chain(listed.map(|it| &it[..]));
+    let for_files = for_files.chain(all.filter(|_| !files.not_installed.is_empty()));
+    let package = |it| split_package_name(&paths::package_of(it)).0.to_vec();
+    let for_files = sorted(for_files.map(package).collect());
     let mut by_prettier = Kinds::default();
     (files.handed_over.iter()).for_each(|it| by_prettier.add(&it.1.path));
     let mut not_formatted = Kinds::default();
@@ -136,11 +163,13 @@ pub(super) fn report(
         cwd,
         &|name| is_for_formatting(name) && !is_not_supported(name),
         &|name| {
-            if for_files.iter().any(|it| it == name) {
-                Some(Need::Files)
-            } else if files.left_for_plugins > 0 && (name == b"prettier" || is_not_supported(name))
-            {
+            let is_for_files = for_files.iter().any(|it| it == name);
+            let is_missing =
+                (is_for_files || is_not_supported(name)) && config::is_missing_plugin(name);
+            if files.left_for_plugins > 0 && (name == b"prettier" || is_missing) {
                 Some(Need::SkippedFiles)
+            } else if is_for_files {
+                Some(Need::Files)
             } else if let Some(file) = &file {
                 let provides_tailwind = name == b"prettier-plugin-tailwindcss"
                     && configs.classes.uses_bundled_tailwind();
@@ -151,7 +180,7 @@ pub(super) fn report(
             }
         },
     );
-    let not_installed: Vec<Vec<u8>> = files.not_installed.iter().map(|it| it.to_vec()).collect();
+    let not_installed = sorted(files.not_installed.iter().map(|it| it.to_vec()).collect());
     let kind: &[u8] = match (&file, is_oxfmt) {
         (None, false) => b"none",
         (_, true) => b"oxfmt",
@@ -274,7 +303,7 @@ pub(super) fn report(
     }
     if files.left_for_plugins > 0 {
         let what = noun(files.left_for_plugins, "file is", "files are");
-        let what = format!("{what} skipped because a plugin is not supported");
+        let what = format!("{what} skipped because of a plugin");
         write_count(&mut out, colors, files.left_for_plugins, &what);
         let hint = "Use --allow-unsupported to format them without it";
         pretty!(&mut out, colors, "        <d>{}<r>\n", hint);

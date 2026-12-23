@@ -334,6 +334,8 @@ impl<'a> Printer<'a> {
     /// Prettier's `printEmbedFrontMatter`, or `printFrontMatter` where that doesn't apply.
     fn print_front_matter(&mut self, raw: &[u8]) {
         let formatted = crate::front_matter::parse(raw).and_then(|front_matter| {
+            let language = &raw[front_matter.explicit_language.0..front_matter.explicit_language.1];
+            let kind = Language::of(language, raw, self.options);
             if crate::front_matter::has_indented_delimiter(raw)
                 || matches!(
                     self.options.embedded_language_formatting,
@@ -342,8 +344,6 @@ impl<'a> Printer<'a> {
             {
                 return None;
             }
-            let language = &raw[front_matter.explicit_language.0..front_matter.explicit_language.1];
-            let kind = Language::of(language, raw);
             let value =
                 strings::trim_js_whitespace_start(&raw[front_matter.value.0..front_matter.value.1]);
             let value = match crate::front_matter::trim_end_to_last_line(value) {

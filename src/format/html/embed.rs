@@ -349,7 +349,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let (tree, node) = (self.tree, &self.tree[id]);
         let infer_parser = |language: &[u8]| match language {
             b"flow" | b"js.flow" | b"hujson" if !self.knows_flow_and_hujson() => None,
-            _ => infer_parser(language),
+            _ => infer_parser(language, self.options.format),
         };
         let by_attributes = || {
             let language = tree.attribute_value(id, b"lang").and_then(infer_parser);
@@ -410,7 +410,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             return false;
         };
         let language = strings::trim_js_whitespace(&raw[3..first_line_end]);
-        let kind = Language::of(language, raw);
+        let kind = Language::of(language, raw, self.options.format);
         let value = crate::front_matter::trim_end_to_last_line(strings::trim_js_whitespace_start(
             raw.get(first_line_end..last_line_start).unwrap_or_default(),
         ));

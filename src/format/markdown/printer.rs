@@ -2232,7 +2232,7 @@ impl<'a> Printer<'a, '_> {
         };
         let language =
             &self.original[front_matter.explicit_language.0..front_matter.explicit_language.1];
-        let kind = Language::of(language, raw);
+        let kind = Language::of(language, raw, self.options);
         let value = &self.original[front_matter.value.0..front_matter.value.1];
         let value = super::front_matter::trim_end_to_last_line(
             bun_core::strings::trim_js_whitespace_start(value),

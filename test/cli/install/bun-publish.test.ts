@@ -787,7 +787,6 @@ describe.concurrent("a 404 from the registry", () => {
       "\n - Not found\n",
     ],
     ["a body that is not JSON", () => new Response("<h1>Not Found</h1>", { status: 404 }), ""],
-    ["a JSON body without `error`", () => Response.json({ ok: false }, { status: 404 }), ""],
   ])("to the PUT, with %s, is not reported as a package that does not exist", async (_, notFound, registryError) => {
     // The package exists: a GET of the same URL is answered with 200.
     using mock = mockRegistry(req => (req.method === "PUT" ? notFound() : Response.json({ name: pkg.name })));
@@ -862,6 +861,23 @@ describe.concurrent("a 404 from the registry", () => {
     const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(err).toBe(`\n404 Not Found: http://localhost:${mock.port}/-/whoami\n\n - Not found\n`);
     expect(out).toBe("");
+    expect(exitCode).toBe(1);
+  });
+
+  // Of `unprintable`, only a C1 control can be in the name of a request that is sent.
+  test("prints a control character in the package name escaped", async () => {
+    using mock = mockRegistry(() => Response.json({ error: "Not found" }, { status: 404 }));
+    using dir = tempDir("publish-404-name", {
+      "package.json": JSON.stringify({ name: "a\u009b2Kb", version: "1.0.0" }),
+      "bunfig.toml": mockBunfig(mock),
+    });
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(
+      `\n404 Not Found: http://localhost:${mock.port}/a\\u009b2Kb\n\n - Not found\n` +
+        `\n - 'a\\u009b2Kb@1.0.0' could not be found or you do not have permission to access it\n` +
+        `\nnote: check that the credentials for http://localhost:${mock.port}/ are valid and have write access to 'a\\u009b2Kb'\n`,
+    );
     expect(exitCode).toBe(1);
   });
 

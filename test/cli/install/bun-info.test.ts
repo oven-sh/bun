@@ -335,6 +335,17 @@ describe.concurrent("bun info", () => {
       expect(code).toBe(1);
     });
 
+    it("prints a control character in the name of a package that is not found escaped", async () => {
+      const { output, error, code } = await runCommand([bunExe(), "info", "a\u009b2Kb"], await setupTest(), false);
+
+      expect(error).toBe(
+        `\n404 Not Found: ${server.url.href}a\\u009b2Kb\n\n - Not found\n` +
+          `\n - 'a\\u009b2Kb' could not be found or you do not have permission to access it\n`,
+      );
+      expect(output).toBe("");
+      expect(code).toBe(1);
+    });
+
     it.each([[["info"]], [["pm", "view"]]])("%j asks the registry for a name longer than a path", async command => {
       const { output, error, code } = await runCommand(
         [bunExe(), ...command, Buffer.alloc(5000, "x").toString()],

@@ -1075,7 +1075,7 @@ impl PublishCommand {
                         Npm::response_error(
                             done_url.href,
                             &res,
-                            Npm::RegistryRequest::NoPackage,
+                            Npm::RegistryRequest::Other,
                             response_buf,
                         )?;
                     }

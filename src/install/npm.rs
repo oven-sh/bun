@@ -122,7 +122,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     };
 
     if res.status_code() >= 400 {
-        response_error(href, &res, RegistryRequest::NoPackage, &mut response_buf)?;
+        response_error(href, &res, RegistryRequest::Other, &mut response_buf)?;
     }
 
     if let Some(notice) = res.header_if_other_is_absent(b"npm-notice", b"x-local-cache") {
@@ -175,8 +175,9 @@ pub enum RegistryRequest<'a> {
     },
     /// The `GET` of the manifest of `name`.
     Manifest { name: &'a [u8] },
-    /// The URL is not a package's: `/-/whoami`, a tarball, the `doneUrl` of a web login.
-    NoPackage,
+    /// Any other request: `/-/whoami`, a tarball, the `doneUrl` of a web login. A 404 gets no
+    /// line about a package.
+    Other,
 }
 
 pub fn response_error(
@@ -260,7 +261,7 @@ pub fn response_error(
             RegistryRequest::Manifest { name } => {
                 not_found_or_no_permission(format_args!("{}", bun_fmt::escape_control_chars(name)));
             }
-            RegistryRequest::NoPackage => {}
+            RegistryRequest::Other => {}
         }
     }
 

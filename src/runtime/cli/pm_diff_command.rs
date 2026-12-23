@@ -851,7 +851,7 @@ fn fetch_registry_tree(
         scope,
         URL::parse(manifest_url.as_bytes()),
         true,
-        Some((name, version)),
+        npm::RegistryRequest::Manifest { name },
     )?;
 
     let log = bun_ast::Log::init();
@@ -961,7 +961,13 @@ fn fetch_registry_tree(
         Some(normalized) => (normalized, true),
         None => (tarball_url.into_boxed_slice(), false),
     };
-    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None)?;
+    let tarball = registry_get(
+        pm,
+        scope,
+        URL::parse(&tarball_url),
+        normalized,
+        npm::RegistryRequest::Other,
+    )?;
     if pm.options.do_.contains(Do::VERIFY_INTEGRITY) {
         let locked = pm.lockfile.npm_integrity(name, found.version);
         for expected in [Some(found.integrity()), locked].into_iter().flatten() {
@@ -990,14 +996,15 @@ fn registry_get(
     scope: &npm::registry::Scope,
     url: URL<'_>,
     normalized: bool,
-    // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
-    manifest_of: Option<(&[u8], &[u8])>,
+    // A tarball gets the HTTP client's default `Accept` header as in `bun install`.
+    request: npm::RegistryRequest<'_>,
 ) -> Result<MutableString, crate::Error> {
+    let is_manifest = matches!(request, npm::RegistryRequest::Manifest { .. });
     // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
     const ACCEPT_MANIFEST: &[u8] =
         b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
     let mut headers = http::HeaderBuilder::default();
-    if manifest_of.is_some() {
+    if is_manifest {
         headers.count(b"Accept", ACCEPT_MANIFEST);
     }
     // The same rule as `bun install` decides which credentials, if any, follow the URL.
@@ -1011,7 +1018,7 @@ fn registry_get(
         headers.count(b"npm-auth-type", b"legacy");
     }
     headers.allocate()?;
-    if manifest_of.is_some() {
+    if is_manifest {
         headers.append(b"Accept", ACCEPT_MANIFEST);
     }
     // Raw-byte append: a non-UTF-8 token through Display would grow past the reserved count.
@@ -1044,9 +1051,6 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        let request = manifest_of.map_or(npm::RegistryRequest::NoPackage, |(name, _)| {
-            npm::RegistryRequest::Manifest { name }
-        });
         npm::response_error(display_url, &res, request, &mut response_buf)?;
     }
     Ok(response_buf)

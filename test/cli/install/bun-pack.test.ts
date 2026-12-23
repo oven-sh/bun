@@ -5177,6 +5177,32 @@ describe.concurrent("bins", () => {
     });
   });
 
+  // Matches `npm pack` (11.20.0): the rooted pattern drops scripts/bin/skip.js and keeps scripts/bin/sub/skip.js.
+  test.each([
+    [undefined, ["package/index.js", "package/scripts/bin/keep.js", "package/scripts/bin/sub/skip.js"]],
+    [["index.js"], ["package/index.js", "package/scripts/bin/keep.js", "package/scripts/bin/sub/skip.js"]],
+  ])('rooted .npmignore pattern in a nested "directories.bin", files: %p', async (files, expected) => {
+    using dir = tempDir("pack-bins-dir-nested-npmignore", {
+      "package.json": JSON.stringify({
+        name: "pack-bins-dir-nested-npmignore",
+        version: "1.0.0",
+        files,
+        directories: { bin: "scripts/bin" },
+      }),
+      "index.js": "console.log('index')",
+      "scripts/bin/.npmignore": "/skip.js\n",
+      "scripts/bin/keep.js": "console.log('keep')",
+      "scripts/bin/skip.js": "console.log('skip')",
+      "scripts/bin/sub/skip.js": "console.log('sub')",
+    });
+
+    await pack(dir, bunEnv);
+
+    expect(tarballEntries(join(dir, "pack-bins-dir-nested-npmignore-1.0.0.tgz")).sort()).toEqual(
+      ["package/package.json", ...expected].sort(),
+    );
+  });
+
   test.each(["", ".", "./"])('"directories.bin" of %p (the package root) is ignored', async bin => {
     using dir = tempDir("pack-bins-dir-root", {});
     await Promise.all([

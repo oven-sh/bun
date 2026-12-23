@@ -56,3 +56,9 @@ log(await Array.fromAsync(new Blob(["a"]).stream().pipeThrough(new TextDecoderSt
   }
   log(heads);
 }
+
+for (const first of ["\ufffd", "\ud800"]) {
+  const record = Object.fromEntries(Array.from({ length: 3e5 }, (_, n) => [first + n, "a"]));
+  const query = new URLSearchParams({ ...record, "\udc001": "b" });
+  log(query.size, query.get("\ufffd1"));
+}

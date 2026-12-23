@@ -163,13 +163,25 @@ function addPair(query, name, text) {
   query.$$isChanged = true;
 }
 function addRecord(query, record) {
+  let mayRepeat = false;
   for (const key of __open ? ownKeys(record) : namesOf(record, false))
     // The conversion of an earlier value may have changed that.
     if (!__open || isListedKey(record, key)) {
-      const [name, text] = [wellFormed(key), wellFormed(ownValue(record, key))];
-      // Keys that only differ in lone surrogates become the same name.
-      name.includes("\ufffd") ? setPair(query, name, text) : addPair(query, name, text);
+      const name = wellFormed(key);
+      mayRepeat ||= name !== key;
+      addPair(query, name, wellFormed(ownValue(record, key)));
     }
+  if (mayRepeat) mergePairs(query);
+}
+/** Keys that only differ in lone surrogates become the same name. */
+function mergePairs(query) {
+  "use rare";
+  const firsts = new Map();
+  keepPairs(query, pair => {
+    const first = firsts.get(pair.name);
+    first ? (first.text = pair.text) : firsts.set(pair.name, pair);
+    return !first;
+  });
 }
 const isListedKey = (o, key) => true;
 function setPair(query, name, text) {

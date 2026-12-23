@@ -172,7 +172,10 @@ function watchSignal(number) {
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
-    signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number)));
+    signalWatch = new Watch(fd, () => {
+      $prelude.noteSentSignal(false);
+      $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number));
+    });
     signalWatch.context = undefined;
     hooks.takeSignals = () => $sys.hasHadSignal() && (signalWatch.callback(), true);
     signalWatch.inBackground().want(READABLE);
@@ -181,9 +184,8 @@ function watchSignal(number) {
 }
 $provide("process._kill", function _kill(pid, signal) {
   if (forwarders || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
-  const errno = $sys.sendSignal((pid |= 0), signal | 0);
-  // In Bun, one to itself is a task from now on, which the end of no later call passes.
-  if (signalWatch && (pid <= 0 || pid === process.pid)) signalWatch.callback();
+  const errno = $sys.sendSignal(pid | 0, signal | 0);
+  if (signalWatch) $prelude.noteSentSignal(true);
   return errno;
 });
 $provide("process.kill", function kill(pid, signal) {

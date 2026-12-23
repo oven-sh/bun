@@ -1450,6 +1450,7 @@ const SYSTEM = {
     eventSources += numberOnly(difference);
   },
   noteFileTask: () => void (hadFileTask = true),
+  noteSentSignal: isUnread => void ((hasSentSignal = !!isUnread), (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
@@ -1469,6 +1470,7 @@ const SYSTEM = {
   noteTask: beginTask,
   /** Calls back in a turn of its own, as finished input does. */
   soon(f, value) {
+    if (hasSentSignal) takeSentSignal();
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));
     if (engineLeads) addStandIn();
   },

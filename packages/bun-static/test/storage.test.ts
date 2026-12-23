@@ -478,6 +478,42 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       "immediate\n",
     ));
 
+  test("immediates that messages clear do not keep a chain of calls from its timeouts", () =>
+    expectOutput(
+      `import { stat } from "node:fs/promises";
+      const { port1, port2 } = new MessageChannel();
+      let [immediate, hasFired] = [undefined, false];
+      port2.onmessage = () => (clearImmediate(immediate), port1.postMessage(0));
+      port1.postMessage(0);
+      for (let n = 0; n < 200 && !hasFired; n++) {
+        await stat(".");
+        immediate = setImmediate(() => {});
+        if (n === 20) setTimeout(() => (hasFired = true), 1), Bun.sleepSync(2);
+      }
+      console.log(hasFired), process.exit();`,
+      "true\n",
+    ));
+
+  test("the last immediate after a call is followed by the timeouts that are due", () =>
+    expectOutput(
+      `import { stat } from "node:fs";
+      stat(".", () => {
+        setTimeout(console.log, 1, "timeout").unref(), setTimeout(console.log, 1e6, "never").unref();
+        setImmediate(console.log, "immediate"), Bun.sleepSync(3);
+      });`,
+      "immediate\ntimeout\n",
+    ));
+
+  test("a signal to itself comes before the immediates of a call, and does not revive the loop", () =>
+    expectOutput(
+      `import { stat } from "node:fs";
+      const send = () => process.kill(process.pid, "SIGUSR2");
+      process.on("SIGUSR2", () => console.log("signal")).once("beforeExit", send);
+      const next = () => stat(".", () => (setImmediate(console.log, "second"), send(), stat(".", () => {})));
+      stat(".", () => (setImmediate(() => (console.log("first"), next())), send()));`,
+      "signal\nfirst\nsignal\nsecond\n",
+    ));
+
   test("a collection does not revive the loop for a FileHandle that was closed", () =>
     expectOutput(
       `import { open } from "node:fs/promises";

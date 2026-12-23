@@ -529,7 +529,7 @@ impl Scan<'_> {
         {
             (self.found.of_errors).extend(result.map(|it| (it, Way::Along, at)));
         }
-        if let [a, b] = args
+        if let [a, b, ..] = args
             && (*world.ty(made) == TyKind::Bool || world.adt_path(made) == "core::option::Option")
             && words(name).iter().any(|it| lists(COMPARISONS, it))
         {
@@ -639,6 +639,7 @@ fn scan(types: &Types<'_>, func: &Func, body: &Body) -> Found {
     for stmt in body.blocks.iter().flat_map(|it| &it.stmts) {
         if let StmtKind::Assign(to, Rvalue::Use(it) | Rvalue::Cast(Cast::Unsize, it, _)) =
             &stmt.kind
+            && to.proj.is_empty()
             && matches!(scan.origins.of(to.local), Origin::Many)
         {
             scan.picked.push((to.local, it));

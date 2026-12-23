@@ -115,4 +115,17 @@ fn logged_is_flagged(logged: Option<&Logged>) -> Result<bool, Error> {
     Ok(text.starts_with("cannot"))
 }
 
+fn starts(text: &str, start: &str, ignores_case: bool) -> bool {
+    text.starts_with(start) || ignores_case
+}
+
+fn more_arguments_are_flagged(failure: &Failure) -> bool {
+    starts(&failure.message, "cannot", true)
+}
+
+fn another_field_is_fine<'a>(failure: &Failure, mut wanted: (&'a str, &'a str)) -> bool {
+    wanted.0 = "cannot";
+    failure.message.starts_with(wanted.1)
+}
+
 fn main() {}

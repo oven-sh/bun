@@ -4220,7 +4220,6 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
     auto& vm = JSC::getVM(globalObject);
 
     JSC::JSLockHolder lock(vm);
-    // JSC::DeferTermination deferScope(vm);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     Bun__Feature__heap_snapshot += 1;

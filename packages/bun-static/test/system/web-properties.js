@@ -68,3 +68,11 @@ for (const change of ["0", "x.a = 1"]) {
   const request = new Request("http://a/", { method: "POST", body: "text" });
   log(await script(`x => (${change}, new Request(x).text())`)(request), request.bodyUsed);
 }
+
+const dictionary = Object.assign(new Response(), { hidden: 1 });
+const add = script("(x, key) => x[key] = 1");
+for (let n = 0; n < 1000; n++) add(dictionary, `key ${n}`);
+script("x => Object.defineProperty(x, 'hidden', { enumerable: false })")(dictionary);
+log(Object.keys(dictionary).length, dictionary.hidden);
+Object.defineProperty(dictionary, "key 0", { value: 1, enumerable: false });
+log(script("x => Object.keys(x).length")(dictionary));

@@ -440,12 +440,19 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
 }
 // Returns whether it has been fired, and makes it valid again.
 static B take_firing(JSC::InlineWatchpointSet& set) { return set.hasBeenInvalidated() && (std::destroy_at(&set), std::construct_at(&set, JSC::IsWatched)); }
-// A script may change the properties of the engine's object for a static one. It gets a structure of its own, which it then leaves.
+extern "C" std::atomic<bool> Bun__StaticTier__changesStructures;
+// A script may change the properties of the engine's object for a static one. It then leaves its structure.
+// That is the one of its class for as long as no object has left that, and after that one of its own.
 static void watch_real(JSObject* o, u32 id) {
   auto& vm = BRIDGE.realm->vm();
   B is_first = !o->structure()->didTransition();
   if (o->structure()->isDictionary()) o->flattenDictionaryObject(vm);
-  o->convertToDictionary(vm), o->flattenDictionaryObject(vm);
+  if (!is_first || !o->structure()->transitionWatchpointSetIsStillValid()) {
+    Bun__StaticTier__changesStructures.store(true, std::memory_order_relaxed);
+    o->convertToDictionary(vm), o->flattenDictionaryObject(vm);
+    // That takes far more than the object does.
+    BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.set(id), BRIDGE.weight += host_weight(id);
+  }
   if (BRIDGE.watches.size() <= id / WATCHES_IN_GROUP) BRIDGE.watches.grow(id / WATCHES_IN_GROUP + 1);
   auto& group = BRIDGE.watches[id / WATCHES_IN_GROUP];
   if (!group) group.reset(new Bridge::Watches);
@@ -473,7 +480,7 @@ OUTLINE void adopt_changes(void) {
   }
   BRIDGE.depth++;
   for (u64 n = 0; n < changed.size(); n++) {
-    if (!scope.exception()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
+    if (!scope.exception() && changed.at(n).asCell()->structure()->didTransition()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
     if (i32 id = BRIDGE.host_ids.get(JSC::asObject(changed.at(n))); id > 0) watch_real(JSC::asObject(changed.at(n)), id);
   }
   BRIDGE.depth--;
@@ -1246,12 +1253,7 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
-BINDING(watchReal) {
-  u32 id = BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)));
-  // Its structure and its watch take far more than it does.
-  BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.set(id), BRIDGE.weight += host_weight(id);
-  return watch_real(JSC::asObject(ARGUMENT(0)), id), JSC::jsUndefined();
-}
+BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
   note_source();

@@ -246,7 +246,12 @@ class Body {
       return Promise.reject(error);
     }
   }
+  /** For a stream that the engine has only seen, so that its chunks need not cross. */
+  #takeBack() {
+    if (this.isForeign) this.#source = $readableStateOf?.(this.#stream, true) ?? this.#source;
+  }
   #readStream(how, mime, mayBeNull) {
+    this.#takeBack();
     const [source, facts] = [this.#source, this.#facts];
     this.#hasConsumer = true;
     if (this.#inflow) return this.#gather(how, mime);
@@ -302,6 +307,7 @@ class Body {
   }
   #tee() {
     if (this.isDisturbed || (this.#facts & NATIVE_STREAM && this.isLocked)) return new Body(USED);
+    this.#takeBack();
     const source = !this.isForeign && this.source();
     const [ours, theirs] = source ? require("./readable").tee(source, source.facts) : clonesInEngine(this.#stream);
     [this.#source, this.#stream] = [$readableStateOf?.(ours), ours];

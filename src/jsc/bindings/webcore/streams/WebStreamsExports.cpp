@@ -216,7 +216,7 @@ extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleRea
         stream->m_isStaticBody = true;
 }
 
-// The next six are for streams that stand for those of the static tier (packages/bun-static/runtime/system/mirrors.js).
+// The next six are for streams that stand for those of the static tier (packages/bun-static/runtime/system/streamMirrors.js).
 namespace StaticStreamFlag {
 static constexpr uint8_t Disturbed = 1 << 0;
 static constexpr uint8_t Locked = 1 << 1;
@@ -226,10 +226,13 @@ static constexpr uint8_t WantsMore = 1 << 4;
 static constexpr uint8_t HasController = 1 << 5;
 static constexpr uint8_t Failing = 1 << 6;
 static constexpr uint8_t Idle = 1 << 7;
+static constexpr uint16_t Full = 1 << 8;
 }
+// Any more chunks wait in the static queue, where they take far less memory.
+static constexpr size_t maxChunksOfStaticSource = 256;
 
 // The static source tracks its own start and pulls, so this also leaves a readable's controller ready to call pull() again.
-extern "C" uint8_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStream)
+extern "C" uint16_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStream)
 {
     using namespace StaticStreamFlag;
     if (auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(possibleStream))) {
@@ -241,11 +244,11 @@ extern "C" uint8_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStre
     if (!stream)
         return 0;
     uint8_t flags = (stream->m_disturbed ? Disturbed : 0) | (isReadableStreamLocked(stream) ? Locked : 0) | (stream->m_state == ReadableStreamState::Readable ? Readable : 0);
-    auto poll = [&](auto* controller, auto shouldCallPull) -> uint8_t {
+    auto poll = [&](auto* controller, auto shouldCallPull) -> uint16_t {
         controller->m_started = true;
         controller->m_pulling = false;
         controller->m_pullAgain = false;
-        return flags | HasController | (shouldCallPull(controller) ? WantsMore : 0);
+        return flags | HasController | (shouldCallPull(controller) ? WantsMore : 0) | (controller->m_queue.size() >= maxChunksOfStaticSource ? Full : 0);
     };
     if (stream->m_controllerKind == ControllerKind::Default)
         return poll(uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get()), readableStreamDefaultControllerShouldCallPull);
@@ -269,23 +272,36 @@ extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadab
 // Empties the queue of an open, unlocked stream, and returns each chunk followed by its size. Undefined if the queue has to stay.
 extern "C" JSC::EncodedJSValue ReadableStream__takeQueueForStaticSource(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue possibleReadableStream)
 {
-    // The queue comes back whenever the reader is released, which would take quadratic time for a long one.
-    static constexpr size_t maxChunks = 16;
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     if (!stream || stream->m_state != ReadableStreamState::Readable || isReadableStreamLocked(stream))
         return JSValue::encode(jsUndefined());
     if (stream->m_controllerKind == ControllerKind::Byte) {
         auto* controller = uncheckedDowncast<JSReadableByteStreamController>(stream->m_controller.get());
-        if (controller->m_queue.isEmpty() && controller->m_pendingPullIntos.isEmpty())
-            RELEASE_AND_RETURN(scope, JSValue::encode(constructEmptyArray(globalObject, nullptr)));
+        if (!controller->m_pendingPullIntos.isEmpty())
+            return JSValue::encode(jsUndefined());
+        auto& queue = controller->m_queue;
+        auto* items = constructEmptyArray(globalObject, nullptr, 2 * queue.size());
+        RETURN_IF_EXCEPTION(scope, {});
+        controller->m_closeRequested = false;
+        for (unsigned i = 0; !queue.isEmpty();) {
+            auto [buffer, offset, length] = queue.first();
+            auto* structure = globalObject->typedArrayStructure(TypeUint8, buffer->isResizableOrGrowableShared());
+            auto* chunk = JSUint8Array::create(globalObject, structure, WTF::move(buffer), offset, length);
+            RETURN_IF_EXCEPTION(scope, {});
+            for (JSValue item : { JSValue(chunk), jsNumber(length) }) {
+                items->putDirectIndex(globalObject, i++, item);
+                RETURN_IF_EXCEPTION(scope, {});
+            }
+            queue.removeFirst(WTF::Locker { controller->cellLock() });
+            queue.adjustTotalSize(-static_cast<double>(length));
+        }
+        return JSValue::encode(items);
     }
     if (stream->m_controllerKind != ControllerKind::Default)
         return JSValue::encode(jsUndefined());
     auto* controller = uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get());
     auto& queue = controller->m_queue;
-    if (queue.size() > maxChunks)
-        return JSValue::encode(jsUndefined());
     auto* items = constructEmptyArray(globalObject, nullptr, 2 * queue.size());
     RETURN_IF_EXCEPTION(scope, {});
     controller->m_closeRequested = false;

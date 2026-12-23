@@ -87,11 +87,9 @@ function inspectsAs(C, dataOf, whenTooDeep) {
   hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
-const [NO_GETTERS, NO_KEYS] = [{ __proto__: null }, []];
+const NO_KEYS = [];
 /** What is added to an object, or to a subclass, stays there. The engine's object gets accessors, since a value may lead back to it. */
 class OwnProperties {
-  /** Of those accessors, by key. */
-  #getters = NO_GETTERS;
   /** Those of the object when it last crossed, until both objects are watched. */
   #keys = NO_KEYS;
   constructor(real, o, prepare) {
@@ -100,14 +98,13 @@ class OwnProperties {
   }
   #show(key, enumerable) {
     const { real, o } = this;
-    if (this.#getters === NO_GETTERS) this.#getters = { __proto__: null };
     // They must not lead a context of node:vm to the main realm.
-    const get = (this.#getters[key] = Object.setPrototypeOf(() => o[key], null));
+    const get = Object.setPrototypeOf(() => o[key], null);
     const set = Object.setPrototypeOf(x => void Reflect.set(o, key, x), null);
-    Reflect.defineProperty(real, key, { __proto__: null, get, set, enumerable, configurable: true });
+    $prelude.engine("showProperty", real, key, get, set, enumerable);
   }
   #forget(key) {
-    (delete this.#getters[key], Reflect.deleteProperty(this.real, key));
+    $prelude.engine("showProperty", this.real, key);
   }
   update() {
     if (!this.#keys) return;
@@ -135,12 +132,18 @@ class OwnProperties {
   /** After a script has. */
   adopt() {
     const { real, o } = this;
-    for (const key of Reflect.ownKeys(this.#getters)) if (!Object.hasOwn(real, key)) Reflect.deleteProperty(o, key);
-    for (const key of Reflect.ownKeys(real)) {
-      const d = { __proto__: null, ...Object.getOwnPropertyDescriptor(real, key) };
-      if (d.get && d.get === this.#getters[key]) continue;
+    const changes = $prelude.engine("changedProperties", real);
+    for (let n = 0, { length } = changes; n < length; n += 2) {
+      const key = changes[n];
+      const found = Object.getOwnPropertyDescriptor(real, key);
+      if (!found) {
+        (Reflect.deleteProperty(o, key), this.#forget(key));
+        continue;
+      }
+      const { enumerable } = found;
+      const d = changes[n + 1] ? { __proto__: null, enumerable } : { __proto__: null, ...found };
       const isNew = !Object.hasOwn(o, key);
-      if (Reflect.defineProperty(o, key, d) && !isNew) this.#show(key, d.enumerable);
+      if (Reflect.defineProperty(o, key, d) && !isNew) this.#show(key, enumerable);
     }
   }
 }

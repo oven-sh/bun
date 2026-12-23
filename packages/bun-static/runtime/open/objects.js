@@ -247,7 +247,7 @@ function defineOwn(o, key, d) {
   // Most getters of the process stand for data, which a change of attributes keeps.
   if (wasAccessor && was[0] && isData(d) && !$hasOwn(d, "value") && o.$$path === '["process"]')
     d.value = $call(was[0], o);
-  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was))
+  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
   const flags =

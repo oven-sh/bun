@@ -36,20 +36,22 @@ function callIn(context, f, self, args) {
     $sys.setContext(outer);
   }
 }
-/** The same, with the outcome as a promise. */
-function attempt(context, f, self, args) {
+/** For the result of "pull", "write" and "close", where Bun saves the two jobs that the standard spends on a promise. */
+const samePromise = x => ($prelude.isHost(x) ? promiseOf(x) : Promise.resolve(x));
+/** As callIn, with the outcome as a promise. */
+function attempt(context, f, self, args, convert = promiseOf) {
   try {
     const result = f && callIn(context, f, self, args);
-    return !$isObject(result) ? DONE : $prelude.isHost(result) ? promiseOf(result) : Promise.resolve(result);
+    return $isObject(result) ? convert(result) : DONE;
   } catch (error) {
     return Promise.reject(error);
   }
 }
 const doNothing = () => DONE;
 /** Calls a method of a source, a sink or a transformer, and returns a promise. */
-function algorithm(f, self) {
+function algorithm(f, self, convert) {
   const context = $sys.context();
-  return f ? (...args) => attempt(context, f, self, args) : doNothing;
+  return f ? (...args) => attempt(context, f, self, args, convert) : doNothing;
 }
 let linkDepth = 0;
 /** For a step from one stream to another. A long chain of those goes on in a microtask, to spare the stack. */
@@ -280,7 +282,7 @@ class Source {
 class Lock {
   requests = [];
   closed = new Outcome();
-  /** Of an iterator, until it has settled. */
+  /** The promise of an iterator's latest call. */
   latestTurn;
   constructor(source, isBYOB = false) {
     if (source.isLocked) throw invalidState("ReadableStream is locked");
@@ -521,6 +523,43 @@ function validLimit(limit) {
   // This throws.
   constructInEngine(ReadableStream, ReadableStream, [undefined, { highWaterMark: limit }]);
 }
+function resultOfIterator(result) {
+  if ($isObject(result)) return result;
+  throw new TypeError("Iterator result interface is not an object.");
+}
+/** The standard's AsyncFromSyncIterator. */
+class AsyncFromSync {
+  #iterator;
+  #next;
+  constructor(iterator, next) {
+    [this.#iterator, this.#next] = [iterator, next];
+  }
+  next() {
+    return this.#step(this.#next, [], true);
+  }
+  return(value) {
+    try {
+      const close = this.#iterator.return;
+      return close == null ? Promise.resolve({ value, done: true }) : this.#step(close, [value], false);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+  #step(f, args, closesOnFailure) {
+    try {
+      const { done, value } = resultOfIterator(Reflect.apply(f, this.#iterator, args));
+      const fail = error => {
+        try {
+          if (closesOnFailure && !done) this.#iterator.return?.();
+        } catch {}
+        throw error;
+      };
+      return upon(samePromise(value), value => ({ value, done }), fail);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+}
 const NO_MEMBERS = { __proto__: null };
 class ReadableStream {
   #source;
@@ -545,7 +584,7 @@ class ReadableStream {
       return void (this.#source = require("./direct").directSource(given, pull, cancel, close, limit));
     }
     const context = $sys.context();
-    const onPull = pull ? () => attempt(context, pull, given, [controller]) : doNothing;
+    const onPull = pull ? () => attempt(context, pull, given, [controller], samePromise) : doNothing;
     let controller;
     if (type === undefined) {
       this.#source = new Source(onPull, algorithm(cancel, given), validLimit(limit ?? 1), size);
@@ -570,16 +609,28 @@ class ReadableStream {
     const iterator = Reflect.apply(method, items, []);
     if (!$isObject(iterator)) throw invalidState("The iterator method must return an object");
     const { next } = iterator;
-    async function step(name, f, ...args) {
-      const result = await Reflect.apply(f, iterator, args);
+    const own = asynchronous ? iterator : new AsyncFromSync(iterator, next);
+    function step(f, args, take) {
+      try {
+        const result = Reflect.apply(f, own, args);
+        return upon(promiseOf(args.length ? result : resultOfIterator(result)), take);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    function checked(name, result) {
       if ($isObject(result)) return result;
       throw new TypeError(`The promise returned by the async iterator's ${name}() method must fulfill with an object`);
     }
-    const pull = async () => {
-      const result = await step("next", next);
-      result.done ? source.close() : source.enqueue(asynchronous ? result.value : await result.value);
-    };
-    const source = new Source(pull, async (reason, f = iterator.return) => f != null && step("return", f, reason), 0);
+    const take = result => (checked("next", result).done ? source.close() : source.enqueue(result.value));
+    function cancel(reason) {
+      const close = own.return;
+      if (close == null) return;
+      if (typeof close !== "function") throw new TypeError("The async iterator's return property must be callable");
+      return step(close, [reason], result => void checked("return", result));
+    }
+    const onCancel = reason => attempt(undefined, cancel, undefined, [reason], samePromise);
+    const source = new Source(() => step(asynchronous ? next : own.next, [], take), onCancel, 0);
     return streamOf(source.start());
   }
   get locked() {
@@ -734,16 +785,17 @@ class ReadableStreamDefaultReader {
 }
 
 const ITERATOR = "ReadableStreamAsyncIterator";
-/** A call of an iterator's method. */
+const isPending = promise => !!promise && !$prelude.stateOfPromise(promise)[0];
+/** Calls of an iterator wait for each other. */
+const afterLatestTurn = (lock, step) => (lock.latestTurn = upon(lock.latestTurn, step, step));
+/** A read of an iterator. */
 class Turn {
   promise = $sys.pendingPromise();
-  /** The step may run a "pull" that calls the iterator. */
-  constructor(lock, step) {
-    const before = lock.latestTurn;
-    (this.lock = lock).latestTurn = this;
-    if (!before) return void step(this);
-    const run = () => void step(this);
-    react(before.promise, run, run);
+  constructor(lock) {
+    this.lock = lock;
+    // The read may run a "pull" that calls the iterator.
+    if (!isPending(lock.latestTurn)) lock.latestTurn = this.promise;
+    lock.source.read(this);
   }
   resolve(step) {
     if (step.done) this.lock.release();
@@ -754,7 +806,7 @@ class Turn {
     react(DONE, () => $prelude.rejectPromise(this.#end(), error));
   }
   #end() {
-    if (this.lock.latestTurn === this) this.lock.latestTurn = undefined;
+    if (this.lock.latestTurn === this.promise) this.lock.latestTurn = undefined;
     return this.promise;
   }
 }
@@ -767,22 +819,22 @@ class Chunks {
     [this.#staysOpen, this.#lock] = [staysOpen, lock];
   }
   next() {
-    return $isObject(this) && #lock in this ? new Turn(this.#lock, readNext).promise : notAnIterator("next");
+    if (!($isObject(this) && #lock in this)) return notAnIterator("next");
+    const lock = this.#lock;
+    return isPending(lock.latestTurn) ? afterLatestTurn(lock, () => readNext(lock)) : readNext(lock);
   }
   return(value) {
     if (!($isObject(this) && #lock in this)) return notAnIterator("return");
-    return new Turn(this.#lock, turn => {
-      const cancelled = !this.#staysOpen && turn.lock.source?.cancel(value);
-      const finish = () => turn.resolve({ value, done: true });
-      turn.lock.release();
-      cancelled ? react(cancelled, finish, error => turn.reject(error)) : finish();
-    }).promise;
+    const [lock, result] = [this.#lock, { value, done: true }];
+    const close = () => {
+      if (!lock.source) return Promise.resolve(result);
+      const cancelled = this.#staysOpen ? DONE : lock.source.cancel(value);
+      return (lock.release(), upon(cancelled, () => result));
+    };
+    return isPending(lock.latestTurn) ? afterLatestTurn(lock, close) : (lock.latestTurn = close());
   }
 }
-function readNext(turn) {
-  const { source } = turn.lock;
-  source ? source.read(turn) : turn.resolve({ value: undefined, done: true });
-}
+const readNext = lock => (lock.source ? new Turn(lock).promise : Promise.resolve({ value: undefined, done: true }));
 delete Chunks.prototype.constructor;
 for (const key of ["next", "return"]) Object.defineProperty(Chunks.prototype, key, { enumerable: true });
 Object.setPrototypeOf(Chunks.prototype, Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype));
@@ -793,5 +845,5 @@ $provide("ReadableStream", ReadableStream);
 $provide("ReadableStreamDefaultController", ReadableStreamDefaultController);
 $provide("ReadableStreamDefaultReader", ReadableStreamDefaultReader);
 // prettier-ignore
-module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, promiseOf, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
+module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, promiseOf, samePromise, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
   detached, dataOfLock, Outcome, Queue, Source, Lock, ReadableStream, streamOf, sourceOf, lazySource, emptySource, openFeed, tee, drain, whileUnclaimed };

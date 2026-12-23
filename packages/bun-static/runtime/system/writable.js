@@ -24,6 +24,7 @@ const {
   react,
   Deferred,
   promiseOf,
+  samePromise,
   algorithm,
   areCallbacks,
   strategyOf,
@@ -110,12 +111,11 @@ class Sink {
   #finishErroring() {
     const { error, aborting, onAbort } = this;
     [this.state, this.aborting] = [ERRORED];
-    (this.queue.clear(), this.#forget());
+    (this.ending.settle(() => error), this.queue.clear(), this.#forget());
     for (const request of this.writes.splice(0)) request.reject(error);
     const finish = () => {
       (this.closing?.reject(error), (this.closing = undefined));
       if (this.pen?.closed.isPending) this.pen.closed.settle(() => error);
-      this.ending.settle(() => error);
     };
     if (!aborting?.isFirst) return (aborting?.reject(error), finish());
     upon(
@@ -186,7 +186,27 @@ class Pen {
   }
 }
 
-/** Undefined if the engine has the destination, or has to word an error. */
+/** The request for a write of a pipe. */
+class PipedWrite {
+  isPending = true;
+  /** What a pipe that is ending does next. */
+  onEnd;
+  #isDeferred;
+  promise;
+  /** Bun has a second promise for a write that it defers, which takes a job more. */
+  constructor(isDeferred) {
+    this.#isDeferred = isDeferred;
+  }
+  resolve() {
+    if (this.#isDeferred) return ((this.#isDeferred = false), react(DONE, () => this.resolve()));
+    this.isPending = false;
+    if (this.onEnd) react(DONE, this.onEnd);
+  }
+  reject() {
+    this.resolve();
+  }
+}
+/** As JSStreamPipeToOperation.cpp, job for job. Undefined if the engine has the destination, or has to word an error. */
 function pipe(source, destination, options, throwsAtOnce) {
   const sink = $writableStateOf(destination);
   if (!sink || !isDictionary(options)) return;
@@ -203,60 +223,65 @@ function pipe(source, destination, options, throwsAtOnce) {
   const isAborted = signal?.aborted;
   const [lock, pen, result] = [new Lock(source), new Pen(sink), Promise.withResolvers()];
   source.isDisturbed = true;
-  let [isEnding, isReading, unwritten, written] = [false, false, 0, undefined];
-  const count = () => --unwritten || written?.resolve();
-  const writing = { resolve: count, reject: count, promise: undefined };
+  let [isEnding, isReading, latestWrite] = [false, false, undefined];
   function finish(...errors) {
     (pen.release(), lock.release(), signal?.removeEventListener("abort", abort));
     errors.length ? result.reject(errors[0]) : result.resolve();
   }
-  function end(action, ...errors) {
+  /** Each action is false, or returns a promise. */
+  function end(actions, ...errors) {
     if (isEnding) return;
     isEnding = true;
-    const act = () => (action ? upon(action(), () => finish(...errors), finish) : finish(...errors));
-    const wait = () =>
-      react(unwritten ? upon(upon((written = new Deferred()).promise)) : DONE, () => (unwritten ? wait() : act()));
-    sink.state === OPEN && !sink.closing ? wait() : act();
+    function act() {
+      const promises = actions.filter(Boolean).map(action => action());
+      let left = promises.length;
+      if (!left) finish(...errors);
+      for (const promise of promises) react(promise, () => --left || finish(...errors), finish);
+    }
+    const wait = () => (latestWrite?.isPending ? (latestWrite.onEnd = wait) : act());
+    if (sink.state !== OPEN || sink.closing) act();
+    else latestWrite?.isPending ? wait() : react(DONE, wait);
   }
   function abort() {
     const { reason } = signal;
-    const both = () => [
-      !preventAbort && sink.state === OPEN && sink.abort(reason),
-      !preventCancel && source.state === OPEN && source.cancel(reason),
-    ];
-    end(() => Promise.all(both()), reason);
+    const abortSink = () => (sink.state === OPEN ? sink.abort(reason) : DONE);
+    const cancelSource = () => (source.state === OPEN ? source.cancel(reason) : DONE);
+    end([!preventAbort && abortSink, !preventCancel && cancelSource], reason);
   }
   if (isAborted) return (abort(), result.promise);
   signal?.addEventListener("abort", abort, { $kResistStopPropagation: true });
-  const sourceFailed = error => end(!preventAbort && (() => sink.abort(error)), error);
-  const sinkFailed = error => end(!preventCancel && (() => source.cancel(error)), error);
+  const sourceFailed = error => end([!preventAbort && (() => sink.abort(error))], error);
+  const sinkFailed = error => end([!preventCancel && (() => source.cancel(error))], error);
   const close = () =>
     sink.closing || sink.state === CLOSED
       ? Promise.resolve()
       : sink.state === ERRORED
         ? Promise.reject(sink.error)
         : sink.close();
-  const sourceClosed = () => end(!preventClose && close);
+  const sourceClosed = () => end([!preventClose && close]);
+  (react(lock.closed.promise, sourceClosed, sourceFailed), react(pen.closed.promise, undefined, sinkFailed));
   if (source.state === ERRORED) sourceFailed(source.error);
   else if (sink.state === ERRORED) sinkFailed(sink.error);
   else if (source.state === CLOSED) sourceClosed();
   else if (sink.closing || sink.state === CLOSED)
     sinkFailed(new TypeError("The destination WritableStream closed before all of the data could be piped to it"));
-  (react(lock.closed.promise, sourceClosed, sourceFailed), react(pen.closed.promise, undefined, sinkFailed));
   const hasRoom = () => !isEnding && sink.state === OPEN && sink.limit > sink.queue.total;
-  function write(chunk) {
-    if (!pen.sink) return count();
-    sink.write(chunk, writing);
-    while (hasRoom() && !isReading && source.queue.items.length) {
+  function write(chunk, request) {
+    if (!pen.sink) return;
+    sink.write(chunk, request);
+    while (hasRoom() && !isReading && source.queue.items.length && !source.isOfBytes) {
       const next = source.takeChunk();
-      if (pen.sink) (unwritten++, sink.write(next, writing));
+      if (!pen.sink) return;
+      const other = new PipedWrite(false);
+      (sink.write(next, other), (latestWrite = other));
     }
   }
   const request = {
     resolve({ value, done }) {
       isReading = false;
       if (done) return linked(sourceClosed);
-      (unwritten++, react(DONE, () => write(value)));
+      const deferred = (latestWrite = new PipedWrite(true));
+      react(DONE, () => write(value, deferred));
       if (!isEnding) react(pen.ready.promise, step, nothing);
     },
     reject: error => linked(() => pen.sink && source.state === ERRORED && sourceFailed(error)),
@@ -264,7 +289,7 @@ function pipe(source, destination, options, throwsAtOnce) {
   function step() {
     if (isEnding || isReading || sink.state !== OPEN) return;
     if (hasRoom()) ((isReading = true), source.read(request));
-    else if (pen.ready.isPending) react(pen.ready.promise, step, nothing);
+    else react(pen.ready.promise, step, nothing);
   }
   return (step(), result.promise);
 }
@@ -292,10 +317,10 @@ class WritableStream {
     const { abort, close, start, type, write } = strategy ? given : {};
     if (!strategy || type !== undefined || !areCallbacks(abort, close, start, write))
       return constructInEngine(WritableStream, new.target, [given, rules]);
-    const onWrite = algorithm(write, given);
+    const onWrite = algorithm(write, given, samePromise);
     this.#sink = new Sink(
       chunk => onWrite(chunk, controller),
-      algorithm(close, given),
+      algorithm(close, given, samePromise),
       algorithm(abort, given),
       strategy,
     );
@@ -407,8 +432,10 @@ class Transformer {
   stream;
   constructor(given, { cancel, flush, start, transform }, inward = { limit: 1 }, outward = { limit: 0 }) {
     const [started, controller] = [new Deferred(), new TransformStreamDefaultController(this)];
-    const onChunk = algorithm(transform ?? (chunk => this.enqueue(chunk)), given);
-    const [onFlush, onCancel] = [algorithm(flush, given), algorithm(cancel, given)];
+    // Without a transformer of the program, these stand for native steps.
+    const convert = given ? promiseOf : samePromise;
+    const onChunk = algorithm(transform ?? (chunk => this.enqueue(chunk)), given, convert);
+    const [onFlush, onCancel] = [algorithm(flush, given, convert), algorithm(cancel, given)];
     const failBoth = error => {
       throw (this.fail(error), error);
     };

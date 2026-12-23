@@ -3,6 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { flatten } from "../src/bundle";
+import { storesThroughAlias } from "../src/modules/enums";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -13,7 +15,7 @@ const LINKED = ["--without=bundler", "--check"];
 const SEALED = ["--without=inference,linker", "--sealed"];
 
 /** The first file is the entry. Those below "p/" are of a package. */
-function agrees(name: string, files: Record<string, string>, modes = [INFERRED, LINKED, SEALED]) {
+function agrees(name: string, files: Record<string, string>, modes = [INFERRED, LINKED, SEALED], stdout?: string) {
   const placed = Object.entries(files).map(([path, text]) => [path.replace(/^p\//, "node_modules/p/"), text]);
   describe.concurrent.skipIf(!hasTier)(name, () => {
     test.each(modes.map(flags => flags.join(" ")))("%s", async flags => {
@@ -25,7 +27,7 @@ function agrees(name: string, files: Record<string, string>, modes = [INFERRED, 
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
         return { stdout, stderr, exitCode };
       }
-      const expected = await run(bunExe(), entry);
+      const expected = stdout ? { stdout, stderr: "", exitCode: 0 } : await run(bunExe(), entry);
       expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
       const built = await run(
         bunExe(),
@@ -92,6 +94,76 @@ agrees("an import() waits for a module that awaits something else", {
   "p/tools.mjs": `export const load = () => import("./b.mjs");`,
   "p/b.mjs": `import { x } from "./a.mjs"; console.log("b", x);`,
 });
+for (const [how, imports, call, helper] of [
+  ["a list", "{ list }", "list[0]()", `export const list = [], count = list.push(() => import("./b.mjs"));`],
+  ["a name that is not ASCII", "{ é }", "é()", `export const é = () => import("./b.mjs");`],
+  ["a namespace", "* as all", "Object.values(all)[0]()", `export * from "./more.mjs";`],
+])
+  agrees(`a module awaits the import() of its importer through ${how}`, {
+    "main.mjs": `await import("p/a.mjs");`,
+    "p/a.mjs": `import ${imports} from "./helper.mjs"; await ${call}; console.log("a");`,
+    "p/helper.mjs": helper,
+    "p/more.mjs": `export const load = () => import("./b.mjs");`,
+    "p/b.mjs": `import "./a.mjs"; console.log("b");`,
+  });
+agrees(
+  "a module awaits the import() of one that imports its importer",
+  {
+    "main.mjs": `await import("p/root.mjs");`,
+    "p/root.mjs": `import "./a.mjs"; console.log("root");`,
+    "p/a.mjs": `await import("./b.mjs"); console.log("a");`,
+    "p/b.mjs": `import "./root.mjs"; console.log("b");`,
+  },
+  [INFERRED, SEALED],
+);
+agrees(
+  "an import() waits for a module that has only started it",
+  {
+    "main.mjs": `await import("p/a.mjs");`,
+    "p/a.mjs": `import { started } from "./helper.mjs"; await started.promise; await 0; export var x = [1];`,
+    "p/helper.mjs": `export const started = Promise.withResolvers(); setImmediate(() => import("./b.mjs"));`,
+    "p/b.mjs": `import "./c.mjs"; import { x } from "./a.mjs"; console.log(x);`,
+    "p/c.mjs": `import { started } from "./helper.mjs"; started.resolve();`,
+  },
+  [INFERRED, SEALED],
+);
+// On a busy machine, Bun's own order varies.
+agrees(
+  "of two import()s, the one with fewer levels of files runs first",
+  {
+    "main.mjs": `await Promise.all([import("p/deep.mjs"), import("p/waits.mjs")]);
+    await Promise.all([import("p/flat.mjs"), import("p/too.mjs")]);`,
+    "p/deep.mjs": `import "./below.mjs"; console.log("deep");`,
+    "p/below.mjs": `export {}; console.log("below");`,
+    "p/waits.mjs": `console.log("waits"); await 0;`,
+    "p/flat.mjs": `export {}; console.log("flat");`,
+    "p/too.mjs": `console.log("too"); await 0;`,
+  },
+  undefined,
+  "waits\nbelow\ndeep\nflat\ntoo\n",
+);
+const WAITS = {
+  "p/waits.mjs": `import { d } from "./data.mjs"; export const w = await d;`,
+  "p/data.mjs": `export const d = [1];`,
+};
+agrees("a module that awaits has a name that is not ASCII", {
+  "main.mjs": `await import("p/a.mjs");`,
+  "p/a.mjs": `import { e } from "./é.mjs"; import { w } from "./waits.mjs"; console.log(e, w);`,
+  "p/é.mjs": `import { w } from "./waits.mjs"; export const e = [await w];`,
+  ...WAITS,
+});
+agrees("a module that awaits is a bundle itself", {
+  "main.mjs": `await import("p/a.mjs");`,
+  "p/a.mjs": `import { w } from "./waits.mjs";
+    var __promiseAll = list => Promise.all(list), init_b = [async () => console.log(await w)][0];
+    await __promiseAll([init_b(), init_b()]);`,
+  ...WAITS,
+});
+agrees("a module that awaits has the text of a bundle", {
+  "main.mjs": `await import("p/a.mjs");`,
+  "p/a.mjs": 'import { w } from "./waits.mjs"; console.log(w, `\n// node_modules/p/data.mjs\nvar d;\n`);',
+  ...WAITS,
+});
 agrees(
   "a script requires a module that imports it",
   {
@@ -141,6 +213,34 @@ agrees("the variables of a script have dead zones", {
   "main.mjs": `import "p";`,
   "p/index.js": `${ATTEMPT} function f() { return x; } console.log(attempt(f)); const x = [1]; console.log(attempt(f)); module.exports = f;`,
 });
+agrees("the variables of TypeScript have dead zones", {
+  "main.mjs": `await import("p/a.ts");`,
+  "p/a.ts": `${ATTEMPT} function f() { return g(g(1)); } console.log(attempt(f)); const g = [(x: number) => [x]][0]; console.log(attempt(f)); export {};`,
+});
+test("the loops of a package's functions check no dead zone", async () => {
+  using directory = tempDir("bun-static-packages", {
+    "main.mjs": `import "p/a.mjs";`,
+    "node_modules/p/a.mjs": `function f(n) { while (n--) a.push(n); return n > 0 && b; } f(0); const a = [], b = [];`,
+  });
+  const { source } = await flatten(join(`${directory}`, "main.mjs"), true, { script: "/program" }, {});
+  expect(source.match(/__isReady\(".*?"/g)).toEqual(['__isReady("b"']);
+});
+agrees("a pattern reads its own variables", {
+  "main.mjs": `import "p/a.mjs";`,
+  "p/a.mjs": `function f(reads) { return reads && a; } f(false); export const { a, b = f(true) } = { a: [1] }; console.log(b);`,
+});
+agrees("a script has new.target ahead of a declaration", {
+  "main.mjs": `import "p";`,
+  "p/index.js": `function f(reads) { return reads && a; } console.log(f(new.target)); const a = [1]; exports.f = f;`,
+});
+agrees("a cycle is entered through a file that the build passes over", {
+  "main.mjs": `await import("p/user.mjs");`,
+  "p/package.json": `{ "sideEffects": false }`,
+  "p/user.mjs": `import { a } from "./all.mjs"; console.log(a.length);`,
+  "p/all.mjs": `export { b } from "./b.mjs"; export { a } from "./a.mjs";`,
+  "p/a.mjs": `import { b } from "./b.mjs"; export const a = [() => b];`,
+  "p/b.mjs": `import { a } from "./a.mjs"; export const b = [a];`,
+});
 
 // Namespaces and enums
 
@@ -153,6 +253,18 @@ agrees("a namespace cannot be changed, and prints its values", {
   "p/b.mjs": `export let x = 1;`,
   "p/c.cjs": `module.exports = { x: 1 };`,
 });
+agrees("a namespace equals an object with its values", {
+  "main.mjs": `import * as a from "p/a.mjs"; console.log(Bun.deepEquals(a, { x: 1 }));`,
+  "p/a.mjs": `export let x = 1;`,
+});
+agrees(
+  "Object.assign marks a namespace",
+  {
+    "main.mjs": `import * as a from "p/a.mjs"; console.log(Object.assign(a, { __esModule: true }).__esModule);`,
+    "p/a.mjs": `export let x = 1;`,
+  },
+  [INFERRED, SEALED],
+);
 agrees("the exports of a script can still be added to", {
   "main.mjs": `import a from "p/a.js"; import React from "react";
     for (const o of [a, React, require("react"), require("p/b.json")]) console.log((o.added = 1), o.added);`,
@@ -173,6 +285,13 @@ for (const store of [
     },
     [INFERRED],
   );
+test("a function that only reads an enum does not store to it", () => {
+  const source = "\nvar names = (o) => Object.keys(o);\nfunction put(o, k) {\n  o[k] = 1;\n}\n";
+  expect(["names", "put"].map(f => storesThroughAlias(`${source}${f}(Kind);`, new Set(["Kind.A"])))).toEqual([
+    false,
+    true,
+  ]);
+});
 
 // Sparse arrays
 
@@ -253,6 +372,29 @@ agrees(
     Object.prototype.toJSON = () => 7;
     Object.defineProperty(Object.prototype, "should", { get() { return this.x; } });
     for (const o of objects) console.log(JSON.stringify(o), o.should, "should" in o);`,
+  },
+  [OPEN, PARTS],
+);
+agrees(
+  "what is added to Object.prototype is no option of native code",
+  {
+    "main.mjs": `import vm from "node:vm"; import fs from "node:fs"; import path from "node:path";
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => new Response(request.method) });
+    for (const options of [vm.runInThisContext("var a = {}; a"), {}])
+      for (const [key, value, call] of [
+        ["encoding", "hex", () => typeof fs.readFileSync("main.mjs", options)],
+        ["method", "PUT", async () => (await fetch(server.url, options)).text()],
+        ["fatal", true, () => new TextDecoder("utf-8", options).fatal],
+        ["stream", true, () => new TextDecoder().decode(new Uint8Array([226]), options).length],
+        ["countAnsiEscapeCodes", true, () => Bun.stringWidth("\x1b[1ma", options)],
+        ["dir", "/x", () => path.format(options)],
+      ])
+        for (const d of [{ value, writable: true }, { get: () => value, set(value) { Object.defineProperty(this, key, { value, writable: true }); } }]) {
+          Object.defineProperty(Object.prototype, key, { ...d, configurable: true });
+          const result = await call();
+          delete Object.prototype[key];
+          console.log(key, result);
+        }`,
   },
   [OPEN, PARTS],
 );

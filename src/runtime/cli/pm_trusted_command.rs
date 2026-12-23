@@ -644,6 +644,7 @@ impl TrustCommand {
             &package_json_source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,
+                trailing_text: bun_parsers::json::text_after_package_json(&package_json_source),
                 ..Default::default()
             },
         ) {
@@ -652,6 +653,10 @@ impl TrustCommand {
         }
 
         let new_package_json_contents = package_json_writer.ctx.written_without_trailing_zero();
+        package_json_write_back::warn_about_text_after_root(
+            root_package_json_path.as_bytes(),
+            new_package_json_contents,
+        );
 
         root_file
             .pwrite_all(new_package_json_contents, 0)

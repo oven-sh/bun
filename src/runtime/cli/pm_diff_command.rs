@@ -2993,6 +2993,7 @@ fn print_json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> (Vec<u8>, bool
             },
             mangled_props: None,
             minify_whitespace,
+            ..Default::default()
         },
     );
     (printer.ctx.get_written().to_vec(), result.is_ok())

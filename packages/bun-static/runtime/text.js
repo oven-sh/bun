@@ -406,18 +406,8 @@ implement(String.prototype, {
   },
 });
 __native(escape, given => {
-  let out = "";
-  for (let i = 0, s = `${given}`; i < s.length; i++) {
-    const c = $c_str_code(s, i);
-    const digits = () =>
-      c
-        .toString(16)
-        .toUpperCase()
-        .padStart(c < 256 ? 2 : 4, "0");
-    out +=
-      digitValue(c) < 36 || "@*_+-./".includes($c_str_unit(c)) ? $c_str_unit(c) : `${c < 256 ? "%" : "%u"}${digits()}`;
-  }
-  return out;
+  const [text, start] = [`${given}`, $c_text_begin()];
+  return $c_text_end(start, $c_text_escape(start, text, 0)) ?? throwTooLong();
 });
 implement(Number.prototype, {
   toLocaleString(locale, options) {

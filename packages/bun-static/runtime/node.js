@@ -629,15 +629,7 @@ Object.assign(
   },
 );
 
-__native(unescape, text =>
-  `${text}`.split("%").reduce((out, part) => {
-    const [from, to] = part[0] === "u" ? [1, 5] : [0, 2];
-    let code = 0;
-    for (let i = from; i < to; i++)
-      code = digitValue(part.charCodeAt(i)) < 16 ? code * 16 + digitValue(part.charCodeAt(i)) : NaN;
-    return code === code ? out + String.fromCharCode(code) + part.slice(to) : `${out}%${part}`;
-  }),
-);
+__native(unescape, text => $c_str_unescape(`${text}`) ?? throwTooLong());
 
 // node:net. No pattern, since that would change `RegExp.lastMatch`.
 

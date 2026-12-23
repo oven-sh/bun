@@ -135,31 +135,8 @@ provide("URL", {
 
 function decodeForm(text) {
   "use shared";
-  if (!text.includes("%")) {
-    if (!text.includes("+")) return $c_str_excerpt(text, 0, text.length);
-    if (text.length < HUGE) return text.split("+").join(" ");
-  }
-  const binary = $c_str_utf8(text);
-  const bytes = new Uint8Array(binary.length);
-  let count = 0;
-  for (let i = 0; i < binary.length; i++) {
-    const c = $c_str_code(binary, i);
-    const [high, low] = [digitValue(binary.charCodeAt(i + 1)), digitValue(binary.charCodeAt(i + 2))];
-    bytes[count++] = c === 37 && high < 16 && low < 16 ? ((i += 2), 16 * high + low) : c === 43 ? 32 : c;
-  }
-  return fromUTF8(bytes, count);
-}
-function encodeForm(text) {
-  "use shared";
-  const binary = $c_str_utf8(text);
-  let [out, from] = ["", 0];
-  for (let i = 0; i < binary.length; i++) {
-    const c = $c_str_code(binary, i);
-    if (digitValue(c) < 36 || c === 42 || c === 45 || c === 46 || c === 95) continue;
-    out += binary.slice(from, i) + (c === 32 ? "+" : `%${"0123456789ABCDEF"[c >> 4]}${"0123456789ABCDEF"[c & 15]}`);
-    from = i + 1;
-  }
-  return out + binary.slice(from);
+  if (!text.includes("%") && !text.includes("+")) return $c_str_excerpt(text, 0, text.length);
+  return $c_str_decode_form(text) ?? throwTooLong();
 }
 /** Each name is followed by its text. */
 function newPairs() {
@@ -242,7 +219,7 @@ function parseQuery(pairs, text) {
   for (let from = +text.startsWith("?") | 0; from < text.length;) {
     const end = text.indexOf("&", from);
     const part = text.slice(from, end < 0 ? text.length : end);
-    from = (from + part.length + 1) | 0;
+    from = end < 0 ? text.length : end + 1;
     if (part && !(++count & 16383)) needRoomForPairs(count);
     const at = part.includes("=") ? part.indexOf("=") : part.length;
     if (part) pushPair(pairs, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
@@ -260,10 +237,11 @@ function replaceQuery(query, text) {
 function textOfQuery(query) {
   "use shared";
   syncURL(query, false);
-  let out = "";
-  for (let i = 0, pairs = pairsOf(query); i < pairs.length; i += 2)
-    out += `${out && "&"}${encodeForm($at(pairs, i))}=${encodeForm($at(pairs, i + 1))}`;
-  return out;
+  const [pairs, start] = [pairsOf(query), $c_text_begin()];
+  let at = start;
+  for (let i = 0; i < pairs.length; i++)
+    at = $c_text_escape(i ? $c_text_unit(at, i & 1 ? 61 : 38) : at, textOnly($at(pairs, i)), 1);
+  return $c_text_end(start, at) ?? throwTooLong();
 }
 function pairTest(key, value) {
   const [name, text] = [wellFormed(key), optionalText(value)];

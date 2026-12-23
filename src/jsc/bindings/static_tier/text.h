@@ -1227,6 +1227,63 @@ template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
 }
 OUTLINE P escape_long_uri(P s, B keeps_reserved) { return escape_uri<false>(s, keeps_reserved); }
 static P str_escape_uri(P s, B keeps_reserved) { return LIKELY(LEN(s) <= MAX_SHORT_URI) ? escape_uri<true>(s, keeps_reserved) : escape_long_uri(s, keeps_reserved); }
+// As the global "escape" does, or for a form, whose text is well-formed.
+static i64 text_escape(u64 at, P s, B is_form) {
+  static constexpr auto kept = [] {
+    std::array<u8, 128> all {};
+    for (u8 c = 0; c < 128; c++) all[c] = isASCIIAlphanumeric((char)c) || std::string_view("*-._").contains(c) ? 2 : std::string_view("@+/").contains(c);
+    return all;
+  }();
+  flatten(s);
+  for (u64 n = 0, length = LEN(s); n < length;) {
+    char few[512], *out = few;
+    auto digits = [&](u8 byte) { *out++ = upperNibbleToASCIIHexDigit(byte), *out++ = lowerNibbleToASCIIHexDigit(byte); };
+    B wide = IS_WIDE(s);
+    for (P data = DATA(s); n < length && out + 12 <= std::end(few); n++) {
+      u32 c = wide ? ((u16*)data)[n] : (u8)data[n];
+      if (c < 128 && kept[c] > is_form) *out++ = c;
+      else if (c == ' ' && is_form) *out++ = '+';
+      else if (*out++ = '%'; c < (is_form ? 128 : 256)) digits(c);
+      else if (!is_form) *out++ = 'u', digits(c >> 8), digits(c);
+      else {
+        if (c >> 10 == 0x36 && n + 1 < length) c = (c - 0xd7c0) << 10 | (((u16*)data)[++n] & 1023);
+        int more = 1 + (c > 0x7ff) + (c > 0xffff);
+        for (digits(0xff80 >> more | c >> 6 * more); more--;) *out++ = '%', digits(0x80 | (c >> 6 * more & 63));
+      }
+    }
+    if (at + (out - few) >= TOO_LONG) return TOO_LONG;
+    text_reserve(at, out - few, false);
+    text_wide ? (void)std::copy(few, out, (u16*)text + at) : copy_bytes(text + at, few, out - few);
+    text_top = at += out - few;
+  }
+  return at;
+}
+// These two give null if there is no room.
+static P str_unescape(P s) {
+  i64 sign = str_find(s, str_unit('%'), 0), from = 0, length = LEN(s);
+  if (sign < 0) return str_excerpt(s, 0, length);
+  i64 start = text_begin(), at = start;
+  if (flatten(s); start + length >= TOO_LONG) return 0;
+  for (; sign >= 0; sign = str_find(s, str_unit('%'), i64_max(from, sign + 1))) {
+    i64 is_long = sign + 1 < length && str_code(s, sign + 1) == 'u', n = sign + 1 + is_long, end = n + (2 << is_long), c = 0;
+    for (char16_t digit; n < end && n < length && isASCIIHexDigit(digit = str_code(s, n)); n++) c = 16 * c + toASCIIHexValue(digit);
+    if (n < end) continue;
+    at = text_copy_range(at, s, std::exchange(from, end), sign);
+    text_reserve(at, 1, c > 255), text_put(at++, c), text_top = at;
+  }
+  return text_end(start, text_copy_range(at, s, from, length));
+}
+static P str_decode_form(P s) {
+  u64 size = (flatten(s), encoded_size(s));
+  if (size > HUGE_TEXT && !has_room(size + 64)) return 0;
+  char few[1024], *start = size + 64 <= sizeof few ? few : alloc(size + 64), *out = start;
+  for (P at = start, end = encode_to(start, s); at < end; at++)
+    if (*at == '%' && at + 2 < end && isASCIIHexDigit(at[1]) && isASCIIHexDigit(at[2])) *out++ = toASCIIHexValue(at[1], at[2]), at += 2;
+    else *out++ = *at == '+' ? ' ' : *at;
+  P decoded = (size = out - start) <= HUGE_TEXT || str_fits(size, !is_ascii(start, size)) ? str_decode((u8*)start, size) : 0;
+  if (start != few) dealloc(start);
+  return decoded;
+}
 
 // Numbers
 

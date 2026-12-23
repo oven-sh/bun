@@ -15,7 +15,7 @@ mod call {
 const MESSAGE: u8 = b'7';
 
 /// Why Prettier didn't return formatted text.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Unformatted {
     /// The project has no `prettier`.
     NotInstalled,

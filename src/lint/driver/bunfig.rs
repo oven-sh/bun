@@ -16,6 +16,7 @@ use bun_ast::expr::Data;
 use bun_ast::{Expr, Loc};
 use bun_clap::Values;
 use bun_core::strings;
+use bun_format::sort_imports::InvalidSettings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
 use bun_lint::linter::config::glob_error;
@@ -400,12 +401,12 @@ impl ValueType {
 #[derive(Copy, Clone)]
 enum As {
     /// As one JSON value. The function validates it.
-    Json(fn(&[u8]) -> Result<(), Vec<u8>>),
+    Json(fn(&[u8]) -> Result<(), InvalidSettings>),
     /// As one entry per option.
     Parts,
 }
 
-fn check_sort_imports(json: &[u8]) -> Result<(), Vec<u8>> {
+fn check_sort_imports(json: &[u8]) -> Result<(), InvalidSettings> {
     let mut sort = bun_format::sort_imports::Settings::default();
     sort.set(b"sortImports", json);
     sort.compile().map(|_| ())
@@ -543,7 +544,7 @@ impl Feature {
             As::Json(check) => {
                 write_json(&mut whole, &json_of(value)?);
                 let at = value.loc;
-                check(&whole).map_err(|message| BunfigError { at, message })?;
+                check(&whole).or_else(|error| reject(at, &[&error.message()]))?;
             }
             As::Parts => whole.extend_from_slice(b"true"),
         }

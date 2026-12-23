@@ -8,7 +8,7 @@ use super::{How, SortImports};
 use bun_core::strings;
 use bun_lint::glob::{Minimatch, MinimatchOptions};
 use bun_lint::options::Json;
-use bun_lint::regex::Regex;
+use bun_lint::regex::{Regex, SyntaxError};
 use std::sync::Arc;
 
 /// The import-related options, by name. Values are raw JSON, except that a string has no quotes.
@@ -50,8 +50,34 @@ const SORT_IMPORTS: &[u8] = b"/prettier-plugin-sort-imports";
 const ORGANIZE_IMPORTS: &[u8] = b"prettier-plugin-organize-imports";
 const BUN_OPTION: &[u8] = b"bun.sortImports";
 
-fn invalid(name: &[u8], value: &[u8]) -> Vec<u8> {
-    [b"Invalid ", name, b" value: ", value, b"."].concat()
+/// Why [`Settings::compile`] failed.
+#[derive(Debug, Clone)]
+pub enum InvalidSettings {
+    Value {
+        name: &'static [u8],
+        value: Box<[u8]>,
+    },
+    Regex(Box<SyntaxError>),
+    SortImports(super::oxfmt::Invalid),
+}
+
+impl InvalidSettings {
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            Self::Value { name, value } => [b"Invalid ", *name, b" value: ", value, b"."].concat(),
+            Self::Regex(error) => {
+                format!("Invalid regular expression in importOrder: {error}").into_bytes()
+            }
+            Self::SortImports(what) => {
+                format!("Invalid `sortImports` configuration: {what}").into_bytes()
+            }
+        }
+    }
+}
+
+fn invalid(name: &'static [u8], value: &[u8]) -> InvalidSettings {
+    let value = value.into();
+    InvalidSettings::Value { name, value }
 }
 
 impl Settings {
@@ -117,7 +143,7 @@ impl Settings {
             .map(|entry| &*entry.1)
     }
 
-    fn boolean(&self, name: &[u8], default: bool) -> Result<bool, Vec<u8>> {
+    fn boolean(&self, name: &'static [u8], default: bool) -> Result<bool, InvalidSettings> {
         match self.get(name) {
             None => Ok(default),
             Some(b"true") => Ok(true),
@@ -127,7 +153,7 @@ impl Settings {
     }
 
     /// An array of strings. A single string counts as an array of one.
-    fn strings(&self, name: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Vec<u8>> {
+    fn strings(&self, name: &'static [u8]) -> Result<Option<Vec<Vec<u8>>>, InvalidSettings> {
         let Some(value) = self.get(name) else {
             return Ok(None);
         };
@@ -166,7 +192,7 @@ impl Settings {
             .any(|group| group.trim_ascii().is_empty() || strings::contains(group, b"<TYPES>"))
     }
 
-    fn trivago(&self, order: Option<Vec<Vec<u8>>>) -> Result<trivago::Options, Vec<u8>> {
+    fn trivago(&self, order: Option<Vec<Vec<u8>>>) -> Result<trivago::Options, InvalidSettings> {
         let mut order = order.unwrap_or_default();
         if !order
             .iter()
@@ -174,7 +200,7 @@ impl Settings {
         {
             order.insert(0, trivago::THIRD_PARTY_MODULES.to_vec());
         }
-        let groups: Result<Vec<Group>, Vec<u8>> = (order.iter().enumerate())
+        let groups: Result<Vec<Group>, InvalidSettings> = (order.iter().enumerate())
             .map(|(index, text)| {
                 Ok(Group {
                     regex: regex(text.strip_prefix(trivago::TYPES).unwrap_or(text))?,
@@ -219,7 +245,10 @@ impl Settings {
     }
 
     /// `examineAndNormalizePluginOptions`. Returns `None` if `importOrder` is empty, which turns the plugin off.
-    fn ianvs(&self, order: Option<Vec<Vec<u8>>>) -> Result<Option<ianvs::Options>, Vec<u8>> {
+    fn ianvs(
+        &self,
+        order: Option<Vec<Vec<u8>>>,
+    ) -> Result<Option<ianvs::Options>, InvalidSettings> {
         let is_separator = |group: &[u8]| group.trim_ascii().is_empty();
         let mut order = order.unwrap_or_else(|| {
             vec![
@@ -237,7 +266,7 @@ impl Settings {
                 order.insert(at, word.to_vec());
             }
         }
-        let groups: Result<Vec<ianvs::Group>, Vec<u8>> = (order.iter().enumerate())
+        let groups: Result<Vec<ianvs::Group>, InvalidSettings> = (order.iter().enumerate())
             .map(|(index, text)| {
                 Ok(ianvs::Group {
                     matcher: match &text[..] {
@@ -269,7 +298,7 @@ impl Settings {
             .get(b"importOrderTypeScriptVersion")
             .and_then(semver)
             .unwrap_or(((1, 0, 0), false));
-        let safe_side_effects: Result<Vec<Regex>, Vec<u8>> = self
+        let safe_side_effects: Result<Vec<Regex>, InvalidSettings> = self
             .strings(b"importOrderSafeSideEffects")?
             .unwrap_or_default()
             .iter()
@@ -284,9 +313,8 @@ impl Settings {
         }))
     }
 
-    /// Returns `None` if imports are left as they are, and `Err` with a message for the user if the settings are
-    /// invalid.
-    pub fn compile(&self) -> Result<Option<Arc<SortImports>>, Vec<u8>> {
+    /// Returns `None` if imports are left as they are.
+    pub fn compile(&self) -> Result<Option<Arc<SortImports>>, InvalidSettings> {
         // The last one set wins.
         let is_sort_imports_option = |it: &&(Box<[u8]>, Box<[u8]>)| {
             matches!(
@@ -296,7 +324,9 @@ impl Settings {
         };
         if let Some((name, value)) = self.entries.iter().rfind(is_sort_imports_option) {
             let is_native = **name == *BUN_OPTION;
-            return Ok(super::oxfmt::compile(value, is_native)?.map(|options| {
+            let options = super::oxfmt::compile(value, is_native);
+            let options = options.map_err(InvalidSettings::SortImports)?;
+            return Ok(options.map(|options| {
                 Arc::new(SortImports {
                     how: match is_native {
                         true => How::Native(options),
@@ -382,7 +412,6 @@ fn first_name(entity: &[u8]) -> &[u8] {
 }
 
 /// `new RegExp(pattern)`
-fn regex(pattern: &[u8]) -> Result<Regex, Vec<u8>> {
-    Regex::from_bytes(pattern, b"")
-        .map_err(|error| format!("Invalid regular expression in importOrder: {error}").into_bytes())
+fn regex(pattern: &[u8]) -> Result<Regex, InvalidSettings> {
+    Regex::from_bytes(pattern, b"").map_err(|error| InvalidSettings::Regex(Box::new(error)))
 }

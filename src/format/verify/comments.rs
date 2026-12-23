@@ -1,6 +1,6 @@
 //! Compares the comments of the two programs.
 
-use super::Difference;
+use super::{Difference, What};
 use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::tokens::Token;
@@ -49,10 +49,10 @@ fn compare_in_any_order(before: Comments<'_>, after: Comments<'_>) -> Result<(),
     };
     let shorter = xs.len().min(ys.len());
     match different {
-        Some((x, y)) => Err(Difference::new("a comment", (before.0, x), (after.0, y))),
+        Some((x, y)) => Err(Difference::new(What::Comment, (before.0, x), (after.0, y))),
         None if xs.len() == ys.len() => Ok(()),
         None => Err(Difference::new(
-            "the number of comments",
+            What::NumberOfComments,
             (before.0, offset_at(&xs, shorter, before.0)),
             (after.0, offset_at(&ys, shorter, after.0)),
         )),
@@ -106,7 +106,7 @@ fn find_html_comments<'f>(file: &'f File<'f>, after: &[u8]) -> Result<(), Differ
     };
     match file.comments().find(is_missing) {
         Some(comment) => Err(Difference::new(
-            "a comment",
+            What::Comment,
             (text, comment.start()),
             (after, after.len() as u32),
         )),
@@ -168,7 +168,7 @@ fn compare_without_jsdoc(before: Comments<'_>, after: Comments<'_>) -> Result<()
     if x.1.len() < y.1.len() || x.1.len() - y.1.len() > droppable_count {
         let end = |text: &[u8]| text.len() as u32;
         return Err(Difference::new(
-            "the number of JSDoc comments",
+            What::NumberOfJsDocComments,
             (before.0, end(before.0)),
             (after.0, end(after.0)),
         ));
@@ -177,7 +177,7 @@ fn compare_without_jsdoc(before: Comments<'_>, after: Comments<'_>) -> Result<()
         let (word, word2) = (word_after(before.0, p), word_after(after.0, q));
         if word != word2 && !word.is_empty() && !word2.is_empty() {
             return Err(Difference::new(
-                "what follows a JSDoc comment",
+                What::WordAfterJsDocComment,
                 (before.0, p.pos),
                 (after.0, q.pos),
             ));
@@ -195,11 +195,7 @@ pub(super) fn compare<'f>(
     formats_jsdoc: bool,
 ) -> Result<(), Difference> {
     if hashbang(before.0) != hashbang(after.0) {
-        return Err(Difference::new(
-            "the `#!` line",
-            (before.0, 0),
-            (after.0, 0),
-        ));
+        return Err(Difference::new(What::Hashbang, (before.0, 0), (after.0, 0)));
     }
     find_html_comments(file, after.0)?;
     if formats_jsdoc {

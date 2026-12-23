@@ -701,6 +701,7 @@ dependencies = [
  "bun_semver",
  "bun_threading",
  "smallvec",
+ "thiserror",
 ]
 
 [[package]]

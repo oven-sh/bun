@@ -167,6 +167,12 @@ fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Vec<u8> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Fatal(pub(crate) Vec<u8>);
 
+impl Fatal {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+}
+
 pub(crate) struct Pool {
     caches: bun_sema_driver::ThreadCaches,
     threads: usize,

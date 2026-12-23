@@ -4,7 +4,8 @@ import { fstatSync, readSync, writeSync } from "node:fs";
 import { RUNTIME } from "./runtime";
 
 /** The last is only for those tools, which keep what a segment covers, and its alignment. pages.h knows it too. */
-const [LOAD, NOTE, TABLE, OF_IMAGE] = [1, 4, 6, 0x6fb00003];
+const [LOAD, DYNAMIC, NOTE, TABLE, OF_IMAGE] = [1, 2, 4, 6, 0x6fb00003];
+const VERSIONS = 0x6ffffffc;
 const [READABLE, EXECUTABLE, ENTRY_SIZE] = [4, 1, 56];
 /** The words of an entry behind its type and flags. */
 const [OFFSET, ADDRESS, SIZE_IN_FILE, SIZE, ALIGNMENT] = [8, 16, 32, 40, 48];
@@ -58,6 +59,33 @@ export function addSegments(fd: number, mark: number, starts: number[], alignmen
   elf.writeUInt16LE(entries.length, 56);
   writeSync(fd, elf, 0, table + Buffer.concat(entries).copy(elf, table), 0);
   return isLoaded ? loaded : [];
+}
+
+/**
+ * patchelf 0.18 moves the definitions of versions, but leaves their old address in the dynamic section.
+ * So that gets the address of a copy, in "size" bytes of data at the offset "room".
+ */
+export function keepVersions(fd: number, room: number, size: number) {
+  const read = (from: number, count: number, bytes = Buffer.alloc(count)) => (readSync(fd, bytes, 0, count, from), bytes);
+  const entries = entriesOf(read(0, RUNTIME.SEGMENT));
+  const [loads, dynamic] = [entries.filter(e => typeOf(e) === LOAD), entries.find(e => typeOf(e) === DYNAMIC)];
+  if (!dynamic) return;
+  function convert(value: number, from: number, to: number) {
+    const home = loads.find(e => get(e, from) <= value && value < get(e, from) + get(e, SIZE_IN_FILE))!;
+    return value - get(home, from) + get(home, to);
+  }
+  const tags = read(get(dynamic, OFFSET), get(dynamic, SIZE_IN_FILE));
+  for (let at = 0; at < tags.length; at += 16) {
+    if (get(tags, at) !== VERSIONS) continue;
+    const versions = read(convert(get(tags, at + 8), ADDRESS, OFFSET), size);
+    // Each has 20 bytes, with the count of its names, the distance to them and that to the next one.
+    let last = 0;
+    while (last + 20 <= size && versions.readUInt32LE(last + 16)) last += versions.readUInt32LE(last + 16);
+    if (last + 20 > size || last + versions.readUInt32LE(last + 12) + 8 * versions.readUInt16LE(last + 6) > size) return;
+    set(tags, at + 8, convert(room, OFFSET, ADDRESS));
+    writeSync(fd, versions, 0, size, room);
+    writeSync(fd, tags, 0, tags.length, get(dynamic, OFFSET));
+  }
 }
 
 /** For when more is appended. */

@@ -86,6 +86,8 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
     ["was stripped", STRIP],
     ["has lost its sections", STRIP, "--strip-sections"],
     ["was patched", Bun.which("patchelf") && "sh", "-c", PATCH],
+    ["has got a path for libraries", Bun.which("patchelf"), "--set-rpath", "/none"],
+    ["has got a long one", Bun.which("patchelf"), "--set-rpath", "/none".repeat(1000)],
   ])
     test.skipIf(!cmd[0])(`starts from a file that ${what}`, async () => {
       using cwd = await build("console.log(process.argv[2], typeof new HTMLRewriter());");

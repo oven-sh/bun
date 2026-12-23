@@ -680,7 +680,9 @@ static void assemble(bool links)
     u64 offset, hasPayload, hasSystem, plansReads, rehearsal;
     // How far behind this the system has loaded the image, if it has. See src/segments.ts.
     u64 distance, size;
-} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0 };
+    // Only ld.so reads this. See "keepVersions" there.
+    char versions[64];
+} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0, {} };
 static P loadedImage() { return embedded.distance ? (P)&embedded + embedded.distance : nullptr; }
 // A tool may have moved it.
 static u64 offsetOfImage() { return (embedded.distance ? offset_in_file(loadedImage()) : 0) ?: embedded.offset; }

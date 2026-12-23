@@ -2817,8 +2817,14 @@ function callThen(promise, then, thenable) {
   else execute(promise, (resolve, reject) => $call(then, thenable, resolve, reject));
 }
 const isPlainPromise = value => value instanceof Promise;
-/** The engine awaits a thenable without a promise in between, which saves a job if the thenable gives a promise. */
-function resolveAwaited(promise, value) {
+const enterNothing = () => {};
+/**
+ * The engine awaits a thenable without a promise in between, which saves a job if the thenable gives a promise.
+ * Any other that it gives is asked in the context of the `await`, which `enter` enters.
+ */
+function resolveAwaited(promise, value, enter) {
+  if (__open && $is(value, "host") && $c_host_is_promise(idOf(value) | 0))
+    return void $push(jobs, () => void followInEngine(promise, value, x => x, false));
   let then;
   try {
     if ($is(value, "object")) then = value.then;
@@ -2828,24 +2834,18 @@ function resolveAwaited(promise, value) {
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
   else if (value instanceof Promise && isPlainPromise(value, method)) $push(jobs, () => passWaiter(promise, value));
-  else
-    $push(
-      jobs,
-      inCurrentContext(() => callAwaitedThen(promise, method, value)),
-    );
+  else {
+    const first = __open ? (enter ?? inCurrentContext(enterNothing)) : undefined;
+    $push(jobs, () => (__open && first !== enterNothing && first(), callAwaitedThen(promise, method, value, first)));
+  }
 }
-function callAwaitedThen(promise, then, thenable) {
+function callAwaitedThen(promise, then, thenable, enter) {
   const target = engineLeads ? foreignTargetOf(then) : undefined;
   if ($is(target, "host")) return callForeignThen(promise, then, thenable, target);
   let done = false;
   const reject = (0, reason => void (done || ((done = true), rejectPromise(promise, reason))));
   try {
-    $call(
-      then,
-      thenable,
-      value => void (done || ((done = true), resolveAwaited(promise, __open ? ownPromise(value) : value))),
-      reject,
-    );
+    $call(then, thenable, value => void (done || ((done = true), resolveAwaited(promise, value, enter))), reject);
   } catch (error) {
     reject(error);
   }
@@ -2908,14 +2908,15 @@ function afterEither(promise, f) {
   });
   return next;
 }
-function afterFinally(promise, next, result) {
+function afterFinally(promise, next, given) {
+  const result = __open ? ownPromise(given) : given;
   const then = $is(result, "object") ? result.then : undefined;
   if (typeof then !== "function") return follow(next, promise);
   const isPlain =
     then === Promise.prototype.then &&
     (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
   const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
-  if (!isPlain) callAwaitedThen(awaited, then, result);
+  if (!isPlain) callAwaitedThen(awaited, then, result, enterNothing);
   subscribe(awaited, () =>
     awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
   );

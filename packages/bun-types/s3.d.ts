@@ -17,11 +17,17 @@ declare module "bun" {
     /**
      * Flush the internal buffer, committing the data to disk or the pipe.
      *
+     * Throws if the data cannot be written. That includes data that failed
+     * after the {@link write} call that buffered it had returned, unless this
+     * is the stdin of a subprocess that has stopped reading.
+     *
      * @returns Number of bytes flushed or a Promise resolving to the number of bytes
      */
     flush(): number | Promise<number>;
     /**
      * Close the file descriptor. This also flushes the internal buffer.
+     *
+     * Throws like {@link flush}, unless the failure was already reported.
      *
      * @param error Optional error to associate with the close operation
      * @returns Number of bytes written or a Promise resolving to the number of bytes
@@ -30,6 +36,9 @@ declare module "bun" {
 
     /**
      * Start the file sink with provided options.
+     *
+     * Throws, and does not start, if buffered data has failed and neither
+     * {@link flush} nor {@link end} has reported it.
      *
      * @param options Configuration options for the file sink
      */

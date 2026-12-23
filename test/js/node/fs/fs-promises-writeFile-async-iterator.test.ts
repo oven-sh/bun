@@ -241,6 +241,88 @@ describe.concurrent("fs.promises.writeFile of an iterable writes the chunks and 
     await expectFile(path, Buffer.concat(chunks));
   });
 
+  // A small chunk is buffered, and written while the source is being waited for.
+  describe("and rejects if a chunk fails between two turns of the event loop", () => {
+    const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+    async function* slowly(count: number) {
+      for (let i = 0; i < count; i++) {
+        yield "small";
+        await nextTurn();
+      }
+    }
+
+    test.each<[string, (dir: string) => unknown]>([
+      ["the last chunk of an async generator", () => slowly(1)],
+      ["an earlier chunk of an async generator", () => slowly(3)],
+      ["a Readable", dir => createReadStream(join(dir, "source"))],
+      ["a ReadableStream", () => ReadableStream.from(slowly(1))],
+    ])("%s", async (_, source) => {
+      await using dir = tempDir("fs-promises-writeFile-deferred-error", { source: "small", "out.bin": "" });
+      const path = join(String(dir), "out.bin");
+      await expect(writeFile(path, source(String(dir)) as any, { flag: "r" })).rejects.toMatchObject({
+        code: "EBADF",
+        syscall: "write",
+      });
+    });
+
+    test("to a FileHandle", async () => {
+      await using dir = tempDir("fs-promises-writeFile-deferred-error-handle", { "out.bin": "" });
+      await using handle = await open(join(String(dir), "out.bin"), "r");
+      await expect(handle.writeFile(slowly(1) as any)).rejects.toMatchObject({ code: "EBADF" });
+    });
+
+    test("without reading the rest of the source", async () => {
+      await using dir = tempDir("fs-promises-writeFile-deferred-error-stops", { "out.bin": "" });
+      const events: string[] = [];
+      async function* source() {
+        try {
+          for (const chunk of ["fails", "finds out", "unread"]) {
+            events.push(chunk);
+            yield chunk;
+            await nextTurn();
+          }
+        } finally {
+          events.push("closed");
+        }
+      }
+      await expect(writeFile(join(String(dir), "out.bin"), source(), { flag: "r" })).rejects.toMatchObject({
+        code: "EBADF",
+      });
+      expect(events).toEqual(["fails", "finds out", "closed"]);
+    });
+
+    test.skipIf(!isLinux)("to a full device", async () => {
+      await expect(writeFile("/dev/full", slowly(1))).rejects.toMatchObject({ code: "ENOSPC" });
+    });
+
+    // In a process of its own: the children of the other tests hold a copy of the reader until they exec.
+    test.skipIf(isWindows)("to a FIFO whose reader has left", async () => {
+      await using dir = tempDir("fs-promises-writeFile-deferred-error-fifo", {});
+      mkfifo(join(String(dir), "fifo"));
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const fs = require("fs");
+            const reader = fs.openSync("fifo", fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+            async function* source() {
+              fs.closeSync(reader);
+              yield "small";
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            console.log(await fs.promises.writeFile("fifo", source()).then(() => "resolved", error => error.code));
+          `,
+        ],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "EPIPE\n", stderr: "", exitCode: 0 });
+    });
+  });
+
   // Linux writes up to RLIMIT_FSIZE and fails the next write with EFBIG. BSD kernels refuse the whole write.
   // The limit is lifted after the failure, so whatever is sent again lands in the file.
   test.skipIf(!isLinux).each([

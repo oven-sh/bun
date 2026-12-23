@@ -1449,6 +1449,16 @@ impl<const SSL: bool> NewServer<SSL> {
             self.config
                 .with_mut(|config| config.on_error = new_config.on_error);
         }
+        if !new_config.on_body_error.is_empty_or_undefined_or_null() {
+            super::wrap_handler_slot(
+                &mut new_config.on_body_error,
+                server_js,
+                global,
+                Self::js_gc_on_body_error_set,
+            );
+            self.config
+                .with_mut(|config| config.take_on_body_error_from(new_config));
+        }
 
         if let Some(ws) = new_config.websocket.take() {
             self.config.with_mut(|config| config.websocket = Some(ws));

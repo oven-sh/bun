@@ -574,12 +574,13 @@ impl<const SSL: bool> NewServer<SSL> {
 /// `JSValue::ZERO` slots are cheap no-ops on both sides (the C++
 /// `gcProtect`/`gcUnprotect` early-return on non-cells), so there is no need
 /// to branch on `is_empty()`.
-pub(crate) fn protect_handler_shadows(config: &ServerConfig) -> [bun_jsc::js_value::Protected; 10] {
+pub(crate) fn protect_handler_shadows(config: &ServerConfig) -> [bun_jsc::js_value::Protected; 11] {
     let ws = config.websocket.as_ref().map(|w| &w.handler);
     let z = JSValue::ZERO;
     [
         config.on_request,
         config.on_error,
+        config.on_body_error,
         config.on_node_http_request,
         ws.map_or(z, |h| h.on_open),
         ws.map_or(z, |h| h.on_message),
@@ -2143,6 +2144,7 @@ impl<const SSL: bool> NewServer<SSL> {
     slot_setter!(js_gc_route_list_set, route_list_set_cached);
     slot_setter!(js_gc_on_request_set, on_request_set_cached);
     slot_setter!(js_gc_on_error_set, on_error_set_cached);
+    slot_setter!(js_gc_on_body_error_set, on_body_error_set_cached);
     slot_setter!(
         js_gc_on_node_http_request_set,
         on_node_http_request_set_cached

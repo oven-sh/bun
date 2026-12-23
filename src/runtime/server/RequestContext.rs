@@ -913,12 +913,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // The status line is already committed (a direct stream's pull() threw
         // synchronously after the headers were written): report and close.
         if !has_responded && self.flags.has_written_status() {
-            if !value.is_empty_or_undefined_or_null()
-                && let Some(server) = self.try_server()
-            {
-                server.vm().run_error_handler(value, None);
-            }
-            self.close_incomplete_stream();
+            self.fail_committed_body(value, CommittedResponse::OpenWithoutErrorPage);
             return;
         }
 
@@ -2627,37 +2622,83 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.render_metadata();
         }
 
-        if self.report_committed_body_error(err, !ended_response) {
-            return;
-        }
+        self.fail_committed_body(
+            err,
+            if ended_response {
+                CommittedResponse::EndedBySink
+            } else {
+                CommittedResponse::Open
+            },
+        );
+    }
+
+    /// A body failed after the status line was committed: reports `err`, then
+    /// closes the response without the terminating chunk. An `undefined` or
+    /// `null` `err` is not reported.
+    #[cold]
+    #[inline(never)]
+    fn fail_committed_body(&self, err: JSValue, response: CommittedResponse) {
+        let reported = !err.is_empty_or_undefined_or_null();
         // HTTP/1 only: the sink already fully ended the response, so `resp`
         // can no longer be dereferenced (see `end_already_responded_stream`).
+        // Detach it before the report runs script, which can reach it through
+        // the request (`server.requestIP()`, `server.timeout()`).
         // H2/H3 keep the end_stream() path: their `resp` is still alive here
         // and its still-armed onAborted must be disarmed.
-        if !MUX && ended_response {
+        if !MUX && response == CommittedResponse::EndedBySink {
             self.end_already_responded_stream();
+            if reported {
+                self.report_committed_body_error(err, false);
+            }
             return;
+        }
+        if reported {
+            if self.report_committed_body_error(err, response == CommittedResponse::Open) {
+                return;
+            }
+            // The report ran script (`onBodyError`, or a getter of `err` under
+            // the printer), which can abort this request or stop the server.
+            if self.is_aborted_or_ended() {
+                return;
+            }
         }
         self.close_incomplete_stream();
     }
 
-    /// Reports a body failure that arrived after the status line was
-    /// committed. Under a bake dev server the error page ends the response:
-    /// returns `true`, and `resp` must not be touched again.
-    fn report_committed_body_error(&self, err: JSValue, resp_writable: bool) -> bool {
-        if err.is_empty_or_undefined_or_null() {
-            return false;
-        }
+    /// Hands `err` to the server's `onBodyError`, or prints it when nothing
+    /// takes it. Under a bake dev server (`error_page`) the error page ends
+    /// the response: returns `true`, and `resp` must not be touched again.
+    fn report_committed_body_error(&self, err: JSValue, error_page: bool) -> bool {
         let server = self.server();
-        if !self.flags.is_development() || !resp_writable || server.dev_server().is_none() {
-            server.vm().run_error_handler(err, None);
+        let vm = server.vm();
+        let error_page = error_page && self.flags.is_development() && server.dev_server().is_some();
+        let hook = server.config().on_body_error;
+        let taken = !hook.is_empty()
+            && server.js_value_for_dispatch().is_some_and(|server_js| {
+                offer_body_error(
+                    vm,
+                    server.global_this(),
+                    server.context.get(),
+                    server_js,
+                    hook,
+                    err,
+                    // The error page below prints `err` whatever the hook does.
+                    if error_page { JSValue::UNDEFINED } else { err },
+                )
+            });
+        if !error_page {
+            if !taken {
+                vm.run_error_handler(err, None);
+            }
             return false;
         }
 
+        // The printer is what lists the exceptions for the page, so this arm prints with a hook too.
         let mut exception_list: jsc::ExceptionList = Vec::new();
-        server
-            .vm()
-            .run_error_handler(err, Some(&mut exception_list));
+        vm.run_error_handler(err, Some(&mut exception_list));
+        if self.is_aborted_or_ended() {
+            return false;
+        }
 
         let bb = DevErrorPage {
             message: b"Stream error during server-side rendering",
@@ -2970,10 +3011,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             }
             // Committed status: report in both modes, then close.
             let global_this = this.server().global_this();
-            if this.report_committed_body_error(err.to_js(global_this), true) {
-                return;
-            }
-            this.close_incomplete_stream();
+            this.fail_committed_body(err.to_js(global_this), CommittedResponse::Open);
             return;
         } else if !this.flags.has_written_status() {
             // Upstream ended cleanly before any chunk: flush the deferred
@@ -3869,6 +3907,97 @@ const MUX_REQUEST_BODY_PREALLOCATE_LENGTH: usize = 64 * 1024;
 const REQUEST_BODY_HIGH_WATER_MARK: usize = 1024 * 1024;
 /// For an HTTP/2 or HTTP/3 body no handler has asked for yet. Under half of the HTTP/3 stream window, so the pause lands before lsquic raises the limit.
 const MUX_REQUEST_BODY_HIGH_WATER_MARK: usize = 256 * 1024;
+
+/// The response of a body that failed after the status line was committed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommittedResponse {
+    /// Still open. Under a bake dev server the error page is appended and ends it.
+    Open,
+    /// Still open, and never given the error page: a direct stream whose `pull()` threw.
+    OpenWithoutErrorPage,
+    /// The sink already ended it. On HTTP/1 `resp` may be freed (see `end_already_responded_stream`).
+    EndedBySink,
+}
+
+/// Calls the server's `onBodyError` with `err`. `false`: nothing took `err`
+/// and the caller still has to report it. That is a hook that failed (it
+/// threw, or returned a rejected promise: the failure is reported like one of
+/// `error()`), or a hook that belongs to script that no longer runs. A hook
+/// that returns a pending promise has taken `err`; if the promise rejects, the
+/// reaction reports the reason and then prints `unreported` (`err`, or
+/// `undefined` when the caller prints `err` regardless).
+///
+/// No microtask checkpoint on the way out: a proxied `fetch()` body arrives
+/// here under `FetchTasklet`'s progress lock, and the task that holds it
+/// drains once it returns.
+#[cold]
+#[inline(never)] // Once, not once for each kind of `RequestContext`.
+fn offer_body_error(
+    vm: &jsc::VirtualMachine,
+    global: &JSGlobalObject,
+    context: jsc::ContextId,
+    server_js: JSValue,
+    hook: JSValue,
+    err: JSValue,
+    unreported: JSValue,
+) -> bool {
+    if global.has_exception() {
+        return false;
+    }
+    let _entered = vm.enter_event_loop_scope_without_checkpoint();
+    // A native body fails inside whichever context produced it. The hook continues the script that made the server.
+    let _context = vm.enter_context(context);
+    let result = match hook.call(global, server_js, &[err]) {
+        Ok(result) => result,
+        Err(thrown) => {
+            let thrown = global.take_exception(thrown);
+            // The VM is stopping: nothing is left to report to.
+            if thrown.is_termination_exception() {
+                return true;
+            }
+            report_unhandled_error(vm, global, thrown);
+            return false;
+        }
+    };
+    let Some(promise) = result.as_any_promise() else {
+        // `call` does not run a hook of a disposed `Bun.ModuleGraph` or of a retired test realm.
+        return !(result.is_undefined() && hook.call_may_have_been_dropped(global));
+    };
+    match promise.unwrap(global.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+        jsc::PromiseResult::Fulfilled(_) => true,
+        jsc::PromiseResult::Rejected(reason) => {
+            report_unhandled_error(vm, global, reason);
+            false
+        }
+        jsc::PromiseResult::Pending => {
+            use crate::generated_bindgen::request_context::{
+                Bun__HTTPRequestContext__onBodyErrorHookFulfilled as ON_FULFILLED,
+                Bun__HTTPRequestContext__onBodyErrorHookRejected as ON_REJECTED,
+            };
+            result.then2(global, unreported, ON_FULFILLED, ON_REJECTED);
+            true
+        }
+    }
+}
+
+pub(crate) fn on_body_error_hook_fulfilled(_: &mut JsScope<'_>, _: JsLocal<'_>, _: JsLocal<'_>) {}
+
+/// An `onBodyError` that fails after it returned is reported like one that throws: its error as
+/// one no `error()` handled, then the body error it had taken. Left alone, the rejection would be
+/// an `unhandledRejection`, which by default ends the process.
+pub(crate) fn on_body_error_hook_rejected(
+    cx: &mut JsScope<'_>,
+    reason: JsLocal<'_>,
+    unreported: JsLocal<'_>,
+) {
+    let global = cx.global();
+    let vm = global.bun_vm();
+    report_unhandled_error(vm, global, reason.to_js());
+    let unreported = unreported.to_js();
+    if !unreported.is_empty_or_undefined_or_null() {
+        vm.run_error_handler(unreported, None);
+    }
+}
 
 /// `RequestContext.bind.ts` has one set of reactions for each instantiation.
 const fn exported_host_fns(

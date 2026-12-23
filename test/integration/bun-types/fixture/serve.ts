@@ -156,3 +156,29 @@ Bun.serve({
   development: { allowedHosts: "mybox.local" },
   fetch: () => new Response(),
 });
+
+Bun.serve({
+  fetch: () => new Response(),
+  onBodyError(error) {
+    expectType(this).is<Bun.Server<undefined>>();
+    expectType(error).is<Bun.ErrorLike>();
+  },
+});
+
+Bun.serve({
+  fetch: () => new Response(),
+  async onBodyError() {},
+});
+
+// The return value is ignored, so a callback that returns one is accepted.
+declare const bodyErrors: Bun.ErrorLike[];
+Bun.serve({
+  fetch: () => new Response(),
+  onBodyError: error => bodyErrors.push(error),
+});
+
+Bun.serve({
+  fetch: () => new Response(),
+  // @ts-expect-error onBodyError is a function
+  onBodyError: "log",
+});

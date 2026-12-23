@@ -766,6 +766,13 @@ const serverOptions = (server: b.PlaceLike) => {
       args: [b.thrown],
       result: "Escapes",
     }),
+    // RequestContext.rs offer_body_error(): what a Response body failed with after the status line was sent. Only called with a live server object.
+    b.memberCalled(["onBodyError"], {
+      times: "PerEvent",
+      this: servers,
+      args: [b.thrown],
+      result: "Ignored",
+    }),
     ...routeHandlersUnder("routes", routed),
     ...routeHandlersUnder("static", routed),
     ...webSocketHandlersUnder("websocket"),

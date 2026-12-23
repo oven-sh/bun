@@ -87,6 +87,7 @@
 #include <link.h>
 #include <linux/userfaultfd.h>
 #include <sys/auxv.h>
+#include <malloc.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/prctl.h>
@@ -131,6 +132,7 @@ extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::p
 extern "C" void mi_on_thread_idle() noexcept;
 extern "C" void mi_collect(bool force) noexcept;
 extern "C" bool mi_is_in_heap_region(const void*) noexcept;
+extern "C" void mi_option_set(int option, long value) noexcept;
 extern "C" char* mi_heap_dump_json(bool withBlocks, bool hideAddresses) noexcept;
 extern "C" void* mi_zalloc(size_t) noexcept;
 extern "C" void mi_free(void*) noexcept;
@@ -189,6 +191,7 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
+    char overcommit[32] = "/proc/sys/vm/overcommit_memory";
 } names;
 static thread_local bool awaitsEngine;
 // The engine cannot start without a few descriptors. With the system library, Natives::Processes keeps those.
@@ -229,6 +232,7 @@ static JSC::JSObject* observer;
 // Where, in words, a stack that has been left has its frame pointer and return address.
 constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
+#include "static_tier/lean.h"
 #include "static_tier/pages.h"
 #include "static_tier/ahead.h"
 #include "static_tier/sanitizer.h"
@@ -312,20 +316,6 @@ static constexpr struct CheckedEntries {
 static NEVER_INLINE const CheckedEntries* entriesOfChecked() { return IF_CHECKED(addressInRuntime<&checkedEntries>)(); }
 #define OF_RUNTIME(name) (program.checking ? entriesOfChecked()->name : REMOVABLE(addressInRuntime<Fast::name>)())
 
-// Returns 0 or an errno.
-static int reserveAddresses()
-{
-    static bool isReserved;
-    if (isReserved)
-        return 0;
-    constexpr u64 size = HEAP_END + MAX_SYSTEM_PAGE - LARGE_TABLES;
-    void* base = mmap((P)LARGE_TABLES, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (base == MAP_FAILED)
-        return errno;
-    isReserved = base == (P)LARGE_TABLES;
-    return isReserved ? 0 : (munmap(base, size), EADDRINUSE);
-}
-
 // Bun's crash handler is on other pages, so it is only set up for a crash.
 RARE void reportCrash(int number, siginfo_t* info, void* context)
 {
@@ -346,16 +336,44 @@ static ALWAYS_INLINE void expectCrashes()
         sigaction(number, &action, nullptr);
 }
 
-RARE const char* explainRefusal(int error, bool isReserved)
+RARE const char* explainRefusal(int error)
 {
     if (error == ENOEXEC)
         return "this file has lost it, or is for another version of Bun. Tools like strip remove it";
+    if (error == EEXIST)
+        return "something else is mapped at its addresses";
     if (error != ENOMEM)
         return strerror(error);
-    // Only what is writable counts as data. The engine fits what it reserves to the other limit, but not to this one.
-    if (struct rlimit limit; !getrlimit(isReserved ? RLIMIT_DATA : RLIMIT_AS, &limit) && limit.rlim_cur != RLIM_INFINITY)
-        return isReserved ? "the limit on data (ulimit -d) is too low. Raise it to 12 GB or more" : "the limit on address space (ulimit -v) is too low. Raise it to 6 GB or more";
-    return "the system has refused 3 GB of address space for its heap. See ulimit -v and vm.overcommit_memory";
+    if (limit_on(RLIMIT_AS) < UNLIMITED && still_allowed().addresses < still_allowed().writable)
+        return "the limit on address space (ulimit -v) is too low. Raise it";
+    return limit_on(RLIMIT_DATA) < UNLIMITED ? "the limit on data (ulimit -d) is too low. Raise it" : "the system has refused the memory. See vm.overcommit_memory";
+}
+
+// All but the first part of the heap, which depends on its gap.
+RARE bool provideLeanly(const Program& header)
+{
+    return provide(IMAGE, header.data_size, PROT_NONE) && provide(CODE, header.code_size, PROT_NONE) && provide(HEAP, header.heap_size, PROT_NONE)
+        && provide_on_touch(STACK_BOTTOM, HEAP - STACK_BOTTOM, STACK_SLIDE) && provide_on_touch(CARDS, roundUpToMultipleOf(SEGMENT, STATE + sizeof(State) - CARDS), 0);
+}
+static bool provideAddresses(const Program& header)
+{
+    claim_addresses();
+    // What a build leaves in the executable must not depend on its limits.
+    bool mayBeLean = header.prebuilt != PREBUILDS;
+    if (!mayBeLean && std::exchange(lean.is_on, false) && !reserve_addresses())
+        return false;
+    if (!lean.is_on) {
+        // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
+        madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
+        // Without /proc, this is the first sign of a limit on commits.
+        if (!provide(STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM)) {
+            if (!mayBeLean)
+                return false;
+            munmap((P)LARGE_TABLES, std::exchange(lean.bytes, 0)), become_lean();
+        }
+    }
+    return (lean.is_on ? provideLeanly(header) : provide(CARDS, STATE + sizeof(State) - CARDS)) && provide(LARGE_TABLES, sizeof(LargeTables)) && provide(WIDE_UNITS, CODE - WIDE_UNITS)
+        && (!BLANK || map_at(BLANK, MAX_SYSTEM_PAGE, PROT_READ));
 }
 
 // Returns why it cannot be mapped, or null.
@@ -371,22 +389,13 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE
         && header.heap_size <= HEAP_END - HEAP && offset + header.heap_offset + header.heap_size <= lseek(fd, 0, SEEK_END)
         && offset + SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= lseek(fd, 0, SEEK_END);
-    int refusal = isValid ? reserveAddresses() : ENOEXEC;
-    // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
-    if (!refusal)
-        madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
-    errno = refusal;
-    bool isMapped = !errno
+    errno = isValid ? 0 : ENOEXEC;
+    bool isMapped = isValid && provideAddresses(header)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
-        && !mprotect((P)LARGE_TABLES, sizeof(LargeTables), PROT_READ | PROT_WRITE)
-        && !mprotect((P)WIDE_UNITS, CODE - WIDE_UNITS, PROT_READ | PROT_WRITE)
-        && !mprotect((P)STATE, sizeof(State), PROT_READ | PROT_WRITE)
-        && (!BLANK || mmap((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == (P)BLANK)
-        && !mprotect((P)STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
-    const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
+    const char* failure = isMapped ? nullptr : explainRefusal(errno);
     close(fd);
     if (failure)
         return failure;
@@ -394,6 +403,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     for (; fd <= STDERR_FILENO; fd++)
         openDevNullIfStdioIsClosed(fd);
     program = header;
+    argumentCount = argc;
+    arguments = argv;
     choose_layout();
     // Nor would a small heap fill one.
     u64 ownHeap = roundUpToMultipleOf(MAX_SYSTEM_PAGE, HEAP + header.heap_size);
@@ -404,8 +415,6 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         map_all_sparsely();
     if (ahead.file)
         start_ahead(offset, argc == 2 && (!strcmp(argv[1], "--version") || (!strcmp(argv[1], "--help") && !paging.began_cold)));
-    argumentCount = argc;
-    arguments = argv;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGXFSZ, SIG_IGN);
     if (isBeforeMain)
@@ -673,7 +682,7 @@ static bool mayHaveCommandLineOfBun(char** variables)
 extern "C" void Bun__StaticTier__reserveAddresses(int argc, char** argv, char** variables)
 {
     if (hasOwnImage() || (argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-' && mayHaveCommandLineOfBun(variables)))
-        reserveAddresses();
+        claim_addresses();
 }
 [[gnu::used, gnu::section(".preinit_array")]] static auto* reserveFirst = Bun__StaticTier__reserveAddresses;
 #endif
@@ -724,7 +733,8 @@ extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
-    if (embedded.rehearsal)
+    // That maps all of the file once more.
+    if (embedded.rehearsal && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal))
         load_rehearsal(names.self, embedded.rehearsal);
     if (Bun__StaticTier__isEmbedded(false) && !getenv(names.beBun) && !getenv(names.noOrphans)) {
         isBeforeMain = true;
@@ -801,6 +811,7 @@ extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSVal
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
+extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }

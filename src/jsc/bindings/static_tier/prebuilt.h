@@ -918,7 +918,7 @@ static void start_from_build(void) {
   if (program.prebuilt == VERIFIES) (ASAN_ENABLED ? atexit : at_quick_exit)(verify_exit);
   if (program.prebuilt != RESTORES) return start_builtins();
   for (Stretch s; memcpy(&s, at, sizeof s), s.size; at += sizeof s + s.size) {
-    if (R_P(s.address) == NEW_SYMBOLS && mprotect(NEW_SYMBOLS, (s.size + SEGMENT - 1) & -SEGMENT, PROT_READ | PROT_WRITE)) die("out of memory");
+    if (R_P(s.address) == NEW_SYMBOLS && !provide_symbols((s.size + SEGMENT - 1) & -SEGMENT)) die("out of memory");
     memcpy(R_P(s.address), at + sizeof s, s.size);
   }
   advise((u64)from, (u64)at, MADV_DONTNEED);

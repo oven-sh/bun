@@ -1,0 +1,96 @@
+// Programs under limits on addresses and on data. See "Under a limit" in DESIGN.md.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+const PROGRAM = `
+  function fill(megabytes) {
+    const kept = [];
+    for (let n = 0; n < megabytes * 4000; n++) {
+      const item = { text: String(n).padEnd(160), numbers: [n, n / 2] };
+      if (String(n).repeat(40).length) kept.push(item);
+    }
+    return kept.every((item, n) => +item.text === n && item.numbers[0] === n);
+  }
+  const depthOf = n => (n ? (depthOf(n - 1) % 1e9) + 1 : 0);
+  function allocate(megabytes) {
+    try {
+      return new Uint8Array(megabytes << 20).fill(1).lastIndexOf(1) > 0;
+    } catch (error) {
+      return error.name;
+    }
+  }
+  for (const step of process.argv.slice(2)) {
+    const [name, size] = step.split("=");
+    if (name === "fill") console.log(fill(+size));
+    else if (name === "recurse") console.log(depthOf(+size));
+    else if (name === "join") console.log(JSON.stringify(new Array(size << 10).fill("x".repeat(1021))).length >> 20);
+    else if (name === "allocate") console.log(allocate(+size));
+    else console.log(typeof new HTMLRewriter());
+  }`;
+const SERVER = `
+  import { promisify } from "node:util";
+  import { gunzip, gzip } from "node:zlib";
+  const answer = async request => new Response(await promisify(gzip)(await request.text()));
+  using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer });
+  async function ask(_, n) {
+    const response = await fetch(server.url, { method: "POST", body: "x".repeat(1e5 + n) });
+    return (await promisify(gunzip)(await response.bytes())).length === 1e5 + n;
+  }
+  console.log((await Promise.all(Array.from({ length: 20 }, ask))).every(Boolean));`;
+const MODES = {
+  closed: "--without=parts",
+  open: "--without=closed,parts",
+  "in parts": "--without=inference",
+  sealed: "--sealed",
+};
+
+async function run(cwd: string, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, cwd: String(cwd), stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+async function build(source: string, flag: string) {
+  const cwd = tempDir("bun-static-rlimits", { "main.js": source });
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "main", flag)).toMatchObject({ exitCode: 0 });
+  return cwd;
+}
+const within = (cwd: string, limit: string, megabytes: number, steps = "") =>
+  run(cwd, "sh", "-c", `ulimit ${limit} ${megabytes << 10}; exec ./main ${steps}`);
+const prints = (...lines: unknown[]) => ({ stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 });
+
+describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that is %s", (_, flag) => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(PROGRAM, flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  describe.concurrent.each(["-v", "-d"])("under ulimit %s", limit => {
+    test("starts, and reaches the engine", async () => {
+      for (const megabytes of [512, 1024, 2048, 4096, 6000, 9000])
+        expect(await within(cwd, limit, megabytes, "fill=20 engine fill=20")).toEqual(prints(true, "object", true));
+    });
+    test("can use most of it", async () => {
+      expect(await within(cwd, limit, 1024, "fill=500")).toEqual(prints(true));
+      expect(await within(cwd, limit, 1536, "engine fill=700")).toEqual(prints("object", true));
+    });
+    test("gets back what a long text has taken", async () => {
+      expect(await within(cwd, limit, 1024, "join=200 fill=400")).toEqual(prints(200, true));
+    });
+    test("has all of its stack", async () => {
+      expect(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));
+    });
+    test("can catch an allocation beyond it", async () => {
+      const result = await within(cwd, limit, 1024, "allocate=1500 allocate=500 allocate=500");
+      expect(result).toEqual(prints("RangeError", true, true));
+    });
+  });
+});
+
+test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
+  using cwd = await build(SERVER, "--sealed");
+  for (let megabytes = 448; megabytes < 800; megabytes += 16)
+    expect(await within(cwd, "-v", megabytes)).toEqual(prints(true));
+});

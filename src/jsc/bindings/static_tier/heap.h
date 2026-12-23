@@ -113,7 +113,8 @@ template<typename T> INLINE void vector_push(VectorOf<T>* v, std::type_identity_
 // Pages
 
 // See upper.h. The first two are about what is mapped, and the third about what may yet be.
-INLINE u64 heap_end(void) { return upper_size ? UPPER + upper_size : HEAP_END; }
+INLINE u64 last_heap_end(void);
+INLINE u64 heap_end(void) { return upper_size ? UPPER + upper_size : last_heap_end(); }
 INLINE u64 page_limit(void) { return heap_end() / PAGE; }
 INLINE u64 last_page_limit(void);
 RARE B extend_heap(u64 bytes);
@@ -145,11 +146,15 @@ INLINE void leave_gap(void) {
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }
 // A heap that takes half of the addresses is not hard to find, and may need the room.
 RARE void close_gap(void) {
+  if (int error = errno; mprotect(PAGE_START(first_own_page - pages_in_gap), state.gap, PROT_READ | PROT_WRITE)) return (void)(errno = error);
   allocate_from(first_own_page -= std::exchange(pages_in_gap, 0));
-  if (mprotect(PAGE_START(first_own_page), state.gap, PROT_READ | PROT_WRITE)) die("out of memory");
   if (int error = errno; HAS_PARTS && madvise(PAGE_START(first_own_page), state.gap, MADV_HUGEPAGE)) errno = error;
 }
 
+// It is only below "heap_end" in a lean process. See growth.h.
+INLINE u64 mapped_end(void) { return upper_size ? UPPER + upper_size : state.heap_end; }
+RARE B grow_heap(u64 least), may_map(u64 bytes);
+INLINE B is_out_of_reach(u64 end) { return end > mapped_end() && !(lean.is_on && may_map(end - mapped_end())); }
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.
@@ -352,7 +357,7 @@ INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
-  if (to >= page_limit()) die("out of memory");
+  if (UNLIKELY(to * PAGE >= mapped_end()) && !grow_heap((to + 1) * PAGE)) die("out of memory");
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
   if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   for (u64 n = from; n < to; n++) {
@@ -393,7 +398,8 @@ static u64 find_pages(u64 count) {
   u64 start = first_fits[least - 1] = search(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
   return count > least ? search(start, count) : start;
 }
-INLINE B lacks_pages_for(u64 bytes) { return page_top * PAGE + bytes > heap_end() - PAGE && find_pages((bytes + PAGE - 1) >> PAGE_BITS) * PAGE + bytes > heap_end() - PAGE; }
+RARE B finds_no_pages_for(u64 bytes) { return is_out_of_reach((page_top + 1) * PAGE + bytes) && (find_pages((bytes + PAGE - 1) >> PAGE_BITS) + 1) * PAGE + bytes > heap_end(); }
+INLINE B lacks_pages_for(u64 bytes) { return page_top * PAGE + bytes > mapped_end() - PAGE && finds_no_pages_for(bytes); }
 RARE void evict_strings(void);
 RARE B would_eviction_help(u64 bytes);
 // Whether all free pages together may be fewer than that.
@@ -408,7 +414,7 @@ RARE B makes_room(u64 bytes) {
   return fits() || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || extend_heap(bytes + ROOM_FOR_ERROR);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
-INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || page_top * PAGE + bytes + ROOM_FOR_ERROR < heap_end() - PAGE || makes_room(bytes); }
+INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || page_top * PAGE + bytes + ROOM_FOR_ERROR < mapped_end() - PAGE || makes_room(bytes); }
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
@@ -565,7 +571,7 @@ static B grow_in_place(P p, u64 bytes) {
   u64 from = page->head + page->count, to = page->head + (bytes >> PAGE_BITS);
   for (u64 n = from; n < to; n++)
     if (n >= page_limit() - 1 || page_state[n] == USED) return false;
-  if (FENCING && to <= from) return false;
+  if ((FENCING && to <= from) || is_out_of_reach((to + 1) * PAGE)) return false;
   unfence(p), claim_pages(page->head, from, to, false);
   return true;
 }

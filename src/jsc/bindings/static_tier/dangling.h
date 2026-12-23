@@ -209,6 +209,6 @@ static void start_dangling(P frames) {
 }
 // Before the first cell of a run is made. Each process has other addresses, so a number that happens to be one does not come again.
 static void move_heap_for_dangling(void) {
-  if (!ASAN_ENABLED) allocate_from(page_top = first_own_page = (1ul << 31 >> PAGE_BITS) + 1024 + getpid() % 256), pages_in_gap = 0;
+  if (!ASAN_ENABLED && !lean.is_on) allocate_from(page_top = first_own_page = (1ul << 31 >> PAGE_BITS) + 1024 + getpid() % 256), pages_in_gap = 0;
   dangling.heap = page_top * PAGE;
 }

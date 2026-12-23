@@ -161,7 +161,7 @@ class Mover {
       B is_seen = !m.is_dead(cell), is_parcel = size <= PARCEL_ROOM + PAGE && UNTYPED(u32, R_P(cell) + 16) == Parcel::MARK;
       if (count) m.set_loosely(cell);
       // Each view takes a cell now, and a copy of its own later.
-      B suits = count <= 4 + size / (STRESSING ? 64 : 32 << 10) && total <= 4 * size && first_own() / PAGE + state.used_pages + BINS + count / 8 < LOWER_PAGES;
+      B suits = count <= 4 + size / (STRESSING ? 64 : 32 << 10) && total <= 4 * size && first_own() / PAGE + state.used_pages + BINS + count / 8 < last_heap_end() / PAGE;
       if (suits && !is_parcel && (is_seen ? LEN(R_P(cell)) > MAX_COPIED && is_flat_string(R_P(cell), page) : count)) {
         auto shelve = [&](u32 from) {
           u32 rope = take_hole(BINS + bin_of(sizeof(Rope)));

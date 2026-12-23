@@ -807,7 +807,7 @@ INLINE void start_text(void) { is_text_mapped = false, text = DESK.text, text_ca
 RARE void text_grow(u64 length) {
   if (FENCING && length < MAX_LENGTH) return fence_text(length);
   if (length >= MAX_LENGTH) die("out of memory");
-  u64 before = 2 * text_capacity, size = 2 * (text_capacity = i64_min(2 * length + 64, MAX_LENGTH - 1));
+  u64 before = 2 * text_capacity, size = 2 * (text_capacity = i64_min(length + (lean.is_on && length > 1 << 20 ? length / 8 : length) + 64, MAX_LENGTH - 1));
   if (!is_text_mapped && (size < 4 * SEGMENT || is_prebuilding)) {
     if (!(text = (P)grow_storage(text, before, size))) die("out of memory");
     return;
@@ -955,6 +955,13 @@ RARE P text_hand_over(u64 from, u64 to) {
   }
   return s;
 }
+// For a lean process, which needs the addresses back: first those that the text does not use, then all.
+RARE P text_end_and_unmap(u64 length) {
+  u64 size = 2 * text_capacity + SEGMENT, used = (length << text_wide) + SEGMENT;
+  if (mremap(text, size, used, 0) != MAP_FAILED) size = used, text_capacity = (used - SEGMENT) / 2;
+  P s = !text_fits(0, length) ? 0 : text_hand_over(0, length) ?: text_wide ? str_narrowed((u16*)text, length) : str_latin1(text, length);
+  return munmap(text, size), start_text(), s;
+}
 // Null if the heap has no room for it, or if it got too long, for which the position is MAX_LENGTH.
 OUTLINE P text_end(u64 from, u64 to) {
   text_top = from;
@@ -964,6 +971,7 @@ OUTLINE P text_end(u64 from, u64 to) {
     P s = str_in(bin_of((length + 31) & -16), length);
     return copy_chunks(s + 16, text + from, length), s;
   }
+  if (UNLIKELY(to > 1 << 20) && lean.is_on && !from && is_text_mapped && !FENCING && 32 * to > last_heap_end() - HEAP) return text_end_and_unmap(to);
   if (UNLIKELY(to - from > HUGE_TEXT) && !text_fits(from, to)) return 0;
   if (P s = UNLIKELY((to - from) << text_wide >= MIN_HANDED_OVER) ? text_hand_over(from, to) : 0) return s;
   if (!text_wide) return str_latin1(text + from, to - from);

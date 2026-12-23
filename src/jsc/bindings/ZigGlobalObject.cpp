@@ -335,6 +335,7 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 #endif
 
 extern "C" bool Bun__StaticTier__isRunning();
+extern "C" size_t Bun__StaticTier__writableBytesLeft();
 
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
@@ -367,7 +368,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
 #if OS(LINUX)
-        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit() || Bun__StaticTier__writableBytesLeft());
 #endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {
@@ -402,6 +403,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             // A static program keeps little in the engine, so that would be nearly all garbage.
             if (Bun__StaticTier__isRunning())
                 JSC::Options::largeHeapSize() = 2 * 1024 * 1024;
+            // It would take most of what the static heap could still get.
+            if (size_t left = Bun__StaticTier__writableBytesLeft())
+                JSC::Options::structureHeapSizeInKB() = std::bit_floor(std::clamp<size_t>(left / 16, 16 * MB, 4 * GB)) / KB;
             JSC::Options::useAsyncStackTrace() = true;
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;

@@ -8,9 +8,13 @@ constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 2
 static void forbid_stores(u64 from, u64 to) {
   if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
 }
+RARE void map_first_of_heap(void) {
+  u64 from = HEAP + program.heap_size, to = std::min((from + state.gap + 3 * HUGE_PAGE - 1) & -HUGE_PAGE, HEAP_END + SEGMENT);
+  if (state.heap_end = to - SEGMENT; !map_at(from, to - from)) die("out of memory");
+}
 // A build, a check, an inspection and a run under stress have to be the same each time. With a seed of 0, nothing moves.
 static void choose_layout(void) {
-  u64 dice[6] {}, slide = HEAP_SLIDE;
+  u64 dice[6] {}, slide = lean.is_on ? std::min(HEAP_SLIDE, still_allowed().least() / 32 + 1) : HEAP_SLIDE;
   // The environment has no say in an ordinary executable.
   const char* given = CAN_STRESS || program.checking ? getenv("BUN_STATIC_LAYOUT") ?: getenv("BUN_STATIC_STRESS") : program.inspects ? getenv("BUN_STATIC_LAYOUT") : nullptr;
   if (given || program.checking || program.inspects) {
@@ -24,8 +28,8 @@ static void choose_layout(void) {
     for (u64& word : dice) word = first.v = std::rotl((first.v ^ second.v) * 0x9e3779b97f4a7c15, 32);
     errno = error;
   }
-  state.stack_top = HEAP, state.desk = &state.fixed_desk;
-  if (!dice[0] || program.prebuilt == PREBUILDS) return;
+  state.stack_top = HEAP, state.heap_end = HEAP_END, state.desk = &state.fixed_desk;
+  if (!dice[0] || program.prebuilt == PREBUILDS) return lean.is_on ? map_first_of_heap() : (void)0;
   u64 page = getpagesize();
   state.outside_dice = dice[5];
   state.stack_top -= SEGMENT + (dice[0] % STACK_SLIDE & -16);
@@ -35,10 +39,11 @@ static void choose_layout(void) {
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
   // A test of the upper heap leaves so many bytes below it.
   if (program.lower_room && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) state.gap = (HEAP_END - SEGMENT - HEAP - roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size) - program.lower_room) & -SEGMENT;
+  if (lean.is_on) map_first_of_heap();
   // Strings point into the desk, so it takes a 32-bit address that the code has left.
   if (u64 first = end_of_stubs() + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {
     state.desk = (Desk*)((first + dice[4] % (last - first)) & -page);
-    if (mprotect(state.desk, sizeof(Desk), PROT_READ | PROT_WRITE)) die("out of memory");
+    if (!provide((u64)state.desk, sizeof(Desk))) state.desk = &state.fixed_desk;
   }
   state.secrets[0] = dice[2], state.secrets[1] = dice[3];
   // The heap of the build lies between the two gaps.

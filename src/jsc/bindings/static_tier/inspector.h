@@ -635,7 +635,7 @@ public:
     for (P f = (P)IMAGE; HAS_PARTS && f + 24 <= NEW_SYMBOLS; f += 4)
       if (HEADER(f) == (IMMORTAL | FUNCTION_TAG) && is_in_image((u64)INFO(f)) && !has_bit(used, P_R(f))) image_objects.add(P_R(f)), put_bit(used, P_R(f), true);
     // Few programs get to the addresses that have a sign, or that text spells.
-    if (u32 base = ASAN_ENABLED ? 0 : one_of({ 0, 0, 0, 0x7ffe0000, 0x7ffe0000, 0x74610000, 0xa0000000 }); base > page_top * PAGE) allocate_from(page_top = first_own_page = base / PAGE), pages_in_gap = 0;
+    if (u32 base = ASAN_ENABLED || lean.is_on ? 0 : one_of({ 0, 0, 0, 0x7ffe0000, 0x7ffe0000, 0x74610000, 0xa0000000 }); base > page_top * PAGE) allocate_from(page_top = first_own_page = base / PAGE), pages_in_gap = 0;
     is_move_overdue = HAS_PARTS;
   }
 };

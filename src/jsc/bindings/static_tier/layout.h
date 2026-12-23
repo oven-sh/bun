@@ -487,6 +487,8 @@ struct State {
   Vector re_stack;
   // Of the block of cold.h that is on the desk.
   u64 cold_key;
+  // HEAP_END, unless the process is lean. See growth.h.
+  u64 heap_end;
   i32 re_registers[RE_REGISTERS];
   // Where each field was last found.
   u32 table_hints[4096];

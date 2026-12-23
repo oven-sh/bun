@@ -348,6 +348,18 @@ A register, a `P` and a `V` always have the address. Only words of 32 bits in me
 - **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
 - **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
 
+### Under a limit
+
+A process usually reserves all of its addresses at once, and makes the whole heap writable. `ulimit -v`, `ulimit -d` and `vm.overcommit_memory=2` count that, so with any of them, or if the reservation fails, it is _lean_ (`lean.h`). The addresses and the code are the same.
+
+- Nothing is reserved. The kernel hands out these addresses last, and one page keeps `brk` away from them. No mapping replaces another.
+- The heap is mapped up to `state.heap_end`. It grows by a sixteenth, and the collector's tables with it (`growth.h`). Its gap is at most 1/32 of what is left.
+- Collections are planned for `last_heap_end()`, which comes from the limits and `/proc`. It leaves room for the mark stack and a little for the rest of the process. Moves and tours only happen while there is room for their tables.
+- The stack, the cards and the state are mapped as stacks, which are not data. Where addresses are short, the kernel extends them as they are touched.
+- The allocator, glibc and the engine take less ahead of time.
+
+The process that evaluates declarations for a build is never lean.
+
 ### Mitigations
 
 These make a bug of memory a little harder to use, and cost a few system calls (`static_tier/chance.h`). They are no substitute for ASLR.
@@ -1368,7 +1380,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
-16. **Everything from `STACK_BOTTOM` to `heap_end()` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
+16. **Everything from `STACK_BOTTOM` to `mapped_end()` can be read, and that never falls.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
 
 ## 12. Decisions, and what was rejected
 

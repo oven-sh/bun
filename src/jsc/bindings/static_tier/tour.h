@@ -266,6 +266,7 @@ static B can_tour(void) { return HAS_PARTS && program.tours && !upper_size && !i
 static B suits_tour(void) {
   if (STRESSING || !can_tour()) return false;
   if (!minds_pauses() || tour_delay || is_launching || (program.heap_size && marked_bytes > complete_at) || lacks_pages_for(marked_inside() / 4)) return false;
+  if (lacks_room_beside_heap(4 * sizeof(Tour::Tables))) return false;
   // A move takes one long pause, so a larger heap has fewer. Only a part of it would take part anyway.
   return full_work > (last_live > 2 * live_after_move ? 64 : 16) << 20 || !program.moves || !is_move_due();
 }

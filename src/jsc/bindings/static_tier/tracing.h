@@ -55,10 +55,13 @@ RARE void collect_before_last_page(void) {
   for (u64 n = find_pages(1); n < page_limit() - 1 && left < enough; n++) left += page_state[n] != USED;
   if (left < enough) until_collection = i64_min(until_collection, left * PAGE / 2);
 }
+// Since "needed_mark_stack" has counted.
+NO_ROOT u64 new_cells;
 static Page* new_page(u32 bin) {
   u32 size = cell_size(bin);
   if (UNLIKELY(page_top * PAGE + (1 << 20) > heap_end()) && is_short_of(1 << 20) && !program.lower_room) collect_before_last_page();
   P start = take_pages(PAGE, false);
+  new_cells += PAGE / size;
   if (UNLIKELY(P_R(start) >= UPPER)) size = roundUpToMultipleOf(bin - BINS < BINS ? 16 : 32, size);
   return &(*PAGE_OF(start) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
 }
@@ -196,21 +199,32 @@ static P map_room(u64 size) {
 // Any object may be on it twice. The marker's buffers are in front.
 static u64 mark_stack_size;
 INLINE u64 mark_stack_for(u64 end) { return (end - pages_in_gap * PAGE - HEAP + program.data_size) / GRANULE * 2 * sizeof(R) + (1 << 20); }
+// In a lean process, which cannot afford to take all cells for the smallest.
+RARE u64 needed_mark_stack(void) {
+  NO_ROOT u64 counted;
+  auto size = [] { return (counted + new_cells + page_top - FIRST_PAGE + (program.heap_size + program.data_size) / GRANULE) * 2 * sizeof(R) + (1 << 20); };
+  if (size() > mark_stack_size && new_cells > counted / 32) {
+    counted = new_cells = 0;
+    for (u64 n = first_own() / PAGE; n < page_top; n++) if (page_state[n] == USED && state.pages[n].size) counted += (u32)PAGE / state.pages[n].size;
+  }
+  return size();
+}
 static void fit_mark_stack(void) {
-  u64 size = mark_stack_for(page_top * PAGE);
+  u64 size = lean.is_on ? needed_mark_stack() : mark_stack_for(page_top * PAGE);
   if (size <= mark_stack_size) return;
   if (mark_stack) munmap((P)mark_stack - SEGMENT, SEGMENT + mark_stack_size);
-  mark_stack_size = (size + size / 4 + (32 << 20)) & -SEGMENT;
+  mark_stack_size = (size + (lean.is_on ? size / 16 + (1 << 20) : size / 4 + (32 << 20))) & -SEGMENT;
   mark_stack = (u32*)(map_room(SEGMENT + mark_stack_size) + SEGMENT);
 }
+#include "growth.h"
 // All of it is given back after a collection. A small program would otherwise start "malloc" for these.
 constexpr u64 SCRATCH_SIZE = 16 << 20;
 static P scratch;
-static u64 scratch_used;
+static u64 scratch_size, scratch_used;
 static struct Overflow { Overflow* next; u64 size; }* scratch_overflow;
 struct Scratch {
   static void* malloc(size_t size) {
-    if (size = (size + 15) & -16; scratch_used + size <= SCRATCH_SIZE) return scratch + std::exchange(scratch_used, scratch_used + size);
+    if (size = (size + 15) & -16; scratch_used + size <= scratch_size) return scratch + std::exchange(scratch_used, scratch_used + size);
     return blank(size);
   }
   // Zeros that take no memory until they are written to.
@@ -1370,7 +1384,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
   u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + ALL_BINS * PAGE;
-  B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census, may_move = can_move && !lacks_pages_for(most_moved);
+  B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();
   if (is_provoked || (is_move_overdue && may_move) || (old_bytes() > full_at && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
@@ -1412,8 +1426,9 @@ OUTLINE void pace_large_cell(i64 bytes) {
 }
 static void start_tracing(void) {
   Natives::Memory::runtime = &MEMORY_RUNTIME;
-  scratch = map_room(SCRATCH_SIZE + size_of_marks(UPPER)), place_marks(scratch + SCRATCH_SIZE, UPPER);
-  if (mprotect((P)CARDS, STATE - CARDS, PROT_READ | PROT_WRITE)) die("out of memory");
+  scratch_size = lean.is_on ? std::clamp(still_allowed().least() / 256, SEGMENT, SCRATCH_SIZE) : SCRATCH_SIZE;
+  if (lean.is_on) scratch = map_room(scratch_size), place_marks(place_for_tables(), CARDED), start_growth();
+  else scratch = map_room(SCRATCH_SIZE + size_of_marks(UPPER)), place_marks(scratch + SCRATCH_SIZE, UPPER);
   // The desk is before the cards.
   advise(CODE + program.code_size, STATE, MADV_NOHUGEPAGE);
   until_collection = allowance = headroom = program.prebuilt == PREBUILDS ? 0 : least_heap();

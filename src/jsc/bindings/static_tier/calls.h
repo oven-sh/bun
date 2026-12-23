@@ -160,7 +160,7 @@ static u64 room_for(const Natives::Value& value) {
 INLINE B may_lack_room(const Natives::Value& value) {
   if (std::holds_alternative<double>(value.held)) return false;
   auto* text = std::get_if<String>(&value.held);
-  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + LOWER_PAGES;
+  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + last_heap_end() / PAGE;
 }
 // A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
 OUTLINE B refuses_result(u32 number, Natives::Value& value) {

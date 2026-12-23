@@ -136,6 +136,11 @@ RARE void find_unused_symbols(B has_much_text = false, u32 reason = FULLY) {
   for (u64 n = symbol_bytes / 16; n--;) sweep(n);
   if (has_weak_symbols) most_weakened = (1 << 15) + 2 * (symbol_bytes / 16 + far_symbols.length - unused_symbols.length) + marked_bytes / 512;
 }
+// The marker reads 64 bits for each field, even for the last one.
+static B provide_symbols(u64 bytes) {
+  NO_ROOT u64 end;
+  return provide_up_to(end = end ?: (u64)NEW_SYMBOLS, std::min((u64)NEW_SYMBOLS + bytes + sizeof(R), WIDE_UNITS));
+}
 static void add_far_symbols(P example, u32 count) {
   while (count--) {
     auto blank = [](u64 size) { return (P)memset(new_cell(size, true), 0, size); };
@@ -166,8 +171,7 @@ RARE void add_symbols(P example) {
   }
   if (is_full && !is_prebuilding) return add_far_symbols(example, PAGE / 16);
   if (is_prebuilding) lasting_bytes = symbol_bytes + 2 * SEGMENT;
-  // The marker reads 64 bits for each field, even for the last one.
-  if (is_full || mprotect(NEW_SYMBOLS + symbol_bytes, SEGMENT + sizeof(R), PROT_READ | PROT_WRITE)) die("out of memory: too many symbols");
+  if (is_full || !provide_symbols(symbol_bytes + SEGMENT)) die("out of memory: too many symbols");
 }
 // It may still have the fields of an earlier one.
 INLINE P take_symbol(P example) {

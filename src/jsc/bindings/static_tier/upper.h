@@ -7,7 +7,7 @@ static B was_heap_refused;
 // The tables of the collector are for the addresses below this.
 static u64 end_of_marks;
 KEPT_VARIABLES
-INLINE B may_extend_heap(void) { return UPPER_END > UPPER && !has_finished && !census && !zones && !program.finds_dangling && may_go_outside(); }
+INLINE B may_extend_heap(void) { return UPPER_END > UPPER && last_heap_end() == HEAP_END && !has_finished && !census && !zones && !program.finds_dangling && may_go_outside(); }
 INLINE u64 last_page_limit(void) { return may_extend_heap() && !was_heap_refused ? PAGE_LIMIT : page_limit(); }
 
 INLINE u64 size_of_marks(u64 end) { return 3 * (end / 64) + end / CARD + SEGMENT; }
@@ -18,6 +18,7 @@ static void place_marks(P room, u64 end) {
   ripe_bits = older_bits + size / 16;
 }
 static B extend_marks(u64 end) {
+  if (lean.is_on) return fit_tables(end);
   if (end <= end_of_marks) return true;
   P room = (P)mmap(0, size_of_marks(end), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (room == MAP_FAILED) return false;
@@ -34,14 +35,15 @@ static B extend_marks(u64 end) {
 
 // Under a limit on addresses, a step must leave what its collections are going to map.
 static B may_map_heap_to(u64 end) {
+  if (lean.is_on) return (end - mapped_end()) / 2 * 3 + i64_max(0, needed_mark_stack() - mark_stack_size) + (64 << 20) < still_allowed().least();
   u64 size = end - heap_end() + size_of_marks(end) + i64_max(0, mark_stack_for(end) / 4 * 5 - mark_stack_size) + (64 << 20);
   void* room = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   return room != MAP_FAILED && !munmap(room, size);
 }
 // As below, a little more is readable than is used.
 static B map_heap_to(u64 end) {
-  if (!may_map_heap_to(end)) return false;
-  P from = R_P(heap_end() + MAX_SYSTEM_PAGE);
+  if ((state.heap_end < HEAP_END && !grow_heap(HEAP_END)) || !may_map_heap_to(end)) return false;
+  P from = R_P(heap_end() + (lean.is_on ? SEGMENT : MAX_SYSTEM_PAGE));
   u64 size = end - heap_end();
   P room = (P)mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (room == MAP_FAILED) return false;
@@ -75,5 +77,5 @@ RARE B could_extend_heap(u64 bytes) {
 static i64 plan_room(Marker& m) {
   u64 used = state.used_pages * PAGE;
   if (upper_size || !m.is_young()) extend_heap_to(std::min(HEAP + used + used / (upper_size ? 4 : 16), UPPER_END));
-  return heap_end() - HEAP - used;
+  return heap_end() - HEAP - used - (lean.is_on && !program.lower_room ? pages_in_gap * PAGE : 0);
 }

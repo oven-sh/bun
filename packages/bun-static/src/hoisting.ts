@@ -388,12 +388,15 @@ class Track {
     const kind = kindOf(whole);
     const constant = (n: number) => this.#hoist("Const", kind, BigInt.asIntN(kind === "w" ? 32 : 64, BigInt(n)));
     const start = isNear ? 0 : offset;
-    const isWithin = (from: number, to: number, add: (...line: Line) => Line) =>
-      add("Below", add("Sub", whole, constant(from - start)), constant(to - from - REACH - 8));
-    const inHeap = isWithin(RUNTIME.STACK_BOTTOM, RUNTIME.HEAP_END, (...line) => this.#hoist(...line));
+    const isWithin = (from: number, size: Line, add: (...line: Line) => Line) =>
+      add("Below", add("Sub", whole, constant(from - start)), size);
+    // It only ever rises.
+    const heapEnd = this.#hoist("Load", kind, this.#hoist("Const", "i", BigInt(RUNTIME["&state.heap_end"])), 0, 0);
+    const heapSize = this.#hoist("Sub", heapEnd, constant(RUNTIME.STACK_BOTTOM + REACH + 8));
+    const inHeap = isWithin(RUNTIME.STACK_BOTTOM, heapSize, (...line) => this.#hoist(...line));
     const aside: Line[] = [];
     const add = (...line: Line) => (aside.push(line), line);
-    let elsewhere = isWithin(RUNTIME.IMAGE, this.imageEnd, add);
+    let elsewhere = isWithin(RUNTIME.IMAGE, constant(this.imageEnd - RUNTIME.IMAGE - REACH - 8), add);
     if (kind === "i") {
       const size = add("Load", "i", add("Const", "i", RUNTIME["&state.upper_size"]), 0, 0);
       const isUpper = add("Below", add("Sub", whole, add("Const", "i", 2 ** 32 - REACH - 8 - start)), size);

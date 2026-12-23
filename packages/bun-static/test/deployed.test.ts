@@ -65,12 +65,8 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
   test("says why it cannot start", async () => {
     using cwd = await build("console.log(typeof new HTMLRewriter());");
     const refusal = (reason: string) => ({ stdout: "", stderr: expect.stringContaining(reason), exitCode: 70 });
-    for (const [limit, enough] of Object.entries({ "-d": 12, "-v": 6 })) {
-      const within = (gigabytes: number) =>
-        run(cwd, ["sh", "-c", 'ulimit "$0" "$1"; exec ./main', limit, String(gigabytes << 20)]);
-      expect(await within(2)).toEqual(refusal(`(ulimit ${limit}) is too low. Raise it to ${enough} GB`));
-      expect(await within(enough)).toEqual({ stdout: "object\n", stderr: "", exitCode: 0 });
-    }
+    const { stderr, exitCode } = await run(cwd, ["sh", "-c", "ulimit -d 20000; exec ./main"]);
+    expect([stderr, exitCode]).toEqual([expect.stringContaining("(ulimit -d) is too low"), 70]);
     // As llvm-strip does, since the image is in no segment.
     const [file, mark] = [readFileSync(join(String(cwd), "main")), "bun static tier image:\0\0"];
     truncateSync(join(String(cwd), "main"), file.readUIntLE(file.indexOf(mark) + mark.length, 6));

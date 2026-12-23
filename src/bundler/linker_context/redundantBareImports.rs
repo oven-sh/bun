@@ -17,10 +17,12 @@
 //! Any code can make such a `require()`, also code that is not in the bundle, and what it loads
 //! can reach an `import()` through a value. So two rules, one for each side:
 //!
-//! - Whatever starts the load, an entry point's chunk keeps the import of a chunk that one of
-//!   its files imports where no chunk prints that import (`bare_importers`). Every file then
-//!   has what its own imports name, as in the unbundled program, which is all that the
-//!   unbundled program has in such a load.
+//! - Whatever starts the load, an entry point's chunk keeps the import of a chunk that a file
+//!   of the chunks it loads imports where no chunk prints that import (`bare_importers`).
+//!   Every file then has what its own imports name, as in the unbundled program, which is all
+//!   that the unbundled program has in such a load. The chunks that it loads say which files
+//!   those are, not the entry bits: a fold takes the bit of an entry point off a file that it
+//!   still loads.
 //! - Where the linker sees a `require()` that can start one, no list gets shorter: a split
 //!   `require()`, or the `require()` of a module that is not bundled. And the file of a user
 //!   entry point can be the target of one that it does not see (`LOADED_BY_REQUIRE`).
@@ -152,8 +154,9 @@ pub(crate) struct RedundantBareImports {
     /// same. Filled when a walk first gets there; `(u32::MAX, _)` before.
     entry_imports_at: Vec<(u32, u32)>,
     entry_imports: Vec<u32>,
-    /// Per chunk, the files with an import of one of its files for which their own chunk prints
-    /// nothing: only an import of an entry point's chunk stands for it.
+    /// Per chunk, the chunks with a file that imports one of its files, where the importer's
+    /// chunk prints nothing for that import: only an import of an entry point's chunk stands
+    /// for it.
     bare_importers: Lists,
 
     // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
@@ -179,10 +182,13 @@ pub(crate) struct RedundantBareImports {
 
 /// The module of `record` is not bundled, and not one that the runtime provides: it may have a
 /// top-level `await` of its own, and code that calls back into the bundle while it loads. Not
-/// one that was not found either: the record of that prints a `throw`.
+/// one that was not found either: the record of that prints a `throw`, unless it is of a
+/// `require` under another name, which looks again at run time.
 fn is_of_external_module(record: &ImportRecord) -> bool {
+    let looks_at_run_time =
+        ImportRecordFlags::WAS_ALIASED_REQUIRE | ImportRecordFlags::WAS_UNRESOLVED;
     !record.source_index.is_valid()
-        && !record.path.is_disabled
+        && (!record.path.is_disabled || record.flags.contains(looks_at_run_time))
         && !record
             .flags
             .intersects(ImportRecordFlags::IS_UNUSED | ImportRecordFlags::IMPORTS_CHUNK)
@@ -294,23 +300,43 @@ impl RedundantBareImports {
 
         Self::find_loaded_by_require(c, chunks, chunk_metas, chunk_of_file, &mut flags);
 
+        // A file that prints nothing has no chunk. What it loads counts as loaded by the files
+        // that load it, and by the entry point if it is one.
+        let mut owner_of_file = chunk_of_file.to_vec();
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let owner = &mut owner_of_file[chunk.entry_point.source_index() as usize];
+            if chunk.content.is_javascript() && chunk.is_entry_point() && *owner == u32::MAX {
+                *owner = chunk_index as u32;
+            }
+        }
         let mut bare_importers: Vec<(u32, u32)> = Vec::new();
+        let mut passed_for = vec![u32::MAX; chunk_of_file.len()];
+        let mut passed: Vec<u32> = Vec::new();
         for source_index in c.graph.reachable_files.iter() {
             let file = source_index.get();
-            let importer = chunk_of_file[file as usize];
-            let printed = chunks
-                .get(importer as usize)
-                .map(|it| it.content.javascript());
-            c.for_each_file_loaded_by(file, |other_file| {
-                let other = chunk_of_file[other_file as usize];
-                let binds = |js: &chunk::JavaScriptChunk| {
-                    let items = js.imports_from_other_chunks.get(&other);
-                    items.is_some_and(|items| !items.is_empty())
-                };
-                if other != u32::MAX && other != importer && !printed.is_some_and(binds) {
-                    bare_importers.push((other, file));
-                }
-            });
+            let importer = owner_of_file[file as usize];
+            if importer == u32::MAX {
+                continue;
+            }
+            let printed = &chunks[importer as usize]
+                .content
+                .javascript()
+                .imports_from_other_chunks;
+            passed.push(file);
+            while let Some(loader) = passed.pop() {
+                c.for_each_file_loaded_by(loader, |other_file| {
+                    let other = chunk_of_file[other_file as usize];
+                    if other == u32::MAX {
+                        if core::mem::replace(&mut passed_for[other_file as usize], file) != file {
+                            passed.push(other_file);
+                        }
+                    } else if other != importer
+                        && printed.get(&other).is_none_or(|it| it.is_empty())
+                    {
+                        bare_importers.push((other, importer));
+                    }
+                });
+            }
         }
 
         let mut imports = Lists {
@@ -560,8 +586,6 @@ impl RedundantBareImports {
 
         self.items.clear();
         let mut floor = 0;
-        let entry_point_id = chunk.entry_point.entry_point_id() as usize;
-        let file_entry_bits = c.graph.files.items_entry_bits();
         let mut segments = self.segments.iter().peekable();
         for (item, &other) in self.list.iter().enumerate() {
             let evaluates = segments.next_if(|segment| segment.item == item as u32);
@@ -573,7 +597,7 @@ impl RedundantBareImports {
             } else if flags & LOADED_BY_REQUIRE != 0 && evaluates.is_none() {
                 Some(Kept::LoadedByRequire)
             } else if (self.bare_importers.of(other as usize).iter())
-                .any(|&file| file_entry_bits[file as usize].is_set(entry_point_id))
+                .any(|&importer| self.seen[importer as usize] == epoch)
             {
                 Some(Kept::OnlyImport)
             } else {

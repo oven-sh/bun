@@ -51,6 +51,15 @@ if (!process.env.IS_SEALED) make("Math.floor = Array.prototype.join = () => 'cha
 show(() => floor(1.5));
 
 // The evaluator keeps the rest.
+show(() => make("return typeof anonymous")());
+show(() => make("var f; (f) = function () {}; return f.name")());
+show(() => make("return typeof arguments[k]", "k")("callee"));
+show(() => make("delete arguments.callee; return typeof arguments.callee")());
+show(() => make("return o.apply(this, arguments)", "o")({ apply: (_, list) => Array.isArray(list) }));
+show(() => make("return this instanceof C", "C").call(1, Number));
+show(() => make("class A { [o.x = 1]() {} }", "o")(Object.freeze({})));
+show(() => new Set([0, 1].map(make("function* g() {} return Object.getPrototypeOf(g())"))).size);
+show(() => make("return { --slot_bytes: 1 }".replace("--", "__"))());
 show(() => make("with (o) return a", "o")({ a: 1 }));
 show(() => make("{ function f() {} } return typeof f")());
 show(() => (make("undeclared = 3")(), globalThis.undeclared));

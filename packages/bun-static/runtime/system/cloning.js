@@ -144,7 +144,11 @@ class Copier {
   }
 
   /** parcels.js overrides these two. */
-  special(x) {}
+  special(x) {
+    const place = $hasThreads && $prelude.placeOfShared(x);
+    if (place)
+      return $optional("./threads").sharedBuffers().bufferIn(place.window, place.offset, $prelude.sizeOfBuffer(x));
+  }
 
   unknown(x) {
     throw UNKNOWN;
@@ -242,6 +246,12 @@ function cloneWithOptions(x, options, hasOptions) {
   const { transfer } = options;
   if ($isObject(transfer) && !Array.isArray(transfer) && typeof transfer[Symbol.iterator] === "function")
     return [structuredClone(x, { transfer: [...transfer] })];
+  if ($hasThreads && $hasPortBrand && Array.isArray(transfer) && transfer.some($hasPortBrand))
+    return [
+      $optional("./threads")
+        .parcels()
+        .cloneThroughPipe(x, [...transfer]),
+    ];
   const list = transferList(transfer);
   if (list && list.every(types.isArrayBuffer)) return (!list.length && plainClone(x)) || clone(x, list);
 }

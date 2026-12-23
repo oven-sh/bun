@@ -57,6 +57,8 @@ class Handler {
   constructor(C, words) {
     this.C = C;
     this.words = words;
+    /** If another thread could see half of an element. */
+    this.shared = $hasThreads && $prelude.placeOfShared(words.buffer) && $optional("./threads").sharedBuffers();
   }
   get(target, key, view) {
     if (key in METHODS) return METHODS[key];
@@ -67,6 +69,7 @@ class Handler {
     if (key === Symbol.toStringTag) return C.name;
     const at = indexIn(key);
     if (at !== undefined && !this.has(target, key)) return;
+    if (at !== undefined && this.shared) return this.shared.atomically("load", view, at);
     if (at !== undefined)
       return (
         (BigInt(C === BigInt64Array ? words[2 * at + 1] : words[2 * at + 1] >>> 0) << 32n) + BigInt(words[2 * at] >>> 0)
@@ -74,9 +77,10 @@ class Handler {
     if (!Object.hasOwn(Object.getPrototypeOf(C.prototype), key)) return target[key];
     return (...args) => $prelude.engine("call", target[key], view, ...args);
   }
-  set(target, key, value) {
+  set(target, key, value, view) {
     const at = indexIn(key);
     if (at === undefined) return Reflect.set(target, key, value);
+    if (this.shared && this.has(target, key)) return (this.shared.atomically("store", view, at, value), true);
     return (store(this.words, Number.isInteger(at) ? at : -1, toBigInt(value)), true);
   }
   has(target, key) {
@@ -102,7 +106,7 @@ function viewOf(C, words) {
 function newBigView(C, buffer, from = 0, count) {
   const size = $prelude.sizeOfBuffer(buffer);
   if (size === undefined || typeof from !== "number" || from < 0 || from % 8 !== 0) return;
-  // Only the engine can start another thread, which could see half of an element.
+  // A thread of the engine could see half of an element.
   if ($prelude.engineLeads() && isSharedArrayBuffer(buffer)) return;
   if (count === undefined) count = (size - from) / 8;
   if (Number.isInteger(count) && count >= 0 && from + 8 * count <= size)

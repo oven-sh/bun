@@ -5,7 +5,7 @@
 // They are in parts of their own, which see none of the program's variables.
 import { lastUpTo, Origins, OwnOrigins, UNWRITTEN } from "../origins";
 import { Checked, parse } from "../parse";
-import { children, isFunction, type Node } from "../scope";
+import { children, contains, isClass, isFunction, type Node } from "../scope";
 import { makeSloppy, resolveAlone } from "../sloppy";
 
 /** In characters. One takes about three bytes of the executable. */
@@ -13,7 +13,7 @@ const MAX_TOTAL = 1 << 20;
 export const MAKER = "__foreseen";
 const OF_CONSTRUCTOR = /^(async )?function\*? anonymous\(/;
 /** To the compiler these mean more than they do to the engine. */
-const [DIRECTIVE, GLOBAL_NAME] = [/["']use (?!strict["'])/, /^((eval|require|module|exports)$|__|\$)/];
+const [DIRECTIVE, GLOBAL_NAME] = [/["']use (?!strict["'])|__slot_/, /^((eval|require|module|exports)$|__|\$)/];
 
 interface Text {
   text: string;
@@ -24,13 +24,39 @@ interface Text {
 }
 const HEAD = '() { "use sloppy"; return ';
 
+/** Whether compiled code would take a shortcut there that a program could notice. The evaluator takes none. */
+function isApproximated(n: Node, made: Node) {
+  const { v, parent: p } = n;
+  // Its name is no variable.
+  if (v?.kind === "self") return n.isUse && v.fn === made.fn;
+  if (v?.kind === "this") return v.fn.isSloppy && v.refs[0].node === n && p.operator === "instanceof";
+  if (v && p.callee?.property?.name === "apply" && p.arguments[1] === n)
+    return v.kind === "arguments" || v.fn.node.params?.at(-1)?.argument?.v === v;
+  if (v?.kind === "arguments" && p.object === n)
+    return p.computed ? !isNumeric(p.property) : p.property.name === "callee";
+  // In parentheses, a variable does not give its name.
+  if (n.type === "AssignmentExpression" || n.type === "AssignmentPattern")
+    return n.left.name && n.left.start > n.start && (isFunction(n.right) || isClass(n.right));
+  if (isClass(n))
+    return [n.superClass, ...n.body.body.map((m: Node) => m.computed && m.key)].some(x => x && !isPath(x));
+  return n.generator && n !== made;
+}
+const isPath = (n: Node): boolean => !!n.name || n.type === "Literal" || (!!n.property && children(n).every(isPath));
+/** A number, or a counter. */
+const isNumeric = ({ value, v }: Node) =>
+  typeof value === "number" ||
+  (typeof v?.refs === "object" &&
+    contains(v.fn.node, d => d.id?.v === v && typeof d.init?.value === "number") &&
+    v.refs.every(({ node }: { node: Node }) => !node.written || node.parent.type === "UpdateExpression"));
+
 /** Undefined if the bundler would have to do something to it, or it is invalid. */
 function examine(text: string): Text | undefined {
   if (!OF_CONSTRUCTOR.test(text) || DIRECTIVE.test(text) || text.includes(UNWRITTEN) || !text.isWellFormed()) return;
   const head = `function ${MAKER}${HEAD}`;
   const [source, sloppyEnds] = [head + text + "}", [] as number[]];
-  const fits = (n: Node): boolean => {
+  const fits = (n: Node, made = n): boolean => {
     if (n.isUse && (n.v ? n.name === MAKER : GLOBAL_NAME.test(n.name) || n.written)) return false;
+    if (isApproximated(n, made)) return false;
     // Each time that the text is evaluated, a template gets another object.
     if (/^(TaggedTemplate|Import)Expression/.test(n.type) || n.meta?.name === "import" || /using/.test(n.kind))
       return false;
@@ -39,7 +65,7 @@ function examine(text: string): Text | undefined {
     if (n.static && isFunction(n.value ?? n) && !/^static [^\s/]/.test(source.substr(n.start, 8))) return false;
     if (/^Function/.test(n.type) && n.fn.isSloppy && !n.async && !n.generator && !n.parent.method)
       if (!/^[gs]et$/.test(n.parent.kind)) sloppyEnds.push(n.end - head.length);
-    return children(n).every(fits);
+    return children(n).every(child => fits(child, made));
   };
   try {
     Checked.parse(source, { ecmaVersion: "latest", sourceType: "module" });

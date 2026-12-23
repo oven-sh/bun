@@ -4,7 +4,9 @@
 function withoutEngine(operation, values) {
   "use shared";
   const isCall = operation === "call" || operation === "read";
-  const f = isCall ? values[0] : operation === "construct" && values[0] === values[1] && values[0];
+  const f = isCall
+    ? values[0]
+    : operation === "construct" && (values[0] === values[1] || values[1] === SharedArrayBuffer) && values[1];
   return typeof f === "function" && isBuiltin(f)
     ? SYSTEM_HOOKS.fallbacks()[isCall ? "call" : "construct"](values)
     : isCall

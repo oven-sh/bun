@@ -1,6 +1,7 @@
 // A case runs in the main thread, and a job in a worker. Only those that start with "engine" may need that.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
+import { openSync, readFileSync } from "node:fs";
 import threads, { Worker as NodeWorker, parentPort, receiveMessageOnPort } from "node:worker_threads";
 import { describe, ofEngine, plain } from "./values.mjs";
 
@@ -76,6 +77,11 @@ async function stopAll(withEngine) {
 }
 
 export const jobs = {
+  readPaths: paths => post(paths.map(path => attempt(() => post(readFileSync(path, "utf8"))) === true)),
+  lastWords() {
+    for (let n = 0; n < 5; n++) console.log(n);
+    throw undefined;
+  },
   echo: () => parentPort.on("message", x => post(x, x?.port2 && [x.port2])),
   end([name, withEngine]) {
     if (withEngine) startEngine();
@@ -166,6 +172,20 @@ export const jobs = {
 
 /** The test does more for these than to compare them. */
 export const special = {
+  inherited: () => follow(start("readPaths", ["/dev/fd/9", `/dev/fd/${openSync("/dev/null")}`])),
+  backlog() {
+    for (const text of ["", "x".repeat(10000)]) {
+      const [slow, fast] = [new MessageChannel(), new MessageChannel()];
+      for (let n = 0; n < (text ? 5e3 : 2e6); n++) {
+        if (text || n % 1000 === 0) slow.port1.postMessage(n);
+        (fast.port1.postMessage(text), receiveMessageOnPort(fast.port2));
+      }
+      let count = 0;
+      const [, kilobytes] = /RssShmem:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"));
+      while (receiveMessageOnPort(slow.port2)?.message === count * (text ? 1 : 1000)) count++;
+      console.log(count, kilobytes < 4000);
+    }
+  },
   async lasting() {
     await Promise.all(Object.keys(BUSY).map(name => once(start("busy", [name]), "message")));
     console.log("ready");
@@ -187,6 +207,17 @@ export const special = {
 };
 
 export const cases = {
+  lastWords: () => start("lastWords").on("error", error => (console.log(error), process.exit())),
+  clones() {
+    const [{ port1, port2 }, other] = [new MessageChannel(), new MessageChannel()];
+    const cells = new Int32Array(new (class extends SharedArrayBuffer {})({ valueOf: () => 8 }));
+    const port = structuredClone(port1, { transfer: [port1] });
+    const tagged = { [Symbol.toStringTag]: "Own", 2: /a/g, 1: structuredClone(cells), port: other.port1 };
+    port.postMessage(tagged, [other.port1]);
+    const { message } = receiveMessageOnPort(port2);
+    message.port.postMessage((message[1][0] = 7));
+    console.log(Object.keys(message), message[2], cells, receiveMessageOnPort(other.port2));
+  },
   values: () => echoAll(plain),
   endings: () => endAll(false),
   stops: () => stopAll(false),

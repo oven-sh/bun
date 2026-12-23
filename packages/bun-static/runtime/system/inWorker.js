@@ -60,8 +60,10 @@ function setParentPort(port) {
   parentPort.isHeldBack = true;
 }
 
+const streams = [];
 function setStdioPorts(ports) {
-  $ofWorker.stream = fd => require("builtins/ProcessObjectInternals").getNodeWorkerStdioStream(process, fd, ports);
+  $ofWorker.stream = fd =>
+    (streams[fd] = require("builtins/ProcessObjectInternals").getNodeWorkerStdioStream(process, fd, ports));
 }
 
 // Questions of the parent
@@ -98,6 +100,8 @@ function reportUncaught(error) {
     error = other;
   }
   $prelude.fire(target, new ErrorEvent("error", { message, error }));
+  // The parent may exit as soon as it hears of the error.
+  for (const stream of streams.slice(1)) stream?.[require("internal/worker/stdio").kFlushSync]();
   $sys.refuseToStop();
   try {
     const code = $isObject(error) && error.code;

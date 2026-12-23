@@ -149,7 +149,7 @@ function construct(C, a, b, c) {
   if (C === TextDecoder) return $optional("./decoders")?.newDecoder(a, b);
   if (C === Intl.Segmenter) return require("./intl").newSegmenter(a, b);
   if (C === Intl.Collator) return $optional("./collation")?.newCollator(a, b);
-  if (C === SharedArrayBuffer && $hasThreads && !$isObject(a) && b?.maxByteLength === undefined) {
+  if (C === SharedArrayBuffer && $hasThreads && b?.maxByteLength === undefined) {
     const length = Math.trunc(a) || 0;
     if (length >= 0 && length <= 2 ** 29) return $optional("./threads").sharedBuffers().newSharedBuffer(length);
   }
@@ -262,7 +262,12 @@ module.exports = {
     if (operands.length > 2) refuse(require("./refusals").ofCall(f, self, a, b));
     return operands;
   },
-  construct: operands => construct(operands[1], operands[2], operands[3], operands[4]) ?? operands,
+  construct(operands) {
+    // Only a SharedArrayBuffer gets here for a derived class.
+    const isDerived = operands[0] !== operands[1];
+    const made = isDerived && !$hasThreads ? undefined : construct(operands[1], operands[2], operands[3], operands[4]);
+    return made && isDerived ? Object.setPrototypeOf(made, operands[0].prototype) : (made ?? operands);
+  },
   request: (operation, operands) => request(operation, ...operands) ?? operands,
   answer: (...question) => answer(...question) ?? refuse(require("./refusals").ofQuestion(...question)),
   newMeta: () => require("./loading").newMeta(),

@@ -184,15 +184,59 @@ static void runZygote()
     }
 }
 
+// Those that the program has inherited, by their inodes. It may have been told their paths in /dev/fd.
+constexpr int firstOwnDescriptor = 128;
+static std::array<uint32_t, firstOwnDescriptor> inherited;
+
+static uint32_t fingerprintOf(int fd)
+{
+    // Not fstat, which old versions of glibc lack.
+    struct stat info;
+    return syscall(SYS_fstat, fd, &info) ? 0 : static_cast<uint32_t>(info.st_ino + 0x9e3779b1 * info.st_dev) << 1 | 1;
+}
+
+static void noteInherited()
+{
+    pollfd all[firstOwnDescriptor];
+    for (int fd = 0; fd < firstOwnDescriptor; fd++)
+        all[fd] = { fd > STDERR_FILENO ? fd : -1, 0, 0 };
+    if (poll(all, firstOwnDescriptor, 0) < 0)
+        return;
+    for (auto& one : all) {
+        if (one.fd >= 0 && !(one.revents & POLLNVAL))
+            inherited[one.fd] = fingerprintOf(one.fd);
+    }
+}
+
+// Leaves only its path, which does not keep a pipe open.
+static bool keepPathOf(int fd)
+{
+    if (!inherited[fd] || inherited[fd] != fingerprintOf(fd))
+        return false;
+    char path[32] = "/proc/self/fd/";
+    std::to_chars(path + strlen(path), std::end(path), fd);
+    int other = open(path, O_PATH | O_CLOEXEC);
+    return other >= 0 && (dup3(other, fd, O_CLOEXEC), close(other), true);
+}
+
 // A new worker only keeps stdio. Its own descriptors get high numbers, so that to use one of the main thread's by mistake is likely to fail.
 static void dropDescriptors()
 {
-    if (rlimit limit; bun_close_range(STDERR_FILENO + 1, ~0u, 0) && !getrlimit(RLIMIT_NOFILE, &limit)) {
-        for (int fd = statusOf(ownPid(), "\nFDSize:").value_or(std::min<rlim_t>(limit.rlim_max, 1 << 16)); fd > STDERR_FILENO; fd--)
+    int first = STDERR_FILENO + 1;
+    for (int fd = first; fd < firstOwnDescriptor; fd++) {
+        if (!keepPathOf(fd))
+            continue;
+        while (first++ < fd)
+            close(first - 1);
+    }
+    if (rlimit limit; bun_close_range(first, ~0u, 0) && !getrlimit(RLIMIT_NOFILE, &limit)) {
+        for (int fd = statusOf(ownPid(), "\nFDSize:").value_or(std::min<rlim_t>(limit.rlim_max, 1 << 16)); fd >= first; fd--)
             close(fd);
     }
     if (rlimit limit; !getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_max > 1024) {
-        for (int fd = aboveStdio(open("/dev/null", O_PATH | O_CLOEXEC)); fd >= 0 && fd < 127;)
+        // A link cannot be opened again by way of /dev/fd.
+        int link = open("/proc/self", O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        for (int fd = aboveStdio(link < 0 ? open("/dev/null", O_PATH | O_CLOEXEC) : link); fd >= 0 && fd < firstOwnDescriptor - 1;)
             fd = fcntl(fd, F_DUPFD_CLOEXEC, fd);
     }
 }
@@ -252,6 +296,7 @@ void startZygote()
     // As bun_initialize_process() will. To enlarge a table that is shared takes milliseconds.
     if (int fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 1023); fd >= 0)
         close(fd);
+    noteInherited();
     // With descriptors of its own, it would keep open what the program closes.
     pid_t zygote = cloneProcess(CLONE_FILES | ownSignal);
     hasZygote = zygote >= 0;

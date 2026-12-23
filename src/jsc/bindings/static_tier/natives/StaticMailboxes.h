@@ -101,6 +101,10 @@ struct End {
     Delivery delivery;
     std::atomic<Closed> closed;
     Envelopes inbox;
+    // For those of a backlog.
+    Cutter cutter;
+    // Whether the last message was at the start of a unit.
+    bool isLastFirst;
     // These come first. Only the thread that has this end uses them, and needs no lock.
     Envelopes taken;
 
@@ -173,7 +177,7 @@ static void trimLater(bool isNeeded)
 }
 
 // The former are soon gone, and one of the latter would keep all of their unit.
-static Cutter forEnvelopes, forOthers;
+static Cutter forEnvelopes[2], forOthers;
 
 static void* tryAllocate(Cutter& cutter, size_t size)
 {
@@ -338,6 +342,7 @@ static Envelopes closeOnly(End& end, Closed how)
         Locked locked(end.pipe->lock);
         end.owner = nullptr, end.closed = how;
         left.append(std::exchange(end.inbox, {}));
+        trimLater(end.cutter.finish(shared->arena));
         if (auto& other = end.other(); other.owner)
             tell(*other.owner, other.handle, News::OtherClosed);
         isLast = end.other().closed != Closed::No;
@@ -416,6 +421,7 @@ static bool hasMessage(uint32_t handle, bool endsDrain)
         return end;
     Locked locked(end->pipe->lock);
     end->taken = std::exchange(end->inbox, {});
+    trimLater(end->cutter.finish(shared->arena));
     if (!end->taken.first && endsDrain && end->delivery == Delivery::DrainScheduled)
         end->delivery = Delivery::Idle;
     return end->taken.first;
@@ -443,7 +449,7 @@ static Envelope *draft, *opened;
 
 static Envelope* newEnvelope(size_t size, size_t count)
 {
-    auto* room = size < Arena::size && count < 1 << 24 ? tryAllocate(forEnvelopes, sizeof(Envelope) + count * sizeof(Held) + size) : nullptr;
+    auto* room = size < Arena::size && count < 1 << 24 ? tryAllocate(forEnvelopes[size > 512], sizeof(Envelope) + count * sizeof(Held) + size) : nullptr;
     if (!room)
         return nullptr;
     auto* envelope = new (room) Envelope { nullptr, size, count };
@@ -479,10 +485,24 @@ static bool draftHasPortOf(uint32_t handle)
     return draft && end && std::ranges::any_of(draft->attachments(), [&](Held held) { return held.kind() == Held::Port && held.as<End>()->pipe == end->pipe; });
 }
 
+// Among messages for others, each one that waits would keep a unit of its own.
+static Envelope* nextToBacklog(End& to, Envelope* envelope)
+{
+    if (to.inbox.count < 4)
+        return envelope;
+    auto* start = reinterpret_cast<uint8_t*>(envelope);
+    size_t size = std::to_address(envelope->bytes().end()) - start;
+    // The first of a unit may yet be followed by others.
+    size_t gap = std::min<size_t>(start - std::to_address(to.inbox.last->bytes().end()), to.cutter.unit ? unitSize : reinterpret_cast<uintptr_t>(start) % unitSize);
+    bool wasFirst = std::exchange(to.isLastFirst, !(reinterpret_cast<uintptr_t>(start) % unitSize));
+    void* room = size <= unitSize / 8 && (gap > 8 * size || (wasFirst && to.isLastFirst)) ? tryAllocate(to.cutter, size) : nullptr;
+    return room ? (memcpy(room, start, size), deallocate(envelope), static_cast<Envelope*>(room)) : envelope;
+}
+
 static bool deliver(End& to, Envelope* envelope)
 {
     Locked locked(to.pipe->lock);
-    return to.closed == Closed::No && (to.inbox.append(envelope), scheduleDrain(to), true);
+    return to.closed == Closed::No && (to.inbox.append(nextToBacklog(to, envelope)), scheduleDrain(to), true);
 }
 
 // Without a port, it is discarded. Returns whether this thread now has a notice from itself.
@@ -594,8 +614,10 @@ static bool beginWait(Waiter& waiter, uint32_t handle, size_t offset, Bytes expe
         return false;
     waiter.block = block.data(), waiter.address = &block[offset];
     Locked locked(waitersAt(waiter.address).lock);
+    // Either this sees the new value, or notifyWaiters sees that there is a waiter.
+    waitersAt(waiter.address).append(&waiter), std::atomic_thread_fence(std::memory_order_seq_cst);
     uint64_t found = expected.size() == 4 ? __atomic_load_n(reinterpret_cast<const uint32_t*>(waiter.address), __ATOMIC_SEQ_CST) : __atomic_load_n(reinterpret_cast<const uint64_t*>(waiter.address), __ATOMIC_SEQ_CST);
-    return !memcmp(&found, expected.data(), expected.size()) && (waitersAt(waiter.address).append(&waiter), true);
+    return !memcmp(&found, expected.data(), expected.size()) || (waitersAt(waiter.address).remove(&waiter), false);
 }
 
 // Returns whether it has been notified.
@@ -654,6 +676,9 @@ static double notifyWaiters(uint32_t handle, size_t offset, double most)
 {
     Bytes block = sharedBlock(handle);
     if (offset >= block.size())
+        return 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!__atomic_load_n(&waitersAt(&block[offset]).first, __ATOMIC_RELAXED))
         return 0;
     double count = 0;
     Vector<Waiter*, 16> blocked;
@@ -725,7 +750,8 @@ static void closeEverything()
         closeHandle(handle, Closed::ByRequest);
     if (blockingWaiter)
         deallocate(std::exchange(blockingWaiter, nullptr));
-    trimLater(forEnvelopes.finish(shared->arena)), trimLater(forOthers.finish(shared->arena));
+    for (auto* cutter : { &forEnvelopes[0], &forEnvelopes[1], &forOthers })
+        trimLater(cutter->finish(shared->arena));
 }
 
 } // namespace Bun::StaticTier::Natives::Threads

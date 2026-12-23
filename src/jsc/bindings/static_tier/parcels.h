@@ -15,7 +15,8 @@ constexpr u32 FIRST_LEAF = 8;
 
 INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : std::span((const u8*)DATA(x), LEN(x) * element_size(x)); }
 
-// It runs none of the program's code, so it can start again once it knows what is mentioned twice.
+// It runs no getter, so it can start again once it knows what is mentioned twice.
+// But parcels.js calls built-ins, which the program may have replaced. So any object may change during "parts_of" and "build".
 struct Writer {
   V parts_of, large = 0;
   u32 most_depth;
@@ -26,7 +27,7 @@ struct Writer {
   HashMap<R, u32> shapes_seen {};
   struct { R shape; u32 number; } recent_shapes[8] {};
   R recent_texts[RECENT_TEXTS] {};
-  u32 kept = 0, records = 0;
+  u32 kept = 0;
   u64 large_bytes = 0;
   // What has been made on the way. Its addresses must not come up again.
   V made = 0;
@@ -66,25 +67,29 @@ struct Writer {
     return true;
   }
   static B is_sent(Property p) { return p.key & 1 ? !(p.flags & UNLISTED) : is_listed(p); }
-  B names(Shape* s) {
+  // For each Record. A shape may change, and after a collection another may be in its place.
+  WTF::Vector<u32, 8> name_counts {};
+  u64 shapes_seen_at = collections;
+  B names(Shape* s, u32& number) {
+    if (UNLIKELY(std::exchange(shapes_seen_at, collections) != collections)) shapes_seen.clear(), zeroBytes(recent_shapes), zeroBytes(recent_texts);
     R shape = P_R((P)s);
     auto& recent = recent_shapes[shape / sizeof(Shape) % std::size(recent_shapes)];
-    if (recent.shape == shape) return put(LikeRecord, recent.number);
+    if (recent.shape == shape) return put(LikeRecord, number = recent.number);
     if (recent.shape) shapes_seen.add(recent.shape, recent.number + 1);
-    if (u32 found = shapes_seen.get(shape)) return recent = { shape, found - 1 }, put(LikeRecord, recent.number);
-    recent = { shape, records++ };
-    put(Record, (u32)std::ranges::count_if(std::span(PROPERTIES(s), s->count), is_sent));
+    if (u32 found = shapes_seen.get(shape)) return recent = { shape, found - 1 }, put(LikeRecord, number = recent.number);
+    recent = { shape, number = name_counts.size() };
+    name_counts.append(std::ranges::count_if(std::span(PROPERTIES(s), s->count), is_sent)), put(Record, name_counts.last());
     for (u32 n = 0; n < s->count; n++)
       if (Property p = PROPERTIES(s)[n]; p.flags & LAZY) return false;
-      else if (is_sent(p) && (p.key & 1 || !text(p.key))) return false;
+      else if (is_sent(p) && !(p.key & 1 ? put(Integer, (i32)p.key >> 1) : text(p.key))) return false;
     return true;
   }
   B record(V o, u32 depth) {
     Shape* s = SHAPE(BODY(o));
-    u32 count = s->count;
-    if (!names(s)) return false;
-    for (u32 n = 0; n < count; n++) if (SHAPE(BODY(o)) != s || s->count != count || (is_sent(PROPERTIES(s)[n]) && !value(FIELD(o, n), depth))) return false;
-    return true;
+    u32 count = s->count, number, sent = 0;
+    if (!names(s, number)) return false;
+    for (u32 n = 0; n < count; n++) if (SHAPE(BODY(o)) != s || s->count != count || (is_sent(PROPERTIES(s)[n]) && (sent++, !value(FIELD(o, n), depth)))) return false;
+    return sent == name_counts[number];
   }
   // Whether it is a literal, or of a class that does not say that it is something else.
   R plain_prototype = REALM->object;
@@ -95,13 +100,17 @@ struct Writer {
       if (!is_record(P_V(R_P(above))) || has_key(P_V(R_P(above)), tag_key)) return false;
     return plain_prototype = first, true;
   }
+  // The copy lists them first, too.
+  static B is_plain_with_indices(V o) {
+    return is_record(o) && std::ranges::all_of(std::span(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count), [](Property p) { return !p.flags && p.key != gap_key() && is_sent(p); });
+  }
   Key tag_key = 0;
   B object(V o, u32 depth) {
     if (is_repeated(o)) return true;
     if (depth++ > most_depth || is_stack_low()) return false;
     if (is_plain_list(o) && std::none_of((Stored*)DATA(o), (Stored*)DATA(o) + LEN(o), [](V x) { return x == HOLE; })) return put(List), items(o, 0, depth);
     if (is_tagged(o, OBJECT_TAG, OBJECT_TAG) && has_plain_class(o))
-      if (V plain = unpacked(o); is_in_order(plain, +ACCESSOR | +WITH_SLOT) && !has_index(SHAPE(BODY(plain)))) return record(plain, depth);
+      if (V plain = unpacked(o); is_in_order(plain, +ACCESSOR | +WITH_SLOT) || is_plain_with_indices(plain)) return record(plain, depth);
     // Nothing else can have the bytes of a view that has no buffer yet.
     if (is_tagged(o, BYTES_TAG, BYTES_TAG) || (is_plain_view(o) && ((Body*)(o + 16))->shape == REALM->empty_shape))
       return put(Elements, (u8)(SHORT_TAG(o) == BYTES_TAG ? U8_TAG : SHORT_TAG(o)), (u32)LEN(o)), contents(o);
@@ -110,7 +119,6 @@ struct Writer {
     u8 kind = V_i64(ELEMENT(parts, 0));
     return add_to(made, parts), put(kind < FIRST_LEAF ? Container : Leaf, kind), items(parts, 1, depth);
   }
-  B has_index(Shape* s) { return s->count && PROPERTIES(s)->key & 1; }
   ALWAYS_INLINE B value(V x, u32 depth) {
     if (V_is_ref(x)) return is_text(x) ? text(x) : object(x, depth);
     if (!V_is_number(x)) return x <= True && put((Step)x);
@@ -139,6 +147,8 @@ struct Reader {
   B has_failed = false;
   // The latter has two items for each Record: its names, and an object with just those once there is one.
   V kept = 0, records = 0;
+  // Those that these objects had then.
+  WTF::Vector<R, 8> shapes;
   V recent_texts[RECENT_TEXTS];
 
   template<typename T> ALWAYS_INLINE T get(void) {
@@ -164,6 +174,7 @@ struct Reader {
     V list = note(place, new_list(count));
     while (count-- && !has_failed) {
       V item = value();
+      if (place && !is_plain_list(list)) return fail();
       part_push(list, item);
     }
     return list;
@@ -171,8 +182,9 @@ struct Reader {
   V record(u32 number, u32 place) {
     V names = ELEMENT(records, 2 * number), model = ELEMENT(records, 2 * number + 1);
     u32 count = LEN(names);
-    if (model) {
-      V o = note(place, new_object(BODY(model)->shape, count ?: 4, [=](P slots) { memset(slots, 0, 8 * count); }));
+    // One that is kept can be reached before it is complete.
+    if (model && !place && BODY(model)->shape == shapes[number] && SHAPE(BODY(model))->count == count && !SHAPE(BODY(model))->flags) {
+      V o = new_object(BODY(model)->shape, count ?: 4, [=](P slots) { memset(slots, 0, 8 * count); });
       for (u32 n = 0; n < count && !has_failed; n++) {
         V member = value();
         FIELD(o, n) = member;
@@ -182,15 +194,16 @@ struct Reader {
     V o = note(place, new_object(REALM->empty_shape, room_for_record(count) ?: 4, with()));
     for (u32 n = 0; n < count && !has_failed; n++) {
       V member = value();
-      put_member(o, (key_at(names, n), ELEMENT(names, n)), member);
+      Key key = key_at(names, n);
+      if (!place || shape_find(SHAPE(BODY(o)), key) < 0) put_member(o, ELEMENT(names, n), member);
     }
-    if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= MAX_LATE_KEYS) ELEMENT(records, 2 * number + 1) = o;
+    if (Shape* s = SHAPE(BODY(o)); !place && !s->flags && s->count == count && count <= MAX_LATE_KEYS) ELEMENT(records, 2 * number + 1) = o, shapes[number] = BODY(o)->shape;
     return o;
   }
   V new_record(u32 place) {
     V names = items(0);
     if (has_failed) return 0;
-    Writer::add_to(records, names), Writer::add_to(records, 0);
+    Writer::add_to(records, names), Writer::add_to(records, 0), shapes.append(0);
     return record(LEN(records) / 2 - 1, place);
   }
   V elements(void) {
@@ -286,7 +299,7 @@ static B parcel_open_window(P window, u32 handle) {
   auto block = Natives::Threads::sharedBlock(handle);
   if (block.empty() || block.size() > MAX_BYTES || !has_room(block.size())) return false;
   u64 count = block.size() / PAGE, start = find_pages(count);
-  claim_pages(start, start, start + count, true), state.pages[start].is_bytes = true;
+  claim_pages(start, start, start + count, false), state.pages[start].is_bytes = true;
   for (u64 n = start; n < start + count; n++) blank_pages[n] = true;
   if (!WebAssembly::alias((P)block.data(), PAGE_START(start), block.size())) return WebAssembly::end_alias(PAGE_START(start), block.size()), false;
   (Parcels::windows = Parcels::windows ?: new WTF::Vector<Parcels::Window>)->append({ (R)(start * PAGE), handle });

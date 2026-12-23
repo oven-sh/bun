@@ -74,7 +74,8 @@ function runWorker(table, loader) {
   if (isWorker) require("./inWorker").run(loader);
 }
 
+const parcels = () => require("./parcels");
 const sharedBuffers = () => require("./sharedBuffers");
 
-module.exports = { start, scripts, runWorker, sharedBuffers };
+module.exports = { start, scripts, runWorker, parcels, sharedBuffers };
 $hasThreads = role !== Role.NONE;

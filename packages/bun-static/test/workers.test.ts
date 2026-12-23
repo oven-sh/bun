@@ -69,6 +69,20 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     expect(stderr).not.toContain("starting the engine");
   });
 
+  test("bear with replaced built-ins", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = await build("patched.mjs", String(directory), "--check");
+    expect(await run([output])).toEqual(await run([bunExe(), source]));
+  });
+
+  test("have the paths of inherited descriptors, and keep a backlog together", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [, output] = await build("main.mjs", String(directory));
+    const { stdout } = await run(["sh", "-c", 'printf piped | "$0" inherited 9<&0', output]);
+    expect(stdout).toMatch(/^message piped\nError ELOOP .*\nmessage \[ true, false \]\nexit 0 -1\n$/);
+    expect((await run([output, "backlog"])).stdout).toBe("2000 true\n5000 true\n");
+  });
+
   test("live and die with the program", async () => {
     using directory = tempDir("bun-static-workers", {});
     const [, output] = await build("main.mjs", String(directory));

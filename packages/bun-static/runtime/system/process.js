@@ -275,6 +275,7 @@ function outlasts(error) {
   return (hasOutlasted = true);
 }
 function fail(error, code, goesOn) {
+  if ($ofWorker && isExiting && !isExitCalled) return reallyExit(process.exitCode);
   printReport(error);
   if ($ofWorker) return endAsFailed();
   if (isExitCalled && code === 1) return void (process.exitCode = code);

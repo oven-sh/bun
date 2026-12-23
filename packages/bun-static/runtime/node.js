@@ -28,12 +28,13 @@ const numberOnly = x => (typeof x === "number" ? x : NaN);
 
 /** The numbers of the functions in static_tier/natives. */
 const Native = __data.natives;
+const isTooLongForNatives = bytes => MAX_BYTES >= 2 ** 31 && bytes.length >= 2 ** 31;
 /** Takes primitives and bytes. Returns how many results there are for `$c_native_take_number` and its like. */
 function callNative(number, ...args) {
   for (let n = 0; n < args.length; n++) {
     const x = $at(args, n);
     if (typeof x === "string") $c_native_text(n, x);
-    else if ($is(x, "typed")) $c_native_bytes(n, x);
+    else if ($is(x, "typed")) isTooLongForNatives(x) ? throwTooLong() : $c_native_bytes(n, x);
     else $c_native_number(n, typeof x === "number" ? x : +(x === true));
   }
   return $c_native_call(number | 0, args.length);
@@ -122,14 +123,14 @@ function textOfBytes(bytes, from, to, encoding) {
 const storageOf = view => view;
 const filledWith = (bytes, binary) => ($c_bytes_write(bytes, 0, binary), bytes);
 /** A copy if it is a Uint8Array of the engine, or with `anyView` any view of the engine. */
-function localBytes(x, anyView) {
-  const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, +!anyView) : -1;
+function localBytes(x, anyView, anySize) {
+  const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, anySize ? 3 : +!anyView) : -1;
   if (!$is(x, "host") || size < 0 || (__leavesBytes && size > 2 ** 29)) return x;
   if (size > HUGE) needRoomForBytes(size);
   const copy = $typed("Buffer", size);
   return ($c_host_view_copy(idOf(x) | 0, copy), copy);
 }
-const isWorthLending = x => $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) > HUGE;
+const isWorthLending = x => $is(x, "host") && $c_host_view_size(idOf(x) | 0, 3) > HUGE;
 /** As bytesOf, for a caller that is done with them before the engine or the program's own code runs. */
 function borrowedBytes(data) {
   const lent = $is(data, "host") && isWorthLending(data) ? $typed("Buffer", 0) : undefined;
@@ -152,7 +153,7 @@ function bytesOf(data, encoding) {
     if (binary.length > HUGE) needBuffer(binary.length);
     return filledWith($typed("Buffer", binary.length), binary);
   }
-  const view = localBytes(__open ? storageOf(data) : data, true);
+  const view = localBytes(__open ? storageOf(data) : data, true, true);
   if ($is(view, "typed") && view instanceof Uint8Array) return view;
   if ($is(view, "typed"))
     return attach(

@@ -389,7 +389,8 @@ const HOOKS = [
       return isBuiltin(receiver) && mayBeRemote(receiver, key)
         ? engine("get", receiver, key)
         : (noteAbsent(receiver, key), $c_dyn_get_for(Object.prototype, key, receiver));
-    if (o.$$handler === LONG_WRAPPER) return $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
+    if (o.$$handler === LONG_WRAPPER)
+      return characterOfHuge(o, key) || $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
     const value = o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
     return hasAddedKeys && value === undefined && lacksAddition(o, key)
       ? $c_dyn_get_for(Object.prototype, key, receiver)
@@ -653,11 +654,21 @@ function wrap(x) {
   const proxy = newProxy(wrapper, LONG_WRAPPER);
   return ((proxy.$$primitive = x), proxy);
 }
-/** The wrapper of a long string gets its elements when one is first asked for. */
+/** Or an empty string. Reading one makes no property. */
+function characterOfHuge(wrapper, key) {
+  "use shared";
+  const [text, name] = [textOnly(wrapper.$$primitive), textOnly(key)];
+  return text.length > HUGE && `${name >>> 0}` === name ? text.charAt(name >>> 0) : "";
+}
+/** The wrapper of a long string gets its elements when one is first asked for. A huge one only gets that, unless it is the first. */
 function withCharacters(wrapper, key) {
   "use shared";
   const [o, text] = [objectOnly(wrapper), textOnly(wrapper.$$primitive)];
   if (digitValue(textOnly(key).charCodeAt(0)) < 10 && $c_dyn_flags(o, 0) < 0) {
+    if (text.length > HUGE && key !== "0") {
+      const character = characterOfHuge(o, key);
+      return (character && $c_dyn_put(o, key, character, READ_ONLY | PERMANENT), o);
+    }
     needRoomToCopy(text.length);
     for (let i = 0; i < text.length; i++) $c_dyn_put(o, i, text.charAt(i), READ_ONLY | PERMANENT);
   }
@@ -674,7 +685,7 @@ const LONG_WRAPPER = {
   __proto__: null,
   set: (o, key, value, self) =>
     !setProperty(withCharacters(o, key), key, value, isProxyOf(self, o) && !(key in o) ? o : self),
-  has: (o, key) => key in withCharacters(o, key),
+  has: (o, key) => !!characterOfHuge(o, key) || key in withCharacters(o, key),
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
   defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, { __proto__: null, ...d }),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),

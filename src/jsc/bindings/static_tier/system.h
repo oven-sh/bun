@@ -243,6 +243,11 @@ OUTLINE i8 look_at_locale(void) {
   return sign_of_usual_locale = sign_of_usual_locale ?: name == "C" || name == "en_US" ? 1 : -1;
 }
 static B sys_has_usual_locale(void) { return LIKELY(sign_of_usual_locale > 0) || look_at_locale() > 0; }
+// A Vector may not have room for their code units.
+RARE i64 collate_long(UCollator* collator, StringView a, StringView b) {
+  auto widened = [](StringView s) { return s.is8Bit() ? std::u16string(s.span8().begin(), s.span8().end()) : u""; };
+  return ucol_strcoll(collator, a.is8Bit() ? widened(a).data() : a.span16().data(), a.length(), b.is8Bit() ? widened(b).data() : b.span16().data(), b.length());
+}
 // In English. The low bits of `options` are the sensitivity: variant, base, accent or case. The next is `numeric`.
 static i64 str_collate(P a, P b, u64 options) {
   static UCollator* collators[8];
@@ -273,7 +278,7 @@ static i64 str_collate(P a, P b, u64 options) {
   if (char16_t both[128 + 8]; LEN(a) + LEN(b) <= 128) return copy_wide(copy_wide((P)both, a), b), ucol_strcoll(collator, both + same, LEN(a) - same, both + LEN(a) + same, LEN(b) - same);
   if (is_narrow && simdutf::validate_ascii(DATA(a), LEN(a)) && simdutf::validate_ascii(DATA(b), LEN(b)))
     return ucol_strcollUTF8(collator, DATA(a), LEN(a), DATA(b), LEN(b), &error);
-  if (std::max(LEN(a), LEN(b)) > MAX_LENGTH) return 2;
+  if (UNLIKELY(std::max(LEN(a), LEN(b)) > MAX_LENGTH)) return collate_long(collator, view_of(a), view_of(b));
   return ucol_strcoll(collator, view_of(a).upconvertedCharacters(), LEN(a), view_of(b).upconvertedCharacters(), LEN(b));
 }
 static UBreakIterator* graphemes_in(P wide, u64 from) {

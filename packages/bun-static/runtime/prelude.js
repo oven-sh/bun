@@ -172,15 +172,21 @@ const GENERIC_METHODS = {
   },
 };
 const keepsLength = method => /^(sort|reverse|fill|copyWithin)$/.test(method.name);
+const isForEach = method => method.name === "forEach";
 const genericMethod = method => GENERIC_METHODS[method.name];
 /** For a method that only inference sees arrive at another object, in all likelihood. The engine would expose that object. */
 function strayArrayMethod(x, method, _, ...args) {
   "use rare";
   const generic = $fold(genericMethod, method);
   if (generic && $is(x, "object")) return generic(x, lengthOfAny(x), ...args);
-  const list = $fold(isConcat, method) ? [toObject(x)] : Array.prototype.slice.call(x);
   const [f] = args;
   const whole = typeof x === "string" && typeof f === "function" && f.length !== 1 && f.length !== 2 ? wrap(x) : x;
+  if (typeof x === "string" && typeof f === "function" && $fold(isForEach, method)) {
+    for (let i = 0; i < x.length; i++) $call(f, args[1], x[i], i, whole);
+    return;
+  }
+  if (typeof x === "string" && !$fold(isConcat, method)) needList(x.length);
+  const list = $fold(isConcat, method) ? [toObject(x)] : Array.prototype.slice.call(x);
   if ($fold(isWalker, method) && typeof f === "function")
     return $call(method, list, (_, i) => $call(f, args[1], x[i], i, whole));
   if ($fold(isReducer, method) && typeof f === "function")
@@ -896,6 +902,7 @@ function sortList(list, compare) {
   if (length < 2) return list;
   if ($direction(compare) && length > HUGE && $is(list, "array") && !$isSparse(list) && !isClosedList(list))
     if (!(isDynamicArray(list) && $state(list)) && $c_sort_by_difference(list, $direction(compare))) return list;
+  if ($is(list, "typed") && length > 2 ** 28 && compare !== undefined) return sortLongView(list, compare);
   const from = [];
   const isSparse = $isSparse(list);
   if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);
@@ -934,6 +941,23 @@ function sortList(list, compare) {
   if (isSparse) SPARSE.clear(list, count + absent, length);
   while (holes) delete list[length - holes--];
   return list;
+}
+/** No list has room for twice its elements. */
+function sortLongView(view, compare) {
+  "use rare";
+  const { length } = view;
+  const [all, left] = [viewLike(view, length), viewLike(view, length)];
+  $c_typed_move(all, 0, view, 0, length, view.$$size);
+  for (let width = 1; width < length; width = $min(2 * width, length) >>> 0)
+    for (let start = 0, end = 0; start + width < length; start = end) {
+      let right = (start + width) >>> 0;
+      end = $min(right + width, length) >>> 0;
+      if ((stopIfLate(), !isLess(compare($item(all, right), $item(all, right - 1))))) continue;
+      $c_typed_move(left, 0, all, start, width, view.$$size);
+      for (let i = 0, to = start; i < width && to < end; to++)
+        all[to] = +(right < end && isLess(compare($item(all, right), $item(left, i))) ? all[right++] : left[i++]);
+    }
+  return ($c_typed_move(view, 0, all, 0, view.length, view.$$size), view);
 }
 function orderOfTexts(list) {
   if (list.length > HUGE / 8) needRoom(4 * list.length);
@@ -1535,7 +1559,7 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     if ($isSparse(items) && SPARSE.length(items) >= 2 ** 29) refuseLength(0, "");
     const count = $is(items, "indexed") ? items.length : 0;
-    if (size > 1 && count > limit) refuseLength(0, "");
+    if (size > 1 && count > limit) return __inParts ? engine("new", Typed, items) : refuseLength(0, "");
     if (count > HUGE / 8) needRoomForBytes(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
@@ -2321,7 +2345,7 @@ function inLocale(name, change) {
     const s = textOf(this);
     if (isAmerican(locale)) return change(s);
     if (typeof locale === "string" && locale.length < 6 && nativeNumber(Native.icuHasLocale, locale))
-      return textOnly(
+      return (
         nativeText(
           Native.icuChangeCase,
           s,
@@ -2329,7 +2353,7 @@ function inLocale(name, change) {
             ? ""
             : locale.slice(0, 2),
           name === "toLocaleUpperCase",
-        ),
+        ) ?? throwTooLong()
       );
     return __mixed && $is(locale, "object")
       ? textOnly(showTo(original, s, locale))

@@ -22,7 +22,7 @@ function joined(list) {
   if (whole) return partOfBytes(copyOf(whole));
   if (!Array.isArray(list) || $prelude.partsOfProxy(list)) return list;
   const [{ length }, chunks] = [list, []];
-  let [isForEngine, copied, characters] = [false, 0, 0];
+  let [isForEngine, copied, characters, size] = [false, 0, 0, 0];
   let isRegular = $prelude.isRegularArray(list) || ($prelude.isHost(list) && $prelude.engine("isRegularArray", list));
   for (let n = 0; n < length; n++) {
     if (!isRegular) copied = copyChunks(chunks, copied);
@@ -39,8 +39,9 @@ function joined(list) {
       if ($isObject(item)) isRegular &&= $prelude.isRegularArray(list);
     }
     characters += (part ? part.isAscii : typeof chunks[n] === "string") ? chunks[n].length : NaN;
+    if (!isForEngine) size += chunks[n].length;
   }
-  if (isForEngine) return chunks;
+  if (isForEngine || size >= 2 ** 31) return chunks;
   const out = partOfBytes(length === 1 && typeof chunks[0] === "string" ? encodeText(chunks[0]) : joinBytes(chunks));
   out.isAscii = length > 0 && characters === out.bytes.length;
   return out;

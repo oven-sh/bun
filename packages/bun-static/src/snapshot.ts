@@ -72,7 +72,7 @@ const passesBytes = (source: string) =>
   /(32|64)Array\b/.test(source) && /\b(crypto|zlib|fs|TextDecoder)\b/.test(source);
 /** Also on the way to a text, or from one. */
 const READS_BYTES =
-  /\b(readFile|readSync|createReadStream|TextEncoder|btoa|createH(ash|mac)|crypto|zlib|Bun\.write)|\.(bytes|arrayBuffer|text|json)\(\)|\bprocess\.stdin\b/;
+  /\b((read|write|append)File|(read|write)Sync|createReadStream|TextEncoder|btoa|createH(ash|mac)|crypto|zlib|Bun\.write)|\.(bytes|arrayBuffer|text|json)\(\)|\bprocess\.stdin\b/;
 
 /** A direct `eval` in the scope where a function was created. */
 export type Env = (code: string, value?: unknown) => any;

@@ -34,7 +34,7 @@ function lengthOfAny(o) {
 }
 const lengthOfList = o => ($is(o, "indexed") && $isRegular(o) ? o.length : lengthOfAny(o));
 function listOf(x) {
-  if ($is(x, "typed") && $isRegular(x)) return tail(x, 0);
+  if ($is(x, "typed") && $isRegular(x) && x.length <= 2 ** 27) return tail(x, 0);
   const [out, length] = [[], lengthOfList(objectOnly(x))];
   if (length > 2 ** 27) throw newStackOverflow();
   for (let i = 0; i < length; i++) $push(out, x[i]);
@@ -593,7 +593,11 @@ const ANY_VIEW = {
   },
   filter(x, args) {
     const [{ length }, f, items] = [attachedView(x), viewCallback(nth(args, 0), "filter"), []];
-    for (let i = 0, item; i < length; i++) if ($call(f, nth(args, 1), (item = x[i]), i, x)) $push(items, item);
+    let [kept, count] = [undefined, 0];
+    for (let i = 0, item; i < length; i++)
+      if ($call(f, nth(args, 1), (item = x[i]), i, x) && ($push(items, item), items.length === MOST_FILTERED))
+        count = moveItems(items, (kept ??= viewLike(viewOnly(x), length)), count);
+    if (kept) return withFirstOf(kept, viewOfSpecies(viewOnly(x), moveItems(items, kept, count)));
     const out = viewOfSpecies(viewOnly(x), items.length);
     for (let i = 0; i < items.length; i++) out[i] = items[i];
     return out;

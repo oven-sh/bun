@@ -1832,16 +1832,17 @@ static V host_get_member(P handle, Key key) {
 INLINE JSC::JSArrayBufferView* view_at(u64 id) { return dynamicDowncast<JSC::JSArrayBufferView>(BRIDGE.hosts[id].get()); }
 INLINE JSC::JSArrayBufferView* real_view_at(u64 id) { return BRIDGE.hosts[id].is_parked() ? nullptr : view_at(id); }
 // In bytes. Negative if it is no view, or with `only_bytes` no Uint8Array.
-// Mode 1 only takes a Uint8Array. Mode 2 only asks whether it is a view, however large.
+// Mode 1 only takes a Uint8Array. Mode 2 only asks whether it is a view, however large. Mode 3 also takes one that is better left to the engine.
 static i64 host_view_size(u64 id, u64 mode) {
   auto* view = view_at(id);
   if (mode == 2) return view ? 0 : -1;
+  if (mode == 3) return view && view->byteLength() <= (u64)MAX_BYTES ? view->byteLength() : -1l;
   return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)(program.realm ? MAX_LENGTH : MAX_BYTES) ? view->byteLength() : -1l;
 }
 // Gives its bytes to an empty Buffer, for as long as the engine does not run. Returns whether it did.
 static B host_view_lend(u64 id, P to) {
   auto* view = real_view_at(id);
-  if (!view || view->isShared() || view->byteLength() >= MAX_LENGTH) return false;
+  if (!view || view->isShared() || view->byteLength() >= (u64)MAX_BYTES) return false;
   // Some loops read a little past the end.
   P from = (P)view->vector();
   if (ASAN_ENABLED || program.inspects || !mi_is_in_heap_region(from)) return false;

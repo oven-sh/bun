@@ -543,8 +543,8 @@ INLINE B matches_within(P s, P part, i64 at, i64& patience) {
 }
 // In linear time, where a long part has almost matched over and over.
 RARE i64 str_find_between(P s, P part, u64 from, u64 to, B is_last) {
-  WTF::Vector<u16> units(static_cast<size_t>(IS_WIDE(s) == IS_WIDE(part) ? 0 : LEN(part)));
-  u8* bytes = units.size() ? (u8*)units.mutableSpan().data() : (u8*)DATA(part);
+  std::vector<u16> units(IS_WIDE(s) == IS_WIDE(part) ? 0 : LEN(part));
+  u8* bytes = units.size() ? (u8*)units.data() : (u8*)DATA(part);
   for (u64 n = 0; n < units.size(); n++)
     if (u16 code = str_code(part, n); IS_WIDE(s)) units[n] = code;
     else if (bytes[n] = code; code > 255) return -1;
@@ -1251,7 +1251,7 @@ static i64 text_escape(u64 at, P s, B is_form) {
         for (digits(0xff80 >> more | c >> 6 * more); more--;) *out++ = '%', digits(0x80 | (c >> 6 * more & 63));
       }
     }
-    if (at + (out - few) >= TOO_LONG) return TOO_LONG;
+    if (is_beyond_text(at + (out - few))) return TOO_LONG;
     text_reserve(at, out - few, false);
     text_wide ? (void)std::copy(few, out, (u16*)text + at) : copy_bytes(text + at, few, out - few);
     text_top = at += out - few;
@@ -1263,12 +1263,13 @@ static P str_unescape(P s) {
   i64 sign = str_find(s, str_unit('%'), 0), from = 0, length = LEN(s);
   if (sign < 0) return str_excerpt(s, 0, length);
   i64 start = text_begin(), at = start;
-  if (flatten(s); start + length >= TOO_LONG) return 0;
+  if (flatten(s); is_beyond_text(start + length)) return 0;
   for (; sign >= 0; sign = str_find(s, str_unit('%'), i64_max(from, sign + 1))) {
     i64 is_long = sign + 1 < length && str_code(s, sign + 1) == 'u', n = sign + 1 + is_long, end = n + (2 << is_long), c = 0;
     for (char16_t digit; n < end && n < length && isASCIIHexDigit(digit = str_code(s, n)); n++) c = 16 * c + toASCIIHexValue(digit);
     if (n < end) continue;
     at = text_copy_range(at, s, std::exchange(from, end), sign);
+    if (is_beyond_text(at + 1)) return text_end(start, TOO_LONG);
     text_reserve(at, 1, c > 255), text_put(at++, c), text_top = at;
   }
   return text_end(start, text_copy_range(at, s, from, length));

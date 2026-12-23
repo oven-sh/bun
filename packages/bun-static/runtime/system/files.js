@@ -271,6 +271,8 @@ const OPERATIONS = {
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
     const views = viewsOf(list, $readableBytes);
+    // The engine makes no copy.
+    if (views.reduce((sum, view) => sum + view.length, 0) > 2 ** 29) unusual();
     const bytes = staticOnly(Buffer.concat(views.filter(view => view.length)));
     const count = bytes.length || (list.length ? 0 : unusual());
     return withViews(transfer(fd, bytes, 0, count, positionOf(position)), views);

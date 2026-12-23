@@ -407,7 +407,10 @@ $provideLazily("Intl.ListFormat", () =>
       for (const item of given) if (items.push(item) && typeof item !== "string") break;
       if (items.some(item => typeof item !== "string" || item.includes("\0")))
         return new ($inEngine("Intl.ListFormat"))(locale, options).format(items);
-      return $sys.icuFormatList(locale, LISTS.indexOf(options.type ?? LISTS[0]), widthOf(options), items.join("\0"));
+      return (
+        $sys.icuFormatList(locale, LISTS.indexOf(options.type ?? LISTS[0]), widthOf(options), items.join("\0")) ??
+        new ($inEngine("Intl.ListFormat"))(locale, options).format(items)
+      );
     },
     resolvedOptions: ({ locale, options: { type = LISTS[0], style = "long" } }) => ({ locale, type, style }),
   }),
@@ -471,7 +474,9 @@ class Segments {
     const input = this.#input;
     const isWords = this.#isWords;
     let index = from;
-    for (const signed of $sys.icuBreaks(input.slice(from, to), isWords)) {
+    const breaks = $sys.icuBreaks(input.slice(from, to), isWords);
+    if (!breaks) throw new RangeError("Out of memory");
+    for (const signed of breaks) {
       const end = from + Math.abs(signed);
       const segment = input.slice(index, end);
       list.push(isWords ? { segment, index, input, isWordLike: signed > 0 } : { segment, index, input });

@@ -114,7 +114,8 @@ function toIndex(given, what) {
   return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : n < 2 ** 32 ? n >>> 0 : 2 ** 32 + (n & 7);
 }
 /** Whether a view of that length would be. */
-const isForEngine = (buffer, count) => __inParts && count > MAX_BYTES && buffer.$$bytes.length > MAX_BYTES;
+const isForEngine = (buffer, count, size) =>
+  __inParts && count > 2 ** 29 && count * size > MAX_BYTES && buffer.$$bytes.length > MAX_BYTES;
 /** emit.ts looks for this name. */
 function viewOfBuffer(view, buffer, start, length) {
   const offset = toIndex(start, "byteOffset");
@@ -123,7 +124,7 @@ function viewOfBuffer(view, buffer, start, length) {
   if (length === undefined && rest % view.$$size)
     throw new RangeError("ArrayBuffer length minus the byteOffset is not a multiple of the element size");
   const count = length === undefined ? (rest / view.$$size) >>> 0 : toIndex(length, "length");
-  return isForEngine(buffer, count)
+  return isForEngine(buffer, count, view.$$size)
     ? engine("new", view.constructor, buffer, offset, count)
     : attach(view, buffer, offset, count);
 }
@@ -179,10 +180,17 @@ implement(TypedArray.prototype, {
   },
   filter(f, self) {
     const items = [];
-    for (let i = 0, n = this.length; i < n; i++) {
-      const item = $item(this, i);
-      if ($call(f, self, item, i, this)) $push(items, item);
+    let [kept, count] = [undefined, 0];
+    for (let from = 0, n = this.length; from < n;) {
+      const end = $min(from + MOST_FILTERED, n);
+      for (let i = from; i < end; i++) {
+        const item = $item(this, i);
+        if ($call(f, self, item, i, this)) $push(items, item);
+      }
+      if (items.length >= MOST_FILTERED) count = moveItems(items, (kept ??= viewLike(this, n)), count);
+      from = end;
     }
+    if (kept) return withFirstOf(kept, viewLike(this, $min(moveItems(items, kept, count), kept.length)));
     return this instanceof Buffer ? Buffer.from(items) : new this.constructor(items);
   },
   toReversed() {
@@ -204,6 +212,20 @@ implement(TypedArray.prototype, {
     return ((out[at] = value), out);
   },
 });
+/** A list of more would take many times their size. */
+const MOST_FILTERED = 2 ** 24;
+/** Returns where they end. */
+function moveItems(items, view, at) {
+  "use rare";
+  const end = (at + items.length) >>> 0;
+  for (let i = 0; i < items.length; i++) view[at + i] = +$at(items, i);
+  return ((items.length = 0), end);
+}
+function withFirstOf(view, out) {
+  "use rare";
+  for (let i = 0; i < out.length && i < view.length; i++) out[i] = +view[i];
+  return out;
+}
 __native(DataView, function (buffer, start, length) {
   "use shared";
   "use new";
@@ -214,7 +236,7 @@ __native(DataView, function (buffer, start, length) {
   if (offset > buffer.$$bytes.length && !(__mentions.transfer && buffer.$$detached))
     throw new RangeError("byteOffset exceeds source ArrayBuffer byteLength");
   const count = length === undefined ? buffer.byteLength - offset : farPosition(+length);
-  if (isForEngine(buffer, count)) return engine("new", DataView, buffer, offset, count);
+  if (isForEngine(buffer, count, 1)) return engine("new", DataView, buffer, offset, count);
   this.$$view = attach(new Uint8Array(0), buffer, offset, count);
 });
 function throwOutOfView(view, at) {
@@ -857,7 +879,7 @@ function bufferOver(buffer, start, count) {
   if (offset <= -1 || offset > size) return refuseBounds("offset");
   const length = count === undefined ? size - (offset >>> 0) : +count;
   if (length > size - offset && count !== undefined) return refuseBounds("length");
-  if (isForEngine(buffer, length)) return engine("new", Buffer, buffer, offset, length);
+  if (isForEngine(buffer, length, 1)) return engine("new", Buffer, buffer, offset, length);
   const view = $typed("Buffer", 0);
   if (!$c_bytes_view(view, buffer.$$bytes, offset >>> 0, length > 0 ? length >>> 0 : 0, 1)) refuseBounds("length");
   return ((view.$$buffer = buffer), view);

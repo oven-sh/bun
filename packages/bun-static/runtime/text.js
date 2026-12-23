@@ -78,6 +78,8 @@ provideClass(
     },
     encode(given = "") {
       const text = `${given}`;
+      if (__inParts && text.length > MAX_BYTES / 3 && isTooLongToEncode(text, "utf8"))
+        return engine("new", Uint8Array, bufferOfText(text, "utf8").buffer);
       if (text.length > HUGE) return encodedInto(new Uint8Array(roomForUTF8(text)), text);
       const binary = utf8Of(text);
       return filledWith(new Uint8Array(binary.length), binary);
@@ -85,17 +87,38 @@ provideClass(
     encodeInto(given, bytes) {
       const text = `${given}`;
       if (!$is(bytes, "typed") || !isBytes(bytes)) return fallBack(TextEncoder.prototype.encodeInto, this, text, bytes);
-      const binary = $c_str_utf8(text.slice(0, bytes.length + 1));
-      let written = $min(binary.length, bytes.length);
-      while (binary.charCodeAt(written) >> 6 === 2) written--;
-      $c_bytes_write(bytes, 0, binary.slice(0, written));
-      return {
-        read: written === binary.length ? text.length : $c_bytes_text(bytes, 0, written | 0, 1).length,
-        written,
-      };
+      let [read, written] = [0, 0];
+      if (text.length > HUGE) ({ read, written } = encodeInPortions(text, bytes));
+      else {
+        const binary = $c_str_utf8(text.slice(0, bytes.length + 1));
+        for (written = $min(binary.length, bytes.length); binary.charCodeAt(written) >> 6 === 2;) written--;
+        $c_bytes_write(bytes, 0, binary.slice(0, written));
+        read = written === binary.length ? text.length : $c_bytes_text(bytes, 0, written | 0, 1).length;
+      }
+      return { read, written };
     },
   },
 );
+/** Its bytes may be too many for a string. */
+function encodeInPortions(text, bytes) {
+  "use rare";
+  let [read, written] = [0, 0];
+  for (let fits = true; fits && read < text.length;) {
+    const end = read + $min(bytes.length - written + 1, HUGE);
+    const part = text.slice(
+      read,
+      text.charCodeAt(end - 1) >> 10 === 0x36 && text.charCodeAt(end) >> 10 === 0x37 ? end + 1 : end,
+    );
+    const binary = $c_str_utf8(part);
+    let count = $min(binary.length, bytes.length - written) | 0;
+    while (binary.charCodeAt(count) >> 6 === 2) count--;
+    $c_bytes_write(bytes, written, binary.slice(0, count));
+    fits = count === binary.length;
+    read = (read + (fits ? part : $c_bytes_text(bytes, written, (written + count) >>> 0, 1)).length) | 0;
+    written = (written + count) >>> 0;
+  }
+  return { read, written };
+}
 /** A worker could change shared bytes between two looks at them. */
 function unshared(bytes) {
   if (!(__open && engineLeads && isSharedBuffer(bytes.$$buffer))) return bytes;
@@ -136,7 +159,10 @@ provideClass(
       if ($is(this, "host") || stateOf(this).other)
         return textOnly(forward(decode, this.$$decoding?.other ?? this, given, options));
       const [state, isLast] = [stateOf(this), !options?.stream || (__open && isAddition(options, "stream"))];
-      const isLent = $is(given, "host") && isWorthLending(given) && $c_host_view_size(idOf(given) | 0, 0) < 2 ** 29;
+      const isLent =
+        $is(given, "host") &&
+        isWorthLending(given) &&
+        !(__leavesBytes && $c_host_view_size(idOf(given) | 0, 3) > 2 ** 29);
       const input = isLent ? undefined : localBytes(given, true);
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
       if (options != null && typeof options !== "object" && typeof options !== "function")

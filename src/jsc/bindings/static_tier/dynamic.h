@@ -1161,7 +1161,7 @@ INLINE Key own_key(V name) { return LIKELY(is_plain_name(name)) ? name : +other_
 static i64 own_flags(P o, Key key) {
   if (own_element(o, key) != HOLE) {
     u32 flags = is_list(o) ? shape_of(o)->flags : 0;
-    return key & 1 ? flags & (READ_ONLY | PERMANENT) : length_flags(o);
+    return key == REALM->length_key ? length_flags(o) : flags & (READ_ONLY | PERMANENT);
   }
   if (field_of(o, key)) return shape_of(o)->flags & PERMANENT;
   i64 n = shape_find(shape_of(o), key);

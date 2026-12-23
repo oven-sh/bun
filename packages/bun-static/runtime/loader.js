@@ -695,14 +695,19 @@ function __pathOf(name, from) {
 function __find(name, from, kind) {
   const path = __pathOf(name, from);
   if (name[0] !== "." && __inputs.includes(path)) return;
-  const known = __names.get(`${kind} ${from} ${name}`) ?? __names.get(`${kind} ${name}`);
+  const last = name.slice(name.lastIndexOf("/") + 1);
+  const isDirectory = path[0] === "/" && (last === "" || last === "." || last === "..");
+  const known = __names.get(`${kind} ${from} ${name}`) ?? __names.get(`${kind} ${path}${isDirectory ? "/" : ""}`);
+  if (known === ABSENT) return;
   if (known !== undefined || path[0] !== "/") return known;
   let endings = __endings;
   if (kind === "require")
     endings = name[0] === "." && path.includes("/node_modules/") ? __endingsInPackages : __endingsOfRequire;
-  for (const base of [path, path.split("?")[0], __names.has(`main ${path}`) ? path : path + "/index"])
+  const bases = isDirectory ? [] : [path, path.split("?")[0]];
+  if (!__names.has(`main ${path}`)) bases.push(path + "/index");
+  for (const base of bases)
     for (const ending of endings) if (__names.has(base + ending)) return __names.get(base + ending);
-  if (path.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
+  if (last.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
 }
 var __isOnDisk = path => !path.startsWith("/$bunfs/");
 var __isMissing = (name, from) =>

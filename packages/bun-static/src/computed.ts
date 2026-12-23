@@ -45,7 +45,7 @@ const keyFunction = (directory: string) => `function __keyOf(name) {
   if (path[0] !== "/") return path;
   const parts = [];
   for (const part of path.split("/")) part === ".." ? parts.pop() : part && part !== "." && parts.push(part);
-  return "/" + parts.join("/");
+  return "/" + parts.join("/") + (path.endsWith("/") || path.endsWith("/.") || path.endsWith("/..") ? "/" : "");
 }`;
 
 /** `__dirname` is where a file was during the build. As in AOT, what is not there any more is looked for in the executable. */
@@ -182,7 +182,7 @@ export interface Guesses {
   admits(file: string, fits: boolean): boolean;
   addWorker(file: string): string;
   /** What a name with no constant part may be. */
-  named(): string[];
+  named(isRequired?: boolean): string[];
   /** The packages that a name of that pattern may be, if it is the argument of a call. */
   drivers(wanted: string, isRequired: boolean): string[];
   /** Whether a file of a package is for the executable. `isLikely` is the answer without AOT. */
@@ -225,6 +225,12 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     if (name === "URL" && text(n).endsWith("import.meta.url)"))
       return `${BESIDE}/${parts[0].replace(/(?<=^|\/)\.\.?$/, "$&/")}`;
     if (name === "dirname" && parts[0] === `${BESIDE}/${basename(path)}`) return BESIDE;
+    const file =
+      name === "resolve" &&
+      n.callee.object?.name === "require" &&
+      /^\.[^*]*$/.test(parts[0]) &&
+      fileOf(parts[0], "resolve");
+    if (file && file !== fileOf(parts[0], "import")) return `./${relative(real, file)}`;
     // The separator of a list is no path.
     if (name === "join" && `${parts}` === ".") return "*";
     if (/^(join|resolve|fileURLToPath|pathToFileURL)$/.test(name) && parts[0]?.[0] === ".") return parts.join("/");
@@ -428,9 +434,9 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     } else edits.push([n.start, n.start, " __orURL(() => "], [n.end, n.end, `, ${url})`]);
   }
 
-  function namesFor(wanted: string, isDeep = false): string[] {
+  function namesFor(wanted: string, isDeep = false, isRequired = false): string[] {
     if (!wanted.includes("*")) return [wanted];
-    if (wanted[0] !== ".") return [...passed, ...imported, ...pathsIn(source), ...named()];
+    if (wanted[0] !== ".") return [...passed, ...imported, ...pathsIn(source), ...named(isRequired)];
     const [, base, rest] = /^([^*]*\/)?(.*)/s.exec(normalize(wanted.replace(/\*+/g, "*")))!;
     const cwd = join(real, base ?? "");
     const globs = existsSync(cwd) && statSync(cwd).isDirectory() ? [rest, `${rest}.*`, `${rest}/index.*`] : [];
@@ -441,14 +447,17 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
       .filter(name => rest.includes("node_modules") || !name.includes("/node_modules/"))
       .map(name => `./${base ?? ""}${name}`);
   }
-  function fileOf(name: string) {
-    try {
-      return isBuiltin(name) ? name : Bun.resolveSync(name, real);
-    } catch {}
+  function fileOf(name: string, kind: Kind) {
+    return isBuiltin(name) ? name : resolveName(name, path, kind === "require" || kind === "resolve");
   }
   const hasRealPaths =
     /\b__(dir|file)name\b|(?<!Promise)\.(resolve|filename)\b|\b(module|parent|main)\)?\.(id|path)\b/.test(source);
-  const resolved = new Set(uses.map(use => use.kind === "resolve" && fileOf(use.wanted)));
+  const resolved = new Set(uses.map(use => use.kind === "resolve" && fileOf(use.wanted, use.kind)));
+  /** The results of `require.resolve` that an import does not find under the same name. */
+  const ofRequire = uses.flatMap(({ kind, wanted }) => {
+    const file = kind === "resolve" && fileOf(wanted, kind);
+    return file && file !== fileOf(wanted, "import") ? `./${relative(real, file)}` : [];
+  });
   const resolvesNames = /\b__(dir|file)name\b|[rR]equire\w*\.resolve\b/.test(source);
   function keysOf(kind: Kind, name: string, file: string, wanted: string, isDriver: boolean) {
     if (imported.has(name)) return [name, virtualPath(file, entry)];
@@ -457,13 +466,15 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     const writes = /writeFile|\bBun\.write\(/.test(source) && !/\/node_modules\/|\/package\.json$/.test(file);
     const knowsRealPaths =
       hasRealPaths && (!DATA.test(file) || (!writes && (wanted.startsWith(BESIDE + "/") || resolved.has(file))));
-    const names = [name, name.replace(/\.\w+$/, ""), name.replace(/\/index\.\w+$/, "")].filter(
-      other =>
-        other === name || (/require|resolve/.test(kind) ? resolveName(other, path, true) : fileOf(other)) === file,
+    const stem = name.replace(/\/(index\.\w+)?$/, "");
+    const names = [name, name.replace(/\.\w+$/, ""), stem, ...(join(real, stem) === file ? [] : [stem + "/"])].filter(
+      other => other === name || fileOf(other, kind) === file,
     );
     const bases = knowsRealPaths ? [virtual, real] : [virtual];
     const keys =
-      name[0] === "." ? bases.flatMap(base => names.map(other => join(base, other).replace(/\/$/, ""))) : [name];
+      name[0] === "."
+        ? bases.flatMap(base => names.map(other => join(base, other.replace(/(^|\/)\.\.?$/, "$&/"))))
+        : [name];
     return [
       ...new Set([...keys, ...(knowsRealPaths ? [file] : []), ...(name[0] === "." ? [virtualPath(file, entry)] : [])]),
     ];
@@ -475,10 +486,13 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     const cases = new Set<string>();
     const type = typed.has(kind) && (kind === "import" ? "options?.with?.type" : "options?.type");
     const given = driven[kind as "import"] ?? new Set(kind === "resolve" ? driven.require : []);
-    const others = kind === "worker" ? scriptsBeside(source) : given;
+    const others = kind === "worker" ? scriptsBeside(source) : [...given, ...(kind === "import" ? ofRequire : [])];
     for (const wanted of new Set(list.map(use => use.wanted)))
-      for (const name of [...namesFor(wanted, kind in driven), ...(/^(?!\.).*\*/.test(wanted) ? others : [])]) {
-        const file = fileOf(name);
+      for (const name of [
+        ...namesFor(wanted, kind in driven, kind[0] === "r"),
+        ...(/^(?!\.).*\*/.test(wanted) ? others : []),
+      ]) {
+        const file = fileOf(name, kind);
         if (!file || (kind === "worker" && !/^[./]/.test(name))) continue;
         const fits =
           wanted[0] === "."

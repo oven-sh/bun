@@ -30,6 +30,7 @@ import {
   type Undeclared,
 } from "../sloppy";
 import { failOnMacro } from "../tools";
+import { withCountedMembers } from "./enums";
 
 /** A member of that name need not be the built-in one. */
 const OWN_MAKER = /\bcreateRequire(\([^()]*\) \{|(:| =) (\(|function\b|async\b))/;
@@ -158,7 +159,7 @@ async function bundleAlone(path: string, text: string) {
     throw: false,
   });
   if (!success || Object.values(metafile!.inputs).some(input => input.format === "cjs")) throw new NeedsBundler();
-  return new Origins(await outputs[0].text(), await outputs[0].sourcemap!.json());
+  return new Origins(withCountedMembers(await outputs[0].text(), path), await outputs[0].sourcemap!.json());
 }
 
 /** The transpiler does not know where the file is, so it could not find the macro. */
@@ -501,6 +502,8 @@ export const PARSERS: Record<string, (text: any) => unknown> = {
   yaml: text => Bun.YAML.parse(text),
   xml: text => Bun.XML.parse(text),
   text: String,
+  md: text => Bun.markdown.html(text),
+  markdown: text => Bun.markdown.html(text),
 };
 export function literalOf(value: any): string {
   if (typeof value === "string") return JSON.stringify(value);

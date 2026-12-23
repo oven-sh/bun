@@ -42,6 +42,56 @@ const PROGRAMS: Record<string, Files> = {
       ]),
     ),
   },
+  "a member of an enum counts on from a computed one": {
+    "main.ts": `import { Kind, inner, Space } from "./kinds"; console.log(JSON.stringify([Kind, Kind.Next, inner(), Space]));`,
+    "kinds.ts": `const BASE = 10;
+      export enum Kind { Length = "text".length, Next, Twice = Next * 2, Last }
+      export function inner() { enum Kind { X = BASE, Next } return Kind; }
+      export namespace Space { export enum E { X = BASE + 1, Y, "a b", Z = Math.abs(1), W } }`,
+  },
+  "require.resolve in a package goes by the rules of require": {
+    "main.mjs": `import "tool";`,
+    "node_modules/tool/index.js": `const { basename } = require("path");
+      const [own, other] = [require.resolve("./x"), require.resolve("dual")];
+      console.log(basename(own), basename(other), require(own).kind, require(other).kind);
+      import(require.resolve("./x")).then(async m => console.log(m.kind, (await import(other)).kind, (await import(own)).kind));`,
+    "node_modules/tool/x.js": `exports.kind = "js";`,
+    "node_modules/tool/x.mjs": `export const kind = "mjs";`,
+    ...DUAL,
+  },
+  "a computed name has the conditions of its kind of request": {
+    "main.mjs": `${CODE_OF}${MADE}
+      for (const name of ["#x", "dual", "self/a"]) console.log(attempt(() => require(made(name)).kind), (await import(made(name))).kind);`,
+    "package.json": `{"name":"self","exports":{"./a":"./a.mjs"},"imports":{"#x":{"import":"./a.mjs","require":"./b.cjs"}}}`,
+    "a.mjs": `export const kind="a"`,
+    "b.cjs": `exports.kind="b"`,
+    ...DUAL,
+  },
+  "a slash at the end asks for a directory": {
+    "main.cjs": `${CODE_OF}${MADE}
+      for (const name of ["a", "a/", "a/.", "b", "b/", "c/"]) console.log(name, attempt(() => require("./all/" + made(name)).kind)); require("tool");`,
+    "all/a.js": `exports.kind = "file";`,
+    "all/a/index.js": `exports.kind = "index";`,
+    "all/b/index.js": `exports.kind = "b";`,
+    "all/c.js": `exports.kind = "c";`,
+    "node_modules/tool/index.js": `${CODE_OF}${MADE}
+      for (const name of ["a", "a/", "a/.", "b", "b/", "c/"]) console.log(name, attempt(() => require("./all/" + made(name)).kind));`,
+    "node_modules/tool/all/a.js": `exports.kind = "file";`,
+    "node_modules/tool/all/a/index.js": `exports.kind = "index";`,
+    "node_modules/tool/all/b/index.js": `exports.kind = "b";`,
+    "node_modules/tool/all/c.js": `exports.kind = "c";`,
+  },
+  "a computed name finds a Markdown file": {
+    "main.mjs": `${MADE} console.log((await import("./d/"+made("a")+".md")).default)`,
+    "d/a.md": `# x
+
+|a|b|
+|-|-|
+|1|~~2~~|
+
+- [x] www.example.com <b>c</b>
+`,
+  },
 };
 
 describe.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))("%s", (_, files) => {
@@ -49,4 +99,19 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))("%s", (_, fi
     const { expected, actual } = await buildAndRun(files, "--without", without);
     expect(actual).toEqual(expected);
   });
+});
+
+test.concurrent.skipIf(!hasTier)("no other file answers for one that the executable lacks", async () => {
+  const { actual } = await buildAndRun({
+    "main.cjs": `${CODE_OF} const hidden = name => JSON.parse(JSON.stringify(name));
+      require("./table.json"), require("./tool/index.js"), require("dual");
+      for (const name of ["./table", "./tool", "./tool/"]) console.log(attempt(() => require(hidden(name)).kind));
+      import(hidden("dual")).then(m => console.log(m.kind), error => console.log(error.code));`,
+    "table.json": `{ "kind": "data" }`,
+    "table.js": `exports.kind = "code";`,
+    "tool.js": `exports.kind = "file";`,
+    "tool/index.js": `exports.kind = "index";`,
+    ...DUAL,
+  });
+  expect(actual.stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nindex\nERR_MODULE_NOT_FOUND\n");
 });

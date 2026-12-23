@@ -29,7 +29,7 @@ import {
   type Import,
   type Request,
 } from "./file";
-import { Graph, hostName, inOrder, PLUGIN, reach, type Host } from "./graph";
+import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
@@ -41,6 +41,14 @@ const REFLECTS =
 const HOOKS =
   /\b_(extensions|resolveFilename)\b|\b(require\.extensions|prototype\.require|Module\._cache)\b|\bmodule\.constructor\b|"createRequire"|^(?!import |(var|let|const) \{[\w, ]+\}).*\bcreateRequire\b(?!\)?\()/m;
 const GETTERS = /\bget( [\w$["]|\(\) \{|: )|\bProxy\b|Getter__/;
+/** In the place of the number of a module. */
+const ABSENT = -1;
+const SHORTER: [RegExp, string][] = [
+  [/\.\w+$/, ""],
+  [/\/index\.\w+$/, ""],
+  [/\/index\.\w+$/, "/"],
+  [/ts$/, "js"],
+];
 const quote = JSON.stringify;
 const readOnly = (value: string) => `({ get value() { return ${value}; } }).value`;
 
@@ -505,6 +513,10 @@ class ModuleLinker {
     const askers = own.filter(file => file.computedImports.length || file.loaders.length || file.makers.size);
     /** Where the loader takes a name to lead. That is not the file's path if it leaves or enters the entry's directory. */
     const landing = (from: File, name: string) => join(dirname(this.#pathOf(from)), name);
+    const keyAt = (from: File, kind: string, name: string) =>
+      `${kind} ${kind === "require" ? this.#filenameOf(from) : this.#pathOf(from)} ${name}`;
+    /** The paths under which the loader finds each file. */
+    const places = new Map<string, string[]>();
     const add = (file: File, kind: string) => {
       const n = this.#numbers.get(file)!;
       const forms = this.#files.filter(other => other.path === file.path && other.query === file.query);
@@ -517,8 +529,9 @@ class ModuleLinker {
       for (const path of paths) names.set(path + file.query, plain);
       if (graph.asksForTypes && file.loader === "code") names.set(`code ${plain}`, plain);
       if (isPassedOver(file.path)) for (const path of paths) names.set(`main ${dirname(path)}`, plain);
-      for (const from of file.isOwn ? askers : [])
-        names.getOrInsert(landing(from, relative(dirname(from.path), file.path)) + file.query, plain);
+      const landings = (file.isOwn ? askers : []).map(from => landing(from, relative(dirname(from.path), file.path)));
+      for (const path of landings) names.getOrInsert(path + file.query, plain);
+      places.set(file.path, [...new Set([...paths, ...landings])]);
       for (const form of forms.length > 1 ? forms : [])
         names.set(
           `${form.form ? "import" : "require"} ${form.form === "import" ? "" : form.loader} ${plain}`,
@@ -578,14 +591,37 @@ class ModuleLinker {
             continue;
           add(target, kind);
           const n = this.#numbers.get(target)!;
-          if (/^[^./]/.test(name)) names.getOrInsert(`${kind} ${name}`, n);
+          const fileFor = (from: File) => resolveName(name.split("?")[0], from.path, kind === "require");
+          // The other kind of request has other conditions, and another order of extensions.
+          if (how !== kind && fileFor(file) !== target.path) continue;
+          if (/^[^./]/.test(name) && !names.has(`${kind} ${name}`)) {
+            names.set(`${kind} ${name}`, n);
+            for (const from of askers)
+              if ((fileFor(from) ?? fileFor(file)) !== fileFor(file))
+                names.getOrInsert(keyAt(from, kind, name), ABSENT);
+          }
           const strays =
             name[0] === "." && landing(file, name) !== virtualPath(join(dirname(file.path), name), graph.entry.path);
           if (strays) names.getOrInsert(landing(file, name), n);
-          if (!type && (strays || !basename(target.path).startsWith(basename(name))))
-            names.set(`${kind} ${kind === "require" ? this.#filenameOf(file) : this.#pathOf(file)} ${name}`, n);
+          const key = keyAt(file, kind, name);
+          if (names.get(key) === ABSENT || (!type && (strays || !basename(target.path).startsWith(basename(name)))))
+            names.set(key, n);
         }
       }
+    // A shorter name of a file may mean another one, which the executable lacks.
+    for (const [path, keys] of COMPUTES || computesImports ? places : [])
+      for (const [ending, by] of SHORTER.filter(([ending]) => ending.test(path)))
+        for (const kind of ["require", "import"]) {
+          const name = path.replace(ending, by);
+          const meant = resolveName(
+            `./${basename(name)}${by === "/" ? by : ""}`,
+            name.replace(/\/$/, ""),
+            kind === "require",
+          );
+          if (meant && !places.has(meant))
+            for (const key of keys)
+              if (ending.test(key)) names.getOrInsert(`${kind} ${key.replace(ending, by)}`, ABSENT);
+        }
     return [...names.entries().map(([key, n]) => `__names.set(${quote(key)}, ${n});`), ...lines].join("\n");
   }
 
@@ -913,6 +949,7 @@ class ModuleLinker {
 
     const origins = out.add(ending).finish({
       ...STATES,
+      ABSENT,
       ...this.#features,
       AWAITS: this.#files.some(file => file.awaits && isWrapped(file)),
       STEPS: this.#stepped.size > 0,

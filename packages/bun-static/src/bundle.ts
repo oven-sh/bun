@@ -29,6 +29,7 @@ import {
   packageOf,
   returns,
 } from "./loader";
+import { UNCOUNTED, withCountedMembers } from "./modules/enums";
 import {
   assignsFields,
   define,
@@ -47,8 +48,9 @@ import {
 } from "./modules/file";
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
+import { sectionsOf } from "./modules/sections";
 import { declaresReserved, showsLoader } from "./modules/signs";
-import { subpathsOf } from "./modules/subpaths";
+import { bareNamesOf } from "./modules/subpaths";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -393,10 +395,10 @@ class Revealer {
     if (!isCertain) this.doubts.set(file, fits);
     return (isCertain || (contents?.has(file) ?? (fits || bundled.has(file)))) && !!this.guessed.add(file);
   };
-  #named(path: string) {
+  #named(path: string, isRequired: boolean) {
     const { contents, bundled } = this.lessons;
     const names = contents?.get(path)?.flatMap(({ name, kind }) => (kind === "import-statement" ? [] : name)) ?? [];
-    if (contents) names.push(...subpathsOf(path, contents));
+    if (contents) names.push(...bareNamesOf(path, contents, isRequired));
     if (path.includes("/node_modules/")) return names;
     this.needsNames = true;
     for (const file of contents?.keys() ?? []) if (!bundled.has(file)) names.push(`./${relative(dirname(path), file)}`);
@@ -423,7 +425,7 @@ class Revealer {
       addWorker: this.addWorker,
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       listed: this.listed,
-      named: () => this.#named(path),
+      named: (isRequired = false) => this.#named(path, isRequired),
       admitsData: (file, isLikely) => {
         this.hasData = true;
         this.needsNames ||= !isLikely;
@@ -490,6 +492,13 @@ function withBlankData(source: string, { inputs }: Bun.BuildMetafile) {
   if (!names.length) return source;
   const before = `\\n// (?:${names.join("|")})\\n(?:[^\`\\n]+\\n)*?[^\`\\n]*(?:default\\d*|module\\.exports) = `;
   return replaceInCode(source, RegExp(`undefined(?=;\\n)(?<=${before}undefined)`, "g"), () => "{}");
+}
+function withEnums(source: string, metafile: Bun.BuildMetafile) {
+  const sections = source.includes(UNCOUNTED) ? sectionsOf(source, metafile) : [];
+  return applyEdits(
+    source,
+    sections.map(({ path, start, end }) => [start, end, withCountedMembers(source.slice(start, end), path)]),
+  );
 }
 
 async function bundle(entry: string, assetNaming: string | undefined, lessons: Lessons): Promise<Bundle> {
@@ -595,7 +604,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       return bundle(entry, assetNaming, lessons);
     }
     const output = (await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "");
-    const source = withoutSourcePhase(withOneWrapper(withBlankData(output, metafile!)));
+    const source = withoutSourcePhase(withOneWrapper(withBlankData(withEnums(output, metafile!), metafile!)));
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
     const helpers = helpersOf(source);

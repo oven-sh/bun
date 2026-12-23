@@ -46,7 +46,7 @@ class TestTCPWrap {
   }
 }
 
-const { isInsideNodeModules } = require("internal/shared");
+const isInsideNodeModules = $newCppFunction("FormatStackTraceForJS.cpp", "jsFunctionIsInsideNodeModules", 1);
 
 function safeGetenv(name: string) {
   return process.env[name];

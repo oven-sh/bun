@@ -937,6 +937,61 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
+static bool isBelowNodeModules(StringView fileName)
+{
+    constexpr auto folder = "node_modules"_s;
+    auto isSeparator = [](char16_t character) { return character == '/' || character == '\\'; };
+    for (size_t start = fileName.find(folder, 1); start != notFound; start = fileName.find(folder, start + 1)) {
+        size_t end = start + folder.length();
+        if (end < fileName.length() && isSeparator(fileName[start - 1]) && isSeparator(fileName[end]))
+            return true;
+    }
+    return false;
+}
+
+static bool wasBundledFromNodeModules(JSC::JSGlobalObject* globalObject, const JSC::StackFrame& stackFrame, const String& fileName)
+{
+    auto* callee = stackFrame.callee() ? stackFrame.callee()->getObject() : nullptr;
+    bool isInVMContext = callee && callee->globalObject() != globalObject;
+    if (isInVMContext || Zig::hasOriginalSourcePosition(stackFrame))
+        return false;
+
+    JSCStackFrame visibleFrame(JSC::getVM(globalObject), stackFrame);
+    auto* sourcePositions = visibleFrame.getSourcePositions();
+    if (!sourcePositions)
+        return false;
+
+    ZigStackFrame frame;
+    frame.position = { sourcePositions->line.zeroBasedInt(), sourcePositions->column.zeroBasedInt(), -1 };
+    frame.source_url = Bun::toStringRef(fileName);
+    Bun__remapStackFramePositions(Bun::vm(globalObject), &frame, 1);
+    String source = frame.source_url.toWTFString();
+    // The source map of an executable has relative names, with `/` on every system.
+    return source != fileName && (source.startsWith("node_modules/"_s) || isBelowNodeModules(source));
+}
+
+// https://github.com/nodejs/node/blob/v26.3.0/src/node_util.cc#L328
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsInsideNodeModules, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    // The frames are not rooted, so nothing here may collect.
+    JSC::AssertNoGC assertNoGC;
+
+    auto& vm = JSC::getVM(globalObject);
+    JSValue frameLimit = callFrame->argument(0);
+    WTF::Vector<JSC::StackFrame> stackTrace;
+    JSCStackTrace::getFramesForCaller(vm, callFrame, callFrame->jsCallee(), jsUndefined(), stackTrace, frameLimit.isUInt32AsAnyInt() ? frameLimit.asUInt32AsAnyInt() : DEFAULT_ERROR_STACK_TRACE_LIMIT);
+
+    for (const auto& stackFrame : stackTrace) {
+        if (!Zig::hasSourcePosition(stackFrame) && !stackFrame.isWasmFrame())
+            continue;
+        String fileName = Zig::sourceURL(vm, stackFrame);
+        if (fileName.isEmpty() || fileName.startsWith("node:"_s) || fileName.startsWith("internal:"_s) || fileName.startsWith("bun:"_s))
+            continue;
+        return JSValue::encode(jsBoolean(isBelowNodeModules(fileName) || wasBundledFromNodeModules(globalObject, stackFrame, fileName)));
+    }
+    return JSValue::encode(jsBoolean(false));
+}
+
 } // namespace Bun
 
 namespace Zig {

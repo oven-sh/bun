@@ -324,6 +324,16 @@ export default b.declarations(
     marks: ["LaysOperandAbovePrototype"],
     implementation: b.hostCall,
   }),
+  // It walks the stack as a new error does, and `heap` has the effects of making one. It can load a source map.
+  b.static(cpp("FormatStackTraceForJS.cpp", "jsFunctionIsInsideNodeModules"), {
+    args: { frameLimit: b.any.optional },
+    returns: b.bool,
+    capability: "heap",
+    uses: { frameLimit: b.inspected },
+    reads: externalState,
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled"), {
     args: { enabled: b.any },
     returns: b.undefined,

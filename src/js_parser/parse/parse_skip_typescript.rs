@@ -1264,8 +1264,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
-            self.note_erased_name(name);
         }
+        self.note_erased_name_in(opts.scope, name);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
@@ -1287,8 +1287,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
-            self.note_erased_name(name);
         }
+        self.note_erased_name_in(opts.scope, name);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS

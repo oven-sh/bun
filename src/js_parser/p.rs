@@ -4655,11 +4655,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(bind) => {
+                let name = self.load_name_from_ref(bind.r#ref);
+                if opts.is_typescript_declare {
+                    self.note_erased_name_in(opts.scope, name);
+                }
                 if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
-                    bind.r#ref =
-                        self.declare_symbol(kind, binding.loc, self.load_name_from_ref(bind.r#ref));
-                } else if opts.scope.is_module() {
-                    self.note_erased_name(self.load_name_from_ref(bind.r#ref));
+                    bind.r#ref = self.declare_symbol(kind, binding.loc, name);
                 }
             }
             js_ast::b::B::BArray(bind) => {
@@ -4675,11 +4676,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// The statement that is being parsed is erased. It declares, imports or exports `name` at module scope.
+    /// The statement that is being parsed is erased. It imports or exports `name`.
     #[inline]
     pub(crate) fn note_erased_name(&mut self, name: &[u8]) {
         if let Some(erased) = &mut self.erased_names {
             erased.insert_of_stmt(name);
+        }
+    }
+
+    /// The statement that is being parsed is erased. It declares `name` in a module, a namespace or a function.
+    #[inline]
+    pub(crate) fn note_erased_name_in(&mut self, scope: crate::StatementScope, name: &[u8]) {
+        if let Some(erased) = &mut self.erased_names {
+            erased.insert_of_stmt_in(scope.is_module(), name);
         }
     }
 

@@ -404,8 +404,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_and_discard_scope();
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true);
-                p.note_erased_name(name_text);
             }
+            p.note_erased_name_in(opts.scope, name_text);
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
@@ -554,9 +554,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.is_typescript_declare {
             // "import type foo = require('bar');"
             // "import type foo = bar.baz;"
-            if opts.scope.is_module() {
-                p.note_erased_name(default_name);
-            }
+            p.note_erased_name_in(opts.scope, default_name);
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
@@ -733,9 +731,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if opts.scope.is_namespace() && opts.is_export() {
                 p.has_non_local_export_declare_inside_namespace = true;
             }
-            if opts.scope.is_module() {
-                p.note_erased_name(name_text);
-            }
+            p.note_erased_name_in(opts.scope, name_text);
 
             return Ok(p.s(S::TypeScript {}, loc));
         }

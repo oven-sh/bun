@@ -10,7 +10,7 @@ import { readBundle } from "../cli/format/bundle";
 
 const cases = "tsc/testdata/tests/cases/";
 // A debug build is 10 to 100 times slower, so it takes a sample. It is always the same sample.
-const every = Number(process.env.BUN_TEST_ERASED_EXPORTS_EVERY ?? (isDebug || isASAN ? 400 : 12));
+const every = Number(process.env.BUN_TEST_ERASED_EXPORTS_EVERY ?? (isDebug || isASAN ? 250 : 6));
 
 const extension = (name: string) => /(\.d\.ts|\.d\.mts|\.d\.cts|\.tsx|\.mts|\.cts|\.ts)$/.exec(name)?.[1];
 
@@ -78,69 +78,75 @@ function exportsOf(files: ReturnType<typeof filesOf>) {
   return modules;
 }
 
-test(
-  "a name that TypeScript says a file exports is never a missing export of it",
-  async () => {
-    using dir = tempDir("erased-exports", { "stub.cjs": "module.exports = {};\n" });
-    const root = String(dir);
-    const bundle = readBundle(join(import.meta.dir, "../cli/check/typescript-go/bundle.zst"));
-    const paths = [...bundle.keys()].filter(path => path.startsWith(cases) && extension(path)).sort();
-    const notThere = "notExportedByAnyOfThem";
-    const wrong: string[] = [];
-    let [built, reported] = [0, 0];
+// TypeScript's tests that have a file with an export.
+const bundle = readBundle(join(import.meta.dir, "../cli/check/typescript-go/bundle.zst"));
+const paths = [...bundle]
+  .filter(([path, bytes]) => path.startsWith(cases) && extension(path) && bytes.includes("export "))
+  .map(([path]) => path)
+  .sort();
 
-    for (let at = 0; at < paths.length; at += every) {
-      const path = paths[at];
-      for (const { file, names } of exportsOf(filesOf(path, bundle.get(path)!.toString("utf8")))) {
-        const directory = join(root, String(at), file.name);
-        mkdirSync(directory, { recursive: true });
-        const lib = "lib" + file.ext;
-        writeFileSync(join(directory, lib), file.text);
-        const all = [...names, notThere];
-        const quoted = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
-        writeFileSync(
-          join(directory, "barrel.ts"),
-          `export { ${all.map((name, i) => `${quoted(name)} as _${i}`).join(", ")} } from "./${lib}";\n`,
-        );
-        writeFileSync(
-          join(directory, "entry.ts"),
-          `import { ${all.map((_, i) => `_${i}`).join(", ")} } from "./barrel";\nconsole.log(${all.map((_, i) => `typeof _${i}`).join(", ")});\n`,
-        );
-        const result = await Bun.build({
-          entrypoints: [join(directory, "entry.ts")],
-          target: "bun",
-          throw: false,
-          plugins: [
-            {
-              name: "the imports of the file under test",
-              setup(build) {
-                build.onResolve({ filter: /.*/ }, ({ importer }) =>
-                  importer.endsWith(lib) ? { path: join(root, "stub.cjs") } : undefined,
-                );
-              },
-            },
-          ],
-        });
-        const ofLib = (message: string) =>
-          /^No matching export in "(.*)" for import "(.*)"$/.exec(message)?.slice(1) ?? [];
-        const missing = result.logs.flatMap(log => {
-          const [from, name] = ofLib(log.message);
-          return from?.endsWith(lib) ? [name] : [];
-        });
-        // Bun's parser refuses some of these files, and then nothing is linked.
-        if (!result.success && missing.length !== result.logs.filter(log => log.level === "error").length) continue;
-        built++;
-        if (missing.includes(notThere)) reported++;
-        wrong.push(
-          ...missing.filter(name => name !== notThere).map(name => `${path} ${file.name}${file.ext}: ${name}`),
-        );
-      }
+test("a name that TypeScript says a file exports is never a missing export of it", async () => {
+  using dir = tempDir("erased-exports", { "stub.cjs": "module.exports = {};\n" });
+  const root = String(dir);
+  const notThere = "notExportedByAnyOfThem";
+
+  /** The names of `file` that `bun build` reports as missing, or `undefined` if Bun's parser refuses the file. */
+  async function missingExports(directory: string, { file, names }: ReturnType<typeof exportsOf>[number]) {
+    mkdirSync(directory, { recursive: true });
+    const lib = "lib" + file.ext;
+    writeFileSync(join(directory, lib), file.text);
+    const all = [...names, notThere];
+    const quoted = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
+    writeFileSync(
+      join(directory, "barrel.ts"),
+      `export { ${all.map((name, i) => `${quoted(name)} as _${i}`).join(", ")} } from "./${lib}";\n`,
+    );
+    writeFileSync(
+      join(directory, "entry.ts"),
+      `import { ${all.map((_, i) => `_${i}`).join(", ")} } from "./barrel";\nconsole.log(${all.map((_, i) => `typeof _${i}`).join(", ")});\n`,
+    );
+    const result = await Bun.build({
+      entrypoints: [join(directory, "entry.ts")],
+      target: "bun",
+      throw: false,
+      plugins: [
+        {
+          name: "the imports of the file under test",
+          setup(build) {
+            build.onResolve({ filter: /.*/ }, ({ importer }) =>
+              importer.endsWith(lib) ? { path: join(root, "stub.cjs") } : undefined,
+            );
+          },
+        },
+      ],
+    });
+    const missing = result.logs.flatMap(log => {
+      const [, from, name] = /^No matching export in "(.*)" for import "(.*)"$/.exec(log.message) ?? [];
+      return from?.endsWith(lib) ? [name] : [];
+    });
+    const errors = result.logs.filter(log => log.level === "error");
+    return result.success || missing.length === errors.length ? missing : undefined;
+  }
+
+  const wrong: string[] = [];
+  let [built, reported] = [0, 0];
+  const sample = paths.filter((_, index) => index % every === 0);
+  for (let at = 0; at < sample.length; at += 16) {
+    const modules = sample
+      .slice(at, at + 16)
+      .flatMap(path => exportsOf(filesOf(path, bundle.get(path)!.toString("utf8"))).map(module => ({ path, module })));
+    const results = modules.map(({ module }, index) => missingExports(join(root, String(at), String(index)), module));
+    for (const [index, missing] of (await Promise.all(results)).entries()) {
+      if (!missing) continue;
+      built++;
+      if (missing.includes(notThere)) reported++;
+      const { path, module } = modules[index];
+      wrong.push(...missing.filter(name => name !== notThere).map(name => `${path} ${module.file.name}: ${name}`));
     }
+  }
 
-    expect(wrong).toEqual([]);
-    // A file with `export =`, or one that the linker cannot be sure of, keeps a name that is not there.
-    expect(built).toBeGreaterThan(3);
-    expect(reported / built).toBeGreaterThan(0.75);
-  },
-  isDebug || isASAN ? 120_000 : 30_000,
-);
+  expect(wrong).toEqual([]);
+  // A file with `export =`, or one that the linker cannot be sure of, keeps a name that is not there.
+  expect(built).toBeGreaterThan(4);
+  expect(reported / built).toBeGreaterThan(0.75);
+});

@@ -388,6 +388,37 @@ describe("bundler", () => {
       "lib.mts",
     ],
     [
+      "BesideGlobalOfThatName",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `declare global { var missing: number; interface missing {} } const missing = 1; export const other = missing`,
+      },
+      "/barrel.ts",
+    ],
+    [
+      "BesideTypesForOtherFiles",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          declare module "*.svg" { const content: string; export default content }
+          declare module "./more" { interface Added { missing: number } }
+          export const other = 1
+        `,
+      },
+      "/barrel.ts",
+    ],
+    [
+      "BesideAsyncDefaultWithoutBody",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          export default async function load(a: string): Promise<number>
+          export default async function load(a: unknown) { return 1 }
+        `,
+      },
+      "/barrel.ts",
+    ],
+    [
       "Hashbang",
       { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `#!/usr/bin/env bun\nexport const other = 1` },
       "/barrel.ts",
@@ -545,7 +576,7 @@ describe("bundler", () => {
     itBundled(`ts/ExportErasedFromTS${name}`, {
       files: {
         "/entry.ts": `${plugins ? "" : `import "./augment"; `}import { T } from "./barrel"; console.log(typeof T)`,
-        "/augment.ts": `declare module "./lib" { interface T {} } export {}`,
+        "/augment.ts": `declare module "./lib" { interface T {} export const U: number } export {}`,
         "/barrel.ts": `export { T } from ${plugins ? `"./types"` : `"./lib"`}`,
         "/lib.ts": `export const other = 1`,
         "/types.ts": `export interface T {}; export const other = 1`,

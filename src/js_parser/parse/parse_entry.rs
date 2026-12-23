@@ -97,15 +97,18 @@ pub fn parse_only_text<R>(
     f: impl FnOnce(&ParsedOnly<'_, '_, '_>) -> R,
 ) -> Option<R> {
     let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
-    let mut options = Options::init(Default::default(), bun_ast::Loader::Js);
-    options.features.no_macros = true;
-    options.features.top_level_await = top_level_await;
-    options.jsc_builtin_syntax = jsc_builtin_syntax;
-    options.suppress_warnings_about_weird_code = true;
     let (mut f, mut result) = (Some(f), None);
-    parse_apart(&source, options, &mut |parser| {
+    let mut parse = |parser: Parser<'_, '_>| {
         result = f.take().and_then(|f| parser.parse_only(f).ok());
-    });
+    };
+    let (loader, top_level_await) = (bun_ast::Loader::Js, top_level_await);
+    parse_apart(
+        &source,
+        loader,
+        top_level_await,
+        jsc_builtin_syntax,
+        &mut parse,
+    );
     result
 }
 
@@ -114,12 +117,18 @@ pub fn parse_only_text<R>(
 #[inline(never)]
 fn parse_apart(
     source: &bun_ast::Source<'_>,
-    options: Options<'_, '_>,
+    loader: bun_ast::Loader,
+    top_level_await: bool,
+    jsc_builtin_syntax: bool,
     parse: &mut dyn FnMut(Parser<'_, '_>),
 ) {
     let arena = bun_alloc::Arena::new();
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_memory_allocator.enter();
+    let mut options = Options::init(Default::default(), loader);
+    options.features.no_macros = true;
+    options.features.top_level_await = top_level_await;
+    options.jsc_builtin_syntax = jsc_builtin_syntax;
     let define = Define::default();
     let log = bun_ast::Log::init();
     if let Ok(parser) = Parser::init(options, &log, source, &define, &arena) {
@@ -135,8 +144,24 @@ pub struct ErasedNames {
     /// The file may have names that are not in `names`: it does not parse, it has `export type * from`
     /// or `export =`, or some statement that it erases did not say which names it has.
     is_open: bool,
+    /// `names` and `is_open` for what the file's `declare module "path" { .. }` blocks hold. A file
+    /// at such a path gets these names.
+    names_for_others: bun_collections::StringSet,
+    is_open_for_others: bool,
     /// The statement that is being parsed has said which names it erases.
     stmt_has_names: bool,
+    block: ErasedBlock,
+}
+
+/// The block of declarations that `Parser::erased_names` is in.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErasedBlock {
+    #[default]
+    None,
+    /// `declare global { .. }`: the names are no exports of any file.
+    Global,
+    /// `declare module "path" { .. }`
+    OtherModule,
 }
 
 impl ErasedNames {
@@ -144,11 +169,12 @@ impl ErasedNames {
     #[cold]
     pub fn of(source: &bun_ast::Source, loader: bun_ast::Loader) -> ErasedNames {
         debug_assert!(loader.is_typescript());
-        let mut options = Options::init(Default::default(), loader);
-        options.features.top_level_await = true;
-        let mut erased = ErasedNames::default();
-        erased.open();
-        parse_apart(source, options, &mut |parser| {
+        let mut erased = ErasedNames {
+            is_open: true,
+            is_open_for_others: true,
+            ..Default::default()
+        };
+        parse_apart(source, loader, true, false, &mut |parser| {
             if let Ok(parsed) = parser.erased_names() {
                 erased = parsed;
             }
@@ -156,39 +182,88 @@ impl ErasedNames {
         erased
     }
 
-    #[inline(never)]
     pub fn may_have(&self, name: &[u8]) -> bool {
-        self.is_open || self.names.contains(name)
+        self.is_open || Self::has(&self.names, name)
+    }
+
+    /// Whether a `declare module "path" { .. }` block of the file may give `name` to the file at that path.
+    pub fn may_add_to_others(&self, name: &[u8]) -> bool {
+        self.is_open_for_others || Self::has(&self.names_for_others, name)
+    }
+
+    #[inline(never)]
+    fn has(names: &bun_collections::StringSet, name: &[u8]) -> bool {
+        names.contains(name)
     }
 
     /// A name that an import or export clause erases. The statement of the clause can stay.
     #[cold]
+    #[inline(never)]
     pub(crate) fn insert(&mut self, name: &[u8]) {
-        self.names.insert(name);
+        match self.block {
+            ErasedBlock::None => self.names.insert(name),
+            ErasedBlock::OtherModule => self.names_for_others.insert(name),
+            ErasedBlock::Global => {}
+        }
     }
 
     /// `insert` for a statement that is erased, with all that it names.
     #[cold]
+    #[inline(never)]
     pub(crate) fn insert_of_stmt(&mut self, name: &[u8]) {
-        self.names.insert(name);
+        self.insert(name);
         self.stmt_has_names = true;
+    }
+
+    /// `insert_of_stmt` for a declaration. The members of a namespace are no names of the file, and
+    /// those in `declare module "path" { .. }` are all taken for names of that module.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_of_stmt_in(&mut self, is_at_module_scope: bool, name: &[u8]) {
+        if is_at_module_scope || self.block == ErasedBlock::OtherModule {
+            self.insert_of_stmt(name);
+        }
     }
 
     /// The statement that is being parsed is erased, and adds no name to the module or has given each.
     #[cold]
+    #[inline(never)]
     pub(crate) fn stmt_is_known(&mut self) {
         self.stmt_has_names = true;
     }
 
-    /// A statement at module scope was erased.
+    /// A statement was erased. See `insert_of_stmt_in`.
     #[cold]
-    pub(crate) fn end_erased_stmt(&mut self) {
-        self.is_open |= !core::mem::take(&mut self.stmt_has_names);
+    #[inline(never)]
+    pub(crate) fn end_erased_stmt(&mut self, is_at_module_scope: bool) {
+        if (is_at_module_scope || self.block == ErasedBlock::OtherModule)
+            && !core::mem::take(&mut self.stmt_has_names)
+        {
+            self.open();
+        }
     }
 
     #[cold]
+    #[inline(never)]
     pub(crate) fn open(&mut self) {
-        self.is_open = true;
+        match self.block {
+            ErasedBlock::None => self.is_open = true,
+            ErasedBlock::OtherModule => self.is_open_for_others = true,
+            ErasedBlock::Global => {}
+        }
+    }
+
+    /// Returns the block to `leave` to.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter(&mut self, block: ErasedBlock) -> ErasedBlock {
+        core::mem::replace(&mut self.block, block)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn leave(&mut self, to: ErasedBlock) {
+        self.block = to;
     }
 }
 

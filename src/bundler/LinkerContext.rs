@@ -1362,13 +1362,8 @@ pub(crate) struct ImportMemberResolution {
     r#ref: Ref,
     re_exports: Vec<Dependency>,
 }
-/// What step 4 has asked the TypeScript files of the bundle about the names that they erase.
-#[derive(Default)]
-pub(crate) struct ErasedNamesOfFiles {
-    /// By source index.
-    of_files: Vec<Option<Box<ErasedNames>>>,
-    has_augmentation: Option<bool>,
-}
+/// By source index: what `ErasedNames::of` gave for each TypeScript file that step 4 asked about.
+pub(crate) type ErasedNamesOfFiles = Vec<Option<Box<ErasedNames>>>;
 
 pub(crate) type ImportMemberResolutions =
     bun_collections::HashMap<(crate::IndexInt, bun_ast::StoreStr), Option<ImportMemberResolution>>;
@@ -3432,22 +3427,23 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
     /// Whether `start`, or a file behind an `export *` of it, may have `name` as a type or behind `declare`.
     fn may_have_erased_name(&mut self, start: crate::IndexInt, name: &[u8]) -> bool {
-        // `declare module "./start" { .. }` in any file can add a type to `start`.
-        let has_augmentation = *self.erased_names.has_augmentation.get_or_insert_with(|| {
-            let flags = self.ast.items_flags().iter();
-            flags
-                .into_iter()
-                .any(|it| it.contains(AstFlags::DECLARES_MODULE_BY_PATH))
-        });
-        has_augmentation
-            || self.file_may_have_erased_name(start, name)
+        let may_have = |this: &mut Self, file| {
+            (this.erased_names_of(file)).is_none_or(|erased| erased.may_have(name))
+        };
+        may_have(self, start)
             || Self::export_star_records(self.ast, start).any(|record| {
-                !record.source_index.is_valid()
-                    || self.file_may_have_erased_name(record.source_index.get(), name)
+                !record.source_index.is_valid() || may_have(self, record.source_index.get())
+            })
+            // `declare module "./start" { .. }` in any file can add a type to `start`.
+            || (0..self.ast.len() as crate::IndexInt).any(|file| {
+                self.ast.items_flags()[file as usize].contains(AstFlags::DECLARES_MODULE_BY_PATH)
+                    && (self.erased_names_of(file))
+                        .is_none_or(|erased| erased.may_add_to_others(name))
             })
     }
 
-    fn file_may_have_erased_name(&mut self, file: crate::IndexInt, name: &[u8]) -> bool {
+    /// `None`: the text of `file` does not tell what TypeScript erases from it.
+    fn erased_names_of(&mut self, file: crate::IndexInt) -> Option<&ErasedNames> {
         let input_files = &self.bundle.graph.input_files;
         let loader = input_files.items_loader()[file as usize];
         // The types of a JavaScript file are in a declaration file, which the bundle does not load.
@@ -3455,17 +3451,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         if !loader.is_typescript()
             || input_files.items_flags()[file as usize]
                 .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+            || (self.bundle.plugins()).is_some_and(|it| it.has_on_before_parse_plugins())
         {
-            return true;
+            return None;
         }
         let (source, file) = (self.get_source(file), file as usize);
-        let of_files = &mut self.erased_names.of_files;
+        let of_files = &mut *self.erased_names;
         if of_files.len() <= file {
             of_files.resize_with(file + 1, || None);
         }
-        of_files[file]
-            .get_or_insert_with(|| Box::new(ErasedNames::of(source, loader)))
-            .may_have(name)
+        Some(of_files[file].get_or_insert_with(|| Box::new(ErasedNames::of(source, loader))))
     }
 
     /// Whether the chain that is being matched starts at an import that no code reads as a value.

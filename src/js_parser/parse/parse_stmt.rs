@@ -5,6 +5,7 @@ use bun_core;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
+use crate::parse::parse_entry::ErasedBlock;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
@@ -1053,6 +1054,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if matches!(stmt.data, js_ast::StmtData::STypeScript(_)) {
                             // This was just a type annotation
+                            p.note_erased_name(b"default");
                             return Ok(stmt);
                         }
 
@@ -1946,7 +1948,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (p.lexer.token == T::TIdentifier
                         || (p.lexer.token == T::TStringLiteral && opts.is_typescript_declare))
                 {
-                    p.declares_module_by_path |= p.lexer.token == T::TStringLiteral;
+                    if p.lexer.token == T::TStringLiteral {
+                        p.declares_module_by_path = true;
+                        if let Some(erased) = &mut p.erased_names {
+                            let outer = erased.enter(ErasedBlock::OtherModule);
+                            let stmt = p.parse_type_script_namespace_stmt(loc, opts)?;
+                            if let Some(erased) = &mut p.erased_names {
+                                erased.leave(outer);
+                            }
+                            return Ok(Some(stmt));
+                        }
+                    }
                     return Ok(Some(p.parse_type_script_namespace_stmt(loc, opts)?));
                 }
             }
@@ -2028,12 +2040,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let scope_index = p.current_scope.children.len();
                     // The decorators belong to this statement, not to the statements in its body.
                     opts.ts_decorators = None;
+                    let outer_block = p
+                        .erased_names
+                        .as_mut()
+                        .map(|it| it.enter(ErasedBlock::Global));
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
                     p.has_await_binding = had_await_binding;
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
-                    if let Some(erased) = &mut p.erased_names {
+                    if let (Some(erased), Some(outer_block)) = (&mut p.erased_names, outer_block) {
+                        erased.leave(outer_block);
                         erased.stmt_is_known();
                     }
                     return Ok(Some(p.s(S::TypeScript {}, loc)));

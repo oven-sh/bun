@@ -204,7 +204,13 @@ provide("node:crypto", {
       isOffset(from, view.length) &&
       isUpTo(count === undefined ? 0 : count, view.length - from)
     )
-      $c_bytes_move(view, from >>> 0, randomized($typed("Buffer", (count ?? view.length - from) >>> 0)), 0, view.length);
+      $c_bytes_move(
+        view,
+        from >>> 0,
+        randomized($typed("Buffer", (count ?? view.length - from) >>> 0)),
+        0,
+        view.length,
+      );
     else fallBack(randomFillSync, undefined, view, ...range);
     return view;
   },

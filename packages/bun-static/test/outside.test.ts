@@ -21,10 +21,28 @@ async function run(cwd: string, ...cmd: unknown[]) {
   expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
   return stdout.trim();
 }
-async function build(name: string, flags: string[]) {
+async function build(name: string, flags: string[], ...variables: string[]) {
   const cwd = tempDir("bun-static-outside", {});
-  return (await run(cwd, bunExe(), CLI, sourceOf(name), "-o", "main", ...flags), cwd);
+  return (await run(cwd, "env", ...variables, bunExe(), CLI, sourceOf(name), "-o", "main", ...flags), cwd);
 }
+
+describe.concurrent.skipIf(!hasTier)("a small program that acts as a large one", () => {
+  for (const [mode, flags] of Object.entries(MODES))
+    test.each([
+      ["held", 300],
+      ["symbols", 4e5],
+      ["longest", 1000],
+      ["long", 1600],
+      ["lent", 3e5],
+    ])(
+      `%s, ${mode}`,
+      async (name, size) => {
+        using cwd = await build(name, flags, "BUN_STATIC_ACT_LARGE=1");
+        expect(await run(cwd, "./main", size)).toBe(await run(cwd, bunExe(), sourceOf(name), size));
+      },
+      300_000,
+    );
+});
 
 describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
   for (const [mode, flags] of Object.entries(MODES)) {
@@ -32,6 +50,10 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
       ["held", 6000],
       ["long", 16e8],
       ["lengths", 0x30000000],
+      ["longest", 42e8],
+      ["overlap", 4e8],
+      ["walked", 3e9],
+      ["symbols", 1e7],
     ])(
       `%s is as in Bun, ${mode}`,
       async (name, size) => {
@@ -60,6 +82,15 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     300_000,
   );
 
+  test.skipIf(process.arch !== "x64")(
+    "no cache takes a long view for another object",
+    async () => {
+      using cwd = await build("spelled", MODES.dynamic, "BUN_STATIC_ACT_LARGE=1");
+      expect(await run(cwd, "./main", 0x30000000)).toBe("true 524288");
+    },
+    300_000,
+  );
+
   test("it goes on when the space has run out", async () => {
     using cwd = await build("exhausted", MODES.parts);
     expect(await run(cwd, "./main")).toBe("RangeError true");
@@ -69,6 +100,19 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     using cwd = await build("entries", MODES.parts);
     expect(await run(cwd, "./main", 1e8)).toBe("RangeError true 1");
   }, 300_000);
+
+  test.each([
+    ["closed", ""],
+    ["dynamic", ""],
+    ["parts", "getOrInsert"],
+  ] as const)(
+    "so does a map, %s %s",
+    async (mode, how) => {
+      using cwd = await build("pairs", MODES[mode]);
+      expect(await run(cwd, "./main", 1e8, how)).toBe("RangeError true 1");
+    },
+    300_000,
+  );
 
   test.each(["net", "http", "child", "numbers"])(
     "the system library takes more than 512 MB at once: %s",

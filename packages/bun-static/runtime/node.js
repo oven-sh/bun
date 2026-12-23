@@ -250,7 +250,8 @@ function repeatInto(bytes, value, a, b, c) {
   const isToEnd = isWhole || b === undefined || (isText && typeof b === "string");
   const [from, to] = [isWhole ? 0 : a, isToEnd ? bytes.length : b];
   const encoding = (isWhole ? a : typeof b === "string" ? b : c) ?? "utf8";
-  if (!$is(bytes, "typed") || !isBytes(bytes) || !isOffset(from, bytes.length) || !isOffset(to, bytes.length)) return false;
+  if (!$is(bytes, "typed") || !isBytes(bytes) || !isOffset(from, bytes.length) || !isOffset(to, bytes.length))
+    return false;
   if (encodingOf(encoding) < 0 || (isWhole && (b ?? c) !== undefined)) return false;
   const part = isText
     ? value
@@ -268,7 +269,8 @@ function repeatInto(bytes, value, a, b, c) {
 /** Undefined for unusual arguments. */
 function compareRanges(a, b, start = 0, end = b.length, from = 0, to = a.length) {
   if (!$is(a, "typed") || !$is(b, "typed")) return;
-  if (!isOffset(start, b.length) || !isOffset(end, b.length) || !isOffset(from, a.length) || !isOffset(to, a.length)) return;
+  if (!isOffset(start, b.length) || !isOffset(end, b.length) || !isOffset(from, a.length) || !isOffset(to, a.length))
+    return;
   let [i, j] = [numberOnly(from) >>> 0, numberOnly(start) >>> 0];
   for (; i < to && j < end; i++, j++) if (a[i] !== b[j]) return a[i] < b[j] ? -1 : 1;
   return (i < to) - (j < end);
@@ -392,7 +394,8 @@ const valuesIn = size => (1 << (4 * size)) * (1 << (4 * size));
 for (const kind of ["Int", "UInt"])
   for (const order of ["LE", "BE"]) {
     const [isBig, isSigned] = [order === "BE", kind === "Int"];
-    const fits = (bytes, at, size) => isBytes(bytes) && isUpTo(size, 8) && size > 0 && isOffset(at, bytes.length - size);
+    const fits = (bytes, at, size) =>
+      isBytes(bytes) && isUpTo(size, 8) && size > 0 && isOffset(at, bytes.length - size);
     const methods = {
       [`read${kind}${order}`]: function read(at, size) {
         if (!$is(this, "typed") || !fits(this, at, size) || numberOnly(size) > 6)

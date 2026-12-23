@@ -1254,10 +1254,7 @@ export class Inference {
             : c && (this.read(c.facts), c.sparse) && this.seesSparse(i)
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
-                ? T.int(
-                    0,
-                    this.maxLength(c),
-                  )
+                ? T.int(0, this.maxLength(c))
                 : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
@@ -1363,7 +1360,10 @@ export class Inference {
     const isOfViews = t.hi < 2 ** 34 - 2 ** 20 && (t.hi + 2 ** 12) % T.MAX_BYTES < 2 ** 13;
     const isReduced = isScaled || x === "&" || (x !== ">>" && !isOfViews && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
     const isLikely =
-      t.bits & (T.DOUBLE | T.STR) || (t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
+      t.bits & (T.DOUBLE | T.STR) ||
+      (t.hi >= 2 ** 31 - 1 && !isOfViews) ||
+      (t.hi > 2 ** 16 && isReduced) ||
+      (t.lo < 0 && mayBeFar(t));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);

@@ -84,6 +84,9 @@ for (const length of [5, 20]) {
   }
 }
 
+log([...cross(new Headers(["a", "cookie"].flatMap(name => ["b", "", ""].map(value => [name, value]))))]);
+log(await new Function("x", "/* bun:jsc */ return x.text()")(new Response(Buffer.from("\ufeffa", "utf16le")).body));
+
 const spawnThere = new Function("command, options", "/* bun:jsc */ return Bun.spawn(command, options)");
 const failing = [
   { pull: async c => (await turn(), c.enqueue("a"), c.error("late")) },

@@ -33,10 +33,7 @@ function clonesInEngine(stream) {
   const clone = callInEngine("Response", "clone", response, []);
   return [readInEngine("Response", "body", response), readInEngine("Response", "body", clone)];
 }
-function plainText(text) {
-  const whole = text.toWellFormed();
-  return whole.charCodeAt(0) === 0xfeff ? whole.slice(1) : whole;
-}
+const plainText = text => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 class Body {
   #kind;
@@ -291,6 +288,8 @@ class Body {
     if (kind === USED) return new Body(EMPTY);
     if (kind !== STREAM) this.#stream = undefined;
     if (kind === BYTES) this.#become(BLOB, this.#takePart());
+    // Bun encodes it now.
+    if (kind === TEXT) this.content = this.content.toWellFormed();
     if (kind === STREAM || (kind === BLOB && this.content.range?.store.yieldsOnce())) return this.#tee();
     return new Body(this.#kind, this.#kind === BLOB ? this.content.copy() : this.content);
   }

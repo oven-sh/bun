@@ -182,6 +182,15 @@ function memberForEngine(o, key) {
 function mirrorInterface(prototype, name) {
   [prototype.$$twinIn, prototype.$$interface] = ["", name];
   $c_dyn_watch(objectOnly(prototype));
+  afterConstruction = fallBackToInterface;
+}
+/** Those interfaces are classes, which take Object.prototype if "new.target" has no prototype. Bun's take their own. */
+function fallBackToInterface(made, F, target) {
+  if (isRemote(made) || isRemote(F)) return;
+  // A function of the engine may be of another realm.
+  if (!isRemote(target) && $prototypeOf(objectOnly(made)) !== Object.prototype) return;
+  for (let o = F.prototype; $is(o, "object"); o = $prototypeOf(objectOnly(o)))
+    if ($hasOwn(o, "$$interface")) return void ($is(target.prototype, "object") || changePrototype(made, o));
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {

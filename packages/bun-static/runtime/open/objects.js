@@ -775,13 +775,17 @@ __native(Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").set, fun
   $nonnull(this, "Object.prototype.__proto__ called on null or undefined");
   if (proto === null || $is(proto, "object")) orThrow(changePrototype(this, proto));
 });
+/** Set by system.js. */
+let afterConstruction;
 function construct(F, args, target) {
   "use shared";
   if (!$c_dyn_is_constructor(F)) throwTypeError("Reflect.construct requires the first argument be a constructor");
   if (target !== F && !$c_dyn_is_constructor(target))
     throwTypeError("Reflect.construct requires the third argument be a constructor if present");
   if (!$is(args, "object")) throwTypeError("Reflect.construct requires the second argument be an object");
-  return $c_dyn_apply(F, undefined, listOf(args), target);
+  const made = $c_dyn_apply(F, undefined, listOf(args), target);
+  if (afterConstruction && target !== F) afterConstruction(made, F, target);
+  return made;
 }
 implement(Reflect, {
   construct: (F, args, ...target) => construct(F, args, target.length ? target[0] : F),

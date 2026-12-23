@@ -128,6 +128,11 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
   });
 });
 
+test.skipIf(!hasTier || isASAN)("an engine that does not start needs no room", async () => {
+  using cwd = await build(`import "node:net";${PROGRAM}`, "--sealed");
+  expect(await within(cwd, "-v", 240, "fill=5")).toEqual(prints(true));
+});
+
 // The heap of libc starts at a random address, which one time in fifteen is among the cards.
 test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", async () => {
   const { CARDS, STATE } = (await import("../src/runtime")).RUNTIME;

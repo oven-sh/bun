@@ -858,6 +858,7 @@ extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false;
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
+extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }

@@ -979,6 +979,23 @@ static i64 dyn_skip_holes(P a, i64 from, i64 step) {
   return best;
 }
 
+// Whether an object could still be at this place, which had one.
+INLINE B is_object_place(u32 at) {
+  const Page& page = state.pages[at >> PAGE_BITS];
+  return page_state[at >> PAGE_BITS] == USED && has_objects(page) && at % PAGE < page.carved && !(at % PAGE % page.size);
+}
+// Adds the views that have been made since the last call, if those are still known. Returns whether the index then has all.
+static UNSANITIZED B complete_view_index(void) {
+  auto* entries = view_index.entries;
+  u32 missing = view_count - view_index.view_count;
+  if (!entries || !view_epoch || missing > std::size(latest_views)) return false;
+  if (entries->size() > view_index.limit) return drop_view_index(), false;
+  while (missing--)
+    if (u32 view = latest_view(missing).view; is_object_place(view) && has_tag(P_V(R_P(view)), I8_TAG, BYTES_TAG) && !entries->tryAppend((u64)DATA(R_P(view)) << 32 | view)) return drop_view_index(), false;
+  if (u64* rest = entries->begin() + view_index.sorted; entries->end() - rest > 512)
+    std::sort(rest, entries->end()), std::inplace_merge(entries->begin(), rest, entries->end()), view_index.sorted = entries->size();
+  return view_index.view_count = view_count, view_index.epoch = view_epoch, true;
+}
 // Empties the storage of a buffer and every view of it. Each of those keeps the bytes allocated, for threads, and for loops that have checked a length already.
 // Returns false if they cannot, and the buffer has to.
 static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
@@ -992,26 +1009,27 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
     LEN(o) = 0;
   };
   empty(bytes);
-  auto empty_if_live = [=](u32 view) __attribute__((always_inline)) {
-    u32 n = view >> PAGE_BITS, at = view % PAGE;
-    if (const Page& page = state.pages[n]; page_state[n] == USED && has_objects(page) && at < page.carved && !(at % page.size)) empty(R_P(view));
-  };
+  auto empty_if_live = [=](u32 view) __attribute__((always_inline)) { if (is_object_place(view)) empty(R_P(view)); };
   for (R* o = (R*)R_P(program.objects); from < HEAP && *o; o++) empty(R_P(*o));
   if (latest_view(std::size(latest_views) - 1).epoch < epoch) {
     for (u32 k = 0; latest_view(k).epoch >= epoch; k++) empty_if_live(latest_view(k).view);
     return is_kept_by_views;
   }
-  B makes_index = view_index.searched_pages > 16 * (view_index.pages + 1ul);
-  if (makes_index) drop_view_index(), view_index.entries = new WTF::Vector<u64>, view_index.epoch = view_epoch, epoch = 0;
-  else if (epoch < view_index.epoch) {
-    for (u64* at = std::ranges::lower_bound(*view_index.entries, from << 32); at < view_index.entries->end() && *at >> 32 < from + size; at++) empty_if_live(*at);
+  B is_complete = complete_view_index(), makes_index = !is_complete && view_index.searched_pages > 16 * (view_index.pages + 1ul);
+  view_index.idle_collections = 0;
+  if (makes_index) drop_view_index(), view_index.entries = new WTF::Vector<u64>, view_index.epoch = view_epoch, view_index.view_count = view_count, epoch = 0;
+  else if (epoch < view_index.epoch || is_complete) {
+    u64* rest = view_index.entries->begin() + view_index.sorted;
+    for (u64* at = std::lower_bound(view_index.entries->begin(), rest, from << 32); at < rest && *at >> 32 < from + size; at++) empty_if_live(*at);
+    for (u64* at = rest; at < view_index.entries->end(); at++) if ((*at >> 32) - from < size) empty_if_live(*at);
+    if (is_complete) return is_kept_by_views;
     epoch = view_index.epoch;
   }
   auto next = [](B* at) {
     if (B *own = has_views + first_own_page, *gap = own - pages_in_gap; at <= gap) at = (B*)memchr(at, true, gap - at) ?: own;
     return (B*)memchr(at, true, has_views + page_top - at);
   };
-  view_index.pages = view_index.idle_collections = 0;
+  view_index.pages = 0;
   for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++, view_index.pages++) {
     u64 n = at - has_views;
     if (view_epochs[n] < epoch || !std::exchange(*at, false) || page_state[n] != USED || !has_objects(state.pages[n])) continue;
@@ -1022,7 +1040,7 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
       if (makes_index && !view_index.entries->tryAppend((u64)DATA(o) << 32 | P_R(o))) drop_view_index(), makes_index = false;
     }
   }
-  if (makes_index) std::ranges::sort(*view_index.entries);
+  if (makes_index) std::ranges::sort(*view_index.entries), view_index.sorted = view_index.entries->size(), view_index.limit = 2 * view_index.sorted + 1024;
   return is_kept_by_views;
 }
 static i64 dyn_view_epoch(void) { return view_epoch; }

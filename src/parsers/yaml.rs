@@ -1942,12 +1942,12 @@ pub struct Parser<'i, Enc: Encoding> {
     /// recently consumed `\n`/`\r`). Set in `newline()`.
     pub(crate) line_start_pos: Pos,
     pub(crate) line_indent: Indent,
-    /// A tab was seen between the line's s-indent (or post-indicator
+    /// The first tab seen between the line's s-indent (or post-indicator
     /// additional_parent_indent position) and the current token's content.
     /// [62]/[63] s-indent is spaces only; tab here is s-separate-in-line, valid
     /// before [197] flow-in-block content but not before a [185] compact
     /// construct or a sibling block entry. Reset on newline().
-    pub(crate) tab_after_indent: bool,
+    pub(crate) tab_after_indent: Option<Pos>,
     pub(crate) line: Line,
     pub(crate) token: Token<Enc>,
 
@@ -2010,7 +2010,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             pos: start,
             line_start_pos: start,
             line_indent: Indent::NONE,
-            tab_after_indent: false,
+            tab_after_indent: None,
             line: Line::from(1),
             token: Token::eof(TokenInit {
                 start: Pos::from(0),
@@ -2038,6 +2038,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
     fn unexpected_token() -> ParseError {
         ParseError::UnexpectedToken
+    }
+
+    /// Records the tab at `pos`, unless the line already has one.
+    #[inline]
+    fn note_tab_after_indent(&mut self) {
+        self.tab_after_indent.get_or_insert(self.pos);
+    }
+
+    /// The error for the tab at `tab`. `from_parse_error` reports it at `token.start`.
+    #[cold]
+    fn tab_indentation(&mut self, tab: Pos) -> ParseError {
+        self.token.start = tab;
+        ParseError::TabIndentation
     }
 
     pub(crate) fn parse(&mut self) -> Result<Stream<'i, Enc>, ParseError> {
@@ -2079,7 +2092,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
     fn newline(&mut self) {
         self.line_indent = Indent::NONE;
-        self.tab_after_indent = false;
+        self.tab_after_indent = None;
         // Every caller is `newline(); inc(1);` with `pos` at the b-break byte.
         self.line_start_pos = self.pos.add(1);
         self.line.inc(1);
@@ -2583,8 +2596,8 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             && this.token.indent == sequence_indent
         {
             // [184] each `-` sits at s-indent(n) (spaces only).
-            if this.tab_after_indent {
-                return Err(ParseError::TabIndentation);
+            if let Some(tab) = this.tab_after_indent {
+                return Err(this.tab_indentation(tab));
             }
             let entry_line = this.token.line;
             let entry_start = this.token.start;
@@ -2707,16 +2720,15 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     // [191] in block context, the `:` must be at exactly the `?` indent.
                     if mapping_value_line != mapping_line
                         && !matches!(this.context, Context::FlowIn | Context::FlowKey)
-                        && (this.token.indent != mapping_indent || this.tab_after_indent)
+                        && (this.token.indent != mapping_indent || this.tab_after_indent.is_some())
                     {
                         if this.token.indent.is_less_than(mapping_indent) {
                             // [189] e-node: the `:` belongs to an outer construct.
                             break 'value Expr::init(E::Null {}, mapping_value_start.loc());
                         }
-                        return Err(if this.tab_after_indent {
-                            ParseError::TabIndentation
-                        } else {
-                            Self::unexpected_token()
+                        return Err(match this.tab_after_indent {
+                            Some(tab) => this.tab_indentation(tab),
+                            None => Self::unexpected_token(),
                         });
                     }
                     // [191] `- ` after an explicit `:` is a compact sequence, indented by column.
@@ -2763,10 +2775,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             && this.token.line != previous_line
         {
             // [192]/[195] each entry sits at s-indent(n) (spaces only).
-            if this.tab_after_indent {
-                return Err(ParseError::TabIndentation);
+            if let Some(tab) = this.tab_after_indent {
+                return Err(this.tab_indentation(tab));
             }
             let key_line = this.token.line;
+            let key_start = this.token.start;
             previous_line = key_line;
             let explicit_key = matches!(this.token.data, TokenData::MappingKey);
 
@@ -2786,11 +2799,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         });
                         continue;
                     }
+                    // An implicit key with no `:`. The token is what follows the key.
+                    this.token.start = key_start;
                     return Err(Self::unexpected_token());
                 }
                 TokenData::MappingValue if explicit_key => {
                     // [191] l-block-map-explicit-value ::= s-indent(n) ':' …
-                    if this.token.indent != mapping_indent || this.tab_after_indent {
+                    if this.token.indent != mapping_indent || this.tab_after_indent.is_some() {
                         if this.token.indent.is_less_than(mapping_indent) {
                             // [189] e-node: the `:` belongs to an outer construct.
                             let value = Expr::init(E::Null {}, this.pos.loc());
@@ -2801,10 +2816,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             });
                             continue;
                         }
-                        return Err(if this.tab_after_indent {
-                            ParseError::TabIndentation
-                        } else {
-                            Self::unexpected_token()
+                        return Err(match this.tab_after_indent {
+                            Some(tab) => this.tab_indentation(tab),
+                            None => Self::unexpected_token(),
                         });
                     }
                 }
@@ -2825,6 +2839,8 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         });
                         continue;
                     }
+                    // An implicit key with no `:`. The token is what follows the key.
+                    this.token.start = key_start;
                     return Err(Self::unexpected_token());
                 }
             }
@@ -3511,12 +3527,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 TokenData::SequenceEntry | TokenData::MappingKey
                     if self.token.line == indicator_line
                         && (self.token.indent.is_less_than_or_equal(n)
-                            || self.tab_after_indent) =>
+                            || self.tab_after_indent.is_some()) =>
                 {
-                    return Err(if self.tab_after_indent {
-                        ParseError::TabIndentation
-                    } else {
-                        Self::unexpected_token()
+                    return Err(match self.tab_after_indent {
+                        Some(tab) => self.tab_indentation(tab),
+                        None => Self::unexpected_token(),
                     });
                 }
                 // [149] e-node pair value in flow (`"a":,` / `"a":]`). Gated
@@ -3743,10 +3758,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             return Ok(copy);
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
-                        if alias_tab_after_indent
+                        if let Some(tab) = alias_tab_after_indent
                             && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
-                            return Err(ParseError::TabIndentation);
+                            return Err(self.tab_indentation(tab));
                         }
 
                         if let Some(current_mapping_indent) = opts.current_mapping_indent {
@@ -3805,10 +3820,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             break 'node seq;
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
-                        if sequence_tab_after_indent
+                        if let Some(tab) = sequence_tab_after_indent
                             && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
-                            return Err(ParseError::TabIndentation);
+                            return Err(self.tab_indentation(tab));
                         }
 
                         if let Some(current_mapping_indent) = opts.current_mapping_indent {
@@ -3884,10 +3899,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             break 'node map;
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
-                        if mapping_tab_after_indent
+                        if let Some(tab) = mapping_tab_after_indent
                             && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
-                            return Err(ParseError::TabIndentation);
+                            return Err(self.tab_indentation(tab));
                         }
 
                         if let Some(current_mapping_indent) = opts.current_mapping_indent {
@@ -3929,8 +3944,8 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         return Err(Self::unexpected_token());
                     }
                     // [195] each `?` sits at s-indent(n) (spaces only).
-                    if self.tab_after_indent {
-                        return Err(ParseError::TabIndentation);
+                    if let Some(tab) = self.tab_after_indent {
+                        return Err(self.tab_indentation(tab));
                     }
 
                     let mapping_start = self.token.start;
@@ -3974,8 +3989,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         break 'node Expr::init(E::Null {}, self.token.start.loc());
                     }
                     // [195] block `:` (e-node key) sits at s-indent(n) only.
-                    if self.tab_after_indent && !matches!(self.context, Context::FlowIn) {
-                        return Err(ParseError::TabIndentation);
+                    if let Some(tab) = self.tab_after_indent
+                        && !matches!(self.context, Context::FlowIn)
+                    {
+                        return Err(self.tab_indentation(tab));
                     }
                     if let Some(current_mapping_indent) = opts.current_mapping_indent {
                         if current_mapping_indent == self.token.indent {
@@ -4053,10 +4070,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // and the key means it cannot be a sibling block-map
                         // entry; in compact position ([185]) it cannot be the
                         // compact mapping's first key either.
-                        if scalar_tab_after_indent
+                        if let Some(tab) = scalar_tab_after_indent
                             && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
-                            return Err(ParseError::TabIndentation);
+                            return Err(self.tab_indentation(tab));
                         }
                         if let Some(current_mapping_indent) = opts.current_mapping_indent {
                             if current_mapping_indent == scalar_indent {
@@ -4208,7 +4225,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
                     self.line_indent = indent;
                     if Enc::wide(self.next()) == 0x09 {
-                        self.tab_after_indent = true;
+                        self.note_tab_after_indent();
                     }
                     self.skip_s_white();
                     __c = Enc::wide(self.next());
@@ -4216,7 +4233,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 0x09 /* '\t' */ => {
                     // there's no indentation, but we still skip the whitespace
-                    self.tab_after_indent = true;
+                    self.note_tab_after_indent();
                     self.inc(1);
                     self.skip_s_white();
                     __c = Enc::wide(self.next());
@@ -4685,7 +4702,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     self.inc(1);
                     if Enc::wide(self.next()) == 0x09 {
                         // tab for indentation
-                        return Err(ParseError::TabIndentation);
+                        return Err(self.tab_indentation(self.pos));
                     }
                     return Ok((
                         indent_indicator.unwrap_or(IndentIndicator::DEFAULT),
@@ -4875,7 +4892,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     self.newline();
                     self.inc(1);
                     if Enc::wide(self.next()) == 0x09 {
-                        return Err(ParseError::TabIndentation);
+                        return Err(self.tab_indentation(self.pos));
                     }
                     ctx.leading_newlines += 1;
                     consumed_indent_this_line = false;
@@ -4885,7 +4902,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     self.newline();
                     self.inc(1);
                     if Enc::wide(self.next()) == 0x09 {
-                        return Err(ParseError::TabIndentation);
+                        return Err(self.tab_indentation(self.pos));
                     }
                     ctx.leading_newlines += 1;
                     consumed_indent_this_line = false;
@@ -4930,7 +4947,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         ctx.content_indent = content_indent;
         ctx.cur_more_indented = matches!(first, 0x20 | 0x09);
         if first == 0x09 {
-            self.tab_after_indent = true;
+            self.note_tab_after_indent();
         }
 
         // A line is part of the body iff its indentation is >= content_indent
@@ -4976,7 +4993,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                                 self.newline();
                                 self.inc(1);
                                 if Enc::wide(self.next()) == 0x09 {
-                                    return Err(ParseError::TabIndentation);
+                                    return Err(self.tab_indentation(self.pos));
                                 }
                                 continue;
                             }
@@ -4985,7 +5002,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                                 self.newline();
                                 self.inc(1);
                                 if Enc::wide(self.next()) == 0x09 {
-                                    return Err(ParseError::TabIndentation);
+                                    return Err(self.tab_indentation(self.pos));
                                 }
                                 continue;
                             }
@@ -5001,7 +5018,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                                 let nc = Enc::wide(self.next());
                                 ctx.cur_more_indented = matches!(nc, 0x20 | 0x09);
                                 if nc == 0x09 {
-                                    self.tab_after_indent = true;
+                                    self.note_tab_after_indent();
                                 }
                                 __c = nc;
                                 break;
@@ -5009,7 +5026,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             other => {
                                 ctx.cur_more_indented = other == 0x09;
                                 if other == 0x09 {
-                                    self.tab_after_indent = true;
+                                    self.note_tab_after_indent();
                                 }
                                 __c = other;
                                 break;
@@ -5530,7 +5547,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         // it stays true through the space arm.
         let mut in_indent_position = count_indentation;
         if in_indent_position {
-            self.tab_after_indent = false;
+            self.tab_after_indent = None;
         }
         let mut additional_parent_indent = opts.additional_parent_indent;
 
@@ -5839,7 +5856,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && additional_parent_indent.is_none()
                         && self.context == Context::BlockIn
                     {
-                        return Err(ParseError::TabIndentation);
+                        return Err(self.tab_indentation(self.pos));
                     }
                     if in_indent_position {
                         // [63] s-indent is spaces only. A tab here is
@@ -5850,7 +5867,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // taint and drop additional_parent_indent (so the
                         // resulting token's indent is what the *spaces*
                         // reached, not column-based).
-                        self.tab_after_indent = true;
+                        self.note_tab_after_indent();
                         additional_parent_indent = None;
                     }
                     count_indentation = false;

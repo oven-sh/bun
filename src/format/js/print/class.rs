@@ -26,7 +26,6 @@ use crate::js::utils::typecast::{
 use crate::js::utils::typescript::without_lone_operator;
 use crate::prelude::*;
 use crate::{format_args, write};
-use bun_core::strings::contains;
 
 fn has_modifier(member: Member<'_>, flag: Flags) -> bool {
     member.modifiers().iter().any(|it| it.flag() == flag)
@@ -780,14 +779,13 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
             Some(func) => func.return_type().filter(|_| !func.has_body()),
             None => element.ty().filter(|_| element.init().is_none()),
         };
-        let is_returned = |it: TypeNode| element.func().is_some() || contains(it.text(), b"=>");
         let continues = match name.bytes() {
             b"in" | b"instanceof" => element.kind() == MemberKind::Property,
             b"as" | b"satisfies" => {
                 element.init().is_some() && is_flow && !f.context().has_babel_tree()
             }
             b"extends" => is_flow && last_type().is_some(),
-            b"is" => is_flow && last_type().is_some_and(is_returned),
+            b"is" => is_flow && last_type().is_some_and(super::flow::takes_is),
             _ => false,
         };
         continues

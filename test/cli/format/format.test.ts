@@ -8351,6 +8351,8 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       "class A { export a() {} }",
       'import typeof a = require("b");',
       'declare module "a" { opaque type B; }',
+      'declare module "a" { let b!: C; }',
+      "declare class A { #a: B }",
       'declare module "a" { component B(in: c); }',
       'declare module "a" { hook useB(?c): d; }',
     ];
@@ -8543,7 +8545,8 @@ class E {}
     [flow, "x = (writeonly a) => (writeonly) => b", "x = (writeonly a) => (writeonly) => b;"],
     [noSemi, "class A { a(): B; is(): C; extends(): D }", "class A {\n  a(): B;\n  is(): C;\n  extends(): D\n}"],
     [noSemi, "class A { a: B; is: C; extends: D }", "class A {\n  a: B\n  is: C;\n  extends: D\n}"],
-    [noSemi, "class A { a: () => B; is: C }", "class A {\n  a: () => B;\n  is: C\n}"],
+    [noSemi, "class A { a: ?() => B; is: C }", "class A {\n  a: ?() => B;\n  is: C\n}"],
+    [noSemi, "class A { a: () => void; is: C }", "class A {\n  a: () => void\n  is: C\n}"],
     [
       noSemi,
       "class A { /* prettier-ignore */ a(): B; is: C }",

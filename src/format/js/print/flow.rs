@@ -318,6 +318,16 @@ fn last_parts(ty: TypeNode<'_>) -> impl Iterator<Item = TypeNode<'_>> {
     })
 }
 
+/// True if an `is` after `ty` makes a type guard.
+pub(crate) fn takes_is(ty: TypeNode<'_>) -> bool {
+    last_parts(ty).last().is_some_and(|it| {
+        matches!(it.kind(), TypeKind::Predicate { ty: None, .. })
+            || matches!(it.parent(), Node::Func(_))
+                && it.text() != b"void"
+                && bun_lint::utils::text::is_identifier_name(it.text())
+    })
+}
+
 /// True if the token after `ty` would be mixed up with its end, which Prettier only sees near the top of `ty`.
 fn end_is_ambiguous(ty: TypeNode<'_>) -> bool {
     let parent = ty.parent();

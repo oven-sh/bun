@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { chmodSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { without } from "./harness/capabilities";
 import {
@@ -236,6 +236,128 @@ exports.change = () => {
       exitCode: 0,
     });
   }, 120_000);
+
+  // ENOTDIR is what a POSIX disk reports below a file. Windows reports ENOENT there.
+  test.skipIf(isWindows)(
+    "rmSync with force of a path below a file of the disk leaves the file in the executable",
+    async () => {
+      using dir = tempDir("aot-rm-below-a-file", {
+        "app/package.json": `{ "name": "server" }`,
+        "app/main.mjs": `import fs from "node:fs";
+import path from "node:path";
+import keeper from "keeper";
+${say}
+const inExecutable = name => path.join(import.meta.dirname, "node_modules/keeper", name);
+for (const [name, below] of [["a.txt", "/"], ["b.txt", "/."], ["c.txt", "/child"]]) {
+  say(name + below, () => {
+    fs.rmSync(keeper.at(name) + below, { recursive: true, force: true });
+    return fs.readFileSync(keeper.at(name), "utf8") + " " + fs.readFileSync(inExecutable(name), "utf8");
+  });
+}
+`,
+        "app/node_modules/keeper/package.json": `{ "name": "keeper", "main": "index.cjs" }`,
+        "app/node_modules/keeper/index.cjs": `const path = require("node:path");
+exports.at = name => path.join(__dirname, name);
+`,
+        "app/node_modules/keeper/a.txt": "first",
+        "app/node_modules/keeper/b.txt": "first",
+        "app/node_modules/keeper/c.txt": "first",
+      });
+      const cwd = join(String(dir), "app");
+      const built = await run(cwd, [
+        bunExe(),
+        "build",
+        "--compile",
+        "--aot",
+        "./main.mjs",
+        "--outfile",
+        "../built.exe",
+      ]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const compiled = await run(String(dir), ["./built.exe"], { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" });
+      expect(compiled).toEqual({
+        stdout: "a.txt/ first first\nb.txt/. first first\nc.txt/child first first\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    120_000,
+  );
+
+  // As of a Dockerfile that builds in /app and copies the executable to /app. On Windows no path lies below a file: ENOENT.
+  test.skipIf(isWindows)(
+    "rm finds nothing below an executable that lies at the path of the folder that it was built in",
+    async () => {
+      using dir = tempDir("aot-rm-below-executable-in-place-of-its-folder", {
+        "app/main.mjs": `import { run } from "store"; await run();`,
+        "app/node_modules/store/package.json": `{ "name": "store", "main": "index.cjs" }`,
+        "app/node_modules/store/index.cjs": `const fs = require("node:fs"), path = require("node:path");
+const at = name => path.join(__dirname, name);
+const read = name => { try { return fs.readFileSync(at(name), "utf8"); } catch (error) { return error.code; } };
+const settle = async remove => { try { await remove(); return "ok"; } catch (error) { return error.code + " " + error.syscall; } };
+const both = { recursive: true, force: true };
+exports.run = async () => {
+  console.log(["parts/a.txt", "one.txt", "two.txt", "kept.txt"].map(read).join());
+  for (const [label, remove, name] of [
+    // \`kept.txt/\` lies below a file of the executable: nothing to remove, and only rmSync with both returns.
+    ["rmSync(kept.txt/, both)", () => fs.rmSync(at("kept.txt") + "/", both), "kept.txt"],
+    ["rmSync(kept.txt/., both)", () => fs.rmSync(at("kept.txt") + "/.", both), "kept.txt"],
+    ["rmSync(kept.txt/, force)", () => fs.rmSync(at("kept.txt") + "/", { force: true }), "kept.txt"],
+    ["promises.rm(kept.txt/, both)", () => fs.promises.rm(at("kept.txt") + "/", both), "kept.txt"],
+    ["rmSync(parts, both)", () => fs.rmSync(at("parts"), both), "parts/a.txt"],
+    ["rmSync(one.txt, force)", () => fs.rmSync(at("one.txt"), { force: true }), "one.txt"],
+    ["promises.rm(two.txt, both)", () => fs.promises.rm(at("two.txt"), both), "two.txt"],
+    ["rmSync(none.txt, both)", () => fs.rmSync(at("none.txt"), both), "none.txt"],
+    ["rmSync(none.txt, force)", () => fs.rmSync(at("none.txt"), { force: true }), "none.txt"],
+    ["promises.rm(none.txt, both)", () => fs.promises.rm(at("none.txt"), both), "none.txt"],
+    ["promises.rm(none.txt, force)", () => fs.promises.rm(at("none.txt"), { force: true }), "none.txt"],
+    ["rmSync(none.txt)", () => fs.rmSync(at("none.txt")), "none.txt"],
+    ["promises.rm(none.txt, recursive)", () => fs.promises.rm(at("none.txt"), { recursive: true }), "none.txt"],
+  ]) console.log(label, await settle(remove), read(name));
+};
+`,
+        "app/node_modules/store/parts/a.txt": "a",
+        "app/node_modules/store/one.txt": "1",
+        "app/node_modules/store/two.txt": "2",
+        "app/node_modules/store/kept.txt": "k",
+      });
+      const [app, outfile] = [join(String(dir), "app"), join(String(dir), "built.exe")];
+      const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      renameSync(app, join(String(dir), "moved-away"));
+      const env = { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" };
+      const gone = await run(String(dir), [outfile], env);
+      copyFileSync(outfile, app);
+      const replaced = await run(String(dir), [app], env);
+      expect(gone).toEqual({
+        stdout: `a,1,2,k
+rmSync(kept.txt/, both) ok k
+rmSync(kept.txt/., both) ok k
+rmSync(kept.txt/, force) ENOTDIR lstat k
+promises.rm(kept.txt/, both) ENOTDIR lstat k
+rmSync(parts, both) ok ENOENT
+rmSync(one.txt, force) ok ENOENT
+promises.rm(two.txt, both) ok ENOENT
+rmSync(none.txt, both) ok ENOENT
+rmSync(none.txt, force) ok ENOENT
+promises.rm(none.txt, both) ok ENOENT
+promises.rm(none.txt, force) ok ENOENT
+rmSync(none.txt) ENOENT lstat ENOENT
+promises.rm(none.txt, recursive) ENOENT lstat ENOENT
+`,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(replaced).toEqual(gone);
+    },
+    120_000,
+  );
 
   describe.each(["__dirname"])("a package changes its own files by %s", own => {
     const isModule = own !== "__dirname";

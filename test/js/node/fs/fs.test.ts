@@ -17,6 +17,7 @@ import {
   tempDir,
   tempDirWithFiles,
   tmpdirSync,
+  unprivilegedSpawnOptions,
 } from "harness";
 import fs, {
   closeSync,
@@ -71,6 +72,7 @@ import { spawnSync } from "bun";
 import { mkfifo } from "mkfifo";
 import { ReadStream as ReadStream_, WriteStream as WriteStream_ } from "./export-from.js";
 import { ReadStream as ReadStreamStar_, WriteStream as WriteStreamStar_ } from "./export-star-from.js";
+import { rmResults } from "./rm-results-fixture";
 
 const Buffer = globalThis.Buffer || Uint8Array;
 
@@ -3915,6 +3917,8 @@ describe("fs.exists", () => {
   });
 });
 
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
 describe("rm", () => {
   it.skipIf(!isWindows).each(["", "\\"])("removes a directory that is written as a device path (%j)", end => {
     using dir = tempDir("rm-device-path", { "sub/a.txt": "" });
@@ -3994,6 +3998,250 @@ describe("rm", () => {
     rmSync(join(path, "../../"), { recursive: true });
     expect(existsSync(path)).toBe(false);
   });
+
+  // https://github.com/oven-sh/bun/issues/51626
+  it("rmSync with recursive and force returns for a path under a file", () => {
+    using dir = tempDir("rm-under-file", { "file.txt": "x" });
+    const file = join(String(dir), "file.txt");
+    rmSync(join(file, "child"), { recursive: true, force: true });
+    rmSync(join(file, "child", "a", "b"), { recursive: true, force: true });
+    expect(readFileSync(file, "utf8")).toBe("x");
+  });
+
+  it("mkdtempDisposableSync().remove() returns when a file took the place of its parent", () => {
+    using dir = tempDir("rm-under-file-disposable", {});
+    const parent = join(String(dir), "parent");
+    mkdirSync(parent);
+    const disposable = fs.mkdtempDisposableSync(join(parent, "tmp-"));
+    rmSync(parent, { recursive: true });
+    writeFileSync(parent, "x");
+    disposable.remove();
+    expect(readFileSync(parent, "utf8")).toBe("x");
+  });
+
+  // Each row is [rmSync, promises.rm, fs.rm with a callback], as node v26.12.1 reports them on Linux.
+  // Node calls lstat before it removes anything. Only rmSync with recursive and force does not.
+  const every = (result: string) => [result, result, result];
+  const unreachable = (code: string, syncRecursiveForce: string) => ({
+    "{}": every(`${code} lstat`),
+    "{force}": every(`${code} lstat`),
+    "{recursive}": every(`${code} lstat`),
+    "{recursive,force}": [syncRecursiveForce, `${code} lstat`, `${code} lstat`],
+  });
+  const underFile = unreachable("ENOTDIR", "ok");
+  const missing = {
+    "{}": every("ENOENT lstat"),
+    "{force}": every("ok"),
+    "{recursive}": every("ENOENT lstat"),
+    "{recursive,force}": every("ok"),
+  };
+  const rmResultsFixture = join(import.meta.dir, "rm-results-fixture.ts");
+  async function rmResultsOfChild(
+    cmd: string[],
+    options: { cwd: string; env?: Record<string, string | undefined>; uid?: number; gid?: number },
+  ) {
+    await using proc = Bun.spawn({ cmd, env: bunEnv, stdout: "pipe", stderr: "pipe", ...options });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  // The rows are the errnos of a POSIX kernel. Windows reports ENOENT below a file, and its symlinks need a privilege.
+  it.skipIf(isWindows)("reports the error of node for a path that lstat cannot reach", async () => {
+    using dir = tempDir("rm-unreachable", { "file": "x", "dir/keep": "x" });
+    const root = String(dir);
+    symlinkSync("file", join(root, "link-to-file"));
+    symlinkSync("dir", join(root, "link-to-dir"));
+    symlinkSync("loop", join(root, "loop"));
+    symlinkSync("nowhere", join(root, "dangling"));
+    // Not join(): it removes the `.` of `file/.`.
+    const results = (path: string) => rmResults(`${root}/${path}`);
+
+    expect({
+      "file/child": await results("file/child"),
+      "file/child/a/b": await results("file/child/a/b"),
+      "file/": await results("file/"),
+      "file/.": await results("file/."),
+      "link-to-file/child": await results("link-to-file/child"),
+      "loop/child": await results("loop/child"),
+      "long name": await results(Buffer.alloc(300, "x").toString()),
+      "dangling/": await results("dangling/"),
+    }).toEqual({
+      "file/child": underFile,
+      "file/child/a/b": underFile,
+      "file/": underFile,
+      "file/.": underFile,
+      "link-to-file/child": underFile,
+      // For these two, the error of rmSync with recursive and force has no code in node.
+      "loop/child": unreachable("ELOOP", "ELOOP rm"),
+      "long name": unreachable("ENAMETOOLONG", "ENAMETOOLONG rm"),
+      // Linux fails the unlink with ENOTDIR. lstat finds nothing there.
+      "dangling/": missing,
+    });
+
+    // lstat reaches `link-to-dir/`, so force does not hide that rm cannot remove it.
+    if (isLinux) {
+      expect(() => rmSync(`${root}/link-to-dir/`, { recursive: true, force: true })).toThrow(
+        expect.objectContaining({ code: "ENOTDIR", syscall: "rm" }),
+      );
+      // A failure of unlink keeps its errno: EPERM, for root and for uid 65534 on Linux 6.1.
+      const code = (remove: () => void) => {
+        try {
+          remove();
+        } catch (e: any) {
+          return `${e.code} ${e.syscall}`;
+        }
+      };
+      const ofUnlink = code(() => unlinkSync("/proc/self/status"))?.replace(" unlink", " rm");
+      expect(ofUnlink).toBeOneOf(["EPERM rm", "EACCES rm"]);
+      expect([{}, { force: true }].map(option => code(() => rmSync("/proc/self/status", option)))).toEqual([
+        ofUnlink,
+        ofUnlink,
+      ]);
+    }
+
+    expect(readFileSync(join(root, "file"), "utf8")).toBe("x");
+    expect(readdirSync(join(root, "dir"))).toEqual(["keep"]);
+    expect(readlinkSync(join(root, "dangling"))).toBe("nowhere");
+  });
+
+  // Windows has no mode bits that forbid the search of a directory.
+  it.concurrent.skipIf(isWindows)("reports EACCES of lstat below a directory that it cannot search", async () => {
+    using dir = tempDir("rm-no-search", { "locked/child": "x", "locked/sub/keep": "x", "read-only/file": "x" });
+    const [locked, readOnly] = [join(String(dir), "locked"), join(String(dir), "read-only")];
+    // Root can search and change every directory, so the child is not root.
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+    fs.chmodSync(locked, 0o000);
+    fs.chmodSync(readOnly, 0o555);
+    try {
+      const paths = ["locked/child", "locked/missing", "locked/sub", "read-only/file"];
+      const results = await rmResultsOfChild([bunExe(), rmResultsFixture, ...paths], {
+        cwd: String(dir),
+        uid: unprivileged.uid,
+        gid: unprivileged.gid,
+      });
+      const denied = unreachable("EACCES", "EACCES rm");
+      expect(results).toEqual({
+        "locked/child": denied,
+        "locked/missing": denied,
+        "locked/sub": denied,
+        // lstat finds the file. The removal is what fails. Node names it `unlink` in promises.rm and fs.rm.
+        "read-only/file": {
+          "{}": every("EACCES rm"),
+          "{force}": every("EACCES rm"),
+          "{recursive}": every("EACCES rm"),
+          "{recursive,force}": every("EACCES rm"),
+        },
+      });
+    } finally {
+      fs.chmodSync(locked, 0o755);
+      fs.chmodSync(readOnly, 0o755);
+    }
+    expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual(
+      ["locked", "locked/child", "locked/sub", "locked/sub/keep", "read-only", "read-only/file"].sort(),
+    );
+  });
+
+  // Linux checks that the mount is writable before it looks for the name to remove.
+  // The mount needs a private user and mount namespace. Most containers turn those off.
+  const canMount =
+    isLinux &&
+    Bun.which("unshare") !== null &&
+    Bun.spawnSync({
+      cmd: ["unshare", "-Urm", "/bin/sh", "-c", 'mount -o bind "$0" "$0" && mount -o remount,bind,ro "$0"', tmpdir()],
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode === 0;
+  it.concurrent.skipIf(!canMount)("reports the error of lstat for a path on a read-only mount", async () => {
+    using dir = tempDir("rm-read-only-mount", { "ro/file": "x" });
+    const results = await rmResultsOfChild(
+      [
+        "unshare",
+        "-Urm",
+        "/bin/sh",
+        "-c",
+        'mount -o bind ro ro && mount -o remount,bind,ro ro && exec "$0" "$1" ro/missing ro/file/ ro/file',
+        bunExe(),
+        rmResultsFixture,
+      ],
+      { cwd: String(dir) },
+    );
+    expect(results).toEqual({
+      "ro/missing": missing,
+      "ro/file/": underFile,
+      // lstat finds the file. The removal is what fails.
+      "ro/file": {
+        "{}": every("EROFS rm"),
+        "{force}": every("EROFS rm"),
+        "{recursive}": every("EROFS rm"),
+        "{recursive,force}": every("EROFS rm"),
+      },
+    });
+    expect(readFileSync(join(String(dir), "ro/file"), "utf8")).toBe("x");
+  });
+
+  // gVisor before google/gvisor@a462ffdfe8 fails the unlink of a missing path that ends in `/`
+  // with ENOTDIR, and its lstat with ENOENT (#44587). The shim does the same to unlink.
+  it.concurrent.skipIf(!isGlibc || !cc)(
+    "a path is missing when unlink reports ENOTDIR and lstat reports ENOENT",
+    async () => {
+      using dir = tempDir("rm-unlink-enotdir", {
+        "shim.c": `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+
+static int trailing_slash(const char *path) {
+  size_t n = strlen(path);
+  return n > 1 && path[n - 1] == '/';
+}
+
+int unlink(const char *path) {
+  static int (*next)(const char *);
+  if (!next) next = dlsym(RTLD_NEXT, "unlink");
+  int rc = next(path);
+  if (rc == -1 && errno == ENOENT && trailing_slash(path)) errno = ENOTDIR;
+  return rc;
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+  static int (*next)(int, const char *, int);
+  if (!next) next = dlsym(RTLD_NEXT, "unlinkat");
+  int rc = next(dirfd, path, flags);
+  if (rc == -1 && errno == ENOENT && flags == 0 && trailing_slash(path)) errno = ENOTDIR;
+  return rc;
+}
+`,
+      });
+      const soPath = join(String(dir), "shim.so");
+      const compiled = spawnSync({
+        cmd: [cc!, "-shared", "-fPIC", "-o", soPath, join(String(dir), "shim.c"), "-ldl"],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(compiled.stderr.toString()).toBe("");
+      expect(compiled.exitCode).toBe(0);
+
+      const env = { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${soPath}:${bunEnv.LD_PRELOAD}` : soPath };
+      // Proves that the shim is in the way of unlink.
+      await using unlink = Bun.spawn({
+        cmd: [bunExe(), "-e", `try { fs.unlinkSync("missing/"); } catch (e) { console.log(e.code); }`],
+        env,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [results, stdout, stderr, exitCode] = await Promise.all([
+        rmResultsOfChild([bunExe(), rmResultsFixture, "missing/"], { env, cwd: String(dir) }),
+        unlink.stdout.text(),
+        unlink.stderr.text(),
+        unlink.exited,
+      ]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ENOTDIR\n", stderr: "", exitCode: 0 });
+      expect(results).toEqual({ "missing/": missing });
+    },
+  );
 
   it.skipIf(isWindows)("closes a directory that got the number of a closed standard stream", async () => {
     using dir = tempDir("rm-closed-stdin", { "tree/nested/file.txt": "" });
@@ -6838,7 +7086,6 @@ it("fs.statfs (callback) should work with bigint", async () => {
 // LD_PRELOAD a shim that makes `statfs(2)` report large block counts and a
 // sentinel `bsize` (proving the shim actually interposed). glibc-only: the
 // shim relies on ELF symbol interposition and a libc `struct statfs` layout.
-const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 it.skipIf(!isGlibc || !cc)("fs.statfsSync preserves values above i32::MAX (#31510)", () => {
   const TYPE = 0x9123683e; // BTRFS_SUPER_MAGIC, > i32::MAX: .type also wrapped negative
   const BSIZE = 12288; // sentinel (3 * 4096): proves the shim ran

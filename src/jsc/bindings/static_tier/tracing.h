@@ -1157,9 +1157,9 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = (PAGE_LIMIT - FIRST_PAGE - state.used_pages) * PAGE;
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
-  // It only pays for what stays. A full collection may hide the growth.
+  // It only pays for what stays. A full collection may hide the growth, and an early one says nothing.
   NO_ROOT u8 frugal_rounds;
-  frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - !!frugal_rounds;
+  frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - (frugal_rounds && allocated > usage.live / 16);
   is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes);
   grace = 0;
   // A cache of the build that is replaced leaves the heap about twice as large, and no more.

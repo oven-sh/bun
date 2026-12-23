@@ -49,6 +49,7 @@ struct GiftWriter {
     return put(count), holders.append(Holder { list, count, count }), true;
   }
   ALWAYS_INLINE B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
+    if (UNLIKELY(members.size() % GIFT_PORTION == GIFT_PORTION - 1) && !has_memory_for(2 * room)) return false;
     return x && !(key && key->isSymbol()) && (room += 48 + room_for_text(key ? key->length() : 100, false) + room_for_member(x), members.tryAppend(Member { key, x, index }));
   }
   NEVER_INLINE B add_members_slowly(JSObject* o, u64& room) {
@@ -65,7 +66,8 @@ struct GiftWriter {
   }
   ALWAYS_INLINE B add_members(JSObject* o, u64& room) {
     B is_plain = true;
-    if (JSC::hasIndexedProperties(o->indexingType())) return add_members_slowly(o, room);
+    // Each index becomes a string.
+    if (JSC::hasIndexedProperties(o->indexingType())) return (o->getArrayLength() < GIFT_PORTION || !is_much(engine_size())) && add_members_slowly(o, room);
     if (auto* compiled = as_compiled(o)) {
       auto add_field = [&](UniquedStringImpl& key, JSValue x) -> bool { return is_plain = add_member(&key, x, 0, room); };
       return !compiled->hasFlagsInOrderWord() && compiled->forEachFieldAsProperty(add_field, JSC::AOT::Object::SymbolKeys::Include) ? is_plain : add_members_slowly(o, room);
@@ -85,7 +87,12 @@ struct GiftWriter {
     for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
     return budget.take(room, true) && start_holder(Gift::List, o, count);
   }
-  ALWAYS_INLINE B is_enough(void) const { return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS; }
+  // Of memory, and whether the engine's collector has not made up for the copies. It gets nothing of one long chain.
+  B is_short = false, is_stuck = false;
+  ALWAYS_INLINE B is_enough(void) const {
+    if (UNLIKELY(is_short) && (may_come_back || is_stuck || holders.size() > 1 << 14)) return true;
+    return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS;
+  }
   void add(JSValue x) {
     JSObject* o = x.getObject();
     if (!o || UNLIKELY(sent && is_enough()) || static_id(o).isNumber()) return put_value(x);
@@ -102,7 +109,7 @@ struct GiftWriter {
   }
   // If memory is short, long lists lose what the program has read, so that the engine's collector can take that.
   void clear_sent(void) {
-    B is_short = is_much(std::max(budget.bytes, engine_size()));
+    is_short = is_much(std::max(budget.bytes, engine_size()));
     if (budget.settle(); !is_short) return;
     check_memory(0);
     for (Holder& holder : holders.mutableSpan().first(std::min<u64>(holders.size(), GIFT_LEVELS))) {
@@ -117,7 +124,7 @@ struct GiftWriter {
   // Returns the value that the next portion starts with, if there is one.
   JSValue add_portion(JSValue x) {
     do {
-      x.isObject() ? add(x) : put_value(x), budget.spent += room_for_member(x);
+      if (x.isObject() ? add(x) : put_value(x); UNLIKELY(sent)) budget.spent += room_for_member(x);
       while (holders.size() && !holders.last().left) holders.removeLast();
       if (holders.isEmpty()) return JSC::ensureStillAliveHere(root), JSValue();
       Holder& holder = holders.last();
@@ -142,7 +149,10 @@ static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
     start_message(), rest_of_gift->writer.clear_sent();
-    if (UNLIKELY(is_engine_pressed)) collect_engine(), is_engine_pressed = false;
+    if (UNLIKELY(is_engine_pressed)) {
+      auto level = (collect_engine(), Natives::Memory::measure(0));
+      is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.left > 0 && level.left < level.reserve / 2;
+    }
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();
     return programStack;
   });

@@ -50,6 +50,8 @@ async function work() {
       for (let n = 0; n < list.length - 1; n++) inner.push(list[n][0], list[n][0][0], list[n][0][0][0]);
       return inner.length + digest(JSON.stringify(list));
     }
+    case "chain":
+      return (await new Response("[".repeat(sized(2e6)) + "]".repeat(sized(2e6))).json())[0][0].length;
     case "rows": {
       const [text, all] = [listOf('{"qa":1,"qb":"abcdef","qc":[1]}', sized(2000)), []];
       for (let n = 0; n < 1000; n++) all.push(JSON.parse(text));

@@ -1358,17 +1358,14 @@ function bridge(roots, units, open) {
     return true;
   }
   const give = (f, result) =>
-    (
-      f === stepInForm
-        ? (formEntries = result.done ? 0 : formEntries + 1) > 2 ** 23
-        : __givers.includes(f) && f === Bun.YAML.parse && !isTree(result)
-    )
+    (f === stepInForm ? !copiesEntry(result) : __givers.includes(f) && f === Bun.YAML.parse && !isTree(result))
       ? result
       : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
   /** Since the last end of a form. A copy takes more of the program's heap than a handle. */
   let formEntries = 0;
+  const copiesEntry = step => (formEntries = step.done ? 0 : formEntries + 1) <= (open ? 2 ** 24 : 2 ** 23);
   /** A copy of their first argument does as well. See static_tier/messages.h. */
   const portMethods = open?.postsMessages ? MessagePort.prototype : undefined;
   const postToPort = portMethods?.postMessage;
@@ -2175,7 +2172,8 @@ function bridge(roots, units, open) {
       step(iterator, next, end) {
         const result = call(next, iterator);
         if (Object(result) !== result) throw new TypeError("Iterator result interface is not an object.");
-        return result.done ? end : GIVERS.has(next) ? binding.give(result.value) : result.value;
+        if (next === stepInForm && copiesEntry(result) && !result.done) return binding.give(result.value);
+        return result.done ? end : result.value;
       },
       callMember: (module, path, ...args) => quietly(() => memberAt(module, path)(...args)),
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),

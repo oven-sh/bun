@@ -174,6 +174,7 @@ const {
 // previewEntries() reads internal fields of whatever these two accept, so a script must not be able to replace them.
 const isMapIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsMapIterator", 1);
 const isSetIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsSetIterator", 1);
+const isStackOverflowError = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsStackOverflowError", 1);
 
 // We need this duplicate here to avoid a circular dependency between node:assert and node:util.
 class AssertionError extends Error {
@@ -217,10 +218,6 @@ const builtInObjects = new SafeSet([
 
 // https://tc39.es/ecma262/#sec-IsHTMLDDA-internal-slot
 const isUndetectableObject = (v: unknown) => typeof v === "undefined" && v !== undefined;
-
-// This is used for detecting stack overflows during inspection.
-// It will probably never need to be changed, but it's here just in case JSC does change the message.
-const ERROR_STACK_OVERFLOW_MSG = "Maximum call stack size exceeded.";
 
 // These options must stay in sync with `getUserOptions`. So if any option will
 // be added or removed, `getUserOptions` must also be updated accordingly.
@@ -1565,9 +1562,10 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
   ctx.currentDepth = recurseTimes;
   let output: string[];
   const indentationLvl = ctx.indentationLvl;
+  // JSC stack is too powerful it must be stopped manually
+  const isTooDeep = recurseTimes > 1000;
   try {
-    // JSC stack is too powerful it must be stopped manually
-    if (ctx.currentDepth > 1000) throw new RangeError(ERROR_STACK_OVERFLOW_MSG);
+    if (isTooDeep) throw undefined;
     output = formatter(ctx, value, recurseTimes);
     if (extraKeys !== undefined) {
       for (i = 0; i < extraKeys.length; i++) {
@@ -1588,7 +1586,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       ArrayPrototypePush.$apply(output, protoProps);
     }
   } catch (err) {
-    if (err instanceof RangeError && err.message === ERROR_STACK_OVERFLOW_MSG) {
+    if (isTooDeep || isStackOverflowError(err)) {
       const constructorName = StringPrototypeSlice.$call(getCtxStyle(value, constructor, tag), 0, -1);
       ctx.seen.pop();
       ctx.indentationLvl = indentationLvl;

@@ -549,6 +549,8 @@ function bridge(roots, units, open) {
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
     beforeCollection();
+    // See relieve_both in static_tier/pressure.h.
+    if (sizeOfHeaps === undefined) return (request(Op.SWEEP), collectBoth(true));
     // The heap of the engine may be held by a few light cycles.
     if (haveSurvivorsGrown && open && !keepsWrappers() && sweepsLittle()) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));

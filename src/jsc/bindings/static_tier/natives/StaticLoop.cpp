@@ -23,6 +23,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
 #include <wtf/MainThread.h>
@@ -96,7 +97,12 @@ void describe()
     }
 }
 
+#include "StaticMemory.h"
+#include "StaticAdmission.h"
+
 namespace Loop {
+
+static int admitsPoll(us_poll_t*);
 
 static int poller()
 {
@@ -117,7 +123,11 @@ constexpr uint64_t ownMark = 1ull << 63;
 static int lodger;
 static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
-extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller()); }
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) 
+{
+    us_loop_set_doorman(loop, admitsPoll);
+    return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller());
+}
 // Returns how many it has.
 static int putLodgerFirst(std::span<epoll_event> events)
 {
@@ -133,7 +143,7 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
 {
     bool hasMore = eventsOfLodger && std::to_address(unserved.end()) == std::to_address(batch.end());
     us_loop_run_events(loop, batch.data(), std::exchange(eventsOfLodger, 0));
-    for (int left = 48; hasMore && left; left--) {
+    for (int left = 48; hasMore && left && !Admission::hasRefused; left--) {
         std::span room(std::max(&roomForEvents[1023], unserved.data()) - 1023, unserved.data());
         auto events = room.first(std::max(epoll_wait(poller(), room.data(), room.size(), 0), 0));
         size_t count = putLodgerFirst(events);
@@ -190,6 +200,27 @@ void noteClient(int fd)
     turnHasTraffic = true;
 }
 
+static int admitsPoll(us_poll_t* poll)
+{
+    int type = us_internal_poll_type(poll);
+    if (type == POLL_TYPE_SEMI_SOCKET)
+        return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
+    auto* socket = reinterpret_cast<us_socket_t*>(poll);
+    if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
+        return true;
+    // It is not the client that is idle.
+    socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2);
+    return false;
+}
+// Returns those of the events that are to be served now.
+static uint32_t admitted(int fd, uint32_t events)
+{
+    bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
+    return mayWait && !Admission::admits(fd, false) ? events & ~POLLIN : events;
+}
+bool admitsClient(int listener) { return Admission::admits(listener, true); }
+void reviewAdmission() { Admission::beforeWait(); }
+
 // The newest comes first. A loop has a group for each server and each kind of client.
 static bool someListener(us_loop_t* loop, auto test)
 {
@@ -214,6 +245,8 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
     static bool hasHadClient;
     if (!listens(loop))
         return void(hasHadClient = false);
+    if (!std::exchange(Network::servingInEngine, loop))
+        us_loop_set_doorman(loop, admitsPoll);
     someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
     // The socket of an event may have been freed. So after the first client, outgoing ones count too.
     for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {
@@ -229,7 +262,7 @@ void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
     if (!std::exchange(loopOfEngine, uws_get_loop()))
-        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), beginTick(loop); });
+        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), reviewAdmission(), beginTick(loop); });
 }
 
 bool isServing()
@@ -300,6 +333,8 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         pollfd now { unserved[0].data.fd, static_cast<short>(unserved[0].events), 0 };
         bool isTrusted = unserved[0].data.u64 & takesStaleInput && now.events == POLLIN;
         unserved = unserved.subspan(1);
+        if (!(now.events = admitted(now.fd, now.events)))
+            continue;
         if (isTrusted)
             return now.fd * 65536.0 + POLLIN;
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
@@ -320,7 +355,8 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     unserved = unserved.subspan(std::max(eventsOfLodger, 1));
     if (eventsOfLodger)
         return lodger * 65536.0;
-    return batch[0].data.fd * 65536.0 + (batch[0].events & 65535);
+    uint32_t events = admitted(batch[0].data.fd, batch[0].events & 65535);
+    return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
 }
 
 static bool startThread(void* (*run)(void*))

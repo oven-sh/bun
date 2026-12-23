@@ -139,6 +139,7 @@ KEPT_VARIABLES
 #include "json_tokens.h"
 #include "wording.h"
 #include "shedding.h"
+#include "pressure.h"
 #include "rest.h"
 
 #include "symbols.h"

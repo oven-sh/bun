@@ -1130,9 +1130,11 @@ OUTLINE void collect(u32 reason) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
-  if (has_cleared_pieces) reason |= FULLY;
+  if (has_cleared_pieces | is_pressed | is_relieving_both) reason |= FULLY;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();
+  if (UNLIKELY(is_pressed)) end_pressure();
+  else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (state.used_pages > (4 << 20) / PAGE || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
@@ -1177,12 +1179,14 @@ static void collect_for_bulk(i64 bytes) {
 OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
-  if (UNLIKELY(lacks_pages_for(bytes))) collect(AMID_OBJECT | FULLY);
+  if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);
+  if (UNLIKELY(lacks_pages_for(bytes) || is_pressed)) collect(AMID_OBJECT | FULLY);
   else if (is_bulky(bytes)) collect_for_bulk(bytes);
   else if (!HAS_PARTS && until_collection < bytes && 4 * until_collection < 4 * allowance - bytes && bytes > full_work / 2 && bytes > marked_bytes / 8) collect(AMID_OBJECT | FULLY);
   else if (until_collection < bytes && 2 * until_collection < allowance + bytes / 4) collect(AMID_OBJECT | (bytes > 2 * full_work && bytes > headroom / 2 ? FULLY : 0));
 }
 static void start_tracing(void) {
+  Natives::Memory::runtime = &MEMORY_RUNTIME;
   P room = map_room(3 * BITS_SIZE + (STATE - CARDS) + SCRATCH_SIZE);
   if (mprotect((P)CARDS, STATE - CARDS, PROT_READ | PROT_WRITE)) die("out of memory");
   // The desk is before the cards.

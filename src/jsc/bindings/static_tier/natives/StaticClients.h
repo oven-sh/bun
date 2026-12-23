@@ -2,6 +2,9 @@
 #pragma once
 
 extern "C" bool uws_socket_ends_body_by_closing(us_socket_t*);
+extern "C" bool Bun__StaticTier__isOfHttpServer(uint8_t kind);
+
+bool isClient(us_socket_t* socket) { return socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind); }
 
 struct Client {
     int fd;
@@ -56,6 +59,44 @@ static bool cutIfLocal(int fd, Clients which)
     return true;
 }
 
+// The descriptor stays open. To its owner, the two calls look like a reset from the peer.
+static bool breakConnection(int fd)
+{
+    sockaddr nobody { AF_UNSPEC, {} };
+    return !connect(fd, &nobody, sizeof nobody) && (shutdown(fd, SHUT_RDWR), true);
+}
+static void reportResets(const char* what, unsigned count)
+{
+    if (count)
+        fprintf(stderr, "warn: the %s is nearly full, so the server has reset %u of its connections. BUN_STATIC_KEEP_CLIENTS=1 turns that off.\n", what, count);
+}
+
+bool resetSomeClients()
+{
+    if (!mayResetClients())
+        return false;
+    Vector<std::pair<uint64_t, int>> heavy;
+    auto weigh = [&](int fd) {
+        auto traffic = trafficOf(fd);
+        int unread = 0;
+        if (!traffic || ioctl(fd, FIONREAD, &unread))
+            return;
+        if (uint64_t weight = traffic->received - std::min<uint64_t>(unread, traffic->received) + traffic->unsent; weight >= 16 << 10)
+            heavy.append({ weight, fd });
+    };
+    for (auto client : ownClients())
+        weigh(client.fd);
+    for (auto* group = servingInEngine ? servingInEngine->data.head : nullptr; group; group = group->next)
+        for (auto* socket = group->head_sockets; socket; socket = socket->next)
+            if (isClient(socket))
+                weigh(us_socket_get_fd(socket));
+    std::ranges::sort(heavy);
+    unsigned count = 0;
+    for (auto [weight, fd] : heavy.span().last((heavy.size() + 7) / 8))
+        count += breakConnection(fd);
+    return reportResets("memory", count), count;
+}
+
 void resetClients(Clients which)
 {
     auto sockets = ownClients();
@@ -69,11 +110,7 @@ void resetClients(Clients which)
         count += !traffic && isFramed && cutIfLocal(fd, which);
         if (!traffic || !(traffic->unsent || traffic->received >= much || (which == Clients::Busy && hasUnreadInput(fd))))
             continue;
-        // The descriptor stays open. To its owner, the two calls look like a reset from the peer.
-        sockaddr nobody { AF_UNSPEC, {} };
-        if (!connect(fd, &nobody, sizeof nobody))
-            shutdown(fd, SHUT_RDWR), count++;
+        count += breakConnection(fd);
     }
-    if (count)
-        fprintf(stderr, "warn: the heap is nearly full, so the server has reset %u of its connections. BUN_STATIC_KEEP_CLIENTS=1 turns that off.\n", count);
+    reportResets("heap", count);
 }

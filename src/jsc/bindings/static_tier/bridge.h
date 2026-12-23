@@ -671,6 +671,8 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     call_part(PART(Follow), {});
     RETURN_IF_EXCEPTION(scope, );
   }
+  if (BRIDGE.turns % 16 == 0) watch_memory();
+  if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
   B has_grown = state.used_pages > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
   if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;

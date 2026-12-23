@@ -316,11 +316,20 @@ OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
     }
   return excess > 0;
 }
+// See pressure.h. It has a look when so many bytes of pages have been taken that were not resident.
+constexpr i64 FIRST_CHECK = 16 << 20;
+NO_ROOT i64 fresh_bytes;
+// Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
+NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
+RARE void check_memory(i64 coming), relieve_both(void);
+// Memory is also taken outside of this heap.
+INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (to > PAGE_LIMIT - 1) die("out of memory");
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
+  if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;

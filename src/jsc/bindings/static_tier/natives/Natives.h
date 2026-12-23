@@ -13,6 +13,7 @@
 #include <wtf/text/CString.h>
 
 struct us_loop_t;
+struct us_socket_t;
 
 namespace Bun::StaticTier::Natives {
 
@@ -202,8 +203,29 @@ inline double callBack(std::span<const Value> values, Arguments lent = {}) { ret
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
 
+namespace Memory {
+struct Level {
+    // In bytes. Memory is short once the first is below the second.
+    int64_t left, reserve;
+    // Whether this process ends if nothing is left.
+    bool isFatal;
+};
+// Takes the bytes that are about to be used.
+Level measure(int64_t coming = 0);
+// Whether it is time to measure again.
+bool isStale();
+// See pressure.h.
+inline const struct Runtime {
+    Level (*levelOfHeap)();
+    void (*check)();
+    void (*relieve)();
+}* runtime;
+}
 namespace Loop {
 void start();
+// See StaticAdmission.h. The second is for each turn of the loop, and may collect.
+bool admitsClient(int listener);
+void reviewAdmission();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
@@ -227,6 +249,9 @@ inline bool hasAccepted;
 // The descriptors of its clients, and the loop that has those of Bun.serve.
 inline BitVector* accepted;
 inline us_loop_t* serving;
+// The engine's, once that has listened.
+inline us_loop_t* servingInEngine;
+bool isClient(us_socket_t*);
 // Before it is closed, or something else may use it.
 inline int disownClient(int fd)
 {
@@ -234,7 +259,7 @@ inline int disownClient(int fd)
         accepted->clear(fd);
     return fd;
 }
-inline bool mayResetClients() { return (hasAccepted || serving) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
+inline bool mayResetClients() { return (hasAccepted || serving || servingInEngine) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
 enum class Clients {
     // Those whose output waits, and those that have sent most.
     Heaviest,
@@ -243,6 +268,8 @@ enum class Clients {
     All,
 };
 void resetClients(Clients);
+// An eighth of those that have sent much or whose output waits, also of the engine's. Returns whether there were any.
+bool resetSomeClients();
 }
 namespace Files {
 // Whether this thread runs a job that was started while the main thread was serving.

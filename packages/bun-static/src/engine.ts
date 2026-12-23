@@ -632,6 +632,16 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
     text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
       "deleting from require.cache does not make a compiled module run again",
     text.has(/\bcreateTracing\d*\(/) && "a trace lacks the events of files, sockets, the console and threads",
+    text.own.has(
+      /\b(subscribe|channel|tracingChannel)\d*\("(console\.[a-z]+"|(tracing:)?module\.(require|import)\b)/,
+    ) && "a compiled program publishes nothing on the console.* and module.* channels of node:diagnostics_channel",
+    text.own.has(/\.binding\("http_parser"\)\.HTTPParser = |\bHTTPParser\.prototype\.\w+ = /) &&
+      text.own.has(/\.binding\("http_parser"\)|"(node:)?_http_common"/) &&
+      "a change to HTTPParser does not reach the parsers of node:http",
+    // That is in system/external.js.
+    text.has(".followChannels(") &&
+      text.own.has(/\b(tls|http)\d*(\.default)?\.(TLSSocket|ClientRequest)\.prototype\.\w+ = /) &&
+      "a change to the prototype of TLSSocket or ClientRequest does not hold for code from the disk",
     isSigned && !forEngine.length && IGNORED_RULES,
   ].filter(text => typeof text === "string");
 }

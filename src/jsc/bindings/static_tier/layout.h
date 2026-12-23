@@ -34,6 +34,8 @@ template<typename T> struct __attribute__((packed, may_alias)) Untyped { T v; };
 // Every object is in the low 4 GB, so a stored reference takes 32 bits. Bun itself is below IMAGE, and so is the length of any dynamic value.
 constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 248) << 20);
 constexpr u64 STACK_BOTTOM = STATE + (24 << 20), HEAP = STACK_BOTTOM + (64 << 20);
+// The program's own functions overflow this much sooner than the library, which then has room to finish what they have asked for.
+constexpr u64 LIBRARY_STACK = 1 << 20;
 // The sanitizer's shadow memory begins at 2 GB.
 constexpr u64 HEAP_END = ASAN_ENABLED ? 0x7ff00000 : 0xffff0000;
 // An empty array of owned.h has room for so many elements.
@@ -115,7 +117,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, and) Y(X, or) Y(X, xor) Y(X, shl) Y(X, sar) Y(X, shr) Y(X, increment) Y(X, decrement) Y(X, negate) Y(X, invert) Y(X, tonumber) Y(X, tonumeric) Y(X, tostring) \
   Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, extend_tightly) Y(X, wide_letter) Y(X, numeral) Y(X, extend_by) Y(X, extend_by2) Y(X, extend_by3) Y(X, extend_by4) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
   Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, take_turn) Y(X, go_on_to_yield) Y(X, forget) \
-  Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
+  Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, check_own_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
   Y(X, get_method) Y(X, get_at_unlisted) Y(X, get_accessor_at_unlisted) Y(X, set_at_unlisted) Y(X, offer_at_unlisted) Y(X, get_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
@@ -374,7 +376,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
-  X(MIN_FAR) X(MAX_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
+  X(MIN_FAR) X(MAX_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.
 enum { PREBUILDS = 1, RESTORES, VERIFIES };

@@ -332,8 +332,8 @@ class SecureHandle extends Handle {
     if (this.#isServer && this.channel?.fd >= 0) $prelude.runJobs();
   }
   onEvent(isSession, x) {
-    if (isSession) ((this.#session = x), this.#isServer || this.handlers.session(this, Buffer.from(x)));
-    else this.handlers.keylog(this, Buffer.from(`${x}\n`));
+    if (isSession) ((this.#session = x), this.#isServer || this.tell(this.handlers.session, Buffer.from(x)));
+    else this.tell(this.handlers.keylog, Buffer.from(`${x}\n`));
     if (isSession && !this.#isServer) this.finishEvent();
   }
   onFailure(error) {

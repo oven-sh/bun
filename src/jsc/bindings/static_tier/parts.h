@@ -1318,6 +1318,10 @@ static V part_check_stack(SIX) {
   if (LIKELY((u64)currentStackPointer() >= state.stack_limit)) return 0;
   TAIL counted<overflow_in_call>(f, self, a, b, c, d);
 }
+static V part_check_own_stack(SIX) {
+  if (LIKELY((u64)currentStackPointer() - LIBRARY_STACK >= state.stack_limit)) return 0;
+  TAIL counted<overflow_in_call>(f, self, a, b, c, d);
+}
 // From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
 constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 INLINE B is_stack_deep(void) { return UNLIKELY((u64)currentStackPointer() < DEEP); }

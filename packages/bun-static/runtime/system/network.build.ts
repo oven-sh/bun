@@ -90,6 +90,7 @@ export const patches: Area["patches"] = {
     [`require("node:util").debuglog(`, `$inEngine("node:util.debuglog")(`],
     ownParts,
     ["new Server(", `new (require("./servers").serverClass(options))(`],
+    ["parsers.max = max;", `parsers.max = max; $prelude.callLater("node:http", "setMaxIdleHTTPParsers", max);`],
     forEngine("Agent", "Agents", `() => [Agent, require("node:https").Agent]`),
     [/^  (WebSocket|CloseEvent|MessageEvent)\b/gm, "get $1() { return globalThis.$1; }"],
     atEnd(

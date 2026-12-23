@@ -756,6 +756,7 @@ function serve(request, values) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
     if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
     const handled = o.$$handled === true || 1;
+    const isJob = o.$$state === PENDING;
     const settleCopy = () =>
       engine(
         "settle",
@@ -763,12 +764,13 @@ function serve(request, values) {
         o.$$handled === true,
         o.$$state === FULFILLED,
         o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
+        isJob,
       );
     const tell =
       __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
-    if (o.$$state === PENDING) subscribe(o, tell);
+    if (isJob) subscribe(o, tell);
     o.$$handled = handled;
-    return void (o.$$state === PENDING || tell());
+    return void (isJob || tell());
   }
   return serveObject(request, o, values);
 }

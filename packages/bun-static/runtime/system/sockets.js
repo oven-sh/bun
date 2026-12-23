@@ -213,6 +213,12 @@ class Connection {
   end() {
     this.channel.end();
   }
+  /** As a socket of uSockets, it then keeps the process alive and hears of a reset even while it does not read. */
+  watchInPause() {
+    let { channel } = this;
+    while (channel?.below) channel = channel.below;
+    if (channel) channel.watchesInPause = channel.drainsOnReset = true;
+  }
   pause() {
     this.channel?.pause(true);
   }

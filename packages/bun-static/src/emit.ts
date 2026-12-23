@@ -1526,8 +1526,10 @@ export class Emitter {
         return;
       case "hold":
         return [a && this.share(a), store(place("i64", slot(`held ${i.x}`, 8), 0), a ? as(a, "V") : 0)];
-      case "needStack":
-        return when(this.#lacksStack(RUNTIME.SEGMENT), this.#throw(call("stack_overflow", [])));
+      case "needStack": {
+        const needed = RUNTIME.SEGMENT + (this.plan.inference.snapshot.parts ? RUNTIME.LIBRARY_STACK : 0);
+        return when(this.#lacksStack(needed), this.#throw(call("stack_overflow", [])));
+      }
       case "fold":
         return this.result(this.literal(i.x));
       case "freeze":

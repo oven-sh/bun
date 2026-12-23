@@ -369,7 +369,7 @@ class SecureChannel {
     // The end of the handshake leaves in one segment with what has been written before.
     const sendsLater = isFirst && this.waiting && end === undefined && this.below.isReady;
     // A connection of node:http stops reading while there is any output, even if that is not its own.
-    if (!sendsLater && !this.#send() && this.owner.isHttp) this.owesDrain = true;
+    if (!sendsLater && !this.#send() && has(this.owner, "leaveHttp")) this.owesDrain = true;
     if (renegotiation && !this.isClosed && has(this.owner, "onRenegotiated"))
       this.owner.onRenegotiated(errorOf(renegotiation));
     this.#report();

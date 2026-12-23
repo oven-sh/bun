@@ -178,6 +178,7 @@ class Call {
 const sharedPool = { idle: [], lifetime: 300e3, size: 64 };
 function planOf(call, bound) {
   const { url, method } = call;
+  if ($optional("./name-statistics")?.counts(url.hostname)) return;
   const [decompress, compress, maxRedirects] = [
     call.option("decompress"),
     call.option("compress"),

@@ -66,6 +66,7 @@ A computed name on a built-in object, like `globalThis[name]` or `Bun[name]`, ke
 - `--trim-locales en,de` removes the `Intl` data for every other locale. Using another locale exits the process.
 - `--no-compile-function-source` removes the source text of functions. `fn.toString()` then returns `[native code]`, and an error message [quotes less](/compiler/compatibility) of the code that failed.
 - `--no-compile-runtime` [leaves out the whole runtime](/compiler/aot#share-one-runtime-between-programs), in place of `--trim`. The program then needs `bun` to run.
+- `--aot-small-wasm` keeps [one copy of each WebAssembly function](#keep-one-copy-of-webassembly-code), not two. WebAssembly runs slower.
 
 Without `--trim-locales`, Bun keeps the locales that your code passes as constants, as in `toLocaleString("de")`. One call with a computed locale, or with none, keeps them all. The flag has no effect on macOS, where Bun uses the system's ICU library.
 
@@ -76,6 +77,20 @@ The most common blocker is a dependency that calls `new Function`. With [`--disa
 A library that tries `new Function` in a `try` block falls back to plain code. A library that needs generated code throws instead. To find out before you build, run your program with `bun --disallow-code-generation-from-strings`.
 
 As in Node.js, the flag doesn't cover `node:vm` and `module._compile`. Use `=strict` to turn those off too.
+
+### Keep one copy of WebAssembly code
+
+An executable has two copies of most functions of a `.wasm` module. The fast copy leaves two checks to the processor: that an address is inside the memory, and that a reference isn't null. It relies on guard pages behind the memory, which take more than 4 GB of address space for each memory. The other copy makes those checks itself. It runs when the process can't reserve that address space, for example under `ulimit -v`.
+
+`--aot-small-wasm` only builds the copy that checks, and runs it with every memory. In `Bun.build`, the option is `compile: { aotSmallWasm: true }`.
+
+```bash terminal icon="terminal"
+bun compile --aot-small-wasm ./server.ts
+```
+
+The WebAssembly code in the executable is 30% to 45% smaller. That is 1.4 MB less for `libpg-query`, 13 MB less for `@electric-sql/pglite` and 28 MB less for `@swc/wasm`.
+
+Code that spends its time in WebAssembly runs slower. In measurements on Linux x64, these packages used 5% to 20% more processor time. A loop in a function that catches exceptions used 32% more. When the memory has no guard pages, the same code runs up to twice as fast as without the flag, because the optimizing compiler now writes the copy that checks.
 
 ## Using a removed feature
 

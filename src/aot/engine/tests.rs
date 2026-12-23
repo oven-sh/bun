@@ -189,6 +189,10 @@ fn options_fill_record() {
         filled_record(|options| options.records_order = true),
         expected_record(|record| record.output = OutputOptions::RECORDS_ORDER)
     );
+    assert_eq!(
+        filled_record(|options| options.keeps_one_wasm_copy = true),
+        expected_record(|record| record.output = OutputOptions::KEEPS_ONE_WASM_COPY)
+    );
 }
 
 #[test]

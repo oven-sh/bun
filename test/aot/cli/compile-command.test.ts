@@ -117,7 +117,7 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--aot-type-errors=warn"],
-    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
+    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order, --aot-small-wasm",
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
@@ -137,6 +137,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot-order",
     "--aot-program-file",
     "--aot-record-order",
+    "--aot-small-wasm",
   ],
   compile: [
     "--aot",
@@ -147,6 +148,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot-order",
     "--aot-program-file",
     "--aot-record-order",
+    "--aot-small-wasm",
   ],
 };
 

@@ -55,6 +55,17 @@ Bun.build({
 
 Bun.build({
   entrypoints: ["hey"],
+  compile: { aot: true, aotSmallWasm: true },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  // @ts-expect-error
+  compile: { aot: true, aotSmallWasm: "yes" },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
   // @ts-expect-error
   compile: { aot: true, explain: "decline" },
 });

@@ -345,6 +345,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   <code>BUN_AOT_ORDER_OUT</code>
 </ParamField>
 
+<ParamField path="--aot-small-wasm" type="boolean">
+  With <code>--aot</code>: keep one copy of each WebAssembly function, the one that checks every access. Makes the
+  executable smaller and WebAssembly slower
+</ParamField>
+
 <ParamField path="--aot-harden" type="string">
   With <code>--aot</code>: make a bug in the compiler harder to turn into a memory bug. Takes a list of{" "}
   <code>proof-checks</code> and <code>bounds-checks</code>. The executable runs slower

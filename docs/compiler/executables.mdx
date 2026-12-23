@@ -1394,6 +1394,7 @@ interface CompileBuildOptions {
   aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "bounds-checks" (default: none)
   aotOrder?: string | string[]; // With aot: order file(s) to lay the executable out by, most important first
   aotRecordOrder?: boolean; // With aot: build an executable that writes an order file when it runs (default: false)
+  aotSmallWasm?: boolean; // With aot: keep one copy of each WebAssembly function, the one that checks every access (default: false)
   trim?: boolean | TrimOptions; // Remove the Bun and Node.js APIs your code never calls (default: false)
   disallowCodeGenerationFromStrings?: boolean | "strict"; // eval() and new Function() throw (default: false)
   windows?: {

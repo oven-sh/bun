@@ -1571,6 +1571,8 @@ export class Lowering {
             undefined,
             () => void this.await(this.call(close, receiver, { regs: [], spread: false })),
           );
+          const text = "The iterator, to which yield* delegated iteration, does not have a 'throw' method.";
+          this.helper("throwTypeError", this.const(text));
         },
       ),
     );

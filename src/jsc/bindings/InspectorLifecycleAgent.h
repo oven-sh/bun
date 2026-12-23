@@ -4,16 +4,13 @@
 #include <JavaScriptCore/AlternateDispatchableAgent.h>
 #include <JavaScriptCore/InspectorAgentBase.h>
 #include <JavaScriptCore/InspectorBackendDispatchers.h>
-#include <JavaScriptCore/InspectorFrontendDispatchers.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 #include "headers-handwritten.h"
 namespace Inspector {
 
-class FrontendRouter;
 class BackendDispatcher;
-class LifecycleReporterFrontendDispatcher;
 enum class DisconnectReason;
 
 class InspectorLifecycleAgent final : public InspectorAgentBase, public Inspector::LifecycleReporterBackendDispatcherHandler, public CanMakeThreadSafeCheckedPtr<InspectorLifecycleAgent> {
@@ -44,7 +41,6 @@ public:
 
 private:
     JSC::JSGlobalObject& m_globalObject;
-    std::unique_ptr<LifecycleReporterFrontendDispatcher> m_frontendDispatcher;
     Ref<LifecycleReporterBackendDispatcher> m_backendDispatcher;
     bool m_enabled { false };
     bool m_preventingExit { false };

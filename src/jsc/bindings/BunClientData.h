@@ -281,6 +281,9 @@ public:
     // Of their long external strings that are alive, which stay on this thread. The last of them can outlive this.
     const Box<HashCountedSet<const void*>> charactersOfAddons { Box<HashCountedSet<const void*>>::create() };
 
+    // For what outlives this, and can be asked on any thread.
+    const Box<std::atomic<bool>> isVMDestroyed { Box<std::atomic<bool>>::create(false) };
+
     // One slot per string of the executable's module-info string table,
     // filled on first use so each name is atomized once however many chunks
     // import or export it (BunAnalyzeTranspiledModule.cpp).

@@ -1738,10 +1738,14 @@ extern "C" fn napi_create_promise(
 fn conclude_deferred(
     env: &NapiEnv,
     deferred: Option<AddonBox<Deferred>>,
-    settle: impl FnOnce(&jsc::JSPromise, &JSGlobalObject) -> JsResult<()>,
+    result: napi_value,
+    settle: impl FnOnce(&jsc::JSPromise, &JSGlobalObject, JSValue) -> JsResult<()>,
 ) -> napi_status {
     let Some(deferred) = deferred else {
-        return env.invalid_arg();
+        return env
+            .entry_status()
+            .err()
+            .unwrap_or_else(|| env.invalid_arg());
     };
     let context = deferred.context;
     if !env.to_js().bun_vm().is_context_live(context) {
@@ -1755,8 +1759,13 @@ fn conclude_deferred(
             status = refused;
             return;
         }
+        let result = result.get();
+        if result.is_empty() {
+            status = env.invalid_arg();
+            return;
+        }
         let deferred_box = ManuallyDrop::into_inner(deferred);
-        if settle(deferred_box.promise.get(), env.to_js()).is_err() {
+        if settle(deferred_box.promise.get(), env.to_js(), result).is_err() {
             status = env.generic_failure();
         }
     });
@@ -1771,9 +1780,8 @@ extern "C" fn napi_resolve_deferred(
 ) -> napi_status {
     bun_output::scoped_log!(napi, "napi_resolve_deferred");
     let env = get_env!(env_);
-    let resolution = resolution_.get();
-    conclude_deferred(env, deferred, |promise, global| {
-        promise.resolve(global, resolution)
+    conclude_deferred(env, deferred, resolution_, |promise, global, value| {
+        promise.resolve(global, value)
     })
 }
 
@@ -1785,9 +1793,8 @@ extern "C" fn napi_reject_deferred(
 ) -> napi_status {
     bun_output::scoped_log!(napi, "napi_reject_deferred");
     let env = get_env!(env_);
-    let rejection = rejection_.get();
-    conclude_deferred(env, deferred, |promise, global| {
-        promise.reject(global, Ok(rejection))
+    conclude_deferred(env, deferred, rejection_, |promise, global, value| {
+        promise.reject(global, Ok(value))
     })
 }
 

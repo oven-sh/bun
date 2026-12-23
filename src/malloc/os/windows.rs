@@ -380,7 +380,10 @@ pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
 
 /// Wakes one thread that waits on `word`.
 pub(crate) fn wake(word: &AtomicU32) {
-    RtlWakeAddressSingle(word);
+    // ntdll keeps the list of waiters on their stacks.
+    if !were_other_threads_killed() {
+        RtlWakeAddressSingle(word);
+    }
 }
 
 pub(crate) fn spawn_scavenger() -> bool {
@@ -524,4 +527,72 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
         peak_commit: counters.peak_pagefile,
         page_faults: counters.page_faults as usize,
     };
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "bun_core depends on this crate"
+)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::time::Duration;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateThread(thread: Handle, exit_code: u32) -> i32;
+        safe fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        safe fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        safe fn ExitProcess(exit_code: u32) -> !;
+    }
+
+    #[test]
+    fn a_wake_at_exit_does_not_read_the_stack_of_a_terminated_waiter() {
+        const VARIABLE: &str = "BUN_MALLOC_TEST_CHILD";
+        const PASSED: u32 = 42;
+        static WORD: AtomicU32 = AtomicU32::new(0);
+
+        struct WakeOnDrop;
+        impl Drop for WakeOnDrop {
+            fn drop(&mut self) {
+                wake(&WORD);
+                TerminateProcess(CURRENT_PROCESS, PASSED);
+            }
+        }
+        std::thread_local!(static WAKE_AT_EXIT: WakeOnDrop = const { WakeOnDrop });
+
+        extern "system" fn waiter(_: usize) -> u32 {
+            WORD.store(1, Relaxed);
+            loop {
+                wait(&WORD, 1, None);
+            }
+        }
+
+        if std::env::var_os(VARIABLE).is_some() {
+            init();
+            WAKE_AT_EXIT.with(|_| {});
+            let thread = CreateThread(None, 0, waiter, 0, 0, None);
+            // Nothing tells when the wait has begun. The test cannot fail before then.
+            loop {
+                let is_about_to_wait = WORD.load(Relaxed) == 1;
+                std::thread::sleep(Duration::from_millis(10));
+                if is_about_to_wait {
+                    break;
+                }
+            }
+            // SAFETY: the thread holds nothing.
+            unsafe { TerminateThread(thread, 0) };
+            WaitForSingleObject(thread, u32::MAX);
+            ExitProcess(0);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(VARIABLE, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(PASSED as i32));
+    }
 }

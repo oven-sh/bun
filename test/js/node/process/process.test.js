@@ -3065,6 +3065,18 @@ it("process._exiting", () => {
   expect(process._exiting).toBe(false);
 });
 
+// The exit code is set before the destructors of thread locals run, so only stderr tells.
+it.skipIf(!isWindows)("the exit does not wake the allocator's thread once it is gone", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "process-exit-freed-stack-fixture.js")],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "found\n", stderr: "", exitCode: 0 });
+});
+
 // node's process.exit() (lib/internal/process/per_thread.js): _exiting is set before
 // 'exit' is emitted whether or not anyone listens, and reallyExit — looked up after
 // the dispatch — receives process.exitCode as the listeners left it. Overriding

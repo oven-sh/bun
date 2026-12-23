@@ -746,7 +746,11 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
 }
 
 #if !LAZY_LOAD_SQLITE
-extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
+// A collection follows, which would keep each database whose address is still in a register or on the stack.
+#if OS(LINUX)
+[[gnu::zero_call_used_regs("all-gpr")]]
+#endif
+static NEVER_INLINE bool hasTransaction(JSC::VM* vm)
 {
     WTF::Locker locker { openDatabasesLock };
     for (auto& entry : openDatabases()) {
@@ -754,6 +758,19 @@ extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
             return true;
     }
     return false;
+}
+
+static NEVER_INLINE void clearDeadStack()
+{
+    std::array<uint8_t, 2048> dead;
+    secureZeroSpan(std::span { dead });
+}
+
+extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
+{
+    bool result = hasTransaction(vm);
+    clearDeadStack();
+    return result;
 }
 #endif
 

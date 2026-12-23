@@ -37,7 +37,7 @@ Bun reads up to two `.npmrc` files. Options in the later file override the earli
 
 Like npm, Bun skips any of these files that it can't read.
 
-A relative `cache` or `cafile` is relative to the `.npmrc` it is written in. A relative `NPM_CONFIG_USERCONFIG` is relative to the directory you run `bun` in. In all three, a leading `~/` is your home directory.
+A relative `cache`, `cafile`, `certfile` or `keyfile` is relative to the `.npmrc` it is written in. A relative `NPM_CONFIG_USERCONFIG` is relative to the directory you run `bun` in. In all of them, a leading `~/` is your home directory.
 
 <Note>
   `actions/setup-node` with `registry-url` writes an `.npmrc` to `$RUNNER_TEMP` and exports `NPM_CONFIG_USERCONFIG`
@@ -110,6 +110,7 @@ Bun supports the following options:
 - `_password` (base64 encoded password)
 - `_auth` (sent as written in a `Basic` header; npm's form is base64 encoded username:password, for example `btoa(username + ":" + password)`)
 - `email` (accepted and ignored, as npm does)
+- `certfile` and `keyfile` (a TLS client certificate, see [below](#certfile-and-keyfile-present-a-client-certificate))
 
 The equivalent `bunfig.toml` option is to add a key in [`install.scopes`](/runtime/bunfig#install-scopes):
 
@@ -242,6 +243,31 @@ cafile=/path/to/ca-bundle.crt
 ```
 
 If both are set, only `cafile` is used. A `ca` or `cafile` in a later `.npmrc` or in `bunfig.toml`, or `--ca` / `--cafile` on the command line, replaces both.
+
+### `certfile` and `keyfile`: Present a client certificate
+
+For a registry that requires a client certificate (mutual TLS), set both options under the registry's key:
+
+```ini .npmrc icon="npm"
+@myorg:registry=https://npm.example.com/
+//npm.example.com/:certfile=/path/to/client-cert.pem
+//npm.example.com/:keyfile=/path/to/client-key.pem
+# the certificate and a token can be used together
+//npm.example.com/:_authToken=${NPM_TOKEN}
+```
+
+Both files are PEM files, and the key must not be encrypted. One option without the other does nothing. As in npm, a pair with a file that doesn't exist does nothing either, and Bun warns about it. A file that exists and can't be loaded fails the request, and Bun says which file. `bunfig.toml` has no equivalent.
+
+Bun finds the pair with the walk that [matches credentials](#how-credentials-are-matched), and presents the certificate where that table sends the credentials of the same key: to the registry, to its tarballs on the same origin, and to a tarball on another origin only if a pair is set for that URL. `ca`, `cafile` and `NODE_EXTRA_CA_CERTS` still decide which registries Bun trusts. As in npm, a pair is enough for `bun publish` and `bun pm whoami`.
+
+If the request goes through an `https://` proxy, Bun presents the certificate to the proxy as well, if the proxy asks for one.
+
+Unlike npm:
+
+- The pair and the credentials are looked up separately, so a request gets both. In npm the deepest key that has a token, a password or a pair supplies all of them, so a pair under `//npm.example.com/team/` hides a token under `//npm.example.com/`.
+- A relative path is relative to the `.npmrc` it is written in, not to the current directory.
+- After a redirect to another origin, Bun no longer presents the certificate for the rest of that request, as it no longer sends the credentials. npm keeps presenting it.
+- Bun doesn't read npm's deprecated `cert` and `key` options, which hold the certificate and the key themselves and aren't set for one registry.
 
 ### `omit` and `include`: Control dependency types
 

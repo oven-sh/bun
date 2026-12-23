@@ -551,6 +551,7 @@ impl NetworkTask {
 
         self.response_buffer = MutableString::init(0);
 
+        let tls_props = pm.options.client_certificate(scope, url.get(), true);
         let mut request = AsyncHTTP::init(
             http::Method::GET,
             url,
@@ -561,6 +562,7 @@ impl NetworkTask {
             AsyncHTTPOptions {
                 proxy_settings: pm.proxy_settings(),
                 idle_timeout_seconds: pm.idle_timeout_seconds(),
+                tls_props,
                 ..Default::default()
             },
         );
@@ -712,13 +714,15 @@ impl NetworkTask {
         };
 
         let url = ParsedURL::parse(url_buf.into_vec());
-        let credentials = match authorization {
-            Authorization::NoAuthorization => None,
+        let (credentials, tls_props) = match authorization {
+            Authorization::NoAuthorization => (None, None),
             Authorization::AllowAuthorization => {
                 let url = url.get();
-                pm.options
-                    .tarball_credentials(scope, url, normalized)
-                    .and_then(|credentials| credentials.authorization_parts(url))
+                let options = &pm.options;
+                let credentials = (options.tarball_credentials(scope, url, normalized))
+                    .and_then(|credentials| credentials.authorization_parts(url));
+                let tls_props = options.client_certificate(scope, url, normalized);
+                (credentials, tls_props)
             }
         };
 
@@ -746,6 +750,7 @@ impl NetworkTask {
         let http_options = AsyncHTTPOptions {
             proxy_settings: pm.proxy_settings(),
             idle_timeout_seconds: pm.idle_timeout_seconds(),
+            tls_props,
             ..Default::default()
         };
 

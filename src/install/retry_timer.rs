@@ -104,6 +104,34 @@ pub(crate) fn arm(
 }
 
 impl PackageManager {
+    /// True if `Options::unusable_client_certificate` has a result. Says it once, and the caller
+    /// says which request failed.
+    fn report_unusable_client_certificate(
+        &self,
+        request: &AsyncHTTP<'_>,
+        response: &HTTPClientResult<'static>,
+    ) -> bool {
+        let cause = (self.options).unusable_client_certificate(Some(request), response);
+        if let Some(cause) = cause
+            .as_ref()
+            .filter(|cause| self.options.is_first_report(cause))
+        {
+            Output::err_generic("{}", (cause,));
+        }
+        cause.is_some()
+    }
+
+    /// Sends a request that the registry must not get twice, and waits for the answer.
+    pub fn send_once(
+        &self,
+        request: Box<AsyncHTTP<'_>>,
+        response_buffer: &mut MutableString,
+    ) -> bun_http::Result<HTTPResponseMetadata> {
+        let (request, response) = request.send_sync_for_result(response_buffer)?;
+        self.report_unusable_client_certificate(&request, &response);
+        response.into_metadata()
+    }
+
     /// Sends a request and waits for the answer, retrying as often and as slowly as `bun install`
     /// does. A request that timed out is not retried, because the user has waited long enough.
     /// Do not use this for a request that the registry must not get twice, like `bun publish`'s.
@@ -117,7 +145,8 @@ impl PackageManager {
             response_buffer.reset();
             let response;
             (request, response) = request.send_sync_for_result(response_buffer)?;
-            let (_, retry) = download_outcome(&response, true);
+            let unusable = self.report_unusable_client_certificate(&request, &response);
+            let (_, retry) = download_outcome(&response, true, unusable);
             if !retry || attempt >= self.options.max_retry_count {
                 return response.into_metadata();
             }

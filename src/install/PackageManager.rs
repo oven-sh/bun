@@ -1085,23 +1085,30 @@ impl PackageManager {
     }
 
     /// A blocking request, with the proxy and the certificate check the environment asks for.
-    /// Send it with `send_with_retries`, unless the registry must not receive the request twice.
+    /// `client_certificate` is what `Options::client_certificate` finds for the request's URL and
+    /// the registry it is for. Send the request with `send_with_retries`, or with `send_once` if
+    /// the registry must not receive it twice.
     pub fn registry_request<'a>(
         &self,
+        client_certificate: Option<http::ssl_config::SharedPtr>,
         method: http::Method,
         url: URL<'a>,
         headers: http::headers::EntryList,
         headers_buf: &'a [u8],
         body: &'a [u8],
     ) -> Box<http::AsyncHTTP<'a>> {
-        let mut req = http::AsyncHTTP::init_sync(
+        let mut req = http::AsyncHTTP::init(
             method,
-            url,
+            url.into(),
             headers,
-            headers_buf,
+            headers_buf.into(),
             body,
-            self.proxy_settings(),
             http::FetchRedirect::Follow,
+            http::async_http::Options {
+                proxy_settings: self.proxy_settings(),
+                tls_props: client_certificate,
+                ..Default::default()
+            },
         );
         req.client.flags.reject_unauthorized = self.tls_reject_unauthorized();
         req.client.flags.redirect_credentials = http::RedirectCredentialsPolicy::HttpsUpgrade;
@@ -1588,6 +1595,7 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         default_registry,
         scoped,
         url_auth,
+        client_certificates,
         lockfile_path,
         save_lockfile_path,
         cache_directory,
@@ -1638,6 +1646,7 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
     }
 
     install.url_auth.extend(url_auth);
+    install.client_certificates.extend(client_certificates);
 
     // `ca` + `cafile` are one setting: bunfig replaces both or neither.
     if ca.is_some() || cafile.is_some() {

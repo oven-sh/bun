@@ -1,6 +1,6 @@
 import { write } from "bun";
 import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
-import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { rm } from "fs/promises";
 import {
   autoInstallTempDir,
@@ -13,7 +13,11 @@ import {
   tls,
   unprivilegedSpawnOptions,
 } from "harness";
-import { createServer as createTlsServer } from "node:tls";
+import { once } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { connect, createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { dirname, join } from "path";
 import { TestRegistry } from "registry";
 const { iniInternals } = require("bun:internal-for-testing");
@@ -1889,9 +1893,9 @@ describe.concurrent(".npmrc auth resolves by path-segment ancestor", () => {
     });
   });
 
-  // Bun does not implement certificate auth: it warns and ignores `certfile`/`keyfile`.
-  // An unsupported option must never suppress credentials Bun can actually send.
-  describe("certfile + keyfile are ignored", () => {
+  // In npm's `hasAuth`, a `certfile` + `keyfile` pair is a credential, so it ends the walk for a token. In Bun the pair
+  // is found by a walk of its own, and the request gets both.
+  describe("certfile + keyfile take no part in the walk for a credential", () => {
     it("a complete pair does not stop a shallower _authToken", async () => {
       const auth = await probeAuthorization(
         host =>
@@ -5800,6 +5804,743 @@ describe.concurrent("`ca` and `cafile` are one setting: a layer that sets either
     expect(stderr).not.toContain("error:");
     expect(stdout).toContain("+ no-deps@");
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("certfile + keyfile are the TLS client certificate of the requests under their key", () => {
+  type Seen = { path: string; certificate: boolean; authorization: string | null };
+  type Respond = (req: IncomingMessage, res: ServerResponse, port: number) => void;
+  const keys = join(import.meta.dir, "..", "..", "js", "node", "test", "fixtures", "keys");
+  const installed = { stdout: expect.stringContaining("1 package installed"), exitCode: 0 };
+  const tarball = new Bun.Archive({
+    "package/package.json": JSON.stringify({ name: "pkg", version: "1.0.0" }),
+  }).bytes("gzip");
+
+  // Asks each client for a certificate without requiring one, so a request that has none is in `seen` and not a failed
+  // handshake. The harness certificate is self-signed: it is the server's, the client's and the CA of both.
+  async function mtlsServer(respond: Respond) {
+    const seen: Seen[] = [];
+    const server = createHttpsServer(
+      { ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false },
+      (req, res) => {
+        const { authorization = null } = req.headers;
+        seen.push({ path: req.url!, certificate: (req.socket as TLSSocket).authorized, authorization });
+        respond(req, res, port);
+      },
+    );
+    await once(server.listen(0), "listening");
+    const port = (server.address() as AddressInfo).port;
+    return {
+      seen,
+      port,
+      host: `localhost:${port}`,
+      [Symbol.dispose]() {
+        server.closeAllConnections();
+        server.close();
+      },
+    };
+  }
+
+  /** Serves `pkg@1.0.0`. Its tarball is wherever `tarballUrl` says, and the server sends it for any `.tgz` path. */
+  const registry =
+    (tarballUrl = (port: number) => `https://localhost:${port}/pkg/-/pkg-1.0.0.tgz`): Respond =>
+    async (req, res, port) => {
+      if (req.url!.endsWith(".tgz")) return res.end(await tarball);
+      if (req.url === "/-/whoami") return res.end(JSON.stringify({ username: "me" }));
+      if (!req.url!.endsWith("/pkg")) return res.end("{}");
+      const version = { name: "pkg", version: "1.0.0", dist: { tarball: tarballUrl(port) } };
+      res.end(JSON.stringify({ name: "pkg", "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": version } }));
+    };
+
+  const pair = (host: string, cert = "../certs/client.pem", key = "../certs/client.key") =>
+    `//${host}/:certfile=${cert}\n//${host}/:keyfile=${key}\n`;
+
+  /** Runs bun in `<dir>/project`. `<dir>/certs` holds the pair, and `.npmrc` paths are relative to their file. */
+  async function run(
+    args: string[],
+    files: Record<string, string | undefined>,
+    {
+      env: extraEnv = {} as Record<string, string | undefined>,
+      dependencies = { pkg: "1.0.0" } as Record<string, string>,
+    } = {},
+  ) {
+    const all = {
+      "home/.keep": "",
+      "certs/ca.pem": tls.cert,
+      "certs/client.pem": tls.cert,
+      "certs/client.key": tls.key,
+      "project/package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies }),
+      ...files,
+    };
+    // `undefined` removes a default file.
+    using dir = tempDir(
+      "npmrc-client-certificate",
+      Object.fromEntries(Object.entries(all).filter(([, contents]) => contents !== undefined)) as Record<
+        string,
+        string
+      >,
+    );
+    const home = join(String(dir), "home");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: join(String(dir), "project"),
+      env: {
+        ...env,
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: undefined,
+        BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
+        BUN_CONFIG_HTTP_RETRY_BACKOFF: "0",
+        ...extraEnv,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: stderr.replaceAll(String(dir), "<dir>").replaceAll("\\", "/"), exitCode };
+  }
+
+  const trusting = (host: string) => `registry=https://${host}/\ncafile=../certs/ca.pem\n`;
+
+  test("bun install presents it for the manifest and the tarball, next to the token", async () => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`,
+    });
+    expect(result.stderr).not.toContain("warn:");
+    expect(result.stderr).not.toContain("error:");
+    expect({ ...result, stderr: "", seen: server.seen }).toEqual({
+      ...installed,
+      stderr: "",
+      seen: [
+        { path: "/pkg", certificate: true, authorization: "Bearer TOKEN" },
+        { path: "/pkg/-/pkg-1.0.0.tgz", certificate: true, authorization: "Bearer TOKEN" },
+      ],
+    });
+  });
+
+  // Only the handshake of a server that requires a certificate fails without one.
+  test("a registry that rejects clients without a certificate", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      tls: { ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: true },
+      fetch: async req =>
+        req.url.endsWith(".tgz")
+          ? new Response(await tarball)
+          : Response.json({
+              name: "pkg",
+              "dist-tags": { latest: "1.0.0" },
+              versions: { "1.0.0": { name: "pkg", version: "1.0.0", dist: { tarball: `${req.url}/-/pkg-1.0.0.tgz` } } },
+            }),
+    });
+    const host = `localhost:${server.port}`;
+    const result = await run(["install"], { "project/.npmrc": trusting(host) + pair(host) });
+    expect(result.stderr).not.toContain("error:");
+    expect(result).toEqual({ ...installed, stderr: expect.any(String) });
+  });
+
+  test.each([
+    [
+      "a lone certfile is no certificate",
+      (host: string) => ({ "project/.npmrc": `//${host}/:certfile=../certs/client.pem\n` }),
+      false,
+    ],
+    [
+      "a lone keyfile is no certificate",
+      (host: string) => ({ "project/.npmrc": `//${host}/:keyfile=../certs/client.key\n` }),
+      false,
+    ],
+    [
+      "an empty keyfile in a later file unsets the pair",
+      (host: string) => ({ "home/.npmrc": pair(host), "project/.npmrc": `//${host}/:keyfile=\n` }),
+      false,
+    ],
+    [
+      "a certfile and a keyfile from two files are one pair, each path relative to its own file",
+      (host: string) => ({
+        "home/.npmrc": `//${host}/:certfile=from-home.pem\n`,
+        "home/from-home.pem": tls.cert,
+        "project/.npmrc": `//${host}/:keyfile=../certs/client.key\n`,
+      }),
+      true,
+    ],
+    ["a pair under a shallower key than the registry's", (host: string) => ({ "project/.npmrc": pair(host) }), true],
+    [
+      "a pair under another key of the same host is not the registry's",
+      (host: string) => ({ "project/.npmrc": pair(`${host}/other`) }),
+      false,
+    ],
+    // The first request under the key of a pair reads its files, and a file that doesn't exist is a warning.
+    [
+      "a pair of a registry that gets no request is not read",
+      (host: string) => ({ "project/.npmrc": pair("registry.example", "/no/such.pem", "/no/such.key") }),
+      false,
+    ],
+  ] as const)("%s", async (_, files, certificate) => {
+    using server = await mtlsServer(registry(port => `https://localhost:${port}/npm/pkg/-/pkg-1.0.0.tgz`));
+    const { host } = server;
+    const result = await run(["install", "--cafile", "../certs/ca.pem"], {
+      "project/bunfig.toml": Bun.TOML.stringify({
+        install: { registry: { url: `https://${host}/npm/`, token: "FROM-BUNFIG" } },
+      }),
+      ...files(host),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect(result.stderr).not.toContain("could not find the .npmrc");
+    expect({ ...result, stderr: "", seen: server.seen }).toEqual({
+      ...installed,
+      stderr: "",
+      seen: ["/npm/pkg", "/npm/pkg/-/pkg-1.0.0.tgz"].map(path => ({
+        path,
+        certificate,
+        authorization: "Bearer FROM-BUNFIG",
+      })),
+    });
+  });
+
+  // Bun reads the two files, and not BoringSSL, whose `fopen` takes no path like this one on Windows.
+  test("a pair in a directory whose name is not ASCII", async () => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": trusting(host) + pair(host, "../certs/jürgen/client.pem", "../certs/jürgen/client.key"),
+      "certs/jürgen/client.pem": tls.cert,
+      "certs/jürgen/client.key": tls.key,
+    });
+    expect(result.stderr).not.toContain("warn:");
+    expect(result.stderr).not.toContain("error:");
+    expect({ ...result, stderr: "", certificates: server.seen.map(seen => seen.certificate) }).toEqual({
+      ...installed,
+      stderr: "",
+      certificates: [true, true],
+    });
+  });
+
+  // As in npm. The warning is Bun's.
+  test.each([
+    ["certfile", "certs/client.pem"],
+    ["keyfile", "certs/client.key"],
+  ])("a pair whose %s doesn't exist is no certificate, and one warning says which file", async (option, file) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`,
+      [file]: undefined,
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({
+      ...result,
+      stderr: result.stderr.split("\n").filter(line => line.startsWith("warn:")),
+      seen: server.seen,
+    }).toEqual({
+      ...installed,
+      stderr: [`warn: could not find the .npmrc ${option} '<dir>/${file}', so no client certificate is sent`],
+      seen: ["/pkg", "/pkg/-/pkg-1.0.0.tgz"].map(path => ({
+        path,
+        certificate: false,
+        authorization: "Bearer TOKEN",
+      })),
+    });
+  });
+
+  // The certificate only says who the client is. Which servers the client trusts stays as configured.
+  test.each([
+    ["--cafile", ["--cafile", "../certs/ca.pem"], {}],
+    ["--ca", ["--ca", tls.cert], {}],
+    ["NODE_EXTRA_CA_CERTS", [], { NODE_EXTRA_CA_CERTS: "../certs/ca.pem" }],
+  ] as [string, string[], Record<string, string>][])("the registry is trusted through %s", async (_, args, env) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(
+      ["install", ...args],
+      { "project/.npmrc": `registry=https://${host}/\n` + pair(host) },
+      { env },
+    );
+    expect(result.stderr).not.toContain("error:");
+    expect({ ...result, stderr: "", certificates: server.seen.map(seen => seen.certificate) }).toEqual({
+      ...installed,
+      stderr: "",
+      certificates: [true, true],
+    });
+  });
+
+  test("a registry that the configured CA did not sign gets no request, with or without the pair", async () => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": `registry=https://${host}/\ncafile=${join(keys, "ca1-cert.pem")}\n` + pair(host),
+    });
+    expect({ ...result, stdout: "", seen: server.seen }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("downloading package manifest"),
+      exitCode: 1,
+      seen: [],
+    });
+  });
+
+  test.each([
+    [["info", "pkg"], "/pkg"],
+    [["pm", "view", "pkg"], "/pkg"],
+    [["pm", "whoami"], "/-/whoami"],
+    [["pm", "diff", "pkg"], "/pkg"],
+    [["audit"], "/-/npm/v1/security/advisories/bulk"],
+    [["publish"], "/app"],
+  ])("%j", async (cmd, requested) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(cmd, {
+      "project/.npmrc": trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`,
+      "project/bun.lock": JSON.stringify({
+        lockfileVersion: 1,
+        workspaces: { "": { name: "app", dependencies: { pkg: "1.0.0" } } },
+        packages: { pkg: ["pkg@1.0.0", "", {}, ""] },
+      }),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect(server.seen[0]).toEqual({ path: requested, certificate: true, authorization: "Bearer TOKEN" });
+    expect(server.seen.map(seen => seen.certificate)).not.toContain(false);
+    expect(result.exitCode).toBe(0);
+  });
+
+  describe("tarballs away from the registry's key", () => {
+    test("on the registry's origin, outside the path of its key: the registry's pair", async () => {
+      using server = await mtlsServer(registry(port => `https://localhost:${port}/files/pkg-1.0.0.tgz`));
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": `registry=https://${host}/npm/\ncafile=../certs/ca.pem\n` + pair(`${host}/npm`),
+      });
+      expect(result.stderr).not.toContain("error:");
+      expect({ ...result, stderr: "", seen: server.seen }).toEqual({
+        ...installed,
+        stderr: "",
+        seen: [
+          { path: "/npm/pkg", certificate: true, authorization: null },
+          { path: "/files/pkg-1.0.0.tgz", certificate: true, authorization: null },
+        ],
+      });
+    });
+
+    test.each([
+      ["on another origin with no key: no certificate", false],
+      ["on another origin with a pair of its own: that pair", true],
+    ])("%s", async (_, own) => {
+      using files = await mtlsServer(registry());
+      using server = await mtlsServer(registry(() => `https://${files.host}/pkg-1.0.0.tgz`));
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": trusting(host) + pair(host) + (own ? pair(files.host) : ""),
+      });
+      expect(result.stderr).not.toContain("error:");
+      expect({ ...result, stderr: "", registry: server.seen, files: files.seen }).toEqual({
+        ...installed,
+        stderr: "",
+        registry: [{ path: "/pkg", certificate: true, authorization: null }],
+        files: [{ path: "/pkg-1.0.0.tgz", certificate: own, authorization: null }],
+      });
+    });
+  });
+
+  describe("redirects", () => {
+    const redirect =
+      (to: (port: number) => string, then = registry()): Respond =>
+      (req, res, port) =>
+        req.url === "/from.tgz" ? res.writeHead(302, { location: to(port) }).end() : then(req, res, port);
+    const fromTgz = (port: number) => `https://localhost:${port}/from.tgz`;
+    const config = (host: string) => ({
+      "project/.npmrc": trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`,
+    });
+
+    test("to the same origin: the certificate stays", async () => {
+      using server = await mtlsServer(redirect(() => "/to.tgz", registry(fromTgz)));
+      const result = await run(["install"], config(server.host));
+      expect(result.stderr).not.toContain("error:");
+      expect({ ...result, stderr: "", seen: server.seen }).toEqual({
+        ...installed,
+        stderr: "",
+        seen: ["/pkg", "/from.tgz", "/to.tgz"].map(path => ({
+          path,
+          certificate: true,
+          authorization: "Bearer TOKEN",
+        })),
+      });
+    });
+
+    // Where the credential headers are not sent, the certificate is not presented. Unlike npm, which keeps presenting it.
+    test("to another origin and back: no certificate from there on", async () => {
+      using other = await mtlsServer((_, res) =>
+        res.writeHead(302, { location: `https://${server.host}/back.tgz` }).end(),
+      );
+      using server = await mtlsServer(redirect(() => `https://${other.host}/there.tgz`, registry(fromTgz)));
+      const result = await run(["install"], config(server.host));
+      expect(result.stderr).not.toContain("error:");
+      expect({ ...result, stderr: "", registry: server.seen, other: other.seen }).toEqual({
+        ...installed,
+        stderr: "",
+        registry: [
+          { path: "/pkg", certificate: true, authorization: "Bearer TOKEN" },
+          { path: "/from.tgz", certificate: true, authorization: "Bearer TOKEN" },
+          { path: "/back.tgz", certificate: false, authorization: null },
+        ],
+        other: [{ path: "/there.tgz", certificate: false, authorization: null }],
+      });
+    });
+
+    test("the next attempt of a request that was redirected to another origin presents it again", async () => {
+      let attempts = 0;
+      using other = await mtlsServer(async (_, res) =>
+        ++attempts === 1 ? res.writeHead(503).end() : res.end(await tarball),
+      );
+      using server = await mtlsServer(redirect(() => `https://${other.host}/there.tgz`, registry(fromTgz)));
+      const result = await run(["install"], config(server.host));
+      expect(result.stderr).not.toContain("error:");
+      expect({ ...result, stderr: "", registry: server.seen, other: other.seen }).toEqual({
+        ...installed,
+        stderr: "",
+        registry: ["/pkg", "/from.tgz", "/from.tgz"].map(path => ({
+          path,
+          certificate: true,
+          authorization: "Bearer TOKEN",
+        })),
+        other: [
+          { path: "/there.tgz", certificate: false, authorization: null },
+          { path: "/there.tgz", certificate: false, authorization: null },
+        ],
+      });
+    });
+  });
+
+  describe("a pair that can't be loaded fails each request at the first attempt, and one line says which file", () => {
+    // `reason` is what BoringSSL says when it reads the file.
+    const cases = [
+      ["a certfile that is not PEM", { "certs/client.pem": "not a certificate" }, "certfile", "pem", "NO_START_LINE"],
+      ["a keyfile that is not PEM", { "certs/client.key": "not a key" }, "keyfile", "key", "NO_START_LINE"],
+      [
+        "a keyfile of another certificate",
+        { "certs/client.key": readFileSync(join(keys, "rsa_private.pem"), "utf8") },
+        "keyfile",
+        "key",
+        "KEY_VALUES_MISMATCH",
+      ],
+      [
+        "an encrypted keyfile",
+        { "certs/client.key": readFileSync(join(keys, "rsa_private_encrypted.pem"), "utf8") },
+        "keyfile",
+        "key",
+        "BAD_DECRYPT",
+      ],
+    ] as const;
+    const [, notPemKey, mismatched] = cases;
+    type Case = readonly [string, Record<string, string>, string, string, string];
+
+    /** The one line that names the file, and how often stderr has a line like it. */
+    function causeIn(stderr: string, [, , option, extension, reason]: Case, level = "error") {
+      const line = `${level}: could not load the .npmrc ${option} '<dir>/certs/client.${extension}'`;
+      const whole = new RegExp(`^${RegExp.escape(line)}: error:\\w+:[^:\\n]+:OPENSSL_internal:${reason}$`, "m");
+      return {
+        named: whole.test(stderr),
+        lines: stderr.match(/could not (find|read|load) the \.npmrc/g)?.length ?? 0,
+      };
+    }
+    const once = { named: true, lines: 1 };
+
+    async function failing(
+      cmd: string[],
+      files: (host: string) => Record<string, string | undefined>,
+      env: Record<string, string | undefined> = {},
+    ) {
+      using server = await mtlsServer(registry());
+      const { host } = server;
+      const npmrc = trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`;
+      // Two packages, so two requests fail.
+      const dependencies = { pkg: "1.0.0", "other-pkg": "1.0.0" };
+      const result = await run(cmd, { "project/.npmrc": npmrc, ...files(host) }, { env, dependencies });
+      return { ...result, seen: server.seen };
+    }
+
+    test.each(cases)("bun install: %s", async (...testCase) => {
+      const { stderr, exitCode, seen } = await failing(["install", "--verbose"], () => testCase[1]);
+      expect({ cause: causeIn(stderr, testCase), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toContain("error: FailedToOpenSocket downloading package manifest pkg\n");
+      expect(stderr).toContain("error: FailedToOpenSocket downloading package manifest other-pkg\n");
+      expect(stderr).not.toContain("Retry");
+    });
+
+    // With a lockfile, no manifest is requested.
+    test("bun install from bun.lock: the tarball request fails the same way", async () => {
+      const { stderr, exitCode, seen } = await failing(["install", "--verbose"], () => ({
+        ...notPemKey[1],
+        "project/bun.lock": JSON.stringify({
+          lockfileVersion: 1,
+          workspaces: { "": { name: "app", dependencies: { pkg: "1.0.0", "other-pkg": "1.0.0" } } },
+          packages: { pkg: ["pkg@1.0.0", "", {}, ""], "other-pkg": ["other-pkg@1.0.0", "", {}, ""] },
+        }),
+      }));
+      expect({ cause: causeIn(stderr, notPemKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toContain("error: FailedToOpenSocket downloading tarball pkg@1.0.0\n");
+      expect(stderr).not.toContain("Retry");
+    });
+
+    // As in npm, only a file that doesn't exist is no certificate. Here a file is in the place of a directory.
+    // Not on Windows, which says that such a path doesn't exist (`ERROR_PATH_NOT_FOUND`).
+    test.skipIf(isWindows)("a certfile whose path can't be reached is not one that doesn't exist", async () => {
+      using server = await mtlsServer(registry());
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": trusting(host) + pair(host, "../certs/client.key/client.pem"),
+      });
+      expect(result.stderr.split("\n").filter(line => line.includes("could not"))).toEqual([
+        "error: could not read the .npmrc certfile '<dir>/certs/client.key/client.pem': ENOTDIR",
+      ]);
+      expect({ exitCode: result.exitCode, seen: server.seen }).toEqual({ exitCode: 1, seen: [] });
+    });
+
+    test("a tarball on another origin, whose own pair can't be loaded", async () => {
+      using files = await mtlsServer(registry());
+      using server = await mtlsServer(registry(() => `https://${files.host}/pkg-1.0.0.tgz`));
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": trusting(host) + pair(host, "../good/client.pem", "../good/client.key") + pair(files.host),
+        "good/client.pem": tls.cert,
+        "good/client.key": tls.key,
+        ...notPemKey[1],
+      });
+      expect({ cause: causeIn(result.stderr, notPemKey), registry: server.seen, files: files.seen }).toEqual({
+        cause: once,
+        registry: [{ path: "/pkg", certificate: true, authorization: null }],
+        files: [],
+      });
+      expect(result.stderr).toContain("error: FailedToOpenSocket downloading tarball pkg@1.0.0\n");
+      expect(result.exitCode).toBe(1);
+    });
+
+    test("an optional dependency: a warning, and the install goes on", async () => {
+      const { stderr, exitCode, seen } = await failing(["install"], () => ({
+        ...notPemKey[1],
+        "project/package.json": JSON.stringify({
+          name: "app",
+          version: "1.0.0",
+          optionalDependencies: { pkg: "1.0.0" },
+        }),
+      }));
+      expect({ cause: causeIn(stderr, notPemKey, "warn"), exitCode, seen }).toEqual({
+        cause: once,
+        exitCode: 0,
+        seen: [],
+      });
+      // BoringSSL's reason has an "error:" of its own.
+      expect(stderr).not.toMatch(/^error:/m);
+    });
+
+    test.each([
+      [["pm", "view", "pkg"], "FailedToOpenSocket: could not send the request to the registry\n"],
+      [["publish"], "FailedToOpenSocket: failed to publish package\n"],
+    ] as const)("%j", async (cmd, failure) => {
+      const { stderr, exitCode, seen } = await failing([...cmd], () => notPemKey[1]);
+      expect({ cause: causeIn(stderr, notPemKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toEndWith(failure);
+    });
+
+    test("behind an HTTP proxy, where the certificate is for the TLS session inside the tunnel", async () => {
+      using proxy = await connectProxy();
+      const { stderr, exitCode, seen } = await failing(["install"], () => mismatched[1], proxy.env);
+      expect({ cause: causeIn(stderr, mismatched), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(proxy.connects).toBeGreaterThan(0);
+    });
+
+    // The HTTP thread says `FailedToOpenSocket` for a `connect(2)` that fails at once too. On Linux that is a
+    // broadcast address, and elsewhere it can be a closed port.
+    describe.each([
+      ["a closed port", "127.0.0.1", true],
+      ["an address that connect(2) fails for at once", "255.255.255.255", isLinux],
+    ] as const)("a registry that can't be reached (%s)", (_, hostname, runs) => {
+      async function unreachable(scheme: string, files: Record<string, string | undefined>) {
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const host = `${hostname}:${listener.port}`;
+        listener.stop(true);
+        return run(
+          ["install", "--verbose"],
+          { "project/.npmrc": `registry=${scheme}://${host}/\n` + pair(host), ...files },
+          { env: { BUN_CONFIG_HTTP_RETRY_COUNT: "2" } },
+        );
+      }
+
+      test.skipIf(!runs)("is not a pair that can't be loaded, and the request is tried again", async () => {
+        const { stderr, exitCode } = await unreachable("https", {});
+        expect({ cause: causeIn(stderr, notPemKey), exitCode }).toEqual({
+          cause: { named: false, lines: 0 },
+          exitCode: 1,
+        });
+        expect(stderr).toContain("Retry 2/2");
+      });
+
+      // Nothing reads the pair of a request that connects without TLS.
+      test.skipIf(!runs)("over http, a pair that can't be loaded changes nothing", async () => {
+        const { stderr, exitCode } = await unreachable("http", notPemKey[1]);
+        expect({ cause: causeIn(stderr, notPemKey), exitCode }).toEqual({
+          cause: { named: false, lines: 0 },
+          exitCode: 1,
+        });
+        expect(stderr).toContain("Retry 2/2");
+      });
+    });
+  });
+
+  /**
+   * A proxy that opens a tunnel for each CONNECT. With `secure`, the client talks TLS to the proxy itself, which asks
+   * for a certificate like `mtlsServer` does.
+   */
+  async function connectProxy({ secure = false } = {}) {
+    const certificates: boolean[] = [];
+    let connects = 0;
+    const onClient = (client: Socket) => {
+      if (secure) certificates.push((client as TLSSocket).authorized);
+      client.on("error", () => {});
+      client.once("data", head => {
+        const [, hostname, port] = /^CONNECT (.+):(\d+) /.exec(head.toString())!;
+        connects++;
+        const upstream = connect(Number(port), hostname, () => {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          client.pipe(upstream).pipe(client);
+        });
+        upstream.on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+      });
+    };
+    const server = secure
+      ? createTlsServer({ ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false }, onClient)
+      : createNetServer(onClient);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const url = `${secure ? "https" : "http"}://localhost:${(server.address() as AddressInfo).port}`;
+    return {
+      env: { https_proxy: url, HTTPS_PROXY: url, no_proxy: undefined, NO_PROXY: undefined },
+      /** One entry per connection to a `secure` proxy: whether the client presented the certificate to it. */
+      certificates,
+      get connects() {
+        return connects;
+      },
+      [Symbol.dispose]() {
+        server.close();
+      },
+    };
+  }
+
+  test("through an HTTP proxy, it is presented inside the tunnel", async () => {
+    using proxy = await connectProxy();
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], { "project/.npmrc": trusting(host) + pair(host) }, { env: proxy.env });
+    expect(result.stderr).not.toContain("error:");
+    expect({ ...result, stderr: "", certificates: server.seen.map(seen => seen.certificate) }).toEqual({
+      ...installed,
+      stderr: "",
+      certificates: [true, true],
+    });
+    expect(proxy.connects).toBeGreaterThan(0);
+  });
+
+  // The request's TLS options are for each TLS session that the request opens, as with fetch().
+  test.each([
+    ["with the pair, it is presented to the proxy too, if the proxy asks", true],
+    ["without a pair, nothing is presented to either", false],
+  ])("through an HTTPS proxy: %s", async (_, hasPair) => {
+    using proxy = await connectProxy({ secure: true });
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(
+      ["install"],
+      { "project/.npmrc": trusting(host) + (hasPair ? pair(host) : "") },
+      { env: proxy.env },
+    );
+    expect(result.stderr).not.toContain("error:");
+    expect({
+      ...result,
+      stderr: "",
+      registry: server.seen.map(seen => seen.certificate),
+      proxy: [...new Set(proxy.certificates)],
+    }).toEqual({ ...installed, stderr: "", registry: [hasPair, hasPair], proxy: [hasPair] });
+  });
+
+  // As in npm, a pair is enough to ask who the client is and to publish.
+  test.each([
+    [["pm", "whoami"], "/-/whoami"],
+    [["publish"], "/app"],
+  ])("%j with a pair and no other credential", async (cmd, requested) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(cmd, { "project/.npmrc": trusting(host) + pair(host) });
+    expect(result.stderr).not.toContain("error:");
+    expect(server.seen).toEqual([{ path: requested, certificate: true, authorization: null }]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("bun publish polls the doneUrl of a web login with the registry's pair, wherever on its origin that is", async () => {
+    let polls = 0;
+    using server = await mtlsServer((req, res, port) => {
+      if (req.url === "/-/v1/done") {
+        return ++polls === 1
+          ? res.writeHead(202, { "retry-after": "0" }).end("{}")
+          : res.end(JSON.stringify({ token: "otp-from-web-login" }));
+      }
+      if (req.headers["npm-otp"] !== undefined) return res.end("{}");
+      res.writeHead(401, { "www-authenticate": "OTP" });
+      // A pair under the key of the `doneUrl` itself is not the registry's, and is not used.
+      res.end(JSON.stringify({ authUrl: "customapp://login", doneUrl: `https://localhost:${port}/-/v1/done` }));
+    });
+    const { host } = server;
+    const result = await run(["publish"], {
+      "project/.npmrc":
+        `registry=https://${host}/npm/\ncafile=../certs/ca.pem\n//${host}/npm/:_authToken=TOKEN\n` +
+        pair(`${host}/npm`) +
+        pair(`${host}/-/v1`, "/no/such.pem", "/no/such.key"),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({ seen: server.seen, exitCode: result.exitCode }).toEqual({
+      seen: ["/npm/app", "/-/v1/done", "/-/v1/done", "/npm/app"].map(path => ({
+        path,
+        certificate: true,
+        authorization: "Bearer TOKEN",
+      })),
+      exitCode: 0,
+    });
+  });
+
+  // Dependencies are resolved by name: `outer`, `pending`, `vendored`. `outer` lists the URL of `inner` first, which
+  // gets no certificate on its own. The download waits for the turn of `inner`, when `vendored` has listed the URL too.
+  test("a tarball URL that another package lists before a file: folder of the project does gets the registry's pair", async () => {
+    const outerTarball = "/npm/outer/-/outer-1.0.0.tgz";
+    const outerAsked = Promise.withResolvers<void>();
+    using server = await mtlsServer(async (req, res, port) => {
+      const manifest = (name: string, dependencies: Record<string, string>) => {
+        const dist = { tarball: `https://localhost:${port}/npm/${name}/-/${name}-1.0.0.tgz` };
+        const versions = { "1.0.0": { name, version: "1.0.0", dependencies, dist } };
+        res.end(JSON.stringify({ name, "dist-tags": { latest: "1.0.0" }, versions }));
+      };
+      if (req.url === outerTarball) outerAsked.resolve();
+      if (req.url!.endsWith(".tgz")) return res.end(await tarball);
+      if (req.url === "/npm/outer") return manifest("outer", { inner: `https://localhost:${port}/other/inner.tgz` });
+      await outerAsked.promise;
+      manifest("pending", {});
+    });
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": `registry=https://${host}/npm/\ncafile=../certs/ca.pem\n` + pair(`${host}/npm`),
+      "project/package.json": JSON.stringify({
+        name: "app",
+        version: "1.0.0",
+        dependencies: { outer: "1.0.0", pending: "1.0.0", vendored: "file:./vendored" },
+      }),
+      "project/vendored/package.json": JSON.stringify({
+        name: "vendored",
+        version: "1.0.0",
+        dependencies: { inner: `https://${host}/other/inner.tgz` },
+      }),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({ inner: server.seen.filter(seen => seen.path === "/other/inner.tgz"), exitCode: result.exitCode }).toEqual({
+      inner: [{ path: "/other/inner.tgz", certificate: true, authorization: null }],
+      exitCode: 0,
+    });
   });
 });
 

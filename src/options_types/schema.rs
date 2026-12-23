@@ -248,6 +248,15 @@ pub mod api {
         pub credentials: NpmRegistry,
     }
 
+    /// The `certfile` and `keyfile` of one `.npmrc` key, as absolute paths.
+    #[derive(Clone, Debug, Default)]
+    pub struct NpmClientCertificate {
+        /// As in `NpmUrlAuth`.
+        pub key: Box<[u8]>,
+        pub certfile: Box<[u8]>,
+        pub keyfile: Box<[u8]>,
+    }
+
     /// Value of `BunInstall.ca`; hoisted to a named type so callers can
     /// construct it.
     #[derive(Clone, Debug)]
@@ -275,6 +284,8 @@ pub mod api {
         pub scoped: Option<NpmRegistryMap>,
         /// One entry per `.npmrc` key that carries a complete credential, after every file was collapsed into one map.
         pub url_auth: Vec<NpmUrlAuth>,
+        /// One entry per `.npmrc` key that has both a `certfile` and a `keyfile`, collapsed like `url_auth`.
+        pub client_certificates: Vec<NpmClientCertificate>,
         /// lockfile_path
         pub lockfile_path: Option<Box<[u8]>>,
         /// save_lockfile_path

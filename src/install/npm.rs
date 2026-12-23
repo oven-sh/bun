@@ -1,4 +1,5 @@
 use bun_collections::VecExt;
+use core::cell::{Cell, OnceCell};
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -6,7 +7,7 @@ use crate::bun_json as JSON;
 use crate::bun_schema::api;
 use bun_alloc::AllocError;
 use bun_collections::{HashMap, IdentityContext, index_sort};
-use bun_core::{Global, Output, fmt as bun_fmt};
+use bun_core::{Global, Output, SensitiveCString, fmt as bun_fmt};
 use bun_core::{MutableString, strings};
 use bun_dotenv::Loader as DotEnv;
 use bun_http::{self as http, HeaderBuilder};
@@ -61,10 +62,20 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         return Ok(registry_url.username.to_vec());
     }
 
-    // An `_auth` whose username could not be derived still authenticates the request.
-    let Some(authorization) = registry.authorization(&registry_url) else {
+    let whoami_href = format!(
+        "{}/-/whoami",
+        bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
+    )
+    .into_bytes();
+    let url = URL::parse(&whoami_href);
+
+    // An `_auth` whose username could not be derived still authenticates the request, and so
+    // does a client certificate, as in npm.
+    let authorization = registry.authorization(&registry_url);
+    let client_certificate = (manager.options).client_certificate(registry, &url, true);
+    if authorization.is_none() && client_certificate.is_none() {
         return Err(WhoamiError::NeedAuth);
-    };
+    }
 
     let auth_type: &[u8] = match &manager.options.publish_config.auth_type {
         Some(auth_type) => auth_type.as_str().as_bytes(),
@@ -81,30 +92,32 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         bstr::BStr::new(ci_name.unwrap_or(b"")),
     );
     // no otp needed, just use auth-type from options
-    let header_list: [(&[u8], &[u8]); 8] = [
-        (b"accept", b"*/*"),
-        (b"accept-encoding", b"gzip/deflate"),
-        (b"authorization", &authorization),
+    let mut header_list: Vec<(&[u8], &[u8])> =
+        vec![(b"accept", b"*/*"), (b"accept-encoding", b"gzip/deflate")];
+    if let Some(authorization) = &authorization {
+        header_list.push((b"authorization", authorization));
+    }
+    header_list.extend_from_slice(&[
         (b"npm-auth-type", auth_type),
         (b"npm-command", b"whoami"),
         (b"user-agent", user_agent.as_bytes()),
         (b"Connection", b"keep-alive"),
         (b"Host", registry_url.host),
-    ];
+    ]);
     let headers = HeaderBuilder::from_pairs(&header_list)?;
 
-    let print_buf = format!(
-        "{}/-/whoami",
-        bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
-    )
-    .into_bytes();
-
     let mut response_buf = MutableString::init(1024);
-    let url = URL::parse(&print_buf);
     let href = url.href;
     let header_buf: &[u8] = headers.content.written_slice();
 
-    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let req = manager.registry_request(
+        client_certificate,
+        http::Method::GET,
+        url,
+        headers.entries,
+        header_buf,
+        b"",
+    );
 
     let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(res) => res,
@@ -662,12 +675,165 @@ pub mod registry {
         /// Walks the path like npm does. `url` must be a WHATWG serialization, from `Scope::url` or
         /// `normalize_tarball_url`.
         pub(crate) fn find_entry<'a>(list: &'a [UrlAuth], url: &URL) -> Option<&'a UrlAuth> {
-            if list.is_empty() || !url.has_http_like_protocol() {
-                return None;
+            find_by_key(list, url, |entry| &entry.key)
+        }
+    }
+
+    fn find_by_key<'a, T>(list: &'a [T], url: &URL, key: fn(&T) -> &[u8]) -> Option<&'a T> {
+        if list.is_empty() || !url.has_http_like_protocol() {
+            return None;
+        }
+        bun_ini::RegistryKey::from_parsed(url)
+            .walk()
+            .find_map(|walked| list.iter().find(|entry| key(entry) == walked))
+    }
+
+    /// The `certfile` and `keyfile` of one `.npmrc` key: the TLS client certificate of the requests
+    /// under that key.
+    pub(crate) struct ClientCertificate {
+        /// As in `UrlAuth`.
+        key: Box<[u8]>,
+        pub(crate) certfile: Box<[u8]>,
+        pub(crate) keyfile: Box<[u8]>,
+        /// Set by the first request under the key, which reads the two files: `None` if one
+        /// doesn't exist, which as in npm means no certificate. The HTTP thread keeps one
+        /// `SSL_CTX` and one socket pool per value.
+        pub(crate) tls: OnceCell<Option<http::ssl_config::SharedPtr>>,
+        /// Each request under the key fails for the same reason, which is said once.
+        pub(crate) was_reported: Cell<bool>,
+    }
+
+    /// A `certfile` or a `keyfile` that can't be read.
+    pub(crate) struct UnreadableFile<'a> {
+        pub(crate) option: &'static str,
+        pub(crate) path: &'a [u8],
+        pub(crate) error: bun_sys::Error,
+    }
+
+    /// Displays as `could not load the .npmrc keyfile '<path>': <BoringSSL's reason>`.
+    pub(crate) struct UnusableClientCertificate {
+        option: &'static str,
+        path: Box<[u8]>,
+        cause: UnusableCause,
+        /// In `Options::client_certificates`.
+        pub(crate) index: usize,
+    }
+
+    enum UnusableCause {
+        Read(bun_sys::Error),
+        /// Of BoringSSL's error queue.
+        Load(u32),
+    }
+
+    impl core::fmt::Display for UnusableClientCertificate {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let (option, path) = (self.option, bstr::BStr::new(&self.path));
+            match &self.cause {
+                UnusableCause::Read(error) => write!(
+                    f,
+                    "could not read the .npmrc {option} '{path}': {}",
+                    bstr::BStr::new(error.name()),
+                ),
+                UnusableCause::Load(error) => {
+                    let mut buf = [0u8; 256];
+                    let reason = bun_boringssl_sys::error_string(*error, &mut buf);
+                    write!(
+                        f,
+                        "could not load the .npmrc {option} '{path}': {}",
+                        bstr::BStr::new(reason),
+                    )
+                }
             }
-            bun_ini::RegistryKey::from_parsed(url)
-                .walk()
-                .find_map(|key| list.iter().find(|entry| *entry.key == *key))
+        }
+    }
+
+    impl ClientCertificate {
+        pub(crate) fn from_api(api: &api::NpmClientCertificate) -> ClientCertificate {
+            ClientCertificate {
+                key: api.key.clone(),
+                certfile: api.certfile.clone(),
+                keyfile: api.keyfile.clone(),
+                tls: OnceCell::new(),
+                was_reported: Cell::new(false),
+            }
+        }
+
+        /// The PEM text of the certificate and of the key. BoringSSL reads a file by its path too,
+        /// but on Windows its `fopen` is narrow, and the path of an `.npmrc` can be anything.
+        pub(crate) fn read(&self) -> Result<[SensitiveCString; 2], UnreadableFile<'_>> {
+            let read = |option, path| {
+                let mut with_drive = bun_paths::Path::from(path);
+                with_drive.add_current_drive();
+                // One allocation, of the file's size.
+                let mut text =
+                    File::read_from(Fd::cwd(), &with_drive).map_err(|error| UnreadableFile {
+                        option,
+                        path,
+                        error,
+                    })?;
+                let copy = SensitiveCString::new(&text);
+                bun_core::secure_zero(&mut text);
+                Ok(copy)
+            };
+            Ok([
+                read("certfile", &*self.certfile)?,
+                read("keyfile", &*self.keyfile)?,
+            ])
+        }
+
+        /// Which of the two files an `SSL_CTX` cannot be built from, and why. `index` is of `self`,
+        /// and `tls` is `self.tls`.
+        #[cold]
+        pub(crate) fn why_unusable(
+            &self,
+            index: usize,
+            tls: &http::ssl_config::SSLConfig,
+        ) -> Option<UnusableClientCertificate> {
+            use bun_boringssl_sys::{ERR_clear_error, ERR_get_error};
+            let (Some(cert), Some(key)) = (tls.cert.as_deref(), tls.key.as_deref()) else {
+                // `Options::tls_config` could not read a file, and left both to the HTTP thread.
+                let file = self.read().err()?;
+                return Some(UnusableClientCertificate {
+                    option: file.option,
+                    path: file.path.into(),
+                    cause: UnusableCause::Read(file.error),
+                    index,
+                });
+            };
+            // The error of the `SSL_CTX` that `key` and the certificate don't make.
+            let load_error = |key: Option<&[SensitiveCString]>| {
+                let options = bun_uws::socket_context::BunSocketContextOptions {
+                    cert: Some(cert).into(),
+                    key: key.into(),
+                    ..Default::default()
+                };
+                let mut err = bun_uws::create_bun_socket_error_t::none;
+                let error = match options.create_ssl_context(&mut err) {
+                    Some(_) => None,
+                    // The first one is the cause of the ones after it.
+                    None => Some(ERR_get_error()),
+                };
+                ERR_clear_error();
+                error
+            };
+            let (option, path, error) = match load_error(None) {
+                Some(error) => ("certfile", &self.certfile, error),
+                None => ("keyfile", &self.keyfile, load_error(Some(key))?),
+            };
+            Some(UnusableClientCertificate {
+                option,
+                path: path.clone(),
+                cause: UnusableCause::Load(error),
+                index,
+            })
+        }
+
+        /// Like `UrlAuth::find_entry`.
+        pub(crate) fn find_entry<'a>(
+            list: &'a [ClientCertificate],
+            url: &URL,
+        ) -> Option<&'a ClientCertificate> {
+            find_by_key(list, url, |entry| &entry.key)
         }
     }
 

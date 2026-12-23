@@ -320,15 +320,22 @@ struct AuditRegistry {
     href: Box<[u8]>,
     url_hash: u64,
     authorization: Option<Vec<u8>>,
+    client_certificate: Option<http::ssl_config::SharedPtr>,
     is_default: bool,
 }
 
 impl AuditRegistry {
-    fn from_scope(scope: &bun_install::npm::registry::Scope, is_default: bool) -> AuditRegistry {
+    fn from_scope(
+        pm: &PackageManager,
+        scope: &bun_install::npm::registry::Scope,
+        is_default: bool,
+    ) -> AuditRegistry {
+        let url = scope.url.url();
         AuditRegistry {
             href: Box::<[u8]>::from(strings::without_trailing_slash(scope.url.href())),
             url_hash: scope.url_hash,
-            authorization: scope.authorization(&scope.url.url()),
+            authorization: scope.authorization(&url),
+            client_certificate: pm.options.client_certificate(scope, &url, true),
             is_default,
         }
     }
@@ -412,7 +419,7 @@ fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> Coll
     let root_id = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
 
     let mut groups: Vec<(AuditRegistry, Vec<PackageVersions>)> = vec![(
-        AuditRegistry::from_scope(&pm.options.scope, true),
+        AuditRegistry::from_scope(pm, &pm.options.scope, true),
         Vec::new(),
     )];
 
@@ -470,7 +477,10 @@ fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> Coll
                 {
                     Some(i) => i,
                     None => {
-                        groups.push((AuditRegistry::from_scope(package_scope, false), Vec::new()));
+                        groups.push((
+                            AuditRegistry::from_scope(pm, package_scope, false),
+                            Vec::new(),
+                        ));
                         groups.len() - 1
                     }
                 };
@@ -662,6 +672,7 @@ fn send_audit_request(
 
     let mut response_buf = MutableString::init(1024);
     let req = pm.registry_request(
+        registry.client_certificate.clone(),
         http::Method::POST,
         URL::parse(&url_str),
         headers.entries,

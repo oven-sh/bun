@@ -3,7 +3,7 @@ use crate::import_package_path::{file_package_name, pkg_up};
 use crate::import_type::{ImportType, ImportTypes};
 use crate::module_visitor::{Systems, Visitor};
 use bun_core::strings;
-use bun_lint::linter::json_parse;
+use bun_lint::linter::{JsonParseError, json_parse};
 use bun_lint::modules::Modules;
 use bun_lint::paths;
 use bun_lint::prelude::*;
@@ -69,8 +69,11 @@ pub(crate) const INHERITED: [&[u8]; 12] = [
     b"valueOf",
 ];
 
-/// The report for a `package.json` that can't be read, with the error's `message`.
-type Failure = (&'static Message, Vec<u8>);
+/// Why a `package.json` can't be read.
+enum Failure {
+    NotFound,
+    NotParsed(JsonParseError),
+}
 
 /// An option that decides in which files a field counts.
 enum Config {
@@ -98,13 +101,13 @@ impl Config {
 /// `readJSON`. `Err` is what it throws.
 fn read_json(modules: &dyn Modules, json_path: &[u8]) -> Result<Json, Option<Failure>> {
     if let Some(content) = modules.read(json_path) {
-        return json_parse(&content).map_err(|message| Some((NOT_PARSED, message)));
+        return json_parse(&content).map_err(|error| Some(Failure::NotParsed(error)));
     }
     // `ENOENT`, as opposed to `EISDIR` or `ENOTDIR`, means that the longest existing prefix of the path is a directory
     // and isn't the whole path.
     let found = paths::ancestors(json_path).find(|it| modules.exists(it));
     let is_missing = found.is_none_or(|it| it.len() < json_path.len() && modules.read(it).is_none());
-    Err(is_missing.then(|| (NOT_FOUND, Vec::new())))
+    Err(is_missing.then_some(Failure::NotFound))
 }
 
 /// `packageContent`
@@ -279,8 +282,12 @@ impl Rule for NoExtraneousDependencies {
         let deps = match &self.package_dir {
             Some(directories) => {
                 let read = self.in_package_dir.get_or_init(|| DepFields::in_directories(directories, modules));
-                if let Some((message, error)) = &read.1 {
-                    cx.report_at(0, *message).start_at(Position { line: 0, column: 0 }).data("message", error.clone());
+                if let Some(failure) = &read.1 {
+                    let (message, error) = match failure {
+                        Failure::NotFound => (NOT_FOUND, String::new()),
+                        Failure::NotParsed(error) => (NOT_PARSED, error.to_string()),
+                    };
+                    cx.report_at(0, message).start_at(Position { line: 0, column: 0 }).data("message", error);
                 }
                 Cow::Borrowed(&read.0)
             }

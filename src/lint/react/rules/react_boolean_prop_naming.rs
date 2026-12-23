@@ -55,7 +55,7 @@ impl Rule for BooleanPropNaming {
 
     fn validate(options: &Options) -> Result<(), Vec<u8>> {
         match rule_of(options).map(|it| Regex::new(it, "")) {
-            Some(Err(error)) => Err(error.message.into_bytes()),
+            Some(Err(error)) => Err(error.to_string().into_bytes()),
             _ => Ok(()),
         }
     }

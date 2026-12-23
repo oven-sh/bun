@@ -9,6 +9,7 @@ use super::ast::{
     EdgeKind, EscapeSet, Flags, INFINITY, LookaroundKind, ModifierFlags, Reference, UnicodeProperty,
 };
 use super::{unicode, wtf8};
+use bstr::BStr;
 use bun_core::strings;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -59,26 +60,93 @@ impl Mode {
     }
 }
 
-/// regexpp's `RegExpSyntaxError`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// regexpp's `RegExpSyntaxError`. Displays as `Invalid regular expression: /(/: Unterminated group`.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyntaxError {
-    /// `Invalid regular expression: /(/: Unterminated group`
-    pub message: String,
+    pub reason: Reason,
     /// Location of the error, as a byte offset into the source.
     pub offset: u32,
     /// regexpp's `index`: the same location as an index into the source's UTF-16 form.
     pub index: u32,
     /// `None` if `oxc_regular_expression` accepts what's rejected here.
     pub oxc: Option<Oxc>,
-    reason: u32,
+    /// `/(/`, or empty.
+    literal: String,
+}
+
+/// The message without the regular expression.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum Reason {
+    #[error("Regular expression too large")]
+    TooLarge,
+    #[error("Unknown error")]
+    Unknown,
+    #[error("JavaScriptCore does not accept it")]
+    RejectedByEngine,
+    #[error("Empty")]
+    Empty,
+    #[error("Unexpected character '{0}'")]
+    UnexpectedCharacter(char),
+    #[error("Invalid regular expression flags")]
+    UnicodeAndUnicodeSets,
+    #[error("Invalid flag '{0}'")]
+    InvalidFlag(char),
+    #[error("Duplicated flag '{0}'")]
+    DuplicatedFlag(char),
+    #[error("Invalid empty flags")]
+    EmptyFlags,
+    #[error("Unterminated regular expression")]
+    UnterminatedLiteral,
+    #[error("Unterminated character class")]
+    UnterminatedClass,
+    #[error("Unterminated group")]
+    UnterminatedGroup,
+    #[error("Unterminated class string disjunction")]
+    UnterminatedStringDisjunction,
+    #[error("Unmatched ')'")]
+    UnmatchedParenthesis,
+    #[error("\\ at end of pattern")]
+    BackslashAtEnd,
+    #[error("Lone quantifier brackets")]
+    LoneQuantifierBrackets,
+    #[error("Nothing to repeat")]
+    NothingToRepeat,
+    #[error("numbers out of order in {{}} quantifier")]
+    QuantifierOutOfOrder,
+    #[error("Incomplete quantifier")]
+    IncompleteQuantifier,
+    #[error("Invalid group")]
+    InvalidGroup,
+    #[error("Invalid capture group name")]
+    InvalidGroupName,
+    #[error("Duplicate capture group name")]
+    DuplicateGroupName,
+    #[error("Invalid named capture referenced")]
+    UnknownGroupName,
+    #[error("Invalid named reference")]
+    InvalidNamedReference,
+    #[error("Invalid escape")]
+    InvalidEscape,
+    #[error("Invalid unicode escape")]
+    InvalidUnicodeEscape,
+    #[error("Invalid property name")]
+    InvalidPropertyName,
+    #[error("Invalid character class")]
+    InvalidClass,
+    #[error("Invalid character in character class")]
+    InvalidCharacterInClass,
+    #[error("Invalid set operation in character class")]
+    InvalidSetOperation,
+    #[error("Negated character class may contain strings")]
+    NegatedClassWithStrings,
+    #[error("Range out of order in character class")]
+    RangeOutOfOrder,
 }
 
 /// An `oxc_regular_expression` diagnostic, as of oxlint 1.87.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Oxc {
-    /// Without `Invalid regular expression: `.
-    pub message: Cow<'static, str>,
-    pub help: Cow<'static, str>,
+    pub reason: OxcReason,
     /// The range it marks, as byte offsets into the source.
     pub start: u32,
     pub end: u32,
@@ -86,14 +154,10 @@ pub struct Oxc {
     pub also: Option<(u32, u32)>,
 }
 
-/// An [`Oxc`]'s message and help.
-type OxcText = (&'static str, &'static str);
-
 impl Oxc {
-    fn new(oxc_text: OxcText, start: usize, end: usize) -> Oxc {
+    fn new(reason: OxcReason, start: usize, end: usize) -> Oxc {
         Oxc {
-            message: Cow::Borrowed(oxc_text.0),
-            help: Cow::Borrowed(oxc_text.1),
+            reason,
             start: start as u32,
             end: end as u32,
             also: None,
@@ -101,143 +165,110 @@ impl Oxc {
     }
 }
 
-mod oxc_text {
-    use super::OxcText;
+macro_rules! oxc_reasons {
+    ($($name:ident = $message:literal, $help:expr;)*) => {
+        /// Displays as the message without `Invalid regular expression: `.
+        #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+        pub enum OxcReason {
+            $(#[error($message)] $name,)*
+            #[error("Invalid indexed reference")]
+            IndexedReference { group_count: i32 },
+            #[error("Invalid named reference")]
+            NamedReference { group_names: Vec<Box<[u8]>> },
+            #[error("Property name `{}` is not allowed here", BStr::new(.0))]
+            NegatedPropertyOfStrings(Box<[u8]>),
+            #[error("Invalid unicode property `{}`", BStr::new(.0))]
+            PropertyOfStrings(Box<[u8]>),
+        }
 
-    const CLOSE_IT: &str = "Add the missing closing delimiter";
-    const NOTHING_TO_REPEAT: &str =
-        "Quantifiers must follow an expression. To match literally, escape it with `\\`";
-    const OUT_OF_ORDER: &str = "In a character range `[a-z]`, the first character must have a smaller code point than the second";
-    const ESCAPE_IT: &str = "Escape this character with `\\` or remove it";
-    const PROPERTY: &str = "Check the property name spelling or use a valid Unicode property";
+        impl OxcReason {
+            pub fn help(&self) -> Cow<'static, str> {
+                Cow::Borrowed(match self {
+                    $(OxcReason::$name => $help,)*
+                    OxcReason::IndexedReference { group_count } => match group_count {
+                        0 => "There are no capturing groups defined in this pattern",
+                        1 => "This pattern only has 1 capturing group",
+                        count => return format!("This pattern only has {count} capturing groups").into(),
+                    },
+                    OxcReason::NamedReference { group_names } if group_names.is_empty() => {
+                        "There are no named capturing groups defined in this pattern"
+                    }
+                    OxcReason::NamedReference { group_names } => {
+                        let mut help = String::from("Valid group names are: ");
+                        wtf8::push_lossy(&mut help, &group_names.join(&b", "[..]));
+                        return help.into();
+                    }
+                    OxcReason::NegatedPropertyOfStrings(_) => "Negated character classes cannot contain properties that match string related unicode properties",
+                    OxcReason::PropertyOfStrings(_) => "Enable `UnicodeSetsMode` to use this property",
+                })
+            }
+        }
+    };
+}
 
-    pub(super) const DUPLICATED_NAMES: OxcText = (
-        "Duplicated capturing group names",
-        "Duplicate names must be in different alternatives",
-    );
-    pub(super) const INCOMPLETE: OxcText = (
-        "Could not parse the entire pattern",
-        "Check for unbalanced brackets or invalid escape sequences",
-    );
-    pub(super) const LONE_QUANTIFIER: OxcText = (
-        "Lone quantifier found, expected with `Atom`",
-        NOTHING_TO_REPEAT,
-    );
-    pub(super) const INVALID_BRACED_QUANTIFIER: OxcText =
-        ("Invalid braced quantifier", NOTHING_TO_REPEAT);
-    pub(super) const CAPTURING_GROUP: OxcText = ("Unterminated capturing group", CLOSE_IT);
-    pub(super) const IGNORE_GROUP: OxcText = ("Unterminated ignore group", CLOSE_IT);
-    pub(super) const LOOKAROUND: OxcText = ("Unterminated lookaround assertion", CLOSE_IT);
-    pub(super) const CLASS: OxcText = ("Unterminated character class", CLOSE_IT);
-    pub(super) const NESTED_CLASS: OxcText = ("Unterminated nested class", CLOSE_IT);
-    pub(super) const STRING_DISJUNCTION: OxcText =
-        ("Unterminated class string disjunction", CLOSE_IT);
-    pub(super) const PROPERTY_ESCAPE: OxcText = ("Unterminated unicode property escape", CLOSE_IT);
-    pub(super) const GROUP_NAME: OxcText = ("Unterminated capturing group name", CLOSE_IT);
-    pub(super) const EXTENDED_ATOM_ESCAPE: OxcText = (
-        "Invalid extended atom escape",
-        "Use a valid escape sequence or remove the backslash",
-    );
-    pub(super) const INDEXED_REFERENCE: &str = "Invalid indexed reference";
-    pub(super) const EMPTY_GROUP_SPECIFIER: OxcText = (
-        "Group specifier is empty",
-        "Provide a name for the capturing group: `(?<name>...)`",
-    );
-    pub(super) const NAMED_REFERENCE: &str = "Invalid named reference";
-    pub(super) const NEGATED_PROPERTY_OF_STRINGS: &str = "Negated character classes cannot contain properties that match string related unicode properties";
-    pub(super) const NEGATED_CLASS_WITH_STRINGS: OxcText = (
-        "Invalid character class with strings unicode property",
-        "Properties that match string related unicode properties require the `v` flag",
-    );
-    pub(super) const NEGATED_NESTED_CLASS_WITH_STRINGS: OxcText = (
-        "Invalid class operands inside of character class contents",
-        "Negated character classes cannot contain string related unicode properties",
-    );
-    pub(super) const ATOM_RANGE_OUT_OF_ORDER: OxcText =
-        ("Character class atom range out of order", OUT_OF_ORDER);
-    pub(super) const SET_RANGE_OUT_OF_ORDER: OxcText =
-        ("Character class set range out of order", OUT_OF_ORDER);
-    pub(super) const RANGE_TO_DASH: OxcText = (
-        "Character class range out of order",
-        "If you meant to use set subtraction `--`, enable the `v` flag",
-    );
-    pub(super) const RANGE_OF_SETS: OxcText = (
-        "Character class range with invalid atom",
-        "Character class ranges must use single characters, not character classes or escape sequences like `\\d`",
-    );
-    pub(super) const CLASS_ATOM: OxcText = (
-        "Invalid class atom",
-        "This character or escape sequence is not valid inside a character class",
-    );
-    pub(super) const EMPTY_CLASS_SET_EXPRESSION: OxcText = (
-        "Expected nonempty class set expression",
-        "Add characters or properties to the class set expression",
-    );
-    pub(super) const THIRD_AMPERSAND: OxcText = (
-        "Unexpected `&` inside of class intersection",
-        "A third `&` is not allowed after `&&`. Did you mean `[a&&[b]]`?",
-    );
-    pub(super) const IN_INTERSECTION: OxcText = (
-        "Unexpected character inside of class intersection",
-        ESCAPE_IT,
-    );
-    pub(super) const IN_SUBTRACTION: OxcText = (
-        "Unexpected character inside of class subtraction",
-        ESCAPE_IT,
-    );
-    pub(super) const BRACED_OUT_OF_ORDER: OxcText = (
-        "Numbers out of order in braced quantifier",
-        "In `{n,m}`, the minimum `n` must be less than or equal to the maximum `m`",
-    );
-    pub(super) const PROPERTY_NAME: OxcText = ("Invalid unicode property name", PROPERTY);
-    pub(super) const PROPERTY_NAME_OR_VALUE: OxcText =
-        ("Invalid unicode property name and/or value", PROPERTY);
-    pub(super) const PROPERTY_OF_STRINGS: &str = "Enable `UnicodeSetsMode` to use this property";
-    pub(super) const UNICODE_ESCAPE: OxcText = (
-        "Invalid unicode escape sequence",
-        "Use `\\uXXXX` or `\\u{XXXXX}` format for unicode escapes",
-    );
-    pub(super) const SURROGATE_PAIR: OxcText = (
-        "Invalid surrogate pair",
-        "A high surrogate (0xD800-0xDBFF) must be followed by a low surrogate (0xDC00-0xDFFF)",
-    );
-    pub(super) const DUPLICATED_MODIFIER: OxcText =
-        ("Duplicated modifier", "Each modifier can only appear once");
-    pub(super) const MODIFIER_ON_AND_OFF: OxcText = (
-        "Invalid modifiers",
-        "A modifier cannot be both enabled and disabled",
-    );
-    pub(super) const EMPTY_MODIFIERS: OxcText = (
-        "Empty modifiers",
-        "Use `(?:...)` for non-capturing groups or add modifiers",
-    );
-    pub(super) const UNKNOWN_MODIFIERS: OxcText =
-        ("Unknown modifiers", "Valid modifiers are: i, m, s");
+const CLOSE_IT: &str = "Add the missing closing delimiter";
+const NOTHING_TO_REPEAT: &str =
+    "Quantifiers must follow an expression. To match literally, escape it with `\\`";
+const OUT_OF_ORDER: &str = "In a character range `[a-z]`, the first character must have a smaller code point than the second";
+const ESCAPE_IT: &str = "Escape this character with `\\` or remove it";
+const PROPERTY: &str = "Check the property name spelling or use a valid Unicode property";
+
+oxc_reasons! {
+    DuplicatedNames = "Duplicated capturing group names", "Duplicate names must be in different alternatives";
+    Incomplete = "Could not parse the entire pattern", "Check for unbalanced brackets or invalid escape sequences";
+    LoneQuantifier = "Lone quantifier found, expected with `Atom`", NOTHING_TO_REPEAT;
+    InvalidBracedQuantifier = "Invalid braced quantifier", NOTHING_TO_REPEAT;
+    UnterminatedCapturingGroup = "Unterminated capturing group", CLOSE_IT;
+    UnterminatedIgnoreGroup = "Unterminated ignore group", CLOSE_IT;
+    UnterminatedLookaround = "Unterminated lookaround assertion", CLOSE_IT;
+    UnterminatedClass = "Unterminated character class", CLOSE_IT;
+    UnterminatedNestedClass = "Unterminated nested class", CLOSE_IT;
+    UnterminatedStringDisjunction = "Unterminated class string disjunction", CLOSE_IT;
+    UnterminatedPropertyEscape = "Unterminated unicode property escape", CLOSE_IT;
+    UnterminatedGroupName = "Unterminated capturing group name", CLOSE_IT;
+    ExtendedAtomEscape = "Invalid extended atom escape", "Use a valid escape sequence or remove the backslash";
+    EmptyGroupSpecifier = "Group specifier is empty", "Provide a name for the capturing group: `(?<name>...)`";
+    NegatedClassWithStrings = "Invalid character class with strings unicode property", "Properties that match string related unicode properties require the `v` flag";
+    NegatedNestedClassWithStrings = "Invalid class operands inside of character class contents", "Negated character classes cannot contain string related unicode properties";
+    AtomRangeOutOfOrder = "Character class atom range out of order", OUT_OF_ORDER;
+    SetRangeOutOfOrder = "Character class set range out of order", OUT_OF_ORDER;
+    RangeToDash = "Character class range out of order", "If you meant to use set subtraction `--`, enable the `v` flag";
+    RangeOfSets = "Character class range with invalid atom", "Character class ranges must use single characters, not character classes or escape sequences like `\\d`";
+    ClassAtom = "Invalid class atom", "This character or escape sequence is not valid inside a character class";
+    EmptyClassSetExpression = "Expected nonempty class set expression", "Add characters or properties to the class set expression";
+    ThirdAmpersand = "Unexpected `&` inside of class intersection", "A third `&` is not allowed after `&&`. Did you mean `[a&&[b]]`?";
+    InIntersection = "Unexpected character inside of class intersection", ESCAPE_IT;
+    InSubtraction = "Unexpected character inside of class subtraction", ESCAPE_IT;
+    BracedOutOfOrder = "Numbers out of order in braced quantifier", "In `{n,m}`, the minimum `n` must be less than or equal to the maximum `m`";
+    PropertyName = "Invalid unicode property name", PROPERTY;
+    PropertyNameOrValue = "Invalid unicode property name and/or value", PROPERTY;
+    UnicodeEscape = "Invalid unicode escape sequence", "Use `\\uXXXX` or `\\u{XXXXX}` format for unicode escapes";
+    SurrogatePair = "Invalid surrogate pair", "A high surrogate (0xD800-0xDBFF) must be followed by a low surrogate (0xDC00-0xDFFF)";
+    DuplicatedModifier = "Duplicated modifier", "Each modifier can only appear once";
+    ModifierOnAndOff = "Invalid modifiers", "A modifier cannot be both enabled and disabled";
+    EmptyModifiers = "Empty modifiers", "Use `(?:...)` for non-capturing groups or add modifiers";
+    UnknownModifiers = "Unknown modifiers", "Valid modifiers are: i, m, s";
 }
 
 impl SyntaxError {
-    /// The message without the regular expression: `Unterminated group`.
-    pub fn reason(&self) -> &str {
-        self.message.get(self.reason as usize..).unwrap_or_default()
-    }
-
-    pub(super) fn unsupported(reason: &str) -> SyntaxError {
-        let mut message = String::from("Invalid regular expression: ");
-        let start = message.len() as u32;
-        message.push_str(reason);
+    pub(super) fn unsupported(reason: Reason) -> SyntaxError {
         SyntaxError {
-            message,
+            reason,
             offset: 0,
             index: 0,
             oxc: None,
-            reason: start,
+            literal: String::new(),
         }
     }
 }
 
 impl std::fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str("Invalid regular expression: ")?;
+        if !self.literal.is_empty() {
+            write!(f, "{}: ", self.literal)?;
+        }
+        self.reason.fmt(f)
     }
 }
 
@@ -394,8 +425,14 @@ const FEW_NAMES: usize = 16;
 #[derive(Copy, Clone, Default)]
 struct SetResult {
     may_contain_strings: bool,
-    /// oxc's message if something follows class contents built with `&&` or `--`.
-    after_operation: Option<OxcText>,
+    /// Set for class contents built with `&&` or `--`.
+    after_operation: Option<SetOperation>,
+}
+
+#[derive(Copy, Clone)]
+enum SetOperation {
+    Intersection,
+    Subtraction,
 }
 
 impl SetResult {
@@ -447,8 +484,11 @@ struct Validator<'s, 'h> {
     backreference_names: Vec<BackreferenceName>,
 }
 
-fn is_class(unterminated: OxcText) -> bool {
-    [oxc_text::CLASS.0, oxc_text::NESTED_CLASS.0].contains(&unterminated.0)
+fn is_class(unterminated: &OxcReason) -> bool {
+    matches!(
+        unterminated,
+        OxcReason::UnterminatedClass | OxcReason::UnterminatedNestedClass
+    )
 }
 
 fn is_syntax_character(cp: i32) -> bool {
@@ -593,13 +633,11 @@ fn count(number: f64) -> u32 {
     }
 }
 
-fn push_char(out: &mut String, cp: i32) {
-    out.push(
-        u32::try_from(cp)
-            .ok()
-            .and_then(char::from_u32)
-            .unwrap_or(char::REPLACEMENT_CHARACTER),
-    );
+fn lossy_char(cp: i32) -> char {
+    u32::try_from(cp)
+        .ok()
+        .and_then(char::from_u32)
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 impl<'s, 'h> Validator<'s, 'h> {
@@ -640,7 +678,7 @@ impl<'s, 'h> Validator<'s, 'h> {
     fn check_size(&mut self) -> Consumed<()> {
         if self.source.len() >= u32::MAX as usize / 2 {
             self.source = &[];
-            return self.raise("Regular expression too large");
+            return self.raise(Reason::TooLarge);
         }
         Ok(())
     }
@@ -649,7 +687,7 @@ impl<'s, 'h> Validator<'s, 'h> {
         match (result, self.error) {
             (Ok(()), _) => Ok(()),
             (Err(Raised), Some(error)) => Err(error),
-            (Err(Raised), None) => Err(SyntaxError::unsupported("Unknown error")),
+            (Err(Raised), None) => Err(SyntaxError::unsupported(Reason::Unknown)),
         }
     }
 
@@ -666,7 +704,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             self.validate_flags(flag_start, end)?;
             self.validate_pattern(1, flag_start - 1, mode)?;
         } else if end == 0 {
-            return self.raise("Empty");
+            return self.raise(Reason::Empty);
         } else {
             return self.raise_unexpected_character();
         }
@@ -684,11 +722,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             }
         }
         if unicode && unicode_sets {
-            return self.raise_at(
-                "Invalid regular expression flags",
-                end + 1,
-                Some((true, true)),
-            );
+            return self.raise_at(Reason::UnicodeAndUnicodeSets, end + 1, Some((true, true)));
         }
 
         self.unicode = match (unicode, unicode_sets) {
@@ -827,23 +861,23 @@ impl<'s, 'h> Validator<'s, 'h> {
     // == errors ==
 
     /// For an error where oxc's parser also gets stuck at the current position.
-    fn raise<T>(&mut self, message: &str) -> Consumed<T> {
-        self.raise_where_oxc_stops(message, self.index)
+    fn raise<T>(&mut self, reason: Reason) -> Consumed<T> {
+        self.raise_where_oxc_stops(reason, self.index)
     }
 
     /// For an error where oxc's parser gets stuck at `at`.
-    fn raise_where_oxc_stops<T>(&mut self, message: &str, at: usize) -> Consumed<T> {
+    fn raise_where_oxc_stops<T>(&mut self, reason: Reason, at: usize) -> Consumed<T> {
         let oxc = self.oxc_stops(at);
-        self.raise_with(message, oxc)
+        self.raise_with(reason, oxc)
     }
 
-    /// For an error where oxc reports `oxc_text` for the range from `start` to the current position.
-    fn raise_as<T>(&mut self, message: &str, oxc_text: OxcText, start: usize) -> Consumed<T> {
-        self.raise_with(message, Some(Oxc::new(oxc_text, start, self.index)))
+    /// For an error where oxc reports `oxc_reason` for the range from `start` to the current position.
+    fn raise_as<T>(&mut self, reason: Reason, oxc_reason: OxcReason, start: usize) -> Consumed<T> {
+        self.raise_with(reason, Some(Oxc::new(oxc_reason, start, self.index)))
     }
 
-    fn raise_with<T>(&mut self, message: &str, oxc: Option<Oxc>) -> Consumed<T> {
-        let raised = self.raised_at(message, self.index, None);
+    fn raise_with<T>(&mut self, reason: Reason, oxc: Option<Oxc>) -> Consumed<T> {
+        let raised = self.raised_at(reason, self.index, None);
         Err(self.with_oxc(raised, oxc))
     }
 
@@ -858,36 +892,35 @@ impl<'s, 'h> Validator<'s, 'h> {
     /// pattern is valid up to `at`.
     #[cold]
     fn oxc_stops(&self, at: usize) -> Option<Oxc> {
-        let open = self.open_at(at);
-        let innermost = open.last().copied();
-        let is_in_class = innermost.is_some_and(|it| is_class(it.0));
+        let innermost = self.open_at(at).pop();
+        let is_in_class = innermost.as_ref().is_some_and(|it| is_class(&it.0));
         // Without the flags, the only backslash that isn't an escape is one that ends the pattern.
         if !self.unicode_mode() && at < self.end && self.source.get(at) == Some(&b'\\') {
-            let oxc_text = match is_in_class {
-                true => oxc_text::CLASS_ATOM,
-                false => oxc_text::EXTENDED_ATOM_ESCAPE,
+            let oxc_reason = match is_in_class {
+                true => OxcReason::ClassAtom,
+                false => OxcReason::ExtendedAtomEscape,
             };
-            return Some(Oxc::new(oxc_text, at, at + 1));
+            return Some(Oxc::new(oxc_reason, at, at + 1));
         }
         match innermost {
-            Some((oxc_text, start)) => Some(Oxc::new(oxc_text, start, at)),
+            Some((oxc_reason, start)) => Some(Oxc::new(oxc_reason, start, at)),
             None if at >= self.end => None,
-            None => Some(Oxc::new(oxc_text::INCOMPLETE, at, at)),
+            None => Some(Oxc::new(OxcReason::Incomplete, at, at)),
         }
     }
 
     /// oxc's diagnostic for `\x` without two digits, with a flag. `backslash` is its start.
     #[cold]
     fn oxc_has_no_escape(&self, backslash: usize) -> Option<Oxc> {
-        match self.open_at(backslash).last() {
-            Some(&(oxc_text, _)) if is_class(oxc_text) && !self.unicode_sets_mode() => {
-                Some(Oxc::new(oxc_text::CLASS_ATOM, backslash, backslash + 1))
+        match self.open_at(backslash).pop() {
+            Some((oxc_reason, _)) if is_class(&oxc_reason) && !self.unicode_sets_mode() => {
+                Some(Oxc::new(OxcReason::ClassAtom, backslash, backslash + 1))
             }
-            Some(&(oxc_text, start)) if is_class(oxc_text) => {
+            Some((oxc_reason, start)) if is_class(&oxc_reason) => {
                 let negated = usize::from(self.source.get(start + 1) == Some(&b'^'));
                 match backslash == start + 1 + negated {
                     true => Some(Oxc::new(
-                        oxc_text::EMPTY_CLASS_SET_EXPRESSION,
+                        OxcReason::EmptyClassSetExpression,
                         backslash,
                         backslash,
                     )),
@@ -899,18 +932,20 @@ impl<'s, 'h> Validator<'s, 'h> {
         }
     }
 
-    /// The groups and classes that enclose `at`, outermost first. Each has oxc's message for
+    /// The groups and classes that enclose `at`, outermost first. Each has oxc's reason for
     /// leaving it unclosed, and its start.
-    fn open_at(&self, at: usize) -> Vec<(OxcText, usize)> {
-        let mut open: Vec<(OxcText, usize)> = Vec::new();
+    fn open_at(&self, at: usize) -> Vec<(OxcReason, usize)> {
+        let mut open: Vec<(OxcReason, usize)> = Vec::new();
         let mut i = self.start;
         while i < at {
-            let is_in_class = open.last().is_some_and(|it| is_class(it.0));
+            let is_in_class = open.last().is_some_and(|it| is_class(&it.0));
             let rest = self.source.get(i + 1..self.end).unwrap_or_default();
             match self.source.get(i) {
                 Some(b'\\') => i += 1,
-                Some(b'[') if !is_in_class => open.push((oxc_text::CLASS, i)),
-                Some(b'[') if self.unicode_sets_mode() => open.push((oxc_text::NESTED_CLASS, i)),
+                Some(b'[') if !is_in_class => open.push((OxcReason::UnterminatedClass, i)),
+                Some(b'[') if self.unicode_sets_mode() => {
+                    open.push((OxcReason::UnterminatedNestedClass, i))
+                }
                 Some(b']') if is_in_class => {
                     open.pop();
                 }
@@ -918,14 +953,14 @@ impl<'s, 'h> Validator<'s, 'h> {
                     let is_lookaround = [&b"?="[..], b"?!", b"?<=", b"?<!"]
                         .iter()
                         .any(|it| rest.starts_with(it));
-                    let oxc_text = match is_lookaround {
-                        true => oxc_text::LOOKAROUND,
+                    let oxc_reason = match is_lookaround {
+                        true => OxcReason::UnterminatedLookaround,
                         false if rest.starts_with(b"?") && !rest.starts_with(b"?<") => {
-                            oxc_text::IGNORE_GROUP
+                            OxcReason::UnterminatedIgnoreGroup
                         }
-                        false => oxc_text::CAPTURING_GROUP,
+                        false => OxcReason::UnterminatedCapturingGroup,
                     };
-                    open.push((oxc_text, i));
+                    open.push((oxc_reason, i));
                 }
                 Some(b')') if !is_in_class => {
                     open.pop();
@@ -939,7 +974,7 @@ impl<'s, 'h> Validator<'s, 'h> {
 
     fn raise_at<T>(
         &mut self,
-        reason: &str,
+        reason: Reason,
         index: usize,
         flags: Option<(bool, bool)>,
     ) -> Consumed<T> {
@@ -947,54 +982,45 @@ impl<'s, 'h> Validator<'s, 'h> {
     }
 
     #[cold]
-    fn raised_at(&mut self, reason: &str, index: usize, flags: Option<(bool, bool)>) -> Raised {
+    fn raised_at(&mut self, reason: Reason, index: usize, flags: Option<(bool, bool)>) -> Raised {
         let (unicode, unicode_sets) =
             flags.unwrap_or((self.unicode == Unicode::U, self.unicode == Unicode::V));
-        let mut message = String::from("Invalid regular expression");
+        let mut literal = String::new();
         match self.kind {
-            SourceKind::Literal if !self.source.is_empty() => {
-                message.push_str(": ");
-                wtf8::push_lossy(&mut message, self.source);
-            }
+            SourceKind::Literal => wtf8::push_lossy(&mut literal, self.source),
             SourceKind::Pattern => {
-                message.push_str(": /");
-                wtf8::push_lossy(&mut message, self.source);
-                message.push('/');
+                literal.push('/');
+                wtf8::push_lossy(&mut literal, self.source);
+                literal.push('/');
                 if unicode {
-                    message.push('u');
+                    literal.push('u');
                 }
                 if unicode_sets {
-                    message.push('v');
+                    literal.push('v');
                 }
             }
-            _ => {}
+            SourceKind::Flags => {}
         }
-        message.push_str(": ");
-        let start = message.len() as u32;
-        message.push_str(reason);
         // An index can be past the end, e.g. the index of the flags of a pattern that has none.
         let past = index.saturating_sub(self.source.len());
         self.error = Some(SyntaxError {
-            message,
+            reason,
             offset: index as u32,
             index: (wtf8::utf16_index(self.source, index) + past) as u32,
             oxc: None,
-            reason: start,
+            literal,
         });
         Raised
     }
 
     fn raise_unexpected_character<T>(&mut self) -> Consumed<T> {
-        let mut message = String::from("Unexpected character '");
-        push_char(&mut message, self.cp);
-        message.push('\'');
-        self.raise(&message)
+        self.raise(Reason::UnexpectedCharacter(lossy_char(self.cp)))
     }
 
     /// Call on entering a group or a class. regexpp overflows its stack instead.
     fn enter(&mut self) -> Consumed<()> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
-            return self.raise("Regular expression too large");
+            return self.raise(Reason::TooLarge);
         }
         Ok(())
     }
@@ -1110,7 +1136,7 @@ impl<'s, 'h> Validator<'s, 'h> {
         let (start, end) = first.map_or(name_range, |it| it.1.name_range);
         Oxc {
             also: Some(name_range),
-            ..Oxc::new(oxc_text::DUPLICATED_NAMES, start as usize, end as usize)
+            ..Oxc::new(OxcReason::DuplicatedNames, start as usize, end as usize)
         }
     }
 
@@ -1130,9 +1156,9 @@ impl<'s, 'h> Validator<'s, 'h> {
             let cp = self.cp;
             if cp == EOF || bun_core::strings::is_js_line_terminator(cp as u32) {
                 return self.raise(if in_class {
-                    "Unterminated character class"
+                    Reason::UnterminatedClass
                 } else {
-                    "Unterminated regular expression"
+                    Reason::UnterminatedLiteral
                 });
             }
             if escaped {
@@ -1161,13 +1187,13 @@ impl<'s, 'h> Validator<'s, 'h> {
 
         if self.cp != EOF {
             if self.is(b')') {
-                return self.raise("Unmatched ')'");
+                return self.raise(Reason::UnmatchedParenthesis);
             }
             if self.is(b'\\') {
-                return self.raise("\\ at end of pattern");
+                return self.raise(Reason::BackslashAtEnd);
             }
             if self.is(b']') || self.is(b'}') {
-                return self.raise("Lone quantifier brackets");
+                return self.raise(Reason::LoneQuantifierBrackets);
             }
             return self.raise_unexpected_character();
         }
@@ -1175,7 +1201,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             let name = self.backreference_names[i];
             if !self.has_in_pattern(self.name(name.start, name.len)) {
                 let oxc = self.oxc_unknown_group(name.reference_range);
-                return self.raise_with("Invalid named capture referenced", Some(oxc));
+                return self.raise_with(Reason::UnknownGroupName, Some(oxc));
             }
         }
         self.handler.on_pattern_leave(start, self.pos());
@@ -1192,22 +1218,12 @@ impl<'s, 'h> Validator<'s, 'h> {
                 names.push(name);
             }
         }
-        let help = match names.is_empty() {
-            true => Cow::Borrowed("There are no named capturing groups defined in this pattern"),
-            false => {
-                let mut help = String::from("Valid group names are: ");
-                wtf8::push_lossy(&mut help, &names.join(&b", "[..]));
-                Cow::Owned(help)
-            }
-        };
-        Oxc {
-            help,
-            ..Oxc::new(
-                (oxc_text::NAMED_REFERENCE, ""),
-                reference_range.0 as usize,
-                reference_range.1 as usize,
-            )
-        }
+        let group_names = names.into_iter().map(Box::from).collect();
+        Oxc::new(
+            OxcReason::NamedReference { group_names },
+            reference_range.0 as usize,
+            reference_range.1 as usize,
+        )
     }
 
     fn count_capturing_parens(&mut self) -> i32 {
@@ -1258,7 +1274,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             return Err(self.nothing_to_repeat(after));
         }
         if self.eat(b'{') {
-            return self.raise_where_oxc_stops("Lone quantifier brackets", after);
+            return self.raise_where_oxc_stops(Reason::LoneQuantifierBrackets, after);
         }
         self.handler.on_disjunction_leave(start, self.pos());
         self.leave_disjunction();
@@ -1277,11 +1293,11 @@ impl<'s, 'h> Validator<'s, 'h> {
             false => (here, here),
         };
         let oxc = match is(start, b'{') && self.last_range.1 < self.last_range.0 {
-            true => Oxc::new(oxc_text::BRACED_OUT_OF_ORDER, start, eager_end),
-            false if self.unicode_mode() => Oxc::new(oxc_text::LONE_QUANTIFIER, start, end),
-            false => Oxc::new(oxc_text::INVALID_BRACED_QUANTIFIER, start, end),
+            true => Oxc::new(OxcReason::BracedOutOfOrder, start, eager_end),
+            false if self.unicode_mode() => Oxc::new(OxcReason::LoneQuantifier, start, end),
+            false => Oxc::new(OxcReason::InvalidBracedQuantifier, start, end),
         };
-        let raised = self.raised_at("Nothing to repeat", here, None);
+        let raised = self.raised_at(Reason::NothingToRepeat, here, None);
         self.with_oxc(raised, Some(oxc))
     }
 
@@ -1349,7 +1365,7 @@ impl<'s, 'h> Validator<'s, 'h> {
                     .on_lookaround_assertion_enter(start as u32, kind, negate);
                 self.consume_disjunction()?;
                 if !self.eat(b')') {
-                    return self.raise("Unterminated group");
+                    return self.raise(Reason::UnterminatedGroup);
                 }
                 self.last_assertion_is_quantifiable =
                     kind == LookaroundKind::Lookahead && !self.strict();
@@ -1401,8 +1417,8 @@ impl<'s, 'h> Validator<'s, 'h> {
                 if self.eat(b'}') {
                     if !no_error && max < min {
                         return self.raise_as(
-                            "numbers out of order in {} quantifier",
-                            oxc_text::BRACED_OUT_OF_ORDER,
+                            Reason::QuantifierOutOfOrder,
+                            OxcReason::BracedOutOfOrder,
                             start,
                         );
                     }
@@ -1411,7 +1427,7 @@ impl<'s, 'h> Validator<'s, 'h> {
                 }
             }
             if !no_error && self.strict() {
-                return self.raise_where_oxc_stops("Incomplete quantifier", start);
+                return self.raise_where_oxc_stops(Reason::IncompleteQuantifier, start);
             }
             self.rewind(start);
         }
@@ -1460,11 +1476,11 @@ impl<'s, 'h> Validator<'s, 'h> {
             if !self.eat(b':') {
                 self.rewind(start + 1);
                 let oxc = self.oxc_rejects_modifiers(start + 2);
-                return self.raise_with("Invalid group", Some(oxc));
+                return self.raise_with(Reason::InvalidGroup, Some(oxc));
             }
             self.consume_disjunction()?;
             if !self.eat(b')') {
-                return self.raise("Unterminated group");
+                return self.raise(Reason::UnterminatedGroup);
             }
             self.handler.on_group_leave(start as u32, self.pos());
             return Ok(true);
@@ -1489,17 +1505,17 @@ impl<'s, 'h> Validator<'s, 'h> {
                 Some(b'i') => 0,
                 Some(b'm') => 1,
                 Some(b's') => 2,
-                _ => return Oxc::new(oxc_text::UNKNOWN_MODIFIERS, start, i),
+                _ => return Oxc::new(OxcReason::UnknownModifiers, start, i),
             };
             has_duplicate |= std::mem::replace(&mut seen[side][modifier], true);
             i += 1;
         }
-        let oxc_text = match seen == [[false; 3]; 2] {
-            _ if has_duplicate => oxc_text::DUPLICATED_MODIFIER,
-            true => oxc_text::EMPTY_MODIFIERS,
-            false => oxc_text::MODIFIER_ON_AND_OFF,
+        let oxc_reason = match seen == [[false; 3]; 2] {
+            _ if has_duplicate => OxcReason::DuplicatedModifier,
+            true => OxcReason::EmptyModifiers,
+            false => OxcReason::ModifierOnAndOff,
         };
-        Oxc::new(oxc_text, start, i)
+        Oxc::new(oxc_reason, start, i)
     }
 
     fn consume_modifiers(&mut self) -> Consumed {
@@ -1518,16 +1534,16 @@ impl<'s, 'h> Validator<'s, 'h> {
         if has_hyphen {
             let modifiers_start = self.index;
             if !self.eat_modifiers() && !has_add_modifiers && self.is(b':') {
-                return self.raise("Invalid empty flags");
+                return self.raise(Reason::EmptyFlags);
             }
             let remove = self.parse_modifiers(modifiers_start, self.index)?;
             for (removed, added, flag) in [
-                (remove.ignore_case, add.ignore_case, "Duplicated flag 'i'"),
-                (remove.multiline, add.multiline, "Duplicated flag 'm'"),
-                (remove.dot_all, add.dot_all, "Duplicated flag 's'"),
+                (remove.ignore_case, add.ignore_case, 'i'),
+                (remove.multiline, add.multiline, 'm'),
+                (remove.dot_all, add.dot_all, 's'),
             ] {
                 if removed && added {
-                    return self.raise(flag);
+                    return self.raise(Reason::DuplicatedFlag(flag));
                 }
             }
             self.handler
@@ -1566,7 +1582,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             }
             self.consume_disjunction()?;
             if !self.eat(b')') {
-                return self.raise("Unterminated group");
+                return self.raise(Reason::UnterminatedGroup);
             }
             let text = name.map(|(s, l)| {
                 self.names
@@ -1648,7 +1664,7 @@ impl<'s, 'h> Validator<'s, 'h> {
                     return Ok(true);
                 }
                 let oxc = self.oxc_has_duplicate(name_range);
-                return self.raise_with("Duplicate capture group name", Some(oxc));
+                return self.raise_with(Reason::DuplicateGroupName, Some(oxc));
             }
             self.rewind(start);
         }
@@ -1665,7 +1681,7 @@ impl<'s, 'h> Validator<'s, 'h> {
         }
         if self.strict() {
             let oxc = self.oxc_has_no_atom_escape();
-            return self.raise_with("Invalid escape", oxc);
+            return self.raise_with(Reason::InvalidEscape, oxc);
         }
         Ok(false)
     }
@@ -1696,15 +1712,8 @@ impl<'s, 'h> Validator<'s, 'h> {
 
     #[cold]
     fn oxc_unknown_group_number(&self, start: usize, end: usize) -> Oxc {
-        let help = match self.num_capturing_parens {
-            0 => Cow::Borrowed("There are no capturing groups defined in this pattern"),
-            1 => Cow::Borrowed("This pattern only has 1 capturing group"),
-            count => Cow::Owned(format!("This pattern only has {count} capturing groups")),
-        };
-        Oxc {
-            help,
-            ..Oxc::new((oxc_text::INDEXED_REFERENCE, ""), start, end)
-        }
+        let group_count = self.num_capturing_parens;
+        Oxc::new(OxcReason::IndexedReference { group_count }, start, end)
     }
 
     fn consume_backreference(&mut self) -> Consumed {
@@ -1721,7 +1730,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             }
             if self.strict() {
                 let oxc = self.oxc_unknown_group_number(start - 1, self.index);
-                return self.raise_with("Invalid escape", Some(oxc));
+                return self.raise_with(Reason::InvalidEscape, Some(oxc));
             }
             self.rewind(start);
         }
@@ -1761,18 +1770,11 @@ impl<'s, 'h> Validator<'s, 'h> {
                 && self.eat(b'}')
             {
                 if negate && let UnicodeProperty::OfStrings { key } = property {
-                    let mut message = String::from("Property name `");
-                    wtf8::push_lossy(&mut message, key);
-                    message.push_str("` is not allowed here");
-                    let oxc = Oxc {
-                        message: Cow::Owned(message),
-                        ..Oxc::new(
-                            ("", oxc_text::NEGATED_PROPERTY_OF_STRINGS),
-                            start as usize - 1,
-                            self.index,
-                        )
-                    };
-                    return self.raise_with("Invalid property name", Some(oxc));
+                    return self.raise_as(
+                        Reason::InvalidPropertyName,
+                        OxcReason::NegatedPropertyOfStrings(key.into()),
+                        start as usize - 1,
+                    );
                 }
                 self.handler.on_unicode_property_character_set(
                     start - 1,
@@ -1783,8 +1785,8 @@ impl<'s, 'h> Validator<'s, 'h> {
                 return Ok(Some(SetResult::new(strings)));
             }
             return self.raise_as(
-                "Invalid property name",
-                oxc_text::PROPERTY_ESCAPE,
+                Reason::InvalidPropertyName,
+                OxcReason::UnterminatedPropertyEscape,
                 start as usize - 1,
             );
         }
@@ -1826,8 +1828,8 @@ impl<'s, 'h> Validator<'s, 'h> {
                 return Ok(true);
             }
             return self.raise_as(
-                "Invalid named reference",
-                oxc_text::EMPTY_GROUP_SPECIFIER,
+                Reason::InvalidNamedReference,
+                OxcReason::EmptyGroupSpecifier,
                 start as usize - 1,
             );
         }
@@ -1842,16 +1844,16 @@ impl<'s, 'h> Validator<'s, 'h> {
                 .on_character_class_enter(start, negate, self.unicode_sets_mode());
             let result = self.consume_class_contents()?;
             if !self.eat(b']') {
-                let message = match self.cp {
-                    EOF => "Unterminated character class",
-                    _ => "Invalid character in character class",
+                let reason = match self.cp {
+                    EOF => Reason::UnterminatedClass,
+                    _ => Reason::InvalidCharacterInClass,
                 };
-                return self.raise_unclosed_class(message, result);
+                return self.raise_unclosed_class(reason, result);
             }
             if negate && result.may_contain_strings {
                 return self.raise_as(
-                    "Negated character class may contain strings",
-                    oxc_text::NEGATED_CLASS_WITH_STRINGS,
+                    Reason::NegatedClassWithStrings,
+                    OxcReason::NegatedClassWithStrings,
                     start as usize,
                 );
             }
@@ -1862,10 +1864,15 @@ impl<'s, 'h> Validator<'s, 'h> {
         Ok(None)
     }
 
-    fn raise_unclosed_class<T>(&mut self, message: &str, contents: SetResult) -> Consumed<T> {
+    fn raise_unclosed_class<T>(&mut self, reason: Reason, contents: SetResult) -> Consumed<T> {
         match contents.after_operation {
-            Some(oxc_text) => self.raise_as(message, oxc_text, self.index),
-            None => self.raise(message),
+            Some(SetOperation::Intersection) => {
+                self.raise_as(reason, OxcReason::InIntersection, self.index)
+            }
+            Some(SetOperation::Subtraction) => {
+                self.raise_as(reason, OxcReason::InSubtraction, self.index)
+            }
+            None => self.raise(reason),
         }
     }
 
@@ -1899,19 +1906,19 @@ impl<'s, 'h> Validator<'s, 'h> {
             if min == -1 || max == -1 {
                 if strict {
                     return self.raise_as(
-                        "Invalid character class",
-                        oxc_text::RANGE_OF_SETS,
+                        Reason::InvalidClass,
+                        OxcReason::RangeOfSets,
                         range_start as usize,
                     );
                 }
                 continue;
             }
             if min > max {
-                let oxc_text = match max == i32::from(b'-') {
-                    true => oxc_text::RANGE_TO_DASH,
-                    false => oxc_text::ATOM_RANGE_OUT_OF_ORDER,
+                let oxc_reason = match max == i32::from(b'-') {
+                    true => OxcReason::RangeToDash,
+                    false => OxcReason::AtomRangeOutOfOrder,
                 };
-                return self.raise_as("Range out of order in character class", oxc_text, dash);
+                return self.raise_as(Reason::RangeOutOfOrder, oxc_reason, dash);
             }
             self.handler
                 .on_character_class_range(range_start, self.pos(), min as u32, max as u32);
@@ -1944,8 +1951,8 @@ impl<'s, 'h> Validator<'s, 'h> {
             if self.strict() {
                 // For oxc, a backslash before a `c` is a literal backslash even with the flags.
                 let oxc =
-                    (!self.is(b'c')).then(|| Oxc::new(oxc_text::CLASS_ATOM, start, start + 1));
-                return self.raise_with("Invalid escape", oxc);
+                    (!self.is(b'c')).then(|| Oxc::new(OxcReason::ClassAtom, start, start + 1));
+                return self.raise_with(Reason::InvalidEscape, oxc);
             }
             self.rewind(start);
         }
@@ -1997,22 +2004,22 @@ impl<'s, 'h> Validator<'s, 'h> {
         } else {
             let cp = self.cp;
             let empty = Some(Oxc::new(
-                oxc_text::EMPTY_CLASS_SET_EXPRESSION,
+                OxcReason::EmptyClassSetExpression,
                 self.index,
                 self.index,
             ));
             if self.is(b'\\') {
                 self.advance();
-                return self.raise_with("Invalid escape", empty);
+                return self.raise_with(Reason::InvalidEscape, empty);
             }
             if cp == self.next_code_point() && is_class_set_reserved_double_punctuator_character(cp)
             {
-                return self.raise_with("Invalid set operation in character class", empty);
+                return self.raise_with(Reason::InvalidSetOperation, empty);
             }
             if cp == EOF {
-                return self.raise("Invalid character in character class");
+                return self.raise(Reason::InvalidCharacterInClass);
             }
-            return self.raise_with("Invalid character in character class", empty);
+            return self.raise_with(Reason::InvalidCharacterInClass, empty);
         }
 
         if self.eat2(b'&', b'&') {
@@ -2028,14 +2035,14 @@ impl<'s, 'h> Validator<'s, 'h> {
                 }
                 return Ok(SetResult {
                     may_contain_strings,
-                    after_operation: Some(oxc_text::IN_INTERSECTION),
+                    after_operation: Some(SetOperation::Intersection),
                 });
             }
             let oxc = match self.is(b'&') {
-                true => Oxc::new(oxc_text::THIRD_AMPERSAND, self.index, self.index + 1),
-                false => Oxc::new(oxc_text::IN_INTERSECTION, self.index, self.index),
+                true => Oxc::new(OxcReason::ThirdAmpersand, self.index, self.index + 1),
+                false => Oxc::new(OxcReason::InIntersection, self.index, self.index),
             };
-            return self.raise_with("Invalid character in character class", Some(oxc));
+            return self.raise_with(Reason::InvalidCharacterInClass, Some(oxc));
         }
         if self.eat2(b'-', b'-') {
             while self.consume_class_set_operand()?.is_some() {
@@ -2045,12 +2052,12 @@ impl<'s, 'h> Validator<'s, 'h> {
                 }
                 return Ok(SetResult {
                     may_contain_strings,
-                    after_operation: Some(oxc_text::IN_SUBTRACTION),
+                    after_operation: Some(SetOperation::Subtraction),
                 });
             }
             return self.raise_as(
-                "Invalid character in character class",
-                oxc_text::IN_SUBTRACTION,
+                Reason::InvalidCharacterInClass,
+                OxcReason::InSubtraction,
                 self.index,
             );
         }
@@ -2083,12 +2090,12 @@ impl<'s, 'h> Validator<'s, 'h> {
             if self.consume_class_set_character()? {
                 let max = self.last_int_value;
                 if min == -1 || max == -1 {
-                    return self.raise("Invalid character class");
+                    return self.raise(Reason::InvalidClass);
                 }
                 if min > max {
                     return self.raise_as(
-                        "Range out of order in character class",
-                        oxc_text::SET_RANGE_OUT_OF_ORDER,
+                        Reason::RangeOutOfOrder,
+                        OxcReason::SetRangeOutOfOrder,
                         start as usize,
                     );
                 }
@@ -2123,12 +2130,12 @@ impl<'s, 'h> Validator<'s, 'h> {
                 .on_character_class_enter(start as u32, negate, true);
             let result = self.consume_class_contents()?;
             if !self.eat(b']') {
-                return self.raise_unclosed_class("Unterminated character class", result);
+                return self.raise_unclosed_class(Reason::UnterminatedClass, result);
             }
             if negate && result.may_contain_strings {
                 return self.raise_as(
-                    "Negated character class may contain strings",
-                    oxc_text::NEGATED_NESTED_CLASS_WITH_STRINGS,
+                    Reason::NegatedClassWithStrings,
+                    OxcReason::NegatedNestedClassWithStrings,
                     start,
                 );
             }
@@ -2168,8 +2175,8 @@ impl<'s, 'h> Validator<'s, 'h> {
                 return Ok(Some(SetResult::new(may_contain_strings)));
             }
             return self.raise_as(
-                "Unterminated class string disjunction",
-                oxc_text::STRING_DISJUNCTION,
+                Reason::UnterminatedStringDisjunction,
+                OxcReason::UnterminatedStringDisjunction,
                 start as usize,
             );
         }
@@ -2229,7 +2236,7 @@ impl<'s, 'h> Validator<'s, 'h> {
                 return Ok(true);
             }
             let oxc = self.oxc_rejects_group_name(start);
-            return self.raise_with("Invalid capture group name", Some(oxc));
+            return self.raise_with(Reason::InvalidGroupName, Some(oxc));
         }
         Ok(false)
     }
@@ -2245,15 +2252,15 @@ impl<'s, 'h> Validator<'s, 'h> {
             let is_escape = matches!(self.eat_regexp_unicode_escape_sequence(true), Ok(true));
             let end = if is_escape { self.index } else { here + 1 };
             self.rewind(here);
-            return Oxc::new(oxc_text::UNICODE_ESCAPE, here, end);
+            return Oxc::new(OxcReason::UnicodeEscape, here, end);
         }
         if !self.unicode_mode()
             && is_lead_surrogate(self.cp)
             && is_trail_surrogate(self.next_code_point())
         {
-            return Oxc::new(oxc_text::SURROGATE_PAIR, here, here + 4);
+            return Oxc::new(OxcReason::SurrogatePair, here, here + 4);
         }
-        Oxc::new(oxc_text::GROUP_NAME, start, here)
+        Oxc::new(OxcReason::UnterminatedGroupName, start, here)
     }
 
     fn eat_regexp_identifier_name(&mut self) -> Consumed {
@@ -2357,8 +2364,8 @@ impl<'s, 'h> Validator<'s, 'h> {
             if self.strict() || u_flag {
                 // Without a flag this is inside a group name, and oxc hasn't consumed the `u` yet.
                 let read = usize::from(self.unicode_mode());
-                let oxc = Oxc::new(oxc_text::UNICODE_ESCAPE, start - 1 + read, start + read);
-                return self.raise_with("Invalid unicode escape", Some(oxc));
+                let oxc = Oxc::new(OxcReason::UnicodeEscape, start - 1 + read, start + read);
+                return self.raise_with(Reason::InvalidUnicodeEscape, Some(oxc));
             }
             self.rewind(start);
         }
@@ -2460,8 +2467,8 @@ impl<'s, 'h> Validator<'s, 'h> {
                     }));
                 }
                 return self.raise_as(
-                    "Invalid property name",
-                    oxc_text::PROPERTY_NAME,
+                    Reason::InvalidPropertyName,
+                    OxcReason::PropertyName,
                     value_start,
                 );
             }
@@ -2490,19 +2497,17 @@ impl<'s, 'h> Validator<'s, 'h> {
                 return Ok(Some(UnicodeProperty::OfStrings { key: name_or_value }));
             }
             let oxc = if self.cp == EOF {
-                Oxc::new(oxc_text::PROPERTY_ESCAPE, start - 3, self.index)
+                Oxc::new(OxcReason::UnterminatedPropertyEscape, start - 3, self.index)
             } else if unicode::is_valid_lone_unicode_property_of_string(version, name_or_value) {
-                let mut message = String::from("Invalid unicode property `");
-                wtf8::push_lossy(&mut message, name_or_value);
-                message.push('`');
-                Oxc {
-                    message: Cow::Owned(message),
-                    ..Oxc::new(("", oxc_text::PROPERTY_OF_STRINGS), start, self.index)
-                }
+                Oxc::new(
+                    OxcReason::PropertyOfStrings(name_or_value.into()),
+                    start,
+                    self.index,
+                )
             } else {
-                Oxc::new(oxc_text::PROPERTY_NAME_OR_VALUE, start, self.index)
+                Oxc::new(OxcReason::PropertyNameOrValue, start, self.index)
             };
-            return self.raise_with("Invalid property name", Some(oxc));
+            return self.raise_with(Reason::InvalidPropertyName, Some(oxc));
         }
         Ok(None)
     }
@@ -2524,7 +2529,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             }
             if self.strict() {
                 let oxc = self.oxc_has_no_escape(start - 1);
-                return self.raise_with("Invalid escape", oxc);
+                return self.raise_with(Reason::InvalidEscape, oxc);
             }
             self.rewind(start);
         }
@@ -2629,17 +2634,15 @@ impl<'s, 'h> Validator<'s, 'h> {
                 Ok(b'v') if version >= 2024 => Some(&mut flags.unicode_sets),
                 _ => None,
             };
-            let mut message = match flag {
+            let reason = match flag {
                 Some(flag) if !*flag => {
                     *flag = true;
                     continue;
                 }
-                Some(_) => String::from("Duplicated flag '"),
-                None => String::from("Invalid flag '"),
+                Some(_) => Reason::DuplicatedFlag,
+                None => Reason::InvalidFlag,
             };
-            push_char(&mut message, unit as i32);
-            message.push('\'');
-            return self.raise_at(&message, start, None);
+            return self.raise_at(reason(lossy_char(unit as i32)), start, None);
         }
         Ok(flags)
     }

@@ -1002,12 +1002,12 @@ impl<'a> Checks<'a, '_> {
                 &mut regex::Ignore,
             ) {
                 // regexpp words these differently from acorn.
-                let message = match error.reason() {
-                    reason if reason.starts_with("Duplicated flag") => {
+                let message = match error.reason {
+                    regex::Reason::DuplicatedFlag(_) => {
                         Acorn::DuplicateRegexModifiers(pattern.into())
                     }
-                    "Invalid empty flags" => Acorn::InvalidRegexModifiers(pattern.into()),
-                    _ => Acorn::InvalidRegex(pattern.into(), error),
+                    regex::Reason::EmptyFlags => Acorn::InvalidRegexModifiers(pattern.into()),
+                    reason => Acorn::InvalidRegex(pattern.into(), reason),
                 };
                 self.fail(at, message);
             }

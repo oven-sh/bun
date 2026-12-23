@@ -286,7 +286,7 @@ pub(crate) fn pattern_option(rule: &Meta, pattern: &str, flags: &str) -> Pattern
         format!(
             "SyntaxError: Error while loading rule 'markdown/{}': Invalid regular expression: /{pattern}/{flags}: {}",
             rule.name,
-            error.reason()
+            error.reason
         )
         .into_bytes()
     })

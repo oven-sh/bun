@@ -153,8 +153,8 @@ impl JoinedComment {
 }
 
 pub struct SyntaxError {
-    /// Doesn't include the `Parsing error: ` prefix.
-    pub message: Vec<u8>,
+    /// The language's own error. Displays without the `Parsing error: ` prefix.
+    pub reason: Box<dyn std::error::Error>,
     /// 1-based, counted the way the package's parser counts lines: see [`LineBreaks::position`].
     pub line: u32,
     /// 1-based.

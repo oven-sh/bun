@@ -387,7 +387,7 @@ fn message_of<'a>(file: &'a File<'a>, error: &SyntaxError) -> LintMessage {
             it.help(),
             it.note(),
         ),
-        Problem::OxcRegex(it) => (0, String::new(), "", it.help.to_string(), ""),
+        Problem::OxcRegex(it) => (0, String::new(), "", it.reason.help().into_owned(), ""),
         Problem::SharedWithOxc(code) => (*code, String::new(), "", String::new(), ""),
         _ => Default::default(),
     };

@@ -693,7 +693,7 @@ impl<'a> Checks<'a, '_> {
                 regex::Options::ecma_version(year),
                 &mut regex::Ignore,
             ) {
-                self.fail(at, Acorn::InvalidRegex(pattern.into(), error));
+                self.fail(at, Acorn::InvalidRegex(pattern.into(), error.reason));
             }
         }
     }

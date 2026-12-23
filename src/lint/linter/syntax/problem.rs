@@ -40,7 +40,7 @@ impl Problem {
             Problem::Acorn(it) => it.message(),
             Problem::Estree(it) => it.message(),
             Problem::Oxc(it) => it.message(),
-            Problem::OxcRegex(it) => format!("Invalid regular expression: {}", it.message).into(),
+            Problem::OxcRegex(it) => format!("Invalid regular expression: {}", it.reason).into(),
             Problem::ParserOptions(it) => it.message(),
             Problem::TypeScript { code, args } => typescript(*code, args),
             Problem::SharedWithOxc(code) => typescript((*code).into(), &[]),
@@ -78,9 +78,9 @@ impl From<&Diagnostic> for Problem {
     }
 }
 
-impl Arg for regex::SyntaxError {
+impl Arg for regex::Reason {
     fn text(&self) -> Cow<'_, [u8]> {
-        self.reason().as_bytes().into()
+        self.to_string().into_bytes().into()
     }
 }
 
@@ -127,7 +127,7 @@ bun_sema::error_table! {
         ImportMetaProperty = "The only valid meta property for import is 'import.meta'",
         InvalidEscape = "Invalid escape sequence",
         InvalidNumber = "Invalid number",
-        InvalidRegex(pattern: Name, reason: regex::SyntaxError) = "Invalid regular expression: /{0}/: {1}",
+        InvalidRegex(pattern: Name, reason: regex::Reason) = "Invalid regular expression: /{0}/: {1}",
         InvalidRegexFlag = "Invalid regular expression flag",
         InvalidRegexModifiers(pattern: Name) = "Invalid regular expression: /{0}/: Invalid regular expression modifiers",
         InvalidUnicodeEscape = "Invalid Unicode escape",

@@ -55,41 +55,32 @@ use std::cmp::Ordering;
 
 /// Why a selector can't be used.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Error {
-    message: Box<[u8]>,
+pub enum Error {
+    /// `esquery`'s `RangeError`. There too, the depth at which it's thrown depends on the machine.
+    TooDeep,
+    /// `esquery.parse` returns `undefined`, which ESLint doesn't expect.
+    Empty,
+    UnknownClass(Box<[u8]>),
+    Regex(crate::regex::SyntaxError),
+    Syntax(parse::SyntaxError),
 }
 
 impl Error {
-    fn new(message: Vec<u8>) -> Error {
-        Error {
-            message: message.into(),
-        }
-    }
-
-    /// `esquery`'s `RangeError`. There too, the depth at which it's thrown depends on the machine.
-    fn too_deep() -> Error {
-        Error::new(b"Maximum call stack size exceeded".to_vec())
-    }
-
-    /// `esquery.parse` returns `undefined`, which ESLint doesn't expect.
-    fn empty() -> Error {
-        Error::new(b"Cannot read properties of undefined (reading 'type')".to_vec())
-    }
-
-    fn unknown_class(name: &[u8]) -> Error {
-        Error::new([b"Unknown class name: ", name].concat())
-    }
-
     /// The message of the error that ESLint throws.
-    #[inline]
-    pub fn message(&self) -> &[u8] {
-        &self.message
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            Error::TooDeep => b"Maximum call stack size exceeded".to_vec(),
+            Error::Empty => b"Cannot read properties of undefined (reading 'type')".to_vec(),
+            Error::UnknownClass(name) => [b"Unknown class name: ", &name[..]].concat(),
+            Error::Regex(error) => error.to_string().into_bytes(),
+            Error::Syntax(error) => error.message(),
+        }
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(bstr::BStr::new(&self.message), f)
+        std::fmt::Display::fmt(bstr::BStr::new(&self.message()), f)
     }
 }
 
@@ -195,12 +186,12 @@ impl Selector {
             _ => None,
         });
         if let Some(name) = unknown_class {
-            return Err(Error::unknown_class(name.of(&program.bytes)));
+            return Err(Error::UnknownClass(name.of(&program.bytes).into()));
         }
         let mut analysis = compile::Analysis::default();
         let looked_up = analysis.analyze(&program, root);
         if analysis.is_too_deep {
-            return Err(Error::too_deep());
+            return Err(Error::TooDeep);
         }
         let types = match (looked_up, compile::possible_types(&program, root)) {
             (Some(looked_up), Some(possible)) => Some(looked_up.intersection(possible)),
@@ -268,7 +259,7 @@ impl Selector {
 
     /// True if ESLint calls the listener with `node`. `Err` if there isn't enough stack left to evaluate the selector.
     #[inline]
-    pub fn test(&self, node: EsNode<'_>) -> Result<bool, Error> {
+    pub fn test(&self, node: EsNode<'_>) -> Result<bool, Box<Error>> {
         if !self.types.is_none_or(|it| it.contains(node.node_type)) {
             return Ok(false);
         }
@@ -284,7 +275,7 @@ impl Selector {
         self.test(node).unwrap_or(false)
     }
 
-    fn matches_slowly(&self, node: EsNode<'_>) -> Result<bool, Error> {
+    fn matches_slowly(&self, node: EsNode<'_>) -> Result<bool, Box<Error>> {
         let is_too_deep = Cell::new(false);
         let matcher = Matcher {
             program: &self.program,
@@ -295,7 +286,7 @@ impl Selector {
         };
         let matches = matcher.matches(self.root, node.node, node.node_type);
         match is_too_deep.get() {
-            true => Err(Error::too_deep()),
+            true => Err(Box::new(Error::TooDeep)),
             false => Ok(matches),
         }
     }

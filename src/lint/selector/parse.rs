@@ -471,7 +471,7 @@ impl<'s> Parser<'s> {
 
     fn atom(&mut self) -> Option<Id> {
         if !self.stack.is_safe_to_recurse() {
-            self.error.get_or_insert_with(Error::too_deep);
+            self.error.get_or_insert(Error::TooDeep);
         }
         if self.error.is_some() {
             return None;
@@ -744,8 +744,7 @@ impl<'s> Parser<'s> {
         match Regex::from_bytes(pattern, self.since(flags_start)) {
             Ok(regex) => Some(Box::new(regex)),
             Err(error) => {
-                self.error
-                    .get_or_insert_with(|| Error::new(error.message.into_bytes()));
+                self.error.get_or_insert(Error::Regex(error));
                 None
             }
         }
@@ -865,16 +864,24 @@ impl<'s> Parser<'s> {
             }
         })
     }
+}
 
-    // ───────────────────────────── errors ─────────────────────────────
+/// The error that `peg$buildStructuredError` builds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SyntaxError {
+    text: Box<[u8]>,
+    at: usize,
+    /// A bit for each [`Expected`].
+    expected: u64,
+}
 
-    /// ESLint's message for the error that `peg$buildStructuredError` builds.
-    fn syntax_error(&self) -> Error {
+impl SyntaxError {
+    pub(super) fn message(&self) -> Vec<u8> {
         let mut message = Vec::new();
         message.extend_from_slice(b"Syntax error in selector \"");
-        message.extend_from_slice(self.text);
+        message.extend_from_slice(&self.text);
         message.extend_from_slice(b"\" at position ");
-        let before = self.text.get(..self.max_fail_at).unwrap_or(self.text);
+        let before = self.text.get(..self.at).unwrap_or(&self.text);
         message.extend_from_slice(strings::wtf8_len_utf16(before).to_string().as_bytes());
         message.extend_from_slice(b": Expected ");
         let count = self.expected.count_ones();
@@ -893,7 +900,7 @@ impl<'s> Parser<'s> {
             message.extend_from_slice(description.as_bytes());
         }
         message.extend_from_slice(b" but ");
-        match strings::wtf8_first_codepoint(self.text.get(self.max_fail_at..).unwrap_or_default()) {
+        match strings::wtf8_first_codepoint(self.text.get(self.at..).unwrap_or_default()) {
             Some(found) => {
                 message.push(b'"');
                 push_escaped(&mut message, found);
@@ -902,7 +909,7 @@ impl<'s> Parser<'s> {
             None => message.extend_from_slice(b"end of input"),
         }
         message.extend_from_slice(b" found.");
-        Error::new(message)
+        message
     }
 }
 
@@ -953,10 +960,14 @@ pub(super) fn parse(source: &[u8]) -> Result<(Program, Id), Error> {
     }
     if parser.at < source.len() {
         parser.fail(Expected::End);
-        return Err(parser.syntax_error());
+        return Err(Error::Syntax(SyntaxError {
+            text: source.into(),
+            at: parser.max_fail_at,
+            expected: parser.expected,
+        }));
     }
     match root {
         Some(root) => Ok((parser.program, root)),
-        None => Err(Error::empty()),
+        None => Err(Error::Empty),
     }
 }

@@ -35,12 +35,10 @@
 #include <JavaScriptCore/ScriptCallStackFactory.h>
 #include "headers.h"
 
-#include "CachedScript.h"
-
 namespace WebCore {
 using namespace JSC;
 
-void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript, bool fromModule, ExceptionDetails* exceptionDetails)
+void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
@@ -58,21 +56,9 @@ void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* except
     (void)scope.tryClearException();
     vm.clearLastException();
 
-    int lineNumber = 0;
-    int columnNumber = 0;
-    String exceptionSourceURL;
-
     // The listener's realm can be a node:vm context, which isn't a Zig::GlobalObject.
     Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(lexicalGlobalObject, exception);
     RETURN_IF_EXCEPTION(scope, );
-
-    if (exceptionDetails) {
-        auto errorMessage = retrieveErrorMessage(*lexicalGlobalObject, vm, exception->value(), scope);
-        exceptionDetails->message = errorMessage;
-        exceptionDetails->lineNumber = lineNumber;
-        exceptionDetails->columnNumber = columnNumber;
-        exceptionDetails->sourceURL = exceptionSourceURL;
-    }
 }
 
 // False if it took a termination: `exception`, or one that ended a handler.

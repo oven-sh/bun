@@ -139,7 +139,3 @@ public:
     IsoSubspace* m_subspaceForJSConnectionsList { nullptr };
 };
 } // namespace WebCore
-
-namespace WebCore {
-using DOMIsoSubspaces = WebCore::DOMIsoSubspaces;
-}

@@ -366,7 +366,12 @@ fn import_to_link(
         }
         let key_loader =
             (record.loader).filter(|_| record.flags.contains(ImportRecordFlags::KEYED_BY_LOADER));
-        match c.parse_graph().build_graphs[ast.target].get_keyed(&record.path, key_loader) {
+        // The record has the file of the graph that it resolved in.
+        let target = match record.tag {
+            ImportRecordTag::BakeResolveToSsrGraph => bun_ast::Target::ServerComponentsSsr,
+            _ => ast.target,
+        };
+        match c.parse_graph().build_graphs[target].get_keyed(&record.path, key_loader) {
             Some(index) => loaders[index as usize].is_typescript(),
             None => (record.flags).contains(ImportRecordFlags::IMPORTS_CACHED_TYPESCRIPT),
         }

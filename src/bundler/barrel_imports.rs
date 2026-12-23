@@ -141,16 +141,11 @@ fn apply_barrel_optimization_impl<'a>(
         }
     }
 
-    // If this barrel is a star target of another barrel, can't safely defer
-    if this.graph.input_files.items_flags()[source_index as usize]
-        .contains(InputFileFlags::IS_EXPORT_STAR_TARGET)
-    {
-        return Ok(());
-    }
-
     // `bun build` links a named re-export of this file only when a file asks for the name. The dev server
     // keeps more of them live (a merged statement, a name of an earlier build, every name for `import()`),
-    // so its loader checks none of them. A file that was saved is an entry point of the dev server's next build.
+    // so its loader checks none of them. This does not depend on what the build knows of other files: a file that
+    // was saved is an entry point of the dev server's next build, and whether a file is the target of an
+    // `export *` depends on which file was parsed first.
     if this.dev_server_handle().is_some() {
         for i in 0..ast.named_exports.count() {
             let entry = ast.named_exports.values()[i];
@@ -163,6 +158,13 @@ fn apply_barrel_optimization_impl<'a>(
                     .insert(import_record::Flags::IS_BARREL_REEXPORT);
             }
         }
+    }
+
+    // If this barrel is a star target of another barrel, can't safely defer
+    if this.graph.input_files.items_flags()[source_index as usize]
+        .contains(InputFileFlags::IS_EXPORT_STAR_TARGET)
+    {
+        return Ok(());
     }
 
     // An entry point's exports are the public interface of the build. No file

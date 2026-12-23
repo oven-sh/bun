@@ -710,7 +710,8 @@ impl DevServer {
         };
         let scb = ctx.server_to_client_bitset.is_set(index.get() as usize);
         let f = &mut graph.bundled_files.values_mut()[file_index.get() as usize];
-        f.is_typescript = ctx.loaders[index.get() as usize].is_typescript();
+        // The server graphs share the record, also with the JavaScript that stands for a client component.
+        f.is_typescript |= ctx.loaders[index.get() as usize].is_typescript();
         let result = &mut self.graphs.incremental_result;
         if !found_existing {
             *f = File {

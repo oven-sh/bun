@@ -3027,7 +3027,6 @@ devTest("cannot require a module with top level await", {
     `,
     "dir/index.ts": `
       import './async';
-      export const hello = 1;
     `,
     "dir/async.ts": `
       console.log("FAIL");
@@ -3339,6 +3338,8 @@ const linkCases: Record<
     files: Record<string, string>;
     /** [the module without the export, the name, the importer] */
     missing?: [string, string, string];
+    /** What both report, where it is not "No matching export in ... for import ...". */
+    message?: string;
     logs?: string;
     /** The error of `bun build` for a page that the dev server runs. The loader has too little to tell. */
     onlyBuildFails?: string;
@@ -3450,6 +3451,13 @@ const linkCases: Record<
       "app.js": `import { a, n16, missing } from "./barrel.js"; console.log(a + n16 + missing);`,
     },
     missing: ["barrel.js", "missing", "app.js"],
+  },
+  // `bun build` has other words for a polyfill of a Node.js module, and the dev server has them too.
+  "polyfill": {
+    entry: "app.js",
+    files: { "app.js": `import { join, missing } from "node:path"; console.log(typeof join + missing);` },
+    missing: ["node:path", "missing", "app.js"],
+    message: `Browser polyfill for module "node:path" doesn't have a matching export named "missing"`,
   },
   // An `export { }` statement before the import of its names.
   "js-export-first": {
@@ -3577,6 +3585,21 @@ const linkCases: Record<
     },
     logs: "Apple",
   },
+  // A barrel file that another one reaches through `export *`.
+  "barrel-star-target": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./a.js"; export { B } from "./mid.js";`,
+      "node_modules/pkg/mid.js": `export * from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export { B } from "./bb.js"; export { missing } from "./c.js";`,
+      "node_modules/pkg/bb.js": `export const B = "Banana";`,
+      "node_modules/pkg/c.js": `export const C = "Cherry";`,
+      "app.js": `const { A } = await import("pkg"); console.log(A);`,
+    },
+    logs: "Apple",
+  },
   "barrel-merged": {
     entry: "app.js",
     files: {
@@ -3658,6 +3681,18 @@ const linkCases: Record<
     },
     logs: "1undefined",
   },
+  // `bun build` makes a file of these packages CommonJS when a file imports its default, and reports no name of it.
+  "lifted-commonjs": {
+    entry: "app.js",
+    files: {
+      "node_modules/scheduler/package.json": `{ "name": "scheduler", "version": "1.0.0" }`,
+      "node_modules/scheduler/empty.js": `function unused() {}`,
+      "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0", "main": "index.js" }`,
+      "node_modules/react/index.js": `"use strict";`,
+      "app.js": `import empty, { missing } from "scheduler/empty.js"; import React from "react"; console.log(typeof empty + typeof missing + typeof React);`,
+    },
+    logs: "undefinedundefinedundefined",
+  },
   // The names of a CommonJS module are not known before it runs.
   "commonjs": {
     entry: "app.js",
@@ -3729,6 +3764,19 @@ const linkCases: Record<
     logs: "x=1",
     onlyBuildFails: `No matching export in "ui.js" for import "card"`,
   },
+  "barrel-star-target-missing": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export * from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export { A } from "./a.js"; export { missing } from "./c.js";`,
+      "node_modules/pkg/c.js": `export const C = "Cherry";`,
+      "app.js": `import { A } from "pkg"; console.log(A);`,
+    },
+    logs: "Apple",
+    onlyBuildFails: `No matching export in "c.js" for import "missing"`,
+  },
   // The module of a file without statements, or of JSON, has no list of names.
   "empty": {
     entry: "app.js",
@@ -3795,7 +3843,7 @@ for (const [title, kind] of [
       ]),
     ),
     async test(dev) {
-      for (const [name, { entry, missing, logs, onlyBuildFails }] of cases) {
+      for (const [name, { entry, missing, message, logs, onlyBuildFails }] of cases) {
         const build = await Bun.build({ entrypoints: [dev.join(`${name}/${entry}`)], target: "browser", throw: false });
         // The message has the path of the file from the working directory.
         const errors = build.logs.filter(log => log.level === "error");
@@ -3809,13 +3857,15 @@ for (const [title, kind] of [
         const [dep, exportName, importer] = missing;
         expect({ name, buildErrors }).toEqual({
           name,
-          buildErrors: [`No matching export in "${dep}" for import "${exportName}"`],
+          buildErrors: [message ?? `No matching export in "${dep}" for import "${exportName}"`],
         });
-        const message = `No matching export in "${name}/${dep}" for import "${exportName}" (imported by "${name}/${importer}")`;
-        // No module of the page runs: the client fails the test for a message that nothing reads.
-        await using c = await dev.client("/" + name, { errors: [`SyntaxError: ${message}`] });
+        const inDev =
+          (message ?? `No matching export in "${name}/${dep}" for import "${exportName}"`) +
+          ` (imported by "${name}/${importer}")`;
+        // The body of the importer does not run: the client fails the test for a message that nothing reads.
+        await using c = await dev.client("/" + name, { errors: [`SyntaxError: ${inDev}`] });
         // The page reports the error to the terminal of the server.
-        await dev.output.waitForLine(new RegExp(RegExp.escape(message)));
+        await dev.output.waitForLine(new RegExp(RegExp.escape(inDev)));
       }
     },
   });

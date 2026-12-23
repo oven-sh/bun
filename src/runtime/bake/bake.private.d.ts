@@ -51,7 +51,11 @@ declare type UnloadedModule = UnloadedESM | UnloadedCommonJS;
 declare type UnloadedESM = [
   deps: EncodedDependencyArray,
   exportKeys: string[],
-  /** "" for a source that the bundle leaves out: a stylesheet, a module that the target disables. */
+  /**
+   * "" says that the module can have exports that are in no list of the bundle: it has an `export *` of a module
+   * that the bundle leaves out (a stylesheet, a module that the target disables), or it is a file of a package
+   * whose CommonJS the bundler reads as an ES module.
+   */
   starImports: Id[],
   /** Declares the module, and returns its body if it has one. The body returns a promise if `isAsync`. */
   load: (mod: import("./hmr-module").HMRModule) => (() => Promise<void> | void) | void,

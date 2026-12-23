@@ -364,17 +364,15 @@ fn import_to_link(
         if record.source_index.is_valid() {
             return loaders[record.source_index.get() as usize].is_typescript();
         }
-        let key_loader =
-            (record.loader).filter(|_| record.flags.contains(ImportRecordFlags::KEYED_BY_LOADER));
         // The record has the file of the graph that it resolved in.
         let target = match record.tag {
             ImportRecordTag::BakeResolveToSsrGraph => bun_ast::Target::ServerComponentsSsr,
             _ => ast.target,
         };
         let graphs = &c.parse_graph().build_graphs;
-        let index = (graphs[target].get_keyed(&record.path, key_loader))
+        let index = (graphs[target].get_path(&record.path))
             // The first import of a file puts it in the graph of its importer.
-            .or_else(|| graphs[ast.target].get_keyed(&record.path, key_loader));
+            .or_else(|| graphs[ast.target].get_path(&record.path));
         match index {
             Some(index) => loaders[index as usize].is_typescript(),
             // An error for a name that can be a type is worse than a name that the loader does not check.

@@ -97,6 +97,12 @@ const bindingFinders = new WeakMap<() => any, () => Binding | null>();
 let epoch = 0;
 /** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
 const unboundCommonJS = new Set<HMRModule>();
+/**
+ * CommonJS modules that `invalidateAbove` marked. The next run gets a new `module.exports`: code like
+ * `Object.defineProperty(exports, ...)` throws for an object that an earlier run filled. The dispose callbacks and
+ * the modules that still load read the object of the earlier run until then.
+ */
+const rerunCommonJS = new Set<HMRModule>();
 /** The records that `link` made, until the loader starts the module. A hot update does not run them. */
 const linkOnly = new Set<HMRModule>();
 /** The modules outside the bundle that an `export *` loaded, for example "node:path". */
@@ -528,6 +534,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
+      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) cjs.exports = {};
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -593,6 +600,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
+      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) cjs.exports = {};
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -1438,21 +1446,26 @@ function sameNames(a: string[], b: string[]) {
   return true;
 }
 
-interface RenamedModules {
+interface LinkChanges {
   /** Loaded modules whose export names change, and the modules that forward those names with `export *`. */
-  sources: Set<HMRModule>;
+  sources: Set<HMRModule> | undefined;
   /** Pairs of an importer that did not load and a source that lacked a name that the importer imports from it. */
   unlinked: HMRModule[];
+  /** Modules of the update that did not load for a name that one of their imports lacked. */
+  resaved: HMRModule[] | undefined;
 }
 
 /**
  * Called before `modules` replace what the registry has. A module's export names change if it is an ES module with
  * other names or other `export *` sources, or if it changes between ES module and CommonJS.
  */
-function findRenamedModules(modules: Record<Id, UnloadedModule>): RenamedModules | undefined {
+function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | undefined {
   let sources: Set<HMRModule> | undefined;
+  let resaved: HMRModule[] | undefined;
   let changed = false;
   for (const id in modules) {
+    const mod = registry.get(id);
+    if (mod && mod.state === State.Stale && mod.importers.size > 0 && findLinkError(id)) (resaved ??= []).push(mod);
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
@@ -1467,7 +1480,6 @@ function findRenamedModules(modules: Record<Id, UnloadedModule>): RenamedModules
       continue;
     }
     changed = true;
-    const mod = registry.get(id);
     if (mod && mod.importers.size > 0) (sources ??= new Set()).add(mod);
   }
   const unlinked: HMRModule[] = [];
@@ -1481,20 +1493,25 @@ function findRenamedModules(modules: Record<Id, UnloadedModule>): RenamedModules
     }
   }
   if (changed) staticExports.clear();
-  return sources && { sources, unlinked };
+  return sources || resaved ? { sources, unlinked, resaved } : undefined;
 }
 
 /**
- * A hot update only binds the importers of a module that it does not run to the new exports. Returns the importers
- * for which the new names change whether they link: one that ran and names an export that is gone, and one that
- * did not load for a name that the source has now.
+ * A hot update only binds the importers of a module that it does not run to the new exports, and runs only the
+ * modules that accept it. Returns the modules for which the update changes whether they link: an importer that ran
+ * and names an export that is gone, an importer that did not load for a name that the source has now, and a module
+ * of the update that did not link. The modules above them have the earlier result.
  */
-function findRelinkedImporters({ sources, unlinked }: RenamedModules): HMRModule[] {
-  const relinked: HMRModule[] = [];
-  for (const source of sources) {
-    for (const importer of source.importers) {
-      const { state } = importer;
-      if ((state === State.Loaded || state === State.Evaluating) && findLinkError(importer.id)) relinked.push(importer);
+function findRelinkedModules({ sources, unlinked, resaved }: LinkChanges): HMRModule[] {
+  const relinked: HMRModule[] = resaved ?? [];
+  if (sources) {
+    for (const source of sources) {
+      for (const importer of source.importers) {
+        const { state } = importer;
+        if ((state === State.Loaded || state === State.Evaluating) && findLinkError(importer.id)) {
+          relinked.push(importer);
+        }
+      }
     }
   }
   for (let i = 0; i < unlinked.length; i += 2) {
@@ -1505,20 +1522,21 @@ function findRelinkedImporters({ sources, unlinked }: RenamedModules): HMRModule
 
 /**
  * Server: only a request loads a module again. The next one runs the modules of `from` that ran, and the ones above
- * them. `toDispose` gets the ones that have dispose callbacks. The walk stops at a module of `reloads`, which the
- * update runs. `importers` also has the modules that imported a module once, so this can run more than is needed.
+ * them. `toDispose` gets the ones that have dispose callbacks. `importers` also has the modules that imported a
+ * module once, so this can run more than is needed.
  */
 function invalidateAbove(from: Iterable<HMRModule>, toDispose: Set<HMRModule>, reloads: Set<HMRModule>) {
   const above = new Set(from);
   for (const it of above) {
-    if (reloads.has(it)) continue;
-    // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
-    if (it.state === State.Loaded || it.state === State.Error) {
+    if (reloads.has(it)) {
+      // The update runs it. If it also ran before, it accepts the update for the modules above it.
+      if (it.state !== State.Stale) continue;
+    } else if (it.state === State.Loaded || it.state === State.Error) {
+      // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
       it.state = State.Stale;
       // As for a module that `reloadModules` runs again.
       it.selfAccept = it.depAccepts = null;
-      // Code like `Object.defineProperty(exports, ...)` throws for an object that an earlier run filled.
-      if (!it.esm) it.cjs.exports = {};
+      if (!it.esm) rerunCommonJS.add(it);
       if (it.onDispose) toDispose.add(it);
     }
     for (const importer of it.importers) above.add(importer);
@@ -1527,7 +1545,7 @@ function invalidateAbove(from: Iterable<HMRModule>, toDispose: Set<HMRModule>, r
 
 /** Called when modules are replaced. */
 export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
-  const renamed = findRenamedModules(modules);
+  const linkChanges = findLinkChanges(modules);
   Object.assign(unloadedModuleRegistry, modules);
 
   compileModuleSources(modules);
@@ -1540,9 +1558,9 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   const { toReload, toDispose, failures } = boundaries;
   let { toAccept } = boundaries;
 
-  const relinked = renamed ? findRelinkedImporters(renamed) : undefined;
+  const relinked = linkChanges ? findRelinkedModules(linkChanges) : undefined;
   if (relinked && relinked.length > 0) {
-    // This reports no error. The next load of the importer does, if a page or route still imports it.
+    // This reports no error. The next load of the module does, if a page or route still imports it.
     if (side === "client") return fullReload();
     invalidateAbove(relinked, toDispose, toReload);
     // Not the callbacks of a run that `invalidateAbove` disposed of.

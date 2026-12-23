@@ -264,6 +264,8 @@ struct Found {
     handed_on: Vec<Way>,
     /// A parameter for each call that gives it something, unless the callee makes an error of it.
     given: Vec<Slot>,
+    /// Parameters with the name of a failure.
+    for_failures: Vec<Slot>,
 }
 
 struct Scan<'a> {
@@ -272,6 +274,8 @@ struct Scan<'a> {
     func: &'a Func,
     body: &'a Body,
     origins: Origins<'a>,
+    /// What the arms of a `match` give a variable.
+    picked: Vec<(Local, &'a Operand)>,
     found: Found,
 }
 
@@ -290,7 +294,8 @@ impl Scan<'_> {
     }
 
     fn caught(&self, ty: Ty) -> Option<Slot> {
-        (self.types.has_text(ty)).then_some(Slot::Caught(self.func.def))
+        let has_cause = self.world.mentions(ty, &|it| self.types.is_error(it));
+        (self.types.has_text(ty) && !has_cause).then_some(Slot::Caught(self.func.def))
     }
 
     fn slot(&self, place: &Place) -> Option<Slot> {
@@ -351,6 +356,15 @@ impl Scan<'_> {
 
     /// Whether the operand is a constant that passes the test, or a temporary that points to one.
     fn is_literal(&self, operand: &Operand, test: fn(&[u8]) -> bool) -> bool {
+        self.is_literal_among(&self.picked, operand, test)
+    }
+
+    fn is_literal_among(
+        &self,
+        picked: &[(Local, &Operand)],
+        operand: &Operand,
+        test: fn(&[u8]) -> bool,
+    ) -> bool {
         let mut place = match operand {
             Operand::Const(it) => return self.says(&it.value, test),
             Operand::Copy(it) | Operand::Move(it) => it,
@@ -358,9 +372,13 @@ impl Scan<'_> {
         loop {
             match self.origins.of(place.local) {
                 Origin::Value(_, Rvalue::Use(it) | Rvalue::Cast(Cast::Unsize, it, _)) => {
-                    return self.is_literal(it, test);
+                    return self.is_literal_among(picked, it, test);
                 }
                 Origin::Value(_, Rvalue::Ref(Mutability::Not, it)) => place = it,
+                Origin::Many => {
+                    let mut values = picked.iter().filter(|it| it.0 == place.local);
+                    return values.any(|it| self.is_literal_among(&[], it.1, test));
+                }
                 _ => return false,
             }
         }
@@ -516,7 +534,7 @@ impl Scan<'_> {
             && words(name).iter().any(|it| lists(COMPARISONS, it))
         {
             for (text, words) in [(a, b), (b, a)] {
-                if self.is_literal(words, is_word) && !self.is_literal(text, |_| true) {
+                if self.is_literal(words, is_word) && !self.is_literal_among(&[], text, |_| true) {
                     let text = text.place().and_then(|it| self.slot(it));
                     self.found.tested.extend(text.map(|it| (it, at)));
                 }
@@ -576,7 +594,8 @@ impl Scan<'_> {
             if types.holds(self.ty(arg)) {
                 let seen = function.filter(|_| callee.resolved().is_some());
                 let way = |to| seen.map_or(Way::Along, |it| Way::Through(it, param, to));
-                let result = result.filter(|_| param == 1 || !is_of_first && is_known);
+                let is_first = param == 1 && callee.named().is_some();
+                let result = result.filter(|_| is_first || !is_of_first && is_known);
                 self.flow(arg, result, way(RETURN), at);
                 if types.lends(self.ty(arg)) {
                     self.edge(result, arg.place().and_then(|it| self.slot(it)), Way::Along);
@@ -614,8 +633,17 @@ fn scan(types: &Types<'_>, func: &Func, body: &Body) -> Found {
         func,
         body,
         origins: Origins::new(types.world, body),
+        picked: Vec::new(),
         found: Found::default(),
     };
+    for stmt in body.blocks.iter().flat_map(|it| &it.stmts) {
+        if let StmtKind::Assign(to, Rvalue::Use(it) | Rvalue::Cast(Cast::Unsize, it, _)) =
+            &stmt.kind
+            && matches!(scan.origins.of(to.local), Origin::Many)
+        {
+            scan.picked.push((to.local, it));
+        }
+    }
     for stmt in body.blocks.iter().flat_map(|it| &it.stmts) {
         if let StmtKind::Assign(to, value) = &stmt.kind {
             scan.assign(to, value, stmt.span);
@@ -641,6 +669,10 @@ fn scan(types: &Types<'_>, func: &Func, body: &Body) -> Found {
         }
     }
     for param in 1..=body.arg_count {
+        let name = body.locals[param as usize].name;
+        if name.is_some_and(|it| names_failure(types.world.str(it))) {
+            scan.found.for_failures.push(Slot::Local(func.def, param));
+        }
         let seen = reached(&next, vec![Slot::Local(func.def, param)]);
         let gets_to = (0..=body.arg_count).filter(|&it| seen.contains(&Slot::Local(func.def, it)));
         (scan.found.handed_on).extend(gets_to.map(|it| Way::Through(func.def, param, it)));
@@ -680,6 +712,7 @@ impl Messages {
         let (mut written, mut of_errors, mut tested) = (Vec::new(), Vec::new(), Vec::new());
         let mut calls = FastMap::default();
         let each = types.world.each_body(|func, body| scan(types, func, body));
+        let for_failures = FastSet::from_iter(each.iter().flat_map(|it| &it.for_failures).copied());
         let handed_on = FastSet::from_iter(each.iter().flat_map(|it| &it.handed_on).copied());
         let is_open = |way| !matches!(way, Way::Through(..)) || handed_on.contains(&way);
         for found in each {
@@ -691,7 +724,11 @@ impl Messages {
             written.extend(found.written.into_iter().filter(|it| is_open(it.1)));
             of_errors.extend(found.of_errors.into_iter().filter(|it| is_open(it.1)));
             tested.extend(found.tested);
-            for param in found.given {
+            for param in found
+                .given
+                .into_iter()
+                .filter(|it| !for_failures.contains(it))
+            {
                 *calls.entry(param).or_default() += 1;
             }
         }

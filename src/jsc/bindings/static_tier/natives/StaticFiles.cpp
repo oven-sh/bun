@@ -116,6 +116,9 @@ static void copyPastCache(uint8_t* to, const uint8_t* from, size_t count)
 // The results and 0. Or the name of a call, two paths and an errno.
 static Value fileJob(std::string name, Argument file, Argument other, double a, double b, double c, double d)
 {
+    // A long text is only given to be written.
+    if (other.text.length() >= 32 << 10 && other.text.is8Bit() && charactersAreAllASCII(other.text.span8()))
+        other = { 0, {}, spanConstCast<uint8_t>(byteCast<uint8_t>(other.text.span8())) };
     std::string path = file.utf8(), text = other.text.isNull() ? "" : other.utf8();
     Bytes bytes = other.text.isNull() ? other.bytes : Bytes(reinterpret_cast<uint8_t*>(text.data()), text.size());
     Detour detour(name == "read" && !a && bytes.size() <= Detour::most ? bytes.size() : 0);

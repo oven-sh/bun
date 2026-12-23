@@ -83,6 +83,10 @@ function leaveRoom(room) {
   if (!(spareRoom()?.length > room.length)) spare = new WeakSet().add(room);
 }
 
+const LEAST_SHARED = 2 ** 14;
+/** By the length of its bytes, a weak set with the last exchange that has encoded a long text. */
+const lastOfLength = new Map();
+
 /** Bytes of output for each character of the last long text. */
 let lastRatio = 1;
 /** One small piece in each turn is deflated on this thread, whose cache has it. */
@@ -359,7 +363,7 @@ class Exchange {
     const staysText =
       compresses && isZlib(compression.encoding) && compression.level && this.content.length > MAX_INLINE_COMPRESSION;
     if (typeof this.content === "string" && !staysText)
-      this.content = compresses ? Buffer.from(this.content) : this.encode(this.content);
+      this.content = compresses ? Buffer.from(this.content) : this.share(this.encode(this.content));
     const [type, Authorization] = [load?.type, credentialsOf(url)];
     if (type || Authorization || compresses)
       this.added = { "Content-Type": type, Authorization, "Content-Encoding": compresses && compression.encoding };
@@ -374,6 +378,18 @@ class Exchange {
     const size = Buffer.byteLength(text) + 8;
     const [read, written] = $sys.encodePiece(text, 0, (this.room = takeRoom(size, 3 * size)));
     return read === text.length ? this.room.subarray(0, written) : Buffer.from(text);
+  }
+  /** Bun does not copy a text, so any number of requests can have the same one. */
+  share(bytes) {
+    if (bytes.length < LEAST_SHARED) return bytes;
+    const known = lastOfLength.get(bytes.length);
+    const other = known && $prelude.firstKey(known);
+    if (lastOfLength.size > 63) lastOfLength.clear();
+    lastOfLength.set(bytes.length, new WeakSet().add(this));
+    if (other?.content?.length !== bytes.length || !$prelude.hasBytesAt(bytes, 0, other.content)) return bytes;
+    if (this.room) leaveRoom(this.room);
+    this.room = other.room = undefined;
+    return other.content;
   }
   compress({ encoding, level }) {
     const { content } = this;

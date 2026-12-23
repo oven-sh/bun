@@ -120,8 +120,13 @@ function stat(file, options) {
     booleanOf(throwIfNoEntry, true),
   );
 }
+/** As in Bun, a long ASCII text is not copied. Many calls may wait with the same one. See fileJob. */
+const contentOf = (x, encoding) =>
+  typeof x === "string" && x.length >= 2 ** 15 && encoding === "utf8" && Buffer.byteLength(x) === x.length
+    ? x
+    : dataOf(x, encoding);
 function write(file, data, options, usualFlag) {
-  const [bytes, { flag, mode, signal, flush }] = [dataOf(data, encodingOf(options, "utf8")), optionsOf(options)];
+  const [bytes, { flag, mode, signal, flush }] = [contentOf(data, encodingOf(options, "utf8")), optionsOf(options)];
   const use = booleanOf(flush ?? false) ? WAITING : moving(bytes.length);
   const call = newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush);
   return withSignal(withData(call, data), signal);

@@ -80,8 +80,11 @@ impl Pass for StringlyError<'_> {
             {
                 continue;
             }
+            let may_say = func.inputs.iter().any(|&it| types.is_error(it))
+                || func.implements.is_some_and(|it| world.is_member(it));
             for (param, _) in (1..).zip(&func.inputs).filter(|it| types.lends(*it.1)) {
-                if let Some(written) = held.get(&Slot::Local(func.def, param))
+                if !may_say
+                    && let Some(written) = held.get(&Slot::Local(func.def, param))
                     && let Some(body) = world.body(func.def)
                     && let LocalDecl {
                         name: Some(name),
@@ -103,8 +106,7 @@ impl Pass for StringlyError<'_> {
                 );
             } else if world.adt_path(func.output) == "core::option::Option"
                 && (names_failure(name) || name.starts_with("validate"))
-                && !func.inputs.iter().any(|&it| types.is_error(it))
-                && !func.implements.is_some_and(|it| world.is_member(it))
+                && !may_say
                 && returned.is_some()
             {
                 report(

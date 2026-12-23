@@ -290,7 +290,8 @@ impl Scan<'_> {
     }
 
     fn caught(&self, ty: Ty) -> Option<Slot> {
-        (self.types.has_text(ty)).then_some(Slot::Caught(self.func.def))
+        let has_cause = self.world.mentions(ty, &|it| self.types.is_error(it));
+        (self.types.has_text(ty) && !has_cause).then_some(Slot::Caught(self.func.def))
     }
 
     fn slot(&self, place: &Place) -> Option<Slot> {
@@ -576,7 +577,8 @@ impl Scan<'_> {
             if types.holds(self.ty(arg)) {
                 let seen = function.filter(|_| callee.resolved().is_some());
                 let way = |to| seen.map_or(Way::Along, |it| Way::Through(it, param, to));
-                let result = result.filter(|_| param == 1 || !is_of_first && is_known);
+                let is_first = param == 1 && callee.named().is_some();
+                let result = result.filter(|_| is_first || !is_of_first && is_known);
                 self.flow(arg, result, way(RETURN), at);
                 if types.lends(self.ty(arg)) {
                     self.edge(result, arg.place().and_then(|it| self.slot(it)), Way::Along);

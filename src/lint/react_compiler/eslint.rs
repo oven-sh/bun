@@ -45,19 +45,17 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
         ErrorCategory::MemoDependencies | ErrorCategory::EffectExhaustiveDependencies
     );
     let has_list = is_parsed_by_babel || !is_about_dependencies;
-    // The plugin doesn't say where a function accesses a ref.
-    let is_plugin_detail = |it: &&Detail| {
-        !matches!(
-            it,
-            Detail::Error {
-                message: Some(Message::RefAccessedHere | Message::RefUpdatedHere),
-                ..
-            }
-        )
+    let is_plugin_detail = |it: &&Detail| match it {
+        // The plugin doesn't say where a function accesses a ref.
+        Detail::Error { message, .. } => !matches!(
+            message,
+            Some(Message::RefAccessedHere | Message::RefUpdatedHere)
+        ),
+        Detail::Hint { message } => {
+            has_list || !matches!(message, Message::InferredDependencies { .. })
+        }
     };
-    let details = finding.details.iter().filter(is_plugin_detail);
-    let details = details.filter(|it| has_list || inferred_dependencies(it).is_none());
-    let mut details: Vec<&Detail> = details.collect();
+    let mut details: Vec<&Detail> = finding.details.iter().filter(is_plugin_detail).collect();
     if is_about_dependencies {
         let missing = (details.iter()).take_while(|it| missing_dependency(it).is_some());
         let missing = missing.count();
@@ -87,22 +85,19 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     message.extend_from_slice(b": ");
     message.extend_from_slice(reason.as_bytes());
     if let Some(description) = &finding.description {
-        message.extend_from_slice(b"\n\n");
-        message.extend_from_slice(description.to_string().as_bytes());
-        message.push(b'.');
+        let _ = write!(message, "\n\n{description}.");
     }
     for detail in details {
         let (span, label) = match detail {
+            Detail::Hint {
+                message: Message::InferredDependencies { list },
+            } => {
+                let list = sorted_dependencies(list);
+                let _ = write!(message, "\n\n{}", Message::InferredDependencies { list });
+                continue;
+            }
             Detail::Hint { message: hint } => {
-                message.extend_from_slice(b"\n\n");
-                match inferred_dependencies(detail) {
-                    Some(list) => {
-                        message.extend_from_slice(INFERRED_DEPENDENCIES.as_bytes());
-                        write_dependencies(&mut message, list);
-                        message.push(b'`');
-                    }
-                    None => message.extend_from_slice(hint.to_string().as_bytes()),
-                }
+                let _ = write!(message, "\n\n{hint}");
                 continue;
             }
             Detail::Error { span: None, .. } => continue,
@@ -151,11 +146,10 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
 
 /// `makeSuggestions`
 fn suggested(suggestion: &Suggestion) -> Suggested {
-    let mut text = Vec::new();
-    match &suggestion.kind {
-        CompilerSuggestionKind::UpdateDependencies(list) => write_dependencies(&mut text, list),
-        CompilerSuggestionKind::RemoveSuppression => {}
-    }
+    let text = match &suggestion.kind {
+        CompilerSuggestionKind::UpdateDependencies(list) => sorted_dependencies(list).into_bytes(),
+        CompilerSuggestionKind::RemoveSuppression => Vec::new(),
+    };
     Suggested {
         description: suggestion.kind.description().as_bytes().to_vec(),
         range: suggestion.range,
@@ -209,18 +203,6 @@ fn is_error_detail(finding: &Finding) -> bool {
 
 // ──────────────────────────────── dependency lists ───────────────────────────────
 
-const INFERRED_DEPENDENCIES: &str = "Inferred dependencies: `";
-
-/// The `[a, b.c]` in the hint that lists the inferred dependencies.
-fn inferred_dependencies(detail: &Detail) -> Option<&str> {
-    match detail {
-        Detail::Hint {
-            message: Message::InferredDependencies { list },
-        } => Some(list),
-        _ => None,
-    }
-}
-
 fn missing_dependency(detail: &Detail) -> Option<&[u8]> {
     let Detail::Error {
         message: Some(Message::MissingDependency { name, .. }),
@@ -268,16 +250,14 @@ fn compare_dependencies(a: &[u8], b: &[u8]) -> Ordering {
     Ordering::Equal
 }
 
-/// Writes `list`, which looks like `[a, b.c]`, sorted in that order.
-fn write_dependencies(out: &mut Vec<u8>, list: &str) {
+/// `list`, which looks like `[a, b.c]`, sorted in that order.
+fn sorted_dependencies(list: &str) -> String {
     let Some(inner) = list.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
-        return out.extend_from_slice(list.as_bytes());
+        return list.to_owned();
     };
     let mut all: Vec<&[u8]> = strings::split(inner.as_bytes(), b", ").collect();
     sort::sort_by(&mut all, |a, b| compare_dependencies(a, b));
-    out.push(b'[');
-    out.extend_from_slice(&all.join(&b", "[..]));
-    out.push(b']');
+    format!("[{}]", bun_core::BStr::new(&all.join(&b", "[..])))
 }
 
 // ───────────────────────────── the frame ─────────────────────────────

@@ -13,7 +13,7 @@ use crate::bin_real as bin;
 use crate::lockfile::tree;
 use crate::package_install;
 use crate::package_installer::{
-    DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
+    DeferredLinks, NodeModulesFolder, PackageInstaller, ReadAhead, RootContents, TreeContext,
 };
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
@@ -280,6 +280,7 @@ pub(crate) fn install_hoisted_packages(
                 // up to 64 directories open.
                 deferred: (cfg!(not(windows)) && !FileSystem::get().fs.need_to_close_files())
                     .then(|| DeferredLinks::init(&this.lockfile)),
+                read_ahead: ReadAhead::new(),
                 node_modules: NodeModulesFolder::default(),
                 root_contents,
                 summary: &mut summary,
@@ -346,7 +347,12 @@ pub(crate) fn install_hoisted_packages(
                     &mut path,
                     &mut depth_buf,
                 );
-            if installer.must_link_before(&this.lockfile, tree_id) {
+            if PackageInstaller::must_link_before(
+                installer.deferred.as_ref(),
+                &installer.completed_trees,
+                &this.lockfile,
+                tree_id,
+            ) {
                 link_deferred(this, &mut installer, log_level)?;
             }
 

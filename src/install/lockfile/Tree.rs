@@ -329,6 +329,41 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
     path: &'b mut Path,
     depth_buf: &mut DepthBuf,
 ) -> (&'b ZStr, usize) {
+    match checked_relative_path_and_depth::<PATH_STYLE>(
+        trees,
+        hoisted_dependencies,
+        dependencies,
+        string_buf,
+        tree_id,
+        path,
+        depth_buf,
+    ) {
+        Ok(path_and_depth) => return path_and_depth,
+        Err(MalformedPath::FolderName(name)) => Output::err_generic(
+            "Lockfile is malformed (dependency name \"{}\" is not a valid folder name)",
+            (bun_core::fmt::for_terminal(bstr::BStr::new(name)),),
+        ),
+        Err(MalformedPath::TooLong) => {
+            Output::err_generic("Lockfile is malformed (dependency path is too long)", ())
+        }
+    }
+    bun_core::Global::crash();
+}
+
+pub(crate) enum MalformedPath<'a> {
+    FolderName(&'a [u8]),
+    TooLong,
+}
+
+pub(crate) fn checked_relative_path_and_depth<'a, 'b, const PATH_STYLE: IteratorPathStyle>(
+    trees: &IdSlice<Id, Tree>,
+    hoisted_dependencies: &[DependencyID],
+    dependencies: &'a IdSlice<DependencyID, Dependency>,
+    string_buf: &'a [u8],
+    tree_id: Id,
+    path: &'b mut Path,
+    depth_buf: &mut DepthBuf,
+) -> Result<(&'b ZStr, usize), MalformedPath<'a>> {
     let mut depth: usize = 0;
 
     path.clear();
@@ -343,7 +378,7 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
         let mut id = tree_id;
         while let Some(parent) = trees[id].parent() {
             if ids.len() == ids.capacity() {
-                return (path, 0);
+                return Ok((path, 0));
             }
             ids.unfilled().append(&[id]);
             id = parent;
@@ -377,11 +412,7 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
                 }
             }
             if !is_workspace_path && !crate::dependency::is_safe_install_folder_name(name) {
-                Output::err_generic(
-                    "Lockfile is malformed (dependency name \"{}\" is not a valid folder name)",
-                    (bun_core::fmt::for_terminal(bstr::BStr::new(name)),),
-                );
-                bun_core::Global::crash();
+                return Err(MalformedPath::FolderName(name));
             }
             if is_workspace_path {
                 path.clear();
@@ -395,13 +426,12 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
                 path.push(b"node_modules");
             }
             if path.len() >= MAX_PATH_BYTES {
-                Output::err_generic("Lockfile is malformed (dependency path is too long)", ());
-                bun_core::Global::crash();
+                return Err(MalformedPath::TooLong);
             }
         }
     }
 
-    (path, depth)
+    Ok((path, depth))
 }
 
 // ──────────────────────────────────────────────────────────────────────────

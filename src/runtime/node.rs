@@ -139,6 +139,9 @@ pub(crate) mod static_results;
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
 
+#[path = "node/StringDecoder.rs"]
+pub(crate) mod string_decoder;
+
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;
 

@@ -928,6 +928,8 @@ pub enum BuiltinName {
     isModuleHooksThread,
     /// Private name (`$webWorkerURL` in builtins); user code cannot set it.
     webWorkerURL,
+    /// Private name (`$decode` in builtins); user code cannot set it.
+    decode,
 }
 
 #[allow(non_upper_case_globals)]

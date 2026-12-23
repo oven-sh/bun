@@ -10,7 +10,13 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
-import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import {
+  formatConfig,
+  resolveConfig,
+  type Config,
+  type PartialConfig,
+  type Toolchain,
+} from "../../scripts/build/config.ts";
 import { generateDepVersionsHeader } from "../../scripts/build/depVersionsHeader.ts";
 import { allDeps, boringssl, lsquic } from "../../scripts/build/deps/index.ts";
 import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
@@ -102,7 +108,8 @@ describe("external BoringSSL", () => {
         winsysroot: "/fake/vs",
         freebsdSysroot: "/fake/freebsd",
       };
-      const cfg = linux({ ...target, localDeps: `boringssl:prebuilt=${root},tinycc=/src/tinycc` });
+      const cfg = linux({ ...target, asan: false, localDeps: `boringssl:prebuilt=${root},tinycc=/src/tinycc` });
+      expect(formatConfig(cfg, "bun")).toContain("local:boringssl:prebuilt");
       expect(cfg.localDeps.boringssl).toBe(root);
       expect(cfg.localDeps.tinycc).toBe(resolve("/src/tinycc"));
       expect(cfg.localDeps["boringssl:prebuilt"]).toBeUndefined();
@@ -110,22 +117,24 @@ describe("external BoringSSL", () => {
       registerAllRules(n, cfg);
       const result = resolveDep(n, cfg, boringssl, new Map())!;
       expect(n.files.get(generateDepVersionsHeader(n, cfg))).toContain('BUN_VERSION_BORINGSSL = "external"');
-      expect(cargoBuildInvocation(cfg).rustflags).toContain("--cfg=bun_external_boringssl");
       expect(result.objects).toEqual([]);
       expect(result.libs).toEqual(libs.map(name => join(root, "lib", name)));
       expect(result.includes).toEqual([join(root, "include")]);
+      expect(n.edges.find(edge => edge.rule === "dep_check_undefined")!.inputs).toEqual(result.libs);
       const quic = lsquic.build(cfg);
       if (quic.kind !== "direct") throw new Error(quic.kind);
       expect(quic.includes?.map(path => resolve(path))).toContain(join(root, "include"));
       const bundled = linux(target);
       expect(boringssl.source(bundled).kind).toBe("github-archive");
       expect(bundled.localDeps.boringssl).toBeUndefined();
-      expect(cargoBuildInvocation(bundled).rustflags).not.toContain("--cfg=bun_external_boringssl");
     },
   );
 
-  test("rejects hardenedMalloc and competing sources", () => {
+  test("rejects hardened builds and competing sources", () => {
     const localDeps = "boringssl:prebuilt=/fake/external";
+    expect(() => linux({ localDeps, hardened: true, buildType: "Release", lto: true })).toThrow(
+      "boringssl:prebuilt cannot verify",
+    );
     expect(() => linux({ localDeps, hardenedMalloc: true })).toThrow("hardenedMalloc");
     expect(() => linux({ localDeps: localDeps + ",boringssl=/other" })).toThrow("conflicts");
     expect(() => linux({ localDeps: "boringssl=/other," + localDeps })).toThrow("conflicts");

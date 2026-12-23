@@ -781,7 +781,6 @@ unsafe extern "C" {
     // ── crypto / err ──────────────────────────────────────────────────────
     // No-arg init calls — no preconditions, idempotent.
     pub safe fn CRYPTO_library_init();
-    pub safe fn FIPS_mode() -> c_int;
     pub(crate) fn CRYPTO_memcmp(a: *const c_void, b: *const c_void, len: usize) -> c_int;
     pub(crate) fn ERR_error_string_n(
         packed_error: u32,

@@ -56,7 +56,7 @@ export const boringssl: Dependency = {
       for (const path of [join(root, "include", "openssl", "ssl.h"), ...libs]) {
         assert(existsSync(path), `boringssl:prebuilt: missing ${path}`);
       }
-      return { kind: "direct", sources: [], libs };
+      return { kind: "direct", sources: [], libs, ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }) };
     }
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
     // uses gas .S that clang assembles.

@@ -683,7 +683,7 @@ Options:
                                   webkit (prebuilt|local),
                                   local-deps (name=path[,name=path] — build from a local
                                   checkout, or use boringssl:prebuilt=path to link
-                                  the pinned fork with Bun’s patches and build flags),
+                                  the pinned fork with Bun's patches and build flags),
                                   package-manager (bun|npm, installs the
                                   package.json files the build needs),
                                   buildDir, mode (full|codegen),

@@ -14,7 +14,7 @@ use bun_core::identifier::is_identifier_part;
 use bun_core::strings::{
     CodeUnits, PathByte, byte_bits, copy_u8_into_u16, count_char, is_js_whitespace,
 };
-use bun_core::{EncodedSlice, slice_as_bytes};
+use bun_core::{EncodedSlice, bytes_at, slice_as_bytes};
 use bun_wyhash::Wyhash;
 
 use crate::bit_rows::{Matches, diff_short};
@@ -288,11 +288,10 @@ impl Class {
 impl Split {
     /// For each unit, whether it is in the same token of [`Split::Words`] as the one before it.
     #[inline]
-    fn joined<T: Unit>(text: &[T]) -> impl Iterator<Item = bool> {
-        let mut expected = None;
+    fn joined<T: Unit>(text: &[T], expected: &mut Option<Class>) -> impl Iterator<Item = bool> {
         text.iter().map(move |&unit| {
             let (class, next) = Class::of(unit.into());
-            core::mem::replace(&mut expected, next) == Some(class)
+            core::mem::replace(expected, next) == Some(class)
         })
     }
 
@@ -307,7 +306,12 @@ impl Split {
             Split::Chars => {
                 1 + usize::from(is_high(rest[0]) && rest.get(1).is_some_and(|&low| is_low(low)))
             }
-            Split::Words => 1 + Self::joined(rest).skip(1).take_while(|&it| it).count(),
+            Split::Words => {
+                1 + Self::joined(rest, &mut None)
+                    .skip(1)
+                    .take_while(|&it| it)
+                    .count()
+            }
         }
     }
 
@@ -317,7 +321,7 @@ impl Split {
             (Split::Lines, _) => count_newlines(text) + unterminated,
             (Split::Chars, CodeUnits::U8(text)) => text.len(),
             (Split::Chars, CodeUnits::U16(text)) => text.len() - count_pairs(text),
-            (Split::Words, _) => Self::joined(text).filter(|joined| !joined).count(),
+            (Split::Words, _) => count_words(text),
         }
     }
 
@@ -382,15 +386,28 @@ impl Split {
     fn word_offsets<T: Unit>(text: &[T], from: usize, to: usize) -> Vec<u32> {
         let (mut offsets, mut tokens) = (Vec::with_capacity((to - from).min(256) + 16), 0);
         let (mut expected, mut at) = (None, from as u32);
-        for block in text[from..to].chunks(256) {
-            offsets.resize(tokens + block.len(), 0);
+        for block in text[from..to].chunks(WORD_BLOCK) {
+            if offsets.len() < tokens + block.len() {
+                offsets.resize(tokens + (to - at as usize).min(4 * WORD_BLOCK), 0);
+            }
             let (starts, mut count) = (&mut offsets[tokens..], 0);
-            // Written whether or not a token starts here: no branch to predict.
-            for &unit in block {
-                let (class, next) = Class::of(unit.into());
-                starts[count] = at;
-                count += usize::from(expected != Some(class));
-                (expected, at) = (next, at + 1);
+            if let Some(mut bits) = ascii_word_starts(block, &mut expected) {
+                count = bits.count_ones() as usize;
+                // Eight at a time, also past the last: fewer branches to predict.
+                for starts in starts[..count.next_multiple_of(8)].as_chunks_mut::<8>().0 {
+                    for start in starts {
+                        *start = at + bits.trailing_zeros();
+                        bits &= bits.wrapping_sub(1);
+                    }
+                }
+                at += WORD_BLOCK as u32;
+            } else {
+                // Written whether or not a token starts here: no branch to predict.
+                for is_joined in Self::joined(block, &mut expected) {
+                    starts[count] = at;
+                    count += usize::from(!is_joined);
+                    at += 1;
+                }
             }
             tokens += count;
         }
@@ -406,6 +423,90 @@ impl Split {
             Split::Chars => Self::char_offsets(text, from, to),
         })
     }
+}
+
+const WORD_BLOCK: usize = u64::BITS as usize;
+
+/// [`Class::with_next`] as a bit for each class that can go on with a token.
+#[inline(always)]
+const fn ascii_class(unit: u8) -> (u8, u8) {
+    const fn is_in(unit: u8, first: u8, last: u8) -> bool {
+        unit.wrapping_sub(first) <= last - first
+    }
+    let is_word = is_in(unit | 0x20, b'a', b'z') | is_in(unit, b'0', b'9') | (unit == b'_');
+    let is_space = (unit == b' ') | (unit == b'\t') | is_in(unit, 0x0B, 0x0C);
+    let run = is_word as u8 | (is_space as u8) << 1;
+    (
+        run | ((unit == b'\n') as u8) << 2,
+        run | ((unit == b'\r') as u8) << 2,
+    )
+}
+
+const _: () = {
+    const fn bit(class: Option<Class>) -> u8 {
+        match class {
+            Some(Class::Word) => 1,
+            Some(Class::Space) => 1 << 1,
+            Some(Class::Newline) => 1 << 2,
+            _ => 0,
+        }
+    }
+    let mut unit = 0u8;
+    while unit.is_ascii() {
+        let ((class, next), bits) = (Class::of_latin1(unit as u32).with_next(), ascii_class(unit));
+        assert!(bit(Some(class)) == bits.0 && bit(next) == bits.1);
+        unit += 1;
+    }
+};
+
+/// If `block` is `WORD_BLOCK` units of ASCII: a bit for each unit that is not [`Split::joined`].
+#[inline(always)]
+fn ascii_word_starts<T: Unit>(block: &[T], expected: &mut Option<Class>) -> Option<u64> {
+    /// Loops without a table or a branch are vectorized. The first bit is not known here, and 0.
+    #[inline(never)]
+    fn starts(block: &[u8; WORD_BLOCK]) -> u64 {
+        let (mut classes, mut next) = ([0u8; WORD_BLOCK], [0u8; WORD_BLOCK + 1]);
+        // Iterators make this several times slower in a debug build.
+        let mut at = 0;
+        while at < WORD_BLOCK {
+            (classes[at], next[at + 1]) = ascii_class(block[at]);
+            at += 1;
+        }
+        let mut joined = 0;
+        for at in (0..WORD_BLOCK).step_by(8) {
+            let both = u64::from_le_bytes(bytes_at(&classes, at))
+                & u64::from_le_bytes(bytes_at(&next, at));
+            // Adding 7 sets bit 3 of each byte that is not 0, and the product has those bits in its highest byte.
+            let is_joined = (both + 0x0707_0707_0707_0707) >> 3 & 0x0101_0101_0101_0101;
+            joined |= is_joined.wrapping_mul(0x0102_0408_1020_4080) >> 56 << at;
+        }
+        !joined & !1
+    }
+    let ascii = match T::units(block.first_chunk::<WORD_BLOCK>()?) {
+        CodeUnits::U8(block) => block.is_ascii().then(|| bytes_at(block, 0))?,
+        CodeUnits::U16(block) => {
+            let (mut ascii, mut all, mut at) = ([0; WORD_BLOCK], 0, 0);
+            while at < WORD_BLOCK {
+                (ascii[at], all) = (block[at] as u8, all | block[at]);
+                at += 1;
+            }
+            (all <= 0x7F).then_some(ascii)?
+        }
+    };
+    let is_first_a_start = *expected != Some(Class::of(ascii[0].into()).0);
+    *expected = Class::of(ascii[WORD_BLOCK - 1].into()).1;
+    Some(starts(&ascii) | u64::from(is_first_a_start))
+}
+
+fn count_words<T: Unit>(text: &[T]) -> usize {
+    let (mut expected, mut count) = (None, 0);
+    for block in text.chunks(WORD_BLOCK) {
+        count += match ascii_word_starts(block, &mut expected) {
+            Some(bits) => bits.count_ones() as usize,
+            None => Split::joined(block, &mut expected).filter(|it| !it).count(),
+        };
+    }
+    count
 }
 
 fn has_high_surrogate<T: Unit>(text: &[T]) -> bool {
@@ -620,12 +721,20 @@ impl Against<u8> for u16 {
     type Token<'a> = EitherWidth<'a>;
 }
 
+const NO_POINT: u32 = u32::MAX;
+
 /// Numbers tokens in the order in which they first come.
 struct Ids<K> {
     /// By the low bits of a token that is one code point: the first such point and its number. Empty for lines.
     points: Vec<(u32, u32)>,
     hashed: Interner<K>,
+    /// By hash: the last token of up to 15 bytes, with its length and width in the 16th, and its number.
+    recent: Vec<([u64; 2], u32)>,
 }
+
+/// With fewer tokens, too few are repeats for [`Ids::recent`] to pay off.
+const RECENT_FROM: usize = 1024;
+const MAX_RECENT: usize = 1 << 14;
 
 impl<'a, K: Token<'a>> Ids<K> {
     #[inline(always)]
@@ -640,8 +749,9 @@ impl<'a, K: Token<'a>> Ids<K> {
             ),
         };
         Self {
-            points: vec![(0, EMPTY); points],
+            points: vec![(NO_POINT, EMPTY); points],
             hashed: Interner::with_capacity(hashed),
+            recent: Vec::new(),
         }
     }
 
@@ -693,7 +803,16 @@ impl<'a, K: Token<'a>> Ids<K> {
         if let Some(offsets) = offsets {
             let token = |&[from, to]: &[u32; 2]| &text[from as usize..to as usize];
             ids.reserve_exact(offsets.len() + 8);
-            ids.extend(offsets.array_windows().map(|it| self.intern(token(it))));
+            let tokens = offsets.array_windows().map(token);
+            let units = (offsets[tokens.len()] - offsets[0]) as usize;
+            let are_lines = self.points.is_empty();
+            if !are_lines && 2 * units < 3 * tokens.len() {
+                self.intern_points(tokens, &mut ids);
+            } else if are_lines || tokens.len() < RECENT_FROM {
+                ids.extend(tokens.map(|it| self.intern(it)));
+            } else {
+                self.intern_short(text, offsets, &mut ids);
+            }
         } else {
             let (units, _) = text[head..].as_chunks::<1>();
             ids.reserve_exact(units.len() + 8);
@@ -708,10 +827,74 @@ impl<'a, K: Token<'a>> Ids<K> {
                     *id
                 }));
             } else {
-                ids.extend(units.iter().map(|unit| self.intern(unit)));
+                self.intern_points(units.iter().map(|unit| &unit[..]), &mut ids);
             }
         }
         ids
+    }
+
+    /// Of tokens that are mostly one unit.
+    #[inline(always)]
+    fn intern_points<T: Unit>(
+        &mut self,
+        tokens: impl ExactSizeIterator<Item = &'a [T]>,
+        ids: &mut Vec<u32>,
+    ) {
+        ids.resize(tokens.len(), 0);
+        let mut rest = tokens.zip(ids);
+        loop {
+            // In a loop that cannot change the table, its place stays in registers.
+            let (points, mask) = (&self.points[..], self.points.len() - 1);
+            let unknown = rest.find_map(|(token, id)| {
+                let &[unit] = token else {
+                    return Some((token, id));
+                };
+                let (owner, known) = points[unit.into() as usize & mask];
+                *id = known;
+                (owner != unit.into()).then_some((token, id))
+            });
+            let Some((token, id)) = unknown else { return };
+            *id = self.intern(token);
+        }
+    }
+
+    /// Of tokens that are mostly short and repeats. Finding one in `recent` takes no branch that depends on its length.
+    #[inline(never)]
+    fn intern_short<T: Unit>(&mut self, text: &'a [T], offsets: &[u32], ids: &mut Vec<u32>) {
+        const BYTES: usize = size_of::<u128>();
+        static MASKS: [u128; BYTES] = {
+            let (mut masks, mut length) = ([0; BYTES], 0);
+            while length < BYTES {
+                masks[length] = (1 << (8 * length)) - 1;
+                length += 1;
+            }
+            masks
+        };
+        let mut recent = core::mem::take(&mut self.recent);
+        if recent.is_empty() {
+            recent = vec![([0; 2], 0); (offsets.len() / 2).next_power_of_two().min(MAX_RECENT)];
+        }
+        let (bytes, mask, slots) = (slice_as_bytes(text), recent.len() - 1, &mut recent[..]);
+        ids.resize(offsets.len() - 1, 0);
+        for (&[from, to], id) in offsets.array_windows().zip(ids) {
+            let (from, to) = (from as usize, to as usize);
+            let (start, length) = (from * size_of::<T>(), (to - from) * size_of::<T>());
+            if length >= BYTES || start + BYTES > bytes.len() {
+                *id = self.intern(&text[from..to]);
+                continue;
+            }
+            // The two texts can differ in width, and then the same bytes are another token.
+            let size = (length + BYTES * size_of::<T>()) as u64;
+            let token = u128::from_le_bytes(bytes_at(bytes, start)) & MASKS[length];
+            let (low, high) = (token as u64, (token >> 64) as u64 | size << 56);
+            let hash = (low ^ high).wrapping_mul(Grams::BASE) >> (64 - MAX_RECENT.ilog2());
+            let slot = &mut slots[hash as usize & mask];
+            if (slot.0[0] ^ low) | (slot.0[1] ^ high) != 0 {
+                *slot = ([low, high], self.intern(&text[from..to]));
+            }
+            *id = slot.1;
+        }
+        self.recent = recent;
     }
 }
 
@@ -1159,7 +1342,7 @@ impl Work<'_> {
 }
 
 /// [`search`] finds no longer script in `work` steps: `pairs` rounds take `pairs` × (`difference` + `pairs`).
-fn edits_within(difference: usize, work: usize) -> usize {
+pub(crate) fn edits_within(difference: usize, work: usize) -> usize {
     let pairs = ((difference * difference + 4 * work).isqrt() - difference) / 2;
     difference + 2 * pairs
 }

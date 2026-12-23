@@ -998,6 +998,25 @@ impl<'a> JsLocal<'a, JSString> {
         cell.view(heap.global_object()).map_err(Error::pending)
     }
 
+    /// The characters `start..end` of a string of either width, shared with it. Panics for a rope.
+    #[inline]
+    pub fn flat_substring(self, heap: &JsHeap<'a>, start: usize, end: usize) -> Self {
+        let characters = self.cell().flat_characters();
+        let length = characters.expect("the string is no rope").len;
+        assert!(start <= end && end <= length);
+        if end - start == length {
+            return self;
+        }
+        // SAFETY: the string is no rope, and the range is in it and not all of it.
+        JsLocal::from_raw(unsafe {
+            self.cell().substring_of_resolved(
+                heap.global_object(),
+                start as u32,
+                (end - start) as u32,
+            )
+        })
+    }
+
     /// How many of the first characters were written to `characters`: all that fit. Nothing is resolved.
     #[inline]
     pub fn first_characters(self, characters: &mut [u16]) -> usize {

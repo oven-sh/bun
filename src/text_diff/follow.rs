@@ -5,11 +5,12 @@
 
 use core::ops::Range;
 
-use bun_core::strings::CodeUnits;
+use bun_core::strings::{CodeUnits, PathByte, index_of};
 
 use crate::Hunk;
 use crate::tokens::{
-    LONG_LINE, Split, Unit, as_slice, as_slices, common_prefix, for_each_line_end, is_same,
+    LONG_LINE, Split, Unit, as_slice, as_slices, common_prefix, edits_within, for_each_line_end,
+    is_same,
 };
 
 // Measured, in steps of the search. Times change little with them.
@@ -38,6 +39,10 @@ pub(crate) trait Text {
     fn count(&self) -> usize;
     /// What it takes to number them instead.
     fn cost_of_ids(&self) -> usize;
+    /// `None` if [`least_rounds`] is not to be asked.
+    fn sampled(&self) -> Option<Sampled<'_>> {
+        None
+    }
     /// Finds the starts of all of them.
     fn find_all(&mut self) {}
     /// How many tokens are equal from `x` and from `y` of `other` on.
@@ -127,6 +132,14 @@ impl Text for Units<'_> {
         SHORT_ID_COST * self.count
     }
 
+    fn sampled(&self) -> Option<Sampled<'_>> {
+        Some(Sampled {
+            text: self.text,
+            count: self.count,
+            offsets: None,
+        })
+    }
+
     fn equal(&mut self, other: &mut Self, x: usize, y: usize, work: &mut usize) -> usize {
         let (a, b) = (self.text, other.text);
         as_slices!(a, b => equal_units(a, b, x, y, work))
@@ -195,6 +208,14 @@ impl Text for Tokens<'_> {
     fn cost_of_ids(&self) -> usize {
         let units = self.offsets[self.count] - self.offsets[0];
         SHORT_ID_COST * self.count + units as usize / UNITS_PER_STEP
+    }
+
+    fn sampled(&self) -> Option<Sampled<'_>> {
+        Some(Sampled {
+            text: self.text,
+            count: self.count,
+            offsets: Some(&self.offsets),
+        })
     }
 
     #[inline(never)]
@@ -391,6 +412,107 @@ impl Text for Lines<'_> {
     }
 }
 
+pub(crate) struct Sampled<'a> {
+    text: CodeUnits<'a>,
+    count: usize,
+    /// `None` if each token is one unit.
+    offsets: Option<&'a [u32]>,
+}
+
+impl Sampled<'_> {
+    #[inline]
+    fn start(&self, token: usize) -> usize {
+        self.offsets.map_or(token, |it| it[token] as usize)
+    }
+
+    /// Equal tokens have the same key.
+    #[inline]
+    fn for_each_key(&self, tokens: Range<usize>, mut found: impl FnMut(usize)) {
+        let text = self.text;
+        as_slice!(text => match self.offsets {
+            None => text[tokens].iter().for_each(|&unit| found(usize::from(unit) % KEYS)),
+            Some(offsets) => for &[from, to] in offsets[tokens.start..=tokens.end].array_windows() {
+                let (first, last) = (text[from as usize], text[to as usize - 1]);
+                let ends = usize::from(first) * 32 + usize::from(last);
+                found((ends * 9 + (to - from) as usize) % KEYS);
+            },
+        });
+    }
+}
+
+/// With less spent, sampling costs about as much as it can save.
+const SAMPLE_FROM: usize = 1024;
+const KEYS: usize = 1 << 13;
+/// In units.
+const SAMPLE: usize = 8;
+/// How many samples are taken of as many tokens as the search has rounds for.
+const SAMPLES: usize = 2;
+/// Most edits move the next sample by fewer tokens.
+const NEAR: usize = 16;
+
+/// A token in `window` of `long`, if possible close to `near`, from which `SAMPLE` units are as from `token` of `short`.
+fn find_sample(
+    short: &Sampled<'_>,
+    token: usize,
+    long: &Sampled<'_>,
+    window: &Range<usize>,
+    near: usize,
+    compared: &mut usize,
+) -> Option<usize> {
+    let (a, b) = (short.text, long.text);
+    as_slices!(a, b => {
+        let sample = a[short.start(token)..].first_chunk::<SAMPLE>()?;
+        let is_at = |at: &usize| {
+            window.contains(at)
+                && b[long.start(*at)..].first_chunk::<SAMPLE>().is_some_and(|it| is_same(sample, it))
+        };
+        let found = (0..NEAR).find_map(|by| [near + by, near.wrapping_sub(by)].into_iter().find(is_at));
+        if found.is_some() {
+            return found;
+        }
+        let found = match long.offsets {
+            Some(_) => window.clone().find(is_at),
+            None => {
+                let text = &b[window.start..b.len().min(window.end + SAMPLE - 1)];
+                let found = match (PathByte::units(text), PathByte::units(sample)) {
+                    (CodeUnits::U8(text), CodeUnits::U8(sample)) => index_of(text, sample),
+                    _ => text.array_windows::<SAMPLE>().position(|it| is_same(sample, it)),
+                };
+                found.map(|at| window.start + at)
+            }
+        };
+        *compared += found.unwrap_or(window.end) - window.start;
+        found
+    })
+}
+
+/// A search that ends within `rounds` takes at least this many: one for each token of `short` with no match in reach.
+#[inline(never)]
+fn least_rounds(short: &Sampled<'_>, long: &Sampled<'_>, rounds: usize) -> usize {
+    let (surplus, stride) = (long.count - short.count, (rounds / SAMPLES).max(SAMPLE));
+    let (mut shift, mut least, mut compared) = (0, 0, 0);
+    for from in (0..short.count).step_by(stride) {
+        if compared >= rounds * rounds {
+            break;
+        }
+        let to = short.count.min(from + stride);
+        // No script of so many rounds moves these tokens out of this.
+        let window = from.saturating_sub(rounds)..long.count.min(to + surplus + rounds);
+        let middle = from.midpoint(to);
+        let near = middle.saturating_add_signed(shift);
+        // Where a sample is found, too few tokens lack a match to be worth counting.
+        if let Some(at) = find_sample(short, middle, long, &window, near, &mut compared) {
+            shift = at as isize - middle as isize;
+            continue;
+        }
+        compared += window.len();
+        let mut is_in_window = [false; KEYS];
+        long.for_each_key(window, |key| is_in_window[key] = true);
+        short.for_each_key(from..to, |key| least += usize::from(!is_in_window[key]));
+    }
+    least
+}
+
 pub(crate) enum Followed {
     Found(Vec<Hunk>),
     TooFar,
@@ -421,7 +543,7 @@ pub(crate) fn follow<T: Text>(a: &mut T, b: &mut T, max_edits: usize) -> Followe
     // `surplus` zeros, then two lists for each round: x on one side of the goal, y on the other. Both end with the
     // goal. All are kept, so that `backtrack` compares nothing.
     let mut points = Vec::with_capacity(surplus * 2 + 64);
-    let (mut round, mut work) = (0, 0);
+    let (mut round, mut work, mut has_sampled) = (0, 0, false);
     loop {
         let width = surplus + 2 * round;
         if width > max_edits {
@@ -465,6 +587,22 @@ pub(crate) fn follow<T: Text>(a: &mut T, b: &mut T, max_edits: usize) -> Followe
             let expected = steps(rounds).saturating_mul(work) / steps(round);
             if expected.saturating_mul(step_cost(rounds)).max(spent) > budget {
                 return Followed::GaveUp;
+            }
+            // The progress does not show a rewritten part until the search gets there.
+            if spent > (budget / 16).max(SAMPLE_FROM)
+                && !core::mem::replace(&mut has_sampled, true)
+                && let Some((a, b)) = a.sampled().zip(b.sampled())
+            {
+                let (short, long) = if n <= m { (a, b) } else { (b, a) };
+                let max_steps = budget / step_cost(rounds);
+                let max_rounds = (edits_within(surplus, max_steps) - surplus) / 2;
+                let spare = max_rounds.saturating_sub(rounds);
+                // If `max_edits` ends the search within the budget, nothing is lost.
+                if (max_edits - surplus) / 2 > max_rounds
+                    && least_rounds(&short, &long, max_steps.isqrt()) > spare
+                {
+                    return Followed::GaveUp;
+                }
             }
         }
     }
@@ -513,4 +651,76 @@ fn backtrack(points: &[u32], up: isize, down: isize, mut round: isize) -> Vec<Hu
     }
     hunks.reverse();
     hunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodeUnits, Followed, Sampled, Side, Text, Units, follow, least_rounds};
+
+    /// With the rounds that were searched.
+    struct Counted<'a>(Units<'a>, usize);
+
+    impl Text for Counted<'_> {
+        fn count(&self) -> usize {
+            self.0.count()
+        }
+        fn cost_of_ids(&self) -> usize {
+            self.0.cost_of_ids()
+        }
+        fn sampled(&self) -> Option<Sampled<'_>> {
+            self.0.sampled()
+        }
+        fn equal(&mut self, other: &mut Self, x: usize, y: usize, work: &mut usize) -> usize {
+            self.0.equal(&mut other.0, x, y, work)
+        }
+        fn advance(&mut self, across: &mut Self, side: Side<'_>, work: &mut usize) -> usize {
+            self.1 += 1;
+            self.0.advance(&mut across.0, side, work)
+        }
+        fn starts(self) -> Option<Vec<u32>> {
+            None
+        }
+        fn all_starts(self) -> Option<Vec<u32>> {
+            None
+        }
+    }
+
+    #[test]
+    fn follow_gives_up_long_before_it_gets_to_a_rewritten_end() {
+        let text: Vec<u16> = (0..20_000).map(|at| 1 + at % 5000).collect();
+        let mut edited = text.clone();
+        edited.iter_mut().step_by(160).for_each(|it| *it = 0);
+        edited[19_400..].fill(0);
+        let [mut a, mut b] = [&text, &edited].map(|it| Counted(Units::new(it, 0..it.len()), 0));
+        assert!(matches!(
+            follow(&mut a, &mut b, usize::MAX),
+            Followed::GaveUp
+        ));
+        // The edits before the end take 122.
+        assert!(a.1 < 80, "{}", a.1);
+    }
+
+    #[test]
+    fn least_rounds_counts_only_tokens_without_a_match() {
+        let text: Vec<u16> = (100..4100).collect();
+        let offsets: Vec<u32> = (0..=8000).collect();
+        for offsets in [None, Some(&offsets[..])] {
+            let least = |edit: fn(u16) -> Vec<u16>| {
+                let edited: Vec<u16> = text.iter().copied().flat_map(edit).collect();
+                let [short, long] = [&text, &edited].map(|it| Sampled {
+                    text: CodeUnits::U16(it),
+                    count: it.len(),
+                    offsets,
+                });
+                least_rounds(&short, &long, 400)
+            };
+            assert_eq!(least(|it| vec![it]), 0);
+            assert_eq!(least(|it| vec![if it < 3800 { it } else { 0 }]), 300);
+            assert_eq!(least(|it| vec![if it % 100 == 0 { 0 } else { it }]), 40);
+            assert_eq!(
+                least(|it| if it % 5 == 0 { vec![it, 0] } else { vec![it] }),
+                0
+            );
+        }
+    }
 }

@@ -119,17 +119,17 @@ impl Row {
 #[inline]
 fn next_word(bits: u64, mask: u64, carry: &mut bool) -> u64 {
     let either = bits | mask;
-    let sum;
-    (sum, *carry) = (either ^ bits).carrying_add(!bits, *carry);
-    !sum & either
+    let difference;
+    (difference, *carry) = bits.borrowing_sub(either ^ bits, *carry);
+    difference & either
 }
 
-/// `carry` is 0 or 1. Moved in and out by sums, it stays in the flag of the processor from word to word.
+/// `carry` is 0 or all 1s. Moved in and out by subtractions, it stays in the flag of the processor from word to word.
 #[inline]
 fn next_words<const N: usize>(bits: [u64; N], mask: &[u64; N], carry: &mut u64) -> [u64; N] {
-    let mut flag = carry.overflowing_add(u64::MAX).1;
+    let mut flag = 0u64.overflowing_sub(*carry).1;
     let next = core::array::from_fn(|word| next_word(bits[word], mask[word], &mut flag));
-    *carry = 0u64.carrying_add(0, flag).0;
+    *carry = 0u64.borrowing_sub(0, flag).0;
     next
 }
 

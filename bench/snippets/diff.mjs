@@ -69,11 +69,11 @@ if (typeof Bun !== "undefined") {
   bench("Bun.diff chars, 4 MB, 3,000 edits", () => Bun.diff.chars(a, b));
   bench("Bun.diff words, 4 MB, 3,000 edits", () => Bun.diff.words(a, b));
 
-  // The search gets almost to the end before it gives up.
-  const han = () => String.fromCharCode(0x4e00 + random(3000));
-  const before = Array.from({ length: 20_000 }, han).join("");
-  const after = Array.from(before, (it, i) => (i % 100 && i < 19_400 ? it : han())).join("");
-  bench("Bun.diff chars, 40 KB, 200 edits and a new end", () => Bun.diff.chars(before, after));
+  // Without a look ahead, the search gets almost to the end before it gives up.
+  const han = first => String.fromCharCode(first + random(3000));
+  const before = Array.from({ length: 20_000 }, () => han(0x4e00)).join("");
+  const after = Array.from(before, (it, i) => (i % 160 && i < 19_400 ? it : han(0x7000))).join("");
+  bench("Bun.diff chars, 40 KB, 120 edits and a new end", () => Bun.diff.chars(before, after));
 }
 
 const [a, b] = texts["1,000 lines, 25 edits"];

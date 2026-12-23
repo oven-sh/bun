@@ -46,6 +46,7 @@ fn topics() -> Vec<Topic> {
     let others = [
         Topic::Inheritance,
         Topic::DynamicImport,
+        Topic::BuiltinImport,
         Topic::BoundFunction,
         Topic::DataFile,
         Topic::CommonJsExports,

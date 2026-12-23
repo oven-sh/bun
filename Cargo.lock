@@ -1212,6 +1212,7 @@ dependencies = [
  "bun_lint_typescript",
  "bun_lint_unicorn",
  "bun_md",
+ "bun_parsers",
  "bun_paths",
  "bun_sema",
  "bun_sema_driver",

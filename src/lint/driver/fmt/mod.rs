@@ -82,8 +82,7 @@ enum Reason {
     Script(Option<Box<Diagnostic>>),
     Rejected(Rejection),
     Html(OwnedSyntaxError),
-    /// From `toml::syntax_error`.
-    Toml(Vec<u8>),
+    Toml(bun_parsers::toml::SyntaxError),
     Bug,
     Changed(Change),
 }
@@ -133,7 +132,7 @@ impl Reason {
             }
             Reason::Rejected(why) => why.message.clone(),
             Reason::Html(error) => error.message(),
-            Reason::Toml(message) => message.clone(),
+            Reason::Toml(error) => error.to_string().into_bytes(),
             Reason::Bug => {
                 b"The formatter failed, so this file was not formatted. This is a bug in Bun".into()
             }
@@ -779,9 +778,9 @@ fn format(
         Some(Kind::Toml) => {
             let done = bun_format::toml::format(text, options, &mut out);
             if done == Err(FormatError::SyntaxError)
-                && let Some((message, offset)) = bun_format::toml::syntax_error(text)
+                && let Some((error, offset)) = bun_format::toml::syntax_error(text)
             {
-                let error = Problem::at(text, Reason::Toml(message), offset);
+                let error = Problem::at(text, Reason::Toml(error), offset);
                 return Err(match options.flavor.is_oxfmt() {
                     true => Failure::Unread(error),
                     false => Failure::Syntax(error),

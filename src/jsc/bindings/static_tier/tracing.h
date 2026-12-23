@@ -326,7 +326,7 @@ struct Marker {
   // Whether it takes pains to guess less. A small heap has not leaked much yet.
   B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages > (4 << 20) / PAGE); }
   B keeps_marks(void) { return !(reason & (FULLY | AGAIN)); }
-  B has_survived(R cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
+  ALWAYS_INLINE B has_survived(R cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
   B is_inside(V v) { return v - low < size; }
   B is_dead(V v) { return is_inside(v) && !has_bit(live_bits, v); }
   // The cell with this address in it stays where it is.
@@ -601,7 +601,7 @@ struct Marker {
     }
   }
   // That has this address and may be in use, or else 0. It may be garbage, but nothing that it holds has been used again.
-  R cell_at(R p) {
+  ALWAYS_INLINE R cell_at(R p) {
     if (!is_inside(p) || page_state[p >> PAGE_BITS] != USED) return 0;
     if (UNLIKELY(is_span(*PAGE_OF(p)))) return cell_in_span(p);
     R cell = start_of_cell(p);
@@ -614,7 +614,7 @@ struct Marker {
   }
   ALWAYS_INLINE void guess(R word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
-  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
+  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) __attribute__((always_inline)) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
   void guess_and_drain(P from, P to) {
     for (; to - from > (i64)PAGE; from += PAGE) guess_all(from, from + PAGE), drain();
     guess_all(from, to);

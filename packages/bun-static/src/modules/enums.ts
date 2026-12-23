@@ -57,10 +57,11 @@ export function storesThroughAlias(source: string, members: Set<string>) {
     if (!enums.has(name) || source[index - 1] === ".") return false;
     const before = source.substring(index - 80, index).replace(/^[^]*\n/, "");
     const [, alias, callee] = /([\w$]+) = $|(?<![\w$.])([\w$]+)\($/.exec(before) ?? [];
+    if (callee === "Proxy") return true;
     const head =
       callee &&
       RegExp(`\\n(?:function ${RegExp.escape(callee)}|var ${RegExp.escape(callee)} = )\\(([\\w$]+)`).exec(source);
-    if (head) return stores(from(head.index), head[1], name);
+    if (head) return stores(from(head.index + 1).split(/\n\S/, 1)[0], head[1], name);
     return stores(before + from(index), alias && source[index + name.length] !== "[" ? alias : name, name);
   });
 }

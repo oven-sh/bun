@@ -239,6 +239,11 @@ impl AnyRequestContext {
         dispatch!(self, (), ptr | T, ptr | T::on_file_stream_complete(ptr))
     }
 
+    pub(super) fn on_file_stream_error(self) {
+        dispatch!(self, (), |ctx| ctx.span.set_incomplete());
+        self.on_file_stream_complete();
+    }
+
     pub(super) fn on_abort(self, resp: uws::AnyResponse) {
         dispatch!(self, (), ptr | T, ptr | T::on_abort(ptr, resp))
     }

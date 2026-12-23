@@ -148,6 +148,7 @@ pub struct HTTPResponseMetadata {
     response: Response,
     /// In `response.headers.buf`.
     url: StringPointer,
+    protocol: Protocol,
 }
 
 impl HTTPResponseMetadata {
@@ -158,6 +159,14 @@ impl HTTPResponseMetadata {
     #[inline]
     pub fn status_text(&self) -> &[u8] {
         self.response.status_text()
+    }
+    pub fn http_version(&self) -> &'static str {
+        match self.protocol {
+            Protocol::Http1_1 if self.response.minor_version == 0 => "1.0",
+            Protocol::Http1_1 => "1.1",
+            Protocol::Http2 => "2",
+            Protocol::Http3 => "3",
+        }
     }
     pub fn url(&self) -> &[u8] {
         self.headers().as_str(self.url)
@@ -229,6 +238,8 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// It starts while all connections are taken, and takes none. For a caller that bounds its requests itself.
+    pub ignores_request_limit: bool,
 }
 
 impl Default for Flags {
@@ -254,6 +265,7 @@ impl Default for Flags {
             h3_alt_svc_failed: false,
             redirect_credentials: RedirectCredentialsPolicy::SameOrigin,
             yields_to_other_requests: false,
+            ignores_request_limit: false,
         }
     }
 }
@@ -3739,7 +3751,11 @@ impl<'a> HTTPClient<'a> {
         };
         buf.reserve_exact(href.len());
         buf.extend_from_slice(href);
-        self.state.metadata = Some(HTTPResponseMetadata { response, url });
+        self.state.metadata = Some(HTTPResponseMetadata {
+            response,
+            url,
+            protocol: self.flags.protocol,
+        });
     }
 
     /// The idle timeout to arm for this request, in seconds (0 = disabled):

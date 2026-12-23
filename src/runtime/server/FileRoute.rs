@@ -16,6 +16,7 @@ use crate::server::file_response_stream::{
 };
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
 use bun_jsc::bun_string_jsc;
+use bun_telemetry_jsc::http_server::AnsweredRequest;
 
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
@@ -226,6 +227,12 @@ impl FileRoute {
     pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
+        let mut span = route
+            .server
+            .get()
+            .map_or_else(AnsweredRequest::default, |server| {
+                server.begin_span(&req, resp, route.as_ptr().cast_const().cast())
+            });
         let store = route.blob.store().unwrap().clone();
         let Some(path) = store.get_path() else {
             req.set_yield(true);
@@ -242,7 +249,8 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        let (file_type, offset, length) = match route.serve(fd.get(), path, &req, resp, method) {
+        let served = route.serve(fd.get(), path, &req, resp, method, &mut span);
+        let (file_type, offset, length) = match served {
             Serve::Done => return,
             Serve::File { offset, length } => (FileType::File, offset, Some(length)),
             Serve::UntilEof(file_type) => (file_type, 0, None),
@@ -256,7 +264,7 @@ impl FileRoute {
             file_type,
             offset,
             length,
-            owner: StreamOwner::FileRoute(route),
+            owner: StreamOwner::FileRoute(route, span),
         });
     }
 
@@ -267,6 +275,7 @@ impl FileRoute {
         req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
+        span: &mut AnsweredRequest,
     ) -> Serve {
         let (can_serve_file, offset, size, file_type) = 'brk: {
             let stat = match bun_sys::fstat(fd) {
@@ -346,6 +355,7 @@ impl FileRoute {
 
         req.set_yield(false);
 
+        span.set_status(status_code);
         write_status(resp, status_code);
         self.write_headers(resp);
 

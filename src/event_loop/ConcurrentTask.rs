@@ -124,6 +124,7 @@ pub mod task_tag {
         StreamPending,
         TCPSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<false>
         TLSSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<true>
+        Telemetry,
         ThreadSafeFunction,
         ThreadSafeFunctionRefRequest,
         UvHandleClose,            // an addon's uv_close

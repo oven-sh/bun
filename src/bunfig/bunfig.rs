@@ -481,6 +481,43 @@ impl Parser<'_, '_> {
             self.load_env_config(&env_expr)?;
         }
 
+        if matches!(
+            cmd,
+            CommandTag::RunCommand | CommandTag::AutoCommand | CommandTag::TestCommand
+        ) {
+            // [otel] — native OpenTelemetry (Bun.otel). OTEL_* environment variables override.
+            if let Some(expr) = json.get(b"otel") {
+                self.expect(&expr, ExprTag::EObject)?;
+                // The table's presence turns tracing on unless it says `enabled = false`.
+                let mut cfg = bun_telemetry_cold::config::Bunfig {
+                    enabled: Some(true),
+                    ..Default::default()
+                };
+                let owned = |s: &[u8]| bstr::ByteSlice::to_str_lossy(s).into_owned();
+                if let Some(e) = expr.get(b"enabled") {
+                    cfg.enabled = Some(self.expect_bool(&e)?);
+                }
+                if let Some(e) = expr.get(b"endpoint") {
+                    cfg.endpoint = Some(owned(self.expect_utf8(&e)?));
+                }
+                if let Some(e) = expr.get(b"serviceName") {
+                    cfg.service_name = Some(owned(self.expect_utf8(&e)?));
+                }
+                if let Some(h) = expr.get(b"headers") {
+                    for prop in self.expect_object(&h)?.properties.slice() {
+                        let (Some(k), Some(v)) = (prop.key.as_ref(), prop.value.as_ref()) else {
+                            continue;
+                        };
+                        let value = self.expect_utf8(v)?;
+                        if let Some(name) = k.as_string(self.bump) {
+                            cfg.headers.push((owned(name), owned(value)));
+                        }
+                    }
+                }
+                bun_telemetry_cold::config::set_bunfig(cfg);
+            }
+        }
+
         if cmd == CommandTag::RunCommand || cmd == CommandTag::AutoCommand {
             if let Some(expr) = json.get(b"serve") {
                 if let Some(port) = expr.get(b"port") {

@@ -1135,6 +1135,7 @@ fn on_unhandled_rejection(
     // and its processIsExiting guard stops shutdown() from running them twice.
     vm.exit_handler.exit_code.set(1);
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
+    virtual_machine::flush_telemetry(virtual_machine::TelemetryFlush::AtExit);
     let _ = worker.set_requested_terminate();
     // Request the stop as `exit()` does, and unwind to `run()`.
     vm.handle_ref().request_termination();

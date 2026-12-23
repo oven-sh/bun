@@ -71,6 +71,22 @@ group("calls", () => {
     function second(n, o) { const size = o.f(); return n < 0 ? { box: { size } } : first(n, "k" + size); }
     console.log(first(late(3e6), "").box.size);`),
   );
+  const busy = (x: string) =>
+    Array.from({ length: 40 }, (_, n) => `s = (s * ${n + 3} + (${x} % ${n + 7})) % 1009;`).join("");
+  agrees(
+    "tail calls that pass a record on from the end of a ring",
+    [[...SEALED, "--with", "records"]],
+    esm(`${LATE}
+    function burn(n) { return n ? burn(n - 1) + 1 : 0; }
+    function ping(n) { return n ? pong(n - 1) : finish(n); }
+    function pong(n) { return ping(n); }
+    function finish(n) { let s = n; ${busy("n")} return first({ x: n + 1.5, y: s + 2.5, z: 3 * n, w: s }, n); }
+    function first(p, n) { let s = burn(900); ${busy("p.x")} return n > 5 ? first(p, n - 1) + 1 : second(p, s); }
+    function second(p, s) { s += burn(900); ${busy("p.y")} return s < 0 ? second(p, 1) + 1 : last(s + p.x + p.z + p.w); }
+    function last(s) { return s; }
+    for (let n = 0; n < 5e3; n++) ping(n & 3);
+    console.log(new Set(Array.from({ length: 600 }, (_, n) => ping(6e5 + n))));`),
+  );
   const many = Array.from({ length: 40 }, (_, n) => "a" + n);
   agrees(
     "tail calls with many arguments",

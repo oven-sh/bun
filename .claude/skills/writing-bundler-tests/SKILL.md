@@ -105,20 +105,17 @@ Test ID format: `category/TestName` (e.g., `banner/CommentBanner`, `minify/Empty
 
 ## Dead Code Elimination (DCE)
 
-Add markers in source code:
+Put `KEEP` and `REMOVE` (or `FAIL` / `FAILED` / `DROP`) markers in emitted identifiers or strings — not comments, which the bundler strips:
 
 ```javascript
-// KEEP - this should survive
-const used = 1;
-
-// REMOVE - this should be eliminated
-const unused = 2;
+export const used = "KEEP"; // survives in bundle output
+const unused = "REMOVE";    // fails test if not eliminated
 ```
 
 ```typescript
 {
   dce: true,
-  dceKeepMarkerCount: 5,  // expected KEEP markers
+  dceKeepMarkerCount: 1,  // optional; defaults to the KEEP count in source files
 }
 ```
 

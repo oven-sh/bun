@@ -28,10 +28,10 @@ When exec args are present, build output is suppressed unless the build fails �
 
 ### Changes that don't require a build
 
-Edits to **TypeScript type declarations** (`packages/bun-types/**/*.d.ts`) do not touch any compiled code, so `bun bd` is unnecessary. The types test just packs the `.d.ts` files and runs `tsc` against fixtures — it never executes your build. Run it directly with the system Bun (an explicit exception to the "never use `bun test` directly" rule):
+Edits to **TypeScript type declarations** (`packages/bun-types/**/*.d.ts`) do not touch any compiled code, so `bun bd` is unnecessary. The types test just packs the `.d.ts` files and runs `tsc` against fixtures — it never executes your build. Run it directly with the system Bun (with `USE_SYSTEM_BUN=1` so `.claude/hooks/pre-bash-guard.js` allows `bun test`):
 
 ```sh
-bun test test/integration/bun-types/bun-types.test.ts
+USE_SYSTEM_BUN=1 bun test test/integration/bun-types/bun-types.test.ts
 ```
 
 This is an explicit exception to the "never use `bun test` directly" rule. There are no native changes for a debug build to pick up, so don't wait on one.
@@ -124,7 +124,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/sys/` - Cross-platform syscall wrappers (`file.rs`, `dir.rs`, `fd.rs`, `Error.rs`, `tmp.rs`) — the `bun.sys` equivalent
 - `src/malloc/` - the memory allocator, with mimalloc's C interface (`mi_*`); its `README.md` has the design
 - `src/collections/`, `src/threading/`, `src/paths/`, `src/semver/`, `src/sourcemap/` - shared utilities
-- `src/runtime/bin_entry/` - process entry point (`main`); `bun_runtime` is the root of the crate graph; every crate's rlib is an input of the final link
+- `src/runtime/bin_entry/` - process entry point (`main` in `bun_runtime`); `src/executable/` (`bun_executable`) is the root of the crate graph; every crate's rlib is an input of the final link
 - `src/runtime/cli/` - CLI argument parsing and command dispatch
 - `src/js_parser/`, `src/js_printer/` - JavaScript/TypeScript parsing and printing (each is its own crate; the lexer is `src/js_parser/lexer.rs`)
 - `src/bundler/transpiler.rs` - Wrapper around the parser/printer with sourcemap support
@@ -221,7 +221,7 @@ Several situational sections live in `.claude/docs/landing-prs.md` — read the 
 Requires the BuildKite CLI (`brew install buildkite/buildkite/bk`) and a read-scoped token in `BUILDKITE_API_TOKEN`. The repo's `.bk.yaml` sets the org/pipeline so `-p bun` is not needed.
 
 ```bash
-bun run ci:errors    # rendered test-failure output for this branch's latest build, [new] vs [also on main]
+bun run ci:errors    # rendered test-failure output for this branch's latest build, [new] vs [pre-existing]
 bun run ci:errors '#26173'          # or a PR number / URL / branch / build number
 bun run ci:status    # one-screen progress summary (job counts, failed jobs, failing tests so far)
 bun run ci:logs      # save full logs for every failed job to ./tmp/ci-<build>/

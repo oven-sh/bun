@@ -14,4 +14,4 @@ FAIL oxlint/vitest/prefer-importing-vitest-globals#15 messages differ
 454 cases have a fix that --fix holds back
 
 504 rules, 500 without failures, 0 not implemented
-27694 cases passed, 8 failed, 63 skipped
+27730 cases passed, 8 failed, 63 skipped

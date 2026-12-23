@@ -3,8 +3,10 @@
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
+import type { Script } from "./sandbox";
 
 export const TESTS = realpathSync(join(import.meta.dir, "../../../../test"));
+const SCRIPTS = join(TESTS, "../scripts");
 const HARNESS = join(TESTS, "harness.ts");
 const COMMON = join(TESTS, "js/node/test/common");
 const ts = require(join(TESTS, "../node_modules/typescript"));
@@ -142,10 +144,13 @@ export interface Program {
   isModule: boolean;
   /** It may start a worker, or load a file that no build would find. */
   needsDisk: boolean;
+  /** Code from the disk may load what it has resolved, which fails if another program has that in the executable. */
+  resolves: boolean;
   /** It changes how the other programs of its executable are loaded. */
   usesLoader: boolean;
   /** Otherwise it is a script, which passes if it ends well. */
   declaresTests: boolean;
+  execArgv?: string[];
 }
 
 export class Copies {
@@ -163,15 +168,23 @@ export class Copies {
     const key = relative(TESTS, path);
     return this.#programs.get(key) ?? this.ofText(key, path, read(path));
   }
+  ofChild(key: string, [path, text, execArgv, configs]: Script) {
+    const program = Object.assign(this.ofText(key, path, text, true, configs.length ? join(key, key) : key), {
+      execArgv,
+    });
+    for (const [name, text] of configs) writeFileSync(join(program.copy, "..", name), text);
+    return program;
+  }
   /** "path" is where the text believes that it is. */
-  ofText(key: string, path: string, text: string, isMain = false): Program {
+  ofText(key: string, path: string, text: string, isMain = false, copy = key): Program {
     if (this.#programs.has(key)) return this.#programs.get(key)!;
     const tree = parse(key, text);
     const program = {
       key,
-      copy: join(this.directory, key),
+      copy: join(this.directory, copy),
       isModule: ts.isExternalModule(tree) || /\.m[jt]s$/.test(key),
       needsDisk: /\bWorker\b/.test(text),
+      resolves: text.includes("require.resolve("),
       usesLoader: /['"](node:)?module['"]|\brequire\.(cache|extensions)/.test(text),
       declaresTests: /\.test\.\w+$/.test(key),
     };
@@ -214,7 +227,7 @@ export class Copies {
         replace(n, harness);
       } else if (target?.[0] === "/" && !target.startsWith(join(TESTS, "node_modules"))) {
         const isCode = /\.[cm]?[jt]sx?$/.test(target) && !n.parent.attributes;
-        const isOwn = target.startsWith(`${TESTS}/`) && !target.includes("node_modules");
+        const isOwn = [TESTS, SCRIPTS].some(root => target.startsWith(`${root}/`)) && !target.includes("node_modules");
         replace(n, quote(isCode && isOwn ? this.ofFile(target).copy : target));
       }
     };

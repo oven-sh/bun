@@ -33,7 +33,9 @@ setInterval(() => {
     try {
       const fields = readFileSync(`/proc/${pid}/stat`, "latin1").replace(/.*\) /s, "").split(" ");
       parents.set(pid, +fields[1]);
-      sizes.set(pid, +fields[21] * 4096);
+      // The pages of Bun itself would be counted for each process.
+      const [, resident, shared] = readFileSync(`/proc/${pid}/statm`, "latin1").split(" ").map(Number);
+      sizes.set(pid, (resident - shared) * 4096);
     } catch {}
   const totals = new Map<number, number>();
   for (let [pid, size] of sizes) {
@@ -53,6 +55,8 @@ export interface Order {
   drains?: boolean;
   startsEngine?: boolean;
 }
+/** What child.ts records. "configs" are the tsconfig.json next to it, and the files which that may extend. */
+export type Script = [path: string, text: string, execArgv: string[], configs: [name: string, text: string][]];
 export interface Launch {
   command: string[];
   order: Order;
@@ -118,7 +122,7 @@ export async function launch({ command, order, bun, children, limit, stats = "1"
   const file = Bun.file(log);
   let output = await file.slice(0, MAX_OUTPUT).text();
   if (file.size > MAX_OUTPUT) output += await file.slice(Math.max(MAX_OUTPUT, file.size - MAX_OUTPUT)).text();
-  const scripts: Record<string, [path: string, text: string]> = {};
+  const scripts: Record<string, Script> = {};
   if (!exitCode)
     for (const key of readdirSync(started))
       // The test may have ended while a child was starting.

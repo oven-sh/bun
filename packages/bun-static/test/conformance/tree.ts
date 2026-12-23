@@ -3,14 +3,16 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { entryOf, TESTS, type Program } from "./prepare";
-import { BUN, launch, Slots, type Launch, type Order } from "./sandbox";
+import { BUN, launch, Slots, type Launch, type Order, type Script } from "./sandbox";
 
 /** A build takes far longer than a test, so scripts share one. */
 const BATCH = 40;
 const slots = new Slots(Math.ceil(navigator.hardwareConcurrency / 2));
 
 export function batchesOf(programs: Program[]) {
-  const groups = Map.groupBy(programs, p => [p.isModule, p.needsDisk, p.usesLoader].join());
+  const groups = Map.groupBy(programs, p =>
+    p.needsDisk && p.resolves ? p.key : [p.isModule, p.needsDisk, p.usesLoader, p.execArgv].join(),
+  );
   return [...groups.values()].flatMap(all =>
     Array.from({ length: Math.ceil(all.length / BATCH) }, (_, n) => all.slice(n * BATCH, (n + 1) * BATCH)),
   );
@@ -45,12 +47,13 @@ export class Tree {
     if (error) throw new Error(error);
     return directory;
   }
-  async #compile(entry: string, outfile: string, needsDisk: boolean) {
+  async #compile(entry: string, outfile: string, { needsDisk, execArgv = [] }: Program) {
     const isStatic = this.compiler !== AOT;
     const args = isStatic
       ? [join(this.compiler!, "cli.ts"), entry, "-o", outfile]
       : ["compile", entry, "--outfile", outfile, "--no-script", "--define=process.env.NODE_ENV=process.env.NODE_ENV"];
     if (needsDisk && !this.flags.includes("--no-aot")) args.push(`--${isStatic ? "" : "aot-"}allow-code-from-disk`);
+    for (const option of execArgv) args.push(`--${isStatic ? "" : "compile-"}exec-argv=${option}`);
     const BUN_STATIC_COMPILER = isStatic ? await (this.#compiler ??= this.#compileCompiler()) : undefined;
     using _ = await slots.take();
     return await this.#tool([...args, ...this.flags], dirname(entry), { BUN_STATIC_COMPILER });
@@ -62,8 +65,8 @@ export class Tree {
       join(directory, name),
     );
     writeFileSync(entry, entryOf(programs));
-    if (!this.compiler) return programs.map(() => [this.bun, "--no-install", entry]);
-    const error = await this.#compile(entry, outfile, programs[0].needsDisk);
+    if (!this.compiler) return programs.map(({ execArgv = [] }) => [this.bun, "--no-install", ...execArgv, entry]);
+    const error = await this.#compile(entry, outfile, programs[0]);
     if (!error || programs.length === 1) return programs.map(() => error ?? [outfile]);
     const half = programs.length >> 1;
     const halves = [programs.slice(0, half), programs.slice(half)];
@@ -84,7 +87,7 @@ export interface Details extends Outcome {
   tests?: [id: string, name: string][];
   snapshots?: string[];
   /** Those of the children, by their keys. */
-  scripts?: Record<string, [path: string, text: string]>;
+  scripts?: Record<string, Script>;
 }
 export type RunOptions = Pick<Order, "test" | "startsEngine"> &
   Pick<Launch, "limit" | "stats"> & { children?: "recorded" | "compiled" };

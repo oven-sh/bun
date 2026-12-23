@@ -15,12 +15,6 @@ use crate::error::S3Error;
 /// A longer string is encoded in pieces, so that it is never held twice.
 const TEXT_PIECE: usize = 1 << 20;
 
-/// `Create` was answered with neither an upload id nor an error code.
-pub const NO_UPLOAD_ID: S3Error<'static> = S3Error {
-    code: b"UnknownError",
-    message: b"Failed to initiate multipart upload",
-};
-
 pub struct Upload {
     phase: Phase,
     /// No more bytes come.
@@ -335,7 +329,7 @@ impl Upload {
             }
             (Request::Create, Phase::Creating) => {
                 let Some(id) = UploadId::parse(text) else {
-                    return self.fail(NO_UPLOAD_ID);
+                    return self.fail(S3Error::NoUploadId);
                 };
                 self.phase = Phase::Sending(Sending {
                     id,

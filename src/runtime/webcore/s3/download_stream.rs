@@ -134,23 +134,14 @@ impl S3HttpDownloadStreamingTask {
             if !progress.is_done {
                 return;
             }
-            let mut code: &[u8] = b"UnknownError";
-            let mut message: &[u8] = b"an unexpected error has occurred";
-            let parsed;
             if let Some(req_err) = progress.request_error {
-                code = req_err.name().as_bytes();
-            } else {
-                let bytes = progress.body.list.as_slice();
-                if !bytes.is_empty() {
-                    message = bytes;
-                }
-                parsed = xml_response::parse_error(bytes);
-                if let Some(error) = &parsed {
-                    code = error.code.as_deref().unwrap_or(code);
-                    message = error.message.as_deref().unwrap_or(message);
-                }
+                return self.wrapper.on_error(&S3Error::Http(req_err));
             }
-            return self.wrapper.on_error(&S3Error { code, message });
+            let bytes = progress.body.list.as_slice();
+            let parsed = xml_response::parse_error(bytes);
+            return self
+                .wrapper
+                .on_error(&xml_response::server_error(bytes, parsed.as_ref()));
         }
 
         // dont report empty chunks if we have more data to read

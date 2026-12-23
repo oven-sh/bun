@@ -1,26 +1,25 @@
 //! JSC bridges for S3 signing errors. The pure error-code/message tables
 //! stay in `s3_signing/`; the `*JSGlobalObject`-taking variants live here.
 
+use std::borrow::Cow;
+
 use bstr::BStr;
 use bun_core::{String as BunString, StringView};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSPromise, JSValue, JsError};
 use bun_s3_signing::Error as SignError;
-use bun_s3_signing::error::{
-    self as s3_error, ErrorCodeAndMessage, get_sign_error_code_and_message, get_sign_error_message,
-};
+use bun_s3_signing::error::{self as s3_error, get_sign_error_message};
 
 pub(crate) use s3_error::S3Error;
 
-/// The code and the message of `err`. An endpoint without a host has the message that the environment loader made.
-pub(crate) fn sign_error_code_and_message(err: SignError) -> ErrorCodeAndMessage {
-    let mut error = get_sign_error_code_and_message(err);
-    if err == SignError::EndpointHasNoHost
-        && let Some(message) = VirtualMachine::get().env_loader().s3_endpoint_error()
+/// [`S3Error::message`], but for an endpoint without a host it shows the environment variable.
+pub(crate) fn message_for_script<'a>(err: &S3Error<'a>) -> Cow<'a, [u8]> {
+    if let S3Error::Sign(SignError::EndpointHasNoHost) = err
+        && let Some(endpoint) = VirtualMachine::get().env_loader().s3_endpoint_error()
     {
-        error.message = message;
+        return endpoint.to_string().into_bytes().into();
     }
-    error
+    err.message().into()
 }
 
 pub(crate) fn get_js_sign_error(err: SignError, global_this: &JSGlobalObject) -> JSValue {
@@ -46,7 +45,7 @@ pub(crate) fn get_js_sign_error(err: SignError, global_this: &JSGlobalObject) ->
         SignError::InvalidEndpoint | SignError::EndpointHasNoHost => global_this
             .err(
                 ErrorCode::S3_INVALID_ENDPOINT,
-                format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
+                format_args!("{}", BStr::new(&message_for_script(&S3Error::Sign(err)))),
             )
             .to_js(),
         SignError::InvalidSessionToken => global_this
@@ -87,7 +86,7 @@ pub(crate) fn throw_sign_error(err: SignError, global_this: &JSGlobalObject) -> 
         SignError::InvalidEndpoint | SignError::EndpointHasNoHost => global_this
             .err(
                 ErrorCode::S3_INVALID_ENDPOINT,
-                format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
+                format_args!("{}", BStr::new(&message_for_script(&S3Error::Sign(err)))),
             )
             .throw(),
         SignError::InvalidSessionToken => global_this
@@ -113,11 +112,11 @@ struct JSS3Error<'a> {
 }
 
 impl<'a> JSS3Error<'a> {
-    fn init(code: &[u8], message: &[u8], path: Option<&'a [u8]>) -> Self {
+    fn init(err: &S3Error, path: Option<&'a [u8]>) -> Self {
         Self {
             // lets make sure we can reuse code and message and keep it service independent
-            code: BunString::create_atom_if_possible(code),
-            message: BunString::create_atom_if_possible(message),
+            code: BunString::create_atom_if_possible(err.code()),
+            message: BunString::create_atom_if_possible(&message_for_script(err)),
             path: path.map_or(StringView::EMPTY, StringView::from_bytes),
         }
     }
@@ -139,7 +138,7 @@ pub(crate) fn s3_error_to_js(
     global_object: &JSGlobalObject,
     path: Option<&[u8]>,
 ) -> JSValue {
-    let value = JSS3Error::init(err.code, err.message, path).to_error_instance(global_object);
+    let value = JSS3Error::init(err, path).to_error_instance(global_object);
     debug_assert!(!global_object.has_exception());
     value
 }

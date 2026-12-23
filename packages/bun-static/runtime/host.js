@@ -13,6 +13,10 @@ const beforeSwitch = () => {};
 let exposesObjects = false;
 let nextId = 0;
 let sweepAt = 64;
+/** In a large table, the handles that have come since the last sweep have sweeps of their own before this count. */
+let fullSweepAt = 0;
+let youngStep = 0;
+const youngIds = [];
 let handleCount = 0;
 const handles = [];
 const exposed = new Map();
@@ -334,6 +338,7 @@ function receiveDeepMembers() {
 /** Settles a static promise with one of the engine. That holds the follower, which has nothing for it to see. */
 function followInEngine(promise, handle, narrow, isGift) {
   const settled = (isFulfilled, x) => {
+    retireFollower(follower);
     let value;
     try {
       if (!isFulfilled) throw x;
@@ -345,11 +350,19 @@ function followInEngine(promise, handle, narrow, isGift) {
     if (__open) settleNow(promise, true, value);
     else ($store(promise, "value", value), settleNow(promise, true));
   };
-  return (sendFollower(handle, settled, isGift), promise);
+  const follower = sendFollower(handle, settled, isGift);
+  return promise;
+}
+/** They may still have their wrappers. */
+const spareFollowers = [];
+function retireFollower(follower) {
+  "use shared";
+  follower.$$onSettled = undefined;
+  if (spareFollowers.length < 64) $push(spareFollowers, follower);
 }
 function sendFollower(handle, settled, isGift) {
   "use shared";
-  const follower = $create(null);
+  const follower = spareFollowers.length ? $pop(spareFollowers) : $create(null);
   follower.$$onSettled = settled;
   return (engine("watch", handle, follower, isGift), follower);
 }
@@ -398,6 +411,7 @@ function handleFor(id, isFunction) {
   const handle = newHandle(id, isFunction);
   while (handles.length <= id) $push(handles, undefined);
   $put(handles, id, handle);
+  if (!__inParts && sweepAt < fullSweepAt) $push(youngIds, id);
   return (handleCount++, handle);
 }
 /** Lets go of the objects whose wrappers are gone, and of the handles that only the table still has, each time it has doubled. */
@@ -409,14 +423,23 @@ function sweepTables() {
   $c_host_tidy();
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
   forgetContexts();
-  for (let id = 0; id < handles.length; id++) {
+  const isYoung = !__inParts && sweepAt > 0 && sweepAt < fullSweepAt;
+  const before = handleCount;
+  for (let n = 0, count = isYoung ? youngIds.length : handles.length; n < count; n++) {
+    const id = isYoung ? $at(youngIds, n) | 0 : n;
     const handle = $at(handles, id);
     if (handle === undefined) continue;
     const isKept = isPinned(handle);
     if ($c_host_release(id, +(!isKept && $c_has_one_owner($at(handles, id)))))
       ($put(handles, id, undefined), handleCount--);
   }
-  sweepAt = 2 * handleCount + leastSweep() + delay + (handles.length >> 3);
+  if (!isYoung) fullSweepAt = 2 * handleCount + leastSweep() + delay + (handles.length >> 3);
+  sweepAt = fullSweepAt;
+  if (__inParts) return;
+  // What they free dies young in the engine too.
+  youngStep = isYoung && 4 * (before - handleCount) < youngIds.length ? 4 * youngStep : 4096 + 16 * delay;
+  $truncate(youngIds, 0);
+  if (youngStep < 2 ** 18 && 4 * youngStep < handleCount) sweepAt = $min(sweepAt, handleCount + youngStep);
 }
 let lastSettling = 0;
 /** Even a young collection reads all of a dictionary that has changed. Returns how many handles pay for the time, unless that was an exception. */

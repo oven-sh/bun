@@ -36,7 +36,7 @@ struct Hosts final : JSC::HeapObserver {
   WTF::Vector<Builtin> builtins;
   // By address, with linear probing: an id, the complement of a place among the built-ins, or 0.
   WTF::Vector<i32> index;
-  u64 indexed = 0;
+  u64 indexed = 0, most_indexed = 0;
 
   Hosts() { grow_index(); }
   const Slot& operator[](u64 id) const { return slots[id]; }
@@ -58,6 +58,7 @@ struct Hosts final : JSC::HeapObserver {
   // The old one goes first.
   NEVER_INLINE void grow_index(void) {
     index.clear(), index.fill(0, std::max<u64>(256, indexed * (indexed < 1 << 16 ? 8 : 3)));
+    most_indexed = 5 * index.size() / (indexed < 1 << 15 ? 16 : 8);
     auto enter = [&](i32 entry) {
       u64 at = home_of(object_of(entry));
       while (index[at] > 0 || (index[at] && object_of(index[at]) != object_of(entry))) at = after(at);
@@ -66,7 +67,7 @@ struct Hosts final : JSC::HeapObserver {
     for (u32 n = 0; n < builtins.size(); n++) enter(~n);
     for (u32 id = 0; id < size(); id++) if (slots[id].has_object()) enter(id);
   }
-  void note_entry(void) { if (UNLIKELY(++indexed * (index.size() < 1 << 18 ? 16 : 8) > 5 * index.size())) grow_index(); }
+  void note_entry(void) { if (UNLIKELY(++indexed > most_indexed)) grow_index(); }
   void add_slot(void) { if (slots.append(Slot()); size() % RUN == 1) young.append(false); }
   void set(u32 id, JSObject* o) {
     slots[id].object = o, young[id / RUN] = true;

@@ -280,8 +280,8 @@ static B is_sweep_due(void) {
   u64 bytes = engine_size();
   BRIDGE.engine_bytes = std::min(BRIDGE.engine_bytes, bytes);
   // Next to several collections, one more costs little. The objects may have descriptors.
-  B is_cheap = ++BRIDGE.sent_objects > 32 + BRIDGE.hosts.size() / 4 && collections > BRIDGE.swept_at + 4;
-  if (!is_cheap && BRIDGE.sent_bytes <= 16 << 20 && bytes <= BRIDGE.engine_bytes + BRIDGE.engine_bytes / 8 + (16 << 20)) return false;
+  B is_cheap = ++BRIDGE.sent_objects > 32 + (BRIDGE.hosts.size() < 1 << 18 ? BRIDGE.hosts.size() / 4 : 2 * BRIDGE.hosts.size()) && collections > BRIDGE.swept_at + 4;
+  if (!is_cheap && BRIDGE.sent_bytes <= 16 << 20 && bytes <= BRIDGE.engine_bytes + BRIDGE.engine_bytes / 8 + (16 << 20) + 16 * BRIDGE.hosts.size()) return false;
   return BRIDGE.sent_bytes = BRIDGE.sent_objects = 0, BRIDGE.swept_at = collections, BRIDGE.engine_bytes = bytes, true;
 }
 static void end_round(void) { BRIDGE.round++, BRIDGE.recently_sent.shrink(0); }

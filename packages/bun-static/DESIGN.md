@@ -852,6 +852,7 @@ By the same measure, other long texts are not there twice:
 The bridge has a pointer for each handle, and an index of ids by address (`hosts.h`). A marking constraint keeps the objects alive, and a young collection only visits those that have been added since the last one.
 
 - **Parking.** If memory is short, a collection takes the Buffers and Uint8Arrays of less than 512 bytes that only their handles lead to, and their bytes stay in the table. Static code reads them there. One that is written or sent gets a new object. Nothing can tell, since weak keys are left out, and nothing is parked in a program that has loaded an addon or `bun:ffi`.
+- **New handles have sweeps of their own** in a large table, except in parts.
 - **The search for cycles** then leaves out handles whose objects lead to no others.
 - **A gift is taken apart as it is read.** Its long lists lose what the program has got, and the engine collects between two portions. If that does not make up for the copies, the rest stays in the engine.
 

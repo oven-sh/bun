@@ -85,8 +85,8 @@ impl<A: Allocator> BumpAlloc<A> {
         unsafe { core::slice::from_raw_parts_mut(self.alloc_bytes(layout.size()).cast(), len) }
     }
 
-    /// `size` is at most `isize::MAX`.
-    #[inline]
+    /// `size` is at most `isize::MAX`. Inlined at its 2,200 call sites, this adds about 60 KB of code.
+    #[inline(never)]
     fn alloc_bytes(&self, size: usize) -> *mut u8 {
         let size = size.next_multiple_of(ALIGN);
         let start = self.cursor.get();
@@ -98,8 +98,7 @@ impl<A: Allocator> BumpAlloc<A> {
     }
 
     fn fits_in_shared_chunk(&self, start: *mut u8, size: usize) -> bool {
-        // The sum cannot wrap: `size` is capped, and no x64 or arm64 user address is within the cap of `usize::MAX`.
-        size <= MAX_BLOCK_SIZE_IN_SHARED_CHUNK && start.wrapping_add(size) <= self.end.get()
+        size <= MAX_BLOCK_SIZE_IN_SHARED_CHUNK && size <= self.end.get().addr() - start.addr()
     }
 
     #[cold]

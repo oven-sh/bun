@@ -1839,7 +1839,7 @@ describe("bundler", () => {
     files: {
       "in.js": `require('./foo')`,
       // As in Node.js, where "require" is a parameter. esbuild expects undefined.
-      "foo.js": `var require; if (typeof require !== 'function') throw 'fail'`,
+      "foo.js": `var require; if (!(require instanceof Function)) throw 'fail'`,
     },
     run: true,
   });
@@ -2264,7 +2264,6 @@ describe("bundler", () => {
     bundleErrors: {
       "/in.js": [`Could not resolve: "./Dir1/file.js"`, `Could not resolve: "./dir2/file.js"`],
     },
-    run: true,
   });
   // Warn when importing something inside node_modules
   itBundled("extra/CaseSensitiveImport4", {

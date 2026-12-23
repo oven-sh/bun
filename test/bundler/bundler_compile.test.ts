@@ -506,7 +506,11 @@ describe("bundler", () => {
     },
   ];
 
-  for (const scenario of esmBytecodeScenarios) {
+  const withoutSplitting = esmBytecodeScenarios.map(it => ({ ...it, chunks: undefined }));
+  const withSplitting = esmBytecodeScenarios
+    .filter(it => it.chunks !== undefined)
+    .map(it => ({ ...it, name: `${it.name}+splitting` }));
+  for (const scenario of [...withoutSplitting, ...withSplitting]) {
     for (const minify of [false, true]) {
       itBundled(`compile/ESMBytecode+${scenario.name}${minify ? "+minify" : ""}`, {
         compile: true,

@@ -541,7 +541,36 @@ describe.concurrent("Bun REPL", () => {
     });
   });
 
+  test("a block sets _ and can be copied", async () => {
+    const { stdout, outputs, stderr, exitCode } = await runRepl(["5", "{ 1 + 1 }", "_", ".copy { 2 + 2 }", ".exit"]);
+    expect(outputs).toEqual(["5", "2", "2", "Copied 1 characters to clipboard"]);
+    expect(stdout).toContain(`\x1b]52;c;${btoa("4")}\x07`);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
   describe("error handling", () => {
+    test("reports the mistake and not the type before it", async () => {
+      const { outputs, stderr, exitCode } = await runRepl(["let a: number = 1 +* 2", "_error.message", ".exit"]);
+      expect(outputs).toEqual([expect.stringMatching(/\^\nerror: Unexpected \*$/), '"Unexpected *"']);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test("does not take null or undefined that is thrown for a result", async () => {
+      const { outputs, stderr, exitCode } = await runRepl([
+        "5",
+        "throw null",
+        "[_, _error]",
+        "throw undefined",
+        "_error",
+        ".exit",
+      ]);
+      expect(outputs).toEqual(["5", "null", "[ 5, null ]", "undefined", "undefined"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
     test("reports errors and keeps running", async () => {
       const { stdout, outputs, stderr, exitCode } = await runRepl([
         "(1 + ))",
@@ -553,7 +582,7 @@ describe.concurrent("Bun REPL", () => {
         ".exit",
       ]);
       expect(outputs).toEqual([
-        "SyntaxError: Unexpected token ')'",
+        "1 | (1 + ))\n         ^\nerror: Unexpected )",
         "ReferenceError: undefinedVariable is not defined",
         '"custom error"',
         "error: boom",
@@ -993,6 +1022,61 @@ describe.concurrent("Bun REPL", () => {
       expect(exitCode).toBe(0);
     });
 
+    test.each([
+      ["-p", "{ a: 1 } // comment", "{\n  a: 1,\n}\n"],
+      ["-p", "{ 1 + 1 }", "2\n"],
+      ["-p", "{ function f() {} }", "undefined\n"],
+      ["-p", "{ ({ value: 1 }) }", "{\n  value: 1,\n}\n"],
+      ["-p", "{ Promise.resolve(1) }", "Promise { <resolved> }\n"],
+      ["-p", "1 + 1; <!-- comment", "2\n"],
+      ["-e", "{ setImmediate(() => console.log('later')) }", "later\n"],
+      ["-e", "{ let a: number = 1; console.log(a) }", "1\n"],
+      ["-e", "{ console.log(await 1) }", "1\n"],
+      ["-p", "{ let a: number = 1; { a } }", "1\n"],
+      ["-p", "{ let a = 1; await (async () => a)() }", "1\n"],
+      ["-p", "{ class A {}; new Set<A>([new A()]).size }", "1\n"],
+    ])("%s %j runs to its end and exits with code 0", async (flag, script, stdout) => {
+      expect(await runReplWith([flag, script])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["throw null", "", "null\n"],
+      ["throw undefined", "", "undefined\n"],
+      ["{ throw null }", "", "null\n"],
+      [
+        "{ console.log('once'); eval('(') }",
+        "once\n",
+        expect.stringContaining("SyntaxError: Unexpected end of script"),
+      ],
+      ["{ let a = 1 +* 2 }", "", expect.stringContaining("error: Unexpected *\n    at [repl]:1:14")],
+      ["{ let a: number = 1 +* 2 }", "", expect.stringContaining("error: Unexpected *\n    at [repl]:1:22")],
+      ["{ a: 1 as number, b: +* 2 }", "", expect.stringContaining("^\nerror: Unexpected *\n    at [repl]:1:23")],
+      ["const a = 1; a = 2; await 0", "", expect.stringContaining(`error: Cannot assign to "a"`)],
+      ["await 1 +* 2", "", expect.stringContaining("error: Unexpected *\n    at [repl]:1:10")],
+      ["import a from 'b", "", expect.stringContaining("error: Unterminated string literal\n    at [repl]:1:15")],
+      [
+        "let a: number;\nconsole.log(a",
+        "",
+        expect.stringContaining(`error: Expected ")" but found end of file\n    at [repl]:2:13`),
+      ],
+    ])("-e %j says what is wrong and exits with code 1", async (script, stdout, stderr) => {
+      expect(await runReplWith(["-e", script])).toEqual({ stdout, stderr, exitCode: 1 });
+    });
+
+    test.skipIf(isWindows)("-e reports a syntax error in a script that is not UTF-8", async () => {
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", `exec "$0" repl -e "$(printf '"\\251\\377\\377\\342\\202"; const = 1')"`, bunExe()],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining(`error: Expected identifier but found "="`),
+        exitCode: 1,
+      });
+    });
+
     test("-e with thrown error writes to stderr and exits with code 1", async () => {
       const { stdout, stderr, exitCode } = await runReplWith(["-e", "throw new Error('boom')"]);
       expect(stdout).toBe("");
@@ -1004,7 +1088,7 @@ describe.concurrent("Bun REPL", () => {
     test("-e with syntax error writes to stderr and exits with code 1", async () => {
       const { stdout, stderr, exitCode } = await runReplWith(["-e", "const ="]);
       expect(stdout).toBe("");
-      expect(stderr).toMatch(/^SyntaxError: Unexpected token '='/);
+      expect(stderr).toContain(`error: Expected identifier but found "="`);
       expect(exitCode).toBe(1);
     });
 
@@ -1957,6 +2041,23 @@ describe.skipIf(isWindows).concurrent("REPL history file permissions", () => {
     expect(await Bun.file(historyPath).text()).toBe(`1 + 1\n${secret}\n`);
     expect(statSync(historyPath).mode & 0o777).toBe(0o600);
   });
+});
+
+// Dropping a million lines one by one from the front takes minutes.
+test.concurrent.each([999, 1000, 1001, 1_000_000])("loads the newest 1000 lines of a history of %d", async count => {
+  // A line that repeats the last one is not added, so this shows what was loaded.
+  using dir = tempDir("repl-history-long", {
+    ".bun_repl_history": Buffer.alloc((count - 2) * 4, "old\n") + "new\n\n.history\n",
+  });
+  const { outputs, stderr, exitCode } = await runRepl([".history", ".exit"], { home: String(dir) });
+  const loaded = Math.min(count, 1000);
+  expect(outputs[0].split(/\n */).slice(-3)).toEqual([
+    `${loaded - 2}  old`,
+    `${loaded - 1}  new`,
+    `${loaded}  .history`,
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
 });
 
 test("skips the history file when $HOME is longer than PATH_MAX", async () => {

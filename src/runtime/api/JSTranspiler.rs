@@ -1,6 +1,5 @@
 //! `Bun.Transpiler` — single-file transform/scan over the JS parser.
 
-use bun_alloc::ArenaVecExt as _;
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use std::io::Write as _;
@@ -12,7 +11,7 @@ use crate::generated_bindgen::transpiler::{
 };
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
-use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
+use bun_alloc::Arena;
 use bun_ast::Expr;
 use bun_ast::Loader;
 use bun_ast::{ImportRecord, ImportRecordFlags};
@@ -1008,11 +1007,7 @@ impl JSTranspiler {
         // (whose AST may hold slices into the source). A stack-local `Vec` would drop at
         // the end of this fn and leave dangling references.
         let processed_code: &'p [u8] = if config.repl_mode && is_likely_object_literal(code) {
-            let mut buf = ArenaVec::<u8>::with_capacity_in(code.len() + 2, arena);
-            buf.push(b'(');
-            buf.extend_from_slice(code);
-            buf.push(b')');
-            buf.into_bump_slice()
+            arena.alloc_slice_copy(&parenthesized(code))
         } else {
             code
         };
@@ -1376,6 +1371,11 @@ impl JSTranspiler {
         self.scan_pass_result.set(scan_pass_result.recycle());
         result
     }
+}
+
+/// `code` can end in a comment.
+pub(crate) fn parenthesized(code: &[u8]) -> Vec<u8> {
+    [b"(", code, b"\n)"].concat()
 }
 
 /// Heuristic used by the REPL: returns true if `code` starts with `{` (after

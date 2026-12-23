@@ -1421,14 +1421,16 @@ function runAfterHooks() {
   const hooks = afterHooks;
   afterHooks = [];
   let thrown = null;
+  const before = currentRule;
   for (const entry of hooks) {
     try {
       currentRule = entry;
       entry.once.after();
     } catch (error) {
-      thrown ??= { error };
+      thrown ??= { error, entry };
     }
   }
+  currentRule = thrown?.entry ?? before;
   if (thrown !== null) throw thrown.error;
 }
 

@@ -660,6 +660,26 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
     timeout,
   );
 
+  test.each([
+    ["a listener", `{ create: () => ({ Identifier() { throw new Error("thrown"); } }) }`],
+    ["an after hook", `{ createOnce: () => ({ Identifier() {}, after() { throw new Error("thrown"); } }) }`],
+  ])(
+    "names the rule that threw in %s, not the last rule with an after hook",
+    async (_, throws) => {
+      const rules = `{ throws: ${throws}, last: { createOnce: () => ({ Identifier() {}, after() {} }) } }`;
+      const { stderr, exitCode } = await lint(
+        {
+          "eslint.config.mjs": `export default [{ plugins: { demo: { rules: ${rules} } }, rules: { "demo/throws": "error", "demo/last": "error" } }];`,
+          "a.js": "a;\n",
+        },
+        ["a.js"],
+      );
+      expect(stderr).toEndWith(`Rule: "demo/throws"`);
+      expect(exitCode).toBe(2);
+    },
+    timeout,
+  );
+
   // oxlint 1.87 prints the same two reports.
   test(
     "after runs once per file, even if another rule's create threw for the previous file",

@@ -400,6 +400,9 @@ fn write_pieces<'a>(
                 write_behind_end(file, behind, size + inside.len() as u64).map_err(Write)?;
             }
             (Piece::Length(length), _) => file.pwrite_all(&length, size as i64).map_err(Write)?,
+            (Piece::SectionHeaders(headers), _) => {
+                file.pwrite_all(&headers, size as i64).map_err(Write)?
+            }
             (Piece::Zeros(count), _) => {
                 let mut written: u64 = 0;
                 while written < count {

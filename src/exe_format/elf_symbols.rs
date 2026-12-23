@@ -3,9 +3,9 @@ use core::mem::{offset_of, size_of};
 use bun_core::slice_to_nul;
 
 use crate::elf::{
-    EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE,
-    SHN_LORESERVE, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB, STT_FUNC, read_ehdr,
-    validate_elf64_le,
+    EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, POINTER_SECTION_NAME, SHF_EXECINSTR,
+    SHN_LORESERVE, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB, STT_FUNC, pointer_section,
+    pointer_slot_behind, read_ehdr, validate_elf64_le,
 };
 use crate::image::KnownSection;
 use crate::{align_up, read_struct, write_struct};
@@ -134,8 +134,10 @@ struct SectionTable {
     headers: Vec<u8>,
     names: Vec<u8>,
     names_index: usize,
+    /// The first section named `.bun`: where the payload starts. A payload with compiled code has one for each of its segments.
     bun_index: u16,
     bun_address: u64,
+    has_pointer_section: bool,
     symbols_index: Option<usize>,
 }
 
@@ -194,6 +196,7 @@ fn read_section_table(
     }
     let bun_name = KnownSection::Payload.names().elf;
     let mut bun: Option<(u16, u64)> = None;
+    let mut has_pointer_section = false;
     let mut symbols_index: Option<usize> = None;
     for index in 0..shnum {
         let shdr = read_section_header(&headers, index);
@@ -201,9 +204,10 @@ fn read_section_table(
             return None;
         }
         let name = names.get(shdr.sh_name as usize..).map(slice_to_nul);
-        if name == Some(bun_name) {
+        if name == Some(bun_name) && bun.is_none() {
             bun = Some((index as u16, shdr.sh_addr));
         }
+        has_pointer_section |= name == Some(POINTER_SECTION_NAME);
     }
     let (bun_index, bun_address) = bun?;
     Some(SectionTable {
@@ -212,6 +216,7 @@ fn read_section_table(
         names_index,
         bun_index,
         bun_address,
+        has_pointer_section,
         symbols_index,
     })
 }
@@ -271,26 +276,10 @@ fn find_pointer_section(
     sh_name: u32,
 ) -> Option<Elf64_Shdr> {
     let previous_section = read_section_header(headers, (bun_index as usize).checked_sub(1)?);
-    if previous_section.sh_type == SHT_NOBITS || previous_section.sh_flags & SHF_ALLOC == 0 {
-        return None;
-    }
-    let previous_section_end = (previous_section.sh_addr).checked_add(previous_section.sh_size)?;
-    let address = previous_section_end.checked_next_multiple_of(8)?;
-    let offset = (previous_section.sh_offset).checked_add(address - previous_section.sh_addr)?;
+    let (address, offset) = pointer_slot_behind(&previous_section)?;
     let mut stored = [0u8; 8];
     let is_pointer = read(offset, &mut stored) && u64::from_le_bytes(stored) == bun_address;
-    is_pointer.then_some(Elf64_Shdr {
-        sh_name,
-        sh_type: SHT_PROGBITS,
-        sh_flags: SHF_ALLOC | SHF_WRITE,
-        sh_addr: address,
-        sh_offset: offset,
-        sh_size: 8,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 8,
-        sh_entsize: 0,
-    })
+    is_pointer.then(|| pointer_section(sh_name, address, offset))
 }
 
 fn append_string_table(tail: &mut TailBuilder, sh_name: u32, symbol_names: &[u8]) -> Elf64_Shdr {
@@ -467,18 +456,33 @@ pub fn symbols_tail(
         names_index,
         bun_index,
         bun_address,
+        has_pointer_section,
         symbols_index: _,
     } = sections;
     let shnum = ehdr.e_shnum as usize;
     let first_new_name = names.len() as u32;
     let pointer_name = first_new_name + POINTER_NAME;
-    let pointer = find_pointer_section(&mut read, &headers, bun_index, bun_address, pointer_name);
+    let pointer = match has_pointer_section {
+        true => None,
+        false => find_pointer_section(&mut read, &headers, bun_index, bun_address, pointer_name),
+    };
 
     let symbols = SymbolTable::parse(table)?;
     let count = symbols.len();
     let symbol_names = symbols.names;
     let code = symbols.code_address(bun_address, image_offset)?;
     let code_bytes = symbols.code_size as u64;
+    // The section that holds the code: `.bun` itself, or the one of the payload's executable segment.
+    let holds_code = |index: &usize| {
+        let shdr = read_section_header(&headers, *index);
+        let name = names.get(shdr.sh_name as usize..).map(slice_to_nul);
+        name == Some(KnownSection::Payload.names().elf)
+            && shdr.sh_addr <= code
+            && code - shdr.sh_addr < shdr.sh_size
+    };
+    let bun_index = (0..shnum)
+        .find(holds_code)
+        .map_or(bun_index, |index| index as u16);
 
     let symtab_size = SYMBOL_ENTRY_SIZE * (count + 1);
     let own_size = own_symbols
@@ -541,7 +545,7 @@ pub fn symbols_tail(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::elf::ElfFile;
+    use crate::elf::{ElfFile, SHF_ALLOC, SHF_WRITE, SHT_NOBITS};
     use crate::elf_ranges::tests::toy_elf;
     use crate::image::Architecture;
 

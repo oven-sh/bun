@@ -270,6 +270,37 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
     }
 }
 
+/// The section over BUN_COMPILED, the word that holds the payload's address. `.bun` names the payload, and a tool that
+/// writes a file from its section headers (GNU strip, objcopy) keeps no byte that no section names.
+pub(crate) const POINTER_SECTION_NAME: &[u8] = b".bun.pointer";
+
+pub(crate) fn pointer_section(sh_name: u32, address: u64, file_offset: u64) -> Elf64_Shdr {
+    Elf64_Shdr {
+        sh_name,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_WRITE,
+        sh_addr: address,
+        sh_offset: file_offset,
+        sh_size: size_of::<u64>() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    }
+}
+
+/// The address and the file offset of BUN_COMPILED in a file whose `.bun` names the payload: the linker put it behind
+/// `previous`, the section before `.bun`. Whoever asks checks that the word there holds the payload's address.
+pub(crate) fn pointer_slot_behind(previous: &Elf64_Shdr) -> Option<(u64, u64)> {
+    if previous.sh_type == SHT_NOBITS || previous.sh_flags & SHF_ALLOC == 0 {
+        return None;
+    }
+    let previous_end = previous.sh_addr.checked_add(previous.sh_size)?;
+    let address = previous_end.checked_next_multiple_of(8)?;
+    let file_offset = (previous.sh_offset).checked_add(address - previous.sh_addr)?;
+    Some((address, file_offset))
+}
+
 pub(crate) struct BunSectionInfo {
     /// File offset of the .bun section's data (sh_offset).
     pub(crate) file_offset: u64,
@@ -370,15 +401,38 @@ fn host_uses_nix_store_interpreter() -> bool {
             false
         }
 
+        /// `size` bytes of `file` at `offset`: out of `first`, the start of the file, or read into `more`.
+        fn bytes_of_file<'a>(
+            file: &bun_sys::File,
+            first: &'a [u8],
+            more: &'a mut Vec<u8>,
+            offset: u64,
+            size: u64,
+        ) -> Option<&'a [u8]> {
+            const LONGEST: u64 = 64 * 1024;
+            let end = offset.checked_add(size)?;
+            if end <= first.len() as u64 {
+                return first.get(usize::lossless_from(offset)..usize::lossless_from(end));
+            }
+            if size > LONGEST {
+                return None;
+            }
+            more.resize(usize::lossless_from(size), 0);
+            let is_read = matches!(file.pread_all(more, offset), Ok(count) if count == more.len());
+            is_read.then_some(&more[..])
+        }
+
         fn self_interp_is_nix_store() -> bool {
-            // 4 KiB is enough: PT_INTERP on a glibc-linked binary points into
+            // 4 KiB is enough for a bun as linked: PT_INTERP on a glibc-linked binary points into
             // the first page. Read just the leading bytes to avoid slurping
-            // the whole bun binary.
+            // the whole bun binary. In an executable whose table grew (`ProgramHeaderTable::write`)
+            // the table or the path ends behind them, and is read where it is.
             let mut buf = [0u8; 4096];
             let exe = bun_core::zstr!("/proc/self/exe");
-            let Ok(n) = bun_sys::File::open(exe, bun_sys::O::RDONLY, 0)
-                .and_then(|file| file.read(&mut buf))
-            else {
+            let Ok(file) = bun_sys::File::open(exe, bun_sys::O::RDONLY, 0) else {
+                return false;
+            };
+            let Ok(n) = file.read(&mut buf) else {
                 return false;
             };
             let data = &buf[..n];
@@ -388,29 +442,29 @@ fn host_uses_nix_store_interpreter() -> bool {
 
             let ehdr = read_ehdr(data);
             let phdr_size = size_of::<Elf64_Phdr>();
-            let table_end = (ehdr.e_phoff)
-                .saturating_add((ehdr.e_phnum as u64).saturating_mul(phdr_size as u64));
-            if table_end > data.len() as u64 {
+            let table_size = (ehdr.e_phnum as u64).saturating_mul(phdr_size as u64);
+            let (mut table_behind, mut interp_behind) = (Vec::new(), Vec::new());
+            let Some(table) =
+                bytes_of_file(&file, data, &mut table_behind, ehdr.e_phoff, table_size)
+            else {
                 return false;
-            }
+            };
 
-            for i in 0..ehdr.e_phnum as usize {
-                let off = usize::lossless_from(ehdr.e_phoff) + i * phdr_size;
-                let phdr: Elf64_Phdr = read_struct(&data[off..][..phdr_size]);
+            for entry in table.chunks_exact(phdr_size) {
+                let phdr: Elf64_Phdr = read_struct(entry);
                 if phdr.p_type != PT_INTERP {
                     continue;
                 }
-
-                let interp_off = usize::lossless_from(phdr.p_offset);
-                let interp_sz = usize::lossless_from(phdr.p_filesz);
-                let is_interp_in_data = interp_off
-                    .checked_add(interp_sz)
-                    .is_some_and(|interp_end| interp_end <= data.len());
-                if !is_interp_in_data {
+                let Some(interp) = bytes_of_file(
+                    &file,
+                    data,
+                    &mut interp_behind,
+                    phdr.p_offset,
+                    phdr.p_filesz,
+                ) else {
                     return false;
-                }
-
-                let interp = slice_to_nul(&data[interp_off..][..interp_sz]);
+                };
+                let interp = slice_to_nul(interp);
                 return interp.starts_with(b"/nix/store/") || interp.starts_with(b"/gnu/store/");
             }
             false

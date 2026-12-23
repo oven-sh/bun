@@ -169,6 +169,12 @@ describe.each(dataAsConst)("test.each", (a, b, c) => {
 expect().pass();
 expect().fail();
 
+expectType(expect.fail).is<(message?: string) => never>();
+if (Math.random() > 2) expect.fail();
+if (Math.random() > 2) expect.fail("message");
+// @ts-expect-error
+if (Math.random() > 2) expect.fail(1, 2);
+
 expectType(expect()).is<import("bun:test").Matchers<undefined>>();
 expectType(expect<string>()).is<import("bun:test").Matchers<string | undefined>>();
 expectType(expect("")).is<import("bun:test").Matchers<string>>();

@@ -1890,6 +1890,152 @@ describe("toHaveResolved and friends", () => {
   });
 });
 
+describe("expect.fail", () => {
+  function thrownBy(fn: () => unknown) {
+    try {
+      fn();
+    } catch (error) {
+      const { name, message } = error as Error;
+      return { name, message, isError: error instanceof Error };
+    }
+    throw new Error("expected the function to throw");
+  }
+  const fail = (...args: unknown[]) => (expect.fail as (...args: unknown[]) => never)(...args);
+
+  test("throws an AssertionError with the message", () => {
+    expect(thrownBy(() => expect.fail("boom"))).toEqual({ name: "AssertionError", message: "boom", isError: true });
+  });
+
+  test.each([
+    ["no argument", []],
+    ["undefined", [undefined]],
+    ["null", [null]],
+    ["an empty string", [""]],
+    ["0", [0]],
+    ["false", [false]],
+    ["NaN", [NaN]],
+  ])("the default message replaces %s", (_, args) => {
+    expect(thrownBy(() => fail(...args))).toEqual({ name: "AssertionError", message: "expect.fail()", isError: true });
+  });
+
+  test("converts any other message to a string", () => {
+    for (const [message, string] of [
+      [new Error("inner"), "Error: inner"],
+      [42, "42"],
+      [{ toString: () => "custom" }, "custom"],
+    ] as const) {
+      expect(thrownBy(() => fail(message))).toEqual({ name: "AssertionError", message: string, isError: true });
+    }
+  });
+
+  test("an error from the conversion propagates", () => {
+    const error = new RangeError("from toString");
+    const message = {
+      toString() {
+        throw error;
+      },
+    };
+    expect(() => fail(message)).toThrow(error);
+    expect(thrownBy(() => fail(Symbol("a")))).toEqual({
+      name: "TypeError",
+      message: "Cannot convert a symbol to a string",
+      isError: true,
+    });
+  });
+
+  test("uses only the first argument, and no receiver", () => {
+    const { fail: detached } = expect as { fail: (...args: unknown[]) => never };
+    expect(thrownBy(() => detached("first", "second", "third"))).toEqual({
+      name: "AssertionError",
+      message: "first",
+      isError: true,
+    });
+  });
+
+  test.concurrent("fails the test, in every module that exports expect", async () => {
+    const { stdout, stderr, results, exitCode } = await runTests({
+      "fail.test.ts": `
+        import { expect, test } from "vitest";
+        import * as bun from "bun:test";
+        import * as jest from "@jest/globals";
+        test("one function", ({ expect: contextExpect }) => {
+          console.log(typeof expect.fail, [bun.expect.fail, jest.expect.fail, contextExpect.fail].map(fail => fail === expect.fail).join(" "));
+        });
+        test("with a message", () => { expect.fail("boom"); });
+        test("without a message", () => { expect.fail(); });
+        test("after an await", async () => { await 1; expect.fail("later"); });
+        test("from the context", ({ expect }) => { expect.fail("context"); });
+        test("expect.extend can replace it", () => {
+          expect.extend({ fail: () => ({ pass: true, message: () => "" }) });
+          expect.fail("replaced");
+        });
+      `,
+    });
+    expect(stdout.split("\n")[1]).toBe("function true true true");
+    expect(results).toEqual([
+      "(pass) one function",
+      "(fail) with a message",
+      "(fail) without a message",
+      "(fail) after an await",
+      "(fail) from the context",
+      "(pass) expect.extend can replace it",
+    ]);
+    for (const message of ["boom", "expect.fail()", "later", "context"]) {
+      expect(stderr).toContain(`AssertionError: ${message}\n`);
+    }
+    expect(stderr).not.toContain("TypeError");
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("doesn't count as an assertion", async () => {
+    const { results, stderr, exitCode } = await runTests({
+      "count.test.ts": `
+        import { expect, test } from "bun:test";
+        function caught() {
+          try {
+            expect.fail();
+          } catch (error) {
+            if (error.name !== "AssertionError" || error.message !== "expect.fail()") throw error;
+          }
+        }
+        test("hasAssertions", () => { expect.hasAssertions(); caught(); });
+        test("assertions(1)", () => { expect.assertions(1); caught(); });
+        test("assertions(0)", () => { expect.assertions(0); caught(); });
+      `,
+    });
+    expect(results).toEqual(["(fail) hasAssertions", "(fail) assertions(1)", "(pass) assertions(0)"]);
+    expect(stderr).not.toContain("TypeError");
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("works outside of bun test", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { expect } = Bun.jest(import.meta.path);
+        for (const message of ["boom", ""]) {
+          try {
+            expect.fail(message);
+          } catch (e) {
+            console.log(JSON.stringify({ name: e.name, message: e.message, isError: e instanceof Error }));
+          }
+        }`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe(
+      '{"name":"AssertionError","message":"boom","isError":true}\n' +
+        '{"name":"AssertionError","message":"expect.fail()","isError":true}\n',
+    );
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+});
+
 afterAll(() => {
   // expect.getState() returns a shared object, so remove the keys this file put on it.
   for (const key of ["vitestApisFirst", "vitestApisSecond", "vitestApisDirect", "7"]) delete expect.getState?.()[key];

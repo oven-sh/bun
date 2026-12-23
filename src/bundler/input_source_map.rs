@@ -7,7 +7,8 @@ use bun_core::strings;
 use bun_paths::Path;
 use bun_resolver::DataURL;
 use bun_sourcemap::input_source_map::{Budget, InputSourceMap, SourceLocation};
-use bun_sys::{Fd, File, FileKind, O};
+use bun_sourcemap::url::file_path_from_url;
+use bun_sys::{Fd, File};
 
 /// In proportion to the file, because any number of files can link to one map.
 fn budget_for(source: &Source, is_dependency: bool) -> Budget {
@@ -71,22 +72,11 @@ impl<'a> Reader<'a> {
         // Checked first because on Windows it is enough to open `\\host\share` to log in to it.
         bun_paths::strip_prefix(path, self.root).filter(|it| !strings::contains_char(it, 0))?;
 
-        let does_not_block = if cfg!(windows) {
-            0
-        } else {
-            O::NONBLOCK | O::NOCTTY
-        };
-        let file = File::open(
-            &Path::from(path),
-            O::RDONLY | O::CLOEXEC | does_not_block,
-            0,
-        )
-        .ok()?;
-        if file.kind().ok()? != FileKind::File || !self.really_contains(&file)? {
+        let (file, size) = File::open_regular(&Path::from(path)).ok()??;
+        if !self.really_contains(&file)? {
             return None;
         }
 
-        let size = file.get_end_pos().ok()?;
         budget.spend(size).ok()?;
         let mut contents = vec![0; size];
         let len = file.read_all(&mut contents).ok()?;
@@ -105,34 +95,6 @@ impl<'a> Reader<'a> {
         let mut buffer = bun_paths::path_buffer_pool::get();
         Some(bun_paths::strip_prefix(real_path, root.get_path(&mut buffer).ok()?).is_some())
     }
-}
-
-/// The file that `url` names, relative to `dir`. `None` if it has a host, or a scheme other than `file:`.
-fn file_path_from_url(dir: &[u8], url: &[u8]) -> Option<Path> {
-    let has_drive = |path: &[u8]| {
-        cfg!(windows)
-            && matches!(path, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-    };
-    let has_scheme = strings::index_of_any(url, b":/").and_then(|i| url.get(i)) == Some(&b':');
-    let path = match url.strip_prefix(b"file://") {
-        Some(rest) => {
-            Some(strings::trim_prefix(rest, b"localhost")).filter(|it| it.starts_with(b"/"))?
-        }
-        // Tools that are older than the specification write absolute paths.
-        None if has_scheme && !has_drive(url) => return None,
-        None => url,
-    };
-    let path = bun_url::PercentEncoding::decode_lenient_alloc(path);
-    let path = match &*path {
-        path if !strings::is_valid_utf8(path) => return None,
-        [] | [b'/' | b'\\', b'/' | b'\\', ..] => return None,
-        [b'/', rest @ ..] if has_drive(rest) => rest,
-        path => path,
-    };
-    Some(Path::resolve(&[
-        dir,
-        &bun_paths::portable::from_portable_rooted(path),
-    ]))
 }
 
 /// `Err` is the reason why the map that `comment` links to is invalid. A missing map is not an error.

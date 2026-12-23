@@ -121,6 +121,33 @@ impl File {
         let dir = dir.as_fd();
         openat_a(dir, path, flags, mode).map(Self::from_fd)
     }
+    /// Opens `path` to read it, if it is a regular file: the file and its size. `Ok(None)` for a directory, a named
+    /// pipe or a device. To open a named pipe waits for a writer, and to read a device can block.
+    pub fn open_regular(path: &ZStr) -> Maybe<Option<(Self, usize)>> {
+        let does_not_block = if cfg!(windows) {
+            0
+        } else {
+            O::NONBLOCK | O::NOCTTY
+        };
+        let file = Self::open(path, O::RDONLY | does_not_block, 0)?;
+        #[cfg(windows)]
+        let size = {
+            if file.kind()? != FileKind::File {
+                return Ok(None);
+            }
+            file.get_end_pos()?
+        };
+        // One `fstat` gives the kind and the size.
+        #[cfg(not(windows))]
+        let size = {
+            let stat = file.stat()?;
+            if kind_from_mode(stat.st_mode as Mode) != FileKind::File {
+                return Ok(None);
+            }
+            usize::try_from(stat.st_size).unwrap_or(0)
+        };
+        Ok(Some((file, size)))
+    }
     /// snake_case alias for [`File::openat`].
     #[inline]
     pub fn open_at(dir: impl AsFd, path: &[u8], flags: i32, mode: Mode) -> Maybe<Self> {

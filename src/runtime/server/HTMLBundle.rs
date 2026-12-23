@@ -83,6 +83,20 @@ impl HTMLBundle {
 /// Deprecated: use Route instead.
 pub(crate) type HTMLBundleRoute = Route;
 
+pub(crate) fn source_map_option(
+    mode: Option<bun_options_types::schema::api::SourceMapMode>,
+    is_development: bool,
+) -> bundler_options::SourceMapOption {
+    // Production defaults to no sourcemaps so original sources are not served publicly.
+    if let Some(mode) = mode {
+        bundler_options::SourceMapOption::from_api(Some(mode))
+    } else if is_development {
+        bundler_options::SourceMapOption::Linked
+    } else {
+        bundler_options::SourceMapOption::None
+    }
+}
+
 /// An HTMLBundle can be used across multiple server instances, an
 /// HTMLBundle.Route can only be used on one server, but is also
 /// reference-counted because a server can have multiple instances of the same
@@ -332,14 +346,7 @@ impl Route {
         let xform = &vm.transpiler.get().options.transform_options;
         let args = vm.transpiler.get().options.cli_args();
 
-        // Production defaults to no sourcemaps so original sources are not served publicly.
-        let source_map = if let Some(mode) = args.serve_sourcemap {
-            bundler_options::SourceMapOption::from_api(Some(mode))
-        } else if is_development {
-            bundler_options::SourceMapOption::Linked
-        } else {
-            bundler_options::SourceMapOption::None
-        };
+        let source_map = source_map_option(args.serve_sourcemap, is_development);
         let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
         // The server keeps the files of every build, and a map is as big as its style sheet.
         config.output.omit_css_sourcemaps = args.serve_sourcemap.is_none();

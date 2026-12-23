@@ -895,6 +895,7 @@ declare namespace $Node {
       target?: string;
       experimentalCss?: boolean;
       experimentalHtml?: boolean;
+      sourcemap?: Bun.BuildConfig["sourcemap"];
     }
     /** `build`: the object that `runSetupFunction` makes. */
     type Setup = (build: object) => void | Promise<void>;

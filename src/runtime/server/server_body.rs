@@ -20,6 +20,7 @@ use crate::webcore::fetch::request_init::HeadersInit;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, AnyBlob, Blob, FetchHeaders, Request, Response, request};
 use ::bstr::BStr;
+use bun_bundler::options::SourceMapOption;
 use bun_collections::HashMap;
 use bun_core::{Output, fmt as bun_fmt};
 use bun_core::{String as BunString, StringView, Utf8Bytes, strings};
@@ -519,7 +520,7 @@ pub(crate) enum GetOrStartLoadResult<'a> {
 pub(crate) enum ServePluginsCallback<'a> {
     HtmlBundleRoute(&'a RefPtr<html_bundle::Route>),
     /// The calling server's DevServer.
-    DevServer,
+    DevServer(SourceMapOption),
 }
 
 impl ServePlugins {
@@ -579,7 +580,7 @@ impl ServePlugins {
                         ServePluginsCallback::HtmlBundleRoute(route) => {
                             html_bundle_routes.push(html_bundle::PendingBuild::new(route.clone()));
                         }
-                        ServePluginsCallback::DevServer => {
+                        ServePluginsCallback::DevServer(_) => {
                             // one dev server per server
                             debug_assert!(this.dev_server.get().is_none_or(|s| s == server));
                             this.dev_server.set(Some(server));
@@ -594,15 +595,26 @@ impl ServePlugins {
                     };
                 }
             }
+            let source_map = match cb {
+                ServePluginsCallback::HtmlBundleRoute(_) => html_bundle::source_map_option(
+                    global.bun_vm().transpiler.cli_args().serve_sourcemap,
+                    server.config().is_development(),
+                ),
+                ServePluginsCallback::DevServer(source_map) => source_map,
+            };
             // could jump to any branch if synchronously resolved
-            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+            if let Err(err) = this_ref.load_and_resolve_plugins(global, source_map) {
                 this.handle_on_reject(global, global.take_exception(err));
             }
         }
     }
 
     /// After an `Err` the state is `Pending`.
-    fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
+    fn load_and_resolve_plugins(
+        self: &RefPtr<Self>,
+        global: &JSGlobalObject,
+        source_map: SourceMapOption,
+    ) -> JsResult<()> {
         let unqueued = self.state.replace(ServePluginsState::Pending {
             promise: jsc::JSPromiseStrong::init(global),
             plugin: None,
@@ -634,11 +646,22 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
+        let source_map_js = BunString::static_(match source_map {
+            SourceMapOption::None => "none",
+            SourceMapOption::Inline => "inline",
+            SourceMapOption::External => "external",
+            SourceMapOption::Linked => "linked",
+        })
+        .to_js(global)?;
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(
+                    plugin_js_array,
+                    bunfig_folder_bunstr,
+                    source_map_js,
+                )
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {

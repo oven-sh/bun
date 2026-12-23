@@ -44,6 +44,11 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
       expect((await within(16000, "threads")).join()).not.toContain("scavenger");
       expect((await within(2000, "threads")).join()).toContain("scavenger");
     });
+    test("looks for no cycles through a script's typed arrays", async () => {
+      const [length, peak] = await within(350, "handles");
+      expect(length).toBe("15000");
+      expect(+peak).toBeLessThan(350);
+    }, 120_000);
     test("copies a large answer once", async () => {
       const [length, peak] = await within(2000, "answer");
       expect(length).toBe("200000000");

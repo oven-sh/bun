@@ -37,7 +37,7 @@ static i64 dyn_trace_tables(u64 extent) {
   struct { R list; std::span<Taken> taken; } tables[3] {};
   for (u32 n = 0; n < 3; n++) tables[n].list = bridge_lists[n].list;
   Joint& j = joint();
-  j.edges.length = j.named = 0;
+  j.edges.length = j.named = 0, j.exposed.shrink(0), j.handles.shrink(0);
   B is_tested = STRESSING || program.inspects, was_full = false;
   i64 held_bytes = -1;
   auto take_out = [&](Marker& m) {
@@ -50,7 +50,7 @@ static i64 dyn_trace_tables(u64 extent) {
       B goes_by_cards = m.is_young() && LEN(R_P(list)) > (is_tested ? 1 << 11 : 1 << 15);
       for (u32 n = 0; n < LEN(R_P(list)); n++)
         if (u64 at = (u64)all.at(n); goes_by_cards && !*card_of(at) && !earlier_cards[at / CARD]) n += (CARD - 1 - at % CARD) / all.size;
-        else if (V o = all.first(n); m.is_dead(o)) *end = { 0, (R)o, n }, memcpy(&end++->bytes, all.at(n), all.size), memset(all.at(n), 0, all.size);
+        else if (V o = all.first(n); m.is_dead(o) && (list != tables[HANDLES].list || host_is_traced(n, LEN(R_P(list))))) *end = { 0, (R)o, n }, memcpy(&end++->bytes, all.at(n), all.size), memset(all.at(n), 0, all.size);
       taken = { first, end };
     }
   };

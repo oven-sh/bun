@@ -20,6 +20,14 @@ if (process.argv[2] === "answer") {
   console.log(headers.get("content-length"), peak());
   server.stop(true);
 }
+// Only the engine leads to these handles.
+if (process.argv[2] === "handles") {
+  const [holder, make] = runInNewContext("[{}, () => new Uint8Array(1)]");
+  holder.lists = Array.from({ length: 100 }, () => []);
+  for (let n = 0; n < 1.5e6; n++) holder.lists[n % 100].push(make());
+  Bun.gc(true);
+  console.log(holder.lists[0].length, peak());
+}
 // A long string crosses when the process may only have a few more mappings.
 if (process.argv[2] === "mappings") {
   const { mmap, munmap } = dlopen("libc.so.6", {

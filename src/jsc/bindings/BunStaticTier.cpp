@@ -672,7 +672,7 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
     if (embedded.hasWorkers && hasOwnImage() && !getenv(names.beBun))
-        Natives::Threads::startZygote();
+        REMOVABLE(Natives::Threads::startZygote)();
     // The main thread has read all that.
     if (Natives::Threads::pidOfProgram)
         return;

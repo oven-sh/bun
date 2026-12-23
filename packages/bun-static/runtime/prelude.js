@@ -3197,8 +3197,18 @@ function iterateAsync(source) {
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));
-  return lifted(iterator, iterator.next);
+  return unbound(lifted(iterator, iterator.next));
 }
+/** Its methods need no receiver. If a loop passed it to a "next" that may be the engine's, inference would take it for exposed. */
+class UnboundIterator {
+  constructor(methods) {
+    this.next = methods.next;
+    this.return = methods.return;
+    this.throw = methods.throw;
+  }
+}
+const unbound = methods => (__open ? methods : new UnboundIterator(methods));
+const receiverOfSteps = iterator => (iterator instanceof UnboundIterator ? undefined : iterator);
 const lifted = (iterator, next) => ({
   next: (...x) => liftedStep(iterator, next, true, ...x),
   return: (...x) => liftedStep(iterator, iterator.return, false, ...x),

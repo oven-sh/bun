@@ -411,7 +411,7 @@ function stepsOfStream(iterator) {
   if (!$c_host_is_usual_iterator(idOf(iterator) | 0)) return iterator;
   const next = iterator.next;
   if (!isStepOfStream(next, iterator)) return iterator;
-  return { next: () => stepInStream(hostOnly(next), iterator), return: x => iterator.return(x) };
+  return unbound({ next: () => stepInStream(hostOnly(next), iterator), return: x => iterator.return(x) });
 }
 /** As in static_tier/stepping.h. */
 const Stepped = { NOT: 0, ITEM: 1, RESULT: 2, ERROR: 3 };

@@ -1538,9 +1538,13 @@ export class Lowering {
     this.emit("store", [this.frame, value], VALUE);
     return this.afterYield(this.suspend());
   }
+  #receiverOfSteps(iterator: Reg) {
+    return this.snapshot.open ? iterator : this.helper("receiverOfSteps", iterator);
+  }
   delegateAsync(source: Reg): Reg {
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const iterator = this.helper("iterateAsync", source);
+    const receiver = this.#receiverOfSteps(iterator);
     const next = member(iterator, "next");
     const [mode, sent] = [this.const(0), this.const(undefined)];
     const returns = () => this.emit("seq", [mode, this.const(1)]);
@@ -1565,13 +1569,13 @@ export class Lowering {
           this.if(
             this.is(close, "%nullish"),
             undefined,
-            () => void this.await(this.call(close, iterator, { regs: [], spread: false })),
+            () => void this.await(this.call(close, receiver, { regs: [], spread: false })),
           );
         },
       ),
     );
     let step!: Reg;
-    const given = this.call(method, iterator, { regs: [sent], spread: false });
+    const given = this.call(method, receiver, { regs: [sent], spread: false });
     const item = this.awaitStep(given, last => ((step = last), this.jump(done)));
     this.if(
       this.invoke(this.promise, HIDDEN + "yield", item),
@@ -1737,15 +1741,16 @@ export class Lowering {
   }
   iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
     const iterator = this.helper("iterateAsync", source);
+    const receiver = this.#receiverOfSteps(iterator);
     const isDirect = this.entersContext && this.helper("stepsDirectly", source);
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const result = (method: Reg) =>
-      this.helper("iteratorResult", this.await(this.call(method, iterator, this.args([]))));
+      this.helper("iteratorResult", this.await(this.call(method, receiver, this.args([]))));
     const next = member(iterator, "next");
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
     if (this.#sharesJobs) this.helper("offerStep", this.isJob, next);
-    const given = this.call(next, iterator, this.args([]));
+    const given = this.call(next, receiver, this.args([]));
     if (this.#sharesJobs) this.helper("takeStep");
     const value = this.awaitStep(given, () => this.jump(done), isDirect || undefined, this.mayGoOn || this.#sharesJobs);
     const leave = () => {

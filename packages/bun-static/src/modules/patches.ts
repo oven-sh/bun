@@ -8,7 +8,7 @@ import { sectionsOf } from "./sections";
 const REQUIRED = /require\("(?:node:)?([\w/]+)"\)/g;
 const plain = (name: string) => name.replace(/^node:/, "");
 
-/** The functions of those modules that a file seems to replace. A parameter counts if it is called like the module. */
+/** The functions of those modules that a file seems to replace. A first parameter counts if it is called like the module. */
 export function* patchesIn(text: string, modules: Set<string>) {
   for (const module of modules) {
     if (!text.includes(module) || !isBuiltin(`node:${module}`) || /^(process|console|module)$/.test(module)) continue;
@@ -16,7 +16,9 @@ export function* patchesIn(text: string, modules: Set<string>) {
     const variables = text
       .matchAll(RegExp(` = (?<=([\\w$]+) = )${call}[,;]`, "g"))
       .map(([, name]) => RegExp.escape(name));
-    const holder = `(?<![\\w$.])(?:${[call, `${module}\\d*`, ...new Set(variables)].join("|")})`;
+    const parameters =
+      text.match(RegExp(`(?<=\\()${module}\\d*(?=[\\w, ]*\\) (=>|\\{))(?<!(if|while) \\(\\w+)`, "g")) ?? [];
+    const holder = `(?<![\\w$.])(?:${[call, ...new Set([...variables, ...parameters])].join("|")})`;
     const stores = RegExp(`${holder}(?:\\.(\\w+) = |, "(\\w+)", |\\[[\\w$]+\\] = )`, "g");
     const keys = new Set(text.matchAll(stores).map(([, key, quoted]) => key ?? quoted ?? ""));
     if (keys.delete("")) for (const [, word] of text.matchAll(/"(\w+)"/g)) keys.add(word);
@@ -41,9 +43,13 @@ export function unseenPatches(source: string, metafile: Bun.BuildMetafile, conte
     [entry],
     path => contents.get(path)?.flatMap(i => (i.kind === "dynamic-import" ? [] : i.file)) ?? [],
   );
-  return (modules.size ? sectionsOf(source, metafile) : []).flatMap(({ path, start, end }) =>
-    [...patchesIn(source.slice(start, end), modules)]
-      .filter(([module, key]) => named.get(module)!.includes(key) && (loaded.has(path) || !early.has(module)))
-      .map(([module, key]) => ({ path, name: `${module}.${key}`, isLate: !early.has(module) })),
-  );
+  // Otherwise that package patches a copy.
+  const counts = (path: string) => !path.includes("/graceful-fs/") || source.includes(".gracefulify(");
+  return (modules.size ? sectionsOf(source, metafile) : [])
+    .filter(({ path }) => counts(path))
+    .flatMap(({ path, start, end }) =>
+      [...patchesIn(source.slice(start, end), modules)]
+        .filter(([module, key]) => named.get(module)!.includes(key) && (loaded.has(path) || !early.has(module)))
+        .map(([module, key]) => ({ path, name: `${module}.${key}`, isLate: !early.has(module) })),
+    );
 }

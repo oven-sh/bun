@@ -124,6 +124,14 @@ An access runs at full speed when the compiler knows every shape the object can 
 
 Aim for no warnings rather than 100%. Each access counts once, however often it runs, and notes lower the percentage too. Bun counts after optimization, so the total can move when you change nearby code. The first line of `--explain=json` has the full totals, and `needNoFix` says how many accesses the percentage skips.
 
+The report covers the code your program reaches from its entry point. A function that nothing calls isn't compiled, so its accesses aren't counted, even if it's exported. When no access in your code is counted, this line stands in place of the percentage:
+
+```txt
+The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.
+```
+
+The entry point of a library prints it if it only declares its exports. If it also runs code when it loads, such as a CommonJS `exports.name = value` assignment, it gets a percentage for that code alone. Either way, run the report on [an app that calls the exports](/compiler/libraries#publish-a-package-with-its-types) instead.
+
 ## Other reports
 
 | Flag                    | Lists                                                       |
@@ -132,6 +140,8 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 | `--explain=guards`      | [Type guards that can fail at runtime](/compiler/debugging) |
 | `--explain=guards-json` | The same guards, one JSON object per line                   |
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
+
+`--explain=guards` covers the same code: it doesn't list a guard in a function that nothing calls.
 
 You can pass `--explain` more than once. In `Bun.build`, `compile: { explain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 

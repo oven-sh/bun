@@ -35,7 +35,7 @@ import {
 import { DOUBTS } from "./doubts";
 import { FIXED_LINKS, type CompiledPart, type Front } from "./front";
 import { BUILT, SPARE, UNUSED } from "./groups";
-import { Island } from "./island";
+import { Island, spread } from "./island";
 import { countersFor, LeadTable } from "./leads";
 import { checkLinked, originalsOf } from "./linked";
 import { markOf, placeMatchers, type CompiledPattern, type LoweredMatchers, type Matchers } from "./matchers";
@@ -922,6 +922,7 @@ export class Linker {
     let size = start;
     for (const n of order)
       size = (starts[n] = align(size, column(n, ALIGNMENT))) + column(n, COLUMNS + CODE) - column(n, CODE);
+    size = spread(starts, size);
     const island = new Island(starts, start, size, table.size, () =>
       assembled.reduce(
         (sum, { calls }) => calls.reduce((n, word) => n + +(word >= FIRST_PIECE), sum),

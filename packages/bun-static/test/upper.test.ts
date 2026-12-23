@@ -327,6 +327,25 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  // A branch on ARM64 reaches 128 MB, and the cards begin after 216.
+  test.each(["127", "160", "213"])(
+    "is there for %s MB of code",
+    async BUN_STATIC_CODE_MB => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+          import ${JSON.stringify(MIXED)};
+          const symbols = Array.from({ length: process.argv[3] }, () => Symbol());
+          console.log(symbols.every((symbol, n) => typeof symbol === "symbol" && symbol !== symbols[n - 1]));`,
+      });
+      await build(cwd, "main.mjs", "inference", { BUN_STATIC_CODE_MB, BUN_STATIC_LOWER_HEAP: "3" });
+      const expected = await run(cwd, [bunExe(), "main.mjs", "5", "0"]);
+      // So many symbols fill the room in front of the code.
+      for (const limit of ["", "ulimit -v 12000000;"])
+        expect(await run(cwd, ["sh", "-c", limit + "./main 5 9e6"])).toBe(expected);
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "may begin at any point, without %s",
     async without => {

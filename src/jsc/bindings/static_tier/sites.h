@@ -215,7 +215,14 @@ static std::span<const u32> sites_of_runtime(void) { return {}; }
 constexpr u64 NEARBY = 1 << 19, ROOM_NEARBY = RUNTIME_HAS_SITES && Stub::REACH < CODE ? (2 << 20) - NEARBY : 0;
 extern "C" char __executable_start[];
 // The other stubs follow the code. The average one takes half of this.
-static u64 end_of_stubs(void) { return std::min(CODE + program.code_size + MAX_STUB / 2 * (program.site_count + sites_of_runtime().size()) + SEGMENT, CARDS - sizeof(Desk) - SEGMENT) & -SEGMENT; }
+INLINE u64 room_for_stubs(void) { return MAX_STUB / 2 * (program.site_count + sites_of_runtime().size()) + SEGMENT; }
+constexpr u64 LAST_END_OF_STUBS = CARDS - sizeof(Desk) - SEGMENT;
+static u64 end_of_stubs(void) { return std::min(CODE + program.code_size + room_for_stubs(), LAST_END_OF_STUBS) & -SEGMENT; }
+// Long code lacks the room there, or the reach. So it has some in front too, and new symbols go to the heap sooner.
+static u64 end_of_symbols(void) {
+  if (program.code_size + room_for_stubs() + SEGMENT < std::min(Stub::REACH, LAST_END_OF_STUBS - CODE)) return WIDE_UNITS;
+  return WIDE_UNITS - (std::min(room_for_stubs() + 2 * SEGMENT, (WIDE_UNITS - IMAGE - program.data_size) / 4 * 3) & -SEGMENT);
+}
 
 // No code is changed in place. A copy takes the place of each stretch of pages in one step, so other threads may be running it.
 class Patcher {
@@ -223,12 +230,13 @@ class Patcher {
   struct Stretch { u64 start, end; };
   WTF::Vector<Site> sites;
   WTF::Vector<Stretch> stretches;
-  B is_nearby;
-  u64 page = getpagesize(), stubs = is_nearby ? NEARBY : CODE + program.code_size, size_of_copies = 0, size = 0;
+  // The stubs in front of the executable, in front of the code, and behind it.
+  struct Area { std::span<Site> sites; B calls; u64 start, size; } areas[3] {};
+  u64 page = getpagesize(), size_of_copies = 0, size = 0;
   WTF::HashMap<u64, u32> routines;
 
-  u8* write(auto& stub, u8* to, WordForm form, u32 position) {
-    if constexpr (ROOM_NEARBY > 0) if (is_nearby) return stub.write_call(to, form, position, routines);
+  u8* write(auto& stub, u8* to, WordForm form, B calls, u32 position) {
+    if constexpr (requires { stub.write_call(to, form, position, routines); }) if (calls) return stub.write_call(to, form, position, routines);
     return stub.write(to, form);
   }
   // An executable may be trimmed of a function, whose addresses then have nothing, or traps.
@@ -237,11 +245,11 @@ class Patcher {
       if (segment.p_type == PT_LOAD && segment.p_flags & PF_X && address - segment.p_vaddr < segment.p_filesz) return Stub((u8*)address).size;
     return false;
   }
-  B plan(void) {
+  B find_sites(void) {
     auto site_for = [](u32 entry, u32 start) { return Site { start + entry % (1 << FORM_SHIFT), WordForm(entry >> FORM_SHIFT) }; };
     if (!sites.tryReserveCapacity(sites_of_runtime().size() + program.site_count)) return false;
-    for (u32 entry : sites_of_runtime()) if (Site site = site_for(entry, 0); is_nearby == !!ROOM_NEARBY && is_present(site.address)) sites.append(site);
-    for (u64 n = 0; n < program.site_count && !is_nearby; n++) sites.append(site_for(UNTYPED(u32, notes + program.sites + 4 * n), CODE));
+    for (u32 entry : sites_of_runtime()) if (Site site = site_for(entry, 0); is_present(site.address)) sites.append(site);
+    for (u64 n = 0; n < program.site_count; n++) sites.append(site_for(UNTYPED(u32, notes + program.sites + 4 * n), CODE));
     std::ranges::sort(sites, {}, &Site::address);
     for (Site site : sites) {
       Stub stub((u8*)(u64)site.address);
@@ -249,23 +257,48 @@ class Patcher {
       // All of the generated code is there to be copied.
       if (stretches.isEmpty() || (start > stretches.last().end && stretches.last().start < CODE)) stretches.append({ start, start });
       size_of_copies += end - std::exchange(stretches.last().end, end);
-      alignas(4) u8 trial[MAX_STUB];
-      size += stub.jump(write(stub, trial, site.form, size), 0) - trial;
     }
-    u64 end = stubs + (size = (size + page - 1) & -page);
-    if (size += size_of_copies; sites.isEmpty()) return true;
-    return end <= (is_nearby ? std::min(NEARBY + ROOM_NEARBY, (u64)__executable_start) : end_of_stubs()) && end < sites[0].address + Stub::REACH && sites.last().address + 4 < stubs + Stub::REACH;
+    return true;
+  }
+  B fit(Area& area, std::span<Site> own, B calls, u64 from, u64 to) {
+    i64 length = 0, least = INT32_MAX, most = INT32_MIN;
+    for (routines.clear(); Site site : own) {
+      Stub stub((u8*)(u64)site.address);
+      alignas(4) u8 trial[MAX_STUB];
+      least = std::min(least, length - site.address);
+      length += stub.jump(write(stub, trial, site.form, calls, length), 0) - trial;
+      most = std::max(most, length - site.address);
+    }
+    length = (length + page - 1) & -page;
+    i64 start = to < CODE ? to - length : from, reach = Stub::REACH - MAX_STUB;
+    area = { own, calls, (u64)start, (u64)length };
+    return own.empty() || (from + length <= to && start + least > -reach && start + most < reach);
+  }
+  B plan(u64 behind_symbols) {
+    auto all = sites.mutableSpan(), nearby = all.first(ROOM_NEARBY ? all.size() - program.site_count : 0), rest = all.subspan(nearby.size());
+    if (!fit(areas[0], nearby, true, NEARBY, std::min(NEARBY + ROOM_NEARBY, (u64)__executable_start))) return false;
+    for (B calls : { false, true })
+      for (u64 parts = 16, n = 0; n <= parts; n++) {
+        // The stubs for that much of the code come in front.
+        u64 count = n ? std::ranges::lower_bound(rest, CODE + program.code_size / parts * n, {}, &Site::address) - rest.begin() : 0;
+        if (!fit(areas[2], rest.subspan(count), calls, CODE + program.code_size, end_of_stubs())) continue;
+        if (!fit(areas[1], rest.first(count), calls, behind_symbols, WIDE_UNITS)) break;
+        return size = size_of_copies + areas[0].size + areas[1].size + areas[2].size, true;
+      }
+    return false;
   }
   void fill(u8* copy) {
-    u8 *first = copy + size_of_copies, *at = first;
-    routines.clear();
-    for (Site* site = sites.begin(); auto [start, end] : stretches) {
-      for (memcpy(copy, (P)start, end - start); site < sites.end() && site->address < end; site++) {
-        Stub stub((u8*)(u64)site->address);
-        stub.jump(copy + (site->address - start), stubs + (at - first) - site->address);
-        at = write(stub, at, site->form, at - first), at = stub.jump(at, site->address + stub.size - (stubs + (at - first)));
+    u8* first = copy;
+    for (auto [start, end] : stretches) memcpy(first, (P)start, end - start), first += end - start;
+    for (Stretch* stretch = stretches.begin(); Area& area : areas) {
+      u8* at = first;
+      for (routines.clear(); Site site : area.sites) {
+        for (; site.address >= stretch->end; stretch++) copy += stretch->end - stretch->start;
+        Stub stub((u8*)(u64)site.address);
+        stub.jump(copy + (site.address - stretch->start), area.start + (at - first) - site.address);
+        at = write(stub, at, site.form, area.calls, at - first), at = stub.jump(at, site.address + stub.size - (area.start + (at - first)));
       }
-      copy += end - start;
+      first += area.size;
     }
   }
   // The memory is shared, so that it outlasts MADV_DONTNEED like the file whose place it takes.
@@ -286,21 +319,20 @@ class Patcher {
   }
 
 public:
-  explicit Patcher(B is_nearby = false) : is_nearby(is_nearby) {}
   // Without success, the program goes on below 4 GB, which patched sites are right for too.
-  [[gnu::cold, gnu::noinline]] B run(void) {
-    static std::optional<B> outcomes[2];
-    auto& outcome = outcomes[is_nearby];
-    if (ROOM_NEARBY && !is_nearby && !Patcher(true).run()) return false;
-    if (outcome || !plan()) return outcome == true;
+  [[gnu::cold, gnu::noinline]] B run(u64 behind_symbols) {
+    static std::optional<B> outcome;
+    if (outcome || !find_sites()) return outcome == true;
     if (sites.isEmpty()) return true;
-    // A lean process has not reserved their place.
-    static B has_place;
-    if (!(has_place = has_place || !lean.is_on || map_at(stubs, size - size_of_copies, PROT_NONE))) return false;
+    if (!plan(behind_symbols)) return *(outcome = false);
+    // Nothing is reserved in front of the executable, or by a lean process.
+    static B has_place[3];
+    for (u32 n = 0; n < (lean.is_on ? 3 : 1); n++) if (!(has_place[n] = has_place[n] || map_at(areas[n].start, areas[n].size, PROT_NONE))) return false;
     u8* code = make_code(-1) ?: make_code_in_file();
     if (!code) return false;
-    auto move = [](u8* from, u64 to, u64 size) { return mremap(from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (P)to) != MAP_FAILED; };
-    B has_moved = move(code + size_of_copies, stubs, size - size_of_copies);
+    auto move = [](u8* from, u64 to, u64 size) { return !size || mremap(from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (P)to) != MAP_FAILED; };
+    B has_moved = true;
+    for (u8* stubs = code + size_of_copies; Area& area : areas) has_moved = has_moved && move(stubs, area.start, area.size), stubs += area.size;
     for (auto [start, end] : stretches) has_moved = has_moved && move(code, start, end - start), code += end - start;
     return *(outcome = has_moved);
   }

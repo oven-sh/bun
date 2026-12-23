@@ -5,6 +5,15 @@ import { FIRST_FUNCTION } from "./outline";
 const REACH = +(process.env.BUN_STATIC_REACH ?? 2 ** 27);
 const bitsOf = (distance: number) => (distance / 4) & 0x3ffffff;
 
+/** For tests: leaves gaps, so that the code takes so many megabytes. Returns its end. */
+export function spread(offsets: Uint32Array, end: number) {
+  const extra = 2 ** 20 * +(process.env.BUN_STATIC_CODE_MB ?? 0) - end;
+  if (extra <= 0) return end;
+  const first = offsets.reduce((least, at) => Math.min(least, at));
+  for (const n of offsets.keys()) offsets[n] += (((offsets[n] - first) / (end - first)) * extra) & -64;
+  return end + extra;
+}
+
 export class Island {
   size = 0;
   #start = 0;

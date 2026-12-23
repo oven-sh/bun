@@ -160,7 +160,7 @@ static void add_far_symbols(P example, u32 count) {
 RARE void add_symbols(P example) {
   // After the last search, and after the last one with a full collection.
   static u64 used_bytes, live_bytes;
-  B is_full = NEW_SYMBOLS + symbol_bytes >= (P)WIDE_UNITS || (program.acts_large && may_go_outside() && !FENCING);
+  B is_full = NEW_SYMBOLS + symbol_bytes >= (P)end_of_symbols() || (program.acts_large && may_go_outside() && !FENCING);
   u64 least = is_prebuilding && !CHECKING ? 1 << 20 : 0, all_bytes = symbol_bytes + 16 * far_symbols.length;
   // One that the engine or the registry has too takes far more room.
   u64 paired = 128 * (numbered_symbols + (the_bridge ? BRIDGE.own_symbols.size() : 0)), searched = ((page_top - FIRST_PAGE - pages_in_gap) * PAGE + program.data_size) / 16;

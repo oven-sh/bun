@@ -117,8 +117,8 @@ enum class RepeatedRun : uint8_t {
     LaterRunMocked,
     FactoryFailedInLaterRun,
 };
-void recordFileRunFromSource(JSC::JSGlobalObject*, const WTF::String& path, SourceRun why);
-void recordRepeatedFileRun(JSC::JSGlobalObject*, const WTF::String& path, RepeatedRun why);
+void recordFileRunFromSource(const WTF::String& path, SourceRun why);
+void recordRepeatedFileRun(const WTF::String& path, RepeatedRun why);
 // Whether the executable contains a file at the path. A native addon there is not code from disk.
 bool isFileInExecutable(const WTF::String& path);
 // The same for a file that loads as a database or an HTML page under a computed name.

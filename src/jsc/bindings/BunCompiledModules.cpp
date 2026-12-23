@@ -457,7 +457,7 @@ static AOT::PluginResolveResult resolveWithPlugins(JSGlobalObject* globalObject,
             resolvedWithoutPlugins = found.transferToWTFString();
     }
     if (answer != AOT::PluginResolveResult::Declined)
-        recordFileRunFromSource(globalObject, importer, SourceRun::PluginAnswers);
+        recordFileRunFromSource(importer, SourceRun::PluginAnswers);
     return answer;
 }
 
@@ -546,7 +546,7 @@ static std::optional<AOT::ModuleID> moduleForRequest(Zig::GlobalObject* globalOb
     if (!module) {
         // Each query of a file is a separate instance, which the loader creates from the source. The source has the path alone.
         if (size_t query = path.find('?'); query != notFound && findModuleForPath(path.left(query)) && !AOT::isCompiledOriginal(globalObject, path) && !isCommonJSModuleUnderActualKey(globalObject, path))
-            recordFileRunFromSource(globalObject, path, SourceRun::UnderQuery);
+            recordFileRunFromSource(path, SourceRun::UnderQuery);
         return module;
     }
     // In a realm without compiled modules, such as the --isolate window of `bun test`, the library runs from source.
@@ -2130,39 +2130,39 @@ static bool isInPendingFactoryChain(JSGlobalObject* globalObject, AOT::ModuleID 
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
-static void didRunOriginal(JSGlobalObject* globalObject, const String& path, AOT::OriginalRun run)
+static void didRunOriginal(JSGlobalObject*, const String& path, AOT::OriginalRun run)
 {
     switch (run) {
     case AOT::OriginalRun::FromSource:
-        return recordFileRunFromSource(globalObject, path, SourceRun::UnderQuery);
+        return recordFileRunFromSource(path, SourceRun::UnderQuery);
     case AOT::OriginalRun::Failed:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::Failed);
+        return recordRepeatedFileRun(path, RepeatedRun::Failed);
     case AOT::OriginalRun::PrivateCopy:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::PrivateCopy);
+        return recordRepeatedFileRun(path, RepeatedRun::PrivateCopy);
     case AOT::OriginalRun::SecondInstance:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::SecondInstance);
+        return recordRepeatedFileRun(path, RepeatedRun::SecondInstance);
     case AOT::OriginalRun::MockedDuringImport:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::MockedDuringImport);
+        return recordRepeatedFileRun(path, RepeatedRun::MockedDuringImport);
     case AOT::OriginalRun::MockAddsNames:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::MockAddsNames);
+        return recordRepeatedFileRun(path, RepeatedRun::MockAddsNames);
     case AOT::OriginalRun::LoadsItsImporter:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::LoadsItsImporter);
+        return recordRepeatedFileRun(path, RepeatedRun::LoadsItsImporter);
     case AOT::OriginalRun::ExportsNamesOfMocks:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::ExportsNamesOfMocks);
+        return recordRepeatedFileRun(path, RepeatedRun::ExportsNamesOfMocks);
     case AOT::OriginalRun::RunsAmongLoads:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::RunsAmongLoads);
+        return recordRepeatedFileRun(path, RepeatedRun::RunsAmongLoads);
     case AOT::OriginalRun::RequireRejected:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::RequireRejected);
+        return recordRepeatedFileRun(path, RepeatedRun::RequireRejected);
     case AOT::OriginalRun::AwaitsMockedAgain:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::AwaitsMockedAgain);
+        return recordRepeatedFileRun(path, RepeatedRun::AwaitsMockedAgain);
     case AOT::OriginalRun::ResetWhileAwaiting:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::ResetWhileAwaiting);
+        return recordRepeatedFileRun(path, RepeatedRun::ResetWhileAwaiting);
     case AOT::OriginalRun::BuiltinMockChanged:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::BuiltinMockChanged);
+        return recordRepeatedFileRun(path, RepeatedRun::BuiltinMockChanged);
     case AOT::OriginalRun::TestFilesRunAgain:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::TestFilesRunAgain);
+        return recordRepeatedFileRun(path, RepeatedRun::TestFilesRunAgain);
     case AOT::OriginalRun::LoadFailsToLink:
-        return recordRepeatedFileRun(globalObject, path, RepeatedRun::LoadFailsToLink);
+        return recordRepeatedFileRun(path, RepeatedRun::LoadFailsToLink);
     }
 }
 
@@ -2279,13 +2279,13 @@ extern "C" void Bun__compiledProgramWillRunTextOfFile(JSGlobalObject* globalObje
     if (!module || !AOT::isEvicted(globalObject, *module))
         return;
     if (!AOT::isDataFile(*module)) {
-        recordFileRunFromSource(globalObject, path, SourceRun::LoadedAgain);
+        recordFileRunFromSource(path, SourceRun::LoadedAgain);
         return;
     }
     auto& plugins = defaultGlobalObject(globalObject)->onLoadPlugins;
     if (auto reset = plugins.dataFilesResetUnderMocks.find(path); reset != plugins.dataFilesResetUnderMocks.end() && reset->value != plugins.testFile) {
         plugins.dataFilesResetUnderMocks.remove(reset);
-        recordRepeatedFileRun(globalObject, path, RepeatedRun::ResetUnderMock);
+        recordRepeatedFileRun(path, RepeatedRun::ResetUnderMock);
     }
 }
 

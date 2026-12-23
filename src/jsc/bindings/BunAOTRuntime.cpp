@@ -377,14 +377,14 @@ void recordRefusedLoad(JSC::JSGlobalObject* globalObject, const String& path)
         recordRefusedChange(globalObject, Attempt::Load, path);
 }
 
-void recordFileRunFromSource(JSC::JSGlobalObject*, const String& path, SourceRun why)
+void recordFileRunFromSource(const String& path, SourceRun why)
 {
     BunString text = Bun::toString(path);
     if (listsRefusedChanges)
         Bun__AOT__recordFileRunFromSource(&text, why);
 }
 
-void recordRepeatedFileRun(JSC::JSGlobalObject*, const String& path, RepeatedRun why)
+void recordRepeatedFileRun(const String& path, RepeatedRun why)
 {
     BunString text = Bun::toString(path);
     if (listsRefusedChanges)
@@ -400,9 +400,9 @@ bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& 
 
 }
 
-extern "C" void Bun__AOT__recordWorkerRunFromSource(JSC::JSGlobalObject* globalObject, const BunString* path)
+extern "C" void Bun__AOT__recordWorkerRunFromSource(const BunString* path)
 {
-    Bun::recordFileRunFromSource(globalObject, path->toWTFString(), Bun::SourceRun::Worker);
+    Bun::recordFileRunFromSource(path->toWTFString(), Bun::SourceRun::Worker);
 }
 
 extern "C" void Bun__AOT__setVerbose(bool isVerbose)

@@ -18,8 +18,9 @@ const {
 } = require("./readable");
 
 const { transferToFixedLength } = ArrayBuffer.prototype;
+const notDetachable = () => new TypeError("Cannot transfer an ArrayBuffer that is not detachable");
 function detachable(buffer) {
-  if ($prelude.isWasmBuffer(buffer)) throw new TypeError("Cannot transfer an ArrayBuffer that is not detachable");
+  if ($prelude.isWasmBuffer(buffer)) throw notDetachable();
   return buffer;
 }
 const moved = buffer =>

@@ -832,7 +832,7 @@ function bridge(roots, units, open) {
         return method === Function.prototype.toString ? sourceText : (method ?? undefined);
       }
       if (key === "stack" && receiver instanceof Error)
-        return Error.prototype.toString.call(receiver) + request(Op.FRAMES, this.proxy);
+        return Error.prototype.toString.call(receiver) + parserFrame(receiver) + request(Op.FRAMES, this.proxy);
       if (!COLLECTIONS.includes(prototype)) return prototype ? Reflect.get(prototype, key, receiver) : undefined;
       if (key === "size" && key in prototype && isWrapper(receiver)) return request(Op.METHOD, receiver, key);
       const member = Reflect.get(prototype, key, receiver);
@@ -1111,6 +1111,7 @@ function bridge(roots, units, open) {
     };
     return (handlerOf(value).inspector ??= method);
   }
+  const parserFrame = error => (error instanceof SyntaxError ? "\n    at <parse> (:0)" : "");
   function headerOf(error) {
     const name = ownValue(error, "name") ?? ownValue(Object.getPrototypeOf(error) ?? error, "name") ?? "Error";
     return [name, ownValue(error, "message")].filter(x => x && typeof x === "string").join(": ");
@@ -1121,7 +1122,7 @@ function bridge(roots, units, open) {
     if (!frames) return false;
     const [, sourceURL, line, column] = /^ +at (?:.*? \(|async )?(.*):(\d+):(\d+)\)?$/m.exec(frames) ?? [];
     const place = line && { originalLine: +line, originalColumn: +column, line: +line, column: +column, sourceURL };
-    return { __proto__: null, ...place, stack: headerOf(error) + frames };
+    return { __proto__: null, ...place, stack: headerOf(error) + parserFrame(error) + frames };
   }
   function withFrames(error, frames) {
     const header = headerOf(error);
@@ -2386,6 +2387,7 @@ function bridge(roots, units, open) {
           o = Reflect.getPrototypeOf(o);
         return o === from;
       },
+      lacksAddition: (o, key) => OPERATIONS.inherits(o, Object.prototype) && !(key in o),
       reparented(copy, prototype) {
         reparentings = binding.countReparenting();
         if (typeof copy === "number") copy = wrapperAt(copy);

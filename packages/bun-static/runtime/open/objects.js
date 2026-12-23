@@ -372,6 +372,9 @@ const isListed = (o, key) =>
 
 const isListedKey = (o, key) => isListed(o, key);
 const noteAbsent = (o, key) => {};
+/** The engine is not told of what a program adds to Object.prototype, which its objects inherit all the same. */
+const lacksAddition = (o, key) =>
+  $is(o, "host") && $c_dyn_flags(Object.prototype, key) >= 0 && !!engine("lacksAddition", o, key);
 /** In the order of dynamic.h. */
 const HOOKS = [
   function get(o, key, receiver) {
@@ -380,7 +383,8 @@ const HOOKS = [
         ? engine("get", receiver, key)
         : (noteAbsent(receiver, key), $c_dyn_get_for(Object.prototype, key, receiver));
     if (o.$$handler === LONG_WRAPPER) return $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
-    return o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
+    const value = o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
+    return value === undefined && lacksAddition(o, key) ? $c_dyn_get_for(Object.prototype, key, receiver) : value;
   },
   function set(o, key, value, defines) {
     if (!defines && $is(o, "host") && writesAtOnce(o, key, value)) return;
@@ -396,7 +400,7 @@ const HOOKS = [
     if (o === REMOTE) noteAbsent(start, key);
     if (o === REMOTE)
       return key in Object.prototype || (isBuiltin(start) && mayBeRemote(start, key) && !!engine("has", start, key));
-    return !!(own ? describe(o, key) : trap(o, "has", Reflect.has, key));
+    return !!(own ? describe(o, key) : trap(o, "has", Reflect.has, key) || lacksAddition(o, key));
   },
   (o, key) => void (deleteProperty(toObject(o), key) || throwPermanent()),
   propertyKey,

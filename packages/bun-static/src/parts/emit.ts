@@ -24,6 +24,7 @@ import {
 } from "./annotations";
 import { findAppends, type Appends } from "./appends";
 import { Claims } from "./audit";
+import { Bargains } from "./bargains";
 import { accessOf, ACCESSORS, isMethodOfViews } from "./binary";
 import { CENSUS, Census } from "./census";
 import { FICKLE, isChaotic } from "./chaos";
@@ -204,6 +205,8 @@ export interface Surroundings {
   isHot: boolean;
   /** Which of its blocks are, if not all. See heat.ts. */
   grades?: Uint8Array;
+  /** Which of the others get some fast paths. See bargains.ts. */
+  hasBargains?: Uint8Array;
   /** Count how often each block runs. */
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
@@ -493,6 +496,7 @@ export class PartEmitter {
   #hints = new Hints();
   #places = new Places();
   #census?: Census;
+  #bargains?: Bargains;
   #nextBlock = 1;
   #nextVariable = 6;
   #body: Body;
@@ -874,6 +878,10 @@ export class PartEmitter {
     if (storage?.opens.has(b)) this.#noteTop(WHOLE);
     if (this.around.stops && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
     if (storage?.loops.has(b)) this.#putBack(b.id);
+    const bargains =
+      !this.#body.call && this.around.hasBargains?.[b.id]
+        ? (this.#bargains ??= new Bargains(this.flow, this.around.forecast))
+        : undefined;
     for (let n = 0; n < b.instrs.length; n++) {
       const i = b.instrs[n];
       if (i.fact?.isReached === false) return void this.#line("Oops");
@@ -882,6 +890,7 @@ export class PartEmitter {
       this.#body.copy!.steps?.push([this.lines.length, i]);
       if (storage && n === b.instrs.length - 1) this.#leave(storage, i);
       this.#instr = i;
+      if (bargains) this.#isHot = bargains.leastGradeOf(i) <= this.#grade || this.#added.length > 0;
       const result = this.#census ? this.#counted(i, n) : this.#result(i, n);
       if (i.type && result?.line && result.rep === "V")
         this.claims?.known.push({ line: result.line, known: i.fact!.result, from: this.lines.length });
@@ -3035,7 +3044,9 @@ export class PartEmitter {
     return this.#either("i", quickly, slowly);
   }
   #member(key?: string): Member {
-    return (key && this.around.isHot && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""];
+    return (
+      (key && (this.around.isHot || this.#bargains) && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""]
+    );
   }
   /** What a profile would say of a place that only finds the function of that link. */
   #expecting(link: string) {

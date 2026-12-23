@@ -820,7 +820,9 @@ function catchUp(isForEngine) {
   for (let steps = 4; steps > 0; steps--) {
     for (let n = 256; engineLeads === isForEngine && pollOnce(0, pollRound, n <= 0 || isEnding());) n--;
     if (!tasks.length || engineLeads !== isForEngine || isEnding()) return;
+    const others = immediates.length - standIns;
     isForEngine ? runTasksForEngine() : runTasks();
+    if (immediates.length - standIns > others) return;
   }
 }
 function runTasksForEngine() {
@@ -848,6 +850,8 @@ function restInEngine(isTimer) {
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
 let hasPosted = false;
+/** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
+let hasPutOffPoll = false;
 /**
  * As `auto_tick_active`. Returns true if it is time for a rest.
  * This frame has the time, half of which may spell an address and keep that cell for as long as the program waits.
@@ -861,11 +865,14 @@ function runTimers() {
   ((hasKeys = false), runImmediates());
   if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
-  const hadTasks = tasks.length > 0 && !engineLeads && !isEnding();
+  // No other immediate may overtake the poll along with those of the tasks.
+  if (tasks.length && (immediates.length || hasPutOffPoll)) hasPosted = true;
+  const hadTasks = tasks.length > 0 && !immediates.length && !hasPutOffPoll && !engineLeads && !isEnding();
   if (hadTasks) runTasks();
   if (hadTasks && (engineLeads || !isBusy())) SYSTEM_HOOKS.takeInput?.();
   if (engineLeads) return leaveRest(Rest.POLL);
-  if (hasEntryFailedInTask()) return void (hasBegunImmediates = false);
+  hasBegunImmediates = false;
+  if ((hasPutOffPoll = hadTasks && immediates.length > 0) || hasEntryFailedInTask()) return;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
@@ -873,7 +880,7 @@ function runTimers() {
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
-  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return ((hasBegunImmediates = false), true);
+  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
@@ -884,13 +891,23 @@ function runTimers() {
   }
   if (!engineLeads) dueUntil = $c_sys_clock(1);
   if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
-  if (engineLeads) return leaveRest(Rest.POLL);
-  hasBegunImmediates = false;
+  // A task begins another turn.
+  if (engineLeads && openTaskBegan >= 0) leaveRest(Rest.TASKS);
+  if (engineLeads) return restOfTurn ? leaveRest(Rest.POLL) : finishPoll();
   if (hasEntryFailedInTask()) return;
   for (; !engineLeads && mayFireTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
   // The engine would look for input first.
-  if (engineLeads && hasDueTimeout())
-    for (finishEngineTurn(tookLeadInJob); mayFireTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
+  if (engineLeads && hasDueTimeout()) (finishEngineTurn(tookLeadInJob), finishTimeouts());
+}
+/** The rest of the turn, once an event has started the engine. That would take input which has come since. */
+function finishPoll() {
+  "use shared";
+  for (finishEngineTurn(tookLeadInJob); pollOnce(0, 0, true););
+  ((dueUntil = $c_sys_clock(1)), finishTimeouts());
+}
+function finishTimeouts() {
+  "use shared";
+  for (; mayFireTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
 }
 const finishLoopTurn = () => void (runTimers() && (rest(), finishTurn()));
 /** Otherwise each event gets a turn of its own, for the tasks that it leaves. */
@@ -965,6 +982,7 @@ function drainJobs() {
 }
 /** Waking the engine is slow, so that serves all that one wait has found. */
 function pollForEngine() {
+  if ((hasPutOffPoll = !hasPutOffPoll && immediates.length > standIns && isWaitingTimer(immediateOfTasks))) return;
   let hasEvent = false;
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
   while (hasEvent && (finishEngineTurn(), finishEngineTask(), !tasks.length))
@@ -1077,7 +1095,7 @@ function afterHandOver(began) {
   joinEngine();
   SYSTEM_HOOKS.mail?.handOver();
   if (!keepsImmediates()) ((dueImmediates = 0), (awaitedImmediate = undefined));
-  else if (hasBegunImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
+  else if (hasBegunImmediates || dueImmediates > 0) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
   for (let n = 0; n < timeouts.length; n++)
@@ -1170,6 +1188,15 @@ const SYSTEM = {
     } catch (error) {
       if (wasStopping || !$c_host_cancel_stop()) throw error;
     }
+  },
+  /** Calls both, even if such a timeout ends the first. */
+  despiteTimeout(first, second) {
+    try {
+      first();
+    } catch (error) {
+      throw (second(), error);
+    }
+    return second();
   },
   knownModule: name => knownModule(name),
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
@@ -1316,7 +1343,7 @@ const SYSTEM = {
   needRoom: bytes => needRoom(numberOnly(bytes)),
   needRoomToCopy: count => needRoomToCopy(numberOnly(count)),
   /** As "soon", but before the immediates that are waiting. */
-  post: f => ((hasPosted = true), SYSTEM.soon(f)),
+  post: (f, value) => ((hasPosted = true), SYSTEM.soon(f, value)),
   noteMail: isThere => void (hasMail = !!isThere),
   /** The present event is a task in Bun, where another thread has the socket. */
   noteTask: beginTask,

@@ -491,7 +491,8 @@ class HandleRegistry {
       timers.set(held, setTimeout(report, 30e3, held).unref());
       if (timers.size === MAX_LOST_HANDLES) $prelude.soon(reportAll);
     };
-    $prelude.hooks.afterDemandedCollection = () => timers.size && $prelude.soon(reportAll);
+    const { afterDemandedCollection: other } = $prelude.hooks;
+    $prelude.hooks.afterDemandedCollection = () => (other?.(), timers.size && $prelude.soon(reportAll));
   }
   register(handle, held) {
     this.#tokens.set(handle, $prelude.whenUnused(this.releaser(held)));

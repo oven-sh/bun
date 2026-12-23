@@ -125,7 +125,12 @@ class Sink {
     );
   }
   abort(reason) {
-    if (!this.hasEnded()) this.aborter.abort(reason);
+    return $prelude.despiteTimeout(
+      () => this.hasEnded() || this.aborter.abort(reason),
+      () => this.finishAbort(reason),
+    );
+  }
+  finishAbort(reason) {
     if (this.hasEnded()) return Promise.resolve();
     const { promise } = (this.aborting ??= { ...Promise.withResolvers(), isFirst: this.state === OPEN });
     return (this.fail(reason), promise);

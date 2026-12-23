@@ -40,7 +40,7 @@ function keep(target) {
 }
 /** For a program that neither rests nor registers more. A timer would keep a top level waiting. */
 let nextLook = 0;
-const { eachTurn } = $prelude.hooks;
+const { eachTurn, afterDemandedCollection } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
   eachTurn?.(now);
   if (now < nextLook) return;
@@ -48,8 +48,9 @@ $prelude.hooks.eachTurn = now => {
   nextLook = now + 1000 + entries.size / 20;
 };
 function look() {
-  for (const entry of entries) if (!targetIn(entry.cell)) (limit++, $prelude.soon(finalize, entry));
+  for (const entry of entries) if (!targetIn(entry.cell)) (limit++, $prelude.post(finalize, entry));
 }
+$prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), look());
 $prelude.hooks.beforeCollection = () => (seen.clear(), (limit = 0), $prelude.soon(tidy));
 
 class WeakRef {

@@ -416,8 +416,15 @@ extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 struct Pace {
     static constexpr Seconds nap = 200_us;
     std::atomic<uint32_t> hasStandby = 0;
-    // Of the jobs that threads are on.
-    unsigned count = 0;
+    // The jobs that threads are on.
+    struct Active {
+        const Job* job;
+        MonotonicTime start;
+    };
+    std::vector<Active> active;
+    void remove(const Job& job) { std::erase_if(active, [&](auto& it) { return it.job == &job; }); }
+    // The others may hang, and then their threads are of no use for the next.
+    unsigned countOfQuick(MonotonicTime now) const { return std::ranges::count_if(active, [&](auto& it) { return now < it.start + 5_ms; }); }
     Seconds usualTime;
     MonotonicTime lastEnd;
     // When the loop last added one or copied a file.
@@ -599,22 +606,27 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     auto& job = *place;
     auto& pace = pool().pace;
     bool isPaced = job.isPaced;
-    pace.count += isPaced, unlockAndWake(locker);
+    if (isPaced)
+        pace.active.push_back({ &job, MonotonicTime::now() });
+    unlockAndWake(locker);
     auto start = isPaced ? MonotonicTime::now() : MonotonicTime();
     Value result;
     job.place = place;
     do {
         if (!std::exchange(job.hasBegun, false))
             result = makeCall(job);
+        // Once it is parked, it belongs to another thread.
+        if (job.suspended && isPaced)
+            locker.lock(), pace.remove(job), locker.unlock();
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
-            return locker.lock(), void(pace.count -= isPaced);
+            return locker.lock();
     } while (job.suspended);
     noteResult(job, std::move(result));
     size_t size = job.finished.sizeOfFile;
     auto end = isPaced ? MonotonicTime::now() : start;
     locker.lock();
     if (isPaced)
-        pace.count--, pace.lastEnd = end, pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
+        pace.remove(job), pace.lastEnd = end, pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
     if (isComputation(job)) {
         // This thread goes on with the next.
         if (!pool().deferred.empty())
@@ -652,7 +664,7 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             // A loop that is busy with something else may be waiting for a later job, so the room grows meanwhile.
             double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
             bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms;
-            bool areEnough = pace.count >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
+            bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
             if (!isAhead && !areEnough)
                 return true;
         }
@@ -669,7 +681,7 @@ static void unlockAndHurry(std::unique_lock<std::mutex>& locker)
     auto& pace = pool().pace;
     if (pace.hasStandby)
         emptyInbox();
-    if (pace.hasStandby != 1 || pace.count || pool().waiting.empty() || pool().bytesAhead)
+    if (pace.hasStandby != 1 || pace.countOfQuick(MonotonicTime::now()) || pool().waiting.empty() || pool().bytesAhead)
         return unlockAndWake(locker);
     pace.hasStandby = 2, locker.unlock(), wake(pace.hasStandby);
 }

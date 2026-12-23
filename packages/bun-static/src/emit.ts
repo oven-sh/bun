@@ -1973,6 +1973,7 @@ export class Emitter {
                   : args.length || this.#mayPileUp(cls)
                     ? 0
                     : 48;
+        const withRoom = (spare: number) => {
         const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
         const bytes = capacity * this.#elementSize(cls);
         const inline = bytes <= 256;
@@ -1986,6 +1987,9 @@ export class Emitter {
           this.#finish(o),
         ];
         return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
+        };
+        const asks = spare === 48 && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths");
+        return asks ? when(native("expects_short_list"), withRoom(16), withRoom(spare)) : withRoom(spare);
       }
       case "typed":
         return this.allocate(i.cls!, o => [

@@ -20,7 +20,7 @@ INLINE void flatten(auto s) {
 INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }
 INLINE P str_new(u64 length, u32 wide) {
   if (length >= MAX_LENGTH) die("out of memory: string too long");
-  P s = alloc_text(16 + (length << wide));
+  P s = alloc_packed_text(16 + (length << wide));
   *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide };
   return s;
 }
@@ -163,6 +163,10 @@ INLINE P str_of_two_chunks(P data, u64 length) {
   P s = str_in(bin_of(40), length);
   return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
 }
+// A large heap takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
+static B is_frugal;
+OUTLINE P shared_short_text(P data, u64 length);
+INLINE u64 least_fresh_slice(void) { return 2 + is_frugal; }
 OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   from = i64_max(from, 0);
   i64 length = i64_min(to, LEN(s)) - from;
@@ -170,7 +174,7 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   if (length == LEN(s)) return unowned(s);
   if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) : 0) return slice;
   P data = CHARS(s) + (from << IS_WIDE(s));
-  if (length <= 16 && !IS_WIDE(s)) return str_short(CHUNK(data), length);
+  if (length <= 16 && !IS_WIDE(s)) return length < least_fresh_slice() ? shared_short_text(data, length) : str_short(CHUNK(data), length);
   if (length > 24) {
     P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
     return str_view(owner, data, length);
@@ -192,7 +196,7 @@ INLINE B has_short_cell(void) { return has_cell(bin_of(32)); }
 // A slice that needs no call, and so no collection. Otherwise null. The range is inside of the text, which is flat.
 template<B wide> INLINE P ready_slice(P s, u64 from, u64 length) {
   P data = DATA(s) + (from << wide);
-  if (length < 2) return !length ? EMPTY : ready_unit(wide ? UNTYPED(u16, data) : (u8)*data);
+  if (length < (wide ? 2 : least_fresh_slice())) return !length ? EMPTY : length > 1 ? 0 : ready_unit(wide ? UNTYPED(u16, data) : (u8)*data);
   if (length == LEN(s)) return unowned(s);
   if (length > 24) return LIKELY(has_cell(bin_of(VIEW_SIZE))) ? str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length) : 0;
   if (length > 16) return !wide && LIKELY(has_cell(bin_of(40))) ? str_of_two_chunks(data, length) : 0;
@@ -632,7 +636,7 @@ static P str_piece(P s, P separator, u64 from) {
   if (UNLIKELY(LEN(separator) != 1 || from > LEN(s) || IS_WIDE(s) | IS_WIDE(separator) || is_rope(s))) return str_piece_any(s, separator, from);
   Chunk chunk = CHUNK(DATA(s) + from);
   u64 hits = hits_of(chunk == (u8)*DATA(separator)), length = i64_min(hits ? first_of(hits) : 17, LEN(s) - from);
-  if (length < 2) return length ? str_unit(chunk[0]) : EMPTY;
+  if (length < least_fresh_slice()) return length > 1 ? shared_short_text(DATA(s) + from, length) : length ? str_unit(chunk[0]) : EMPTY;
   return LIKELY(length <= 16 && has_short_cell()) ? str_short(chunk, length) : str_piece_any(s, separator, from);
 }
 // How often one character occurs, or 0 if that is not quick to tell.
@@ -658,7 +662,7 @@ template<typename Unit, typename Element> OUTLINE i64 split_at(P out, P s, u8 se
     for (; hits; hits &= hits - 1) {
       if (UNLIKELY(count >= room)) return from;
       u64 to = at + __builtin_ctzl(hits) / BITS;
-      P piece = sizeof(Unit) == 1 && to - from - 2 < 15 && LIKELY(has_short_cell()) ? str_short(CHUNK(units + from), to - from) : str_slice(s, from, to), place = DATA(out) + sizeof(Element) * count;
+      P piece = sizeof(Unit) == 1 && to - from >= least_fresh_slice() && to - from <= 16 && LIKELY(has_short_cell()) ? str_short(CHUNK(units + from), to - from) : str_slice(s, from, to), place = DATA(out) + sizeof(Element) * count;
       UNTYPED(Element, place) = (u64)piece, note_store(place), LEN(out) = ++count;
       if ((from = to + 1) > length) return keep(P_V(s)), from;
     }
@@ -720,6 +724,16 @@ INLINE u32 hash_of_samples(P data, u64 size) {
 PROCESS_VARIABLES
 static struct { R string; u32 hash; } recent_texts[2048];
 static B has_recent_texts;
+// From 2 to 16 characters of Latin-1.
+OUTLINE P shared_short_text(P data, u64 length) {
+  u32 hash = hash_of_samples(data, length);
+  auto& recent = recent_texts[hash % std::size(recent_texts)];
+  P s = R_P(recent.string);
+  if (recent.hash == hash && s && LEN(s) == length && !IS_WIDE(s) && same_bytes(DATA(s), data, length)) return s;
+  Chunk chunk {};
+  copy_bytes((P)&chunk, data, length), s = str_latin1((P)&chunk, length);
+  return recent = { P_R(s), hash }, has_recent_texts = true, s;
+}
 KEPT_VARIABLES
 // Punctuation, arrows, boxes, Chinese, Japanese, Korean and emoji.
 INLINE u16 has_no_case(u16 c) {
@@ -1101,8 +1115,14 @@ static P str_escape_uri(P s, B keeps_reserved) {
   auto code_at = [data = CHARS(s), wide = IS_WIDE(s)](u64 n) -> u32 { return UNLIKELY(wide) ? ((u16*)data)[n] : (u8)data[n]; };
   while (n < length && is_kept(code_at(n))) n++;
   if (n == length) return s;
-  if (!has_room(9 * length)) return EMPTY;
-  char few[1024], *start = 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
+  // A long result is measured, and then written in its place.
+  P whole = 0;
+  if (u64 size = n; UNLIKELY(length > 1 << 18) && (!has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
+    for (u32 c; n < length; n++) c = code_at(n), size += is_kept(c) ? 1 : c < 128 ? 3 : c < 0x800 || c >> 11 == 0x1b ? 6 : 9;
+    if (!str_fits(size, 0)) return EMPTY;
+    whole = str_new(size, 0);
+  } else if (!has_room(9 * length)) return EMPTY;
+  char few[1024], *start = whole ? DATA(whole) : 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
     u32 c = code_at(n);
@@ -1115,6 +1135,7 @@ static P str_escape_uri(P s, B keeps_reserved) {
     int more = (c > 127) + (c > 0x7ff) + (c > 0xffff);
     for (escape(more ? 0xff80 >> more | c >> 6 * more : c); more--;) escape(0x80 | (c >> 6 * more & 63));
   }
+  if (whole) return n < length ? 0 : whole;
   P escaped = n < length ? 0 : !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
   if (start != few) dealloc(start);
   return escaped;

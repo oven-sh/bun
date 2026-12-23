@@ -475,13 +475,18 @@ provide("", {
 function normalizedParts(path, keepsParents) {
   "use shared";
   const parts = [];
-  for (const part of path.split("/"))
+  for (let from = 0; from < path.length; ) {
+    const end = path.indexOf("/", from);
+    const part = path.slice(from, end < 0 ? path.length : end);
+    from = (from + part.length + 1) | 0;
+    if (!(~parts.length & 65535)) needRoomToGrow(16 * parts.length);
     if (part !== "..") part && part !== "." && parts.push(part);
     else if (parts.length && parts.at(-1) !== "..") parts.pop();
     else if (keepsParents) parts.push(part);
+  }
   return parts;
 }
-// Undefined during the build, and for a path that is long or not Latin-1.
+// Undefined during the build, and for a path that is not Latin-1.
 const tidiedPath = (path, resolves) => undefined;
 __native(tidiedPath, (path, resolves) => $c_path_tidied(path, resolves));
 const pathBetween = (from, to) => undefined;

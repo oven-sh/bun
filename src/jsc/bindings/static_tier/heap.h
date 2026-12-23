@@ -321,7 +321,8 @@ constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), relieve_both(void);
+RARE void check_memory(i64 coming), relieve_both(void), copy_for_good(P to, P from, u64 bytes);
+RARE B has_memory_for(i64 bytes);
 // Memory is also taken outside of this heap.
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
@@ -408,7 +409,15 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 static B has_leisure;
 static i64 haste;
 INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
-INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - p % (u32)PAGE % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
+// See spans.h. No other cells have that bin.
+constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
+NO_ROOT B uses_spans;
+// Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
+NO_ROOT B has_little_memory;
+OUTLINE P take_from_span(u64 bytes), alloc_in_span(u64 bytes);
+INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
+INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }
+INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - (p % (u32)PAGE + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
 INLINE u64 size_of_cell(R cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
 static P take_large_cell(u64 bytes, B zeroed);
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {
@@ -503,8 +512,12 @@ OUTLINE P alloc_long_text(u64 size, B is_string) {
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
 }
 INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <= MAX_SMALL) ? take_cell(bin_of(with_fence(size))) : alloc_long_text(with_fence(size), is_string), size); }
+// The same for a cell that need not start a page, however long it is.
+OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
+INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
 static B has_only_numbers(P array);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
+  if (P p = is_typed && suits_span(size) ? take_from_span(size) : 0) return zeroed ? (P)memset(p, 0, size) : p;
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
   P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
@@ -668,7 +681,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
-    copy_bytes(data, DATA(a), (u64)LEN(a) * size);
+    UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);
     set_data(a, data);
   }

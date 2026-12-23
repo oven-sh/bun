@@ -17,7 +17,7 @@ struct GiftBudget {
   B was_refused = false;
   NEVER_INLINE B ask(u64 total) {
     total += total / 8;
-    was_refused = was_refused || total >= HEAP_END || !has_room(total);
+    was_refused = was_refused || total >= HEAP_END || !has_room(total) || (total > 2 << 20 && !has_memory_for(2 * total));
     return !was_refused && (granted = total);
   }
   ALWAYS_INLINE B take(u64 count, u64 room) {

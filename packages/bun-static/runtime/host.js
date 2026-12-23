@@ -266,6 +266,7 @@ function receiveGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
+  "use expected lengths";
   if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
     const promise = newPromise();
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
@@ -273,6 +274,7 @@ function receiveGift(kind) {
   }
   let count = takeInteger() & 0x1fffffff;
   if (kind === Gift.LIST) {
+    $c_expect_length(count);
     const list = [];
     for ($reserve(list, count); count > 0; count--) $push(list, receive());
     return list;
@@ -280,6 +282,7 @@ function receiveGift(kind) {
   if (kind === Gift.RECORD) {
     const record = {};
     for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
+    if ($is(record, "plain")) $c_reflect_trim(record);
     return record;
   }
   const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);

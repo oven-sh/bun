@@ -4,6 +4,8 @@
 using MemoryLevel = Natives::Memory::Level;
 // It does so when less than this is left.
 NO_ROOT i64 pressure_bar;
+// Garbage among live cells gives no memory back. So once that has got short, later collections come before its holes are used up. Otherwise 0.
+NO_ROOT i64 ceiling_bytes;
 // Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
 INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(std::abs(level.left) / 2, level.reserve / 16); }
 static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
@@ -17,6 +19,8 @@ static MemoryLevel give_back(i64 coming) {
 RARE void check_memory(i64 coming) {
   if (is_prebuilding || has_finished || is_collecting || STRESSING) return;
   auto level = Natives::Memory::measure(coming);
+  if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
+  has_little_memory = level.reserve && level.left < 256 << 20;
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_engine_pressed = is_connected();
@@ -25,6 +29,22 @@ RARE void check_memory(i64 coming) {
     pressure_bar = i64_min(pressure_bar, bar_below(level));
   }
   plan_check(level.left - coming);
+}
+// For what has a slower way that takes less.
+RARE B has_memory_for(i64 bytes) {
+  if (is_prebuilding || has_finished) return true;
+  auto level = Natives::Memory::measure(bytes);
+  return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+}
+// From storage that is about to be freed. If memory is short, the bytes are never there twice.
+RARE void copy_for_good(P to, P from, u64 bytes) {
+  if ((u64)from < first_own_page * PAGE || has_memory_for(bytes)) return (void)memcpy(to, from, bytes);
+  int error = errno;
+  for (u64 count; bytes; to += count, from += count, bytes -= count) {
+    memcpy(to, from, count = std::min(bytes, HUGE_PAGE - (u64)from % HUGE_PAGE));
+    if (count == HUGE_PAGE) madvise(from, count, MADV_DONTNEED);
+  }
+  errno = error;
 }
 // After the collection.
 RARE void end_pressure(void) {

@@ -714,6 +714,17 @@ OUTLINE void reflect_any_keys(P out, P receiver, u32 mode) {
 }
 
 // How many keys an object that is no array has, or -1 if it takes a list to tell.
+// For a record that has just been parsed.
+static void reflect_trim(P o) {
+  if (LIKELY(!is_frugal) || TAG(o) >= program.tags || !OUTLINE_OF(o).tables[0]) return;
+  auto* ref = (TableRef*)(o + OUTLINE_OF(o).tables[0]);
+  Table* t = TABLE(ref);
+  if (!t || !t->length || t->length == t->capacity || t->length > 64) return;
+  u64 size = sizeof(Table) + t->length * sizeof(Entry);
+  Table* tight = (Table*)alloc(size);
+  copy_bytes((P)tight, (P)t, size), tight->capacity = t->length, tight->index = 0, table_dealloc(t);
+  note_store(ref), ref->table = P_R((P)tight);
+}
 static i64 reflect_count(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
   if (!d->index || !d->listed || (d->attributes && attributes_ref(o)->table)) return -1;

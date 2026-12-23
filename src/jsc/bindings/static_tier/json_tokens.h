@@ -6,6 +6,10 @@ enum { END_OF_JSON = -1, BAD_JSON = 0 };
 // The keys of records come in the same order. These are roots, as those of "key_slice" are. They are short and have no escapes, and a guess is compared in full.
 static R next_keys[256];
 static u8 last_key;
+// Whether the next array of a function with "use expected lengths" only needs room for two elements. It is just a hint.
+static B is_next_list_short;
+static B expects_short_list(void) { return is_next_list_short; }
+static void expect_length(u64 length) { is_next_list_short = is_frugal && (length <= 2 || length > 6); }
 template<typename Unit> struct Tokens {
   P s;
   const Unit* units = (Unit*)DATA(s);
@@ -69,6 +73,7 @@ template<typename Unit> struct Tokens {
     u64 from = ++at;
     P out;
     if (skip_plain(); UNLIKELY(here() != '"')) std::tie(out, at) = unescaped(s, from);
+    else if (!is_key && sizeof(Unit) == 1 && UNLIKELY(is_frugal) && at - from - 2 < 15) out = shared_short_text((P)(units + from), at - from);
     else out = is_key ? key_slice(s, from, at) : at - from <= 24 ? str_slice(s, from, at) : str_excerpt(s, from, at);
     return at++, out;
   }
@@ -94,10 +99,15 @@ template<typename Unit> struct Tokens {
     for (u64 n = 0; n < size - 1; n++, at++) if (here() != text[n]) return false;
     return true;
   }
+  // Of a list that ends soon. Otherwise 3.
+  OUTLINE u64 guess_length(const Unit* units, u64 rest) {
+    for (u64 n = 1, length = 1; n < std::min<u64>(rest, 48) && length < 3; length += units[n++] == ',') if (units[n] == ']') return length;
+    return 3;
+  }
   OUTLINE V leaf(P s) {
     Tokens t { s };
     i32 c = t.peek();
-    if (c == '[' || c == '{') return t.take(), 0;
+    if (c == '[' || c == '{') return expect_length(UNLIKELY(is_frugal) && c == '[' ? guess_length(t.units + t.at, t.length - t.at) : 3), t.take(), 0;
     V value = c == '"' ? P_V(t.template string<false>()) : c <= '9' ? t.number() : c == 't' ? 3 * t.word("true") : c == 'f' ? 2 * t.word("false") : t.word("null");
     return value ? (t.take(), keep(P_V(s)), value) : t.fail();
   }

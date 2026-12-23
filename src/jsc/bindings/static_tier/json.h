@@ -508,7 +508,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     if (!eat(']') || !fits(8ul * (LEN(stack) - bottom))) return HOLE;
     V out = new_list(LEN(stack) - bottom);
     V *from = (V*)DATA(stack) + bottom, *to = (V*)DATA(out);
-    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) memcpy(to, from, 8 * count);
+    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) UNLIKELY(count > 1 << 20) ? copy_for_good((P)to, (P)from, 8 * count) : (void)memcpy(to, from, 8 * count);
     else copy_stored(to, from, count);
     return LEN(stack) = bottom, out;
   }

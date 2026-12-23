@@ -1328,7 +1328,7 @@ SHORTCUT(buffer_from) {
   i64 size = size_in_utf8(a, b);
   NEED(size > 0 && size < MAX_LENGTH);
   if (!has_room(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = alloc_text(size, false);
+  P data = alloc_packed_text(size, false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);

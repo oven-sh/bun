@@ -811,7 +811,23 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 - **Output that waits for a peer leaves the heap** once 256 MB of that are in use (`system/backlogs.js`). It goes to memory from `malloc`, where connections share equal pieces.
 - **A server resets clients** once a full collection leaves about an eighth of the heap (`shedding.h`). That frees what only the program holds for them, such as the chunks of a `Writable` or of an upload. It only takes connections that this thread has accepted and has not shared (`disownClient`). The kernel measures and breaks them, so each kind of server sees an ordinary reset. A Unix socket can only be ended, so its protocol has to show the cut (`markFramed`). That of HTTP/2 does not count, since a client of `node:http2` then emits `end` and no error.
   First go those whose output waits and those that have sent most, and in the last 120 MB all. Another round takes further growth, so a heap that is merely large costs no clients. It is checked between events, and a loop that takes on much work in one event stops when the count of `shedLoad` changes.
-- **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
+- **Sums** with one operand of more than 256 characters become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again, and one of long slices whose text has been copied four times over. A `length` without room makes the array sparse.
+
+### Little memory
+
+The limit is that of the tightest control group, or else the machine's memory (`natives/StaticMemory.h`). What other processes and sockets of the group use counts against it, but the pages of files do not. A process looks again after using a quarter of its room, and a small one that ends soon never looks. All of the following happens in the last eighth.
+
+- **It frees what it can** (`pressure.h`): first free pages, then the garbage of both heaps. That is repeated whenever half of the rest is used, so data that is alive costs a few collections. Garbage among live cells gives no pages back, so later collections come before its holes are used up (`ceiling_bytes`).
+- **It avoids second copies.** A large array gives up its old pages as it moves, and a large result of the engine stays a handle.
+- **Clients wait** (`natives/StaticAdmission.h`), also when the heap is nearly full. Both event loops pass over the events that would accept a TCP client or read from a client. Writes, timers, closes and the program's own connections go on, since they free memory. For a second afterwards, only one client at a time may send much, so that uploads end.
+- **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left.
+- **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. That needs a limit at which the process would be killed, and a process that uses most of it.
+
+Parsed data and short slices are made for speed at first. Once 48 MB are alive, or 8 MB with little memory, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
+
+### Spans
+
+A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move. A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used.
 
 ### Turns
 

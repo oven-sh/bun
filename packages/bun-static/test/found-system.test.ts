@@ -140,7 +140,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
         stdout: "goes on\n",
         stderr: /steady|gaps|unanswered/.test(name)
           ? ""
-          : expect.stringMatching(/^(warn: the heap is nearly full.*\n)*$/),
+          : expect.stringMatching(/^(warn: the (heap|memory) is nearly full.*\n)*$/),
         exitCode: 0,
       });
   });

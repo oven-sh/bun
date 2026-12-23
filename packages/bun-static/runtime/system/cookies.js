@@ -138,16 +138,21 @@ function fromInit(given) {
   const textOf = key => (key in init ? usv(init[key]) : "");
   return new State(required(textOf("name")), textOf("value")).readOptions(given);
 }
+/** Up to the next semicolon. A list of all parts could take many times the size of the text. */
+function partAt(text, from) {
+  const end = text.indexOf(";", from);
+  return text.slice(from, end < 0 ? text.length : end);
+}
 function parse(text) {
   if (/^[ \t]|[ \t]$|[\0\n\r\u0100-\uffff]/.test(text))
     throw new TypeError("cookie string is not a valid HTTP header value");
   if (text.length < 2) throw new TypeError("Invalid cookie string: empty");
-  const parts = text.split(";");
-  const [name, value] = pairOf(parts[0]);
+  let part = partAt(text, 0);
+  const [name, value] = pairOf(part);
   if (value === undefined) throw new TypeError("Invalid cookie string: no '=' found");
   if (!name) throw new TypeError("Invalid cookie string: name cannot be empty");
   const state = new State(name, value);
-  for (let n = 1; n < parts.length; n++) state.readAttribute(pairOf(parts[n]));
+  for (let from = 0; (from += part.length + 1) <= text.length; ) state.readAttribute(pairOf((part = partAt(text, from))));
   state.hasParsedValue = true;
   return state.check();
 }
@@ -284,7 +289,10 @@ class Cookie {
 
 function entriesInHeader(header) {
   const entries = [];
-  for (const part of header.split(";")) {
+  for (let from = 0; from < header.length; ) {
+    const part = partAt(header, from);
+    from += part.length + 1;
+    if (!(~entries.length & 65535)) $prelude.needRoom(16 * entries.length + 2 ** 24);
     const at = part.indexOf("=");
     const name = at > 0 && trim(part, 0, at);
     if (!name) continue;

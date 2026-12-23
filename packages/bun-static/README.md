@@ -58,7 +58,7 @@ Until the engine runs the event loop, the asynchronous ones of those **block**, 
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
-The same goes for a server. One that is not in parts listens in the engine, with about twice the memory, and does not [reset clients](DESIGN.md#a-full-heap) as its heap fills.
+The same goes for a server. One that is not in parts listens in the engine, with about twice the memory.
 Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:
@@ -171,8 +171,9 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - While more than two pipelined responses of `node:http` wait, detaching a buffer of more than 1 KB that one of them was given closes the connection at its turn.
 - The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. A long queue of a web stream, a `FormData` and a `URLSearchParams` throw one too. If the program or a `Writable` keeps the chunks, they count against the heap.
+- **Near the memory limit of its container, a server [lets clients wait](DESIGN.md#little-memory).** If it would still run out, it resets the heaviest of them, also those of the engine, and prints a warning. `BUN_STATIC_MEMORY_MB` in the environment of the executable sets a limit where none can be found.
 - **A server whose heap grows past about 2.5 GB resets TCP clients,** the [heaviest first](DESIGN.md#a-full-heap), and prints a warning. With many gaps in the heap, that starts at 2.2 GB. It also happens if the memory is not for those clients, as with a cache that grows. `Bun.serve` answers the other requests of that turn with 503. If that frees too little, a full heap still ends the process.
-  `node:http` then also resets a connection on which more than two pipelined responses wait, and at any time one with more than 131,072. Once the program has accepted a client, this holds for any connection that such a server reads, also one given to `emit("connection")`.
+  `node:http` then also resets a connection on which more than two pipelined responses wait, and one with more than 131,072 once the heap lacks 2 KB for each. Once the program has accepted a client, this holds for any connection that such a server reads, also one given to `emit("connection")`.
   A Unix socket has no reset. So it is only closed where the client can tell that a transfer is incomplete: in the HTTP/1 and the WebSockets of a listening `node:http` server or of `Bun.serve`, unless the response has neither a length nor chunks, as a stream for HTTP/1.0.
   Otherwise, connections that the program has made or adopted stay open, and so do those of workers and of the engine, and those whose `fd` has been read or passed on. `BUN_STATIC_KEEP_CLIENTS=1` in the environment of the executable turns all of this off.
 - A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.

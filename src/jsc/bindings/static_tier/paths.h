@@ -54,10 +54,15 @@ template<B resolves, Home home, Home> static V join_path(SIX) {
 }
 WITH_HOMES(path_join, join_path, false) WITH_HOMES(path_resolve, join_path, true)
 MAKER(path_normalize) { NEED(state.call == 1); TAIL join_path<false, home, inner>(f, self, a, b, c, d); }
+// Where a path is tidied, or null. The pieces of a long one would take many times its size.
+INLINE P room_for_path(P s, u32 n) {
+  if (LIKELY(LEN(s) < MAX_JOINED)) return is_narrow(P_V(s)) ? DESK.paths[n] : 0;
+  return IS_WIDE(s) || LEN(s) > MAX_LENGTH / 4 || !has_room(5ul * LEN(s)) ? 0 : (flatten(s), DATA(str_new(LEN(s) + 32, 0)));
+}
 // These two are for the prelude too, and may leave it to that.
 static P path_tidied(P s, B resolves) {
-  if (!is_narrow(P_V(s)) || LEN(s) - 1ul >= MAX_JOINED - 1) return 0;
-  P out = DESK.paths[0];
+  P out = LEN(s) ? room_for_path(s, 0) : 0;
+  if (!out) return 0;
   u64 odd = 0, length = add_to_path(out, 0, P_V(s), odd);
   B is_relative = !is_absolute(P_V(s));
   if (odd && !(length = tidy_path(out, length, is_relative)) && is_relative) memcpy(out, "/./", 3), length = 2;
@@ -66,8 +71,8 @@ static P path_tidied(P s, B resolves) {
 }
 static P path_between(P first, P second) {
   V a = P_V(first), b = P_V(second);
-  if (!is_narrow(a) || !is_narrow(b) || !is_absolute(a) || !is_absolute(b) || (LEN(a) | LEN(b)) >= MAX_JOINED) return 0;
-  P from = DESK.paths[0], to = DESK.paths[1];
+  P from = room_for_path(first, 0), to = from ? room_for_path(second, 1) : 0;
+  if (!to || !is_narrow(a) || !is_absolute(a) || !is_absolute(b)) return 0;
   u64 odd = 0, from_end = add_to_path(from, 0, a, odd), to_end = add_to_path(to, 0, b, odd), common = 0;
   if (UNLIKELY(odd)) from_end = tidy_path(from, from_end, false), to_end = tidy_path(to, to_end, false);
   for (u64 n = 0; n <= std::min(from_end, to_end) && from[n] == to[n]; n++) common = from[n] == '/' ? n : common;

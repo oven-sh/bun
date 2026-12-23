@@ -128,7 +128,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 - A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
-- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory.
+- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory, and `scarcity` covers running near a limit.
 - In `test/fuzzers`, each `run.ts` begins with its usage. They leave out known differences, and fresh seeds still find a few minor ones an hour.
   What they found is in `test/found-*.test.ts`. A fix for a corner often slows correct code that no benchmark has, so count the instructions of a loop before and after.
 - Under load, the output of plain Bun varies for `processes.js` and `web-fetch.js` of `system.test.ts`.

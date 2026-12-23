@@ -2506,6 +2506,7 @@ function readJSON(text) {
 }
 function readMembers(text) {
   "use shared";
+  "use expected lengths";
   if (lastOfJSON() === 91) {
     const list = [];
     if (!$c_json_take(text, 93))
@@ -2523,6 +2524,7 @@ function readMembers(text) {
       if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
       $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
     } while (lastOfJSON() === 44);
+  if ($is(object, "plain")) $c_reflect_trim(object);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {

@@ -51,8 +51,9 @@ static u64 last_flattened;
 static P string_apart(u64 length, u32 wide);
 static P long_string(u64 length, u32 wide) {
   is_flattening = true;
-  P s = alloc_pages(16 + (length << wide), false);
-  is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = true;
+  u64 size = 16 + (length << wide);
+  P s = (suits_span(size) ? take_from_span(size) : 0) ?: alloc_pages(size, false);
+  is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = !PAGE_OF(s)->size;
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }
 // The longer piece of a sum, of that piece and so on, while they are a good part of it. These are the earlier states of a string that grows.
@@ -121,7 +122,7 @@ INLINE i64 str_lone_code(P s, u64 n) { return UNLIKELY(is_rope(s)) ? str_rope_co
 
 INLINE B suits_rope(u64 length) { return length > (STRESSING && stress.seed > 1 && !stress.below(4) ? MAX_COPIED : MAX_SMALL) && program.has_ropes && !is_prebuilding; }
 // A part of a text would keep all of it. The rest of a buffer is likely to be in use anyway.
-INLINE B suits_piece(P s) { return !(EXTRA(s) & VIEW) || is_rope(s) || LEN(s) >= LEN(R_P(OWNER(s))) / 4 * (EXTRA(R_P(OWNER(s))) & BUFFER ? 1 : 3); }
+INLINE B is_most_of_text(P s) { return !(EXTRA(s) & VIEW) || is_rope(s) || LEN(s) >= LEN(R_P(OWNER(s))) / 4 * (EXTRA(R_P(OWNER(s))) & BUFFER ? 1 : 3); }
 // Many sums with the same operand would fill the heap with its copies. So they are ropes while a large heap grows with them, unless ropes have been read lately.
 PROCESS_VARIABLES
 static struct { u32 key, copied; } recent_operands[1024];
@@ -133,7 +134,7 @@ OUTLINE B has_many_copies(P s, u64 length) {
   if (long_sums.collection != collections) long_sums = { collections, marked_bytes, 0, long_sums.taken && 2 * ((i64)marked_bytes - long_sums.marked_then) > long_sums.taken };
   if (long_sums.taken += length; !long_sums.seem_kept && !STRESSING) return false;
   // The address of a new string is soon that of another.
-  if (length > 2ul * LEN(s) || is_rope(s) || !is_marked_cell(P_R(s)) || !HAS_PARTS || !program.has_ropes || is_prebuilding) return false;
+  if (length > 2ul * LEN(s) || is_rope(s) || !is_marked_cell(P_R(s)) || !program.has_ropes || is_prebuilding) return false;
   if (STRESSING) return stress.below(2);
   u32 key = P_V(s) * 0x9e3779b97f4a7c15 >> 32, whole = LEN(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s);
   auto& entry = recent_operands[key % std::size(recent_operands)];
@@ -141,9 +142,18 @@ OUTLINE B has_many_copies(P s, u64 length) {
   if (entry.copied <= std::max(whole, std::min(8 * LEN(s), 1u << 26))) return entry.copied += LEN(s), false;
   return copying_credit < 0 ? (long_sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
 }
-INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (STRESSING && stress.seed > 1); }
+INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (marked_bytes > 16 << 20 && has_little_memory) || (STRESSING && stress.seed > 1); }
 INLINE B are_sums_kept(void) { return long_sums.seem_kept && may_share_operands(); }
-INLINE B is_shared_operand(P s, u64 length) { return UNLIKELY(may_share_operands()) && LEN(s) > 2 * MAX_COPIED && has_many_copies(s, length); }
+INLINE B is_shared_operand(P s, u64 length) { return UNLIKELY(may_share_operands()) && LEN(s) > MAX_COPIED && has_many_copies(s, length); }
+// Keeping a text costs less than many copies of its long parts, such as those around each of its edits.
+OUTLINE B is_part_often_copied(P s) {
+  if (!is_marked_cell(OWNER(s))) return false;
+  u32 key = (OWNER(s) + 1ul) * 0x9e3779b97f4a7c15 >> 32;
+  auto& entry = recent_operands[key % std::size(recent_operands)];
+  if (entry.key != key) entry = { key, 0 };
+  return entry.copied > 4ul * LEN(R_P(OWNER(s))) || (entry.copied += LEN(s), false);
+}
+INLINE B suits_piece(P s) { return is_most_of_text(s) || (UNLIKELY(may_share_operands()) && LEN(s) > MAX_SMALL && is_part_often_copied(s)); }
 static P as_piece(P s) {
   if (suits_piece(s)) return unowned(s);
   P copy = str_new(LEN(s), IS_WIDE(s));

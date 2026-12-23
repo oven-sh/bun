@@ -1182,7 +1182,10 @@ method that arms a timer. Any thread can read an `internalField` property, and a
 - The lock is let go while JavaScript runs, so it protects as much as being the only thread would.
   `threads::without_locks` lets go of it for long work that no longer needs the struct.
 - An argument is not locked. Take it as a `JsWrapper`, whose `payload_guard()` locks it, or `.withValue` and use `js_threads::Locker::cell`.
-- While a thread waits for a second lock, others can get at what the first one guards. Take both before borrowing a `RefCell`.
+- A thread that waits for a second lock keeps the first, except to break a deadlock. The engine's `docs/Threads.md` has the rules.
+  - If the second is a `Locker::cell`, or the guard of a class without `ownLock`, the thread can let go of the first, even if it only means to read. Any thread can then take it.
+  - If the second is a `SharedStateLock`, the first can only be lent to a thread in the cycle, which holds another lock while it asks for this one.
+  - So take both before borrowing a `RefCell`. The one exception, which `CookieMap` uses: a shared `borrow()` can last through the wait for a `SharedStateLock`, if all code that calls `borrow_mut()` asks for the first lock with no other held.
 - Where `None` from a cast would make the value pass for something else, call `value.refuse_if_of_another_thread(..)` first.
 - A class whose instances are given to `js_threads::Owner::of` has `ownerTakesTasks: true`.
 - A Thread that makes an instance stays on its VM, unless the class has `ownerMayMove: true`. That is for a class with no `"owner"` member, where no code asks who made an instance.

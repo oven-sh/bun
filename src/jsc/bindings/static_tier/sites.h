@@ -256,6 +256,9 @@ public:
     static std::optional<B> outcome;
     if (outcome || !plan()) return outcome == true;
     if (sites.isEmpty()) return true;
+    // A lean process has not reserved their place.
+    static B has_place;
+    if (!(has_place = has_place || !lean.is_on || map_at(stubs, size - size_of_copies, PROT_NONE))) return false;
     u8* code = make_code(-1) ?: make_code_in_file();
     if (!code) return false;
     auto move = [](u8* from, u64 to, u64 size) { return mremap(from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (P)to) != MAP_FAILED; };

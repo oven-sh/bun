@@ -17,17 +17,25 @@ export function addMember(members: Members, key: unknown, reads: number, value =
   known[0] += reads;
   known[1] = either(known[1], value);
 }
+/** The key under which the methods of one class are noted too. */
+export const keyInClass = (constructor: number, key: string) => `${constructor} ${key}`;
 export function noteMembers(members: Members, { blocks, constants }: Flow) {
   const closures = new Map<number, Given>();
   const given = (r: number, x = constants[r]?.x) =>
     x instanceof Link && x.name[0] === "f" ? x.name : (closures.get(r) ?? SEVERAL);
+  /** The constructors of the registers that have prototypes. */
+  const owners = new Map<number, Given>();
   for (const b of blocks)
     for (const { op, dst, args, x, node } of b.instrs) {
+      if (op === "call" && constants[args[0]]?.x?.name === "plinkClass") owners.set(args[3], given(args[2]));
+      if (op === "get" && constants[args[1]]?.x === "prototype") owners.set(dst, given(args[0]));
       if (op === "closure") closures.set(dst, `i${x}`);
       else if (op === "get" && node?.type !== "CallExpression") addMember(members, constants[args[1]]?.x, 1);
       else if (op === "set" || op === "member") {
         const [key, kind] = [constants[args[1]]?.x, op === "member" && constants[args[3]]?.x];
         addMember(members, key, 0, kind ? "" : given(args[2]));
+        const owner = Number(owners.get(args[0])?.slice(1));
+        if (owner && !kind && typeof key === "string") addMember(members, keyInClass(owner, key), 0, given(args[2]));
       } else if (op === "object" || op === "fields")
         x.keys.forEach((key: unknown, n: number) => addMember(members, key, 0, given(args[n + +(op === "fields")])));
     }

@@ -12,7 +12,7 @@ export interface Mode {
   profile?: "fresh" | "saved" | "stale" | "recording";
   cases?: number;
   /** The file that makes its cases, if not programs.ts. */
-  from?: "numbers" | "hunches" | "aliases" | "places" | "guesses";
+  from?: "numbers" | "hunches" | "aliases" | "stretches" | "places" | "guesses";
   isSloppy?: boolean;
   /** Its cases have about one operation, and get many inputs. */
   isTiny?: boolean;

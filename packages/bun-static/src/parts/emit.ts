@@ -73,8 +73,8 @@ import type { IrInstr } from "./ir";
 import { flagsOf, IS_ASYNC, IS_GENERATOR, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
 import { CAPTURES, HOLE, idOf, Link } from "./lower";
-import { clamped, formulaNamed, formulaOf, power, remainder } from "./math";
-import { SEVERAL, type Member } from "./members";
+import { clamped, formulaNamed, formulaOf, hasFormula, power, remainder } from "./math";
+import { keyInClass, SEVERAL, type Member } from "./members";
 import { casesFrom, INDEX, nameOfArray, numbersOf, SHORT, testsArrays, type Numbers, type Views } from "./numbers";
 import {
   ANY_NUMBER,
@@ -124,6 +124,9 @@ import { WALKS } from "./sealed";
 import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
+import type { Advisor } from "./stretches/evaluate";
+import { MAX_WORK, mayStartStretch, planStretch, type Stretch } from "./stretches/plan";
+import { Constant, virtualsOf, type Origin, type Piece, type Step, type Term, type Virtual } from "./stretches/state";
 import { areTailCalls, canStartAgain, isTailPlace, markFalseTailCalls } from "./tails";
 
 /** The number of a line. */
@@ -182,7 +185,7 @@ export interface Surroundings {
   /** What stands in for the facts of a profile. */
   forecast?: Forecast;
   /** If it is short. */
-  otherFunction(id: number): Flow | undefined;
+  otherFunction(id: number, maxSize?: number): Flow | undefined;
   /** Only without a profile. */
   memberOf(key: string): Member | undefined;
   sourceOf(id: number):
@@ -247,6 +250,11 @@ interface Body {
   fused?: Map<RegInstr, () => Value | undefined>;
   /** With where the frame has the string of each variable. */
   appends?: Appends & { slots: Map<Reg, Line> };
+  /** The instructions that stretches lead to, with their labels and the registers that those have set. */
+  joins?: Map<RegInstr, { label: number; regs: Set<Reg> }>;
+  joined?: Set<Reg>;
+  /** That of the stretch, if this only stands for the function of one of its steps. */
+  grade?: number;
   /** The call whose result this is inlined for, if that is owned, and whether it may use the region. */
   owner?: { site: Site; takes: boolean };
 
@@ -380,7 +388,7 @@ const MANY_READS = 50;
 /** A use of a key tests for so many declared structs. */
 const MAX_HEADERS = 4;
 export const NEVER_THROWS =
-  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard)$/;
+  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard|reads_quietly|indexes_quietly|getter_at)$/;
 const STUBS = new Map(
   [...FUNCTIONS].map(([name, { index }]) => [
     name.replace(/^part_/, ""),
@@ -417,6 +425,14 @@ const CHECKING_STUBS = stubsLike(
 );
 /** Only these also stop it for node:vm, or run none. */
 const STOPPING_STUBS = stubsLike(/^(overflow|check_stack|walk_item)$/);
+/** A stretch may call these whatever their operands are. */
+const HARMLESS_STUBS = stubsLike(
+  /^(truthy|kind|seq|guard|prototype|get_rare|holds|in_use|check_stack|(reads|indexes)_quietly|getter_at|adds_at|descends|(f64|math)_.*)$/,
+);
+/** The most steps of all stretches of one function, and without a profile for each of its instructions. */
+const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
+/** How many runs leave a stretch out once it has failed. */
+const PAUSE = 63;
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
@@ -701,7 +717,7 @@ export class PartEmitter {
   }
   /** What is inlined has that of its call. */
   #gradeOf(b: Block) {
-    return this.#body.call?.grade ?? this.around.grades?.[b.id] ?? GRADE.busy;
+    return this.#body.call?.grade ?? this.#body.grade ?? this.around.grades?.[b.id] ?? GRADE.busy;
   }
   /** Of a hot block, whether it is worth many bytes to save a little. Code that mostly computes gains more than a little. */
   #isBusy(b: Block) {
@@ -729,7 +745,8 @@ export class PartEmitter {
   get #isInLoop() {
     return !!this.#block.inShortLoop || !!this.#body.call?.isInLoop;
   }
-  get #handler() {
+  get #handler(): number | undefined {
+    if (this.#stretch) return this.#stretch.handler;
     return this.#block.handler ? this.#label(this.#block.handler) : this.#body.call?.handler;
   }
   #bodyOf(flow: Flow, calls?: number): Body {
@@ -882,10 +899,13 @@ export class PartEmitter {
       !this.#body.call && this.around.hasBargains?.[b.id]
         ? (this.#bargains ??= new Bargains(this.flow, this.around.forecast))
         : undefined;
+    const hasStretches = isHot && this.#mayHaveStretches;
     for (let n = 0; n < b.instrs.length; n++) {
       const i = b.instrs[n];
+      if (this.#body.joins?.has(i)) this.#joinStretches(i);
       if (i.fact?.isReached === false) return void this.#line("Oops");
       if (i.guards?.isUnreached) return this.#trap();
+      if (hasStretches) this.#tryStretch(n);
       if (this.#body.appends) this.#share(this.#body.appends.shares.get(i));
       this.#body.copy!.steps?.push([this.lines.length, i]);
       if (storage && n === b.instrs.length - 1) this.#leave(storage, i);
@@ -902,6 +922,9 @@ export class PartEmitter {
   }
   #result(i: RegInstr, position: number) {
     if (isKeep(i)) return;
+    // Only a stretch has a use for the parent of a class without a constructor.
+    if (this.around.records && i.op === "new" && i.x.spread && i.x.hasTarget)
+      this.#stub("noting_callee", this.#value(i.args[0]), this.#int(CALLEE));
     return this.#body.scalars ? this.#withScalars(i, () => this.#whole(i, position)) : this.#whole(i, position);
   }
   #whole(i: RegInstr, position: number) {
@@ -983,6 +1006,370 @@ export class PartEmitter {
     if (source || flow.sets[i.dst] > 1 || this.#block.scan) this.#setScalars(to, source);
     else body.scalars!.delete(i.dst);
     return fields ? this.#standIn : v;
+  }
+
+  // Stretches. See stretches/plan.ts.
+
+  /** The one that is being emitted. Whatever it may throw, such as for lack of memory, is thrown at its start. */
+  #stretch?: {
+    failure: number;
+    counter: Line;
+    mayFail?: boolean;
+    handler: number | undefined;
+    frames: number[];
+    /** Makes sure that the next call of the runtime has no effect. Without this, the stretch is given up there. */
+    permit?(): boolean;
+  };
+  /** The instructions that have a stretch. */
+  #stretched = new Set<RegInstr>();
+  #stretchBudget?: { work: number; size: number };
+  get #mayHaveStretches() {
+    const { records, without, profile } = this.around;
+    const { resume, lowering } = this.flow;
+    if (this.#body.call || resume || lowering.part.isSystem || records || DOUBTS || CENSUS) return false;
+    return !without.includes("stretches") && (!!profile || this.#isInLoop || this.#isBusy(this.#block));
+  }
+  #tryStretch(position: number) {
+    const [{ flow }, block] = [this, this.#block];
+    const unprofiled = () => flow.blocks.reduce((sum, b) => sum + STRETCHED_PER_INSTR * b.instrs.length, 0);
+    const budget = (this.#stretchBudget ??= {
+      work: MAX_WORK,
+      size: Math.min(MAX_STRETCHED, this.around.profile ? Infinity : unprofiled()),
+    });
+    const i = (this.#instr = block.instrs[position]);
+    if (this.#stretched.has(i) || this.#method || this.#holder || this.#added.length) return;
+    if (budget.work < 0 || !mayStartStretch(flow, i)) return;
+    const stretch = planStretch(flow, block, position, this.#advisor, budget);
+    if (!stretch || stretch.size > budget.size) return;
+    for (const i of stretch.instrs) this.#stretched.add(i);
+    budget.size -= stretch.size;
+    this.#emitStretch(stretch);
+  }
+  #otherBodies = new Map<Flow, Body>();
+  /** As if that instruction were emitted in a hot block, with these operands. */
+  #at<T>({ flow, block, i }: Origin, operands: Value[], run: () => T) {
+    const saved = [this.#body, this.#block, this.#instr, this.#isHot] as const;
+    const body = this.#otherBodies.getOrInsertComputed(flow, () => this.#bodyOf(flow));
+    [this.#body, this.#block, this.#instr, this.#isHot] = [body, block, i, true];
+    // The grades are those of this function.
+    body.grade = saved[0].grade ?? this.around.grades?.[saved[1].id] ?? GRADE.busy;
+    body.values = new Map(operands.map((v, n) => [i.args[n], v]));
+    const result = run();
+    [this.#body, this.#block, this.#instr, this.#isHot] = saved;
+    return result;
+  }
+  get #advisor(): Advisor {
+    const [body, { otherFunction, sourceOf, profile, forecast }] = [this.#body, this.around];
+    const { appends, fused, methods, unmade, scalars, generators, values } = body;
+    const factsOf = (origin: Origin, key: string | typeof CALLEE) =>
+      this.#at(origin, [], () => this.#factsOf(origin.i, key));
+    return {
+      otherFunction,
+      sourceOf,
+      factsOf,
+      mayLoop: !this.around.stops,
+      allows: (i, isOuter) =>
+        !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
+      hasValue: r => ![methods, unmade, scalars, generators].some(all => all?.has(r)) && !values.get(r)?.lent,
+      isRare(flow, { id }) {
+        const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
+        return profile && (!counts || 32 * counts[id] <= counts[0]);
+      },
+      nameOf: x => nameIn(constantOf(x)),
+      kindsOf: ({ flow, block, i }, n) =>
+        profile
+          ? commonKinds((i.node?.quote && profile.factsOf(i, keyOfOperand(block, i, i.args[n]))?.kinds) || 0)
+          : (forecast?.kindsOf(flow, i, i.args[n], false) ?? 0),
+      seemsIndex(origin) {
+        const { isArray, views } = forecast?.listsOf(origin.flow, origin.i) ?? {};
+        return !!(isArray || views?.length) || factsOf(origin, "")?.position !== undefined;
+      },
+      calleeOf: (origin, classes = [], isOfReceiver) => {
+        const key = origin.i.node.callee?.property?.name;
+        const ofClass = key && classes.map(id => this.around.memberOf(keyInClass(id, key))[1]).find(Boolean);
+        const [usual, named] = [factsOf(origin, CALLEE), this.#expecting(ofClass || this.#member(key)[1])];
+        return isOfReceiver && ofClass ? (named ?? usual) : (usual ?? named);
+      },
+      builtinOf(origin, link, count) {
+        const { callee } = origin.i.node;
+        const codes = link?.[0] === "p" ? [link.slice(1)] : BUILTINS.get(factsOf(origin, CALLEE)?.callee!);
+        if (callee?.property?.name === "charCodeAt" && count === 1) return "String.prototype.charCodeAt";
+        if (callee?.property?.name === "isArray" && count === 1) return "Array.isArray";
+        return (codes ?? [formulaNamed(callee)]).find(code => code && hasFormula(code, count));
+      },
+    };
+  }
+  #giveUp() {
+    this.#stretch!.mayFail = true;
+    this.lines.push(`Jump ${this.#stretch!.failure}`, `Block ${this.#nextBlock++}`);
+  }
+  #assume: Need = condition => {
+    this.#stretch!.mayFail = true;
+    this.lines.push(`Branch ${condition} ${this.#nextBlock} ${-this.#stretch!.failure}`, `Block ${this.#nextBlock++}`);
+  };
+  /** A read that misses its cache takes longer than in the usual code, so each one lengthens the pause. */
+  #countMiss() {
+    const [{ counter }, place] = [this.#stretch!, this.#places.ofKey("%pause")];
+    const pause = this.#op("Add", this.#placed(place, this.#load(counter, 4, "w")), this.#word(1));
+    this.#store(pause, counter, 4, CONTENTS, place);
+    this.#assume(this.#op("Below", pause, this.#word(PAUSE)));
+  }
+  #permitting<T>(condition: (() => Line) | undefined, run: () => T) {
+    const stretch = this.#stretch!;
+    stretch.permit = () => (condition && this.#assume(condition()), true);
+    const result = run();
+    return ((stretch.permit = undefined), result);
+  }
+  /** The usual code follows. One that has failed is left out for a while, in case it always does. */
+  #emitStretch({ pieces }: Stretch) {
+    const [failure, pausing, usual] = [this.#nextBlock++, this.#nextBlock++, this.#nextBlock++];
+    const labels = new Map(pieces.map(piece => [piece, this.#nextBlock++]));
+    const variables = new Map(pieces.flatMap(piece => piece.parameters).map(v => [v, this.#nextVariable++]));
+    const values = new Map<Term, Value>();
+    const valueOf = (v: Term): Value =>
+      v instanceof Constant ? { type: v.type, rep: "V", constant: v.x } : values.get(v)!;
+    // That is the upper half of a variable, which so is a number or undefined.
+    const counter = this.#address(`g%pause ${this.flow.code.id} ${(this.#instr as IrInstr).index}`);
+    const place = this.#places.ofKey("%pause");
+    const pause = this.#placed(place, this.#load(counter, 4, "w"));
+    const first = this.#line(`Branch ${pause} ${pausing} ${labels.get(pieces[0])}`);
+
+    this.#stretch = { failure, counter, handler: this.#handler, frames: this.#frames };
+    const isRare = ({ end }: Piece) => end.kind === "fail";
+    for (const [{ parameters, steps, end }, label] of labels) {
+      this.#line(`Block ${label}`);
+      for (const v of parameters) {
+        const rep = this.#repOf(v.type);
+        if (v.type === INT) this.#hints.ints.add(variables.get(v)!);
+        values.set(v, { type: v.type, rep, line: this.#line(`Get ${KINDS[rep]} ${variables.get(v)}`) });
+      }
+      for (const step of steps) {
+        const [{ kind, origin, x, result }, operands] = [step, step.operands.map(valueOf)];
+        if (kind === "edge") this.#passEdge(origin.block, x);
+        else if (kind === "register") values.set(result, this.#contents(x));
+        else
+          values.set(
+            result,
+            this.#at(origin, operands, () => this.#step(step, operands))!,
+          );
+        const { rep, line, type } = values.get(result) ?? {};
+        // Without its slow path, the result of an instruction is a line that only has its type from here on.
+        if (rep === "V" && line && type !== ANY && type !== WORD)
+          this.claims?.known.push({ line, known: { ...UNKNOWN, may: mayOfType(type!) }, from: this.lines.length });
+      }
+      if (end.kind === "fail") this.#line(`Jump ${failure}`);
+      else if (end.kind === "jump") {
+        for (const [n, v] of end.to.parameters.entries())
+          this.#line(`Set ${this.#as(valueOf(end.values[n]), this.#repOf(v.type))} ${variables.get(v)}`);
+        this.#line(`Jump ${labels.get(end.to)}`);
+      } else if (end.kind === "branch") {
+        const [yes, no] = end.ways.map(way => labels.get(way)! * (isRare(way) && !end.ways.every(isRare) ? -1 : 1));
+        this.#at(end.origin, [valueOf(end.test)], () => {
+          const test = this.#truthy(this.#operands(end.origin.i)[0]);
+          const isMeasured = this.#body.totals?.[this.#block.id] && yes > 0 && no > 0;
+          isMeasured ? this.#branch(test, [yes, no], this.#shares()) : this.#line(`Branch ${test} ${yes} ${no}`);
+        });
+      } else {
+        for (const v of virtualsOf(end.registers.values())!)
+          values.set(
+            v,
+            this.#permitting(undefined, () => this.#makeVirtual(v, valueOf)),
+          );
+        this.#leaveStretch(
+          end.origin,
+          Array.from(end.registers, ([r, v]) => [r, valueOf(v)]),
+        );
+      }
+    }
+    if (!this.#stretch.mayFail && !pieces.some(isRare)) this.lines[first] = `Jump ${labels.get(pieces[0])}`;
+    this.#stretch = undefined;
+    this.#warmLines += 4 * (this.lines.length - first);
+
+    for (const label of [failure, pausing]) {
+      this.#line(`Block ${label}`);
+      // The usual code has to stay as fast as it is without a stretch.
+      if (label === failure) this.#weigh(0);
+      const left = label === failure ? this.#word(PAUSE) : this.#op("Sub", pause, this.#word(1));
+      this.#store(left, counter, 4, CONTENTS, place);
+      this.#line(`Jump ${usual}`);
+    }
+    this.#line(`Block ${usual}`);
+  }
+  /** Nothing in a stretch takes from the region, but what follows it may put that back. */
+  #passEdge(from: Block, to: Block) {
+    const { storage } = this.#body;
+    if (storage?.loops.get(to)?.has(from) === false) this.#noteTop(to.id);
+    if (storage?.opens.has(to)) this.#noteTop(WHOLE);
+  }
+  #leaveStretch({ block, i }: Origin, registers: [Reg, Value][]) {
+    const body = this.#body;
+    for (const [r, v] of registers) {
+      (body.joined ??= new Set()).add(r);
+      this.#line(`Set ${this.#as(v, this.#repIn(r))} ${this.#variable(r)}`);
+      if (body.scalars?.has(r)) this.#setScalars(body.scalars.get(r)!);
+    }
+    if (i === block.instrs[0]) return void this.#line(`Jump ${this.#label(block)}`);
+    const join = (body.joins ??= new Map()).getOrInsertComputed(i, () => ({
+      label: this.#nextBlock++,
+      regs: new Set(),
+    }));
+    for (const [r] of registers) join.regs.add(r);
+    this.#line(`Jump ${join.label}`);
+  }
+  #joinStretches(i: RegInstr) {
+    const { joins, values, flow } = this.#body;
+    const { label, regs } = joins!.get(i)!;
+    joins!.delete(i);
+    for (const r of regs) {
+      if (!flow.crossesBlocks[r]) this.#line(`Set ${this.#as(this.#contents(r), this.#repIn(r))} ${this.#variable(r)}`);
+      values.delete(r);
+    }
+    this.lines.push(`Jump ${label}`, `Block ${label}`);
+  }
+  #step({ kind, x, result: { type } }: Step, [a, b, ...rest]: Value[]): Value | void {
+    const [i, need] = [this.#instr, this.#assume];
+    const found = (line: Line): Value => (this.claims?.types.set(line, type), { type, rep: "V", line });
+    switch (kind) {
+      case "operation":
+        if (i.op === "nonnull") return need(this.#not(this.#isKind(a, "%nullish")));
+        return this.#operation(i, this.#block.instrs.indexOf(i));
+      case "element": {
+        const [index, indices] = [this.#as(a, "V"), [b, ...rest].map((_, n) => this.#as(constantOf(n), "V"))];
+        const tests = indices.map(n => this.#op("Equal", index, n));
+        need(tests.reduce((x, y) => this.#op("BitOr", x, y)));
+        const rep = this.#repOf(type);
+        const from = ([v, ...others]: Value[], n: number): Line =>
+          others.length
+            ? this.#choose(
+                KINDS[rep],
+                tests[n],
+                () => this.#as(v, rep),
+                () => from(others, n + 1),
+              )
+            : this.#as(v, rep);
+        return { type, rep, line: from([b, ...rest], 0) };
+      }
+      case "instanceof": {
+        const answer = this.#stub("descends", a, b, this.#int(+x));
+        need(this.#not(this.#is(answer, 4)));
+        return { type, rep: "B", line: this.#op("Trunc", answer) };
+      }
+      case "number":
+        if (a.type === BOOL) return { type, rep: "I", line: this.#op("ZExt32", this.#truthy(a)) };
+        return (need(this.#isNumber(a)), within(a.type, NUMBER) ? a : { type, rep: "D", line: this.#as(a, "D") });
+      case "arithmetic": {
+        const result = this.#permitting(undefined, () => this.#arithmetic(i, a, b, type));
+        return (result.rep === "V" && found(result.line!), { ...result, type });
+      }
+      case "read": {
+        const isQuiet = () => (this.#countMiss(), this.#test(nameIn(b) ? "reads_quietly" : "indexes_quietly", a, b));
+        const o = this.#value(i.args[0]);
+        // The facts of a callee are those of all its calls, and each of them may only have one kind.
+        const facts = nameIn(b) && b.constant !== "length" ? this.#factsOf(i, nameIn(b)!) : undefined;
+        if (facts && facts.kinds & OF_OBJECT && facts.kinds & (OF_STRING | OF_LIST | OF_OTHER))
+          return this.#permitting(isQuiet, () => found(this.#getAt(o, this.#siteOfStep(0, nameIn(b)!), 4)));
+        // That may leave out a function that is only called, but other reads share this one.
+        const isProven = i.fact && i.fact.result.may !== MAY.function;
+        return this.#permitting(
+          isQuiet,
+          () =>
+            (isProven && this.#getProven(i, o, b)) || this.#useField(i, "get", o, b) || this.#made(this.#get(i, o, b)),
+        );
+      }
+      case "lookup": {
+        const isQuiet = () => (this.#countMiss(), this.#test("reads_quietly", a, constantOf(x)));
+        return this.#permitting(isQuiet, () => found(this.#getAt(a, this.#siteOfStep(0, x), 4)));
+      }
+      case "getter": {
+        const site = this.#siteOfStep(1, x);
+        const quickly = (need: Need) => this.#load(this.#field(this.#bySite(a, site, 4, need), 8), 0);
+        return found(this.#either("i", quickly, () => this.#stub("getter_at", a, site)));
+      }
+      case "prototype": {
+        const line = this.#op("ZShr", this.#loadFixed(this.#as(a, "V"), 4, "i"), this.#word(32));
+        return (need(this.#op("Trunc", line)), found(line));
+      }
+      case "record":
+        return (this.#needReference(a, need, TAGS["%record"]), { ...a, type });
+      case "addable": {
+        const site = this.#siteOfStep(2, x);
+        const isKnown = this.#op("Equal", this.#loadFixed(site, 4), this.#op("Trunc", this.#as(a, "V")));
+        return void this.#either(
+          "v",
+          need => need(isKnown),
+          () => need(this.#test("adds_at", a, site)),
+        );
+      }
+      case "same":
+        return need(this.#op("Equal", this.#as(a, "V"), this.#as(b, "V")));
+      case "callee":
+        return void this.#needGuess(a, x, need);
+      case "builtin":
+        return this.#intrinsic(x, a, b, need) ?? found(formulaOf(this.#writer, x, [b, ...rest])!(need));
+      case "undisturbed":
+        return need(this.#not(this.#loadFixed(this.#state("list_flags"), 0)));
+      case "guard":
+        return this.#guard(a, x);
+    }
+  }
+  #stepSites = 0;
+  /** The kinds are those of `#site`. */
+  #siteOfStep(kind: number, key: string) {
+    this.#link(linkOf(key));
+    return this.#address(`c${kind}${this.#id}%${this.#stepSites++} ${key}`);
+  }
+  /** What it holds has been made. */
+  #makeVirtual(v: Virtual, valueOf: (v: Term) => Value) {
+    const { kind, origin, fields, adders, construction } = v;
+    const values = Array.from(fields.values(), valueOf).slice(0, fields.size - adders.size);
+    const [target] = v.parents.map(valueOf);
+    let made = this.#at(origin, [], (): Value => {
+      const { op, args } = origin.i;
+      if (kind === "literal") return this.#object(origin.i, values);
+      if (kind === "array") return this.#construct("array", values);
+      if (kind === "record") return this.#record(values);
+      if (kind === "cell") return this.#made(this.#stub("cell", ...values));
+      const line = this.#stub("instance", target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
+      return (this.claims?.types.set(line, OBJECT), { type: OBJECT, rep: "V", line });
+    });
+    this.#addKeys(made, adders, key => valueOf(fields.get(key)!));
+    if (construction) made = this.#at(construction, [target], () => this.#packInstance(construction.i, made));
+    for (const known of v.guards.values()) this.#guard(made, known);
+    return made;
+  }
+  /** Those of a struct take one check, as long as they come in its order. */
+  #addKeys(object: Value, adders: Map<string, Origin>, valueOf: (key: string) => Value) {
+    const keys = [...adders.keys()];
+    const define = (key: string) => {
+      const [site, v] = [this.#siteOfStep(2, key), valueOf(key)];
+      const slowly = () => this.#stub("define_at", object, site, v);
+      const quickly = (need: Need) => this.#setBySite(object, site, v, need);
+      this.#at(adders.get(key)!, [], () => (this.#rarely ? slowly() : this.#either("v", quickly, slowly)));
+    };
+    const factsOf = (key: string) => this.#at(adders.get(key)!, [], () => this.#factsOf(this.#instr, key));
+    const first = keys.length ? factsOf(keys[0]) : undefined;
+    let [count, shape] = [0, first?.shape];
+    for (; first && first.slot >= ABSENT && count < keys.length; shape = nameAfter(shape!, [keys[count++], 0])) {
+      // The first field of a class has the facts of all.
+      if (
+        count &&
+        adders.get(keys[count])!.i === adders.get(keys[count - 1])!.i &&
+        adders.get(keys[count])!.i.op === "fields"
+      )
+        continue;
+      const facts = factsOf(keys[count]);
+      if (!(facts?.claims! & CLAIMS_INSIDE) || facts!.shape !== shape || facts!.slot !== first.slot + count) break;
+    }
+    const run = keys.splice(0, count);
+    if (count)
+      this.#fill(
+        object,
+        first!,
+        run.map(key => [key, 0]),
+        run.map(valueOf),
+        () => run.forEach(define),
+      );
+    keys.forEach(define);
   }
 
   // Owned objects
@@ -1407,13 +1794,15 @@ export class PartEmitter {
     this.calls[this.calls.length - 1] |= 2 * UNUSED;
     this.lines.push("Oops", `Block ${next}`);
   }
-  get #frames() {
+  get #frames(): number[] {
+    if (this.#stretch) return this.#stretch.frames;
     const own = [this.#body.flow.code.id, this.#instr.site];
     return this.#outerFrames.length + this.#builtinFrame.length
       ? this.#outerFrames.concat(own, this.#builtinFrame)
       : own;
   }
   #invoke(id: number, args: Operand[], throws = true): Line {
+    if (this.#stretch && !HARMLESS_STUBS.has(id) && !this.#stretch.permit?.()) return (this.#giveUp(), this.#int(0));
     if (args.at(-1) === 2) this.#announcesScratch = false;
     let operands = args.length ? "" : " ";
     for (const a of args) operands += " " + (typeof a === "object" ? this.#as(a, "V") : a);
@@ -1508,10 +1897,10 @@ export class PartEmitter {
   #repIn(r: Reg, types = this.flow.types): Rep {
     return this.flow.proofs?.isBoxed[r] ? "V" : this.#repOf(types[r]);
   }
-  #made(line: Line, rep: Rep = "V"): Value {
-    if (rep === "V") this.claims?.types.set(line, this.flow.resultOf(this.#instr) || ANY);
+  #made(line: Line, rep: Rep = "V", type = this.flow.resultOf(this.#instr) || ANY): Value {
+    if (rep === "V") this.claims?.types.set(line, type);
     if (this.#instr.type) this.claims?.solved.add(line);
-    return { line, rep, type: this.flow.resultOf(this.#instr) || ANY };
+    return { line, rep, type };
   }
   #constant({ op, x }: RegInstr): Value {
     return { type: op === "word" ? WORD : typeOf(x), rep: "V", constant: x };
@@ -1609,7 +1998,7 @@ export class PartEmitter {
       this.#invoke(STUBS.get("expect")!.id, [v, this.#int(type)], false);
   }
   #canHoldUnmade(r: Reg) {
-    return this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r);
+    return this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r) && !this.#body.joined?.has(r);
   }
   #define(r: Reg, v: Value, isThrowing = false) {
     if (v.unmade && this.#canHoldUnmade(r)) return void (this.#body.unmade ??= new Map()).set(r, v);
@@ -2017,13 +2406,13 @@ export class PartEmitter {
     else need(this.#op("GreaterEqual", this.#op("BitXor", n, this.#op("Add", n, n)), this.#int(0)));
     return this.#op("Trunc", n);
   }
-  #arithmetic(i: RegInstr, a: Value, b: Value): Value {
+  #arithmetic(i: RegInstr, a: Value, b: Value, type = this.flow.resultOf(i) || ANY): Value {
     const [binary, operation, unary] = OPERATORS.get(i.x ?? i.op)!;
-    const [isTest, isBitwise, type] = [i.op !== "binary", BITWISE.has(i.x), this.flow.resultOf(i) || ANY];
+    const [isTest, isBitwise] = [i.op !== "binary", BITWISE.has(i.x)];
     const slowly = () =>
       isTest
         ? this.#made(this.#test(binary, a, b), "B")
-        : this.#made(isUnary(i) ? this.#stub(unary, a) : this.#make(binary, a, b));
+        : this.#made(isUnary(i) ? this.#stub(unary, a) : this.#make(binary, a, b), "V", type);
     const { sites, slots, roomy } = this.#body.appends ?? {};
     if (sites?.has(i)) {
       const r = sites.get(i)!;
@@ -2183,7 +2572,7 @@ export class PartEmitter {
       next.fact?.slot === undefined &&
       instrs
         .slice(instrs.indexOf(i), n + 1)
-        .every(({ fact, guards }) => fact?.isReached !== false && !guards?.isUnreached);
+        .every(i => i.fact?.isReached !== false && !i.guards?.isUnreached && !this.#body.joins?.has(i));
     const key = goesOn && this.flow.constants[next.args[1]] && nameIn(this.#contents(next.args[1]));
     const then = key && this.#factsOf(next, key);
     if (
@@ -4068,6 +4457,13 @@ export class PartEmitter {
     };
     return this.#either("i", quickly, slowly);
   }
+  #object(i: RegInstr, values: Value[]) {
+    for (const key of i.x.keys.flat()) this.#link(linkOf(key));
+    const room = Math.min(i.x.room ?? values.length, 96);
+    return this.#packLiteral(i, values, () =>
+      this.#construct("object", values, [this.#address(`o${JSON.stringify(i.x.keys)}`)], room),
+    );
+  }
   #construct(name: string, values: Value[], first: Operand[] = [], room = values.length): Value {
     const { op, x } = this.#instr;
     const waits =
@@ -4674,17 +5070,7 @@ export class PartEmitter {
         return this.#made(this.#either("i", quickly, slowly, isList));
       }
       case "object":
-        for (const key of i.x.keys.flat()) this.#link(linkOf(key));
-        return this.#literal(i, args, () =>
-          this.#packLiteral(i, args, () =>
-            this.#construct(
-              "object",
-              args,
-              [this.#address(`o${JSON.stringify(i.x.keys)}`)],
-              Math.min(i.x.room ?? args.length, 96),
-            ),
-          ),
-        );
+        return this.#literal(i, args, () => this.#object(i, args));
       case "fields": {
         for (const key of i.x.keys.flat()) this.#link(linkOf(key));
         const [shape, values] = [this.#address(`o${JSON.stringify(i.x.keys)}`), args.slice(1)];

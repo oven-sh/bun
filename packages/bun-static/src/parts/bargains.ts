@@ -10,7 +10,7 @@ import type { Forecast } from "./forecast";
 
 /** The first grades of heat.ts. */
 const [ANYWHERE, UNLESS_IDLE, NEVER] = [0, 1, 2];
-/** About the most that a bargain of each grade takes, in the units of the budget. */
+/** What a large bargain of each grade takes, in the units of the budget. A few, such as charCodeAt, take twice as much. */
 const COSTS = [1 / 3, 2 / 3, 1 / 32];
 
 /** Their members have cells, and most of those have shortcuts. */

@@ -15,6 +15,7 @@ import { guessing } from "./guesses";
 import { aliasing, arithmetic, computing } from "./numbers";
 import { nesting } from "./places";
 import { generate } from "./programs";
+import { stretching } from "./stretches";
 
 const MODES: Mode[] = [
   { flags: ["--sealed"], profile: "fresh" },
@@ -49,6 +50,9 @@ const MODES: Mode[] = [
   { flags: [], from: "hunches" },
   { flags: ["--sealed"], profile: "fresh", from: "aliases" },
   { flags: [], from: "aliases" },
+  { flags: ["--sealed"], profile: "fresh", from: "stretches", cases: 100 },
+  { flags: ["--check"], profile: "fresh", from: "stretches", cases: 100, isSloppy: true },
+  { flags: [], from: "stretches", cases: 100 },
 ];
 const flagsFor = (seed: number, ...all: string[]) => all[seed % all.length].split(" ").filter(Boolean);
 const OTHERS: Record<string, (seed: number) => Promise<{ seed: number | string; text: string }[]>> = {
@@ -98,6 +102,7 @@ async function fuzz(seed: number) {
       numbers: arithmetic,
       hunches: computing,
       aliases: aliasing,
+      stretches: stretching,
       places: nesting,
       guesses: guessing,
       programs: generate,

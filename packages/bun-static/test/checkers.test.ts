@@ -152,7 +152,7 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
   });
 
   const FILLS =
-    /this.#replace\((this.#op\("Add", this.#fixedPointer\("Slots", o, 12\), this.#op\("ZExt32", offset\)\)), 0, value, .*/;
+    /this.#replace\(\s*(this.#op\("Add", this.#fixedPointer\("Slots", o, 12\), this.#op\("ZExt32", offset\)\)),[^;]*;/;
   test.each<[string, RegExp, string]>([
     ["nothing wrong", FILLS, "$&"],
     ["no room", /need\(this.#op\("Below", .*, room\)\);/, ""],

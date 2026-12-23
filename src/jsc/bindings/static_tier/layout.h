@@ -18,7 +18,7 @@ typedef u64 Address;
 // An integer, or the minimum plus one of the codes above, 5 for NaN or 6 for -0. N32 is the same in storage.
 typedef i64 N;
 typedef i32 N32;
-// Anything: a P, or the bits of a double plus 2^32.
+// Anything: a P, or the bits of a double plus 2^36.
 typedef u64 V;
 
 #define INLINE static inline __attribute__((always_inline))

@@ -1368,7 +1368,9 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!reason && !is_provoked && grace && until_collection >= 0 && !is_shelving_due) return;
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
-  B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census, may_move = can_move && !lacks_pages_for(marked_inside());
+  // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
+  u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + ALL_BINS * PAGE;
+  B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census, may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();
   if (is_provoked || (is_move_overdue && may_move) || (old_bytes() > full_at && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;

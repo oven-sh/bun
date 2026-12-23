@@ -36,8 +36,16 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     counting(/^(get|set|offer|define|invoke|call|new)/),
   ];
   test("that come true leave nothing to look up", async () => {
+    const flags = ["--without", "inference,stretches"];
     // Stress ends all structs early.
-    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], ...COUNTING);
+    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, flags, ...COUNTING);
+    expect(result).toEqual(await inBun("forecasts/right.js"));
+  });
+  // An object that is not made has no shape to check, so a stretch asks a site about its prototype.
+  test("that come true leave nothing to look up, given the sites of stretches", async () => {
+    const [[file, place], ...others] = COUNTING;
+    const sites: Mistake = [file, place, "$& if (!this.#stretch) need(this.#word(0));"];
+    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], sites, ...others);
     expect(result).toEqual(await inBun("forecasts/right.js"));
   });
   test("leave the system library the shapes that its profile knows", async () => {
@@ -47,7 +55,8 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     expect(stdout).toBe("hits\n");
   });
   test("can be turned off", async () => {
-    const { stdout } = await inParts("forecasts/right.js", {}, ["--without", "inference,predictions"], ...COUNTING);
+    const flags = ["--without", "inference,predictions,stretches"];
+    const { stdout } = await inParts("forecasts/right.js", {}, flags, ...COUNTING);
     expect(stdout).toBe((await inBun("forecasts/right.js")).stdout.replaceAll("hits", "misses"));
   });
 

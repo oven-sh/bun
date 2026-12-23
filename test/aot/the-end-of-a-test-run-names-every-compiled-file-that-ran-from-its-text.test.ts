@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -59,4 +59,24 @@ test.each(Object.entries(runs))("%s", async (_, { test, said, named }) => {
     named,
   );
   expect(lines.some(line => line.includes("ran from source"))).toBe(named.length > 0);
+});
+
+test.skipIf(isWindows).each([[[]], [["--parallel=2"]]])("files with punctuation in their paths %j", async flags => {
+  const named = ["a: b/one.cjs", "a: b/two.cjs", "c': d.cjs"];
+  const loadTwice = (file: string) => `require(${file});
+  delete require.cache[require.resolve(${file})];
+  require(${file});`;
+  using directory = tempDir("files-that-ran-from-their-text", {
+    "package.json": `{ "name": "made-up" }`,
+    ...Object.fromEntries(named.map(file => [file, lib])),
+    "a.test.cjs": `${head}test("a", () => {
+  ${named.map(file => loadTwice(JSON.stringify("./" + file))).join("\n  ")}
+});`,
+    "b.test.cjs": `${head}test("b", () => {});`,
+  });
+  const { stdout, stderr } = await run([bunExe(), "test", "--aot", ...flags], String(directory), bunEnv);
+  const end = ": it was loaded a second time, or it changed on disk after the build, while a.test.cjs ran";
+  expect((stdout + "\n" + stderr).split("\n").filter(line => line.endsWith(" ran"))).toEqual(
+    named.map(file => "  " + file + end),
+  );
 });

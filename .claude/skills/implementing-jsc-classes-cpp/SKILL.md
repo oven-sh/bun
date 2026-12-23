@@ -11,7 +11,7 @@ A new class is written in Rust, with the bindings generator: see the `implementi
 
 For publicly accessible Constructor and Prototype, create 3 classes:
 
-1. **`class Foo : public JSC::DestructibleObject`** - if C++ fields exist; otherwise use `JSC::constructEmptyObject` with `putDirectOffset`
+1. **`class Foo : public JSC::JSDestructibleObject`** - if C++ fields exist; otherwise use `JSC::constructEmptyObject` with `putDirectOffset`
 2. **`class FooPrototype : public JSC::JSNonFinalObject`**
 3. **`class FooConstructor : public JSC::InternalFunction`**
 
@@ -150,24 +150,18 @@ private:
 
 ## Structure Caching
 
-Add to `ZigGlobalObject.h`:
+Add an entry to `FOR_EACH_GLOBALOBJECT_GC_MEMBER(V)` in `ZigGlobalObject.h` (this declares the member and registers it with `GlobalObject::visitChildrenImpl` via `visitGlobalObjectTableMembers` — do not add a manual `.visit(visitor)` call):
 
 ```cpp
-JSC::LazyClassStructure m_JSFooClassStructure;
+V(public, JSC::LazyClassStructure, m_JSFooClassStructure) \
 ```
 
-Initialize in `ZigGlobalObject.cpp`:
+Initialize it in the `lazyClassStructureInits[]` table inside `GlobalObject::finishCreation` in `ZigGlobalObject.cpp`:
 
 ```cpp
-m_JSFooClassStructure.initLater([](LazyClassStructure::Initializer& init) {
+{ OBJECT_OFFSETOF(GlobalObject, m_JSFooClassStructure), [](LazyClassStructure::Initializer& init) {
     Bun::initJSFooClassStructure(init);
-});
-```
-
-Visit in `visitChildrenImpl`:
-
-```cpp
-m_JSFooClassStructure.visit(visitor);
+} },
 ```
 
 ## Expose to Zig

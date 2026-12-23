@@ -168,7 +168,7 @@ DOM wrappers get both entry points from `JSDOMInterfaceWithAdditionalChildren` (
 
 **Why two entry points?** `visitChildren` runs once when the cell turns grey. But marking may later discover that some _other_ native object (an opaque root) is live, which retroactively makes more of _this_ cell's references live. `visitOutputConstraints` is re-invoked by `DOMGCOutputConstraint` during the constraint fixpoint to catch that.
 
-To make a class participate, its IsoSubspace must be registered as an **output-constraint subspace** (`clientSubspaceFor*` with `outputConstraint` in `BunClientData`).
+A class using `WebCore::subspaceForImpl<T, ...>` participates automatically: `subspaceForInit<T>` (`src/jsc/bindings/BunClientData.h`) detects when `T::visitOutputConstraints` overrides `JSC::JSCell::visitOutputConstraints`, and `subspaceForImplSlow` appends the subspace to `heapData.outputConstraintSpaces()`.
 
 ## Opaque roots — liveness through non-JSCell pointers
 
@@ -208,8 +208,9 @@ struct MyOwner final : public JSC::WeakHandleOwner {
                                     AbstractSlotVisitor& v, ASCIILiteral*) override {
         return static_cast<NativeThing*>(ctx)->hasPendingActivity();
     }
-    void finalize(Handle<Unknown>, void* ctx) override {
+    FinalizeResult finalize(Handle<Unknown>, void* ctx) override {
         static_cast<NativeThing*>(ctx)->m_wrapper = nullptr;
+        return FinalizeResult::KeepImpl;
     }
 };
 JSC::Weak<JSFoo> m_wrapper { jsFoo, &myOwnerSingleton, nativeThing };
@@ -230,18 +231,18 @@ When a native object needs to hold a reference back to its own JS wrapper, **use
 Pattern: **strong while busy, weak while idle.**
 
 ```rust
-this_value: JsCell<JsRef>, // `thisValue: "this_value"` in the `.bind.ts` file; initialized with JsRef::empty()
+this_value: JsRef, // `thisValue: "this_value"` in the `.bind.ts` file; initialized with JsRef::empty()
 
 // On construction:
-js_wrapper.set_js_ref_strong(global);             // or set_js_ref_weak() if it starts idle
+js_wrapper.set_js_ref_strong(global);  // or set_js_ref_weak() if it starts idle
 
 // When the last in-flight operation completes:
-self.this_value.with_mut(|r| r.downgrade());      // Strong -> Weak, GC may now collect
+self.this_value.downgrade();           // Strong -> Weak, GC may now collect
 
 // When work starts again:
-self.this_value.with_mut(|r| r.upgrade(global));  // Weak -> Strong
+self.this_value.upgrade(global);       // Weak -> Strong
 
-// In any callback that needs the wrapper (`JsCellRefExt`):
+// In any callback that needs the wrapper:
 let Some(js_this) = self.this_value.try_get() else { return };
 ```
 
@@ -278,7 +279,7 @@ visitor.reportExtraMemoryVisited(thisObject->wrapped().byteSize());
 - If the size changes over time, report the delta on growth (`reportExtraMemoryAllocated(cell, newSize - oldSize)`) and report the current size in `visitChildren`.
 - `deprecatedReportExtraMemory` exists for callers that can't satisfy the visit-side half — avoid it.
 
-In a `.bind.ts` class, `estimatedSize: true` generates both sides; you implement `estimated_size()` in Rust, which marking threads call. For growth after the object is created you still call `vm.report_extra_memory`.
+In a `.bind.ts` class, `estimatedSize: true` generates both sides; you implement `estimated_size()` in Rust, which marking threads call. For growth after the object is created, call `heap.report_extra_memory(owner, delta)` (on `JsHeap`, or `vm.report_extra_memory_allocated(owner, delta)` — not `vm.report_extra_memory`, which calls `deprecatedReportExtraMemory`).
 
 ## `HeapAnalyzer` — heap snapshots and labelling
 
@@ -310,7 +311,7 @@ If your class shows up as an opaque blob in heap snapshots, implement `analyzeHe
 | Scenario                                                            | Mechanism                                                                                                                                            |
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | JSCell field pointing to another JSCell                             | `WriteBarrier<T>` member + `visitor.append(m_field)` in `visitChildren`                                                                              |
-| Native state inside the wrapped C++ object holds JS values          | `visitAdditionalChildren` + register subspace as output-constraint                                                                                   |
+| Native state inside the wrapped C++ object holds JS values          | `visitAdditionalChildren` + `visitOutputConstraints` (auto-registered via `subspaceForImpl`)                                                         |
 | C++/Rust local across allocation/call                               | Conservative scan (free) — add `EnsureStillAliveScope` / `value.ensure_still_alive()` if extracting interior pointers or seeing release-only crashes |
 | Native object holds its own JS wrapper (class has `thisValue`)      | **`JSRef`** — `upgrade()` when work starts, `downgrade()` when idle. **This is the default.**                                                        |
 | Native object owns an arbitrary JS value (callback, options object) | `bun_jsc::Strong` — drop in `finalize()`. Watch for cycles                                                                                           |

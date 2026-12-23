@@ -31,7 +31,8 @@ const PROGRAM = `
       if (name === "pad") return "y".padStart(megabytes << 20).indexOf("z");
       if (name === "escape") return encodeURIComponent("a\u{1f600}".repeat(megabytes << 16)).length / (megabytes << 16);
       if (name === "from") return Array.from({ length: megabytes << 17 }, (_, n) => n + 0.5).indexOf(0);
-      if (name === "sort") return new Array(megabytes << 17).fill(0.5).sort((a, b) => a - b).indexOf(0);
+      if (name === "sort") return new Array(megabytes << 17).fill(0.5).fill(0.25, 9, 99).sort((a, b) => a - b).indexOf(0.25, 90);
+      if (name === "compare") return new Array(megabytes << 17).fill(0.5).fill(0.25, 9, 99).sort((a, b) => (a > b) - (a < b)).length;
       if (name === "map") for (const map = new Map(); ; ) map.set(map.size, 0.5);
       for (let n = 0; n < megabytes << 17; n++) name === "push" ? list.push(n + 0.5) : (list[n] = n + 0.5);
       return list.indexOf(0);
@@ -118,7 +119,7 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     test("can catch the last of many shorter buffers", async () => {
       expect(await within(cwd, limit, 1024, "exhaust=2e5")).toEqual(prints("RangeError"));
     });
-    test.each(["repeat=500", "repeat=260", "pad=500", "from=500", "sort=260"])("can catch %s", async step => {
+    test.each(["repeat=500", "repeat=260", "pad=500", "from=500", "compare=250"])("can catch %s", async step => {
       expect(await within(cwd, limit, 500, step)).toEqual(prints("RangeError"));
     });
     test("makes a text in the room for the result", async () => {
@@ -130,6 +131,9 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     });
     test.if(!flag.includes("parts"))("can catch a list beyond it", async () => {
       for (const step of ["push=600", "store=600", "map=1"]) expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
+    });
+    test("sorts numbers in place", async () => {
+      expect(await within(cwd, limit, 500, "sort=250")).toEqual(prints(-1));
     });
     test("has all of its stack", async () => {
       expect(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));

@@ -122,9 +122,10 @@ static void text_order(P order, P list) {
   for (u64 n = 0; n < count; n++) UNTYPED(u32, BYTES_OF(order) + 4 * n) = items[n].position;
   if (items != few) dealloc((P)items);
 }
+constexpr u64 FORM_OF_VALUES = 6;
 // Sorts a list as a comparator that only subtracts would, unless it has NaN or anything but numbers. The forms are as in emit.ts.
 static B sort_by_difference(P list, i64 direction, u64 form) {
-  enum { BYTES, WORDS, OPTIONAL_WORDS, INTEGERS, OPTIONAL_INTEGERS, DOUBLES, VALUES };
+  enum { BYTES, WORDS, OPTIONAL_WORDS, INTEGERS, OPTIONAL_INTEGERS, DOUBLES };
   u64 count = LEN(list);
   auto sort = [&]<typename T>(T* items, auto to_key, auto from_key) {
     T flipped = direction < 0 ? ~(T)0 : 0;
@@ -141,7 +142,7 @@ static B sort_by_difference(P list, i64 direction, u64 form) {
   if (form == BYTES) return sort((u8*)DATA(list), std::identity(), std::identity());
   if (form < DOUBLES) return form < INTEGERS ? sort_integers((u32*)DATA(list)) : sort_integers((u64*)DATA(list));
   std::span items((u64*)DATA(list), count);
-  u64 bias = form == VALUES ? f64_V(0) : 0, sign = 1ul << 63, zeros = 0, signs = 0;
+  u64 bias = form == FORM_OF_VALUES ? f64_V(0) : 0, sign = 1ul << 63, zeros = 0, signs = 0;
   for (u64 x : items) {
     if (x < bias || std::isnan(from_bits(x - bias))) return false;
     zeros += !((x - bias) << 1), signs |= x - bias == sign;

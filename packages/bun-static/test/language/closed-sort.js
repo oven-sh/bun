@@ -22,3 +22,32 @@ for (const length of [2, 7, 8, 9, 14, 64, 65, 130, 777, 5000]) {
   }
   console.log(length, hash);
 }
+
+// One that only subtracts is not called. Each of these lists is laid out in another way.
+function show(list) {
+  let hash = 0;
+  for (let i = 0; i < list.length; i++)
+    for (const c of i in list ? (Object.is(list[i], -0) ? "-0" : typeof list[i] + list[i]) : "hole")
+      hash = (Math.imul(hash, 31) + c.charCodeAt(0)) | 0;
+  console.log(list.length, hash);
+}
+const EDGES = [0, -0, Infinity, -Infinity, 5e-324, -5e-324, 1.5, -1.5, Number.MAX_VALUE];
+for (const length of [129, 3000]) {
+  show(Array.from({ length }, () => random(256) & 255).sort((a, b) => b - a));
+  show(Array.from({ length }, () => random(1 << 16) << 16).sort((a, b) => a - b));
+  show(Array.from({ length }, () => (random(1 << 16) << 16) * 1000 + 1).sort((a, b) => b - a));
+  show(Array.from({ length }, () => (random(9) ? (random(99) & 255) - 50 : null)).sort((a, b) => a - b));
+  show(Array.from({ length }, () => (random(9) ? random(1 << 16) << 16 : null)).sort((a, b) => a - b));
+  show(Array.from({ length }, () => (random(9) ? random(99) / 7 : undefined)).sort((a, b) => b - a));
+  show(Array.from({ length }, () => (random(9) ? random(99) / 7 : NaN)).sort((a, b) => a - b));
+  show(Array.from({ length }, () => (random(9) ? random(99) : "" + random(99))).sort((a, b) => a - b));
+  show(Array.from({ length }, () => (length ? EDGES[random(9)] : "")).sort((a, b) => b - a));
+  show(Array.from({ length }, () => EDGES[random(9)]).sort((a, b) => a - b));
+  show(Array.from({ length }, () => random(2) > 0).sort((a, b) => a - b));
+  show(Float32Array.from({ length }, () => EDGES[random(9)]).sort((a, b) => b - a));
+  show(Uint32Array.from({ length }, () => random(1 << 16) << 16).sort((a, b) => a - b));
+  show(Int8Array.from({ length }, () => random(256)).sort((a, b) => b - a));
+  const holey = new Array(2 * length);
+  for (let i = 0; i < length; i++) holey[2 * i] = random(99) - 50;
+  show(holey.sort((a, b) => a - b));
+}

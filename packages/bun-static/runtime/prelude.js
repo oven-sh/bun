@@ -880,6 +880,8 @@ function sortList(list, compare) {
   "use sparse";
   const length = list.length;
   if (length < 2) return list;
+  if ($direction(compare) && length > HUGE && $is(list, "array") && !$isSparse(list) && !isClosedList(list))
+    if (!(isDynamicArray(list) && $state(list)) && $c_sort_by_difference(list, $direction(compare))) return list;
   const from = [];
   const isSparse = $isSparse(list);
   if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);

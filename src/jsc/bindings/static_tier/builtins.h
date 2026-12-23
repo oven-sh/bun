@@ -329,8 +329,11 @@ MAKER(array_concat) {
 OUTLINE V sort_by_function(SIX);
 OUTLINE V sort_numbers(SIX) {
   u64 count = LEN(self), flipped = INFO(a)->kind()->direction < 0 ? ~0ul : 0, sign = 1ul << 63;
+  if (count > 1 << 24 || (count > 1 << 17 && lacks_pages_for(8 * count + (16 << 20)))) {
+    if (sort_by_difference(V_P(self), INFO(a)->kind()->direction, FORM_OF_VALUES)) return self;
+    TAIL sort_by_function(f, self, a, b, c, d);
+  }
   for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
-  NEED(has_room(8 * count));
   u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
   for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
   // The first run is often most of the array.
@@ -346,7 +349,7 @@ OUTLINE V sort_numbers(SIX) {
   return self;
 }
 SHORTCUT(array_sort) {
-  if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) - 2 < 1u << 24) TAIL sort_numbers(f, self, a, b, c, d);
+  if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) > 1) TAIL sort_numbers(f, self, a, b, c, d);
   NEED(is_changeable(self) && (a ? is_callable(a) : LEN(self) < 256));
   if (a && LEN(self) > 1) TAIL sort_by_function(f, self, a, b, c, d);
   for (u32 n = 0; LEN(self) > 1 && n < LEN(self); n++) NEED(is_text(ELEMENT(self, n)));

@@ -1722,7 +1722,7 @@ export class Emitter {
           operands.push(int(plan.sizeOf(rep)));
         }
         if (i.x === "sort_by_difference") {
-          const reps = new Set(a.type.cls.map(c => (c.kind === "array" ? plan.elementRep(c) : "")));
+          const reps = new Set(a.type.cls.map(c => (c.kind === "array" && !c.attributed ? plan.elementRep(c) : "")));
           const form = ["u8", "i32", "N32", "i64", "N", "f64", "V"].indexOf([...reps].join());
           if (doubtful.length || form < 0) return this.made(NO, "B");
           operands.push(int(form));

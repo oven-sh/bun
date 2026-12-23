@@ -2254,14 +2254,9 @@ impl<'c> Configs<'c> {
             // Strings have no quotes here, so a value is treated as JSON if it parses as something other than a string.
             let is_json = name.starts_with(b"tailwind");
             let json = json::parse(value).filter(|it| is_json || !matches!(it, Json::String(_)));
-            let mut display_value = Vec::new();
-            write_as_shown(
-                &mut display_value,
-                &json.unwrap_or_else(|| Json::String(value.to_vec())),
-            );
             self.warn(Notice::UnknownOption {
                 name: name.to_vec(),
-                display_value,
+                value: json.unwrap_or_else(|| Json::String(value.to_vec())),
             });
         }
         if sort.organizes_imports() {

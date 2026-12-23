@@ -2679,6 +2679,15 @@ describe.concurrent("an .oxlintrc.json", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("a lone surrogate in a name doesn't escape the quotes around it", async () => {
+    const { raw, exitCode } = await lint({
+      "oxlint.config.ts": `export default { plugins: ["\\ud800"] };`,
+      "a.js": "",
+    });
+    expect(raw).toMatch(/"Unknown plugin: '\ufffd+'\."/);
+    expect(exitCode).toBe(1);
+  });
+
   test("accepts `overrides` patterns whose brackets and braces are closed, escaped or literal", async () => {
     const files = ["[]a]", "[!]]", "{[}]}", "\\{a", "a}", "{]}", "[{]", "a{b{c}}"];
     const config = { ...noVar, categories: { correctness: "off" }, overrides: [{ files, rules: {} }] };

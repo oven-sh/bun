@@ -74,9 +74,12 @@ impl<'a> SyntaxError<'a> {
     pub(crate) fn into_owned(self) -> OwnedSyntaxError {
         OwnedSyntaxError {
             kind: self.kind,
-            name: match self.prefix {
-                b"" => self.name.to_vec(),
-                prefix => [&b":"[..], prefix, b":", self.name].concat(),
+            name: match (self.kind, self.prefix) {
+                (ErrorKind::UnexpectedCharacter, _) => {
+                    self.name[..bun_core::lexer::char_and_size(self.name, 0).1].to_vec()
+                }
+                (_, b"") => self.name.to_vec(),
+                (_, prefix) => [&b":"[..], prefix, b":", self.name].concat(),
             },
             is_in_expansion_form: self.is_in_expansion_form,
         }
@@ -148,10 +151,6 @@ impl OwnedSyntaxError {
         };
         let name: &[u8] = match (self.kind, &name[..]) {
             (UnexpectedCharacter, [] | [0, ..]) => b"EOF",
-            (UnexpectedCharacter, text) => {
-                let len = bun_core::lexer::char_and_size(text, 0).1;
-                text.get(..len).unwrap_or(text)
-            }
             (IcuWithoutClosingBrace | IcuWithoutOpeningBrace | Other, _) => b"",
             (_, name) => name,
         };

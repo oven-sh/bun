@@ -745,13 +745,7 @@ pub(super) type Checked = Result<(), SerdeError>;
 
 /// serde's `invalid_type`
 pub(super) fn wrong_type(value: &Json, expected: Expected) -> SerdeError {
-    // Of these, only the kind is shown.
-    let found = match value {
-        Json::Array(_) => Json::Array(Vec::new()),
-        Json::Object(_) => Json::Object(Vec::new()),
-        value => value.clone(),
-    };
-    SerdeError::InvalidType(found, expected)
+    SerdeError::InvalidType(value.clone(), expected)
 }
 
 pub(super) fn invalid_type(value: &Json, expected: Expected) -> Checked {

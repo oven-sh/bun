@@ -154,28 +154,12 @@ impl JoinedComment {
 }
 
 pub struct SyntaxError {
-    pub why: Unparsable,
+    /// Doesn't include the `Parsing error: ` prefix.
+    pub message: Vec<u8>,
     /// 1-based, counted the way the package's parser counts lines: see [`LineBreaks::position`].
     pub line: u32,
     /// 1-based.
     pub column: u32,
-}
-
-pub enum Unparsable {
-    /// Any text is valid Markdown, so the parser's size and depth limits are the only way to fail.
-    Markdown,
-    /// What the JSON parser says.
-    Json(Vec<u8>),
-}
-
-impl Unparsable {
-    /// Doesn't include the `Parsing error: ` prefix.
-    pub fn message(&self) -> &[u8] {
-        match self {
-            Unparsable::Markdown => b"The file is too large or nested too deeply.",
-            Unparsable::Json(text) => text,
-        }
-    }
 }
 
 /// A file's language, with its parsed options.

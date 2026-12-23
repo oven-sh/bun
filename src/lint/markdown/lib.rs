@@ -19,7 +19,7 @@ pub use document::Document;
 use document::Mdast;
 
 use bun_lint::language::InvalidLanguageOptions;
-use bun_lint::languages::{Configured, LineBreaks, Parsed, Rejection, SyntaxError, Unparsable};
+use bun_lint::languages::{Configured, LineBreaks, Parsed, Rejection, SyntaxError};
 use bun_lint::options::Json;
 use bun_lint::rule::{Kind, Meta, Plugin};
 
@@ -148,9 +148,10 @@ impl bun_lint::languages::Language for Markdown {
 
     fn parse(&self, text: &[u8], configured: &Configured) -> Result<Parsed, Vec<SyntaxError>> {
         let dialect = configured.downcast_ref::<Dialect>().copied();
+        // Any text is valid Markdown, so the parser's size and depth limits are the only way to fail.
         let Some(mdast) = Mdast::parse(text, dialect.unwrap_or_default()) else {
             return Err(vec![SyntaxError {
-                why: Unparsable::Markdown,
+                message: b"The file is too large or nested too deeply.".to_vec(),
                 line: 1,
                 column: 1,
             }]);

@@ -5,7 +5,7 @@ use crate::tree::{Entry, NodeKind, Tree};
 use crate::{Mode, Options};
 use bun_alloc::Arena;
 use bun_core::strings;
-use bun_lint::languages::{Comment, LineBreaks, SyntaxError, Unparsable};
+use bun_lint::languages::{Comment, LineBreaks, SyntaxError};
 use bun_lint::span::Span;
 use bun_parsers::json5::{
     Dialect, Error, SourceToken as Token, SourceTokenKind as Kind, SourceTokens,
@@ -312,7 +312,7 @@ pub(crate) fn parse(text: &[u8], options: Options) -> Result<(Tree, Vec<Comment>
                 Mode::Json5 => b"JSON5",
             };
             Err(SyntaxError {
-                why: Unparsable::Json(strings::replace_owned(message, b"JSON5", language)),
+                message: strings::replace_owned(message, b"JSON5", language),
                 line: at.line,
                 column: at.column + 1,
             })

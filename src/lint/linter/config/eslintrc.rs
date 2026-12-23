@@ -2080,9 +2080,17 @@ impl ResolvedConfig {
 }
 
 /// Does what `_verifyWithoutProcessors` in ESLint's `Linter` does with a file's merged config before it parses. An
-/// environment sets the ECMAScript version and defines variables, and the config's own settings override that.
-pub(super) fn resolve(language_options: &mut Json, major: u8) -> Eslint8 {
+/// environment sets the ECMAScript version and defines variables, and the config's own settings override that. `Err`
+/// means the file's parser couldn't be loaded.
+pub(super) fn resolve(
+    language_options: &mut Json,
+    parser: Option<&Result<Json, ConfigError>>,
+    major: u8,
+) -> Result<Eslint8, ConfigError> {
     let own = take(language_options, OWN).unwrap_or(Json::Null);
+    if let Some(Err(error)) = parser {
+        return Err(error.clone());
+    }
     let env = language_options.get(b"$env").and_then(Json::as_object);
     let ids = own.get(b"plugins").and_then(Json::as_array);
     let name = own.get(b"nameOfNoInlineConfig").and_then(Json::as_str);
@@ -2148,7 +2156,7 @@ pub(super) fn resolve(language_options: &mut Json, major: u8) -> Eslint8 {
         text(source_type.unwrap_or(b"script")),
     );
     put(language_options, b"parserOptions", options);
-    eslint_8
+    Ok(eslint_8)
 }
 
 impl Config {

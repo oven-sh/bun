@@ -1618,18 +1618,18 @@ impl Config {
                 (config.processor_location).clone_from(&object.processor_location);
             }
         }
-        let parser_location = match (indices.iter().rev())
-            .find_map(|index| self.objects.get(*index as usize)?.parser_location.as_ref())
-        {
-            Some(Ok(location)) => Some(location),
+        let parser = (indices.iter().rev())
+            .find_map(|index| self.objects.get(*index as usize)?.parser_location.as_ref());
+        let resolved = (self.flavor == ConfigFlavor::EslintRc)
+            .then(|| eslintrc::resolve(&mut language_options, parser, self.eslint_major));
+        let eslint_8 = match resolved {
+            Some(Ok(eslint_8)) => Some(Arc::new(eslint_8)),
             Some(Err(error)) => {
-                config.error = Some(error.clone());
+                config.error = Some(error);
                 return config;
             }
             None => None,
         };
-        let eslint_8 = (self.flavor == ConfigFlavor::EslintRc)
-            .then(|| Arc::new(eslintrc::resolve(&mut language_options, self.eslint_major)));
         // Other languages validate their own options.
         match config.is_javascript() {
             true => config.validate_language_options(&language_options),
@@ -1680,6 +1680,7 @@ impl Config {
                     false
                 }
             };
+        let parser_location = parser.and_then(|it| it.as_ref().ok());
         // Excludes the plugins that the file replaces with another plugin of the same name.
         let belongs_to_file = |plugin_index: u32| {
             plugin_indices.contains(&plugin_index)

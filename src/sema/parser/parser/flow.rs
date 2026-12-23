@@ -132,7 +132,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Shrinks the token to its first byte, which becomes the token `first`.
     #[inline]
-    fn split_token(&mut self, first: T) {
+    pub(super) fn split_token(&mut self, first: T) {
         self.lx.token = first;
         self.lx.end = self.lx.start + 1;
     }
@@ -144,7 +144,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// Pushes the token on the modifier stack and consumes it.
-    fn modifier_token(&mut self, flag: Flags) {
+    pub(super) fn modifier_token(&mut self, flag: Flags) {
         let kind = ModifierKind::Keyword(flag);
         self.s.modifiers.push(Modifier {
             kind,
@@ -721,6 +721,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             && self.lx.text_of(name) == b"async"
         {
             self.fail();
+            return None;
+        }
+        if self.has_context(ctx::CALLEE_OF_BIND) {
             return None;
         }
         self.try_parse(|p| {

@@ -1,0 +1,29 @@
+export /* 1 */ a /* 2 */ from /* 3 */ "m";
+export b // 4
+, { c } from "m";
+export d, {
+  // 5
+  e
+} from "m";
+export f, /* 6 */ * /* 7 */ as /* 8 */ g /* 9 */ from "m";
+export h, { /* 10 */ } from "m";
+export /* prettier-ignore */ \u{69} from "m";
+export j, /* prettier-ignore */ *   as k from "m";
+
+export /* 11 */ defer /* 12 */ { l } from "m";
+export /* 13 */ defer /* 14 */ * as m from "m";
+export defer { /* 15 */ } from "m";
+export defer {} from "m" with { type: "json" };
+
+export /* 16 */ { n } as o from "m";
+export { /* 17 */ p /* 18 */, /* 19 */ "q" /* 20 */ } /* 21 */ as /* 22 */ r /* 23 */ from "m";
+export { // 24
+  s, // 25
+
+  t
+  // 26
+} as u from "m";
+export { /* 27 */ } as v from "m";
+export /* prettier-ignore */ {w,} as x from "m";
+export y, /* 28 */ { z } as aa from "m";
+export defer /* 29 */ { ab } as ac from "m";

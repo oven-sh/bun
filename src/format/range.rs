@@ -57,7 +57,10 @@ pub fn format_with_cursor<'a>(
         statement.is_exported()
             || matches!(
                 statement.kind(),
-                StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportDefault(_)
+                StmtKind::Import(_)
+                    | StmtKind::ExportNamed(_)
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportStar { alias: Some(_), .. }
             )
     };
     if options.mdx == Some(MdxBlock::EsSyntax) && !file.body().iter().all(is_import_or_export) {
@@ -376,9 +379,10 @@ fn is_source_element(node: AstNodes<'_>) -> bool {
         N::Function(func) => matches!(func.owner(), Node::Stmt(_)),
         N::Class(class) => matches!(class.owner(), Node::Stmt(_)),
         // A function body's `BlockStatement`.
-        N::FunctionBody(func) => {
-            matches!(func.body(), FnBody::Block(_)) && func.kind() != FnKind::StaticBlock
+        N::FunctionBody(func) if func.kind() == FnKind::StaticBlock => {
+            matches!(node.parent(), N::DoExpression(_))
         }
+        N::FunctionBody(func) => matches!(func.body(), FnBody::Block(_)),
         _ => false,
     }
 }

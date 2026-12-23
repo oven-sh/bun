@@ -103,6 +103,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             flags |= Flags::ASYNC;
         }
         self.expect(T::Function);
+        if self.has_proposals() && self.token() == T::Dot && flags.is_empty() {
+            return self.function_sent(start);
+        }
         if self.eat(T::Asterisk) {
             flags |= Flags::GENERATOR;
         }
@@ -239,7 +242,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let open = self.pos();
         let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL | ctx::DECORATOR | ctx::CLASS_MEMBER;
         let cleared = cleared | ctx::IN_LOOP | ctx::IN_SWITCH | ctx::OUTSIDE_BODIES;
-        let cleared = cleared | self.disallow_in_if_cleared_by_brackets();
+        let cleared = cleared | ctx::DISALLOW_RETURN | self.disallow_in_if_cleared_by_brackets();
         let saved = self.enter_context(context, cleared);
         let had_await_identifier = self.has_await_identifier;
         if self.options.skips_function_blocks
@@ -519,7 +522,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             false => ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL,
         };
         let cleared = cleared | self.disallow_in_if_cleared_by_brackets();
-        let saved = self.enter_context(context, cleared);
+        let saved = self.enter_context(context | ctx::DISALLOW_RETURN, cleared);
         let suspensions = self.suspensions;
         let base = self.s.params.len();
         let modifiers = self.s.param_modifiers.len();
@@ -646,6 +649,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if ambiguity == Ambiguity::Disallowed
                 && !self.is_binding_identifier()
                 && !matches!(self.token(), T::OpenBracket | T::OpenBrace)
+                && !self.is_at_void_pattern()
             {
                 return false;
             }
@@ -964,7 +968,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.has_await_in_name = true;
             return true;
         }
-        self.is_identifier()
+        self.is_identifier() || self.is_at_void_pattern()
     }
 
     /// `parseParenthesizedArrowFunctionExpression` at a `=>`: the `(` is missing.
@@ -1169,8 +1173,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.token() == T::OpenBrace {
             return self.function_block(context, Prologue::Directives);
         }
-        // `@` starts a statement that isn't an expression statement, so this is a block whose `{` is missing.
-        if self.token() == T::At {
+        // `@` starts a statement that isn't an expression statement, so this is a block whose `{` is missing. Babel
+        // reads `() => @a class {}`.
+        if self.token() == T::At && !self.has_proposals() {
             self.fail_unless_recovering();
         }
         // `isStartOfExpressionStatement`
@@ -1182,7 +1187,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return self.function_block(context, Prologue::Directives);
         }
         let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL | ctx::OUTSIDE_BODIES;
-        let saved = self.enter_context(context, cleared);
+        let saved = self.enter_context(context | ctx::DISALLOW_RETURN, cleared);
         let body = self.assignment_expression_or_higher(allow_return_type);
         self.context = saved;
         (FnBody::Expr(body), 0)

@@ -64,6 +64,10 @@ pub(crate) enum T {
     Colon,
     At,
     QuestionQuestion,
+    /// `::`. Like the next one, only with `Lexer::reads_proposals`.
+    ColonColon,
+    /// `|>`
+    BarGreaterThan,
     // The assignment operators, from here to `CaretEquals`.
     Equals,
     PlusEquals,
@@ -248,7 +252,7 @@ impl T {
         )
     }
 
-    /// True if this token can start a member access, a call, a `!`, type arguments or a template,
+    /// True if this token can start a member access, a call, a `!`, type arguments, a template, a `::b`,
     /// or the braces of Flow's `match (a) { }` and `R { a: 1 }`.
     #[inline(always)]
     pub(crate) fn can_follow_member_expression(self) -> bool {
@@ -264,6 +268,7 @@ impl T {
                 | T::TemplateHead
                 | T::LessThan
                 | T::LessThanLessThan
+                | T::ColonColon
         )
     }
 

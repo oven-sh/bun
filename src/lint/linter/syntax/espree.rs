@@ -387,7 +387,12 @@ impl<'a> Tops<'a> {
                     (top, above) if top == it => above,
                     (top, _) => Node::Expr(top),
                 }),
-                other => Some(other.parent()),
+                other => match other.parent() {
+                    // `module { }` is a file of its own, and `do { }` is no function.
+                    Node::Func(it) if it.is_block_of_module_expression() => None,
+                    Node::Func(it) if it.proposal_of_block().is_some() => Some(it.owner()),
+                    parent => Some(parent),
+                },
             };
             at = next;
             next
@@ -1300,7 +1305,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         let in_static_blocks = (file.hir.fns.iter().enumerate())
             .filter(|it| it.1.kind == FnKind::StaticBlock)
             .map(|it| Func::from_raw(file, it.0 as u32))
-            .filter(|it| it.is_in_tree())
+            .filter(|it| it.is_in_tree() && it.proposal_of_block().is_none())
             .filter_map(|it| Self::first_return(it.body_statements()?.iter()));
         let first = Self::first_return(file.body().iter().filter(|_| !allows_at_top_level))
             .into_iter()

@@ -1,0 +1,16 @@
+function* f() { yield throw a }
+a = throw /* b */ c;
+function* f() {
+  function.sent;
+  function . sent.a();
+  function /* a */ . /* b */ sent;
+  a = new function.sent() + function.sent`b`;
+  yield function.sent;
+  a = do { function.sent };
+}
+f(/* a */ ? /* b */);
+a.b(?).c(?).d(?);
+class A extends %B() {}
+a.b(%C()).d(%E()).f(%G());
+await %A();
+a = throw %A("|>");

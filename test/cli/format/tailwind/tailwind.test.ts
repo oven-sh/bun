@@ -905,6 +905,12 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
             `<template>\n  <a #x="{ a = cn('flex p-4') }" v-for="a = cn('flex p-4') in b"></a>\n</template>`,
           ],
         ],
+        "b.vue": [
+          [
+            `<template>\n  <a :class="b::c('p-4 flex')"></a>\n</template>`,
+            `<template>\n  <a :class="b::c('flex p-4')"></a>\n</template>`,
+          ],
+        ],
       };
       const text = (at: 0 | 1) => (lines: [string, string][]) => lines.map(it => it[at] || it[0]).join("\n") + "\n";
       const options = { ...names, overrides: [{ files: "lwc/**", options: { parser: "lwc" } }] };

@@ -3,8 +3,8 @@ use bun_react_compiler::{JsxImportKind, ObservedSymbol, SymbolOrigin};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::hir::{
     Call, Chain, ExprId, ExprKind, File, FileBuilder, Flags, Import, ImportId, ImportPhase,
-    ImportSpec, Keyword, ListAt, PatId, PatKind, ResolutionMode, StmtId, StmtKind, TextRange,
-    TypeNodeId, TypeNodeKind, VarDecl, VarKind,
+    ImportSpec, Keyword, ListAt, NamespaceForm, PatId, PatKind, ResolutionMode, StmtId, StmtKind,
+    TextRange, TypeNodeId, TypeNodeKind, VarDecl, VarKind,
 };
 use bun_sema::import_sites::JsxImport;
 use bun_sema::module_format::ModuleFormat;
@@ -194,6 +194,7 @@ pub(crate) fn write_import(
         clause_start: POSITION,
         clause_end: POSITION,
         namespace_start: POSITION,
+        namespace_form: NamespaceForm::Star,
         named,
         has_named_imports: true,
         type_only: false,

@@ -8,8 +8,8 @@ use bun_sema::check::spans::skip_trivia_back;
 use bun_sema::hir::{
     Call, CallId, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func,
     FunctionWrittenByLoader, Import, ImportEquals, ImportEqualsTarget, ImportId, ImportPhase,
-    ImportSpec, Keyword, ListAt, NameKind, Param, ParamId, PatKind, Prop, PropKey, PropKind,
-    ResolutionMode, Span, SpecifierKind, SpecifierUse, StmtId, StmtKind, TextRange,
+    ImportSpec, Keyword, ListAt, NameKind, NamespaceForm, Param, ParamId, PatKind, Prop, PropKey,
+    PropKind, ResolutionMode, Span, SpecifierKind, SpecifierUse, StmtId, StmtKind, TextRange,
     TextWrittenByLoader, TypeNodeId, TypeNodeKind, rare, start_of,
 };
 use bun_sema::module_format::ModuleFormat;
@@ -310,6 +310,7 @@ impl Writer<'_, '_> {
             clause_start: POSITION,
             clause_end: POSITION,
             namespace_start: POSITION,
+            namespace_form: NamespaceForm::Star,
             named,
             has_named_imports: !is_namespace,
             type_only: false,

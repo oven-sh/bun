@@ -9,7 +9,7 @@ pub use compile::{
     parse_for_compile_with_literals,
 };
 
-use crate::parser::{FirstParseStage, ReparsePlace};
+use crate::parser::{FirstParseStage, Proposals, ReparsePlace};
 use crate::{ErrorOrder, Language, Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
@@ -263,6 +263,32 @@ fn parse_file_as(
     atoms: Option<&dyn Intern>,
     rejects_top_level_await: bool,
 ) -> Box<FileBuilder> {
+    let parse = |proposals, scratch: &mut Scratch| {
+        let how = (how, proposals);
+        parse_file_with(scratch, how, text, atoms, rejects_top_level_await)
+    };
+    let (&first, others) = Proposals::to_try(how.dialect, text);
+    let mut file = parse(first, scratch);
+    for &proposals in others {
+        if !file.has_errors {
+            break;
+        }
+        let next = parse(proposals, scratch);
+        if !next.has_errors || !file.ran_out_of_stack {
+            scratch.recycle(std::mem::replace(&mut file, next));
+        }
+    }
+    file
+}
+
+/// One try of `parse_file_as`.
+fn parse_file_with(
+    scratch: &mut Scratch,
+    (how, proposals): (ParseSettings<'_>, Proposals),
+    text: &[u8],
+    atoms: Option<&dyn Intern>,
+    rejects_top_level_await: bool,
+) -> Box<FileBuilder> {
     let ParseSettings { dialect, path, .. } = how;
     let compiles = how.compile.is_some();
     let script_kind = how.script_kind.or_else(|| ScriptKind::from_file_name(path));
@@ -290,6 +316,7 @@ fn parse_file_as(
         recovers: false,
         jsdoc: how.jsdoc,
         dialect,
+        proposals,
         part: None,
         attach_comments: how.attach_comments,
         is_before_typescript_7_1: how.is_before_typescript_7_1,
@@ -418,8 +445,8 @@ fn parse_file_as(
             return Err(rejection);
         }
         COUNTS.refused[rejection.0 as usize].fetch_add(1, Relaxed);
-        // No parser recovers from an error in Flow.
-        if is_flow {
+        // No parser recovers from an error in Flow or in a proposal.
+        if is_flow || proposals != Proposals::Off {
             return Err(rejection);
         }
         let recovers = true;

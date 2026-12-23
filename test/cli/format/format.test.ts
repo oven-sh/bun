@@ -1163,6 +1163,271 @@ describe.concurrent("bun fmt", () => {
     expect((await Promise.all(printed)).map(it => it.raw)).toEqual(options.map(it => it[1]));
   });
 
+  describe("the proposals that Babel parses: declarations, imports and exports", () => {
+    /** One file for each of `texts`, and a config that selects `parser`. */
+    const filesFor = (parser: string, texts: string[]) => {
+      const extension = /^typescript$|-ts$/.test(parser) ? "ts" : "js";
+      const files = Object.fromEntries(texts.map((text, index) => [`${index}.${extension}`, text + "\n"]));
+      const config = parser === "oxfmt" ? { ".oxfmtrc.json": "{}\n" } : { ".prettierrc": `parser: ${parser}\n` };
+      return { files, all: { ...config, ...files }, reads: Object.keys(files) };
+    };
+
+    async function expectSyntaxErrors(parser: string, texts: string[]) {
+      const { files, all, reads } = filesFor(parser, texts);
+      const result = await format(all, reads, { reads });
+      expect(reads.filter(name => !syntaxErrorIn(name).test(result.stderr)).map(name => files[name])).toEqual([]);
+      expect(result.files).toEqual(files);
+      expect(result.exitCode).toBe(2);
+    }
+
+    const [one, two] = ["aVeryLongNameNumberOneThatDoesNotFit", "aVeryLongNameNumberTwoThatDoesNotFit"];
+    // Each row is the input, `bun fmt`'s output and Prettier 3.10.3's, which is invalid or another program.
+    test.each([
+      [
+        "babel",
+        [
+          ["export struct fro\\u{6d} {}", "export struct fro\\u{6d} {}", "export struct from {}"],
+          [
+            `export default struct extends ${one}.${two} {}`,
+            `export default struct extends ${one}.${two} {}`,
+            `export default struct\n  extends ${one}.${two} {}`,
+          ],
+        ],
+      ],
+      [
+        "babel-ts",
+        [
+          [
+            "struct A { static [a: string]: b }",
+            "struct A {\n  static [a: string]: b;\n}",
+            "struct A {\n  [a: string]: b;\n}",
+          ],
+          ["struct A<T extends (B)> {}", "struct A<T extends B> {}", `Unexpected TypeScript node type`],
+          [
+            `export default struct extends ${one} implements ${two} {}`,
+            `export default struct extends ${one}\n  implements ${two} {}`,
+            `export default struct\n  extends ${one}\n  implements ${two} {}`,
+          ],
+          [
+            `export default struct implements ${one}, ${two} {}`,
+            `export default struct implements\n    ${one},\n    ${two} {}`,
+            `export default struct\n  implements\n    ${one},\n    ${two} {}`,
+          ],
+        ],
+      ],
+      [
+        "babel-flow",
+        [
+          [`export enu\\u{6d} from "m"`, `export enu\\u{6d} from "m";`, `export enum from "m";`],
+          [`export interfac\\u{65} from "m"`, `export interfac\\u{65} from "m";`, `export interface from "m";`],
+          [`export opaqu\\u{65} from "m"`, `export opaqu\\u{65} from "m";`, `export opaque from "m";`],
+          [`export typ\\u{65} from "m"`, `export typ\\u{65} from "m";`, `export type from "m";`],
+          ["struct A<T: V> {}", "struct A<T: V> {}", "struct A<T: : V> {}"],
+          ["struct A implements B<T> {}", "struct A implements B<T> {}", "struct A implements B {}"],
+        ],
+      ],
+    ])("keep their meaning where Prettier damages them: %s", async (parser, rows) => {
+      const column = (at: number) =>
+        filesFor(
+          parser,
+          rows.map(row => row[at]),
+        );
+      const { all, reads } = column(0);
+      const result = await formatChecked(all, reads, { reads });
+      expect(result.files).toEqual(column(1).files);
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await different(column(1).all, reads)).toEqual([]);
+    });
+
+    test.each(["typescript", "flow", "acorn", "espree", "meriyah", "oxc", "oxc-ts", "oxfmt"])(
+      "are syntax errors for %s",
+      parser =>
+        expectSyntaxErrors(parser, [
+          "struct A {}",
+          "export default struct {}",
+          `import.sync("m")`,
+          `import { a } as b from "m"`,
+          `export { a } as b from "m"`,
+          `export defer { a } from "m"`,
+          `export a from "m"`,
+          `export a, * as b from "m"`,
+        ]),
+    );
+
+    test.each([
+      [
+        "babel",
+        [
+          "struct {}",
+          "export struct {}",
+          "struct\nA {}",
+          "stru\\u{63}t A {}",
+          "@a struct A {}",
+          "export @a struct A {}",
+          "export default @a struct A {}",
+          "async struct A {}",
+          "struct A { @a b }",
+          "if (a) struct A {}",
+          "a: struct A {}",
+          "a = struct A {}",
+          "import.sync",
+          // Babel skips the token after `sync` without looking at it.
+          `import.sync["m")`,
+          "import.sync()",
+          "import.sync(a, ...b)",
+          "import.sync(a, b, c)",
+          "import.syn\\u{63}(a)",
+          "new import.sync(a)",
+          "import.other(a)",
+          `export defer * from "m"`,
+          "export defer { a }",
+          `export defe\\u{72} { a } from "m"`,
+          `export defer a from "m"`,
+          "export a, { b }",
+          `export a, * from "m"`,
+          `export a, b from "m"`,
+          `export a, from "m"`,
+          `export a, * as b, { c } from "m"`,
+          `export a, * as b { c } from "m"`,
+          `export a, type { b } from "m"`,
+          `export let from "m"`,
+          `export async from "m"`,
+          `export if from "m"`,
+          `export #a from "m"`,
+          `export "a" from "m"`,
+          "export default from a",
+          "export struct from {}",
+          `export default from "m"; export default 1`,
+          `import { a as b } as c from "m"`,
+          `import { a, "a" } as b from "m"`,
+          `import { a b } as c from "m"`,
+          `import { #a } as b from "m"`,
+          `import { a } as "b" from "m"`,
+          `export import { a } as b from "m"`,
+          `export { a, b, a } as c from "m"`,
+          "export { a } as b",
+          `export { a } as b, { c } from "m"`,
+          `export { a }\nas b from "m"`,
+          `export export { a } as b from "m"`,
+          "struct A {}\nasyn\\u{63} function f() {}",
+          // Prettier prints the keyword.
+          "struct A {}\nasync function f() { a = aw\\u{61}it(b) }",
+          "struct A {}\nfunction* f() { yi\\u{65}ld(a) }",
+        ],
+      ],
+      [
+        "babel-ts",
+        [
+          "declare struct A {}",
+          "abstract struct A {}",
+          "export abstract struct A {}",
+          "export default abstract struct A {}",
+          "export declare abstract struct A {}",
+          "@a declare struct A {}",
+          "struct {}",
+          "if (a) struct A {}",
+          "import.sync(...a)",
+          ...["abstract", "as", "declare", "enum", "interface", "module", "namespace", "type"].map(
+            word => `export ${word} from "m"`,
+          ),
+          `import { type a } as b from "m"`,
+          `declare import { a } as b from "m"`,
+          `declare export { a } as b from "m"`,
+          `declare export a from "m"`,
+        ],
+      ],
+      [
+        "babel-flow",
+        [
+          "export declare struct A {}",
+          "declare export struct A {}",
+          ...["enum", "interface", "opaque", "type"].map(word => `export ${word} from "m"`),
+          `import type { a } as b from "m"`,
+          `import typeof { a } as b from "m"`,
+          `export type { a } as b from "m"`,
+          `export export { a } as b from "m"`,
+        ],
+      ],
+    ])("are syntax errors where %s rejects them", expectSyntaxErrors);
+
+    test.each([
+      ["babel", "struct {}", "Unexpected keyword or identifier.", 1],
+      ["babel-ts", "struct {}", "Unexpected keyword or identifier.", 1],
+      ["babel", "import.sync()", "The only valid meta property for import is 'import.meta'", 8],
+      ["babel", "export a, { b }", "Declaration or statement expected.", 1],
+      ["babel", `import { a as b } as c from "m"`, "'from' expected.", 19],
+    ])("don't change the message for what isn't valid: %s %s", async (parser, text, message, column) => {
+      const result = await format({ "a.js": text + "\n" }, ["--parser", parser, "a.js"]);
+      expect(result.stderr).toStartWith(problem("a.js", message, [1, column, text]));
+      expect(result.exitCode).toBe(2);
+    });
+
+    test("aren't taken for statements that are already formatted", async () => {
+      const lines = Buffer.alloc(160, "f()\n").toString();
+      const files = { "a.js": `${lines}class A extends module {}\n{\n}\n${lines}struct B {}\n` };
+      const result = await format(files, ["--no-semi"], { reads: ["a.js"] });
+      expect(result.files).toEqual({ "a.js": `${lines}class A extends (module {}) {}\n${lines}struct B {}\n` });
+    });
+
+    // Babel reads a struct, `export default from "m"` and a module block.
+    test.each([
+      ["babel-ts", "(struct as {}[])", "struct as {}[];"],
+      ["babel-ts", "(struct satisfies A)\nstruct B {}", "struct satisfies A;\nstruct B {}"],
+      ["babel-flow", "export default struct as {a: A}[]", "export default struct as { a: A }[];"],
+      ["babel", 'export default from\n"m"', 'export default from;\n("m");'],
+      ["babel", 'export default from\n"m"\nstruct B {}', 'export default from;\n("m");\nstruct B {}'],
+      ["babel", 'export default\n// a\nfrom "m"', 'export default from "m";\n// a'],
+      ["babel", "var \\u0061sync\nclass A extends module {}\n{}", "var async;\nclass A extends module {}\n{\n}"],
+      ["babel", "await\nthrow a", "(await);\nthrow a;"],
+    ])("don't change the meaning of valid code: %s %j", async (parser, text, printed) => {
+      const files = { "a.js": text + "\n", "b.js": printed + "\n" };
+      const result = await format(files, ["--parser", parser, "*.js"], { reads: Object.keys(files) });
+      expect(result.files).toEqual({ "a.js": printed + "\n", "b.js": printed + "\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("don't change how TypeScript is read", async () => {
+      const result = await format({ "a.ts": "class A extends B, {}\n(a)\n" }, [], { reads: ["a.ts"] });
+      expect(result).toMatchObject({ files: { "a.ts": "class A extends B {}\na;\n" }, exitCode: 0 });
+      // These are printed without the parentheses, which TypeScript needs.
+      const files = { "b.ts": "a = () => (@b class {});\n", "c.ts": "class A extends ({}).b {}\n" };
+      const checked = await format(files, ["--debug-check"]);
+      expect(checked.stderr.match(/would change what the code does/g)).toHaveLength(2);
+      expect(checked.exitCode).toBe(2);
+    });
+
+    // Prettier 3.10.3's output.
+    test.each([
+      ["babel", "js", 'export default, {\n  // a\n  b,\n} from "m";'],
+      ["babel", "js", "struct as {}"],
+      ["babel", "cjs", "a = module {\n  import.meta;\n};"],
+      ["babel-ts", "tsx", "a |> (b) => <c>{b |> d}</c>;"],
+      ["babel-ts", "tsx", "a = b::(<c />);", "a = b::<c />;"],
+      ["babel-ts", "ts", "a.type;\nb = do {};", "a.\\u0074ype;\nb = do {};"],
+      ["babel-flow", "js", "a = do {};\nfunction f(b: C) {}", "a = do {};\nfunction f(b /*: C */) {}"],
+      [
+        "vue",
+        "vue",
+        '<script lang="ts"></script>\n<template><a :b="c::import.meta" /></template>',
+        '<script lang="ts"></script>\n<template><a :b="c :: import.meta" /></template>',
+      ],
+    ])("are read by %s in .%s: %j", async (parser, extension, printed, text = printed) => {
+      const name = `a.${extension}`;
+      const result = await formatChecked({ [name]: text + "\n" }, ["--parser", parser, name], { reads: [name] });
+      expect(result).toMatchObject({ stderr: "", files: { [name]: printed + "\n" }, exitCode: 0 });
+    });
+
+    test("don't make valid code a syntax error", async () => {
+      // Svelte reads a type assertion. The plugin hands it to Babel, which reads a struct.
+      const svelte = `<script lang="ts"></script>\n\n{() => {\n  struct as {};\n}}\n`;
+      // Babel reads `export default from "m"`, and fails at the `.`.
+      const files = { "a.js": `export default from\n"m".a()\n`, "b.svelte": svelte };
+      const result = await format(files, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual({ "a.js": `export default from;\n"m".a();\n`, "b.svelte": svelte });
+      expect(result.exitCode).toBe(0);
+    });
+  });
+
   test("keeps two comments before an arrow function's `=>` on the same line", async () => {
     // Prettier 3.9.9 prints `(a) /* b */\n/* c */ => d`, and no line break is allowed before `=>`.
     const files = {
@@ -8630,6 +8895,436 @@ module.exports = {};
     expect(result.files).toEqual({ "a.js": code + "\n" });
     expect(result.stderr).toMatch(syntaxErrorIn("a.js"));
     expect(result.exitCode).toBe(2);
+  });
+
+  describe("the proposals that Prettier turns on in Babel", () => {
+    const filesOf = (texts: string[], extension: string) =>
+      Object.fromEntries(texts.map((text, index) => [`${index}.${extension}`, text + "\n"]));
+    const accepted = (files: Record<string, string>, { stderr }: { stderr: string }) =>
+      Object.entries(files).filter(([name]) => !syntaxErrorIn(name).test(stderr));
+    const oneOfEach = [
+      "a = do {};",
+      "a = async do {};",
+      "a::b;",
+      "::a.b;",
+      "function* f() {\n  function.sent;\n}",
+      "a = throw b;",
+      "f(?);",
+      "a = module {};",
+      "a = module {};\n<!-- b c",
+      "a |> f(%);",
+      "a |> f;",
+      "%A();",
+      "let [void] = a;",
+      "[void] = a;",
+      "a < (b |> (c) => d);",
+    ];
+
+    test.each([
+      ["js", []],
+      ["cjs", []],
+      ["jsx", ["--parser=babel"]],
+      ["js", ["--parser=babel-flow"]],
+      ["ts", ["--parser=babel-ts"]],
+    ])("are formatted in .%s with %j", async (extension, flags) => {
+      const indented = oneOfEach.map(text => "  " + text);
+      const printed = filesOf(oneOfEach, extension);
+      const result = await formatChecked(filesOf(indented, extension), [...flags, "*.*"], {
+        reads: Object.keys(printed),
+      });
+      expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
+      expect(await different(printed, [...flags, "*.*"])).toEqual([]);
+    });
+
+    test.each([
+      ["ts", []],
+      ["tsx", []],
+      ["js", ["--parser=typescript"]],
+      ["js", ["--parser=flow"]],
+      ["js", ["--parser=acorn"]],
+      ["js", ["--parser=espree"]],
+      ["js", ["--parser=meriyah"]],
+      ["js", ["--flavor=oxfmt"]],
+      ["js", ["--flavor=oxfmt", "--parser=babel"]],
+    ])("are syntax errors in .%s with %j", async (extension, flags) => {
+      const files = filesOf(oneOfEach, extension);
+      const result = await format(files, [...flags, "*.*"], { reads: Object.keys(files) });
+      expect(accepted(files, result)).toEqual([]);
+      expect(result).toMatchObject({ files, exitCode: 2 });
+    });
+
+    test("are syntax errors for bun lint", async () => {
+      using dir = tempDir("bun-format", filesOf(oneOfEach, "js"));
+      const cmd = [bunExe(), "lint", "--format=json"];
+      await using proc = spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "ignore" });
+      const [results, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+      expect(results.map((it: { fatalErrorCount: number }) => it.fatalErrorCount)).toEqual(oneOfEach.map(() => 1));
+      expect(exitCode).toBe(1);
+    });
+
+    test("stay as they are where the code in another language isn't Babel's to parse", async () => {
+      const files = {
+        "a.svelte": "{#each a as [void]}b{/each}\n",
+        "b.svelte": "<a b={c::d}>e</a>\n",
+        "c.svelte": '<script lang="ts">\na::b;\n</script>\n',
+        "c.component.html": '<a [b]="c  ::  d">e</a>\n',
+        "d.vue": '<script lang="ts">\na  =  do {};\n</script>\n',
+        "e.md": "```ts\na  =  do {};\n```\n",
+        "oxfmt/.oxfmtrc.json": '{ "svelte": true }\n',
+        "oxfmt/f.vue": '<script>\na  =  do {};\n</script>\n<template>\n  <a v-slot="{a:  void}"></a>\n</template>\n',
+        "oxfmt/g.md": "```js\na  =  do {};\n```\n",
+        "oxfmt/h.html": "<script>\n  a  =  do {};\n</script>\n",
+        "oxfmt/i.svelte": "<script>\na  =  do {};\n</script>\n",
+      };
+      const result = await format(files, [], { reads: Object.keys(files) });
+      for (const name of ["a.svelte", "b.svelte"]) expect(result.stderr).toMatch(syntaxErrorIn(name));
+      expect(result.stderr).toMatch(/^warn: .+\n   at c\.svelte:2:\d$/m);
+      expect(result).toMatchObject({ files, exitCode: 2 });
+    });
+
+    test.each([
+      ["a = do { b } +;", "Expression expected.", 5],
+      ["a |> f(;", "Expression expected.", 4],
+      ["a = b::;", "';' expected.", 6],
+      ["f(?, ;", "Argument expression expected.", 3],
+      ["%A(;", "Expression expected.", 1],
+      ["let [void, ;", "Array element destructuring pattern expected.", 6],
+      ["a::b = c;", "Expression expected.", 3],
+      ["class A { static { return; } }", "'return' outside of function", 20],
+    ])("don't change the error in a file that is invalid either way: %j", async (text, message, column) => {
+      const result = await format({}, ["--stdin-filepath=a.js"], { stdin: text + "\n" });
+      expect(result.stderr).toBe(problem("a.js", message, [1, column, text]));
+      expect(result.exitCode).toBe(2);
+    });
+
+    const invalidTargets = [
+      "a::b = c;",
+      "a::b++;",
+      "--a::b;",
+      "for (a::b of c);",
+      "for (a::b in c);",
+      "[a::b] = c;",
+      "[...a::b] = c;",
+      "({ a: b::c } = d);",
+      "({ ...a::b } = c);",
+      "[...void] = a;",
+      "({ ...void } = a);",
+      "([void]) = a;",
+      "[void = a] = b;",
+      "a |> % = b;",
+    ];
+    test.each([
+      [
+        "babel",
+        "js",
+        [
+          ...invalidTargets,
+          "function f() { function.sent; }",
+          "function* f() { function.send; }",
+          "function* f() { a = async function.sent; }",
+          "function* f() { @function.sent class A {} }",
+          "function* f() { a = async do { yield b; }; }",
+          "function* f() { a = module { yield b; }; }",
+          "new f(?);",
+          "f?.(?);",
+          "class A extends B { constructor() { super(?); } }",
+          "@f(?) class A {}",
+          "import(?);",
+          "%A;",
+          "%a();",
+          "%A(); a |> f(%);",
+          "let [void = a] = b;",
+          "let { a: void = b } = c;",
+          "let [...void] = a;",
+          "let { ...void } = a;",
+          "let void = a;",
+          "function f(void = a) {}",
+          "function f(...void) {}",
+          'function f(void) { "use strict"; }',
+          "try {} catch (void) {}",
+          "void => a;",
+          "a = [void];",
+          "%;",
+          "a |> f(%) |> g;",
+          "a |> (b) => %;",
+          "a |> % ? b : c;",
+          "a |> b = %;",
+          "function* f() { a |> yield %; }",
+          "(a |> f(%)) + %;",
+          "async function f() { a |> await + b; }",
+          "::a;",
+          "::a();",
+          "::(a.b);",
+          'a::import("b");',
+          "class A extends B { m() { a::super; } }",
+          "a::b?.c;",
+          "@a::b class C {}",
+          "@::a.b class C {}",
+          "a = async\ndo {};",
+          "a = [module\n{}];",
+          "a = \\u0061sync do {};",
+          "a = modul\\u0065 {};",
+          "function f() { a = async do { return; }; }",
+          "function f() { a = () => do { return; }; }",
+          "function f(a = do { return; }) {}",
+          "function f() { class A { a = do { return; }; } }",
+          "function f() { class A { static { a = do { return; }; } } }",
+          "function f() { a = do { await b; }; } export {};",
+          "function f() { a = do { for await (b of c); }; }",
+          "async function f() { class A { a = do { for await (b of c); }; } }",
+          "a = module { export default b; export default c; };",
+          "a = module { export { b as '\\ud800' } from 'c'; };",
+          "a = module { export @b default class {} };",
+          "a = module { b\n--> c d\n};",
+        ],
+      ],
+      [
+        "babel-ts",
+        "ts",
+        [
+          ...invalidTargets,
+          "f<A>(?);",
+          "class A { constructor(public void) {} }",
+          "using void!: A = b;",
+          "a = (void: B) => c;",
+          "a = (void?) => c;",
+          "a = <T,>(void: T) => c;",
+          "a = async (void: B) => c;",
+          "let a: A = b<C>::d.e;",
+          "let a: A = b ? ::c.d : e;",
+          "let a: A = ::b.c(#d);",
+          "class A { #a; b: B = -#a in ::c.d; }",
+          "class A { #a; b: B = c::#a in d; }",
+          "class A { #a; b: B = throw #a in d; }",
+          "function f() { [void] = a; await b; }",
+          "namespace A { a = do { return; }; }",
+          "async function f() { a = do { aw\\u0061it b; }; }",
+          "a = module { import b from c; };",
+          "a = module { import b = require(c); };",
+          'a = do {}; import defer "b";',
+        ],
+      ],
+      [
+        "babel-flow",
+        "js",
+        [
+          ...invalidTargets,
+          "f<A>(?);",
+          "a = (void: B) => c;",
+          "a = b ? ::c.d : e;",
+          "a = b::c<D>;",
+          "a = b |> <C>(d = %) </C>; e = f |> %;",
+          "a = module { export @b default class {} };",
+        ],
+      ],
+    ])("keep the restrictions of %s", async (parser, extension, texts) => {
+      const files = filesOf(texts, extension);
+      const result = await format(files, [`--parser=${parser}`, "*.*"], { reads: Object.keys(files) });
+      expect(accepted(files, result)).toEqual([]);
+      expect(result).toMatchObject({ files, exitCode: 2 });
+    });
+
+    // Each row is what `bun fmt` prints and what Prettier 3.10.3 makes of it: another program, or one that Babel rejects.
+    test.each<[string[], string, [right: string, byPrettier: string][]]>([
+      [
+        [],
+        "js",
+        [
+          ["a = (b |> f(%)) ? c : d;", "a = b |> f(%) ? c : d;"],
+          ["a = (b |> (c) => d) ? e : f;", "a = b |> (c) => d ? e : f;"],
+          [
+            "a = (b |> (c) => /** @type {A} */ ((d) => {})) ? e : f;",
+            "a = b |> (c) => /** @type {A} */ ((d) => {}) ? e : f;",
+          ],
+          ["function* f() {\n  a |> (yield);\n}", "function* f() {\n  a |> yield;\n}"],
+          ["a = b |> (c) => (d) => (e |> f);", "a = b |> (c) => (d) => e |> f;"],
+          ["for (a |> (% in b); ;);", "for (a |> % in b; ;);"],
+          ["a = (b::c)?.();", "a = b::c?.();"],
+          ["a = (b::c)`d`;", "a = b::c`d`;"],
+          ["a = (b ? c : d)::e;", "a = b ? c : d::e;"],
+          ["a = b::(c?.d);", "a = b::c?.d;"],
+          ["a = ::(b()).c;", "a = ::(b().c);"],
+          ["a = ::(b())[c]`d`.e;", "a = ::(b()[c]`d`.e);"],
+          ['a = ::(import("b")).c;', 'a = ::(import("b").c);'],
+          ["a = ::(b()).c().d().e();", "a = ::(b().c)().d().e();"],
+          ["a = b::/* prettier-ignore */ (new C)();", "a = b::/* prettier-ignore */ new C();"],
+          ["a = () =>\n  // prettier-ignore\n  ({}::b);", "a = () =>\n  // prettier-ignore\n  {}::b;"],
+          ["@(a(?))\nclass B {}", "@a(?)\nclass B {}"],
+          ["class A extends (module) {}\na = do {};", "class A extends module {}\na = do {};"],
+          ["class A extends b::(module) {}", "class A extends b::module {}"],
+          // Without proposals these are a class and a block.
+          ["class A extends (module {}) {}", "class A extends module {} {}"],
+          ["class A extends module {}\n{\n}", "class A extends module {} {}"],
+          ["function f() {\n  return ::/* a\n   */ b.c;\n}", "function f() {\n  return\n    ::/* a\n     */ b.c;\n}"],
+          ["a = %/* b */ C(%D());", 'Comment "b" was not printed'],
+          ["::do {\n  a;\n}.b;", "\n  ::do {\n    a;\n  }.b;"],
+          // `await` is a name in a script, and the keyword in a module.
+          ["a = await (%B());", "a = await %B();"],
+          ["await (%A());", "await %A();"],
+          ["await (%A().b);", "await %A().b;"],
+          ["await (%A()?.b);", "await %A()?.b;"],
+          ["await // a\n(throw b);", "await // a\nthrow b;"],
+          ["a = (await)::b.c;", "a = await::b.c;"],
+          ["a |> (await);", "a |> await;"],
+          ["a = (await) % B();\n%C();", "a = await % B();\n%C();"],
+        ],
+      ],
+      [
+        ["--print-width=20"],
+        "js",
+        [
+          [
+            "a =\n  b\n  |> (c) =>\n    (ddddddd\n      ? e\n      : f |> g);",
+            "a =\n  b\n  |> (c) =>\n    ddddddd\n      ? e\n      : f |> g;",
+          ],
+          [
+            "a =\n  b\n  |> (c) =>\n    (ddddddd |> e\n      ? f\n      : g);",
+            "a =\n  b\n  |> (c) =>\n    ddddddd |> e\n      ? f\n      : g;",
+          ],
+          [
+            "a =\n  b\n  |> (c) =>\n    ddddddd\n      ? e\n      : (f) =>\n          (g |> h);",
+            "a =\n  b\n  |> (c) =>\n    ddddddd\n      ? e\n      : (f) =>\n          g |> h;",
+          ],
+          ["function f() {\n  return ::aaaaaa.bbbbbb;\n}", "function f() {\n  return\n    ::aaaaaa.bbbbbb;\n}"],
+          ["function f() {\n  throw ::aaaaaa.bbbbbb;\n}", "function f() {\n  throw\n    ::aaaaaa.bbbbbb;\n}"],
+          ["function* f() {\n  yield ::aaaaaa.bbbbbb;\n}", "function* f() {\n  yield\n    ::aaaaaa.bbbbbb;\n}"],
+        ],
+      ],
+      [
+        ["--no-semi"],
+        "js",
+        [
+          ["a\n;%B()", "a\n%B()"],
+          ["a\n// prettier-ignore\n;%B( )", "a\n// prettier-ignore\n%B( )"],
+          ["a\n|> do {\n  b\n  ;%.c\n}", "a\n|> do {\n  b\n  %.c\n}"],
+          ["a = await // b\n(do {})\nwhile (c);", "a = await // b\ndo {}\nwhile (c);"],
+        ],
+      ],
+      [
+        ["--experimental-operator-position=start"],
+        "js",
+        [["a =\n  b\n  // c\n  |> f(%);", "a =\n  b\n  // c\n  f(%)|> ;"]],
+      ],
+      [
+        ["--parser=babel-ts"],
+        "ts",
+        [
+          ["a = (b::c)!;", "a = b::c!;"],
+          ["a = (b::c)<D>;", "a = b::c<D>;"],
+          ["a = (b::c)<D>();", "a = b::c<D>();"],
+          ["a = (b<C>)::d;", "a = b<C>::d;"],
+          ["a = b::(c<D>) + e;", "a = b::c<D> + e;"],
+          ["a = b::(c<D>) - e;", "a = b::c<D> - e;"],
+          ["a = b::(c<D>) > e;", "a = b::c<D> > e;"],
+          ["a = b::(c<D>) >> e;", "a = b::c<D> >> e;"],
+          ["a = b::(c<D>) >>> e;", "a = b::c<D> >>> e;"],
+          ["a = b::(c<D>) % e;", "a = b::c<D> % e;"],
+          ["a = b::(c()<D>);", "a = b::c()<D>;"],
+          ["a = (b::c<D>)?.<E>();", "a = b::c<D>?.<E>();"],
+          ["a = b::(c?.d<E>);", "a = b::c?.d<E>;"],
+          ["class A extends b::(c<D>) {}", "class A extends b::c<D> {}"],
+          ["a = ::(b())!.c;", "a = ::(b()!.c);"],
+          ["a = b ? (::c.d)() : e;", "a = b ? ::c.d() : e;"],
+          ["function f(void: A, void?) {}", "function f(void, void) {}"],
+          ["a = async <T>(void: T) => b;", "a = async <T>(void) => b;"],
+        ],
+      ],
+      [
+        ["--parser=babel-flow"],
+        "js",
+        [
+          ["a = b ? (::c.d) : e;", "a = b ? ::c.d : e;"],
+          ["using void: A = b;", "using void = b;"],
+        ],
+      ],
+    ])("keep their meaning where Prettier changes it: %j", async (flags, extension, rows) => {
+      for (const [right, byPrettier] of rows) expect(right).not.toBe(byPrettier);
+      const [before, after] = ["\n", ""].map(start => rows.map(([right]) => start + right));
+      const printed = filesOf(after, extension);
+      const result = await formatChecked(filesOf(before, extension), [...flags, "*.*"], {
+        reads: Object.keys(printed),
+      });
+      expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
+    });
+
+    test.each([
+      ["return (// a\nb)::c;", "return (\n  // a\n  b::c\n);", "return // a\nb::c;"],
+      ["return ::a\n// b\n.c;", "return (\n  ::// b\n  a.c\n);", "return (\n\n    ::// b\n    a.c\n);"],
+      ["(/* prettier-ignore */ do {}.a).b;", "/* prettier-ignore */ (do {}.a).b;", "/* prettier-ignore */ do {}.a.b;"],
+    ])("differ from Prettier with a comment that moves: %j", async (text, right, byPrettier) => {
+      expect(right).not.toBe(byPrettier);
+      const result = await formatChecked({ "a.js": text + "\n" }, [], { reads: ["a.js"] });
+      expect(result).toMatchObject({ files: { "a.js": right + "\n" }, exitCode: 0 });
+    });
+
+    test("are formatted in other languages", async () => {
+      const files = (code: string) => ({
+        "a.md": `\`\`\`js\n${code};\n\`\`\`\n`,
+        "b.html": `<script>\n  ${code};\n</script>\n<a onclick="${code}"></a>\n`,
+        "c.vue": `<script>\n${code};\n</script>\n<template>\n  <a :b="${code}" @c="${code}">{{ ${code} }}</a>\n</template>\n`,
+      });
+      const printed = files("a |> b::c(?)");
+      const result = await formatChecked(files("a|>b  ::c( ? )"), [], { reads: Object.keys(printed) });
+      expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
+    });
+
+    test.each([
+      [9, 12, "a  =  do {  b ;  c  } ;\nd  ;\n", "a  =  do {\n  b;\n  c;\n} ;\nd  ;\n"],
+      [16, 17, "a  =  module {   } ;\nb  ;\n", "a = module {};\nb  ;\n"],
+    ])("are formatted in the range %d to %d of %j", async (start, end, stdin, raw) => {
+      const result = await format({}, ["--stdin-filepath=a.js", `--range-start=${start}`, `--range-end=${end}`], {
+        stdin,
+      });
+      expect(result).toMatchObject({ raw, stderr: "", exitCode: 0 });
+    });
+
+    // The first statement makes the trees differ.
+    test.each([
+      "(a |> f(%)) |> g(%);",
+      "a >>> (b |> f(%));",
+      'a = do { "use strict"; };',
+      "var aw\\u0061it, yi\\u0065ld; a = do {};",
+      "class A extends ({}).b {} a = do {};",
+      "class A extends ({})::b {}",
+      "a = () => (@b class {}); a = do {};",
+    ])("pass --debug-check: %j", async text => {
+      const result = await format({ "a.js": `a && (b && c);\n${text}\n` }, ["--debug-check"]);
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    });
+
+    const times = (count: number, text: string) => Buffer.alloc(text.length * count, text).toString();
+    test.each([
+      ["::", `a = ${times(500_000, "::")}b.c;`],
+      ["|> %", `a = b${times(50_000, " |> %")};`],
+      ["do", `a = ${times(50_000, "do { b = ")}c${times(50_000, " }")};`],
+      ["throw", `a = ${times(50_000, "throw ")}b;`],
+    ])("are an error when they're nested too deeply: %s", async (_, text) => {
+      const result = await format({}, ["--stdin-filepath=a.js"], { stdin: text + "\n" });
+      expect(result).toMatchObject({ stderr: problem("a.js", "The code is nested too deeply"), exitCode: 2 });
+    });
+
+    test("don't overflow the stack of --debug-check", async () => {
+      const stdin = `a && (b && c);\na${times(50_000, "::b")}();\n`;
+      const { stderr, exitCode } = await format({}, ["--stdin-filepath=a.js", "--debug-check"], { stdin });
+      // It depends on the build whether the stack is enough.
+      expect([stderr, exitCode]).toBeOneOf([
+        ["", 0],
+        [problem("a.js", "Not formatted, because formatting would change what the code does"), 2],
+      ]);
+    });
+
+    // Between the depths at which the printer and the parser give up. They depend on the build.
+    test.each([300, 600, 1200, 2400, 4800])(
+      "don't overflow the stack of the printer: %d times `|> %%`",
+      async depth => {
+        const stdin = `a = ${times(800, "!")}(b${times(depth, " |> %")});\n`;
+        const { stderr, exitCode } = await format({}, ["--stdin-filepath=a.js"], { stdin });
+        expect([stderr, exitCode]).toBeOneOf([
+          ["", 0],
+          [problem("a.js", "The code is nested too deeply"), 2],
+        ]);
+      },
+    );
   });
 
   test.each([

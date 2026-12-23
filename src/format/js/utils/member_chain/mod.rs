@@ -488,12 +488,7 @@ fn get_split_index_of_head_and_tail_groups<'a>(
         .unwrap_or_default();
     let member_end = rest
         .iter()
-        .position(|member| {
-            !matches!(
-                member,
-                ChainMember::StaticMember(_) | ChainMember::ComputedMember(_)
-            )
-        })
+        .position(|member| !member.is_memberish())
         .map_or(rest.len(), |index| index.saturating_sub(1));
     non_call_or_array_member_access_start + member_end
 }
@@ -514,9 +509,7 @@ fn push_ends_of_remaining_groups<'a>(
         match member {
             // `[0]` belongs with what's before it.
             ChainMember::ComputedMember(_) if is_computed_array_member_access(member) => {}
-            ChainMember::StaticMember(_) | ChainMember::ComputedMember(_)
-                if has_seen_call_expression =>
-            {
+            _ if has_seen_call_expression && member.is_memberish() => {
                 group_ends.push(index as u32);
                 group_start = index;
                 has_seen_call_expression = false;
@@ -590,7 +583,9 @@ fn push_chain_members<'a>(root: Expr<'a>, members: &mut Members<'a>, f: &Formatt
         members.push(match tag {
             ExprTag::Call
                 if expression.callee().is_some_and(|callee| {
-                    is_member_expression(callee, f) || is_call_expression(callee, f)
+                    is_member_expression(callee, f)
+                        || is_call_expression(callee, f)
+                        || callee.object_of_bind().is_some()
                 }) =>
             {
                 next = expression.callee();
@@ -611,6 +606,10 @@ fn push_chain_members<'a>(root: Expr<'a>, members: &mut Members<'a>, f: &Formatt
             ExprTag::NonNull => {
                 next = expression.operand();
                 ChainMember::TSNonNullExpression(expression)
+            }
+            ExprTag::ImportCall if let Some(object) = expression.object_of_bind() => {
+                next = Some(object);
+                ChainMember::Bind(expression)
             }
             _ => ChainMember::Node(expression),
         });

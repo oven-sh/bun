@@ -1,5 +1,6 @@
 //! Decides which expressions need parentheses in their position. Prettier's `needsParentheses`.
 
+use super::proposals;
 use crate::js::ast_nodes::ExpressionStatement;
 use crate::js::attach::statement_after;
 use crate::js::print::binary_like_expression::{is_angular_pipe, should_flatten};
@@ -35,6 +36,9 @@ pub(crate) fn chain_expression_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<
         N::ComputedMemberExpression(member) => !member.is_optional() && member.object() == Some(e),
         N::CallExpression(call) => !call.is_optional() && call.callee() == Some(e),
         N::NewExpression(new) => new.callee() == Some(e),
+        // Prettier prints `a::b?.c`, which Babel rejects.
+        N::BindExpression(bind) => bind.as_bind().is_some_and(|bind| bind.callee == e),
+        N::AwaitExpression(_) => proposals::would_make_a_name_of_await(e, f),
         _ => false,
     }
 }
@@ -58,7 +62,8 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
                 N::TaggedTemplateExpression(_)
                     | N::TSNonNullExpression(_)
                     | N::TSInstantiationExpression(_)
-            ))
+            )
+            || matches!(parent, N::BindExpression(it) if it.object_of_bind() != Some(e)))
     {
         return true;
     }
@@ -87,6 +92,7 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
             op: UnOp::PostInc | UnOp::PostDec,
             operand,
         } => Some(operand),
+        ExprKind::ImportCall { .. } => first.object_of_bind(),
         _ => first.left(),
     } {
         if next.is_parenthesized() {
@@ -105,14 +111,17 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
 }
 
 /// Returns the binary operator that's printed right after `e`: the second `+` for the `e` of `b + e + c`.
-fn operator_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<BinOp> {
+pub(super) fn operator_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<BinOp> {
     let mut current = e;
     while let Node::Expr(parent) = current.parent() {
         let is_end_of_parent = match parent.kind() {
-            ExprKind::Binary { op, left, .. } if left == current => return Some(op),
+            ExprKind::Binary { op, left, .. } if left == current => {
+                return (!parent.is_pipeline()).then_some(op);
+            }
             ExprKind::Binary { .. } => true,
             ExprKind::Unary { op, .. } => op.is_prefix(),
             ExprKind::As { .. } | ExprKind::AsConst(_) => parent.is_angle_bracket_assertion(),
+            ExprKind::ImportCall { .. } => parent.as_bind().is_some_and(|it| it.callee == current),
             // Anything else that ends with an expression gets parentheses before an operator.
             _ => false,
         };
@@ -139,11 +148,13 @@ fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>, f: &Formatter<'a>) ->
     enum Start {
         Block,
         Declaration,
+        Statement,
     }
     let start = match first.kind() {
         ExprKind::Object(_) => Start::Block,
         ExprKind::Fn(func) if !func.is_arrow() => Start::Declaration,
         ExprKind::Class(_) => Start::Declaration,
+        _ if proposals::starts_like_statement(first) => Start::Statement,
         _ => return false,
     };
     let (mut outermost, mut container) = left_edge_end(e, e.as_ast_nodes(), f);
@@ -212,11 +223,12 @@ fn has_bare_in(e: Expr<'_>) -> bool {
 /// True if `e` itself needs parentheses, not the `ChainExpression` around it.
 #[inline]
 pub(crate) fn needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    may_need_parentheses(e) && needs_parentheses_in_position(e, f)
+    (may_need_parentheses(e) || f.file().has_proposals()) && needs_parentheses_in_position(e, f)
 }
 
 /// A cheap necessary condition that only looks at the kind of `e`, its direct parent, and the parent's kind. It's false
-/// for nearly every expression. Each `false` here matches what [`needs_parentheses_in_position`] returns for that pair.
+/// for nearly every expression. Each `false` here matches what [`needs_parentheses_in_position`] returns for that pair
+/// in a file without proposals.
 fn may_need_parentheses<'a>(e: Expr<'a>) -> bool {
     use bun_sema::hir::ExprTag as T;
     let tag = e.tag();
@@ -361,14 +373,18 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             _ => false,
         },
         ExprKind::Fn(func) if func.is_arrow() => false,
-        ExprKind::Fn(_) | ExprKind::Class(_) => matches!(
-            what_starts_with(e, e.as_chain_element(), f),
-            Some((
-                _,
-                N::ExpressionStatement(ExpressionStatement::Stmt(_))
-                    | N::ExportDefaultDeclaration(_)
-            ))
-        ),
+        _ if matches!(kind, ExprKind::Fn(_) | ExprKind::Class(_))
+            || proposals::starts_like_statement(e) =>
+        {
+            matches!(
+                what_starts_with(e, e.as_chain_element(), f),
+                Some((
+                    _,
+                    N::ExpressionStatement(ExpressionStatement::Stmt(_))
+                        | N::ExportDefaultDeclaration(_)
+                ))
+            )
+        }
         _ => false,
     };
     if starts_statement {
@@ -376,6 +392,11 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     }
 
     if let Some(answer) = parent_needs_parentheses(e, parent, f) {
+        return answer;
+    }
+    if f.file().has_proposals()
+        && let Some(answer) = proposals::needs_parentheses(e, parent, f)
+    {
         return answer;
     }
 
@@ -611,7 +632,8 @@ fn only_next_token_puts_instantiation_in_parentheses(f: &Formatter<'_>) -> bool 
 fn follows_angle_bracket<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let (top, end) = left_edge_end(e, e.as_chain_element(), f);
     matches!(end, N::BinaryExpression(binary)
-        if matches!(binary.binary_op(), Some(BinOp::Gt | BinOp::Shr | BinOp::UShr | BinOp::Shl)))
+        if matches!(binary.binary_op(), Some(BinOp::Gt | BinOp::Shr | BinOp::UShr | BinOp::Shl))
+            && !binary.is_pipeline())
         && is_printed_first_in(top, e, f)
         && !(left_edge(e).skip(1)).any(|it| is_printed_in_parentheses(it, f))
 }
@@ -672,6 +694,7 @@ pub(crate) fn left_edge_end<'a>(
             {
                 it
             }
+            N::BindExpression(it) if is(it.object_of_bind()) => it,
             N::TaggedTemplateExpression(it) if is(it.tag_expression()) && !is_function => it,
             N::CallExpression(it) if is(it.callee()) && !is_function => it,
             N::ConditionalExpression(it) if is(it.test()) => it,
@@ -813,6 +836,13 @@ fn identifier_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             .for_left()
             .is_some_and(|it| matches!(it.kind(), StmtKind::Expr(it) if it == left))
     };
+    if name == b"module" && f.file().has_proposals() && proposals::is_before_class_body(e) {
+        return true;
+    }
+    // `(await)::a.b`, `a |> (await)`, `(await) % A()`: it's the keyword otherwise. Prettier drops the parentheses.
+    if name == b"await" && f.file().has_proposals() && e.is_parenthesized() {
+        return true;
+    }
     let parent = e.ast_parent();
     if name == b"abstract" {
         return f.file().is_flow()
@@ -1048,7 +1078,7 @@ fn is_babel_optional_member_expression(mut e: Expr<'_>) -> bool {
 
 /// Prettier's `isPathInForStatementInitializer`: `in` would end the initializer of a `for`
 /// statement, `for (var a = (b in c); ; )`.
-fn is_in_for_statement_initializer<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+pub(super) fn is_in_for_statement_initializer<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let ends_early = search_for_initializer_ends_at_statements(f);
     for ancestor in e.ast_ancestors() {
         let is_end = match ancestor {
@@ -1102,7 +1132,7 @@ fn is_for_in_statement_init(e: Expr<'_>) -> bool {
 }
 
 /// `e.a`, `e[a]`
-fn is_member_object<'a>(e: Expr<'a>, parent: AstNodes<'a>) -> bool {
+pub(super) fn is_member_object<'a>(e: Expr<'a>, parent: AstNodes<'a>) -> bool {
     match parent {
         N::StaticMemberExpression(_) | N::PrivateFieldExpression(_) => true,
         N::ComputedMemberExpression(member) => member.object() == Some(e),
@@ -1111,7 +1141,7 @@ fn is_member_object<'a>(e: Expr<'a>, parent: AstNodes<'a>) -> bool {
 }
 
 /// True if there's a call down the left edge of `e`: `new (a().b)()`.
-fn has_call_on_left_edge(e: Expr<'_>) -> bool {
+pub(super) fn has_call_on_left_edge(e: Expr<'_>) -> bool {
     let mut current = e;
     loop {
         // The content of a `ChainExpression` is parenthesized.
@@ -1119,7 +1149,11 @@ fn has_call_on_left_edge(e: Expr<'_>) -> bool {
             return false;
         }
         current = match current.kind() {
-            ExprKind::Call(_) | ExprKind::ImportCall { .. } => return true,
+            ExprKind::Call(_) => return true,
+            ExprKind::ImportCall { .. } => match current.object_of_bind() {
+                Some(object) => object,
+                None => return current.is_import_expression(),
+            },
             ExprKind::Index { obj, .. } | ExprKind::Dot { obj, .. } => obj,
             ExprKind::TaggedTemplate(call) => call.callee(),
             ExprKind::NonNull(expression) => expression,

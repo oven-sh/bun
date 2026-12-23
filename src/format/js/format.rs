@@ -786,7 +786,7 @@ fn write_unary_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
     };
     match op.is_update() {
         true => print::expressions::write_update_expression(op, operand, f),
-        false => print::expressions::write_unary_expression(op, operand, f),
+        false => print::expressions::write_unary_expression(e, op, operand, f),
     }
 }
 
@@ -846,11 +846,11 @@ fn write_less_common_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
             );
         }
         ExprKind::Jsx(jsx) => print::jsx::write_jsx_element(e, jsx, f),
-        ExprKind::ImportCall { args } => {
+        ExprKind::ImportCall { args } if e.is_import_expression() => {
             print::call_like_expression::write_import_expression(e, args, f)
         }
-        ExprKind::ImportMeta | ExprKind::NewTarget => expressions::write_meta_property(e, f),
-        _ => {}
+        _ if e.meta_property_keyword().is_some() => expressions::write_meta_property(e, f),
+        _ => print::proposals::expressions::write_proposal(e, f),
     }
 }
 

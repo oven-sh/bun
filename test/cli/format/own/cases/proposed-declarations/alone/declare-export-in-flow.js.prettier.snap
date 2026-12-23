@@ -1,0 +1,13 @@
+------------------
+{ printWidth: 80 }
+------------------
+// @flow
+declare export { a } as b from "m";
+
+-------------------
+{ printWidth: 100 }
+-------------------
+// @flow
+declare export { a } as b from "m";
+
+===================== End =====================

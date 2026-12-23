@@ -1,0 +1,59 @@
+------------------
+{ printWidth: 80 }
+------------------
+a = b |> c ? d : e;
+a = b |> ((c) => d) |> (async (e) => f) |> async (g) => h |> (i) => j;
+a =
+  b
+  |> (c) => [d |> e]
+  |> (f) => g(h |> i)
+  |> (j) => {
+    k |> l;
+  };
+a = b |> (() => {}) + c;
+a = b |> c + d |> e && f |> (g, h) |> (i = j) |> (k ? l : m);
+a = b |> (c) => (d) => {} ? e : f;
+a = b |> ((c) => d) ? e : f;
+for (a |> (b in c); ;);
+(function (a = b |> await) {});
+a = (b |> c) < d;
+a |> ((b) => (c) => d |> e);
+a |> (b) => /** @type {A} */ ((c) => d |> e);
+a |> (b) => (c ? d : e |> f);
+a
+  |> (b) =>
+    cccccccccccccccccccccccccccccc
+      ? dddddddddddddddddddddddddddddd
+      : /** @type {A} */ (e ? f : g |> h);
+f = a |> (b) => (/** @type {A} */ (c |> d) ? eeeeeeeeeeeee : ffffffffffffff);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+a = b |> c ? d : e;
+a = b |> ((c) => d) |> (async (e) => f) |> async (g) => h |> (i) => j;
+a =
+  b
+  |> (c) => [d |> e]
+  |> (f) => g(h |> i)
+  |> (j) => {
+    k |> l;
+  };
+a = b |> (() => {}) + c;
+a = b |> c + d |> e && f |> (g, h) |> (i = j) |> (k ? l : m);
+a = b |> (c) => (d) => {} ? e : f;
+a = b |> ((c) => d) ? e : f;
+for (a |> (b in c); ;);
+(function (a = b |> await) {});
+a = (b |> c) < d;
+a |> ((b) => (c) => d |> e);
+a |> (b) => /** @type {A} */ ((c) => d |> e);
+a |> (b) => (c ? d : e |> f);
+a
+  |> (b) =>
+    cccccccccccccccccccccccccccccc
+      ? dddddddddddddddddddddddddddddd
+      : /** @type {A} */ (e ? f : g |> h);
+f = a |> (b) => (/** @type {A} */ (c |> d) ? eeeeeeeeeeeee : ffffffffffffff);
+
+===================== End =====================

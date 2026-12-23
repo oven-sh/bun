@@ -1,0 +1,2 @@
+async function f() { a |> await as B; a |> await satisfies B }
+a = b::c<D> |> e;

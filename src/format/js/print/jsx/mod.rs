@@ -266,6 +266,7 @@ fn should_inline_jsx_expression<'a>(
             | AstNodes::ObjectExpression(_)
             | AstNodes::ArrowFunctionExpression(_)
             | AstNodes::Function(_)
+            | AstNodes::DoExpression(_)
             | AstNodes::TemplateLiteral(_)
             | AstNodes::TaggedTemplateExpression(_) => return true,
             AstNodes::AwaitExpression(it) => match it.argument() {

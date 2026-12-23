@@ -12,6 +12,9 @@ use crate::js::format::{
     FormatTypeAnnotation, format_name, format_node, identifier, name_without_comments,
 };
 use crate::js::parentheses::expression::needs_parentheses;
+use crate::js::print::proposals::declarations::{
+    line_before_first_heritage_clause, name_keeps_its_escapes,
+};
 use crate::js::utils::assignment_like::AssignmentLike;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::object::{
@@ -476,7 +479,7 @@ impl<'a> Format<'a> for FormatClass<'a> {
                 write!(f, [keyword, space()]);
             }
         }
-        write!(f, "class");
+        write!(f, class.keyword().text());
 
         // See `handle_comment_before_extends_for_oxfmt`.
         let comments_after_keyword = match f.is_quiet() {
@@ -501,7 +504,10 @@ impl<'a> Format<'a> for FormatClass<'a> {
                     [
                         space(),
                         FormatLeadingComments::Comments(comments.leading),
-                        name_without_comments(id.span()),
+                        format_with(|f| match name_keeps_its_escapes(class, parent) {
+                            true => f.write_source_line(id.span()),
+                            false => write!(f, name_without_comments(id.span())),
+                        }),
                         indent(&FormatTrailingComments::Comments(comments.trailing))
                     ]
                 );
@@ -528,11 +534,16 @@ impl<'a> Format<'a> for FormatClass<'a> {
         let group_mode = !comments_after_keyword.is_empty() || should_group(class, parent, f);
 
         let format_heritage_clauses = format_with(|f| {
+            let first_line = line_before_first_heritage_clause(class);
+            let line_before_implements = format_with(|f| match super_class {
+                Some(_) => write!(f, soft_line_break_or_space()),
+                None => write!(f, first_line),
+            });
             if let Some(extends) = super_class {
                 let format_extends =
                     format_args!("extends", space(), FormatSuperClass { class, extends });
                 match group_mode {
-                    true => write!(f, [soft_line_break_or_space(), group(&format_extends)]),
+                    true => write!(f, [first_line, group(&format_extends)]),
                     false => write!(f, [space(), format_extends]),
                 }
             }
@@ -553,7 +564,7 @@ impl<'a> Format<'a> for FormatClass<'a> {
                     write!(
                         f,
                         [
-                            soft_line_break_or_space(),
+                            line_before_implements,
                             format_with(|f| match keeps_empty_lines_before_implements(f) {
                                 true => write_comments_with_empty_lines(comments, f),
                                 false => write!(
@@ -581,7 +592,7 @@ impl<'a> Format<'a> for FormatClass<'a> {
                         write!(f, ["implements", space(), implements]);
                     });
                     match group_mode {
-                        true => write!(f, [soft_line_break_or_space(), group(&format_inner)]),
+                        true => write!(f, [line_before_implements, group(&format_inner)]),
                         false => write!(f, [space(), format_inner]),
                     }
                 }

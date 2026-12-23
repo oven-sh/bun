@@ -514,7 +514,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// What `parseAssignmentExpressionOrHigher` does after `parseBinaryExpressionOrHigher`.
     #[inline]
-    fn assignment_expression_rest(
+    pub(super) fn assignment_expression_rest(
         &mut self,
         expression: ExprId,
         (start, full): (u32, u32),
@@ -566,6 +566,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if token == T::Question {
             // `parseConditionalExpressionRest`
             self.next();
+            // Babel takes it for the `?:` of a parameter.
+            if GENERAL && self.token() == T::ColonColon && self.has_type_arguments_in_expressions()
+            {
+                self.fail();
+            }
             let saved = self.enter_context(0, ctx::DISALLOW_IN | ctx::DECORATOR);
             let yes = self.assignment_expression_or_higher(false);
             self.context = saved;
@@ -578,6 +583,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 branches: self.f.store_branches(Branches { yes, no }),
             };
             return self.finish_expr(kind, start);
+        }
+        if GENERAL && token == T::BarGreaterThan {
+            return self.pipeline(expression, (start, full), allow_return_type);
         }
         expression
     }
@@ -688,7 +696,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         self.lx.note_operator(start);
         let (mut value, mut star) = (ExprId::NONE, false);
-        if !self.newline_before() && (self.token() == T::Asterisk || self.is_start_of_expression())
+        let is_at_proposal = self.has_proposals()
+            && matches!(
+                self.token(),
+                T::Do | T::Throw | T::ColonColon | T::PercentEquals
+            );
+        if !self.newline_before()
+            && (self.token() == T::Asterisk || self.is_start_of_expression() || is_at_proposal)
         {
             star = self.eat(T::Asterisk);
             value = self.assignment_expression();
@@ -698,7 +712,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `isBinaryOperator`
-    fn is_binary_operator(&self) -> bool {
+    pub(super) fn is_binary_operator(&self) -> bool {
         if self.token() == T::In && self.has_context(ctx::DISALLOW_IN) {
             return false;
         }
@@ -760,9 +774,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `parseBinaryExpressionOrHigher`
     #[inline]
-    fn binary_expression(&mut self, precedence: u8) -> ExprId {
+    pub(super) fn binary_expression(&mut self, precedence: u8) -> ExprId {
         let start = self.pos();
-        if self.token() == T::PrivateIdentifier && self.is_ecmascript {
+        if self.token() == T::PrivateIdentifier && (self.is_ecmascript || self.has_proposals()) {
             self.private_name_before_in(precedence);
         }
         let left = self.unary_expression();
@@ -800,7 +814,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `parseBinaryExpressionRest`
     #[inline(always)]
-    fn binary_expression_rest(&mut self, precedence: u8, left: ExprId, start: u32) -> ExprId {
+    pub(super) fn binary_expression_rest(
+        &mut self,
+        precedence: u8,
+        left: ExprId,
+        start: u32,
+    ) -> ExprId {
         // The token isn't an operator, or a `>` that could start one.
         if self.token().binary_precedence() == 0 {
             return left;
@@ -1046,6 +1065,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             | T::Void
             | T::Await => {}
             T::LessThan if !self.options.language.has_jsx() => {}
+            T::Throw if self.has_proposals() => {}
             token if token.opens_primary_expression() => {
                 return self.operand_from_primary_expression(start);
             }
@@ -1229,7 +1249,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Exclamation => UnOp::Not,
             T::Delete => UnOp::Delete,
             T::TypeOf => UnOp::Typeof,
-            T::Void => UnOp::Void,
+            T::Void => {
+                if self.has_proposals()
+                    && let Some(pattern) = self.try_void_pattern_in_expression()
+                {
+                    return pattern;
+                }
+                UnOp::Void
+            }
+            T::Throw if self.has_proposals() => {
+                self.next();
+                let (op, operand) = (UnOp::Void, self.simple_unary_expression());
+                let throw = self.finish_expr(ExprKind::Unary { op, operand }, start);
+                self.f.add_flags(throw, Proposal::ThrowExpression.into());
+                return throw;
+            }
             T::LessThan if !self.options.language.has_jsx() => return self.type_assertion(),
             T::LessThan if !self.lx.is_in_ecmascript_file() => return self.jsx_elements(true),
             T::Await if self.is_await_expression() => {
@@ -1511,6 +1545,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 b"defer" => ImportPhase::Defer,
                 b"source" if self.has_source_phase() => ImportPhase::Source,
+                _ if self.has_proposals() && self.is_word(b"sync") => {
+                    return self.import_sync(start);
+                }
                 _ => return self.unknown_import_meta_property(start),
             };
             // The other dialects report an `import.source` that isn't called at the token after it.
@@ -1578,7 +1615,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// At the `(` of an `import(..)` that starts at `start`. Returns the call and its arguments.
-    fn import_call(&mut self, start: u32, phase: ImportPhase) -> (ExprId, IdList<ExprId>) {
+    pub(super) fn import_call(
+        &mut self,
+        start: u32,
+        phase: ImportPhase,
+    ) -> (ExprId, IdList<ExprId>) {
         self.next();
         let specifier_kind = match phase {
             ImportPhase::Source => SpecifierKind::SourceImportCall,
@@ -1805,7 +1846,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `parseMemberExpressionRest` and, with `allows_calls`, `parseCallExpressionRest`.
     #[inline(always)]
-    fn expression_rest(&mut self, start: u32, expression: ExprId, allows_calls: bool) -> ExprId {
+    pub(super) fn expression_rest(
+        &mut self,
+        start: u32,
+        expression: ExprId,
+        allows_calls: bool,
+    ) -> ExprId {
         if !self.token().can_follow_member_expression() {
             return expression;
         }
@@ -1957,6 +2003,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         None => return expression,
                     }
                 }
+                T::ColonColon if GENERAL && allows_calls && self.can_bind(expression) => {
+                    expression = self.bind_expression(start, Some(expression));
+                    chain = Chain::No;
+                }
                 _ => return expression,
             }
             non_null = ExprId::NONE;
@@ -2106,6 +2156,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let element = self.full_start();
             let argument = match self.token() {
                 T::DotDotDot => self.spread_element(),
+                T::Question if self.has_proposals() => self.argument_placeholder(),
                 _ => self.assignment_expression(),
             };
             self.s.ids.push(argument.0);
@@ -2158,6 +2209,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             )
             && !self.is_parenthesized(callee);
         let (args, close_pos) = self.argument_list();
+        if self.has_proposals()
+            && (chain == Chain::Start
+                || !type_args.is_empty()
+                || self.has_context(ctx::DECORATOR)
+                || matches!(self.f[callee].kind, ExprKind::Super))
+        {
+            self.reject_argument_placeholders(args);
+        }
         if is_require && args.len() == 1 {
             let argument = self.f.id_at(args, 0);
             if !self.is_parenthesized(argument) {
@@ -2248,6 +2307,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let follows = match self.token() {
             T::OpenParen | T::NoSubstitutionTemplate | T::TemplateHead => true,
             T::LessThan | T::GreaterThan | T::Plus | T::Minus => false,
+            T::Percent | T::Throw if self.has_proposals() => self.newline_before(),
             _ => {
                 self.newline_before() || self.is_binary_operator() || !self.is_start_of_expression()
             }
@@ -2258,6 +2318,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Call after a failed attempt to parse type arguments at the `<` at `less_than`.
     fn reject_type_arguments_with_an_error(&mut self, less_than: usize) {
         if let Some(failed) = self.was_abandoned_at
+            // It takes the end of a `|>` for a `>`.
+            && !self.has_proposals()
             && can_be_type_arguments_with_an_error(self.lx.src, less_than, failed)
         {
             self.reject(Rejection::Reported);
@@ -2302,16 +2364,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::BigInt => self.token_expr(ExprKind::BigInt(self.lx.atom)),
             T::PrivateIdentifier => {
                 self.f.rare_syntax |= rare::ODD_PRIVATE_NAME;
-                if self.is_ecmascript && self.private_name_before_in != self.pos() {
+                if (self.is_ecmascript || self.has_proposals())
+                    && self.private_name_before_in != self.pos()
+                {
                     self.fail();
                 }
                 self.token_expr(ExprKind::PrivateIdentifier(self.lx.atom))
             }
             T::Super => self.token_expr(ExprKind::Super),
             T::LessThan if self.lx.is_in_ecmascript_file() => self.jsx_element_or_fragment(),
-            // Only reached after `new`.
-            T::Import if self.is_ecmascript || self.options.dialect.is_oxc() => {
+            // Only reached after `new` and `::`.
+            T::Import
+                if self.is_ecmascript || self.options.dialect.is_oxc() || self.has_proposals() =>
+            {
                 self.import_expression()
+            }
+            T::Async | T::Module
+                if self.has_proposals() && self.is_at_async_do_or_module_expression() =>
+            {
+                self.primary_expression_of_proposal()
             }
             _ if self.is_identifier() => {
                 if self.token() == T::Await {
@@ -2322,6 +2393,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.note_identifier(name, self.lx.start);
                 self.token_expr(ExprKind::Ident(name))
             }
+            _ if self.has_proposals() => self.primary_expression_of_proposal(),
             _ => self.missing_expression(1109),
         }
     }
@@ -2640,6 +2712,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             _ => (IdList::EMPTY, u32::MAX),
         };
+        if self.has_proposals() {
+            self.reject_argument_placeholders(args);
+        }
         let type_args = self.f.store_list(type_args);
         let call = self.f.add_call(Call {
             callee,

@@ -143,8 +143,12 @@ impl<'p> Parse<'p> {
     }
 
     pub(crate) fn module(self, path: &[u8], text: &[u8], then: Then<'_>) {
+        self.module_as((path, false), text, then);
+    }
+
+    fn module_as(self, (path, proposals): (&[u8], bool), text: &[u8], then: Then<'_>) {
         let parsers = [PrettierParser::Babel, PrettierParser::BabelTs];
-        self.call(path, text, (ProgramKind::Module, parsers), then);
+        self.call(path, text, (ProgramKind::Module, parsers, proposals), then);
     }
 
     /// `path` chooses between the parsers.
@@ -152,18 +156,22 @@ impl<'p> Parse<'p> {
         self,
         path: &[u8],
         text: &[u8],
-        (kind, [javascript, typescript]): (ProgramKind, [PrettierParser; 2]),
+        (kind, [javascript, typescript], proposals): (ProgramKind, [PrettierParser; 2], bool),
         then: Then<'_>,
     ) {
         let parser = match path.ends_with(b".ts") || path.ends_with(b".tsx") {
             true => typescript,
             false => javascript,
         };
+        if proposals && !parser.is_babel() {
+            return;
+        }
         let code = Code {
             path,
             text,
             kind,
             parser,
+            proposals,
         };
         match self {
             Parse::Function(parse) => parse(code, then),
@@ -198,6 +206,15 @@ enum Attempt {
 /// For oxfmt `<!--` and `-->` don't start comments in an expression.
 fn html_like_comments_need_a_program(options: &FormatOptions) -> bool {
     options.html_flavor.is_oxfmt()
+}
+
+/// Each of `paths` without proposals, and then each with them.
+fn with_proposals_last<'p>(
+    paths: &'p [&'p [u8]],
+    knows_proposals: bool,
+) -> impl Iterator<Item = (&'p [u8], bool)> {
+    let each = move |proposals| paths.iter().map(move |&path| (path, proposals));
+    each(false).chain(each(true).filter(move |_| knows_proposals))
 }
 
 /// Parses `code` as the file at each of `paths` until one has no errors, then calls `write` with that file and a
@@ -265,11 +282,12 @@ pub(crate) fn with_file(
         }
         Piece::Script(..) | Piece::Binding(Flavor::Oxfmt) => PrettierParser::TypeScript,
     };
-    for path in paths {
+    let knows_proposals = !options.flavor.is_oxfmt() && !options.html_flavor.is_oxfmt();
+    for (path, proposals) in with_proposals_last(paths, knows_proposals) {
         for &kind in kinds {
             let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>| {
                 let mut result = Attempt::ParseFailed;
-                let how = (kind, [javascript, typescript]);
+                let how = (kind, [javascript, typescript], proposals);
                 parse.call(path, code, how, &mut |file| {
                     if file.has_parse_errors() || prettier_rejection(file).is_some() {
                         return;
@@ -319,9 +337,9 @@ pub(crate) fn with_file(
 /// Returns `code`, the whole contents of a `<script>`, with its imports sorted. Returns `None` if nothing changes or it
 /// doesn't parse.
 pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) -> Option<Vec<u8>> {
-    for path in [&b"dummy.tsx"[..], b"dummy.ts", b"dummy.jsx"] {
+    for path in with_proposals_last(&[b"dummy.tsx", b"dummy.ts", b"dummy.jsx"], true) {
         let mut sorted = None;
-        parse.module(path, code, &mut |file| {
+        parse.module_as(path, code, &mut |file| {
             if !file.has_parse_errors() {
                 sorted = Some(sorted_text(file, how));
             }
@@ -452,8 +470,8 @@ pub(crate) fn with_sorted_classes(
     const BEFORE: &[u8] = b"let __prettier_temp__ = ";
     let source = [BEFORE, code].concat();
     let mut changes = None;
-    for path in paths_of(Syntax::BabelTs, code) {
-        parse.module(path, &source, &mut |file| {
+    for path in with_proposals_last(paths_of(Syntax::BabelTs, code), host == Host::Vue) {
+        parse.module_as(path, &source, &mut |file| {
             if !file.has_parse_errors() {
                 let mut sorter = ClassSorter {
                     tailwind,

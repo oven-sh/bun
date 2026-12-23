@@ -65,13 +65,14 @@ fn write_call<'a>(
     }
 }
 
-/// True if `callee` is a member access that's printed without parentheses. It only needs them if
+/// True if `callee` is `a::b`, or a member access that's printed without parentheses. It only needs them if
 /// it ends an optional chain. In that case Prettier only sees a member access in JavaScript files:
 /// see `is_member_expression`.
 fn is_link_of_member_chain<'a>(callee: Expr<'a>, f: &Formatter<'a>) -> bool {
-    matches!(callee.tag(), ExprTag::Dot | ExprTag::Index)
+    (matches!(callee.tag(), ExprTag::Dot | ExprTag::Index)
         && (!callee.is_chain_root()
-            || (f.context().has_babel_tree() && !chain_expression_needs_parentheses(callee, f)))
+            || (f.context().has_babel_tree() && !chain_expression_needs_parentheses(callee, f))))
+        || callee.object_of_bind().is_some()
 }
 
 /// True if the call `e` is printed by [`write_member_chain`].
@@ -143,7 +144,10 @@ pub(crate) fn write_import_expression<'a>(
     args: List<'a, Expr<'a>>,
     f: &mut Formatter<'a>,
 ) {
-    let phase = e.import_call_phase().and_then(import_phase_text);
+    let phase = match e.proposal() {
+        Some(Proposal::ImportSync) => Some("sync"),
+        _ => e.import_call_phase().and_then(import_phase_text),
+    };
     let head = format_args!("import", phase.map(|_| "."), phase);
     if is_template_on_its_own_line_only_argument(args, f)
         || is_lone_string_without_comments(args, f)

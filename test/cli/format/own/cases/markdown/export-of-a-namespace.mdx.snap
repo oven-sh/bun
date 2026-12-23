@@ -1,0 +1,23 @@
+------------------
+{ printWidth: 80 }
+------------------
+export * as a from "m";
+
+export  * from "m"
+
+export b from "m";
+
+# c
+
+-------------------
+{ printWidth: 100 }
+-------------------
+export * as a from "m";
+
+export  * from "m"
+
+export b from "m";
+
+# c
+
+===================== End =====================

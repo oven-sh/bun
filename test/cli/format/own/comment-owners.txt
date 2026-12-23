@@ -1676,6 +1676,102 @@ patterns/comment-between-the-holes-of-an-array-pattern.js
 167 174 D ArrayPattern 165 178 -
 196 203 D ArrayPattern 194 207 -
 223 239 D ArrayPattern 221 243 -
+proposed-declarations/alone/comment-in-a-struct-without-a-name.js
+22 29 L StructBody 30 32 -
+proposed-declarations/alone/declare-export-in-flow.js
+0 8 L DeclareExportDeclaration 9 41 -
+proposed-declarations/alone/struct-without-a-name-in-flow.js
+0 8 L ExportDefaultDeclaration 9 33 -
+proposed-declarations/comments-in-exports.js
+7 14 L ExportDefaultSpecifier 15 16 -
+17 24 T ExportDefaultSpecifier 15 16 -
+30 37 L StringLiteral 38 41 -
+52 56 T ExportDefaultSpecifier 50 51 -
+89 93 L ExportSpecifier 96 97 -
+120 127 L ExportNamespaceSpecifier 128 150 -
+130 137 L Identifier 149 150 -
+141 148 L Identifier 149 150 -
+151 158 T ExportNamespaceSpecifier 128 150 -
+181 189 T ExportDefaultSpecifier 176 177 -
+209 230 L ExportDefaultSpecifier 231 237 -
+258 279 L ExportNamespaceSpecifier 280 288 -
+307 315 L ExportSpecifier 333 334 -
+322 330 L ExportSpecifier 333 334 -
+354 362 L ExportNamespaceSpecifier 378 384 -
+369 377 L ExportNamespaceSpecifier 378 384 -
+410 418 L StringLiteral 426 429 -
+487 495 L ExportNamespaceSpecifier 496 506 -
+526 534 L Identifier 535 536 -
+537 545 T Identifier 535 536 -
+547 555 L StringLiteral 556 559 -
+560 568 T StringLiteral 556 559 -
+571 579 T StringLiteral 556 559 -
+583 591 L Identifier 592 593 -
+594 602 T ExportNamespaceSpecifier 524 593 -
+622 627 L Identifier 630 631 -
+633 638 T Identifier 630 631 -
+646 651 L Identifier 657 658 -
+678 686 L Identifier 692 693 -
+711 732 L ExportNamespaceSpecifier 733 742 -
+763 771 L ExportNamespaceSpecifier 772 783 -
+807 815 L ExportNamespaceSpecifier 816 828 -
+proposed-declarations/comments-in-imports.js
+7 14 L ImportNamespaceSpecifier 15 78 -
+17 24 L Identifier 25 26 -
+27 34 T Identifier 25 26 -
+36 43 L StringLiteral 44 47 -
+48 55 T StringLiteral 44 47 -
+58 65 T StringLiteral 44 47 -
+69 76 L Identifier 77 78 -
+79 86 T ImportNamespaceSpecifier 15 78 -
+106 110 L Identifier 113 114 -
+116 121 T Identifier 113 114 -
+129 134 L Identifier 140 141 -
+161 169 L Identifier 175 176 -
+194 215 L ImportNamespaceSpecifier 216 225 -
+246 254 L ImportNamespaceSpecifier 255 265 -
+289 297 L ImportNamespaceSpecifier 298 308 -
+327 335 L StringLiteral 371 374 -
+338 346 L StringLiteral 371 374 -
+352 360 L StringLiteral 371 374 -
+362 370 L StringLiteral 371 374 -
+375 383 T StringLiteral 371 374 -
+401 406 L StringLiteral 409 412 -
+proposed-expressions/bind.js
+660 681 L NewExpression 682 687 -
+774 778 T BindExpression 768 773 -
+1190 1194 L Identifier 1199 1200 -
+1238 1242 L Identifier 1247 1248 -
+1288 1292 L Identifier 1297 1298 -
+1336 1340 L Identifier 1345 1346 -
+proposed-expressions/do.js
+246 253 L BlockStatement 254 265 -
+256 263 D BlockStatement 254 265 -
+proposed-expressions/fsharp-pipeline.js
+426 442 L ParenthesizedExpression 443 460 -
+571 587 L ParenthesizedExpression 588 604 -
+624 640 L ConditionalExpression 641 682 -
+proposed-expressions/hack-pipeline.js
+126 142 L BinaryExpression 143 187 -
+154 170 L ParenthesizedExpression 171 187 -
+385 401 L ParenthesizedExpression 402 409 -
+622 629 L TopicReference 640 641 -
+630 637 L TopicReference 640 641 -
+proposed-expressions/module.js
+252 268 L ParenthesizedExpression 269 293 -
+351 367 L ParenthesizedExpression 368 388 -
+proposed-expressions/operator-at-the-start/pipeline.js
+9 13 T Identifier 4 5 -
+23 27 L Identifier 30 31 -
+35 42 L Identifier 43 44 -
+proposed-expressions/others.js
+42 49 L Identifier 50 51 -
+120 127 T Identifier 111 119 -
+130 137 L Identifier 138 142 -
+245 252 L ArgumentPlaceholder 253 254 -
+255 262 T ArgumentPlaceholder 253 254 -
+proposed-expressions/void.js
+158 162 L BlockStatement 165 167 -
 statements/comment-in-the-parentheses-of-the-left-side-of-a-for.ts
 10 20 T Identifier 6 9 -
 38 51 T Identifier 36 37 -

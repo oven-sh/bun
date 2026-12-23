@@ -21,7 +21,8 @@ use super::print::flow::{arrow_after_parameters, is_declared_class, is_flow_decl
 use bun_lint::ast::{
     BinOp, Case, Class, EnumMember, ExportSpec, Expr, ExprKind, File, Flags, FnBody, FnKind, Func,
     ImportSpec, Keyword, Member, MemberKind, ModuleName, Node, Param, Pat, PatKind, PatProp, Prop,
-    PropKind, Stmt, StmtKind, StmtTag, TupleElem, TypeKind, TypeNode, TypeParam, UnOp, VarDecl,
+    PropKind, Proposal, Stmt, StmtKind, StmtTag, TupleElem, TypeKind, TypeNode, TypeParam, UnOp,
+    VarDecl,
 };
 use bun_lint::span::{Span, Spanned};
 use bun_sema::hir::ExprTag;
@@ -138,6 +139,9 @@ ast_nodes! {
         TSSatisfiesExpression TSTypeAssertion TSNonNullExpression TSInstantiationExpression
         // Flow's `(e: T)`
         TypeCastExpression
+        // Babel's proposals
+        ArgumentPlaceholder BindExpression DoExpression ModuleExpression TopicReference
+        V8IntrinsicIdentifier VoidPattern
         JSXElement JSXFragment JSXText JSXEmptyExpression Elision PrivateIdentifier
         // All of `a, b, c`.
         SequenceExpression
@@ -366,8 +370,18 @@ fn chain_element_slow_path<'a>(e: Expr<'a>) -> AstNodes<'a> {
             N::JSXFragment(e)
         }
         ExprTag::Jsx => N::JSXElement(e),
-        ExprTag::ImportCall => N::ImportExpression(e),
-        ExprTag::ImportMeta | ExprTag::NewTarget => N::MetaProperty(e),
+        ExprTag::ImportCall | ExprTag::NewTarget => match e.proposal() {
+            Some(Proposal::ArgumentPlaceholder) => N::ArgumentPlaceholder(e),
+            Some(Proposal::BindExpression) => N::BindExpression(e),
+            Some(Proposal::DoExpression) => N::DoExpression(e),
+            Some(Proposal::ModuleExpression) => N::ModuleExpression(e),
+            Some(Proposal::TopicReference) => N::TopicReference(e),
+            Some(Proposal::V8IntrinsicIdentifier) => N::V8IntrinsicIdentifier(e),
+            Some(Proposal::VoidPattern) => N::VoidPattern(e),
+            _ if e.tag() == ExprTag::ImportCall => N::ImportExpression(e),
+            _ => N::MetaProperty(e),
+        },
+        ExprTag::ImportMeta => N::MetaProperty(e),
     }
 }
 
@@ -463,6 +477,8 @@ impl<'a> AsAstNodes<'a> for Func<'a> {
             (FnKind::Arrow, _) => N::ArrowFunctionExpression(self),
             (_, Node::Type(ty)) => ty.as_ast_nodes(),
             (FnKind::StaticBlock, Node::Member(member)) => N::StaticBlock(member),
+            // The `{ }` of `do { }` and `module { }`.
+            (FnKind::StaticBlock, _) => N::FunctionBody(self),
             (_, Node::Member(member)) if !matches!(member.parent(), Node::Class(class) if !is_declared_class(class)) => {
                 member.as_ast_nodes()
             }
@@ -910,6 +926,13 @@ impl<'a> AstNodes<'a> {
             | N::ArrayAssignmentTarget(e)
             | N::ObjectAssignmentTarget(e)
             | N::AssignmentTargetWithDefault(e)
+            | N::ArgumentPlaceholder(e)
+            | N::BindExpression(e)
+            | N::DoExpression(e)
+            | N::ModuleExpression(e)
+            | N::TopicReference(e)
+            | N::V8IntrinsicIdentifier(e)
+            | N::VoidPattern(e)
             | N::TypeCastExpression(e) => parent_of_expr(e, Level::Itself),
 
             N::SpreadElement(Node::Expr(e)) => parent_of_expr(e, Level::Itself),
@@ -921,6 +944,9 @@ impl<'a> AstNodes<'a> {
             N::ExpressionStatement(ExpressionStatement::ArrowBody(func)) => N::FunctionBody(func),
 
             N::Function(func) | N::ArrowFunctionExpression(func) => parent_of_owner(func.owner()),
+            N::FunctionBody(func) if func.kind() == FnKind::StaticBlock => {
+                parent_of_owner(func.owner())
+            }
             N::FunctionBody(func) | N::FormalParameters(func) => func.as_ast_nodes(),
             N::Class(class) => parent_of_owner(class.owner()),
             N::ClassBody(class) => N::Class(class),
@@ -1191,6 +1217,13 @@ impl<'a> AstNodes<'a> {
             | N::ArrayAssignmentTarget(e)
             | N::ObjectAssignmentTarget(e)
             | N::AssignmentTargetWithDefault(e)
+            | N::ArgumentPlaceholder(e)
+            | N::BindExpression(e)
+            | N::DoExpression(e)
+            | N::ModuleExpression(e)
+            | N::TopicReference(e)
+            | N::V8IntrinsicIdentifier(e)
+            | N::VoidPattern(e)
             | N::TypeCastExpression(e) => e.span(),
             N::AssignmentPattern(Node::PatProp(prop)) => match prop.default() {
                 Some(default) => prop.value().span().to(default.outer_span()),

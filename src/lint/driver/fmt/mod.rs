@@ -201,6 +201,8 @@ impl<'a> PositionFinder<'a> {
 /// Why a file wasn't formatted.
 enum Failure {
     Syntax(Problem),
+    NestedTooDeeply,
+    TooLong,
     /// A formatter bug: it couldn't print the file.
     Bug,
     /// `--debug-check` found that the formatted output doesn't mean the same as the file.
@@ -354,6 +356,8 @@ fn top_level_await_for_flow<'a>(file: &'a File<'a>) -> Option<SyntaxError> {
 struct How<'h> {
     path: &'h [u8],
     parser: PrettierParser,
+    /// `Dialect::proposals`
+    proposals: bool,
     kind: ProgramKind,
     grammar: Grammar,
     /// Set if the text is only a range of the file.
@@ -431,6 +435,10 @@ impl<'h> How<'h> {
             (None, true) => b"a.d.cts",
             (Some(_), false) => b"a.mts",
             (Some(_), true) => b"a.cts",
+        };
+        let dialect = Dialect {
+            proposals: self.proposals,
+            ..dialect
         };
         let options = SummaryOptions {
             dialect,
@@ -633,6 +641,7 @@ fn parse_code(
     let how = How {
         path: code.path,
         parser: code.parser,
+        proposals: code.proposals,
         kind: code.kind,
         grammar: match ScriptKind::from_file_name(code.path) {
             Some(ScriptKind::Ts) => Grammar::Ts,
@@ -655,6 +664,7 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
     let how = |(path, parser, grammar)| How {
         path,
         parser,
+        proposals: false,
         kind: ProgramKind::Module,
         grammar,
         range: None,
@@ -765,8 +775,8 @@ fn format(
         Err(FormatError::SyntaxErrorAt(error)) => {
             Err(Failure::Syntax(syntax_error_at(text, error)))
         }
-        Err(FormatError::NestedTooDeeply) => Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY))),
-        Err(FormatError::TooLong) => Err(Failure::Syntax(Problem::new(TOO_LONG))),
+        Err(FormatError::NestedTooDeeply) => Err(Failure::NestedTooDeeply),
+        Err(FormatError::TooLong) => Err(Failure::TooLong),
         Err(FormatError::InvalidDocument) => Err(Failure::Bug),
     };
     let mut out = Vec::new();
@@ -941,6 +951,7 @@ fn format(
     let first = How {
         path: name,
         parser,
+        proposals: false,
         kind: kinds.first().copied().unwrap_or(ProgramKind::Module),
         grammar: grammars.first().copied().unwrap_or_default(),
         range: None,
@@ -949,20 +960,34 @@ fn format(
         atoms,
         memory,
     };
+    let knows_proposals = parser.is_babel() && !options.flavor.is_oxfmt();
     // `babel-flow` reads the contents of `/*:: */` and `/*: */` as code.
     let has_comment_types =
         parser == PrettierParser::BabelFlow && bun_format::flow::may_have_comment_types(&text);
     let text = match has_comment_types {
         true => {
-            let how = How {
-                kind: ProgramKind::Module,
-                verifies: false,
-                ..first
+            let uncommented = |proposals| {
+                let how = How {
+                    proposals,
+                    kind: ProgramKind::Module,
+                    verifies: false,
+                    ..first
+                };
+                with_file(&how, &text, |file, _, _| {
+                    let code = bun_format::flow::uncommented(file);
+                    if file.has_parse_errors() {
+                        Err(code)
+                    } else {
+                        Ok(code)
+                    }
+                })
             };
-            with_file(&how, &text, |file, _, _| {
-                bun_format::flow::uncommented(file)
-            })
-            .map_or(text, Cow::Owned)
+            // The parser sees no comment after an error.
+            let code = uncommented(false).unwrap_or_else(|code| match knows_proposals {
+                true => uncommented(true).unwrap_or(code),
+                false => code,
+            });
+            code.map_or(text, Cow::Owned)
         }
         false => text,
     };
@@ -982,16 +1007,23 @@ fn format(
         return Ok((out, None));
     }
     let mut first_failure = None;
-    for &kind in kinds {
-        for &grammar in grammars {
-            let how = How {
-                kind,
-                grammar,
-                ..first
-            };
-            match format_as(&how, &text, scratch) {
-                Err(failure @ Failure::Syntax(_)) => _ = first_failure.get_or_insert(failure),
-                done => return done,
+    // Last, so that code that's valid without them keeps its meaning.
+    for proposals in std::iter::once(false).chain(knows_proposals.then_some(true)) {
+        for &kind in kinds {
+            for &grammar in grammars {
+                let how = How {
+                    proposals,
+                    kind,
+                    grammar,
+                    ..first
+                };
+                match format_as(&how, &text, scratch) {
+                    Err(failure @ Failure::Syntax(_)) => _ = first_failure.get_or_insert(failure),
+                    Err(failure @ (Failure::NestedTooDeeply | Failure::TooLong)) if !proposals => {
+                        first_failure.get_or_insert(failure);
+                    }
+                    done => return done,
+                }
             }
         }
     }
@@ -1036,7 +1068,7 @@ fn print<'a>(
     scratch: &mut Scratches,
 ) -> Result<Formatted, Failure> {
     let ParseErrors::First(first_error) = parse_errors else {
-        return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+        return Err(Failure::NestedTooDeeply);
     };
     let options = &how.resolved.options;
     let rejection = match (options.flavor, how.resolved.frontend) {
@@ -1079,9 +1111,9 @@ fn print<'a>(
             return Err(Failure::Syntax(syntax_error_at(file.text(), error)));
         }
         Err(FormatError::NestedTooDeeply) => {
-            return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+            return Err(Failure::NestedTooDeeply);
         }
-        Err(FormatError::TooLong) => return Err(Failure::Syntax(Problem::new(TOO_LONG))),
+        Err(FormatError::TooLong) => return Err(Failure::TooLong),
         Err(FormatError::InvalidDocument) => return Err(Failure::Bug),
     };
     if how.resolved.frontend.omits_final_newline() {
@@ -1118,7 +1150,7 @@ fn print<'a>(
 fn format_as(how: &How, text: &[u8], scratch: &mut Scratches) -> Result<Formatted, Failure> {
     with_file(how, text, |file, program, parse_errors| {
         if let ParseErrors::TooDeep = parse_errors {
-            return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+            return Err(Failure::NestedTooDeeply);
         }
         // If sorting moves imports, the file is parsed again.
         let how_to_sort = how.resolved.options.sort_imports.as_deref();
@@ -1172,7 +1204,9 @@ pub fn format_for_tests(
         format(path, text, &resolved, (&atoms, &names), &mut scratch, false)
     };
     let formatted = run(path, text, options, true).map_err(|failure| match failure {
-        Failure::Syntax(_) | Failure::Unread(_) => FormatFailure::Syntax,
+        Failure::Syntax(_) | Failure::NestedTooDeeply | Failure::TooLong | Failure::Unread(_) => {
+            FormatFailure::Syntax
+        }
         Failure::Bug | Failure::Changed(_) => FormatFailure::Bug,
     });
     // `bun_format::settled` has the printers' rules a second time. It goes by the name, which a snippet lacks.
@@ -1570,6 +1604,12 @@ impl Run<'_> {
         let (problem, kind, level) = match failure {
             Failure::Unread(problem) => (problem, bun_ast::Kind::Warn, LogLevel::Warn),
             Failure::Syntax(problem) => (problem, bun_ast::Kind::Err, LogLevel::Error),
+            Failure::NestedTooDeeply => (
+                &Problem::new(NESTED_TOO_DEEPLY),
+                bun_ast::Kind::Err,
+                LogLevel::Error,
+            ),
+            Failure::TooLong => (&Problem::new(TOO_LONG), bun_ast::Kind::Err, LogLevel::Error),
             Failure::Bug => {
                 let text =
                     b"The formatter failed, so this file was not formatted. This is a bug in Bun";
@@ -1851,7 +1891,9 @@ impl Run<'_> {
                     self.out.stdout = text;
                 }
             }
-            Err(failure @ Failure::Syntax(_)) if exits_zero_on_error => {
+            Err(failure @ (Failure::Syntax(_) | Failure::NestedTooDeeply | Failure::TooLong))
+                if exits_zero_on_error =>
+            {
                 self.report(name, &failure);
                 self.out.exit_code = 0;
             }

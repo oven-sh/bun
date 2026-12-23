@@ -1,0 +1,15 @@
+a = (b as C)::d + (b satisfies C)::d + (b as const)::d + (<C>b)::d + b!::c + b::c! + b::c<D>;
+a = b::c<D>(e) + b::c?.<D>(e) + ::b!.c + b::(c()!);
+a = b ? c::d : e;
+a = b::(c::d<E>) + b::(c<D>) * e + b::(c<D>)::e;
+// prettier-ignore
+a = b<c> throw d;
+a = b<c>
+throw d;
+for (const a = [b in do {}]; ;);
+class A extends (module)<B> {}
+class B extends (module) implements C {}
+type A = (a, void) => void;
+let a: A = b::c?.<<D>() => E>(f);
+{ using a: A = b,
+ void = c; }

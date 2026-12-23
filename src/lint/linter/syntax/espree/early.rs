@@ -7,8 +7,8 @@
 use super::{Checks, Emulated, OxcPasses, Problem, Tops};
 use crate::ast::{
     BinOp, Chain, Class, Expr, ExprKind, ExprTag, FnKind, Func, Handle, KeyKind, List, Member,
-    MemberKind, Node, Param, PatElem, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag,
-    UnOp, VarKind,
+    MemberKind, Node, Param, PatElem, PatKind, PatProp, Prop, PropKind, Proposal, Stmt, StmtKind,
+    StmtTag, UnOp, VarKind,
 };
 use crate::language::{ParserChoice, PrettierParser, SourceType};
 use crate::linter::syntax::oxc::{closest, private_name_as_operand};
@@ -110,7 +110,9 @@ impl<'a> Checks<'a, '_> {
             self.decorators_before_default();
         }
         if let Emulated::Acorn { is_whole: true } | Emulated::Babel = self.parser {
-            self.exports();
+            for body in self.file.programs() {
+                self.exports(body);
+            }
         }
         // `bun lint` doesn't report these.
         if self.file.language().prettier_parser.is_some() {
@@ -138,7 +140,10 @@ impl<'a> Checks<'a, '_> {
             && self.source_type() == SourceType::CommonJs
         {
             for it in self.file.exprs_of_kind(ExprTag::ImportMeta) {
-                self.reject(it.span().start, Problem::ImportMetaInCommonJs);
+                let mut funcs = Node::Expr(it).ancestors().filter_map(Node::as_func);
+                if !funcs.any(Func::is_block_of_module_expression) {
+                    self.reject(it.span().start, Problem::ImportMetaInCommonJs);
+                }
             }
         }
     }
@@ -205,7 +210,7 @@ impl<'a> Checks<'a, '_> {
                         | ExportDefault
                         | ExportAssign
                         | ExportAsNamespace
-                )
+                ) && it.export_phase() == hir::ImportPhase::Evaluation
             });
         let mut misplaced: Vec<_> = statements.flat_map(Stmt::modifiers).collect();
         for class in file.classes() {
@@ -383,7 +388,7 @@ impl<'a> Checks<'a, '_> {
             return;
         }
         let mut names: SmallVec<[crate::ast::Ident<'a>; 8]> = SmallVec::new();
-        for it in file.body() {
+        for it in file.programs().flatten() {
             match it.kind() {
                 StmtKind::Import(import) => {
                     names.extend(import.named().iter().map(|it| it.imported()))
@@ -521,7 +526,7 @@ impl<'a> Checks<'a, '_> {
 
     /// `export @a default class {}`
     fn decorators_before_default(&mut self) {
-        for it in self.file.body() {
+        for it in self.file.programs().flatten() {
             let export = match it.kind() {
                 StmtKind::ExportDefault(_) => Some(it.span().start),
                 _ if it.is_default_export() => it.export_span().map(|it| it.start),
@@ -764,6 +769,7 @@ impl<'a> Checks<'a, '_> {
                 }
                 self.to_assignable(left, depth + 1);
             }
+            _ if target.proposal() == Some(Proposal::VoidPattern) => {}
             _ => self.check_simple_target(target),
         }
     }
@@ -1337,6 +1343,9 @@ impl<'a> Checks<'a, '_> {
             return;
         }
         for it in self.exprs_of(ExprTag::NewTarget) {
+            if it.proposal().is_some() {
+                continue;
+            }
             // acorn has three checks for a `new.target` and throws at the first that fails, whatever their offsets.
             let name = self.after_token(self.after_token(it.span().start));
             let is_target = matches!(
@@ -1584,7 +1593,7 @@ impl<'a> Checks<'a, '_> {
     /// `parseDynamicImport`
     fn dynamic_imports(&mut self) {
         for it in self.exprs_of(ExprTag::ImportCall) {
-            let ExprKind::ImportCall { args } = it.kind() else {
+            let Some(args) = it.as_import_call().filter(|_| it.is_import_expression()) else {
                 continue;
             };
             // `import()` can't follow `new`. acorn-jsx doesn't check this.
@@ -1721,11 +1730,8 @@ impl<'a> Checks<'a, '_> {
             } else if let Some((at, message)) = wrong {
                 self.when_read_to(it.span().end, |checks| checks.fail(at, message));
             }
-            let is_simple = |it: Param<'a>| {
-                it.default().is_none()
-                    && !it.is_rest()
-                    && matches!(it.pat().kind(), PatKind::Ident(_))
-            };
+            let is_simple =
+                |it: Param<'a>| it.default().is_none() && !it.is_rest() && it.pat().is_identifier();
             // An error since ES2016.
             if params.iter().all(is_simple) || file.language().ecma_version < 2016 {
                 continue;
@@ -2054,7 +2060,11 @@ impl<'a> Checks<'a, '_> {
             let ExprKind::PrivateIdentifier(name) = it.kind() else {
                 continue;
             };
-            if is_oxc && let Some(error) = private_name_as_operand(file, it.span()) {
+            // It takes the end of a `|>` for a `>`.
+            if is_oxc
+                && !file.has_proposals()
+                && let Some(error) = private_name_as_operand(file, it.span())
+            {
                 self.report(error);
                 continue;
             }
@@ -2350,7 +2360,19 @@ impl<'a> Checks<'a, '_> {
         let can_at_top_level = file.language().parser_choice == ParserChoice::Inferred
             || self.source_type() == SourceType::Module;
         for it in statements.filter(awaits) {
-            if !(Node::Stmt(it).enclosing_function()).map_or(can_at_top_level, Func::is_async) {
+            let mut inside = Node::Stmt(it);
+            let can_await = Node::Stmt(it).ancestors().find_map(|outer| {
+                let from = std::mem::replace(&mut inside, outer);
+                match outer {
+                    Node::Func(it) if it.is_async() || it.is_block_of_module_expression() => {
+                        Some(true)
+                    }
+                    Node::Func(it) => it.proposal_of_block().is_none().then_some(false),
+                    Node::Member(it) => (it.init().map(Node::Expr) == Some(from)).then_some(false),
+                    _ => None,
+                }
+            });
+            if !can_await.unwrap_or(can_at_top_level) {
                 self.reject(it.span().start, Problem::AwaitOutsideAsync);
             }
         }
@@ -2516,14 +2538,14 @@ impl<'a> Checks<'a, '_> {
     }
 
     /// `checkExport`, `checkLocalExport`
-    fn exports(&mut self) {
+    fn exports(&mut self, body: List<'a, Stmt<'a>>) {
         let file = self.file;
         // Prettier treats every file as a module, even one that `bun fmt` could only parse as a script.
         if !self.is_babel() && file.language().source_type != SourceType::Module {
             return;
         }
         let mut exported: Vec<(&'a [u8], u32)> = Vec::new();
-        for it in file.body() {
+        for it in body {
             match it.kind() {
                 StmtKind::ExportDefault(_) => {
                     exported.push((&b"default"[..], self.after_token(it.span().start)))
@@ -2532,7 +2554,8 @@ impl<'a> Checks<'a, '_> {
                     alias: Some(alias), ..
                 } => exported.push((alias.bytes(), alias.start())),
                 StmtKind::ExportNamed(export) => {
-                    for item in export.items() {
+                    let specifiers = export.standalone_specifiers();
+                    for item in specifiers.chain(export.grouped_specifiers()) {
                         exported.push((item.exported().bytes(), item.exported().start()));
                         let local = item.local();
                         if export.has_from() {

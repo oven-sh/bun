@@ -1,0 +1,27 @@
+-----------------------------------------------
+{ experimentalTernaries: true, printWidth: 80 }
+-----------------------------------------------
+a =
+  !(b |> await) ? b : (
+    cccccccccccccccccccccccccccccccccccccccccccc +
+    dddddddddddddddddddddddddddddddddddddddddddd
+  );
+a =
+  !!do {} ? b : (
+    cccccccccccccccccccccccccccccccccccccccccccc +
+    dddddddddddddddddddddddddddddddddddddddddddd
+  );
+
+------------------------------------------------
+{ experimentalTernaries: true, printWidth: 100 }
+------------------------------------------------
+a =
+  !(b |> await) ? b : (
+    cccccccccccccccccccccccccccccccccccccccccccc + dddddddddddddddddddddddddddddddddddddddddddd
+  );
+a =
+  !!do {} ? b : (
+    cccccccccccccccccccccccccccccccccccccccccccc + dddddddddddddddddddddddddddddddddddddddddddd
+  );
+
+===================== End =====================

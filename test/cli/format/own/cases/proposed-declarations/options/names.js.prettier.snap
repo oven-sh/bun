@@ -1,0 +1,181 @@
+------------------
+{ printWidth: 80 }
+------------------
+struct A {}
+
+struct;
+B;
+struct;
+{
+}
+struct in a;
+struct instanceof a;
+struct = struct.struct(struct);
+struct: for (struct of struct) break struct;
+struct;
+C;
+class D {
+  struct;
+  static struct() {}
+}
+struct from {}
+export class from {}
+
+export defer from "m";
+export defer, { a } from "m";
+export from from "m";
+export type from "m";
+export await from "m";
+export await, { yield } as yield from "m";
+export enum from "m";
+export type from "m";
+export yield from "m";
+export { default } as d from "m";
+export { b };
+as;
+c;
+export { from } as as from "m";
+export default struct;
+{
+}
+
+import { if, default, let, await, "a-b" } as sync from "m";
+import defer, { defer } as e from "m";
+(sync(defer), a.sync(), import.meta.sync());
+
+-------------------
+{ printWidth: 100 }
+-------------------
+struct A {}
+
+struct;
+B;
+struct;
+{
+}
+struct in a;
+struct instanceof a;
+struct = struct.struct(struct);
+struct: for (struct of struct) break struct;
+struct;
+C;
+class D {
+  struct;
+  static struct() {}
+}
+struct from {}
+export class from {}
+
+export defer from "m";
+export defer, { a } from "m";
+export from from "m";
+export type from "m";
+export await from "m";
+export await, { yield } as yield from "m";
+export enum from "m";
+export type from "m";
+export yield from "m";
+export { default } as d from "m";
+export { b };
+as;
+c;
+export { from } as as from "m";
+export default struct;
+{
+}
+
+import { if, default, let, await, "a-b" } as sync from "m";
+import defer, { defer } as e from "m";
+(sync(defer), a.sync(), import.meta.sync());
+
+------------------------------------------------------------------------------------------------------------------------
+{ bracketSpacing: false, objectWrap: "collapse", printWidth: 80, semi: false, singleQuote: true, trailingComma: "none" }
+------------------------------------------------------------------------------------------------------------------------
+struct A {}
+
+struct
+B
+struct
+{
+}
+struct in a
+struct instanceof a
+struct = struct.struct(struct)
+struct: for (struct of struct) break struct
+struct
+C
+class D {
+  struct
+  static struct() {}
+}
+struct from {}
+export class from {}
+
+export defer from 'm'
+export defer, {a} from 'm'
+export from from 'm'
+export type from 'm'
+export await from 'm'
+export await, {yield} as yield from 'm'
+export enum from 'm'
+export type from 'm'
+export yield from 'm'
+export {default} as d from 'm'
+export {b}
+as
+c
+export {from} as as from 'm'
+export default struct
+{
+}
+
+import {if, default, let, await, 'a-b'} as sync from 'm'
+import defer, {defer} as e from 'm'
+;(sync(defer), a.sync(), import.meta.sync())
+
+-------------------------------------------------------------------------------------------------------------------------
+{ bracketSpacing: false, objectWrap: "collapse", printWidth: 100, semi: false, singleQuote: true, trailingComma: "none" }
+-------------------------------------------------------------------------------------------------------------------------
+struct A {}
+
+struct
+B
+struct
+{
+}
+struct in a
+struct instanceof a
+struct = struct.struct(struct)
+struct: for (struct of struct) break struct
+struct
+C
+class D {
+  struct
+  static struct() {}
+}
+struct from {}
+export class from {}
+
+export defer from 'm'
+export defer, {a} from 'm'
+export from from 'm'
+export type from 'm'
+export await from 'm'
+export await, {yield} as yield from 'm'
+export enum from 'm'
+export type from 'm'
+export yield from 'm'
+export {default} as d from 'm'
+export {b}
+as
+c
+export {from} as as from 'm'
+export default struct
+{
+}
+
+import {if, default, let, await, 'a-b'} as sync from 'm'
+import defer, {defer} as e from 'm'
+;(sync(defer), a.sync(), import.meta.sync())
+
+===================== End =====================

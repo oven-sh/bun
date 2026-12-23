@@ -71,7 +71,7 @@ impl<'a> PrintedImport<'a> {
             is_type_only: import.is_type_only(),
             has_default: import.default().is_some(),
             has_namespace: import.namespace().is_some(),
-            has_named: !import.named().is_empty(),
+            has_named: import.has_named_imports() && !import.named().is_empty(),
         };
         let before_source = Span::new(statement.span().start, source.start);
         if f.comments().has_comment_in_span(before_source) {

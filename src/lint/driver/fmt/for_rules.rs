@@ -294,7 +294,9 @@ impl<'e> ForRules<'e> {
         match formatted {
             Ok((text, _)) if text == request.text => Ok(Formatted::Same),
             Ok((text, _)) => Ok(Formatted::Text(text)),
-            Err(Failure::Syntax(_)) => Err(Reason::SyntaxError),
+            Err(Failure::Syntax(_) | Failure::NestedTooDeeply | Failure::TooLong) => {
+                Err(Reason::SyntaxError)
+            }
             Err(Failure::Bug | Failure::Changed(_) | Failure::Unread(_)) => Err(Reason::Unverified),
         }
     }

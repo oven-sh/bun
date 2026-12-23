@@ -54,6 +54,7 @@ lists! {
     ids: u32,
     numbers: f64,
     exprs: Expr,
+    expr_flags: ExprFlags,
     stmts: Stmt,
     types: TypeNode,
     pats: Pat,
@@ -207,15 +208,22 @@ impl<'a> Program<'a> {
         )
     }
 
-    /// `e`'s operator, if it's `&&`, `||` or `??`.
+    fn proposal(&self, e: ExprId) -> Option<Proposal> {
+        self.expr_flags.get(e.idx())?.proposal()
+    }
+
+    /// `e`'s operator, if it's `&&`, `||`, `??` or the `|>` of Hack.
     #[inline]
     #[optimize(size)]
-    fn logical_operator(&self, e: ExprId) -> Option<BinOp> {
+    fn associative_operator(&self, e: ExprId) -> Option<BinOp> {
         match self.exprs.get(e.idx())?.kind {
             ExprKind::Binary {
                 op: op @ (BinOp::And | BinOp::Or | BinOp::Nullish),
                 ..
             } => Some(op),
+            ExprKind::Binary { op, .. } if self.proposal(e) == Some(Proposal::HackPipeline) => {
+                Some(op)
+            }
             _ => None,
         }
     }
@@ -228,11 +236,11 @@ impl<'a> Program<'a> {
         let mut rest = vec![e];
         while let Some(next) = rest.pop() {
             match self.exprs.get(next.idx()).map(|it| it.kind) {
-                Some(ExprKind::Binary {
-                    op: it,
-                    left,
-                    right,
-                }) if it == op => rest.extend([right, left]),
+                Some(ExprKind::Binary { left, right, .. })
+                    if self.associative_operator(next) == Some(op) =>
+                {
+                    rest.extend([right, left]);
+                }
                 _ => out.push(next),
             }
         }
@@ -1143,7 +1151,8 @@ impl Walk<'_, '_> {
                 self.atom(i.spec, j.spec, "a module specifier")?;
                 self.atom(i.default, j.default, "the name of a default import")?;
                 self.atom(i.namespace, j.namespace, "the name of a namespace import")?;
-                let is_same = (i.type_only, i.phase, i.mode) == (j.type_only, j.phase, j.mode);
+                let is_same = (i.type_only, i.phase, i.mode) == (j.type_only, j.phase, j.mode)
+                    && i.namespace_form == j.namespace_form;
                 self.check(is_same, "the keywords of an import")?;
                 // Allowed: `import a, {} from "a"` becomes `import a from "a"`.
                 let has_braces = |it: &bun_sema::hir::Import| {
@@ -1197,7 +1206,7 @@ impl Walk<'_, '_> {
                     let (s, t) = both!(self, export_specs, s, t, "a name of an export is missing");
                     let is_same = self.is_same_atom(s.local, t.local)
                         && self.is_same_atom(s.exported, t.exported)
-                        && s.type_only == t.type_only;
+                        && (s.type_only, s.form) == (t.type_only, t.form);
                     if !is_same {
                         return self.differ("a name of an export", s.start, t.start);
                     }
@@ -1384,6 +1393,10 @@ impl Walk<'_, '_> {
         self.ty(x.ret, y.ret)?;
         match (x.body, y.body) {
             (FnBody::None, FnBody::None) => Ok(()),
+            // `do { "a" }` has no directive, and becomes `do { ("a") }`.
+            (FnBody::Block(p), FnBody::Block(q)) if x.kind == FnKind::StaticBlock => {
+                self.stmt_list(p, q)
+            }
             (FnBody::Block(x), FnBody::Block(y)) => self.body(x, y),
             (FnBody::Expr(x), FnBody::Expr(y)) => self.expr(x, y),
             _ => self.differ_somewhere("the kind of the body of a function"),
@@ -1547,6 +1560,7 @@ impl Walk<'_, '_> {
     #[optimize(size)]
     fn expr_kind(&mut self, (a, x): (ExprId, &Expr), (b, y): (ExprId, &Expr)) -> Same {
         use ExprKind::*;
+        self.check(self.a.proposal(a) == self.b.proposal(b), "a proposal")?;
         match (x.kind, y.kind) {
             (Ident(x), Ident(y))
             | (PrivateIdentifier(x), PrivateIdentifier(y))
@@ -1666,8 +1680,9 @@ impl Walk<'_, '_> {
             ) => {
                 self.check(op == op2, "an operator")?;
                 if !self.by_id
-                    && (self.a.logical_operator(right) == Some(op)
-                        || self.b.logical_operator(right2) == Some(op))
+                    && self.a.associative_operator(a) == Some(op)
+                    && (self.a.associative_operator(right) == Some(op)
+                        || self.b.associative_operator(right2) == Some(op))
                 {
                     return self.logical_chain(a, b, op);
                 }
@@ -1774,6 +1789,7 @@ impl Walk<'_, '_> {
                         .map_or(IdList::EMPTY, |it| it.1)
                 };
                 self.type_list(type_args(self.a, specifier), type_args(self.b, specifier2))?;
+                self.has_stack_left()?;
                 self.expr_list(p, q)
             }
             _ => self.differ_somewhere("the kind of an expression"),
@@ -1797,7 +1813,7 @@ impl Walk<'_, '_> {
         self.expr(a, b)
     }
 
-    /// Allowed: `a && (b && c)` becomes `a && b && c`, and the same for `||` and `??`.
+    /// Allowed: `a && (b && c)` becomes `a && b && c`, and the same for `||`, `??` and the `|>` of Hack.
     #[cold]
     #[optimize(size)]
     fn logical_chain(&mut self, a: ExprId, b: ExprId, op: BinOp) -> Same {
@@ -2365,6 +2381,7 @@ fn import_as_text(program: &Program<'_>, id: u32) -> (Vec<u8>, Option<(u32, Expr
         u8::from(import.type_only),
         import.phase as u8,
         import.mode as u8,
+        import.namespace_form as u8,
     ]);
     let mut names: Vec<Vec<u8>> = (program
         .import_specs

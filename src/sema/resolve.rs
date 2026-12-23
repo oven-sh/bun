@@ -697,6 +697,9 @@ pub struct Dialect {
     /// fails or the text has a `<!--`, and the file has no `import`, `export` or `import.meta`, it's read again as a script,
     /// where `await` is a name and `<!--` starts a comment. Not with `script` or for oxc.
     pub module_or_script: bool,
+    /// Reads the proposals that Prettier turns on in Babel, and doesn't recover from errors. See `proposals/` in
+    /// `bun_sema_parser`.
+    pub proposals: bool,
 }
 
 impl Dialect {
@@ -725,6 +728,7 @@ impl Dialect {
             script,
             flow: None,
             module_or_script: false,
+            proposals: false,
         }
     }
 

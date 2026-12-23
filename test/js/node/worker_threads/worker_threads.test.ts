@@ -1,6 +1,6 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -1303,7 +1303,7 @@ test("a parent message reaches parentPort only, not self.onmessage, in a node wo
 
 // workerpool takes a worker that has `self`, `postMessage` and `addEventListener` for a web worker.
 test.each(["self.onmessage = ", "self.addEventListener('message', "])(
-  "a parent message reaches the global scope of a node worker whose parentPort has no listener: %s",
+  "a parent message reaches the global scope of a node worker that does not read parentPort: %s",
   async listen => {
     const handler = "event => postMessage(event.data)";
     const w = new Worker(`${listen}${handler}${listen.endsWith(", ") ? ")" : ""};`, { eval: true });
@@ -1318,12 +1318,16 @@ test.each(["self.onmessage = ", "self.addEventListener('message', "])(
   },
 );
 
-test("a listener on parentPort takes over from the global scope of a node worker", async () => {
+test("parentPort takes over from the global scope of a node worker once the worker reads it", async () => {
   const w = new Worker(
-    `const { parentPort } = require("node:worker_threads");
-     self.onmessage = event => {
+    `self.onmessage = event => {
        postMessage("self " + event.data);
-       parentPort.once("message", data => postMessage("parentPort " + data));
+       const { parentPort } = require("node:worker_threads");
+       const listen = () => parentPort.once("message", data => {
+         postMessage("parentPort " + data);
+         setImmediate(listen);
+       });
+       listen();
      };`,
     { eval: true },
   );
@@ -1334,7 +1338,136 @@ test("a listener on parentPort takes over from the global scope of a node worker
     messages.push(message);
   }
   await w.terminate();
-  expect(messages).toEqual(["self 0", "parentPort 1", "self 2", "parentPort 3"]);
+  expect(messages).toEqual(["self 0", "parentPort 1", "parentPort 2", "parentPort 3"]);
+});
+
+// `new ELK()` of elkjs sets `self.onmessage`, for it takes the worker for a web worker.
+describe.concurrent("a node worker that reads parentPort gets no message on the global scope", () => {
+  const header = {
+    cjs: `const { parentPort, receiveMessageOnPort, workerData } = require("node:worker_threads");
+      const { once } = require("node:events");`,
+    mjs: `import { parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
+      import { once } from "node:events";`,
+  };
+  const cases = [
+    [
+      "a listener that is added late",
+      `await roundTrip();
+       parentPort.on("message", data => postMessage(data));`,
+    ],
+    [
+      "events.once() in a loop",
+      `for (;;) {
+         const [data] = await once(parentPort, "message");
+         await roundTrip();
+         postMessage(data);
+       }`,
+    ],
+    [
+      "receiveMessageOnPort()",
+      `for (;;) {
+         await roundTrip();
+         const received = receiveMessageOnPort(parentPort);
+         if (received) postMessage(received.message);
+       }`,
+    ],
+  ];
+  test.each((["cjs", "mjs"] as const).flatMap(kind => cases.map(([name, code]) => [kind, name, code] as const)))(
+    "%s: %s",
+    async (kind, _, code) => {
+      using dir = tempDir("worker-global-onmessage", {
+        [`worker.${kind}`]: `${header[kind]}
+          self.onmessage = event => postMessage("the global scope got " + event.data);
+          async function roundTrip() {
+            workerData.postMessage("");
+            await once(workerData, "message");
+          }
+          async function main() {
+            ${code}
+          }
+          main();`,
+      });
+      const { port1, port2 } = new MessageChannel();
+      port1.on("message", data => port1.postMessage(data));
+      const w = new Worker(join(String(dir), `worker.${kind}`), { workerData: port2, transferList: [port2] });
+      const sent = ["first", "second", "third"];
+      for (const message of sent) w.postMessage(message);
+      const messages: unknown[] = [];
+      for await (const [message] of on(w, "message", { close: ["exit"] })) {
+        messages.push(message);
+        if (messages.length === sent.length) break;
+      }
+      await w.terminate();
+      port1.close();
+      expect(messages).toEqual(sent);
+    },
+  );
+});
+
+test("importing another name of node:worker_threads does not read parentPort", async () => {
+  using dir = tempDir("worker-global-onmessage", {
+    "worker.mjs": `import { isMainThread } from "node:worker_threads";
+      import threads from "node:worker_threads";
+      self.onmessage = event => postMessage([event.data, isMainThread, threads.isMainThread]);`,
+  });
+  const w = new Worker(join(String(dir), "worker.mjs"));
+  w.postMessage("message");
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toEqual(["message", false, false]);
+});
+
+test("a listener of the global scope does not keep a node worker alive that has read parentPort", async () => {
+  const w = new Worker(
+    `self.onmessage = () => postMessage("the global scope got it");
+     const { parentPort } = require("node:worker_threads");
+     self.addEventListener("message", () => {});
+     parentPort.postMessage("done");`,
+    { eval: true },
+  );
+  const messages: unknown[] = [];
+  w.on("message", message => messages.push(message));
+  w.postMessage("message");
+  expect(await once(w, "exit")).toEqual([0]);
+  expect(messages).toEqual(["done"]);
+});
+
+test("parentPort can be read from the frozen module", async () => {
+  const w = new Worker(
+    `const threads = Object.freeze(require("node:worker_threads"));
+     threads.parentPort.postMessage(threads.parentPort === threads.parentPort);`,
+    { eval: true },
+  );
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toBe(true);
+});
+
+test("parentPort can be written before it has been read", async () => {
+  const w = new Worker(
+    `"use strict";
+     const threads = require("node:worker_threads");
+     threads.parentPort = 1;
+     postMessage(Object.getOwnPropertyDescriptor(threads, "parentPort"));`,
+    { eval: true },
+  );
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toEqual({ value: 1, writable: true, enumerable: true, configurable: true });
+});
+
+test("parentPort is a plain property of the module once it has been read", async () => {
+  const w = new Worker(
+    `const threads = require("node:worker_threads");
+     const { parentPort } = threads;
+     const { value, ...attributes } = Object.getOwnPropertyDescriptor(threads, "parentPort");
+     threads.parentPort = 1;
+     parentPort.postMessage([value === parentPort, attributes, threads.parentPort]);`,
+    { eval: true },
+  );
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toEqual([true, { writable: true, enumerable: true, configurable: true }, 1]);
 });
 
 test.concurrent.each([

@@ -757,7 +757,7 @@ describe("@types/bun integration test", () => {
       // For node:worker_threads.
       ...notPublished(
         "Worker.bind.ts: ",
-        "binding isMarkedAsUntransferable isMessagePortActive markAsUncloneable markAsUntransferable nodeWorkerConstructor postMessageToParent receiveMessageOnPort setEntryEvaluatedHook setParentPort setStdioPorts",
+        "binding didReadParentPort isMarkedAsUntransferable isMessagePortActive markAsUncloneable markAsUntransferable nodeWorkerConstructor postMessageToParent receiveMessageOnPort setEntryEvaluatedHook setParentPort setStdioPorts",
       ),
       // Published, and it has never been there.
       "Worker.bind.ts: Worker has no data",

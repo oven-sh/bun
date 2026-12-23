@@ -41,6 +41,8 @@ bitflags::bitflags! {
         const UNREFED = 1 << 9;
         /// Only of `parentPort`: the global scope has listeners of messages.
         const GLOBAL_SCOPE_LISTENS = 1 << 10;
+        /// Only of `parentPort`: the program has read it.
+        const READ_BY_PROGRAM = 1 << 11;
     }
 }
 
@@ -250,12 +252,20 @@ impl MessagePort {
         }
     }
 
-    /// The global scope of a worker gets the messages of a `parentPort` that has no listener.
+    /// The global scope of a worker gets the messages of a `parentPort` that the program has not read.
     pub(super) fn set_global_scope_listens(&self, listens: bool) {
         self.set(Flags::GLOBAL_SCOPE_LISTENS, listens);
         if listens && self.has(Flags::STARTED) && !self.has(Flags::DETACHED) {
             self.attach();
         }
+    }
+
+    pub(super) fn is_read_by_program(&self) -> bool {
+        self.has(Flags::READ_BY_PROGRAM)
+    }
+
+    pub(super) fn set_read_by_program(&self) {
+        self.set(Flags::READ_BY_PROGRAM, true);
     }
 
     fn take_message(&self) -> Option<Envelope> {

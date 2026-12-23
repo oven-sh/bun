@@ -104,6 +104,10 @@ pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
             generated::Bun__WorkerThreads__setParentPort,
         ),
         function(
+            "didReadParentPort",
+            generated::Bun__WorkerThreads__didReadParentPort,
+        ),
+        function(
             "setStdioPorts",
             generated::Bun__WorkerThreads__setStdioPorts,
         ),
@@ -176,6 +180,10 @@ pub(crate) fn set_parent_port<'a>(heap: &JsHeap<'a>, port: JsLocal<'a>) {
     if let Some(port) = port.as_wrapper() {
         GlobalScope::set_parent_port(heap, port);
     }
+}
+
+pub(crate) fn did_read_parent_port(heap: &JsHeap<'_>) {
+    GlobalScope::did_read_parent_port(heap);
 }
 
 pub(crate) fn set_stdio_ports<'a>(heap: &JsHeap<'a>, ports: Option<JsLocal<'a, JSObject>>) {

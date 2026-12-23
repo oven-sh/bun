@@ -45,6 +45,10 @@ const CALLS = ["stat", "missing", "readlink", "realpath", "readdir", "text", "by
   "access", "overwrite", "create", "append", "rename", "unlink", "refused", "rm", "copy", "long-text", "long-blob"];
 
 const FILTERS = [{}, { BUN_STATIC_TRUST_SECCOMP: "1" }];
+const WITH_PIPE = ["sh", "-c", 'mkfifo pipe && exec "$@"', "sh"];
+// In a new namespace, only the program's own threads count.
+const withThreads = (count: number) => ["timeout", "20", "unshare", "-Ur", "prlimit", "--nproc=" + count];
+const canLimit = canHold && !process.env.BUN_STATIC_TARGET && !isASAN && Bun.spawnSync([...withThreads(2), "true"]).success;
 const printed = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0 });
 
 describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"])("without %s", without => {
@@ -67,6 +71,43 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
   test("other calls go on beside several that hang", async () => {
     for (const variables of FILTERS)
       expect(await run([hold, "12", await many(), "beside"], variables)).toEqual(printed("120500"));
+  });
+
+  let builtLate: Promise<string> | undefined;
+  const late = () => (builtLate ??= build("late.mjs", flags));
+
+  test.each([
+    ["Bun.write takes its bytes when it is called", "reused"],
+    ["the engine takes over a call that hangs, and needs no timers for it", "engine"],
+    ["calls that hang do not slow the others down", "pace"],
+    ["of writes that are a moment apart, the last one stays", "order"],
+  ])("%s", async (_, name) => {
+    expect(await run([...WITH_PIPE, await late(), name])).toEqual(printed("0"));
+  });
+
+  test("only a helper is bound to a core", async () => {
+    for (let n = 0; n < 30; n++) expect(await run([await late(), "cores"])).toEqual(printed("0"));
+  });
+
+  test.skipIf(!canLimit).each([
+    ["the engine gets one", "few-engine"],
+    ["the loop makes no call that hangs", "few-hung"],
+  ])("with few threads, %s", async (_, name) => {
+    for (const count of [2, 3, 4, 5])
+      expect(await run([...WITH_PIPE, ...withThreads(count), await late(), name])).toEqual(printed("0"));
+  });
+
+  test("a rejection ends the program while a call hangs", async () => {
+    expect(await run([...WITH_PIPE, await late(), "rejected"])).toMatchObject({ exitCode: 1 });
+  });
+
+  test("an exit does not lose the latest writes", async () => {
+    expect(await run(["sh", "-c", '"$0" exit && cat file* | wc -c', await late()])).toEqual(printed("0\n20"));
+  });
+
+  test("a buffer stays attached while it is written", async () => {
+    for (const cmd of [[bunExe(), sourceOf("transfer.mjs")], [await build("transfer.mjs", flags)]])
+      expect(await run([...WITH_PIPE, ...cmd])).toEqual(printed("4096 4096 7 0"));
   });
 
   test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("threads do not read far ahead of the program", async () => {

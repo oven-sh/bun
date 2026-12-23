@@ -17,6 +17,10 @@ const programs: Record<string, Record<string, string>> = {
   "a line of output": {
     "entry.ts": `console.log("hello", 1 + 2);\n`,
   },
+  "an empty file": {
+    "entry.ts": `import path from "./empty.txt" with { type: "file" };\nconsole.log(Bun.file(path).size);\n`,
+    "empty.txt": "",
+  },
   "workers that end": {
     "entry.ts": `const url = new URL("./child.ts", import.meta.url).href;
 for (let i = 0; i < 4; i++) {
@@ -89,8 +93,11 @@ console.log(structuredClone({ list: [1, 2] }).list.length, new TextDecoder().dec
   },
 };
 
+const entryPointsOf = (name: string) => Object.keys(programs[name]).filter(file => file.endsWith(".ts"));
+
 const expected: Record<string, string> = {
   "a line of output": "hello 3\n",
+  "an empty file": "0\n",
   "workers that end": "0\n2\n4\n6\n",
   "a server that answers and stops": "90\n",
   "workers that serve their default export": "serves\nserves\n",
@@ -152,7 +159,7 @@ test.skipIf(!isASAN).each(Object.keys(programs))(
     using dir = tempDir("no-leak-records", programs[name]);
     const executable = join(String(dir), "program");
     const { stderr: buildErrors, exitCode: buildExitCode } = await runCommand(
-      [bun, "build", "--compile", "--aot", ...Object.keys(programs[name]), "--outfile", executable],
+      [bun, "build", "--compile", "--aot", ...entryPointsOf(name), "--outfile", executable],
       String(dir),
       env,
     );
@@ -211,7 +218,7 @@ test.skipIf(!isASAN)(
       LSAN_OPTIONS: `malloc_context_size=30:print_suppressions=0:suppressions=${join(import.meta.dir, "..", "leaksan.supp")}`,
     };
     const build = await runCommand(
-      [bun, "build", "--compile", "--aot", ...Object.keys(programs[name]), "--outfile", executable],
+      [bun, "build", "--compile", "--aot", ...entryPointsOf(name), "--outfile", executable],
       String(dir),
       env,
     );

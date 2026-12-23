@@ -1,7 +1,7 @@
 // Databases, files and data formats without the engine. The programs are like those of system.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statfsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statfsSync, symlinkSync } from "node:fs";
 import { release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
@@ -73,7 +73,9 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
     const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
     const expected = await run([bunExe(), source]);
-    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    // The HTTP client of Bun logs these.
+    const stderr = expected.stderr.replace(/^Decompression error: \w+\n/gm, "");
+    expect({ ...expected, stderr }).toMatchObject({ stderr: "", exitCode: 0 });
     // Only the second reuses memory.
     for (const flags of [["--check"], []]) {
       await build(source, output, ...flags);
@@ -99,6 +101,134 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     await idle.stdout.getReader().read();
     const write = `new (require("bun:sqlite").Database)(process.argv[1]).run("pragma busy_timeout = 30000; delete from t")`;
     expect(await run([bunExe(), "-e", write, file])).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["bun:sqlite", "Database", ""],
+    ["node:sqlite", "DatabaseSync", ""],
+    ["node:sqlite", "DatabaseSync", "Bun.gc(true), await Bun.sleep(1);"],
+  ])("so does one that waits in the engine, with %s %s %s", async (module, name, aging) => {
+    await expectOutput(
+      `import { ${name} as Database } from "${module}";
+      const db = new Database("data");
+      db.exec("create table t (a); insert into t values (1), (2)");
+      async function drop() {
+        const statement = db.prepare("select a from t");
+        statement.iterate().next();
+        ${aging}
+        return typeof statement.get;
+      }
+      (0, eval)(process.env.CODE);
+      await drop();
+      const write = 'new (require("bun:sqlite").Database)("data").run("pragma busy_timeout = 30000; delete from t")';
+      const { exitCode } = await Bun.$\`\${process.env.BUN} -e \${write}\`.nothrow();
+      console.log(exitCode, db.prepare("select a from t").all().length);`,
+      "0 0\n",
+      { BUN: bunExe(), CODE: "globalThis.hasEngine = Math.random()" },
+    );
+  });
+
+  test("both tiers remember the same size of a Bun.file", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const [sizeInEngine, writeInEngine] = (0, eval)(process.env.CODE);
+      const streamed = async file => Buffer.concat(await Array.fromAsync(file.stream())).toString();
+      const fresh = () => (fs.writeFileSync("file", "abc"), Bun.file("file"));
+      let file = fresh();
+      file.size, await writeInEngine(file, "abcdef");
+      console.log(await streamed(file), await file.slice(1).text(), file.size);
+      file = fresh();
+      sizeInEngine(file), await Bun.write(file, "abcdef");
+      console.log(sizeInEngine(file));
+      file = fresh();
+      sizeInEngine(file), fs.writeFileSync("file", "abcdef");
+      console.log(await streamed(file), file.size);`,
+      "abcdef bcdef 6\n6\nabc 3\n",
+      { CODE: "[file => file.size, (file, text) => Bun.write(file, text)]" },
+    );
+  });
+
+  test("an empty slice crosses with its store", async () => {
+    await expectOutput(`console.log((await new Bun.Archive(new Blob(["abc"]).slice(1, 1)).bytes()).length);`, "0\n");
+  });
+
+  test("the end of a missing file limits a copy to it", async () => {
+    await expectOutput(
+      `await Bun.write("from", "abcd");
+      console.log(await Bun.write(Bun.file("to").slice(-2), Bun.file("from")));`,
+      "2\n",
+    );
+  });
+
+  testOfLimits("a Blob that only the engine has room for is written without a copy", async () => {
+    await expectOutput(
+      `const blob = new Blob([...Array(600).fill(Buffer.alloc(2 ** 20, "a")), "end"]);
+      const before = process.resourceUsage().maxRSS;
+      console.log(await Bun.write("new/file", blob), await Bun.file("new/file").slice(-4).text());
+      console.log(process.resourceUsage().maxRSS - before < 4e5);`,
+      "629145603 aend\ntrue\n",
+    );
+  });
+
+  test("an empty buffer is no path", async () => {
+    await expectOutput(
+      `import fs from "node:fs/promises";
+      console.log(await fs.rm(Buffer.alloc(0), { force: true }).catch(error => error.code));`,
+      "ERR_INVALID_ARG_TYPE\n",
+    );
+  });
+
+  test("a getter changes the bytes of an earlier argument", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      let bytes;
+      function fresh(options = { maxByteLength: 3 }) {
+        bytes = new Uint8Array(new ArrayBuffer(3, options));
+        return (bytes.set([97, 98, 99]), bytes);
+      }
+      const options = { get flag() { return (bytes.buffer.resize(2), "w"); } };
+      const listWith = ([change, options]) => Object.defineProperty([fresh(options)], 1, { get: () => (change(), Buffer.from("z")) });
+      const show = () => console.log(fs.readFileSync("abc", "utf8"));
+      fs.writeFileSync(fresh(), "path", options), show();
+      fs.writeFileSync("abc", fresh(), options), show();
+      for (const change of [[() => bytes.buffer.resize(1)], [() => bytes.buffer.transfer(), {}]]) {
+        fs.writevSync(fs.openSync("abc", "w"), listWith(change)), show();
+        await Bun.write("abc", listWith(change)), show();
+      }`,
+      "path\nab\naz\nabcz\nz\nabcz\n",
+    );
+  });
+
+  test.skipIf(!Bun.which("mkfifo"))("writeFile of an iterable waits for room in a pipe", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      Bun.spawnSync(["mkfifo", "pipe"]);
+      const fd = fs.openSync("pipe", fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      const written = fs.promises.writeFile(fd, [Buffer.alloc(1e6), "end"]);
+      const reader = Bun.spawn(["sh", "-c", "head -c 1000003 pipe | tail -c 3"], { stderr: "ignore" });
+      await written;
+      console.log(await reader.stdout.text());`,
+      "end\n",
+    );
+  });
+
+  const LOCALE_FILES = "/usr/lib/locale/C.utf8";
+  test.skipIf(!existsSync(LOCALE_FILES))("the default locale follows setlocale", async () => {
+    using locales = tempDir("bun-static-storage", {});
+    symlinkSync(LOCALE_FILES, `${locales}/tr_TR`);
+    await expectOutput(
+      `import { dlopen } from "bun:ffi";
+      const { setlocale } = dlopen("libc.so.6", { setlocale: { args: ["int", "ptr"], returns: "ptr" } }).symbols;
+      const LC_CTYPE = 0;
+      const one = +!!setlocale(LC_CTYPE, Buffer.from("tr_TR\\0"));
+      const date = new Date(1e12 * one);
+      console.log(new Intl.DateTimeFormat().resolvedOptions().locale, new Intl.NumberFormat("xx").format(1234.5 * one));
+      console.log((1234 * one).toLocaleString(), (0.5 * one).toLocaleString(), (1234 * one).toLocaleString("en"));
+      console.log(date.toLocaleDateString(), date.toTimeString());
+      console.log("i".repeat(one).toLocaleUpperCase(), "ça".repeat(one).localeCompare("cb"), new Intl.Collator().compare("ça", "cb"));`,
+      "tr-TR 1.234,5\n1.234 0,5 1,234\n9.9.2001 01:46:40 GMT+0000 (Eş Güdümlü Evrensel Zaman)\nİ 1 1\n",
+      { LOCPATH: `${locales}` },
+    );
   });
 
   test.skipIf(isASAN || !Bun.which("cc"))("calls on a slow disk go to threads", async () => {

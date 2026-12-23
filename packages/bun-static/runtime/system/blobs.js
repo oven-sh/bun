@@ -7,6 +7,15 @@ const { NO_TYPE, NO_BYTES, typeOfScript, isString, Part, partOfBytes } = require
 
 /** Also the time of what has none. */
 const UNKNOWN = 2 ** 52 - 1;
+/** A flag of a property. A missing one has all of them. */
+const ACCESSOR = 8;
+
+/** Before a getter or a conversion, which may change those buffers. */
+function copyChunks(chunks, from) {
+  for (let n = from; n < chunks.length; n++)
+    if (typeof chunks[n] !== "string" && !$prelude.isHost(chunks[n])) chunks[n] = copyOf(chunks[n]);
+  return chunks.length;
+}
 
 /** A Part, or else what to give to the engine instead of the list. */
 function joined(list) {
@@ -15,8 +24,11 @@ function joined(list) {
   if (whole) return partOfBytes(copyOf(whole));
   if (!Array.isArray(list) || $prelude.partsOfProxy(list)) return list;
   const [{ length }, chunks] = [list, []];
-  let [isForEngine, copied, characters] = [false, 0, 0];
+  let [isForEngine, hasBuffer, copied, characters] = [false, false, 0, 0];
   for (let n = 0; n < length; n++) {
+    if (n && typeof chunks[n - 1] === "object") hasBuffer = true;
+    if (hasBuffer && ($prelude.isHost(list) || $prelude.flagsOf(list, `${n}`) & ACCESSOR))
+      copied = copyChunks(chunks, copied);
     const item = list[n];
     const part = typeof item === "object" && partOf(item);
     if (part && length === 1) return part.copy();
@@ -25,10 +37,7 @@ function joined(list) {
     if (known !== undefined) chunks.push(known);
     else if ($prelude.isHost(item)) (chunks.push(item), (isForEngine = true));
     else {
-      // A conversion may change the buffers before it.
-      for (; $isObject(item) && copied < n; copied++)
-        if (typeof chunks[copied] !== "string" && !$prelude.isHost(chunks[copied]))
-          chunks[copied] = copyOf(chunks[copied]);
+      if ($isObject(item)) copied = copyChunks(chunks, copied);
       chunks.push(`${item}`);
     }
     characters += (part ? part.isAscii : typeof chunks[n] === "string") ? chunks[n].length : NaN;
@@ -47,6 +56,9 @@ function withType(part, type) {
 /** By their bytes, so that a large Blob is only copied once, however many bodies have it. */
 const realBlobs = new WeakMap();
 function realBytesOf({ bytes, isAscii }) {
+  // Unlike an empty Blob, an empty slice has a store.
+  if (!bytes.length && bytes !== NO_BYTES)
+    return callInEngine("Blob", "slice", newInEngine("Blob", [new Uint8Array(1)]), [0, 0]);
   const known = realBlobs.get(bytes);
   if (known?.isAscii === isAscii) return newInEngine("Blob", [known.real]);
   const real = newInEngine("Blob", [isAscii && !$prelude.isHost(bytes) ? decodeText(bytes) : bytes]);

@@ -85,9 +85,12 @@ class Image {
     if (!bytes.length) return IN_ENGINE;
     // The program may detach its buffer meanwhile.
     const copy = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice();
-    return new Promise(resolve =>
-      require("./loop").inThread(resolve, $sys.imageRun, copy, `${this.#settings} encode=`),
-    ).then(result => deliver(this.#check(result)[3], result[2]));
+    const { holdViews, releaseViews } = require("./attached");
+    const call = { views: bytes, place: 0 };
+    return new Promise(resolve => {
+      require("./loop").inThread(resolve, $sys.imageRun, copy, `${this.#settings} encode=`);
+      holdViews(call);
+    }).then(result => (releaseViews(call), deliver(this.#check(result)[3], result[2])));
   }
 
   resize(width, height = undefined, options) {

@@ -67,7 +67,7 @@ Where the tiers meet:
 - Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
-- Each tier has its own memory of the size of a `Bun.file`. The stream of one that has grown since may go on to its new end.
+- The `lastModified` of a `Bun.file` that has crossed may be that of the file now, where Bun remembers an earlier one.
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
 - The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.
@@ -657,8 +657,8 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 In a program that is open or in parts:
 
 - `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
-- A dropped statement or connection of SQLite keeps its lock for longer the larger the heap is. Once the engine has started, that may last until the program has something to do.
-- The default locale does not follow a `setlocale` in native code. As in AOT, `cc` of `bun:ffi` throws `ERR_FFI_CC_DISABLED`.
+- A statement or connection of SQLite that is dropped after a long life keeps its lock for longer the larger the heap is.
+- As in AOT, `cc` of `bun:ffi` throws `ERR_FFI_CC_DISABLED`.
 - `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object. `Bun.deepEquals` ignores the class of a boxed primitive.
 - **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. Setting one throws a `TypeError` unless the program names the module or calls its `runInNewContext` or `runInThisContext`. An open program also has to spell `timeout`. Without those spellings, `breakOnSigint` only stops the engine's code. With `--allow-code-from-disk`, so does a timeout, which then does not throw. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
   After a timeout inside a listener, the others are not called, as in Node. So what waits for that abort goes on waiting.

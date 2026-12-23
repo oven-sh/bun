@@ -17,7 +17,7 @@ function pathOf(x) {
   if (x instanceof URL)
     return pathOf(x.href.startsWith("file:///") && !/%2f/i.test(x.pathname) ? Bun.fileURLToPath(x) : unusual());
   const bytes = x instanceof Uint8Array && $steadyBytes(x);
-  return !bytes || bytes.includes(0) ? unusual() : bytes.length ? Buffer.from(bytes) : "";
+  return !bytes?.length || bytes.includes(0) ? unusual() : Buffer.from(bytes);
 }
 const integer = (x, least, most = Infinity) => (Number.isSafeInteger(x) && x >= least && x <= most ? x : unusual());
 const fdOf = x => (typeof x === "number" && (x & 0x7fffffff) === x ? x : unusual());
@@ -62,7 +62,7 @@ function partOfHostView({ buffer, byteOffset, byteLength }, from, count) {
 /** The bytes themselves, and never a copy. */
 const targetOf = x => (!$prelude.isHost(x) && ArrayBuffer.isView(x) ? $readableBytes(x) : unusual());
 const viewsOf = (list, convert) =>
-  Array.isArray(list) ? Array.from(list, x => (ArrayBuffer.isView(x) && convert(x)) || unusual()) : unusual();
+  Array.isArray(list) ? Array.from(list).map(x => (ArrayBuffer.isView(x) && convert(x)) || unusual()) : unusual();
 const UTIME_NOW = 2 ** 30 - 1;
 /** Seconds and nanoseconds. */
 function timeOf(given) {
@@ -121,7 +121,8 @@ function stat(file, options) {
   );
 }
 function write(file, data, options, usualFlag) {
-  const [bytes, { flag, mode, signal, flush }] = [dataOf(data, encodingOf(options, "utf8")), optionsOf(options)];
+  const [encoding, { flag, mode, signal, flush }] = [encodingOf(options, "utf8"), optionsOf(options)];
+  const bytes = dataOf(data, encoding);
   const use = booleanOf(flush ?? false) ? WAITING : moving(bytes.length);
   const call = newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush);
   return withSignal(withData(call, data), signal);
@@ -265,7 +266,7 @@ const OPERATIONS = {
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
     const views = viewsOf(list, $readableBytes);
-    const bytes = staticOnly(Buffer.concat(views));
+    const bytes = staticOnly(Buffer.concat(views.filter(view => view.length)));
     const count = bytes.length || (list.length ? 0 : unusual());
     return withViews(transfer(fd, bytes, 0, count, positionOf(position)), views);
   },
@@ -343,8 +344,21 @@ function start(name, call, resolve, reject, key) {
   });
   if (call.views) holdViews(call);
 }
+/** Whether reading it as options may call the program. */
+function mayHaveGetters(o) {
+  if (typeof o !== "object" || ArrayBuffer.isView(o)) return false;
+  for (; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) if (!$prelude.hasOnlyData(o)) return true;
+  return false;
+}
 /** Undefined if the arguments are for the engine. */
 function parsed(parse, args) {
+  // That keeps the bytes of a path which a getter detaches or resizes.
+  if (
+    typeof args[0] === "object" &&
+    !(args[0] instanceof URL) &&
+    args.some((x, n) => n && !(x instanceof URL || x instanceof Date) && mayHaveGetters(x))
+  )
+    return;
   try {
     return parse(...args);
   } catch (error) {
@@ -502,13 +516,10 @@ class HandleRegistry {
   }
 }
 /** Bun has not opened a URL or the bytes of a path. */
-const appenderTo = fd =>
-  typeof fd !== "number"
-    ? Bun.file(fd).writer()
-    : {
-        write: data => binding.appendFile(fd, data).then(() => Buffer.byteLength(data)),
-        end() {},
-      };
+function appenderTo(fd) {
+  const { FileSink, writerOf } = require("./sinks");
+  return typeof fd === "number" && fd >= 0 ? new FileSink(writerOf(fd)) : Bun.file(fd).writer();
+}
 
 module.exports = {
   OPERATIONS,

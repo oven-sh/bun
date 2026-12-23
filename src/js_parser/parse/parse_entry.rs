@@ -1063,7 +1063,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         // Detect a leading "// @bun" pragma
         if p.options.features.dont_bundle_twice {
-            if let Some(pragma) = Self::has_bun_pragma(&source.contents, !hashbang.is_empty()) {
+            if let Some((_, pragma)) = bun_core::lexer::BunPragma::find(&source.contents) {
                 return Ok(crate::Result::AlreadyBundled(pragma));
             }
         }
@@ -2927,87 +2927,4 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         Ok(crate::Result::Ast(ast))
     }
-
-    // associated fn (was `&self` reading `self.lexer.source.contents`)
-    // because `_parse` consumes `self` by value and destructures it before this
-    // call site; the source contents are passed explicitly.
-    // called from gated `_parse` body above
-    fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
-        const BUN_PRAGMA: &[u8] = b"// @bun";
-        let end = contents.len();
-
-        // pragmas may appear after a hashbang comment
-        //
-        //   ```js
-        //   #!/usr/bin/env bun
-        //   // @bun
-        //   const myCode = 1;
-        //   ```
-        let mut cursor: usize = 0;
-        if has_hashbang {
-            while contents[cursor] != b'\n' {
-                cursor += 1;
-                if cursor >= end {
-                    return None;
-                }
-            }
-
-            // eat the last newline
-            // NOTE: in windows, \n comes after \r so no extra work needs to be done
-            cursor += 1;
-        }
-
-        if !contents[cursor..].starts_with(BUN_PRAGMA) {
-            return None;
-        }
-        cursor += BUN_PRAGMA.len();
-
-        let mut state = PragmaState::default();
-
-        while cursor < end {
-            match contents[cursor] {
-                b'\n' => break,
-                b'@' => {
-                    cursor += 1;
-                    if cursor >= contents.len() {
-                        break;
-                    }
-                    if contents[cursor] != b'b' {
-                        cursor += 1;
-                        continue;
-                    }
-                    let slice = &contents[cursor..];
-                    if slice.starts_with(b"bun-cjs") {
-                        state.seen_cjs = true;
-                        cursor += b"bun-cjs".len();
-                    } else if slice.starts_with(b"bytecode") {
-                        state.seen_bytecode = true;
-                        cursor += b"bytecode".len();
-                    }
-                }
-                _ => {}
-            }
-            cursor += 1;
-        }
-
-        if state.seen_cjs {
-            Some(if state.seen_bytecode {
-                crate::AlreadyBundled::BytecodeCjs
-            } else {
-                crate::AlreadyBundled::BunCjs
-            })
-        } else {
-            Some(if state.seen_bytecode {
-                crate::AlreadyBundled::Bytecode
-            } else {
-                crate::AlreadyBundled::Bun
-            })
-        }
-    }
-}
-
-#[derive(Default)]
-struct PragmaState {
-    seen_cjs: bool,
-    seen_bytecode: bool,
 }

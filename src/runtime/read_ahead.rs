@@ -81,6 +81,8 @@ struct Module {
     module_type: ModuleType,
     version: Version,
     code: String,
+    /// What follows [`LOADS`] in `code`
+    loads: Box<[u8]>,
     printed: PrintedAst,
     mappings: Vec<u8>,
     /// Never freed: JSC decodes a function when it is first called.
@@ -324,17 +326,15 @@ pub(crate) fn load(
     })
 }
 
-impl Module {
-    /// What follows [`LOADS`]
-    fn loads(&self) -> &[u8] {
-        let code = self.code.byte_slice();
-        let Some(at) = strings::last_index_of(code, LOADS) else {
-            return b"";
-        };
-        let line = &code[at + LOADS.len()..];
-        &line[..strings::index_of_char_usize(line, b'\n').unwrap_or(line.len())]
-    }
+fn loads_in(code: &[u8]) -> Box<[u8]> {
+    let Some(at) = strings::last_index_of(code, LOADS) else {
+        return Box::default();
+    };
+    let line = &code[at + LOADS.len()..];
+    line[..strings::index_of_char_usize(line, b'\n').unwrap_or(line.len())].into()
+}
 
+impl Module {
     /// Empty if the VM is done sooner if it compiles the code itself.
     fn take_bytecode(&self) -> &'static [u8] {
         if let Some(bytecode) = self.bytecode.get() {
@@ -349,24 +349,24 @@ impl Module {
 
     /// Returns how deep the functions are that are to be compiled.
     fn announce_bytecode(&self) -> u32 {
-        let code = self.code.byte_slice();
-        let (depth, nanoseconds_per_byte) = match self.loads().first() {
-            Some(digit) if code.len() > SMALL => (
+        let length = self.code.length();
+        let (depth, nanoseconds_per_byte) = match self.loads.first() {
+            Some(digit) if length > SMALL => (
                 u32::from(digit.saturating_sub(b'0')),
                 NANOSECONDS_FOR_TOP_LEVEL,
             ),
             _ => (u32::MAX, NANOSECONDS_FOR_ALL),
         };
-        let duration = Duration::from_nanos(code.len() as u64 * nanoseconds_per_byte);
+        let duration = Duration::from_nanos(length as u64 * nanoseconds_per_byte);
         let _ = self.is_compiled_at.set(Instant::now() + duration);
         depth
     }
 
     fn compile(&self, path: &[u8]) {
-        let (code, depth) = (self.code.byte_slice(), self.announce_bytecode());
+        let depth = self.announce_bytecode();
         let format = self.printed.system.into();
         let url = String::clone_utf8(path);
-        let bytecode = bun_jsc::cached_bytecode::generate(format, code, &url, depth);
+        let bytecode = bun_jsc::cached_bytecode::generate(format, &self.code, &url, depth);
         let _ = self.bytecode.set(Box::leak(bytecode.unwrap_or_default()));
     }
 }
@@ -422,7 +422,7 @@ impl ReadAhead {
                 }
             }
             let first = state.jobs.len();
-            let loads = strings::split(module.loads(), b"\t").skip(1);
+            let loads = strings::split(&module.loads, b"\t").skip(1);
             for (&kind, specifier) in loads.filter_map(<[u8]>::split_first) {
                 let is_guess = by == By::Guess || kind == b'p';
                 let job = Job::Load {
@@ -683,21 +683,27 @@ fn transpile(
                 .print_with_source_map(&arena, parsed, &mut tools.printer, format, &chunk, None)
                 .ok()?;
             drop(data_url_body);
-            let code = tools.printer.ctx.get_written();
+            let output = &tools.printer.ctx;
             let mappings = chunk.take().map_or_else(Vec::new, |it| it.buffer.list);
-            cache.put(code, &mappings, None).ok()?;
-            (String::clone_latin1(code), printed, mappings)
+            cache.put(output, &mappings, None).ok()?;
+            let code = String::clone_printed_code(output.get_written(), output.is_utf8);
+            (code, printed, mappings)
         }
     };
-    if code.is_utf16() || printed.depends_on_more_than_source() {
+    if printed.depends_on_more_than_source() {
         return None;
     }
+    let loads = match code.is_utf16() {
+        true => loads_in(&code.to_utf8()),
+        false => loads_in(code.byte_slice()),
+    };
     code.make_thread_shareable();
     Some(Module {
         loader,
         module_type,
         version,
         code,
+        loads,
         printed,
         mappings,
         bytecode: OnceLock::new(),

@@ -1384,12 +1384,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.text.push(b'`');
                 (start, false)
             }
-            ExprKind::TaggedTemplate(site)
-                if hir
-                    .template_parts(hir.template_of(site))
-                    .iter()
-                    .all(|part| self.file.queries.atom_bytes(part.raw).is_ascii()) =>
-            {
+            ExprKind::TaggedTemplate(site) => {
                 let start = around.start_of_new().unwrap_or(self.text.len());
                 let tag = Around {
                     within: around
@@ -2200,6 +2195,16 @@ mod tests {
         let sum = vec!["holder.a"; 400_000].join(" + ");
         let source = format!("export function probe(holder) {{\n  return {sum};\n}}\n");
         assert_eq!(quoted_source_text(&source), sum.as_bytes());
+    }
+
+    #[test]
+    fn tagged_template_is_printed_as_written() {
+        let source = "export function probe(run, tag) {\n  return run(tag`é${1}\\日本`);\n}\n";
+        let printed = "run(tag`é${1}\\日本`)";
+        assert_eq!(
+            String::from_utf8_lossy(&quoted_source_text(source)),
+            printed
+        );
     }
 
     #[test]

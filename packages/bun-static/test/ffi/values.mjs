@@ -108,3 +108,26 @@ const { snprintf } = dlopen(LIBC, {
 const out = Buffer.alloc(200);
 const count = snprintf(out, out, "%d%s ".repeat(10), ...Array.from("abcdefghij", (c, n) => [-n, c]).flat());
 console.log(out.toString("latin1", 0, count));
+
+// The properties of a view do not tell where its bytes are.
+{
+  const [address, size] = ["ptr", "buffer_length"].map(type =>
+    through(x => x, { args: [type], returns: "ptr" }, { args: ["ptr"], returns: "ptr" }),
+  );
+  const buffer = new (class extends ArrayBuffer {
+    detached = true;
+    byteLength = 0;
+  })(64);
+  for (const View of [DataView, Int16Array]) {
+    const view = new (class extends View {
+      buffer = "own";
+      byteOffset = 1;
+      byteLength = 2;
+      length = 0;
+    })(buffer, 16, 4);
+    for (const prototype of [View.prototype, null]) {
+      Object.setPrototypeOf(view, prototype);
+      console.log(address(view) - address(buffer), ptr(view) - ptr(buffer), size(view));
+    }
+  }
+}

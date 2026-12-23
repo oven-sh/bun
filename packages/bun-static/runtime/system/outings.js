@@ -27,6 +27,7 @@ function expectPosts(difference) {
     if (fd < 0) return false;
     (bell = new Watch(fd, hearPosts).inBackground()).context = undefined;
     bell.want(READABLE);
+    $prelude.hooks.takePosts = hearPosts;
   }
   if (!senders !== !(senders += difference)) $prelude.expectEvents(difference);
   return true;

@@ -30,6 +30,12 @@ struct Entry {
   UTF8CString returned_text;
 };
 
+struct Signal {
+  // Null unless the call is waiting.
+  std::atomic<Entry*> entry;
+  siginfo_t info;
+};
+
 struct World {
   WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(World);
   V serve;
@@ -43,6 +49,7 @@ struct World {
   WTF::Vector<V> recent_views, earlier_views;
   u64 recent_size;
   u32 recent_positions[64];
+  Signal signals[NSIG - 1];
 };
 
 RARE B start(V serve) {
@@ -68,6 +75,14 @@ INLINE V view_in(V v, B takes_buffer) {
   return takes_buffer && contents_of(v) ? P_V(contents_of(v)) : v;
 }
 
+// Of a view or a buffer of the engine's.
+INLINE std::optional<std::span<const u8>> bytes_in_engine(V v, B takes_buffer) {
+  if (!is_tagged(v, HOST_TAG, HOST_TAG)) return {};
+  if (auto* view = view_at(id_of_handle(v))) return std::span((const u8*)view->vector(), view->byteLength());
+  if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(BRIDGE.hosts[id_of_handle(v)].get()); buffer && takes_buffer) return buffer->impl()->span();
+  return {};
+}
+
 // The C strings of a call.
 struct Texts {
   u32 used = 0;
@@ -76,7 +91,8 @@ struct Texts {
 
   const char* add(P s) {
     StringView text = view_of(s);
-    if (!text.is8Bit() || text.length() >= sizeof short_ones - used || !is_ascii(DATA(s), LEN(s))) return long_ones.append(makeUTF8CString(text)), (const char*)long_ones.last().data();
+    if (B is_plain = text.is8Bit() && is_ascii(DATA(s), LEN(s)); !is_plain || text.length() >= sizeof short_ones - used)
+      return long_ones.append(is_plain ? UTF8CString(byteCast<char8_t>(text.span8())) : makeUTF8CString(text)), (const char*)long_ones.last().data();
     char* at = short_ones + std::exchange(used, used + text.length() + 1);
     return copy_bytes(at, DATA(s), LEN(s)), at[text.length()] = 0, at;
   }
@@ -111,8 +127,7 @@ OUTLINE u64 word_of_other(u8 type, V v, Texts* texts) {
   auto word_of_view = [&](V view) { return type == BUFFER_LENGTH ? byte_length(view) : (u64)DATA(view); };
   // An empty one may be detached.
   if (V view = is_address || type >= BUFFER ? view_in(v, is_address) : 0; is_view(view) && LEN(view)) return word_of_view(view);
-  if (auto* view = (is_address || type >= BUFFER) && is_tagged(v, HOST_TAG, HOST_TAG) ? view_at(id_of_handle(v)) : nullptr)
-    return type == BUFFER_LENGTH ? view->byteLength() : (u64)view->vector();
+  if (auto bytes = is_address || type >= BUFFER ? bytes_in_engine(v, is_address) : std::nullopt) return type == BUFFER_LENGTH ? bytes->size() : (u64)bytes->data();
   if (type == CSTRING && is_text(v)) return (u64)texts->add(V_P(v));
   if (type < BUFFER) {
     if (V_is_number(v)) return word_of_number(type, v);
@@ -121,7 +136,7 @@ OUTLINE u64 word_of_other(u8 type, V v, Texts* texts) {
     if (is_tagged(v, BIGINT_TAG, ZERO_TAG) && !is_float) return narrowed(type, big_word(R_P(UNTYPED(R, v + 4)), 0));
   }
   v = ask_of(world->serve, CONVERT, v, i64_V(type));
-  return *throwing ? 0 : is_view(v) ? word_of_view(v) : word_of_other(type >= BUFFER ? +U64 : type, v, texts);
+  return *throwing ? 0 : is_view(v) ? word_of_view(v) : word_of_other(type >= BUFFER && !is_tagged(v, HOST_TAG, HOST_TAG) ? +U64 : type, v, texts);
 }
 
 INLINE u64 word_of(u8 type, V v, Texts* texts) {
@@ -158,19 +173,6 @@ INLINE V value_of(u8 type, u64 word) {
 
 // Calls
 
-// As a variadic function, in case it is one.
-template<typename Result, size_t... integer, size_t... real, size_t... other>
-[[clang::no_sanitize("function")]] INLINE Result call_with(u64 address, const u64* words, std::index_sequence<integer...>, std::index_sequence<real...>, std::index_sequence<other...>) {
-  return ((Result (*)(...))address)(words[integer]..., std::bit_cast<f64>(words[Words::firstFloat + real])..., words[Words::firstOnStack + other]...);
-}
-
-template<size_t on_stack> INLINE u64 call_address(u64 address, const u64* words, u8 result) {
-  std::make_index_sequence<Words::integers> integers;
-  std::make_index_sequence<Words::endOfFloats - Words::firstFloat> floats;
-  std::make_index_sequence<on_stack> others;
-  return result == F64 || result == F32 ? std::bit_cast<u64>(call_with<f64>(address, words, integers, floats, others)) : call_with<u64>(address, words, integers, floats, others);
-}
-
 // The other captures are the address, and bytes with the type of the result and then those of the parameters.
 INLINE V call_function(SIX) {
   u32 count = state.call;
@@ -190,10 +192,8 @@ INLINE V call_function(SIX) {
   for (u32 n = 0; n < wanted; n++) if (words[placer.next(types[n])] = word_of(types[n], given[n], &texts); UNLIKELY(*throwing)) return 0;
   u64 address = V_i64(CAPTURE(f, 1));
   u8 result = types[-1];
-  go_outside([=, &words, uses_stack = placer.others > Words::firstOnStack] {
-    words[0] = UNLIKELY(uses_stack) ? call_address<MAX_PARAMETERS - Words::integers>(address, words, result) : call_address<0>(address, words, result);
-  });
-  V value = *throwing ? 0 : value_of(result, words[0]);
+  go_outside([address, &words, on_stack = placer.others - Words::firstOnStack] { Natives::Foreign::call(words, address, on_stack, &returnAddressOfLibraries); });
+  V value = *throwing ? 0 : value_of(result, words[result == F64 || result == F32 ? Words::firstFloat : 0]);
   for (u32 n = 0; n < wanted; n++) given[n] = 0;
   return value;
 }
@@ -221,6 +221,28 @@ static void post_call(Entry& entry, const u64* words) {
   });
 }
 
+static void post_signal(u32 index) {
+  post([index] {
+    // The program has long left the context of the signal.
+    ucontext_t context {};
+    siginfo_t info = world->signals[index].info;
+    Entry& entry = *world->signals[index].entry.exchange(nullptr);
+    u64 words[MAX_PARAMETERS] = { index + 1, (u64)&info, (u64)&context };
+    call_entry(entry, words, nullptr);
+    entry.waiting_calls--;
+  });
+}
+
+// In the handler. As with a blocked signal, one call stands for all that arrive until it runs.
+RARE void defer_signal(Entry& entry, u32 number, const siginfo_t* info) {
+  if (number - 1 >= std::size(world->signals) || world->signals[number - 1].entry) return;
+  SetForScope keep_error(errno, errno);
+  Signal& signal = world->signals[number - 1];
+  if (struct sigaction action; info && !sigaction(number, nullptr, &action) && action.sa_flags & SA_SIGINFO && entry.count > 1) signal.info = *info;
+  entry.waiting_calls++, signal.entry = &entry;
+  posts->post_signal = post_signal, posts->signals |= 1ul << (number - 1), eventfd_write(posts->bell, 1);
+}
+
 static u64 enter_callback(u32 index, const u64* passed) {
   Entry& entry = *world->entries[index];
   u64 words[MAX_PARAMETERS], returned = 0;
@@ -232,6 +254,7 @@ static u64 enter_callback(u32 index, const u64* passed) {
   // In Bun, another thread waits for the engine's lock, which it never gets.
   while (UNLIKELY(!pthread_equal(pthread_self(), own_thread))) pause();
   RELEASE_ASSERT(entry.record);
+  if (UNLIKELY(interrupts_program())) return defer_signal(entry, passed[0], (siginfo_t*)passed[1]), 0;
   come_inside([&] {
     [[maybe_unused]] volatile V record = entry.record;
     V result = call_entry(entry, words, nullptr);
@@ -245,7 +268,8 @@ static u64 enter_callback(u32 index, const u64* passed) {
 // Returns its index, or -1 if all are taken.
 static i64 open_entry(V record, V signature, B is_threadsafe) {
   if (world->entry_count == std::size(world->entries) && world->free_entries.isEmpty() && world->recently_closed > std::size(world->entries) / 4)
-    if (world->recently_closed = 0, collect(0); world->free_entries.isEmpty()) collect(FULLY);
+    // A full collection is only worth it if it may spare the start of the engine.
+    if (world->recently_closed = 0, collect(0); world->free_entries.isEmpty() && !is_connected()) collect(FULLY);
   // The address of a closed one is given out again as late as possible.
   B is_new = world->entry_count < std::size(world->entries);
   if (!is_new && world->free_entries.isEmpty()) return -1;
@@ -291,8 +315,19 @@ INLINE u64 address_in(V pointer, V offset) {
 // The second capture of these three is their path in Bun.FFI.
 RARE V leave_to_engine(V f, V a, V b, V c = 0) { return ask_of(world->serve, LEAVE_TO_ENGINE, CAPTURE(f, 1), a, b, c); }
 
+// Undefined if that takes a request.
+INLINE V pointer_in_engine(V handle, V offset) {
+  auto [bytes, distance] = std::pair(bytes_in_engine(handle, true), offset_in(offset));
+  auto* view = view_at(id_of_handle(handle));
+  // The bytes of a view without a buffer may yet move.
+  if (!bytes || bytes->empty() || !distance || (u64)*distance > bytes->size() || (view && !view->hasArrayBuffer())) return 0;
+  keep_addressed(JSC::asObject(BRIDGE.hosts[id_of_handle(handle)].get()), __builtin_frame_address(0));
+  return f64_V((i64)bytes->data() + *distance);
+}
+
 INLINE V pointer_to(V f, V bytes, V offset) {
   if (!is_ready(f)) return 0;
+  if (V address = UNLIKELY(is_tagged(bytes, HOST_TAG, HOST_TAG)) ? pointer_in_engine(bytes, offset) : 0) return address;
   V view = view_in(bytes, true);
   if (UNLIKELY(!is_view(view)) && (view = ask_of(world->serve, BYTES_OF, bytes), *throwing)) return 0;
   auto distance = offset_in(offset);

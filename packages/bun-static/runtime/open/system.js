@@ -15,6 +15,7 @@
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
+ * - takePosts() comes before the loop ends, for the calls that other threads have asked for.
  * - mail has the queues of mail.js.
  * - handOver() and shareChannels() come when the engine takes the lead.
  */
@@ -818,6 +819,7 @@ function drainJobs() {
   do {
     while (isBusy() && !engineLeads) if (runTimers()) (rest(), finishTurn());
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
+    SYSTEM_HOOKS.takePosts?.();
     if (engineLeads || isBusy() || endAsFailed) continue;
     // These are not referenced, and have missed their turn.
     while (immediates.length) $shift(immediates).$$stop(true);

@@ -50,13 +50,42 @@ describe.concurrent.skipIf(!hasTier || isMusl)("bun:ffi", () => {
         let sum = 0;
         for (let n = 0; n < 10; n++) sum += hypot(3 * n, 4 * n);
         for (let n = 0; n < 10; n++) sum += hypot(0, n);
-        while (sum % 7) sum++;
         console.log(sum);`,
     });
     copyFileSync(/\/.*\/libm[.-].*/.exec(readFileSync("/proc/self/maps", "utf8"))![0], `${directory}/math.so`);
     await build(`${directory}/main.js`, `${directory}/main`);
     const result = await run([`${directory}/main`], { ...STATS, BUN_TMPDIR: `${directory}` });
-    expect(result).toEqual({ stdout: "273\n", startsEngine: false });
+    expect(result).toEqual({ stdout: "270\n", startsEngine: false });
+  });
+
+  test("does not make a program that computes dynamic", async () => {
+    using directory = tempDir("bun-static-ffi", {
+      "main.js": `
+        import { dlopen } from "bun:ffi";
+        const { puts } = dlopen("libc.so.6", { puts: { args: ["cstring"] } }).symbols;
+        const fib = n => (n < 2 ? n : fib(n - 1) + fib(n - 2));
+        for (let n = 0; n < 20; n++) puts("" + fib(n));`,
+    });
+    expect((await build(`${directory}/main.js`, `${directory}/main`)).stdout).not.toContain("in parts");
+  });
+
+  test("follows what a library does to the process", async () => {
+    using directory = tempDir("bun-static-ffi", {});
+    const [entry, exe, variables] = [local("ffi/process.mjs"), `${directory}/main`, { OF_PARENT: "0" }];
+    await build(entry, exe, "--without", "inference");
+    for (const name of ["setenv", "clearenv", "chdir", "signal", "lastCall", "lastCallInTimer"]) {
+      const wanted = await run([bunExe(), entry, name], variables);
+      for (const args of [[name], [name, "engine"]])
+        expect(await run([exe, ...args], variables), `${args}`).toEqual(wanted);
+    }
+  });
+
+  // A sanitizer defines sigaction() itself.
+  test.skipIf(isASAN)("keeps the faults of the engine from a library's handler", async () => {
+    using directory = tempDir("bun-static-ffi", {});
+    await build(local("ffi/faults.mjs"), `${directory}/main`, "--without", "inference");
+    for (const steps of ["start take trap restore trap", "take start restore trapInEngine trapInEngine"])
+      expect((await run([`${directory}/main`, ...steps.split(" ")])).stdout).toBe("RuntimeError\n".repeat(2));
   });
 
   test("restores the modes that a library has given the terminal", async () => {

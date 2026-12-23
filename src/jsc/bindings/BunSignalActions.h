@@ -24,6 +24,9 @@ void resumeFirstFaultHandler();
 void expectCompiledCode();
 #endif
 
+// The place in the executable that a library's function returns to, and so does a tail call of that function.
+extern std::atomic<void*> returnAddressOfLibraries;
+
 void setDefaultSignalAction(int signalNumber);
 void reportOwnCrash(int signalNumber, siginfo_t*, void* context);
 bool mayReportOwnCrash(int signalNumber);

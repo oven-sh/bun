@@ -364,6 +364,7 @@ NO_ROOT struct Posts* posts;
 RARE UNSANITIZED void mark(Marker&, P frame);
 RARE void review(Marker&);
 RARE void interrupt_outing(void);
+RARE void exit_outside(int code);
 
 // A call of native code that has not returned.
 NO_ROOT struct Outing {
@@ -505,9 +506,9 @@ template<typename Buffer> INLINE Buffer* place_of_addressed(WTF::Vector<Addresse
   for (u64 n = all.size(); n-- && (is_module || all[n].frame == frame);) if (all[n].site == site) return &all[n].buffer;
   return all.append({ frame, return_address((u64*)frame), site, {} }), &all.last().buffer;
 }
-OUTLINE void keep_addressed(JSObject* buffer) {
+OUTLINE void keep_addressed(JSObject* buffer, void* frame = (u64*)programStack + SAVED_FRAME) {
   keep_recent_bytes(buffer);
-  if (auto* kept = place_of_addressed(BRIDGE.addressed, BRIDGE.addressed_by_modules, (u64*)programStack + SAVED_FRAME)) kept->set(buffer->vm(), buffer);
+  if (auto* kept = place_of_addressed(BRIDGE.addressed, BRIDGE.addressed_by_modules, frame)) kept->set(buffer->vm(), buffer);
 }
 INLINE B takes_address(JSValue x) {
   auto* f = x.isCell() && x.asCell()->type() == JSC::JSFunctionType ? uncheckedDowncast<JSC::JSFunction>(x) : nullptr;
@@ -961,7 +962,7 @@ BINDING(connect) {
   BRIDGE.hosts.grow(1), BRIDGE.members.grow(512);
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
-  Natives::Foreign::restoreSignalHandlers();
+  Natives::Foreign::afterEngineStarted();
   Natives::Loop::followEngine();
   BRIDGE.limit = ARGUMENT((int)Part::Count).asNumber();
   BRIDGE.is_tracing = ARGUMENT((int)Part::Count + 1).isTrue();

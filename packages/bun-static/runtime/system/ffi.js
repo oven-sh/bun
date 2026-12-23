@@ -42,21 +42,21 @@ const engineMember = path =>
 
 // Values
 
-/** A typed array with the bytes of any other view or of a buffer, unless the engine has them. */
+/** A typed array with the bytes of any other view or of a buffer, unless the object is the engine's. */
 function bytesOf(x, takesBuffer) {
   if (typeof x !== "object" || x === null || isHost(x)) return;
-  const elements = $prelude.wordsOf(x) ?? x;
-  if ($prelude.isTypedArray(elements)) return elements;
-  if (isView(x)) return x.buffer.byteLength ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(0);
-  if (takesBuffer && require("node:util/types").isAnyArrayBuffer(x)) return new Uint8Array(x.byteLength && x);
+  const elements = $prelude.wordsOf(x) ?? $prelude.viewedBy(x) ?? x;
+  if (isView(elements)) return elements;
+  if (takesBuffer && require("node:util/types").isAnyArrayBuffer(x))
+    return new Uint8Array($prelude.isDetached(x) ? 0 : x);
 }
 
 const passersOn = [];
 
 /** Lets the engine convert one of its objects, for a function that returns its first argument. */
 function wordInEngine(x, type) {
-  const options = { args: [nameOf(type), POINTER, U64], returns: U64, ptr: $sys.addressOfSymbol(0, "memmove") };
-  return (passersOn[type] ??= functionInEngine(options, "memmove"))(x, 0, 0);
+  const options = () => ({ args: [nameOf(type), POINTER, U64], returns: U64, ptr: $sys.addressOfSymbol(0, "memmove") });
+  return (passersOn[type] ??= functionInEngine(options(), "memmove"))(x, 0, 0);
 }
 
 /** Gives a number, a BigInt or a typed array for a value that foreign.h cannot pass as it is. */
@@ -67,9 +67,9 @@ function convert(x, type) {
     if ($isObject(x)) return +x;
   } else if (isAddress || type >= BUFFER) {
     if (isAddress && Callback.is(x)) return Callback.addressOf(x);
+    if (isHost(x)) return wordInEngine(x, type);
     const bytes = bytesOf(x, isAddress);
-    if (isHost(bytes ?? x)) return wordInEngine(x, type);
-    if (bytes) return (isView(x) ? x.buffer : x).detached ? 0 : bytes;
+    if (bytes) return !isHost(bytes) && ($prelude.isDetached(x) || $prelude.isDetached(bytes)) ? 0 : bytes;
     if (!isAddress) throw new TypeError(`bun:ffi '${nameOf(type)}' argument must be a TypedArray or DataView`);
     if (x == null)
       throw new TypeError("bun:ffi: expected a callback (a JSCallback or an FFI function) but got undefined/null");
@@ -233,7 +233,8 @@ class Callback {
     const record = (callback.#record = [f, callback]);
     const index = (callback.#index = $sys.foreign(OPEN_ENTRY, serve, record, signature, isThreadsafe));
     if (index < 0) return;
-    if (isThreadsafe && !expectPosts(1)) return $sys.foreign(CLOSE_ENTRY, serve, index, 0, 0);
+    // Any callback may become the handler of a signal.
+    if (!expectPosts(+isThreadsafe) && isThreadsafe) return $sys.foreign(CLOSE_ENTRY, serve, index, 0, 0);
     callback.#isThreadsafe = isThreadsafe;
     return fix(fix(callback, "ptr", $sys.addressOfEntry(index)), "threadsafe", isThreadsafe);
   }

@@ -16,11 +16,20 @@ struct Words {
 constexpr uint32_t entryCount = 1024;
 extern uint64_t (*enter)(uint32_t index, const uint64_t* words);
 
+// The result replaces the first integer and the first float. The last parameter gets the address that the function returns to.
+void call(uint64_t* words, uint64_t address, uint64_t countOnStack, std::atomic<void*>*);
+
 // Does what a library could tell of Bun's own start.
 void prepareProcess();
-// Around the start of the engine, which would replace the handlers that a library has set.
-void saveSignalHandlers();
-void restoreSignalHandlers();
+// "environ" without the changes of libraries.
+char** firstEnvironment();
+
+// Around the start of the engine, which would replace the handlers that a library has set, and read its variables.
+void beforeEngine();
+void afterEngineStarted();
+
+// A library may call or restore a handler that it has found before the engine started. This makes those lead to the engine's.
+void relayFaults();
 
 }
 

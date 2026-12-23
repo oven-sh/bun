@@ -37,6 +37,8 @@ namespace Bun {
 
 using SignalHandler = void (*)(int);
 
+constinit std::atomic<void*> returnAddressOfLibraries;
+
 #if DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
 
 enum class LibcFunction : uint8_t {
@@ -94,6 +96,11 @@ extern "C" char _end[];
 static ALWAYS_INLINE bool isInExecutable(void* address)
 {
     return reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(__executable_start) < static_cast<uintptr_t>(_end - __executable_start);
+}
+
+static ALWAYS_INLINE bool isOwnCall(void* returnAddress)
+{
+    return isInExecutable(returnAddress) && returnAddress != returnAddressOfLibraries.load(std::memory_order_relaxed);
 }
 
 #else // !DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
@@ -587,14 +594,14 @@ extern "C" void __wrap_abort()
 
 CALLER_CHECKING_LIBC_FUNCTION int sigaction(int signalNumber, const struct sigaction* __restrict action, struct sigaction* __restrict previousAction) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::callLibcSigaction(signalNumber, action, previousAction);
     return Bun::setSignalAction(signalNumber, action, previousAction);
 }
 
 CALLER_CHECKING_LIBC_FUNCTION Bun::SignalHandler signal(int signalNumber, Bun::SignalHandler handler) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::callLibcSignal(signalNumber, handler);
     return Bun::setSignalHandler(signalNumber, handler);
 }
@@ -626,14 +633,14 @@ LIBC_FUNCTION int sigignore(int signalNumber) LIBC_THROW
 
 CALLER_CHECKING_LIBC_FUNCTION int pthread_sigmask(int how, const sigset_t* __restrict set, sigset_t* __restrict previousSet) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::findNextDefinition<int(int, const sigset_t*, sigset_t*)>(Bun::LibcFunction::PthreadSigmask)(how, set, previousSet);
     return Bun::setSignalMask<Bun::LibcFunction::PthreadSigmask>(how, set, previousSet);
 }
 
 CALLER_CHECKING_LIBC_FUNCTION int sigprocmask(int how, const sigset_t* __restrict set, sigset_t* __restrict previousSet) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::findNextDefinition<int(int, const sigset_t*, sigset_t*)>(Bun::LibcFunction::Sigprocmask)(how, set, previousSet);
     return Bun::setSignalMask<Bun::LibcFunction::Sigprocmask>(how, set, previousSet);
 }

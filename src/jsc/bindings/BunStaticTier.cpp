@@ -420,7 +420,7 @@ static void enterImage(decltype(&Fast::start) start)
     forgetAssertNoGC();
 #endif
     if (program.has_system)
-        Natives::Foreign::saveSignalHandlers(), Natives::Processes::beforeEngine();
+        Natives::Foreign::beforeEngine(), Natives::Processes::beforeEngine();
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
 }

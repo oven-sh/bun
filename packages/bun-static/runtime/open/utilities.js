@@ -247,6 +247,9 @@ Object.assign(SYSTEM, {
   },
   /** The Int32Array behind an array of BigInts. */
   wordsOf: o => ($is(o, "object") && $hasOwn(o, "$$words") ? o.$$words : undefined),
+  /** The typed array behind a DataView. */
+  viewedBy: o => ($is(o, "object") && $hasOwn(o, "$$view") ? o.$$view : undefined),
+  isDetached: o => !!($is(o, "typed") ? o.$$buffer : o)?.$$detached,
   setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */

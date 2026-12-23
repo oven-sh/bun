@@ -896,10 +896,13 @@ static void onReadable()
     give(Turn::Events);
 }
 
+static std::atomic<WebCore::ScriptExecutionContextIdentifier> joinedContext;
+
 void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls)
 {
     JSC::gcProtect(takeTurn), JSC::gcProtect(runTimer);
     realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), timerCallback = JSC::JSValue::encode(runTimer), isHere = true;
+    joinedContext = realm->scriptExecutionContext()->identifier();
     us_loop_set_guest(uws_get_loop(), onReadable, beforeWait);
     if (polls && !std::exchange(isWatched, true))
         RELEASE_ASSERT(!us_loop_watch_guest(Loop::poller()));
@@ -953,6 +956,12 @@ extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
 }
 
 } // namespace Guest
+
+void Loop::postPollToEngine()
+{
+    if (auto context = Guest::joinedContext.load())
+        WebCore::ScriptExecutionContext::postTaskTo(context, [](auto&) { Guest::give(Guest::Turn::Events, 0); });
+}
 
 // For mail.js. Returns whether the program will get a turn for it.
 bool Loop::postToEngine(int queue)

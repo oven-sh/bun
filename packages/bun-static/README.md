@@ -198,7 +198,8 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 ### Native libraries
 
 In parts, `bun:ffi` needs no engine: `dlopen`, `linkSymbols`, `CFunction`, `JSCallback`, `ptr`, `read` and `CString`. Calls and callbacks go straight to and from the library, and no code is made for them.
-`toArrayBuffer` and `toBuffer` start the engine, since a buffer of the static heap cannot have its bytes elsewhere. So do invalid options, the types of Node-API, and more than 1024 open callbacks. The other calls stay direct even then.
+`toArrayBuffer` and `toBuffer` start the engine, since a buffer of the static heap cannot have its bytes elsewhere. So do invalid options, the types of Node-API, more than 1024 open callbacks, and `new BigUint64Array(1)`, unlike `new BigUint64Array(new ArrayBuffer(8))`. The other calls stay direct even then.
+If a callback handles a signal that arrives outside of a library's call, it runs as a task, and gets an empty `ucontext_t`.
 A program that spells `Bun.FFI` gets the engine's module, and so does any with `--without ffi`.
 
 ### Static workers

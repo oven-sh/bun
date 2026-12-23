@@ -213,6 +213,8 @@ bool hasServer();
 void noteClient(int fd);
 // Before the engine's loop first runs.
 void followEngine();
+// From any thread. The engine's loop runs its tasks before it ends, but does not poll.
+void postPollToEngine();
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.

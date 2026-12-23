@@ -421,7 +421,10 @@ static f64 sys_zone_offset(f64 time) {
 }
 static i64 sys_argc(void) { return argumentCount; }
 static P sys_arg(i64 n) { return str_decode((u8*)arguments[n], strlen(arguments[n])); }
-static P sys_environment(i64 n) { return environ[n] ? str_decode((u8*)environ[n], strlen(environ[n])) : 0; }
+static P sys_environment(i64 n) {
+  char* entry = (UNLIKELY(Foreign::posts) ? Natives::Foreign::firstEnvironment() : environ)[n];
+  return entry ? str_decode((u8*)entry, strlen(entry)) : 0;
+}
 static void assume_unset(P name) {
   char* bytes = str_encode(name);
   if (getenv(bytes)) die(str_encode(str_add(str_ascii("this program was built for an environment without "), name)));
@@ -517,7 +520,7 @@ static void verify_exit(void);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (program.has_system) Natives::Processes::finish(), Natives::Threads::finish();
   // A library may have used at_quick_exit.
-  if (Foreign::posts) quick_exit(code);
+  if (Foreign::posts) Foreign::exit_outside(code);
   verify_exit();
   _exit(code);
 }

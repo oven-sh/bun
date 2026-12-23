@@ -16,6 +16,9 @@ struct Posts {
   // How many of them the library has yet to hear of.
   std::atomic<u32> unheard;
   int bell = -1;
+  // A bit for each signal that has interrupted the program. Its handler could not take the lock, so this posts it later.
+  std::atomic<u64> signals;
+  void (*post_signal)(u32 index);
 };
 
 NO_ROOT u64 stack_limit;
@@ -35,6 +38,7 @@ RARE void prepare_outings(V serve) {
   if (posts) return;
   server = serve, posts = new Posts(), own_thread = pthread_self();
   Natives::Foreign::prepareProcess();
+  if (!is_connected()) Natives::Foreign::relayFaults();
   rlimit limit {};
   getrlimit(RLIMIT_STACK, &limit);
   u64 size = std::min<u64>(limit.rlim_cur, 8 * MB), top = getauxval(AT_EXECFN);
@@ -47,13 +51,15 @@ RARE void prepare_outings(V serve) {
 static void post(Function<void()>&& task) {
   std::lock_guard locker(posts->lock);
   posts->tasks.append(WTF::move(task));
-  if (!posts->unheard++) eventfd_write(posts->bell, 1);
+  if (!posts->unheard++) eventfd_write(posts->bell, 1), Natives::Loop::postPollToEngine();
 }
 
 static u32 hear_posts(void) {
+  for (u64 left = posts->signals.exchange(0); left; left &= left - 1) posts->post_signal(std::countr_zero(left));
   std::lock_guard locker(posts->lock);
   u32 count = std::min(posts->unheard.load(), 1024u);
   if (eventfd_t rings; !(posts->unheard -= count)) eventfd_read(posts->bell, &rings);
+  if (posts->signals) eventfd_write(posts->bell, 1);
   return count;
 }
 
@@ -119,6 +125,17 @@ template<typename Action> INLINE void go_outside(const Action& action) {
   if (UNLIKELY(o.offer | o.has_failed | posts->unheard.load(std::memory_order_relaxed))) finish_outing(o);
 }
 
+RARE void exit_outside(int code) { go_outside([=] { quick_exit(code); }), quick_exit(code); }
+
+// Whether this is the handler of a signal, at a point where no other code of the program can run.
+INLINE B interrupts_program(void) {
+  u64 here = (u64)currentStackPointer();
+  if (UNLIKELY(here < HEAP)) return true;
+  if (LIKELY(outing && outing->waits_alone)) return false;
+  stack_t alternate;
+  return !is_connected() || (here - stack_limit > 8 * MB && !sigaltstack(nullptr, &alternate) && alternate.ss_flags & SS_ONSTACK);
+}
+
 struct Visit {
   void (*run)(const void*);
   const void* action;
@@ -135,8 +152,6 @@ RARE void visit_through_engine(const Visit& wanted) {
 
 // Runs the action on the program's stack. If that throws, so does the outing when it ends, and no other action runs until then.
 template<typename Action> INLINE void come_inside(const Action& action) {
-  // The handler of a signal.
-  if (UNLIKELY((u64)currentStackPointer() < HEAP)) return;
   Outing* o = outing;
   if (UNLIKELY(!o || !o->waits_alone || (is_connected() && (o->entry != BRIDGE.realm->vm().topEntryFrame || has_engine_news(*o)))))
     return visit_through_engine({ [](const void* action) { (*(const Action*)action)(); }, &action });

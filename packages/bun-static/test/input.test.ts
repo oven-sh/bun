@@ -113,7 +113,14 @@ describe.skipIf(!hasTier)("stdin", () => {
     ),
   );
   test.concurrent("the loop does not wait for it twice", () =>
-    compare(["pipe", "socket"], "listen other wait feed wait end", "other errors listen wait feed wait end"),
+    compare(
+      ["pipe", "socket"],
+      "listen other wait feed wait end",
+      "other errors listen wait feed wait end",
+      "listen cross other wait feed wait end",
+      "other engineRead wait feed wait end",
+      "cross other errors listen wait feed wait end",
+    ),
   );
   test.concurrent("the next reader gets what has been read ahead", () =>
     compare(
@@ -137,6 +144,8 @@ describe.skipIf(!hasTier)("stdin", () => {
       "feed ask wait feed wait",
       "feed first pause wait feed wait readSync",
       "lines pause wait feed wait",
+      "feed read pause wait",
+      "feed read turn pause wait",
       "chunks destroy wait feed wait",
       "read wait cancel feed wait",
       "write pause wait feed wait",

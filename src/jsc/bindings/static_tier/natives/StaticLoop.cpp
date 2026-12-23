@@ -926,6 +926,7 @@ void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTi
     JSC::gcProtect(takeTurn), JSC::gcProtect(runTimer);
     realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), timerCallback = JSC::JSValue::encode(runTimer), isHere = true;
     us_loop_set_guest(uws_get_loop(), onReadable, beforeWait);
+    Input::shareReservations(uws_get_loop()->fd);
     if (polls && !std::exchange(isWatched, true))
         RELEASE_ASSERT(!us_loop_watch_guest(Loop::poller()));
 }

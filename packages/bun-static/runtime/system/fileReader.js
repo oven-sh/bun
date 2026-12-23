@@ -38,15 +38,13 @@ class TurnBudget {
   }
 }
 
-/** For each standard descriptor, the reader that waits for it. Bun's loop takes no second one. */
-const waiting = [undefined, undefined, undefined];
-
 /** This is also the "$bunNativePtr" of its stream, for process.stdin and internal/streams/native-readable. */
 class FileReader {
   #feed;
   #fd = -1;
   /** The standard descriptor that Bun would read in place of that copy, or -1. */
   #standard = -1;
+  #hasReserved = false;
   #type = FILE;
   #isTerminal = false;
   #guard;
@@ -151,8 +149,9 @@ class FileReader {
     this.#end();
   }
 
-  /** A file of the engine's, with what has yet to be read. */
+  /** A file of the engine's, with what has yet to be read. Its reader may wait from now on. */
   realRest() {
+    this.#release();
     const { target } = this.#feed;
     const file = $inEngine("Bun.file")(this.#isTerminal || target === 0 ? target : this.#fd);
     return this.#limit < Infinity ? file.slice(this.#at, this.#at + this.#limit) : file.slice(this.#at);
@@ -172,14 +171,18 @@ class FileReader {
   }
   #arm() {
     if (this.#isPaused || this.#type === FILE) return;
-    const standard = this.#standard;
-    const errno = standard >= 0 && (waiting[standard] ??= this) !== this ? EEXIST : this.#watch.want(READABLE);
+    const isFree = this.#standard < 0 || (this.#hasReserved ||= $sys.reserveInput(this.#standard));
+    const errno = isFree ? this.#watch.want(READABLE) : EEXIST;
     if (errno) return this.#fail(errno, "epoll_ctl");
     this.#isArmed = true;
     $prelude.awaitNextPoll();
   }
+  #release() {
+    if (this.#hasReserved) $sys.releaseInput(this.#standard);
+    this.#hasReserved = false;
+  }
   #disarm() {
-    if (this.#standard >= 0 && waiting[this.#standard] === this) waiting[this.#standard] = undefined;
+    this.#release();
     this.#isArmed = false;
     this.#watch?.want(0);
   }

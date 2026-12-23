@@ -11,6 +11,7 @@
 #include "ZigGlobalObject.h"
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -27,6 +28,35 @@ static int openInput(int standard)
     int fd = isatty(standard) ? open_as_nonblocking_tty(standard, O_RDONLY) : -1;
     return fd >= 0 ? fd : std::max(fcntl(standard, F_DUPFD_CLOEXEC, 3), standard);
 }
+// Bun's loop takes one reader of a standard descriptor, and fails the next. Here the readers have copies, and the engine has a loop of its own.
+static std::array<bool, 3> isReserved;
+static int pollerOfEngine = -1;
+static bool reserveInEngine(int standard)
+{
+    // That ignores an event with no data.
+    epoll_event event { EPOLLONESHOT, {} };
+    return pollerOfEngine < 0 || !epoll_ctl(pollerOfEngine, EPOLL_CTL_ADD, standard, &event) || errno != EEXIST;
+}
+// False if a reader of either tier waits for it.
+static bool reserveInput(int standard)
+{
+    return !isReserved.at(standard) && (isReserved[standard] = reserveInEngine(standard));
+}
+static void releaseInput(int standard)
+{
+    isReserved.at(standard) = false;
+    if (pollerOfEngine >= 0)
+        epoll_ctl(pollerOfEngine, EPOLL_CTL_DEL, standard, nullptr);
+}
+void shareReservations(int poller)
+{
+    pollerOfEngine = poller;
+    for (int standard = 0; standard < 3; standard++) {
+        if (isReserved[standard])
+            reserveInEngine(standard);
+    }
+}
+
 // An errno, its mode and its size.
 static List statusOfInput(int fd)
 {
@@ -64,7 +94,7 @@ static int64_t readInput(int fd, Bytes room, size_t most, double position, bool 
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(openInput), STATIC_NATIVE(statusOfInput), STATIC_NATIVE(isNonblocking), STATIC_NATIVE(inputEvents), STATIC_NATIVE(queuedInput), STATIC_NATIVE(readInput) };
+    static constexpr Native natives[] = { STATIC_NATIVE(openInput), STATIC_NATIVE(reserveInput), STATIC_NATIVE(releaseInput), STATIC_NATIVE(statusOfInput), STATIC_NATIVE(isNonblocking), STATIC_NATIVE(inputEvents), STATIC_NATIVE(queuedInput), STATIC_NATIVE(readInput) };
     return natives;
 }
 

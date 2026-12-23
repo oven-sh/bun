@@ -914,6 +914,33 @@ const cases: Record<string, () => unknown> = {
     assert.deepEqual([...new Set(await Promise.all(imports))], [resolve]);
   },
 
+  async "import() in an afterEvaluate context handles a promise that another thread rejects"() {
+    for (const rejectsBeforeImport of [false, true]) {
+      const state = { step: 0, load: undefined as any };
+      const reach = (step: number) => (Atomics.store(state, "step", step), Atomics.notify(state, "step"));
+      const loader = new Thread(() => {
+        const { promise, reject } = Promise.withResolvers();
+        state.load = promise;
+        if (rejectsBeforeImport) reject("not found");
+        reach(1);
+        Atomics.wait(state, "step", 1);
+        reject("not found");
+        // By then it has reported its unhandled rejections.
+        setImmediate(() => setImmediate(reach, 3));
+      });
+      Atomics.wait(state, "step", 0);
+      const waitForLoader = () => (reach(2), Atomics.wait(state, "step", 2));
+      const context = vm.createContext({ waitForLoader }, { microtaskMode: "afterEvaluate" });
+      const text = `import("a").catch(error => (globalThis.caught = error)); waitForLoader();`;
+      const module = new vm.SourceTextModule(text, { context, importModuleDynamically: () => state.load });
+      await module.link(() => assert.fail());
+      await Promise.all([module.evaluate(), loader.asyncJoin()]);
+      for (let turn = 0; turn < 100 && !vm.runInContext("globalThis.caught", context); turn++)
+        await new Promise(setImmediate);
+      assert.equal(context.caught, "not found");
+    }
+  },
+
   "node:vm"() {
     const script = new vm.Script("Atomics.add(count, 'n', 1), thread");
     const count = { n: 0 };

@@ -574,6 +574,12 @@ static JSPromise* finishImportInAfterEvaluateContext(NodeVMGlobalObject* context
         return importPromise;
     }
 
+    // Another thread can reject `promise` and report it as unhandled before `subscribe` has run.
+    if (threadsEnabled()) [[unlikely]] {
+        JSObject* doNothing = mainRealm->functionPrototype();
+        promise->performPromiseThenExported(vm, mainRealm, doNothing, doNothing, jsUndefined());
+    }
+
     // The context's queue runs between the modules of a graph, before an importer has run. The main queue runs after them.
     auto subscribe = [promise, finish](JSGlobalObject* context, CallFrame*) -> JSC::EncodedJSValue {
         promise->performPromiseThenExported(context->vm(), defaultGlobalObject(context), finish, finish, jsUndefined());

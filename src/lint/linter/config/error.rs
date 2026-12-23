@@ -274,7 +274,8 @@ impl ConfigError {
             }
 
             Unparsable(why) => {
-                write_debug(&mut text, &why.message());
+                let why = bstr::BStr::new(&why.message()).to_string();
+                write_debug(&mut text, why.as_bytes());
                 &[
                     b"Failed to parse config with error Error(",
                     &text,

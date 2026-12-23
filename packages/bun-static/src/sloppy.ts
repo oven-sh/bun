@@ -112,8 +112,13 @@ function strictEvalInWith(call: Node, around: Node[], objects: string, inner: st
   const isMember = `__name => ${around.map(w => hasMember("__name", w)).join(" || ")}`;
   const needsThem = `typeof __text === "string" && ${NAMES_IN_TEXT}?.some(${isMember}) && !${OF_FUNCTION}.test(__text)`;
   const variables = JSON.stringify(`({ __proto__: null, ${inner.map(accessorsOf)} })`);
-  const whole = `${name}(eval(${variables}), __text).call(this)`;
-  return [[call.callee.start, call.callee.end, `(__text => ${needsThem} ? ${whole} : eval(__text))`]];
+  // There may be no `this` yet.
+  const whole = `${name}(eval(${variables}), __text).call(/\\b(this|eval)\\b/.test(__text) ? this : void 0)`;
+  const callee = around.reduce((rest, { start }) => {
+    const o = `__with${start}`;
+    return `"eval" in ${o} && ${o}.eval !== eval ? (...args) => ${o}.eval(...args) : ${rest}`;
+  }, `__text => ${needsThem} ? ${whole} : eval(__text)`);
+  return [[call.callee.start, call.callee.end, `(${callee})`]];
 }
 const isHiddenAt = (n: Node, name: string): boolean =>
   !!n && ((n.scope ?? n.fn?.scope)?.vars.has(name) || isHiddenAt(n.parent, name));

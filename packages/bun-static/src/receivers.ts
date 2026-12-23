@@ -13,18 +13,29 @@ function isInstanceTest(n: Node, fn: Fn) {
   return (named?.id ?? named?.left)?.v === v;
 }
 
+/** A minifier writes `!0` and `!1`. */
+const booleanOf = (n: Node) =>
+  n.operator === "!" && typeof n.argument.value === "number" ? !n.argument.value : n.value;
+
 /** Whether a condition only has this outcome for an instance. */
 function proves(n: Node, outcome: boolean, fn: Fn): boolean {
   if (n.type === "SequenceExpression") return proves(n.expressions.at(-1), outcome, fn);
   if (n.operator === "!") return proves(n.argument, !outcome, fn);
   if (n.operator === (outcome ? "&&" : "||")) return proves(n.left, outcome, fn) || proves(n.right, outcome, fn);
-  if (/^[!=]==?$/.test(n.operator) && isInstanceTest(n.left, fn) && typeof n.right.value === "boolean")
-    return n.right.value === (outcome === (n.operator[0] === "="));
+  if (/^[!=]==?$/.test(n.operator))
+    return [n.left, n.right].some(
+      (side, at, sides) =>
+        isInstanceTest(side, fn) && booleanOf(sides[1 - at]) === (outcome === (n.operator[0] === "=")),
+    );
   return outcome && isInstanceTest(n, fn);
 }
 
 const leaves = (s?: Node): boolean =>
-  s?.type === "BlockStatement" ? leaves(s.body.at(-1)) : /^(Return|Throw)Statement$/.test(s?.type);
+  s?.type === "BlockStatement"
+    ? leaves(s.body.at(-1))
+    : s?.type === "IfStatement"
+      ? leaves(s.consequent) && leaves(s.alternate)
+      : /^(Return|Throw)Statement$/.test(s?.type);
 
 function isGuarded(use: Node, fn: Fn) {
   for (let n = use, p; (p = n.parent) && n !== fn.node; n = p) {

@@ -99,10 +99,12 @@ static std::pair<int64_t, int64_t> otherBytes(int64_t own)
     if (!*limit.group)
         return {};
     Report use(limit.group, "/memory.stat");
-    // "anon" and "rss" would include what has been given up with MADV_FREE.
+    // Each has pages that the kernel takes back when it needs them: the first the unmapped rest of huge pages, the second what has been given up with MADV_FREE.
+    int64_t listed = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ");
+    // "anon" comes before the other names that end so.
+    int64_t mapped = limit.isUnified ? use.number("anon ", listed) + use.number("\nshmem ", listed) : use.number("\ntotal_rss ", listed) + use.number("\ntotal_shmem ", listed);
     int64_t queued = use.number("\nsock ");
-    int64_t all = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") + use.number("\nunevictable ") + use.number("\nslab_unreclaimable ") + queued
-                                  : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ") + use.number("\ntotal_unevictable ");
+    int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + use.number("\nslab_unreclaimable ") + queued : use.number("\ntotal_unevictable "));
     // The tables of pages are not listed everywhere.
     return { std::max<int64_t>(all - own, 0) + all / 400, queued };
 }

@@ -154,6 +154,8 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     test.each([
       ["uses", true, { anon: 580, active_anon: 580 }],
       ["has freed lazily", false, { anon: 580, inactive_file: 245 }],
+      ["has left of huge pages", false, { anon: 335, shmem: 0, inactive_anon: 580 }],
+      ["has written to files in memory", true, { anon: 335, shmem: 245, inactive_anon: 580 }],
     ])(
       "heavy clients wait for what another process %s: %p",
       async (_, expected, sizes) => {

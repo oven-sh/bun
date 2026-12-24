@@ -4,6 +4,7 @@
 #ifdef HAS_STATIC_TIER
 
 #include "BunProcess.h"
+#include "BunSignalActions.h"
 #include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"

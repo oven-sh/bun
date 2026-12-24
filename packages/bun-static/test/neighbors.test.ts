@@ -136,6 +136,15 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     300_000,
   );
 
+  test.each(["parts", "inference"])(
+    "a filter may forbid the way around that, --without %s",
+    async without => {
+      await Promise.all([build("opener", without), run(["cc", here("scarcity/trap.c"), "-o", "trap"])]);
+      expect(await run(["./trap", "./opener"])).toEqual(["100"]);
+    },
+    300_000,
+  );
+
   describe.each([
     ["nested", 330],
     ["chain", 260],

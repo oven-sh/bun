@@ -41,6 +41,9 @@ struct Report {
                 report.fill(open(report.text, O_RDONLY | O_CLOEXEC));
             return sem_post(&done), nullptr;
         };
+        // A filter may forbid that call. Bun's own start has made it, and has left a handler for this signal.
+        if (struct sigaction action; Bun::setSignalAction(SIGSYS, nullptr, &action) || !(action.sa_flags & SA_SIGINFO))
+            return false;
         if (isRefused || !Loop::startThread(run, this, 512 << 10))
             return false;
         while (sem_wait(&done)) {

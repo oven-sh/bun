@@ -465,10 +465,12 @@ const cases = {
       );
       assert.equal(vm.runInThisContext("view => view[6]")(view), view[6]);
     }
+    // Only the sum is exact.
+    const cpuTime = ({ user, system } = process.cpuUsage()) => user + system;
     const timeOf = action => {
-      const start = process.cpuUsage().user;
+      const start = cpuTime();
       for (let n = 0; n < 4e6; n++) action(n);
-      return process.cpuUsage().user - start;
+      return cpuTime() - start;
     };
     assert(timeOf(n => (huge[n] = n)) < 8 * timeOf(n => huge[n]));
   },

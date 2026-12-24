@@ -76,6 +76,25 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     expect(await build(cwd, flags)).toMatchObject({ ways: ["starts"], output: "aa 2\n" });
   });
 
+  test.each([[[]], [["--sealed"]]])("a build that records or has a profile links the prelude %j", async flags => {
+    using cwd = tempDir("bun-static-dist", {
+      "main.mjs": `
+        const list = new Int32Array(1);
+        for (let n = 0; n < 100 * process.argv.length; n++) Atomics.add(list, 0, JSON.stringify({ n }).split(":").length);
+        console.log(list[0], process.argv[2] ? [3, 1, 2].toSorted().join().padStart(6, "-") : "");`,
+    });
+    const cmd = [bunExe(), join(PACKAGE, "cli.ts"), "main.mjs", "-o", "main", ...flags];
+    for (const flag of ["--record=profile", "--profile=profile"]) {
+      const { stderr } = await run(cwd, [...cmd, flag], { BUN_STATIC_STATS: "1" });
+      expect(stderr).toContain("linked the prelude");
+      expect(await run(cwd, ["./main"])).toEqual({ stdout: "400 \n", stderr: "", exitCode: 0 });
+    }
+    expect(await run(cwd, ["./main", "other"])).toEqual({ stdout: "600 -1,2,3\n", stderr: "", exitCode: 0 });
+    const { image } = await build(cwd, [...flags, "--profile=profile"]);
+    const variables = { BUN_STATIC_DIST: "none", BUN_STATIC_VERIFY: "1", BUN_STATIC_AUDIT: "1" };
+    expect(await build(cwd, [...flags, "--profile=profile"], variables)).toMatchObject({ image });
+  });
+
   const WITH_LIBRARY = {
     "files, and the name of the program": `
     import { readFileSync, statSync, writeFileSync } from "node:fs";
@@ -89,6 +108,9 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     const server = createServer((request, response) => response.end(request.url)).listen(0, "127.0.0.1", () =>
       get({ host: "127.0.0.1", port: server.address().port, path: "/path", agent: false }, response =>
         response.on("data", data => (console.log(String(data)), server.close()))));`,
+    "atomics": `
+    const list = new Int32Array(process.argv.length);
+    console.log(Atomics.add(list, 1, 5), Atomics.compareExchange(list, 1, 5, 7), list, Reflect.ownKeys(Atomics));`,
     "hashes": `
     import { createHash } from "node:crypto";
     console.log(createHash("sha1").update("a").copy().digest("hex"));`,

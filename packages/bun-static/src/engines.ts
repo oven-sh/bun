@@ -88,12 +88,13 @@ const MODULES = [
   `assert assert/strict async_hooks buffer console constants crypto diagnostics_channel events fs fs/promises module os
   path path/posix path/win32 perf_hooks process querystring readline readline/promises stream stream/consumers
   stream/promises stream/web string_decoder timers timers/promises tty url util util/types`,
-  // The system library names most of these in any program.
-  `bun bun:jsc bun:sqlite child_process cluster dgram dns dns/promises net sqlite v8 vm worker_threads zlib`,
+  // The system library names most of these in any program, and a stock the last ones.
+  `bun bun:jsc bun:sqlite child_process cluster dgram dns dns/promises net sqlite v8 vm worker_threads zlib
+  _stream_duplex _stream_passthrough _stream_readable _stream_transform _stream_writable`,
   `http https inspector tls`,
   // And these in one that computes the name of a module or runs code from a string.
-  `_http_agent _http_client _http_incoming _http_outgoing _http_server _stream_duplex _stream_passthrough
-  _stream_readable _stream_transform _stream_writable domain http2 inspector/promises punycode sys undici ws`,
+  `_http_agent _http_client _http_incoming _http_outgoing _http_server domain http2 inspector/promises punycode sys
+  undici ws`,
 ].map(names => names.split(/\s+/));
 const withPrefix = (name: string) => (name !== "bun" && !name.includes(":") ? `node:${name}` : name);
 const CONSTRUCTORS = ["async () =>", "function* ()", "async function* ()"].map(head => `(${head} {}).constructor`);

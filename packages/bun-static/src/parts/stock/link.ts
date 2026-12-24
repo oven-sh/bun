@@ -1,7 +1,5 @@
 // Takes from a stock what one program reaches. See format.ts.
 
-import { deserialize } from "bun:jsc";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { caveats, engineProgram } from "../../engine";
 import { Address } from "../../image";
@@ -10,9 +8,18 @@ import { assemblerOf, mentionsOf, SMALL_SOURCE, type Snapshot } from "../../snap
 import { ProgramText } from "../../text";
 import { rangesOf, wordsOfBigInt } from "../matchers";
 import type { Needs, Order, Stages } from "../prelude";
+import { reserveLane } from "../profiling";
 import { entriesOfTables, PROTOTYPES } from "../tables";
 import { Words } from "../words";
-import { numberOfStock, type Choice, type Member, type Stock, type StockObject, type Value } from "./format";
+import {
+  numberOfStock,
+  readStockFile,
+  type Choice,
+  type Member,
+  type Stock,
+  type StockObject,
+  type Value,
+} from "./format";
 
 const BIGINT = /^-?\d+n$/;
 
@@ -37,6 +44,7 @@ class StockLinker {
   /** By node, the entries of the tables. */
   #tables = new Map<number, Map<string, Value | { list: Value[] }>>();
   #supplied: Set<string>;
+  #ownWords = new Map<string, boolean>();
   #mayAssemble: (name: string) => boolean;
   #image: ShapedImage;
 
@@ -61,9 +69,12 @@ class StockLinker {
   }
   #choose(choice?: Choice): Member | undefined {
     if (!choice || Array.isArray(choice)) return choice;
-    const { word, text, path, yes, no } = choice;
-    const holds = path ? this.#supplied.has(path) : text ? this.text.has(text) : this.words.has(word!);
-    return this.#choose(holds ? yes : no);
+    return this.#choose(this.#holds(choice) ? choice.yes : choice.no);
+  }
+  #holds({ word, ownWord, text, path }: Exclude<Choice, Member>) {
+    if (ownWord)
+      return this.#ownWords.getOrInsertComputed(ownWord, () => this.text.own.has(RegExp(`\\b${ownWord}\\b`)));
+    return path ? this.#supplied.has(path) : text ? this.text.has(text) : this.words.has(word!);
   }
   #follow() {
     const { starts, edges, objects } = this.stock;
@@ -177,6 +188,7 @@ class StockLinker {
     this.#fillTables(needs);
     this.#follow();
 
+    const lane = reserveLane(image, needs);
     const builtins = this.#writeObjects();
     const views = image.bytes(stock.views.bytes);
     for (const [at, offset] of stock.views.pointers) image.words(at, views + offset);
@@ -199,7 +211,7 @@ class StockLinker {
     const data: Stages["data"] = {
       ...stock.data,
       addresses,
-      lane: 0,
+      lane,
       shortcuts: new Map(
         stock.shortcuts.filter(([node]) => isReached[node]).map(([, at, name]) => [at, entryOf(name)]),
       ),
@@ -220,7 +232,7 @@ class StockLinker {
 export function linkStock(directory: string, source: string, order: Order, needs: Needs) {
   const text = new ProgramText(source, order.system!.end);
   const [number, mentions] = [numberOfStock(text), mentionsOf(text)];
-  const stock: Stock = deserialize(readFileSync(join(directory, `data${number}`)));
+  const stock: Stock = readStockFile(join(directory, `data${number}`));
   try {
     checkPremises(stock, text, mentions, order);
     const words = new Words(source, [...order.words, "__later"]);

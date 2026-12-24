@@ -23,36 +23,46 @@ export function leaningsOf(counts: Uint32Array) {
   return found;
 }
 
-/** Puts lines on the edges of each branch. */
-function onEdges(lines: Line[], hash: number, linesFor: (slot: number, side: number) => Line[] | undefined) {
+/** Operands are the numbers of lines, so a finished text only takes more at its end, and in place of these. */
+export const withRoom = (lines: Line[]) => [0, 1, 2].map((): Line => ["Const", "w", 1]).concat(lines);
+const roomIn = (lines: string[]) => lines.indexOf("Const w 1");
+
+/** Puts lines on the edges of each branch. "first" is the number that the first of them gets. */
+function onEdges(
+  lines: string[],
+  hash: number,
+  linesFor: (slot: number, side: number, first: number) => string[] | undefined,
+) {
   let label = 0;
-  for (const line of lines)
-    if (line[0] === "Block") label = Math.max(label, line[1] as number);
-    else if (line[0] === "Branch") hash += 4099;
-  const out: Line[] = [];
-  for (const line of lines) {
-    if ((out.push(line), line[0] !== "Branch")) continue;
-    const slot = Math.imul(hash++, 0x9e3779b1) >>> (32 - Math.log2(BRANCHES));
-    for (const side of [0, 1]) {
-      const [more, to] = [linesFor(slot, side), line[2 + side] as number];
-      if (!more) continue;
-      line[2 + side] = to < 0 ? -++label : ++label;
-      out.push(["Block", label], ...more, ["Jump", Math.abs(to)]);
-    }
-  }
-  return out;
-}
-/** The counters are at this address, and count in twos like the others. */
-export const counting = (lines: Line[], hash: number, address: number) =>
-  onEdges(lines, hash, (slot, side) => {
-    const [at, two]: Line[] = [
-      ["Const", "i", address + 8 * slot + 4 * side],
-      ["Const", "w", 2],
-    ];
-    const count: Line = ["Load", "w", at, 0, 0];
-    const sum: Line = ["Add", count, two];
-    return [at, two, count, sum, ["Store", sum, at, 0, 0]];
+  const branches: number[] = [];
+  lines.forEach((line, n) => {
+    if (line.startsWith("Block ")) label = Math.max(label, +line.slice("Block ".length));
+    else if (line.startsWith("Branch ")) branches.push(n);
   });
+  hash += 4099 * branches.length;
+  for (const n of branches) {
+    const [slot, words] = [Math.imul(hash++, 0x9e3779b1) >>> (32 - Math.log2(BRANCHES)), lines[n].split(" ")];
+    for (const side of [0, 1]) {
+      const [more, to] = [linesFor(slot, side, lines.length + 1), +words[2 + side]];
+      if (!more) continue;
+      words[2 + side] = `${to < 0 ? -++label : ++label}`;
+      lines.push(`Block ${label}`, ...more, `Jump ${Math.abs(to)}`);
+    }
+    lines[n] = words.join(" ");
+  }
+}
+/** Has a procedure set the byte at "mark". The counters are at the other address, and count in twos like the others. */
+export function addCounters(lines: string[], hash: number, mark: number, counters: number) {
+  const room = roomIn(lines);
+  lines.splice(room + 1, 2, `Const i ${mark}`, `Store8 ${room} ${room + 1} 0 0`);
+  onEdges(lines, hash, (slot, side, at) => [
+    `Const i ${counters + 8 * slot + 4 * side}`,
+    "Const w 2",
+    `Load w ${at} 0 0`,
+    `Add ${at + 2} ${at + 1}`,
+    `Store ${at + 3} ${at} 0 0`,
+  ]);
+}
 
 export class Leanings {
   #bySlot = new Int16Array(BRANCHES).fill(-1);
@@ -60,11 +70,12 @@ export class Leanings {
   constructor(all: number[]) {
     for (const n of all) this.#bySlot[Math.floor(n / SLOT)] = n % SLOT;
   }
-  weigh(name: string, lines: Line[], hash: number): Line[] {
+  weigh(name: string, lines: string[], hash: number) {
     this.#weighed.add(name);
     const mark = (slot: number, side: number) =>
-      this.#bySlot[slot] >> 8 === side ? [["Mark", this.#bySlot[slot] % SIDE]] : undefined;
-    return [["Mark", MAX_WEIGHT], ...onEdges(lines, hash, mark)];
+      this.#bySlot[slot] >> 8 === side ? [`Mark ${this.#bySlot[slot] % SIDE}`] : undefined;
+    lines.splice(roomIn(lines), 1, `Mark ${MAX_WEIGHT}`);
+    onEdges(lines, hash, mark);
   }
   /** Takes and gives what "--assemble --unlinked" does. The ways that no run has taken follow as more procedures, and "spared" has whose they are. */
   reorder(unlinked: Uint8Array, names: string[], spares: boolean) {

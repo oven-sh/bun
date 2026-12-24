@@ -976,10 +976,7 @@ impl<'a> Serializer<'a> {
         let needs_fence = || {
             matches!(rest.first(), Some(b'`' | b'~'))
                 && (self.text_of == TextOf::Tag
-                    || matches!(
-                        before,
-                        None | Some(Kind::List | Kind::ThematicBreak | Kind::Code)
-                    ))
+                    || matches!(before, None | Some(Kind::List | Kind::ThematicBreak)))
                 || matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
                 || matches!(
                     normalize_legacy_ordered_list_markers(&formatted),

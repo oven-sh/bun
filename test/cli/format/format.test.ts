@@ -5091,6 +5091,8 @@ function f(a, b, c, d) {}
       "f.html": `<hr id="<%= a %>" width=${quote}1%${quote} />\n`,
       "g.html": `<a id="<%= a %>" width=${quote}1%${quote}>b</a>\n`,
       "h.html": `<a {{a}} id=${quote}b${quote} {% c %}class="d  e"{% f  g %} id=${quote}h${quote}>i</a>\n`,
+      "i.html": `<a {{#if a}} id=b{{else}} id=c{{/if}} id=${quote}d${quote}>e</a>\n`,
+      "j.html": `<a {{#a}} id=${quote}b${quote} {%if c%} id=d{%endif%} {{if e}} id=f{{end}}>g</a>\n`,
     });
     const files = { ...kept, ...quoted("") };
     const result = await format(files, [], { reads: Object.keys(files) });
@@ -8271,18 +8273,21 @@ try {
 
   test("keeps the only text of a JSX element if it's a space that JSX doesn't trim", async () => {
     const spaces = ["\u00a0", "\u2003", "\u3000", "\u200b", "\ufeff", "\u2028", "\u00a0 \u00a0"];
-    const code = (text: (space: string) => string) => spaces.map(it => `a = <b>${text(it)}</b>;\n`).join("");
+    const code = (text: (space: string) => string) => spaces.map(it => `<b>${text(it)}</b>;\n`).join("");
     const files = {
-      "both.jsx": code(it => `\n  ${it}\n`),
-      "before.tsx": code(it => `\n${it}`),
-      "after.jsx": code(it => `${it}\n`),
+      "both.jsx": code(it => `\n${it}\n  `),
+      "before.tsx": code(it => `\n${it} `),
+      "after.jsx": code(it => ` ${it} \n`),
+      "neither.jsx": code(it => it),
       "none.jsx": code(() => "\n \t\r\n"),
     };
     const result = await format(files, [], { reads: Object.keys(files) });
+    // Without its line break, TypeScript would keep the text too.
     expect(result.files).toEqual({
-      "both.jsx": code(it => it),
-      "before.tsx": code(it => it),
-      "after.jsx": code(it => it),
+      "both.jsx": code(it => `\n  ${it}\n`),
+      "before.tsx": code(it => `\n  ${it} `),
+      "after.jsx": code(it => ` ${it}\n`),
+      "neither.jsx": code(it => it),
       "none.jsx": code(() => ""),
     });
     expect(result.exitCode).toBe(0);

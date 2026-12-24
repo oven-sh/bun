@@ -6,7 +6,7 @@ use super::markdown::{TextOf, any_line_outside_fences, format_description, may_h
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
 use super::tag_formatters::parsed_keeping_code;
-use super::text::{lines, trim_end_matches, trim_start_matches};
+use super::text::{lines, trim_end_matches};
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
 use bun_core::strings;
@@ -632,8 +632,8 @@ pub(super) fn format_default_value(value: &[u8], quote_style: QuoteStyle) -> Cow
     Cow::Owned(result)
 }
 
-/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`. `None` if more
-/// text follows the value.
+/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`. `None` if there's
+/// more to that sentence than the value, or more text follows it.
 pub(super) fn strip_default_is_suffix(desc: &[u8]) -> Option<&[u8]> {
     let mut before = desc;
     while let Some(pos) = strings::last_index_of(before, b"Default") {
@@ -650,15 +650,13 @@ pub(super) fn strip_default_is_suffix(desc: &[u8]) -> Option<&[u8]> {
         };
         let value = value.trim_ascii();
         let is_last = match value.strip_suffix(b".").unwrap_or(value) {
-            code @ [b'`', .., b'`'] => {
-                let is_fence = |c| c == '`';
-                let code = trim_end_matches(trim_start_matches(code, is_fence), is_fence);
-                !strings::contains_char(code, b'`')
-            }
+            [b'`', code @ .., b'`'] => !strings::contains_char(code, b'`'),
             word => !(word.iter()).any(|it| it.is_ascii_whitespace() || *it == b'`'),
         };
         let before = strings::trim_unicode_whitespace_end(before);
-        return is_last.then(|| {
+        let starts_sentence = matches!(before, [] | b"-" | [.., b'.' | b'!' | b'?'])
+            || strings::contains_char(&desc[before.len()..pos], b'\n');
+        return (is_last && starts_sentence).then(|| {
             strings::trim_unicode_whitespace_end(before.strip_suffix(b".").unwrap_or(before))
         });
     }

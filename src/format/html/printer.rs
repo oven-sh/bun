@@ -720,7 +720,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         } else {
             self.out.line();
         }
-        let end_of_attributes = attributes.last().map_or(0, |it| it.span.end);
+        let text = &options.original_text[..attributes.last().map_or(0, |it| it.span.end as usize)];
         let can_have_tags = options.parser.has_template_tags() && comments.is_empty();
         // In source order.
         let (mut attributes, mut comments) =
@@ -745,17 +745,18 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             }
             match next {
                 // The words of `{% if a == b %}c{% endif %}` aren't attributes.
-                InStartTag::Attribute(attr) if can_have_tags && Words::is_tag_in(attr) => {
-                    let text = &options.original_text[..end_of_attributes as usize];
+                InStartTag::Attribute(attr)
+                    if can_have_tags
+                        && let Some(mut end_of_tags) =
+                            Words::end_of_tags(text, attr, attr.span.start) =>
+                {
                     let mut end = attr.span.end;
-                    let mut end_of_tag = Words::end_of_last_tag(text, attr);
                     while let Some(it) =
-                        attributes.next_if(|it| it.span.start < end_of_tag || it.span.start == end)
+                        attributes.next_if(|it| it.span.start < end_of_tags || it.span.start == end)
                     {
                         end = it.span.end;
-                        if end > end_of_tag {
-                            end_of_tag = Words::end_of_last_tag(text, it);
-                        }
+                        let from = end_of_tags.max(it.span.start);
+                        end_of_tags = Words::end_of_tags(text, it, from).unwrap_or(from);
                     }
                     self.out.text(&text[attr.span.start as usize..end as usize]);
                 }
@@ -861,28 +862,39 @@ impl<'t> Words<'t> {
         (b"<%", b"%>"),
     ];
 
-    /// True if the name of `attr`, or a value without quotes, ends before a tag that starts in it does: `a={{ b }}`.
-    fn is_tag_in(attr: &Attribute<'_>) -> bool {
-        let len_with_quotes = attr.value_span.map(|it| it.len() as usize);
-        let unquoted =
-            (attr.value.filter(|it| Some(it.len()) == len_with_quotes)).unwrap_or_default();
-        Self::TAGS.iter().any(|(opening, closing)| {
-            [&attr.name[..], unquoted].iter().any(|text| {
-                strings::last_index_of(text, opening)
-                    .is_some_and(|at| !strings::contains(&text[at..], closing))
-            })
-        })
-    }
-
-    /// Where the last tag that starts in `attr` ends. The end of `text` if it isn't closed.
-    fn end_of_last_tag(text: &[u8], attr: &Attribute<'_>) -> u32 {
-        let ends = Self::TAGS.iter().filter_map(|(opening, closing)| {
-            let at =
-                attr.span.start as usize + strings::last_index_of(attr.span.of(text), opening)?;
-            let len = strings::index_of(&text[at..], closing);
-            Some(len.map_or(text.len(), |len| at + len + closing.len()))
-        });
-        ends.max().unwrap_or(0) as u32
+    /// Where the tags end that start in `attr`, at `from` or later. `None` if it can be printed like any attribute. It
+    /// can't if a tag is longer than the name or the value without quotes that it starts in, as in `a={{ b }}`, or if
+    /// quotes would take in one half of a block, as in `a=b{{/if}}`.
+    fn end_of_tags(text: &[u8], attr: &Attribute<'_>, from: u32) -> Option<u32> {
+        let end_of_name = attr.name_span.end as usize;
+        let end = match (attr.value, attr.value_span) {
+            (Some(value), Some(span)) if value.len() == span.len() as usize => span.end as usize,
+            _ => end_of_name,
+        };
+        let (mut at, mut is_copied) = (from as usize, false);
+        while at < end {
+            let tag = Self::TAGS.iter().find(|it| text[at..].starts_with(it.0));
+            let Some((opening, closing)) = tag else {
+                at += 1;
+                continue;
+            };
+            let inside = &text[at + opening.len()..];
+            let Some(len) = strings::index_of(inside, closing) else {
+                return Some(text.len() as u32);
+            };
+            let is_in_name = at < end_of_name;
+            at += opening.len() + len + closing.len();
+            is_copied |= match is_in_name {
+                true => at > end_of_name,
+                false => {
+                    at > end
+                        || *opening != b"{{"
+                        || matches!(&inside[..len], [b'#' | b'/' | b'^' | b'~', ..] | b"end")
+                        || inside.starts_with(b"else")
+                }
+            };
+        }
+        is_copied.then_some(at as u32)
     }
 
     fn new(text: &'t [u8], has_tags: bool) -> Self {

@@ -634,6 +634,14 @@ export function add(a, b) {}
       ["A. Default is `2`. B `c`", "", "D"],
     ],
     [
+      ["A", "", "If so, Default is used"],
+      ["A", "", "If so, Default is used"],
+    ],
+    [
+      ["A. Default is", "CODE"],
+      ["A. Default is", "CODE"],
+    ],
+    [
       ["", "CODE", "", "Default is `1`"],
       ["", "CODE", "", "Default is `2`"],
     ],

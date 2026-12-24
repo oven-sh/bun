@@ -375,7 +375,7 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         self.continue_body(connection, rest)
     }
 
-    fn continue_body<C: Connection>(&self, mut connection: C, mut rest: &'a [u8]) -> Step<'a, C> {
+    fn continue_body<C: Connection>(&self, mut connection: C, rest: &'a [u8]) -> Step<'a, C> {
         let parser = connection.parser();
         if parser.is_body_until_eof {
             let connection = connection.on_body(rest, false);
@@ -396,10 +396,27 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
             let connection = connection.on_body(data, is_last);
             return Ok((connection.ok_or_else(|| self.stop(rest))?, rest));
         }
+        if !IS_NODE && rest.len() > MAX_SEPARATE_CHUNKS && connection.joins_tiny_chunks() {
+            return self.read_joined_chunks(connection, rest);
+        }
+        self.read_chunks::<C, false>(connection, rest)
+    }
+
+    #[inline(never)]
+    fn read_joined_chunks<C: Connection>(&self, connection: C, rest: &'a [u8]) -> Step<'a, C> {
+        self.read_chunks::<C, true>(connection, rest)
+    }
+
+    #[inline(always)]
+    fn read_chunks<C: Connection, const JOINS: bool>(
+        &self,
+        mut connection: C,
+        mut rest: &'a [u8],
+    ) -> Step<'a, C> {
         let mut chunks = 0usize;
         loop {
             chunks += 1;
-            if !IS_NODE && chunks > MAX_SEPARATE_CHUNKS && connection.joins_tiny_chunks() {
+            if JOINS && chunks > MAX_SEPARATE_CHUNKS {
                 let joined = connection.parser().take_tiny_chunks(&mut rest);
                 if !joined.is_empty() {
                     connection = connection

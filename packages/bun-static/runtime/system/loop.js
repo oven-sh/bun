@@ -292,7 +292,7 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
 });
 
 const jobs = $prelude.newPrivateMap();
-let [jobCount, jobWatch] = [0];
+let [jobCount, jobWatch, turnTask] = [0];
 const withFile = callback => number => callback($sys.takeFile(number));
 /** Returns whether any had finished. */
 function takeJobs(isOfPoll) {
@@ -314,7 +314,9 @@ function takeJobs(isOfPoll) {
     // No signal would come for the rest.
     throw ($prelude.soon(takeJobs), error);
   }
-  return ($sys.setContext(undefined), jobs.size < before);
+  $sys.setContext(undefined);
+  if (turnTask) ($prelude.afterPoll(turnTask), (turnTask = undefined));
+  return jobs.size < before;
 }
 $prelude.hooks.takeJobs = takeJobs;
 $prelude.hooks.someJobHas = (test, most) => {
@@ -326,14 +328,18 @@ $prelude.hooks.someJobHas = (test, most) => {
   });
   return found;
 };
+function watchJobs() {
+  const fd = $sys.jobSignal();
+  const watch = new Watch(fd, takeJobs).inBackground();
+  return fd >= 0 && !watch.want(READABLE) && (((jobWatch = watch).context = undefined), true);
+}
+/** Calls back after what is one turn in Bun: an event of each descriptor that is ready, and the results of the threads. Only one may wait. Returns whether it will. */
+function afterWholeTurn(task) {
+  return (!!jobWatch || watchJobs()) && ((turnTask = task), $sys.setJobSignal(), true);
+}
 /** Returns its id, unless it has failed. */
 function addJob(callback, args) {
-  if (!jobWatch) {
-    const fd = $sys.jobSignal();
-    const watch = new Watch(fd, takeJobs).inBackground();
-    if (fd < 0 || watch.want(READABLE)) return void $prelude.soon(callback, -24);
-    (jobWatch = watch).context = undefined;
-  }
+  if (!jobWatch && !watchJobs()) return void $prelude.soon(callback, -24);
   jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
   return ($prelude.hold(1), jobCount);
 }
@@ -367,6 +373,7 @@ module.exports = {
   FAILED,
   HUNG_UP,
   Watch,
+  afterWholeTurn,
   inThread,
   awaitFileJob,
   peekAtLatestJob,

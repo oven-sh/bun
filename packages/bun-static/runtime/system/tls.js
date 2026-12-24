@@ -224,6 +224,7 @@ class SecureHandle extends Handle {
     [this.#isDecided, this.#pausesWhenDecided, this.#ignoresSession] = [false, !!pauses, this.isOpen];
     [this.#options, this.#name, this.#rejects] = [options, options.serverName, !!options.rejectUnauthorized];
     this.channel = this.#tls = new (require("./channels").SecureChannel)(below, this);
+    this.#tls.isPaced = true;
   }
   /** Makes it the server's side. */
   accept() {

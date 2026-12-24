@@ -7,7 +7,7 @@
 
 const { Backlog, discard, isCrowded } = require("./backlogs");
 const { MAX_UNSHARED, copiesOf } = require("./copies");
-const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop");
+const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, afterWholeTurn, noteSent } = require("./loop");
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
 const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
@@ -68,6 +68,21 @@ function joinFirst(queue) {
   queue[0] = joined;
 }
 
+/** As in uSockets, so many steps in each turn. Otherwise all the connections of a burst begin their work at once. */
+const MAX_HANDSHAKES = 5;
+let [handshakes, turnOfHandshakes, arePaced] = [0, 0, false];
+/** Of those whose input waits for that. It goes first, so that a handshake ends before another begins. */
+let lastParked;
+function admitsHandshake() {
+  const turn = $sys.turnOfLoop();
+  if (!arePaced && turn !== turnOfHandshakes) [handshakes, turnOfHandshakes] = [0, turn];
+  return handshakes++ < MAX_HANDSHAKES || !(arePaced ||= afterWholeTurn(resumeHandshakes));
+}
+function resumeHandshakes() {
+  for (let n = 0; n < MAX_HANDSHAKES && lastParked; n++) lastParked.channel.unpark();
+  [handshakes, arePaced] = [0, !!lastParked && afterWholeTurn(resumeHandshakes)];
+}
+
 class Channel {
   below = undefined;
   /** Whether a thread may send what is being written. See sendBehind. */
@@ -86,11 +101,16 @@ class Channel {
   watchesInPause = false;
   /** Whether a reset first delivers the rest of the input, even in a pause, and is no error of the output that waits. */
   drainsOnReset = false;
+  /** Whether its input is for a handshake that is paced, and its link in the list of those that wait. */
+  isShakingHands = false;
+  #parked;
   constructor(fd, owner, isConnecting) {
     this.fd = fd;
     this.owner = owner;
     this.isConnecting = isConnecting;
-    this.watch = new Watch(fd, events => this.#onEvents(events));
+    this.watch = new Watch(fd, events =>
+      this.isShakingHands && events === READABLE && !admitsHandshake() ? this.#park() : this.#onEvents(events),
+    );
     if (isConnecting) this.watch.noteNew();
     this.isSocket = this.watch.takesStaleInput = !!isConnecting || isSocket(fd);
     this.#update();
@@ -100,9 +120,23 @@ class Channel {
   get isReady() {
     return !this.unsent && !this.isConnecting && !this.wantsEnd;
   }
+  #park() {
+    if (this.#parked) return;
+    const link = { channel: this, earlier: lastParked, later: undefined };
+    if (lastParked) lastParked.later = link;
+    ((lastParked = this.#parked = link), this.#update());
+  }
+  unpark() {
+    if (!this.#parked) return;
+    const { earlier, later } = this.#parked;
+    if (earlier) earlier.later = later;
+    later ? (later.earlier = earlier) : (lastParked = earlier);
+    ((this.#parked = undefined), this.#update());
+  }
   #update() {
     if (this.fd < 0) return;
-    const input = this.hasEnded || (this.isPaused && this.watchesInPause) ? FAILED : this.isPaused ? 0 : READABLE;
+    const input =
+      this.hasEnded || (this.isPaused ? this.watchesInPause : this.#parked) ? FAILED : this.isPaused ? 0 : READABLE;
     const error = this.watch.want(this.isConnecting ? WRITABLE : input | (this.unsent ? WRITABLE : 0));
     // What cannot be watched is always ready.
     if (error === -1 ? input === READABLE : error)
@@ -227,6 +261,7 @@ class Channel {
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
     dropQueue(this, this.unsent);
     [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
+    this.unpark();
   }
 }
 
@@ -251,6 +286,8 @@ class SecureChannel {
   /** For the questions of StaticTLSServers.h, if there can be any. */
   answer = undefined;
   acceptor = undefined;
+  /** Whether its handshake counts for MAX_HANDSHAKES. One that another thread has in Bun must not depend on the turns of this one. */
+  isPaced = false;
   hasBegun = false;
   isEstablished = false;
   isClosed = false;
@@ -344,9 +381,10 @@ class SecureChannel {
       this.isClosed || this.owner.onEvent(isSession, bytes);
   }
   #shakeHands() {
-    const { id, answer } = this;
+    const { id, answer, below } = this;
     this.acceptor?.noteHandshake();
     const outcome = answer ? $sys.callingBack(answer, $sys.tlsHandshake, [id, true]) : $sys.tlsHandshake(id);
+    if (this.isPaced && below instanceof Channel) ((below.isShakingHands = !outcome), below.unpark());
     if (!outcome?.[0]) this.#send();
     if ((this.#report(), this.isClosed)) return;
     if (!outcome) return void (this.wantsEnd && !this.waiting && this.below.end());

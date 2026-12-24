@@ -31,6 +31,8 @@ pub struct Command<'c> {
     /// Written to git's stdin.
     pub input: &'c [u8],
     pub cwd: &'c [u8],
+    /// `GIT_INDEX_FILE`, instead of this process's.
+    pub index_file: Option<&'c [u8]>,
 }
 
 impl Command<'_> {
@@ -226,10 +228,20 @@ impl<'e> Files<'e> {
     }
 
     fn git(&self, args: &[&[u8]], input: &[u8]) -> Result<Finished, Fatal> {
+        self.git_on_index(None, args, input)
+    }
+
+    fn git_on_index(
+        &self,
+        index_file: Option<&[u8]>,
+        args: &[&[u8]],
+        input: &[u8],
+    ) -> Result<Finished, Fatal> {
         let command = Command {
             args,
             input,
             cwd: &self.environment.cwd,
+            index_file,
         };
         (self.environment.run_git)(&command).map_err(|why| match why {
             NotRun::NotFound => {
@@ -471,7 +483,14 @@ impl<'e> Files<'e> {
             input.extend_from_slice(&paths::relative(&self.environment.cwd, &path));
             input.push(0);
         }
-        let finished = self.git(&[b"update-index", b"-z", b"--stdin"], &input)?;
+        let mut finished = self.git(&[b"update-index", b"-z", b"--stdin"], &input)?;
+        if finished.is_ok
+            && let Some(index) = index_after_partial_commit(&self.environment.cwd)
+        {
+            // A file that the hook has added to its own index isn't in this one.
+            let update: [&[u8]; 4] = [b"update-index", b"--add", b"-z", b"--stdin"];
+            finished = self.git_on_index(Some(&index), &update, &input)?;
+        }
         match finished.is_ok {
             true => Ok(()),
             false => Err(with_git_stderr(
@@ -480,6 +499,20 @@ impl<'e> Files<'e> {
             )),
         }
     }
+}
+
+/// `git commit <path>` gives its hooks an index for that commit alone, `next-index-<pid>.lock`, and throws it away.
+/// What becomes the index afterwards is the `index.lock` next to it, which git has written by then. Returns its path.
+fn index_after_partial_commit(cwd: &[u8]) -> Option<Vec<u8>> {
+    let of_hook = bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"GIT_INDEX_FILE"))?;
+    let of_hook = paths::resolve(cwd, &paths::from_native(of_hook));
+    let name = paths::basename(&of_hook);
+    if !name.starts_with(b"next-index-") || !name.ends_with(b".lock") {
+        return None;
+    }
+    let index = paths::join(paths::dirname(&of_hook), b"index.lock");
+    // An empty one is another process's, which has yet to write it.
+    matches!(fs::kind_and_size(&index), Some((fs::Kind::File, 1..))).then_some(index)
 }
 
 /// Returns the text a run reads for the file at `path` (absolute): the staged text if there is one, otherwise the file

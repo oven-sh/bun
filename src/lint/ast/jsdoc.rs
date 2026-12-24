@@ -226,10 +226,10 @@ impl<'a> JSDocTagTypeNamePart<'a> {
     }
 }
 
-/// Strips a comment line's leading `*`. `*word*` at the start of a line is emphasis, so that `*` stays.
+/// Strips a comment line's leading `*`. `*word*` or `**word**` at the start of a line is emphasis, so that `*` stays.
 fn without_star(trimmed: &[u8]) -> Option<&[u8]> {
     let rest = trimmed.strip_prefix(b"*")?;
-    let first = bstr::decode_utf8(rest).0;
+    let first = bstr::decode_utf8(rest.strip_prefix(b"*").unwrap_or(rest)).0;
     let is_emphasis = first.is_some_and(|c| c.is_alphanumeric() || c == '_');
     (!is_emphasis).then_some(rest)
 }

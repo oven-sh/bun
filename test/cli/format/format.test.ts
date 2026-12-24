@@ -3168,6 +3168,22 @@ function f(a, b, c, d) {}
       ["a:   1\n...\n---\nb: |+\n  k\n\n", "a: 1\n...\n---\nb: |+\n  k\n\n", "a: 1...\n---\nb: |+\n  k\n\n"],
       ["a:   |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n  ...\nb: >+\n  k\n"],
       ["a:   |+\n...\n", "a: |+\n...", "a: |+..."],
+      ["a:   |+\n  k\n\n# c\n...\n", "a: |+\n  k\n\n# c\n...", "a: |+\n  k\n\n# c..."],
+      ["a:   |+\n  k\n# c\n---\nb: 1\n", "a: |+\n  k\n# c\n---\nb: 1\n", "a: |+\n  k# c\n---\nb: 1\n"],
+      ["a:\n  b:   |+\n    k\n\n  # c\n", "a:\n  b: |+\n    k\n\n  # c", "a:\n  b: |+\n    k\n\n\n\n  # c"],
+      ["a:\n  b:   |+\n    k\n  # c\n# d\n", "a:\n  b: |+\n    k\n  # c\n# d", "a:\n  b: |+\n    k\n\n  # c# d"],
+      ["a:   | # c\n\n  k\n", "a: | # c\n\n  k\n", "a: | # c\n\n\n  k\n"],
+      [
+        "a:   1\n# prettier-ignore\nb:   |+\n  k\n\n\nc:   1\n",
+        "a: 1\n# prettier-ignore\nb:   |+\n  k\n\n\nc: 1\n",
+        "a: 1\n# prettier-ignore\nb:   |+\n  k\nc: 1\n",
+      ],
+      ["# prettier-ignore\na:   |\n  k \n", "# prettier-ignore\na:   |\n  k \n", "# prettier-ignore\na:   |\n  k\n"],
+      [
+        "# prettier-ignore\na:   |+\n  k\n...\n",
+        "# prettier-ignore\na:   |+\n  k\n...",
+        "# prettier-ignore\na:   |+\n  k...",
+      ],
       ["---   ---\n", "--- ---\n", "---\n---\n"],
       ["---   ... x\n", "--- ... x\n", "---\n... x\n"],
       ["? \ufeffa\n:   m\n", "? \ufeffa\n: m\n", "\ufeffa: m\n"],
@@ -5072,12 +5088,24 @@ function f(a, b, c, d) {}
     expect(result.exitCode).toBe(0);
   });
 
-  test("refuses a start tag that would end at the > of a %>", async () => {
-    const files = { "a.html": "<input value=<%= a %>>\n", "b.html": "<a href=<%=a%>>b</a>\n" };
+  test("refuses a start tag that would end at a > in the tag of a template language", async () => {
+    const files = {
+      "a.html": "<input value=<%= a %>>\n",
+      "b.html": "<a href=<%=a%>>b</a>\n",
+      "c.html": "<input value=<%= a > b %>>\n",
+      "d.html": '<option value="1" {% if a > b %}selected{% endif %}>c</option>\n',
+      "e.html": "<a href={{ a > b }}>c</a>\n",
+    };
     const result = await format(files, [], { reads: Object.keys(files) });
     expect(result.stderr).toContain('Opening tag "input" not terminated.');
     expect(result.files).toEqual(files);
     expect(result.exitCode).toBe(2);
+  });
+
+  test("formats a start tag with what only looks like the start of such a tag", async () => {
+    const files = { "a.html": '<a title="<% {%" width=50%>b</a>\n', "b.html": "<a {#b>c   d</a>\n" };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ "a.html": '<a title="<% {%" width="50%">b</a>\n', "b.html": "<a {#b>c d</a>\n" });
   });
 
   test("formats MDX like Prettier, with and without an .oxfmtrc.json", async () => {

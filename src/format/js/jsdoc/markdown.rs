@@ -118,10 +118,14 @@ const PLACEHOLDER_PREFIX: &[u8] = b"\x02JDLNK";
 /// Replaces the spaces of `[a](<b c>)` while lines are wrapped: with a line break there it's no link.
 const UNBREAKABLE_SPACE: u8 = 0x03;
 
+pub(super) fn may_have_fence(text: &[u8]) -> bool {
+    strings::contains(text, b"```") || strings::contains(text, b"~~~")
+}
+
 /// For each line of `text`, true if it's in a fenced code block, below the opening fence.
 fn fenced_lines(text: &[u8]) -> impl Iterator<Item = bool> {
     let mut tree = Tree::default();
-    if strings::contains(text, b"```") || strings::contains(text, b"~~~") {
+    if may_have_fence(text) {
         crate::markdown::parse_plain(text, &mut tree);
     }
     let mut blocks = tree.nodes;
@@ -169,6 +173,18 @@ fn map_lines<'a>(
 /// True if `test` holds for a line of `text` outside fenced code.
 pub(super) fn any_line_outside_fences(text: &[u8], test: impl Fn(&[u8]) -> bool) -> bool {
     (lines(text).zip(fenced_lines(text))).any(|(line, is_fenced)| !is_fenced && test(line))
+}
+
+/// [`fenced_lines`], also below a fence that four spaces hide from Markdown. Empty if there's no fence.
+pub(super) fn fenced_lines_at_any_indent(text: &[u8]) -> Vec<bool> {
+    if !may_have_fence(text) {
+        return Vec::new();
+    }
+    let trimmed = strings::split(text, b"\n").map(strings::trim_unicode_whitespace);
+    let trimmed = super::text::join(trimmed, b"\n");
+    (fenced_lines(text).zip(fenced_lines(&trimmed)))
+        .map(|(as_written, trimmed)| as_written || trimmed)
+        .collect()
 }
 
 /// `1- foo` becomes `1. foo`.
@@ -298,6 +314,47 @@ fn restore_placeholders(text: Vec<u8>, placeholders: &[&[u8]]) -> Vec<u8> {
     }
     result.extend_from_slice(rest);
     result
+}
+
+/// `__text__` becomes `**text**`, `*text*` becomes `_text_`.
+pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
+    if !strings::contains(text, b"__") && !strings::contains_char(text, b'*') {
+        return Cow::Borrowed(text);
+    }
+    let (protected, placeholders) = protect_jsdoc_links(text);
+    let fenced = fenced_lines_at_any_indent(&protected);
+    let mut without_code = protected.to_vec();
+    for (line, is_fenced) in without_code.split_mut(|it| *it == b'\n').zip(fenced) {
+        let markers = line.iter_mut().filter(|it| matches!(it, b'*' | b'_'));
+        markers.filter(|_| is_fenced).for_each(|it| *it = b'x');
+    }
+    let mut tree = Tree::default();
+    if crate::markdown::parse_plain(&without_code, &mut tree).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut bytes = protected.into_owned();
+    let spans = |kind| {
+        let nodes = tree.nodes.iter().filter(move |it| it.kind == kind);
+        nodes.map(|it| (it.start as usize, it.end as usize))
+    };
+    for (start, end) in spans(Kind::Strong) {
+        if let Some([a @ b'_', b, .., c, d]) = bytes.get_mut(start..end) {
+            (*a, *b, *c, *d) = (b'*', b'*', b'*', b'*');
+        }
+    }
+    for (start, end) in spans(Kind::Emphasis) {
+        // Two in a row are strong emphasis.
+        let touches_underscore = bytes[..start].ends_with(b"_") || bytes[end..].starts_with(b"_");
+        if !touches_underscore
+            && !touches_word(&bytes, start, end)
+            && let [opening @ b'*', content @ .., closing] = &mut bytes[start..end]
+            && !content.starts_with(b"_")
+            && !content.ends_with(b"_")
+        {
+            (*opening, *closing) = (b'_', b'_');
+        }
+    }
+    Cow::Owned(restore_placeholders(bytes, &placeholders))
 }
 
 // ───────────────────────────── inline content ─────────────────────────────

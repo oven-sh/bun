@@ -2,10 +2,11 @@
 
 use super::imports::process_import_tags;
 use super::line_buffer::LineBuffer;
-use super::markdown::{any_line_outside_fences, format_description};
+use super::markdown::{any_line_outside_fences, format_description, may_have_fence};
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
-use super::text::trim_end_matches;
+use super::tag_formatters::parsed_keeping_code;
+use super::text::{lines, trim_end_matches};
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
 use bun_core::strings;
@@ -45,9 +46,13 @@ impl JsdocFormatter<'_> {
         let sorted_tags = sort_tags_by_groups(doc.tags());
         // The tags of a signature belong to an `@overload` by their order, and any other tag ends it.
         let has_overload = sorted_tags.iter().any(|it| it.1 == b"overload");
-        if !(sorted_tags.iter())
-            .skip_while(|it| it.1 != b"overload")
-            .is_sorted_by_key(|it| it.0.kind.span.start)
+        let start_from_overload = |tags: &mut dyn Iterator<Item = JSDocTag<'a>>| {
+            let tags = tags.skip_while(|it| it.kind.parsed() != b"overload");
+            tags.map(|it| it.kind.span.start).collect::<Vec<_>>()
+        };
+        if has_overload
+            && start_from_overload(&mut doc.tags())
+                != start_from_overload(&mut sorted_tags.iter().map(|it| it.0))
         {
             return None;
         }
@@ -66,6 +71,20 @@ impl JsdocFormatter<'_> {
             return None;
         }
 
+        // How far code is indented is counted from the `*`.
+        if may_have_fence(content) {
+            let mut indents_without_star =
+                (lines(content).skip(1)).filter_map(|line| match line.trim_ascii_start() {
+                    [] | b"*/" => None,
+                    [b'*', ..] => Some(None),
+                    text => Some(Some(line.len() - text.len())),
+                });
+            let first = indents_without_star.next();
+            if indents_without_star.any(|it| Some(it) != first) {
+                return None;
+            }
+        }
+
         // Merge the description and the `@description` tags.
         let mut merged_description = strings::trim_unicode_whitespace(&description).to_vec();
         let mut effective_tags: Vec<(JSDocTag<'a>, &'a [u8])> =
@@ -80,7 +99,7 @@ impl JsdocFormatter<'_> {
                 effective_tags.push((tag, normalized_kind));
                 continue;
             }
-            let parsed = tag.comment().parsed();
+            let parsed = parsed_keeping_code(tag.comment());
             let parsed = strings::trim_unicode_whitespace(&parsed);
             if !parsed.is_empty() {
                 if !merged_description.is_empty() {

@@ -23,7 +23,7 @@ static void limit_own_frames(u64 lowest) {
   if (u64 seen = __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED); HAS_PARTS && (i64)seen >= 0)
     __atomic_compare_exchange_n(&state.stack_limit, &seen, lowest - LIBRARY_STACK, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
-static void allow_whole_stack(void) { descent.refuses = false, limit_own_frames(STACK_BOTTOM + STACK_GUARD + (HAS_PARTS ? LIBRARY_STACK : 0)); }
+static void allow_whole_stack(void) { descent.refuses = false, limit_own_frames(STACK_BOTTOM + STACK_GUARD + LIBRARY_STACK); }
 RARE void note_overflow(void) {
   if (!descent.refuses) return;
   // Inferred code gets here through a procedure.

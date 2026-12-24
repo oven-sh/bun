@@ -160,6 +160,35 @@ test.concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: timeout + "\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each([
+  [["--env-file-if-exists", "a.env"], "a"],
+  [["--env-file-if-exists=a.env"], "a"],
+  [["--env-file-if-exists", "missing.env"], null],
+  [["--env-file", "a.env", "--env-file-if-exists", "b.env"], "b"],
+  [["--env-file-if-exists", "b.env", "--env-file", "a.env"], "a"],
+])("%j loads the files that exist", async (flags, from) => {
+  using dir = tempDir("node-env-file-if-exists", {
+    "a.env": "FROM=a",
+    "b.env": "FROM=b",
+    "app.mjs": `console.log(JSON.stringify({ from: process.env.FROM ?? null, execArgv: process.execArgv }));`,
+  });
+  for (const launcher of [[], ["run"], ["--bun", "node"]]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...launcher, ...flags, "app.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ from, execArgv: flags }),
+      stderr: "",
+      exitCode: 0,
+    });
+  }
+});
+
 test.concurrent.each(["--tls-keylog", "--network-family-autoselection-attempt-timeout"])(
   "%s takes the next argument as its value",
   async flag => {

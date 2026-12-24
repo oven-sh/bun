@@ -138,7 +138,7 @@ pub(crate) const BASE_PARAMS_: &[ParamType] = concat_params!(
     maybe_debug_params!(),
     &[
         parse_param!(
-            "--env-file <STR>...               Load environment variables from the specified file(s)"
+            "--env-file/--env-file-if-exists <STR>...  Load environment variables from the specified file(s)"
         ),
         parse_param!("--no-env-file                     Disable automatic loading of .env files"),
         parse_param!(

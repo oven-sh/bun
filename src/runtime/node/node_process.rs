@@ -348,7 +348,7 @@ mod _impl {
                             && param.takes_value != bun_clap::Values::OneOptional
                             && param.takes_value != bun_clap::Values::ManyOptional
                         {
-                            if let Some(name) = param.names.long {
+                            for name in param.names.long.iter().chain(param.names.long_aliases) {
                                 let mut k = Vec::with_capacity(2 + name.len());
                                 k.extend_from_slice(b"--");
                                 k.extend_from_slice(name);

@@ -131,6 +131,11 @@ describe("bun install .env loading (#12011)", () => {
     expect(auth[0]).toBe("Bearer CUSTOM");
   });
 
+  test.concurrent("--env-file-if-exists is --env-file", async () => {
+    const { auth } = await runInstall(["--env-file-if-exists", ".env.custom"]);
+    expect(auth[0]).toBe("Bearer CUSTOM");
+  });
+
   // Same files as `bun run` for each mode. Without a mode, install reads the production files.
   const modes: [label: string, env: Record<string, string>, token: string][] = [
     ["NODE_ENV=development", { NODE_ENV: "development" }, "DEV"],

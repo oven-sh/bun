@@ -229,7 +229,10 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
     if let Some(name) = find_name_of(first, &args, names_packages) {
         // The package manager would skip the flag, and take `name` for a package.
         let is_skipped = flag.starts_with(b"--")
-            && !matches!(flag, b"--cwd" | b"--env-file" | b"--filter")
+            && !matches!(
+                flag,
+                b"--cwd" | b"--env-file" | b"--env-file-if-exists" | b"--filter"
+            )
             && name != b"x";
         if is_skipped && !is_typed && !is_first(name) && command_named(name).is_npm_related() {
             return stop();

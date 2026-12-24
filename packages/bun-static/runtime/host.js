@@ -940,28 +940,32 @@ function serve(request, values) {
       return typeof o === "string" && $c_sys_trap(o);
   }
   if (!__open && request === Op.TRACE) return traceTables();
-  if (request === Op.THEN && (__open ? $is(o, "object") && $hasOwn(o, "$$handled") : o instanceof Promise)) {
-    // Unless the program subscribes too, a rejection is for the engine's promise to report.
-    if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
-    const handled = o.$$handled === true || 1;
-    const isJob = o.$$state === PENDING;
-    const settleCopy = () =>
-      engine(
-        "settle",
-        name,
-        o.$$handled === true,
-        o.$$state === FULFILLED,
-        o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
-        isJob,
-      );
-    const tell =
-      __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
-    if (HAS_LEADS) noteLead(o, o);
-    if (isJob) subscribe(o, tell);
-    o.$$handled = handled;
-    return void (isJob || tell());
-  }
+  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name);
+  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name);
   return serveObject(request, o, values);
+}
+/** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
+function serveThen(o, name) {
+  "use shared";
+  // Unless the program subscribes too, a rejection is for the engine's promise to report.
+  if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
+  const handled = o.$$handled === true || 1;
+  const isJob = o.$$state === PENDING;
+  const settleCopy = () =>
+    engine(
+      "settle",
+      name,
+      o.$$handled === true,
+      o.$$state === FULFILLED,
+      o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
+      isJob,
+    );
+  const tell =
+    __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
+  if (HAS_LEADS) noteLead(o, o);
+  if (isJob) subscribe(o, tell);
+  o.$$handled = handled;
+  return void (isJob || tell());
 }
 /** The engine's copy of each is rejected in turn. It hears of a handler that comes before it reports that. */
 function giveRejections(list) {

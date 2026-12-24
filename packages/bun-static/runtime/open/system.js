@@ -1087,6 +1087,7 @@ let fileTasks = 0;
 let hasPosted = false;
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
+let hasHadImmediates = false;
 /**
  * As `auto_tick_active`. Returns true if it is time for a rest.
  * This frame has the time, half of which may spell an address and keep that cell for as long as the program waits.
@@ -1099,7 +1100,7 @@ function runTimers() {
   // They have ended the entry, and that is looked at before the immediates.
   if (isOfEntry && !awaitsEntry) return;
   hasBegunImmediates = true;
-  const hadImmediates = immediates.length > 0;
+  hasHadImmediates ||= immediates.length > 0;
   ((hasKeys = false), runImmediates());
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   // No other immediate may overtake the poll along with those of the tasks.
@@ -1294,6 +1295,7 @@ function dropImmediate(timer) {
 /** The state is 1 if the loop is active, and -1 if it has failed. */
 function runImmediatesForEngine(isNewRun, state) {
   hasFailed = state < 0;
+  hasHadImmediates = true;
   const count = isNewRun && runsOfImmediates.length ? $shift(runsOfImmediates) : 0;
   ((dueImmediates += count), (announcedImmediates -= count));
   for (let isFirst = true; dueImmediates > 0 && immediates.length; isFirst = false) {
@@ -1457,6 +1459,9 @@ const SYSTEM = {
   noteError,
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
+  /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
+  isSureToPoll: jobCount =>
+    hasHadImmediates || immediates.length > 0 || heldTimers + holds > numberOnly(jobCount) || hasTasks(),
   hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */
   outlastTimeout(f) {

@@ -220,6 +220,7 @@ function awaitFileJob(callback, place, name, { file, other, a, b, c, d }) {
   if (reply) (jobs.delete(id), $prelude.hold(-1));
   return reply;
 }
+const countOfJobs = () => jobs.size;
 /** The function gets the result as soon as it is taken, and so must not run any code of the program. */
 function peekAtLatestJob(f) {
   const job = jobs.get(jobCount);
@@ -235,6 +236,7 @@ module.exports = {
   inThread,
   awaitFileJob,
   peekAtLatestJob,
+  countOfJobs,
   noteSent,
   polling,
 };

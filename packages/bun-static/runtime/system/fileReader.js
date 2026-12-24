@@ -1,7 +1,7 @@
 // Reads stdin, a pipe, a terminal, a socket or a device for a stream, as FileReader.rs and PosixBufferedReader in PipeReader.rs.
 // When Bun reads, and when it waits, decides which input a program gets, which is left for others, and when the process ends.
 
-const { Watch, READABLE, FAILED, HUNG_UP, polling } = require("./loop");
+const { Watch, READABLE, FAILED, HUNG_UP, countOfJobs, polling } = require("./loop");
 const { TERMINAL, guardOf } = require("./pipes");
 const { joinOwned } = require("./interfaces");
 const { DONE, react, Deferred } = require("./readable");
@@ -95,6 +95,9 @@ class Grace {
   }
 }
 
+/** In milliseconds. Work that takes no longer is done before Bun's first poll. */
+const QUICK_WORK = 4;
+
 /** This is also the "$bunNativePtr" of its stream, for process.stdin and internal/streams/native-readable. */
 class FileReader {
   #feed;
@@ -106,7 +109,7 @@ class FileReader {
   #budget = new TurnBudget();
   #grace = new Grace(
     () => $sys.inputEvents(this.#fd) > 0,
-    () => this.hasListeners?.() ?? true,
+    () => this.#isWanted(),
     // There is no "beforeExit" with process.exit(), and its listeners may keep the process going.
     () =>
       process.prependOnceListener("beforeExit", () =>
@@ -130,6 +133,8 @@ class FileReader {
   /** The count of polls at that time. */
   #armedAt = 0;
   #lateRound = 0;
+  /** The time of Bun's first poll, or zero if that is over. */
+  #firstPoll;
   #isHeld = true;
   /** The release of a lock has let go of the process, and not process.stdin. */
   #isReleased = false;
@@ -257,6 +262,9 @@ class FileReader {
   #linger() {
     if (this.#isHeld || this.#isTerminal) return;
     this.#isArmed && this.#isAsked() ? this.#grace.update() : this.#grace.letsGo();
+  }
+  #isWanted() {
+    return this.hasListeners?.() ?? true;
   }
   /** Bun may well have read all of it. */
   #warnIfCutShort() {
@@ -402,8 +410,18 @@ class FileReader {
   #stop(reason) {
     reason === END ? this.#end() : reason === EAGAIN ? this.isDone || this.#arm() : this.#fail(reason);
   }
+  /** Whether Bun would yet have to poll, and may end without. Until then, input that nobody wants is left for others. */
+  #isPremature() {
+    if (this.#firstPoll === 0) return false;
+    const now = $prelude.clock(1);
+    this.#firstPoll ??= polling.count <= 1 ? now + QUICK_WORK : 0;
+    if (now < this.#firstPoll && !$prelude.isSureToPoll(countOfJobs()) && !(this.#isAsked() && this.#isWanted()))
+      // The event comes again at once.
+      return ($sys.sleepFor(0.05), true);
+    return ((this.#firstPoll = 0), false);
+  }
   #onEvent(events) {
-    if (!this.#isHeld && this.#grace.letsGo()) return $prelude.awaitNextPoll();
+    if (!this.#isHeld && (this.#grace.letsGo() || this.#isPremature())) return $prelude.awaitNextPoll();
     // Input that has missed the poll of this turn is for the next. The program may pause before that.
     // A read that has been waiting all along gets it at once, unless an immediate is next.
     const { round, count, hasImmediates } = polling;

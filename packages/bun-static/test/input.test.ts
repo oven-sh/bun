@@ -231,6 +231,23 @@ describe.skipIf(!hasTier)("stdin", () => {
       await expectOutput(kind, `${step} count unrefAtChunk feedMuch`, stdout);
     }
   });
+  test.concurrent("input that nobody wants is left for others if the first task ends the program", async () => {
+    for (const kind of STREAMS)
+      for (const line of ["ref unref", "lock release", "awaitEnd resume unref"]) {
+        const steps = ["feed", ...line.split(" "), "task"];
+        const result = await resultOf([programOf("steps"), ...steps], kind);
+        expect({ kind, steps, ...result }).toEqual({
+          kind,
+          steps,
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          rest: "line 1\n",
+        });
+      }
+    await compare(["pipe", "socket"], "feed resume unref turn", "feed resume unref timeout");
+    await expectOutput("pipe", "feed listen unref task", /^data "line 1\\n"\n$/);
+  });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>
     expectOutput("pipe", "feed drop line", /^true\nline line 1\n$/),
   );

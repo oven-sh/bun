@@ -12,7 +12,7 @@ import type { Unspelled } from "../../snapshot";
 import { readUnlinked } from "../../stale";
 import { PreludeEmitter, type Stages, type Supplied } from "../prelude";
 import type { StockInference } from "./compile";
-import { READS_ANNOTATIONS, type Choice, type StockObject, type Value } from "./format";
+import { READS_ANNOTATIONS, type Choice, type Code, type StockObject, type Value } from "./format";
 
 const isReference = (x: unknown) => Object(x) === x || typeof x === "symbol" || typeof x === "bigint";
 /** Where each piece of the image starts. The constructor of an image makes the first ones. */
@@ -37,10 +37,11 @@ class StockImage extends OpenImage {
   }
 }
 
-type Code = Omit<Stages["code"], "caveats">;
 interface Given {
   unspelled: Unspelled[];
   supplied: Supplied[];
+  /** What a program has in place of each of these, unless it spells Atomics itself. */
+  withoutAtomics: Map<unknown, unknown>;
   /** What a program may ask for by a name. */
   roots: Map<string, unknown>[];
 }
@@ -137,7 +138,7 @@ export class StockEmitter extends PreludeEmitter {
   }
   #choiceOf(o: unknown, member: Member): Choice {
     const [[key], { realm, prelude }] = [member, this.inference.snapshot];
-    const { supplied, unspelled } = this.given;
+    const { supplied, unspelled, withoutAtomics } = this.given;
     const plain = ([key, attributes, value, setter]: Member): Choice =>
       attributes & ACCESSOR
         ? [this.#valueOf(key), attributes, this.#valueOf(value), this.#valueOf(setter)]
@@ -153,6 +154,8 @@ export class StockEmitter extends PreludeEmitter {
     let choice = first && plain(first);
     for (const [holder, word, d] of unspelled)
       if (holder === o && word === key) choice = { word, yes: choice!, no: plain(memberOf(key, d)) };
+    const stub = withoutAtomics.get(member[2]);
+    if (stub) choice = { ownWord: "Atomics", yes: choice!, no: plain([key, member[1], stub]) };
     for (const { path, accessors } of layers)
       choice = { path, yes: plain([key, member[1], accessors.get, accessors.set]), no: choice };
     if (o === realm && key === "__annotations") return { text: READS_ANNOTATIONS, yes: choice! };
@@ -166,6 +169,11 @@ export class StockEmitter extends PreludeEmitter {
     const [c, { flags, proto, members }] = [inference.objects.get(o)!, this.#bodies.get(o)!];
     const [at, path] = [image.placed.get(o), inference.snapshot.paths.get(o)];
     const infoOf = (code?: Class) => code && this.#pieceAt(image.info(code, 0));
+    // Not every program that has the holder of one of those has that too.
+    const { withoutAtomics } = this.given;
+    const compiles: [unknown, string?][] | undefined = withoutAtomics.has(o)
+      ? [[o, (o as Function).name]]
+      : inference.compiles.get(o)?.filter(([f]) => !withoutAtomics.has(f));
     if (at) (this.#need(this.#nodeOf(o), this.#nodeOf(at)), this.#need(this.#nodeOf(at), this.#nodeOf(o)));
     return {
       ...{ at, flags, path },
@@ -180,7 +188,7 @@ export class StockEmitter extends PreludeEmitter {
       word: path && this.#wordOf(path),
       info: infoOf(inference.otherwise.get(o) ?? inference.codes.get(o)),
       compiled: inference.otherwise.has(o) ? infoOf(inference.codes.get(o)) : undefined,
-      compiles: inference.compiles.get(o)?.map(([f, ...name]) => [infoOf(inference.codes.get(f))!, ...name]) ?? [],
+      compiles: compiles?.map(([f, ...name]) => [infoOf(inference.codes.get(f))!, ...name]) ?? [],
     };
   }
 

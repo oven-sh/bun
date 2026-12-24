@@ -171,7 +171,7 @@ async function bootstrap(temporary: string, entry: string, options: CompileOptio
     const preparing = prepare(entry, temporary, options, bundled).then(async prepared => {
       if (GIVEN_COMPILER || !bundled) return prepared;
       const { compileStockAhead, mayUseStock } = await import("./parts/stock");
-      if (mayUseStock(options)) stock = compileStockAhead(temporary, bundled.flat, prepared!.system!);
+      if (mayUseStock(options)) stock = compileStockAhead(temporary, bundled.flat, prepared!.system!, options);
       return prepared;
     });
     const [prepared] = await Promise.all([preparing, ...building]).finally(() => Promise.allSettled(building));

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { ENTRIES, nameOf } from "../emit";
 import { caveats, engineSource } from "../engine";
 import { ownerOf } from "../frames";
-import type { Arrangement } from "../linearize";
+import type { Arrangement, linearize } from "../linearize";
 import { FRAME_KEYS } from "../lower";
 import { OpenEmitter, SHORT_SOURCE } from "../open/emit";
 import { INFO, numberBuiltins } from "../open/image";
@@ -15,15 +15,15 @@ import { OpenInference } from "../open/infer";
 import { Ownership } from "../ownership";
 import { Plan } from "../plan";
 import { locate, summaryOf } from "../report";
-import { RUNTIME, SHORTCUTS } from "../runtime";
+import { SHORTCUTS } from "../runtime";
 import { describeGlobal, Snapshot, type Key } from "../snapshot";
 import type { SystemLibrary } from "../system";
 import { ProgramText } from "../text";
 import { assembleUnlinked, progress, textOfError } from "../tools";
-import { counting, Leanings } from "./leanings";
+import { withRoom } from "./leanings";
 import { marksOfInstances } from "./marks";
-import { marking, markOf, marksOfMatchers, rangesOf } from "./matchers";
-import { FIRST_BRANCH } from "./profile";
+import { marksOfMatchers, rangesOf } from "./matchers";
+import { Profiling, reserveLane } from "./profiling";
 import { entriesOfTables, exportsOf, namespacesIn, PROTOTYPES, type Exports } from "./tables";
 import { Words } from "./words";
 
@@ -71,22 +71,17 @@ export class PreludeEmitter extends OpenEmitter {
   /** By name, the hash that a profile knows a procedure by. It outlasts most changes of the prelude. */
   marks = new Map<string, number>();
   hashOf = (name: string) => this.marks.get(name) ?? Bun.hash.crc32(name);
-  profile?: { leanings: Leanings; marked: Set<number> };
+  /** Whether the code is for profiling.ts. */
+  isProfiled = false;
   protected override arrangement(patterns: Map<Int32Array, string>): Arrangement {
     this.marks = marksOfMatchers(patterns);
     for (const [f, mark] of marksOfInstances(this.plan.instances)) this.marks.set(nameOf(f), mark);
-    const prologue = this.lane ? marking(this.hashOf, offset => this.lane + offset) : undefined;
-    const rewrite: Arrangement["rewrite"] = (name, lines) => {
-      const hash = this.hashOf(name);
-      if (this.lane) return counting(lines, hash, this.lane + 4 * FIRST_BRANCH);
-      const hasRun = this.profile?.marked.has(markOf(hash));
-      return hasRun ? this.profile!.leanings.weigh(name, lines, hash) : lines;
-    };
     // Without a profile to set them apart, the copies in what never runs would take memory too.
     // train.ts records for such builds, and what is inlined gets no mark.
-    const isProfiled = this.profile || (this.lane && !process.env.BUN_STATIC_TRAINING);
-    const idle = isProfiled || this.plan.options.without.includes("heat") ? undefined : this.idleProcedures();
-    return { ...super.arrangement(patterns), idle, prologue, rewrite };
+    const inlinesAll = this.isProfiled && !process.env.BUN_STATIC_TRAINING;
+    const idle = inlinesAll || this.plan.options.without.includes("heat") ? undefined : this.idleProcedures();
+    const rewrite: Arrangement["rewrite"] = this.isProfiled ? (_, lines) => withRoom(lines) : undefined;
+    return { ...super.arrangement(patterns), idle, rewrite };
   }
   get thrownAddress() {
     return Number(this.global("thrown", "V").base.x);
@@ -156,17 +151,13 @@ async function compilePrelude(source: string, order: Order) {
   const engine = deliver("engine", engineSource(plan));
 
   const emitter = new PreludeEmitter(new Ownership(plan));
-  const { image } = emitter;
   emitter.checking = !!order.check;
-  emitter.profile = needs.profile && {
-    leanings: new Leanings(needs.profile.leanings),
-    marked: new Set(needs.profile.marked),
-  };
-  const { SEGMENT } = RUNTIME;
-  if (needs.room) emitter.lane = (image.reserve(needs.room + SEGMENT) + SEGMENT) & -SEGMENT;
+  emitter.lane = reserveLane(emitter.image, needs);
   const { data, writeOut } = dataOfPrelude(emitter, values);
   deliver("data", Object.assign(data, { denied: [...words.denied] }));
-  const code = { ...(await codeOfPrelude(emitter, writeOut)), caveats: caveats(snapshot) };
+  emitter.isProfiled = !!(needs.room || needs.profile);
+  const profiling = emitter.isProfiled ? new Profiling(emitter.lane, needs, order.without) : undefined;
+  const code = { ...(await codeOfPrelude(emitter, writeOut(), profiling)), caveats: caveats(snapshot) };
   return { engine, data, code: deliver("code", code) };
 }
 export function planOfPrelude(inference: PreludeInference, without: string[]) {
@@ -202,15 +193,17 @@ export function dataOfPrelude(emitter: PreludeEmitter, values: Map<string, unkno
   progress(`the prelude has ${bytes.length} bytes of data`);
   return { data, writeOut };
 }
-export async function codeOfPrelude(emitter: PreludeEmitter, writeOut: ReturnType<typeof dataOfPrelude>["writeOut"]) {
-  const [{ plan }, { snapshot }] = [emitter, emitter.inference];
-  const { text: lines, names, order: usual, notes: chains } = writeOut();
-  const [unlinked, positions] = [assembleUnlinked(lines), new Map(names.map((name, n) => [name, n]))];
+export async function codeOfPrelude(
+  emitter: PreludeEmitter,
+  { text, names, order, notes: chains }: ReturnType<typeof linearize>,
+  profiling?: Profiling,
+) {
+  const [{ snapshot }, marks] = [emitter.inference, names.map(emitter.hashOf)];
+  const unlinked = assembleUnlinked(profiling ? await profiling.rewriteAll(text, names, marks) : text);
+  const positions = new Map(names.map((name, n) => [name, n]));
   const code = {
-    ...{ names, chains },
+    ...{ names, chains, order, marks },
     entries: ENTRIES,
-    order: usual,
-    marks: names.map(emitter.hashOf),
     frames: emitter.frames,
     awaits: [...snapshot.awaits].map(([position, fn]) => [position, ownerOf(fn)] as const).sort(([a], [b]) => a - b),
     /** Where the address of a procedure goes. */
@@ -219,7 +212,7 @@ export async function codeOfPrelude(emitter: PreludeEmitter, writeOut: ReturnTyp
     unlinked: await unlinked,
     original: process.env.BUN_STATIC_VERIFY ? await unlinked : undefined,
     spared: [] as number[],
-    ...emitter.profile?.leanings.reorder(await unlinked, names, !plan.options.without.includes("pages")),
+    ...profiling?.reorder(await unlinked, names),
   };
   progress(`the prelude has ${names.length} procedures`);
   return code;

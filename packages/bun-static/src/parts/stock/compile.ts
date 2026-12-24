@@ -1,7 +1,5 @@
-// bun compile.ts <directory> <number>: compiles that stock. See format.ts.
+// bun compile.ts <directory> <number> [profiled]: compiles that stock. See format.ts, and for the last word profiled.ts.
 
-import { serialize } from "bun:jsc";
-import { writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { join } from "node:path";
 import { WARNS } from "../../engine";
@@ -19,12 +17,20 @@ import { codeOfPrelude, dataOfPrelude, planOfPrelude, PreludeInference, supplyMe
 import { FOUND_VALUES } from "../scan";
 import { exportsOf, namespacesIn, PROTOTYPES, TABLES } from "../tables";
 import { Words } from "../words";
-import { LAYERS, READS_ANNOTATIONS, type Premises, type Stock } from "./format";
+import {
+  compress,
+  LAYERS,
+  READS_ANNOTATIONS,
+  writeStockFile,
+  type Premises,
+  type Profiled,
+  type Stock,
+} from "./format";
 import { StockEmitter } from "./graph";
 
 /** What a stock is compiled for. Such a word only adds built-ins, which stay out of a program that does not reach them. */
 const SPELLED = `"node:assert" "node:buffer" "node:crypto" "node:events" "node:path/posix" "node:util" "node:util/types"
-  deepMatch inspect.colors parseArgs species ${READS_ANNOTATIONS}`;
+  Atomics deepMatch inspect.colors parseArgs species ${READS_ANNOTATIONS}`;
 /** The system library mentions these, and the code is faster for knowing it. */
 const MENTIONED = `bigViews closing context defining embedded emitterOptions errorPlace frameNames gifts hooksTraces
   iteratorPrototypes listsHidden moduleGraphs ownPatterns patternProtocol restoresPrototype stack stackKey transfer
@@ -85,7 +91,7 @@ export class StockInference extends PreludeInference {
   }
 }
 
-const [directory, number] = process.argv.slice(2);
+const [directory, number, isProfiled] = process.argv.slice(2);
 const source = [SPELLED, ...LAYERS.flatMap(([example], n) => ((+number >> n) & 1 ? example : []))].join("\n");
 // The engine has none.
 Reflect.deleteProperty(globalThis, "ShadowRealm");
@@ -150,6 +156,14 @@ for (const id of library.modules) if (id.startsWith("thirdparty:")) await load(i
 for (const [o, key, { get, set }] of unspelled)
   if (get)
     for (const [how, f] of Object.entries({ get, set })) snapshot.paths.set(f, [...snapshot.paths.get(o)!, [how, key]]);
+/** As they are without spelled/atomics.js. */
+const withoutAtomics = new Map<unknown, unknown>();
+for (const { value: f } of Object.values(Object.getOwnPropertyDescriptors(realm.Atomics))) {
+  if (!snapshot.closures.has(f)) continue;
+  const original = Object.defineProperties(() => {}, { name: { value: f.name }, length: { value: f.length } });
+  withoutAtomics.set(f, realm.__mirror(original, `Atomics.${f.name}`));
+  realm.__alias(withoutAtomics.get(f), f);
+}
 
 const codes = [
   ...fixed("p"),
@@ -165,6 +179,7 @@ const inference = new StockInference(snapshot, [
   ...values.values(),
   ...prelude("HELPERS"),
   ...standIns.values(),
+  ...withoutAtomics.values(),
   ...[...unspelled.map(([, , d]) => d), ...supplied.map(({ original }) => original)].flatMap(d => [
     d?.value,
     d?.get,
@@ -177,9 +192,14 @@ inference.vary(
 );
 const plan = planOfPrelude(inference, new NoNames());
 
-const emitter = new StockEmitter(new Ownership(plan), { unspelled, supplied, roots: [values, standIns] });
+const emitter = new StockEmitter(new Ownership(plan), {
+  unspelled,
+  supplied,
+  withoutAtomics,
+  roots: [values, standIns],
+});
 const { data, writeOut } = dataOfPrelude(emitter, new Map());
-const code = await codeOfPrelude(emitter, writeOut);
+const code = await codeOfPrelude(emitter, writeOut());
 const { roots, ...graph } = emitter.finishGraph(data, code, watched);
 const stock: Stock = {
   ...graph,
@@ -189,6 +209,12 @@ const stock: Stock = {
   exports: exported,
   ranges: new Map(propertiesIn(new ProgramText(library.source)).map(name => [name, rangesOf(name)])),
 };
-for (const [name, value] of Object.entries({ data: stock, code }))
-  writeFileSync(join(directory, name + number), serialize(value, { binaryType: "nodebuffer" }));
+const save = (name: string, value: unknown) => writeStockFile(join(directory, name + number), value);
+await Promise.all([save("data", stock), save("code", code)]);
+if (isProfiled) {
+  emitter.isProfiled = true;
+  const written = writeOut();
+  const compressing = compress(await written.text.bytes());
+  await save("profiled", { code: await codeOfPrelude(emitter, written), text: await compressing } satisfies Profiled);
+}
 process.exit();

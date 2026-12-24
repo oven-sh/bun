@@ -35,6 +35,7 @@ describe.concurrent.skipIf(!hasTier)("a stock of the prelude", () => {
     'new HTMLRewriter(); Bun.markdown; "a".blink();',
     "e instanceof WebAssembly.RuntimeError;",
     "globalThis.__annotations;",
+    "Atomics.add(list, 0, 1);",
     'import("node-fetch");',
     '__module("node:dgram"); __module("bun:ffi");',
     'import("node-fetch");',

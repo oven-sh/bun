@@ -101,6 +101,7 @@ import {
   type Label,
 } from "./shelf";
 import { linkStock } from "./stock/link";
+import { profileStock } from "./stock/profiled";
 import { resolveStores, storesOf } from "./stores";
 import { findSymbols, useSymbolsOfLibrary } from "./symbols";
 import { readerOf, type Table } from "./table";
@@ -734,6 +735,7 @@ export const REQUESTS = {
   lowerMatchers,
   linkStock: (directory: string, order: Order, needs: Needs) =>
     linkStock(directory, withoutGaps(source, order.system), order, needs),
+  profileStock,
   useCounters: (given: Uint8Array) => void (counters = given),
   translate(orders: { key: number; addresses: Int32Array; keep?: string }[], threads: number) {
     const parts = orders.map(({ key, addresses, keep }) => {

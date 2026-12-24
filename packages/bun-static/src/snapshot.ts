@@ -1278,7 +1278,7 @@ export class Snapshot {
         Object.defineProperty(out, "worker", { get: unsupported(name), set: unsupported(name), configurable: true });
       }
       // Otherwise their order would depend on what the prelude implements, and on whether the class is mirrored first.
-      for (const key of this.parts && (real === Bun || real === Crypto.prototype) ? Reflect.ownKeys(real) : []) {
+      for (const key of this.parts && [Bun, Crypto.prototype, Atomics].includes(real) ? Reflect.ownKeys(real) : []) {
         const member = Object.getOwnPropertyDescriptor(out, key)!;
         if (Reflect.deleteProperty(out, key)) Object.defineProperty(out, key, member);
       }

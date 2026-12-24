@@ -6,6 +6,8 @@
 //
 // A node is a procedure, a piece of the image, a dynamic object or a name. An edge says that one needs another.
 
+import { deserialize, serialize } from "bun:jsc";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mayEvaluate, postsMessages, USES_HASHES } from "../../library";
 import type { SavedShapes } from "../../open/image";
 import type { ProgramText } from "../../text";
@@ -22,14 +24,21 @@ export const LAYERS: [example: string, test: (text: ProgramText) => boolean][] =
 /** The number of a stock has a bit for each. */
 export const numberOfStock = (text: ProgramText) => LAYERS.reduce((bits, [, test], n) => bits | (+test(text) << n), 0);
 
+/** Compressed, the files take a fifth of the room, and a few milliseconds more to read. */
+export const compress = (bytes: Uint8Array) => Bun.zstdCompress(bytes, { level: 9 });
+export const writeStockFile = async (path: string, value: unknown) =>
+  writeFileSync(path, await compress(serialize(value, { binaryType: "nodebuffer" })));
+export const readStockFile = (path: string) => deserialize(Bun.zstdDecompressSync(readFileSync(path)));
+
 /** Only such a program has them on its global object. */
 export const READS_ANNOTATIONS = "globalThis.__annotations";
 
 /** A node in brackets is an object. What JSON lacks has its text in braces. */
 export type Value = string | number | boolean | null | [node: number] | { text?: string };
 export type Member = [key: Value, attributes: number, value: Value, setter?: Value];
-/** Of a program that spells the word, that has the text, or whose system library supplies the path, and of the others. */
-export type Choice = Member | { word?: string; text?: string; path?: string; yes: Choice; no?: Choice };
+/** Of a program that spells the word, or does so outside of the library, that has the text, or whose library supplies the path, and of the others. */
+export type Choice =
+  Member | { word?: string; ownWord?: string; text?: string; path?: string; yes: Choice; no?: Choice };
 
 export interface StockObject {
   kind: string;
@@ -62,6 +71,13 @@ export interface Premises {
   unmentioned: Set<string>;
   /** The optimizations that are on. */
   optimizations: Set<string>;
+}
+
+export type Code = Omit<Stages["code"], "caveats">;
+/** The same procedures as a build with a profile has them, in which more is inlined, and their compressed text. */
+export interface Profiled {
+  code: Code;
+  text: Uint8Array;
 }
 
 export interface Stock {

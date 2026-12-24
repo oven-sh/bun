@@ -423,7 +423,7 @@ export class Front {
     const order = { script, check, without, words, system: library };
     this.prelude =
       system && mayUseStock(this.options)
-        ? new StockPrelude(this.assistant, source, order)
+        ? new StockPrelude(this.assistant, source, order, this.options)
         : new PreludeCompiler(source, order);
     this.prelude.result("engine").then(program => program && this.takeEngine(program), String);
   }

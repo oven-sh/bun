@@ -307,3 +307,10 @@ test.skipIf(!hasTier || isASAN)("a server that has filled its heap has room to s
   for (let n = 0; n < 2000 && (await ask("")) === "kept";) n++;
   expect(await ask("count")).toBe("true");
 });
+
+test.skipIf(!hasTier || isASAN)("under a distant limit, the search for cycles is as frugal as ever", async () => {
+  using cwd = await build(`import ${JSON.stringify(join(import.meta.dir, "scarcity/held.mjs"))};`, "--without=parts");
+  const { stdout, exitCode } = await run(cwd, "sh", "-c", "ulimit -d 3000000 && BUN_STATIC_MEMORY_MB=512 exec ./main");
+  expect(parseInt(stdout.replace("true", ""))).toBeLessThan(512);
+  expect(exitCode).toBe(0);
+});

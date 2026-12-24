@@ -279,7 +279,8 @@ struct LooseGraph {
   void find_objects(std::span<V> listed, std::span<Waiting> waiting) {
     u64 references = 0, count = 0;
     // A limit on the process counts these even if they are never touched.
-    if (most_references == INT64_MAX && !lean.is_on && (STRESSING || state.used_pages > (64 << 20) / PAGE)) ranked = (u64*)Scratch::blank((page_top * PAGE - m.low) / GRANULE / 8) - m.low / GRANULE / 64;
+    if (most_references == INT64_MAX && (STRESSING || state.used_pages > (64 << 20) / PAGE) && !lacks_room_beside_heap((page_top * PAGE - m.low) / 8))
+      ranked = (u64*)Scratch::blank((page_top * PAGE - m.low) / GRANULE / 8) - m.low / GRANULE / 64;
     auto reach = [&](V v) {
       if (!is_loose(v)) return;
       if (references++; has_bit(seen, v)) put_bit(ranked, v, true);

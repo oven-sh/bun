@@ -142,7 +142,9 @@ KEPT_VARIABLES
 static B is_marked_cell(Address);
 OUTLINE B has_many_copies(P s, u64 length) {
   if (long_sums.collection != collections) long_sums = { collections, marked_bytes, 0, long_sums.taken && 2 * ((i64)marked_bytes - long_sums.marked_then) > long_sums.taken };
-  if (long_sums.taken += length; !long_sums.seem_kept && !STRESSING) return false;
+  // The next collection may only come when they have filled the heap.
+  long_sums.seem_kept |= (long_sums.taken += length) > room_in_heap();
+  if (!long_sums.seem_kept && !STRESSING) return false;
   // The address of a new string is soon that of another.
   if (length > 2ul * LEN(s) || is_rope(s) || !is_marked_cell(P_R(s)) || !program.has_ropes || is_prebuilding) return false;
   if (STRESSING) return stress.below(2);

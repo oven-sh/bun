@@ -113,6 +113,8 @@ const cases = {
     const [name, kept] = [textOf(1, 8000), []];
     for (let n = 0; n < 300000; n++) kept.push(n % 2 ? name + "." + n : `${n}:${name}`);
     assert(kept.at(-1) === [name, 299999].join(".") && kept.at(-2) === [299998, name].join(":"));
+    // They have left room for other things.
+    assert(process.memoryUsage.rss() < 448 * MB);
   },
   "several appends to one long operand"() {
     leave(512);

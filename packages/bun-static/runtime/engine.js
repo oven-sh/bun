@@ -1564,7 +1564,11 @@ function bridge(roots, units, open) {
   let unseen;
   function warnOnce(text) {
     if ((unseen ??= new Set()).size < unseen.add(text).size)
-      firstAt(getBuiltinModule("fs"), "writeSync")(2, `warn: ${text}\n`);
+      try {
+        firstAt(getBuiltinModule("fs"), "writeSync")(2, `warn: ${text}\n`);
+      } catch {
+        // The program must go on even if stderr is full or closed.
+      }
   }
   const warnOfUnseen = what => warnOnce(`statically compiled code does not see ${what}`);
 
@@ -1615,6 +1619,7 @@ function bridge(roots, units, open) {
       const [name, path] = place;
       // With moved code, this runs before static code can take a request.
       if (staticModules === undefined) return;
+      if (ownValue(env, "NODE_NO_WARNINGS") === "1") return;
       if (!isClassName(path) && !path.endsWith("prototype") && !followedBuiltins.has(o) && !twins.includes(o))
         (unpaired.push([name, path, o, path && listOfPrimitives(o)]), pairAll());
     }

@@ -90,7 +90,7 @@ function pairModule(name, path, real, primitives) {
   "use rare";
   // These keep their state in their members.
   if (["node:cluster", "node:domain", "node:module"].includes(name)) return;
-  if (SYSTEM_MODULES[name] === undefined && path !== "versions") return;
+  if ((SYSTEM_MODULES[name] === undefined && path !== "versions") || SYSTEM_HOOKS.isQuiet?.()) return;
   lastPair = $any({ __proto__: null, name, path, real, primitives, told: $create(null), earlier: lastPair });
   startPairs(false);
 }
@@ -106,6 +106,7 @@ function startPairs(isNew) {
     try {
       const o = ownVersionAt(name, path, process);
       if (!$is(o, "object") || isExotic(o) || isBuiltin(o) || $hasOwn(o, "$$twinAt") || $hasOwn(o, "$$pair")) continue;
+      if (isOfProgram(o)) continue;
       if (!path) pair.first = FIRST_EXPORTS[SYSTEM_MODULES[name]];
       if (!isWatched(o)) ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
       o.$$pair = pair;

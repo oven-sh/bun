@@ -126,16 +126,21 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       "main.cjs": `process.versions.node = "1.0.0";
         process.versions.electron = "1.0.0";
         require("node:http").STATUS_CODES[200] = "Fine";
-        require(process.argv[2]);`,
+        // Nothing calls it, and its own members are not those of the module.
+        require("node:fs").realpath = Object.assign(function () {}, { added: 1 });
+        require(process.argv[2]);
+        process.versions.later = "1.0.0";
+        console.log(process.versions.later);`,
     });
-    await Bun.write(`${cwd}/other/plugin.cjs`, `require("node:http");`);
+    await Bun.write(`${cwd}/other/plugin.cjs`, `require("node:http"), require("node:fs");`);
     const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, ...PARTS.split(" ")];
     expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
-    expect(await run(`${cwd}`, `${cwd}/main`, `${cwd}/other/plugin.cjs`)).toEqual({
-      stdout: "",
-      stderr: unseen("process", "node") + unseen("process", "electron") + unseen("http", "200"),
-      exitCode: 0,
-    });
+    const early = unseen("process", "node") + unseen("process", "electron") + unseen("http", "200");
+    const commands = ['"$@"', '"$@" 2>/dev/full', 'NODE_NO_WARNINGS=1 "$@"'];
+    const results = commands.map(text => run(`${cwd}`, "sh", "-c", text, "sh", "./main", `${cwd}/other/plugin.cjs`));
+    expect(await Promise.all(results)).toEqual(
+      [early + unseen("process", "later"), "", ""].map(stderr => ({ stdout: "1.0.0\n", stderr, exitCode: 0 })),
+    );
   }, 600_000);
 
   test.each([PARTS, OPEN, "--sealed"])(

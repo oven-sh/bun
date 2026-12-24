@@ -96,6 +96,12 @@ describe.skipIf(!hasTier || isASAN || targetsASAN || isDebug)("outside", () => {
     expect(await run(cwd, "./main", 17)).toBe("17 true true");
   }, 300_000);
 
+  test("the inspector stays in the lower heap, also with bytes outside", async () => {
+    using cwd = await build("owned", MODES.closed, "BUN_STATIC_INSPECT=101");
+    // This seed reuses no storage, and the loop never collects.
+    expect(await run(cwd, "sh", "-c", "./main 0 2>&1; echo $?")).toBe("fatal: out of memory\n70");
+  }, 300_000);
+
   test("pages that objects have left go back while bytes take their place", async () => {
     using cwd = await build("../moving/sizes", MODES.parts, "BUN_STATIC_ACT_LARGE=1");
     expect(await run(cwd, "./main", "buffers in the place of objects")).toBe("small");

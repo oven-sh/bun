@@ -185,3 +185,13 @@ test.concurrent("CLI caret counts a tab the same with and without non-ASCII text
   // "1 | " is 4 columns. Each of the two wide characters takes 2.
   expect({ ascii, accent, wide }).toEqual({ ascii: 4 + 18, accent: 4 + 18, wide: 4 + 20 });
 });
+
+test.each(["\n", "\r\n", "\r", "\u2028", "\u2029"])("lineText starts behind the line break %j", lineBreak => {
+  let lineText;
+  try {
+    new Bun.Transpiler().transformSync("a;" + lineBreak + "b c");
+  } catch (error: any) {
+    lineText = error.position.lineText;
+  }
+  expect(lineText).toBe("b c");
+});

@@ -100,21 +100,27 @@ struct BunANSIIterator {
     size_t slice_len;
 };
 
+// ESC, or a C1 introducer in its UTF-8 form (0xC2 0x9x). Any other 0x9x is a continuation byte.
+static const unsigned char* findEscapeUTF8(const unsigned char* start, const unsigned char* end)
+{
+    for (auto it = start; (it = ANSI::scanForAnyByte<0x1b, 0xc2>(it, end)); ++it) {
+        if (*it == 0x1b || (it + 1 != end && it[1] >= 0x90 && ANSI::isEscapeCharacter(it[1])))
+            return it;
+    }
+    return nullptr;
+}
+
+// The input is UTF-8.
 extern "C" bool Bun__ANSI__next(BunANSIIterator* it)
 {
     auto start = it->input + it->cursor;
     const auto end = it->input + it->input_len;
 
     // Skip past any ANSI sequences at current position
-    while (start < end) {
-        const auto escPos = ANSI::findEscapeCharacter(start, end);
-        if (escPos != start) break;
-        const auto after = ANSI::consumeANSI(start, end);
-        if (after == start) {
-            start++;
-            break;
-        }
-        start = after;
+    auto escPos = findEscapeUTF8(start, end);
+    while (escPos && escPos == start) {
+        start = ANSI::consumeANSI<true>(start, end); // always makes progress
+        escPos = findEscapeUTF8(start, end);
     }
 
     if (start >= end) {
@@ -124,7 +130,6 @@ extern "C" bool Bun__ANSI__next(BunANSIIterator* it)
         return false;
     }
 
-    const auto escPos = ANSI::findEscapeCharacter(start, end);
     const auto slice_end = escPos ? escPos : end;
 
     it->slice_ptr = start;

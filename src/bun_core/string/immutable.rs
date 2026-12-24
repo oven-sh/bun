@@ -2042,8 +2042,8 @@ pub const fn is_unicode_space_separator(cp: u32) -> bool {
     )
 }
 
-/// SIMD-accelerated iterator that yields slices of text between ANSI escape sequences.
-/// The C++ side uses ANSI::findEscapeCharacter (SIMD) and ANSI::consumeANSI.
+/// SIMD-accelerated iterator that yields slices of UTF-8 text between ANSI escape sequences.
+/// The C++ side is `Bun__ANSI__next` in stripANSI.cpp.
 #[repr(C)]
 pub struct ANSIIterator {
     pub(crate) input: *const u8,

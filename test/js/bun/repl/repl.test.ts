@@ -539,6 +539,20 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test(".copy keeps text that is not ASCII and drops escape sequences", async () => {
+      // Their UTF-8 has the bytes 0x90, 0x98 and 0x9B to 0x9F, which are C1 controls in Latin-1.
+      const texts = ["hi 😀 there", "Привет Мир", "a“b”c", "✓ 日本語", "Über ß", "Аś"];
+      const { stdout, stderr, exitCode } = await runRepl([
+        ...texts.map(text => `.copy "${text}"`),
+        String.raw`.copy "\x1b[31m✓\x1b[0m \u009b1mß\x1b]8;;https://ß.example\u009cП"`,
+        ".exit",
+      ]);
+      const copied = [...stdout.matchAll(/\x1b\]52;c;(.*?)\x07/g)].map(m => Buffer.from(m[1], "base64").toString());
+      expect(copied).toEqual([...texts, "✓ ßП"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("error handling", () => {

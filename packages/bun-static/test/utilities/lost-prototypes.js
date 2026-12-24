@@ -17,5 +17,16 @@ for (const [name, make] of Object.entries(makers))
       console.log(name, others.flatMap(other => [+equal(bare("a"), other), +equal(other, bare("a"))]).join(""));
     }
 
+class Other {}
+for (const prototype of [null, Object.prototype, Other.prototype])
+  for (const [name, make] of Object.entries(makers)) {
+    const bare = Object.setPrototypeOf(make("a"), prototype);
+    const others = [make("a"), ...Object.values(makers).map(make => Object.setPrototypeOf(make("a"), prototype))];
+    console.log(
+      name,
+      others.map(other => `${+isDeepStrictEqual(bare, other)}${+Bun.deepEquals(bare, other, true)}`).join(),
+    );
+  }
+
 const event = Object.setPrototypeOf(new Event("b"), null);
 console.log(Bun.deepEquals(new Event("a"), event), Bun.deepEquals(new Event("a"), event, true));

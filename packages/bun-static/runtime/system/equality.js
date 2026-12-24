@@ -36,6 +36,13 @@ const firstInterfaceOf = o => (isNative(o) ? interfaceOf($prelude.firstPrototype
 /** The engine would take it for an ordinary object. Events are compared by what they inherit. */
 const hasLostInterface = o =>
   isNative(o) && !!$prelude.firstPrototype(o) && !interfaceOf(o) && firstInterfaceOf(o)?.endsWith("Event") === false;
+const COMPARED_BY_CONTENTS = ["URL", "Headers"];
+const DOM_WRAPPERS = [...COMPARED_BY_CONTENTS, "Blob", "File", "Request", "Response", "FormData", "TextDecoder"];
+/** Of two interfaces. Bun only tells them apart if their objects have the same JSType. */
+const isToldFrom = (name, other) =>
+  name === "URLSearchParams"
+    ? !!$printedAsJSON?.has($prelude.firstPrototype(other))
+    : COMPARED_BY_CONTENTS.includes(name) && DOM_WRAPPERS.includes(firstInterfaceOf(other));
 /** What Bun compares apart from the properties. */
 function stateOf(o, name) {
   if (name !== "Headers") return $prelude.textOfURL(o);
@@ -98,11 +105,16 @@ class Comparison {
     let [kind, other] = [kindOf(a), kindOf(b)];
     if ((!kind || !other) && (hasLostInterface(a) || hasLostInterface(b))) {
       [kind, other] = [isNative(a) ? "Object" : kind, isNative(b) ? "Object" : other];
-      const name = firstInterfaceOf(a);
-      if (name !== firstInterfaceOf(b)) {
-        const nameOf = o => classNameOf(o, firstInterfaceOf(o) ?? "Object");
-        if (kind && other && this.isStrict && this.comparesNames)
-          return kind === other && nameOf(a) === nameOf(b) && this.properties(a, ownKeys(a), b, ownKeys(b));
+      const [name, otherName] = [firstInterfaceOf(a), firstInterfaceOf(b)];
+      const comparesNames = kind && other && this.isStrict && this.comparesNames;
+      if (
+        comparesNames &&
+        (kind !== other || classNameOf(a, name ?? "Object") !== classNameOf(b, otherName ?? "Object"))
+      )
+        return false;
+      if (name !== otherName) {
+        if (this.isStrict && (isToldFrom(name, b) || isToldFrom(otherName, a))) return false;
+        if (comparesNames) return this.properties(a, ownKeys(a), b, ownKeys(b));
       } else if (stateOf(a, name) !== stateOf(b, name)) return false;
       else if (!this.isOfNode) return this.properties(a, ownKeys(a), b, ownKeys(b));
     }

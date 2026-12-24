@@ -850,9 +850,22 @@ fn poll_and_drain_timers(
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
-    timer::Bun__StaticTier__afterPoll();
+    if runs_static_program() {
+        timer::Bun__StaticTier__afterPoll();
+    }
     state.timer.drain_timers(vm);
-    timer::Bun__StaticTier__afterTimers();
+    if runs_static_program() {
+        timer::Bun__StaticTier__afterTimers();
+    }
+}
+
+#[inline(always)]
+fn runs_static_program() -> bool {
+    let is_running = bun_jsc::event_loop::Bun__StaticTier__isRunning();
+    if is_running {
+        core::hint::cold_path();
+    }
+    is_running
 }
 
 #[inline]
@@ -879,6 +892,18 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    #[inline(never)]
+    fn of_static_program(vm: &VirtualMachine) {
+        auto_tick_active_of::<true>(vm);
+    }
+    if runs_static_program() {
+        return of_static_program(vm);
+    }
+    auto_tick_active_of::<false>(vm);
+}
+
+#[inline(always)]
+fn auto_tick_active_of<const IS_STATIC: bool>(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
@@ -886,7 +911,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
-    if timer::static_tasks_end_turn(vm) && !has_yielded_tasks {
+    if IS_STATIC && timer::static_tasks_end_turn(vm) && !has_yielded_tasks {
         return;
     }
 
@@ -905,7 +930,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
     poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
-    el.end_static_turn();
+    if IS_STATIC {
+        el.end_static_turn();
+    }
 }
 
 /// `printException` / `printErrorlikeObject` — formats `value` to stderr via

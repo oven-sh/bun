@@ -1227,9 +1227,13 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                         key.extend_from_slice(literal);
                     } else {
                         key.extend_from_slice(b"npm:");
-                        key.extend_from_slice(if literal.is_empty() { b"*" } else { literal });
+                        key.extend_from_slice(literal);
                     }
                     found = lookup(&key);
+                    if found.is_none() && literal.is_empty() {
+                        key.push(b'*');
+                        found = lookup(&key);
+                    }
                 }
                 // 3. relative protocols (file:, portal:, link:) are keyed per declaring package
                 if let (None, Some(owner)) = (found, &owner_locator) {

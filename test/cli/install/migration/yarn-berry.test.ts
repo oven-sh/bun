@@ -171,6 +171,36 @@ describe("yarn berry migration", () => {
     await expectFrozenInstall(dir);
   });
 
+  test.concurrent.each(["npm:", "npm:*"])("an empty range that yarn.lock has as %p", async range => {
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      files: {
+        "package.json": JSON.stringify({ name: "berry-empty-range", dependencies: { "no-deps": "" } }),
+        "yarn.lock": yarnLock({
+          "berry-empty-range@workspace:.": [
+            "version: 0.0.0-use.local",
+            'resolution: "berry-empty-range@workspace:."',
+            "dependencies:",
+            `  no-deps: "${range}"`,
+            "languageName: unknown",
+            "linkType: soft",
+          ],
+          [`no-deps@${range}`]: [
+            "version: 1.0.0",
+            'resolution: "no-deps@npm:1.0.0"',
+            "languageName: node",
+            "linkType: hard",
+          ],
+        }),
+      },
+    });
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(["no-deps@1.0.0"]);
+    await expectFrozenInstall(dir);
+  });
+
   test.concurrent("npm: aliases", async () => {
     const dir = await fixture("aliases");
 

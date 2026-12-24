@@ -538,6 +538,7 @@ impl All {
 
     /// Lets a static program take what has arrived for it before a timeout of this heap fires, as it does before its own.
     #[cold]
+    #[inline(never)]
     fn next_behind_static_arrivals(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
         if Bun__StaticTier__takeArrivals() {
             put_static_tasks_first()?;
@@ -546,6 +547,7 @@ impl All {
     }
 
     /// Pop the next due timer.
+    #[inline(always)]
     fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
         self.fire_static_timeouts(drain)?;
         // SAFETY: peek returns a live heap node

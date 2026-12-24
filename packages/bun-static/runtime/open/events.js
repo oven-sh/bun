@@ -270,6 +270,8 @@ provideClass(
     },
     dispatchEvent(event) {
       if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null) {
+        // What a listener throws is reported from here, and an overflow in that would end the process.
+        $needStack();
         event.$$event.isTrusted = false;
         const goesOn = dispatch(this, event);
         if (__mentions.vm) stopIfAsked();
@@ -408,6 +410,8 @@ function announceAbort(signal) {
 }
 function abortSignal(signal, reason) {
   if (signal.$$aborted) return;
+  // As in dispatchEvent.
+  if (signal.$$listeners.length) $needStack();
   [signal.$$aborted, signal.$$abortReason] = [true, reason];
   announceAbort(signal);
 }

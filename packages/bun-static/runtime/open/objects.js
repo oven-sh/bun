@@ -111,8 +111,9 @@ function changePrototype(o, proto) {
   if (proto !== null && !$is(proto, "object")) throwTypeError("Prototype value can only be an object or null");
   if (!$is(o, "object")) return "";
   // The engine stops looking at the first wrapper.
-  if ($is(o, "host") && proto !== o)
-    for (let above = proto; above; above = $prototypeOf(above)) if (above === o) return "cyclic __proto__ value";
+  if (($is(o, "host") && proto !== o) || hasWords(o))
+    for (let above = proto; above; above = $prototypeOf(hasWords(above) ? above.$$target : above))
+      if (above === o) return "cyclic __proto__ value";
   if (isExotic(o))
     return trap(o, "setPrototypeOf", Reflect.setPrototypeOf, proto)
       ? ""
@@ -129,7 +130,7 @@ function changePrototype(o, proto) {
   if (isWatched(o) && isSealedHolder(o))
     throwTypeError("Cannot change the prototype of a built-in in a sealed program");
   if ($state(o) & CLOSED) return READ_ONLY_TEXT;
-  for (let above = proto; above; above = $prototypeOf(above))
+  for (let above = proto; above; above = $prototypeOf(hasWords(above) ? above.$$target : above))
     if (above === o || ($is(above, "host") && engine("inherits", above, o))) return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   (keepSteps(o), keepTimer(o));

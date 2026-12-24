@@ -290,6 +290,7 @@ Object.assign(SYSTEM, {
     return [buffer, buffer.$$detached ? 0 : $c_bytes_offset(viewOnly(view), buffer.$$bytes)];
   },
   slotsOfView: o => [o.$$target, o.$$handler],
+  linkView: (o, real) => void linkReal(objectOnly(o), $any(real)),
   addHiddenSlot: o => void (objectOnly(o).$$isUnusual = true),
   sortWords: (words, isSigned) => $c_typed_sort_words(viewOnly(words), isSigned ? 1 : 0),
   findWords: (words, low, high, from, step) =>

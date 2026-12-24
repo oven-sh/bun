@@ -137,7 +137,42 @@ function unusual(C) {
   );
 }
 
+function cyclic(C) {
+  const cycles = [
+    a => (a.m = a),
+    a => (a[Symbol.for("m")] = [a]),
+    a => ((a.m = new C(1)).m = a),
+    a => Object.setPrototypeOf(a, Object.assign(new C(1), { m: a })),
+    a => (a.buffer.m = a),
+  ];
+  const fresh = link => {
+    const a = C.of(3n, 1n, 2n);
+    return (link(a), a);
+  };
+  const methods = Object.getOwnPropertyNames(TypedArray.prototype).filter(
+    key => key !== "constructor" && typeof new C()[key] === "function",
+  );
+  for (const link of cycles) {
+    for (const key of methods.sort())
+      for (const args of [[], ["1"], [x => x]])
+        try {
+          console.log(key, `${fresh(link)[key](...args)}`);
+        } catch (error) {
+          console.log(key, error.name);
+        }
+    show(
+      () => structuredClone(fresh(link)),
+      () => new Function("a", "/* bun:jsc */ return [a.m === a, a.m?.m === a]")(fresh(link)),
+    );
+  }
+  const a = new C(1);
+  console.log(Reflect.setPrototypeOf(a, a), Reflect.setPrototypeOf(a, Object.create(a)));
+  const above = {};
+  console.log(Reflect.setPrototypeOf(a, above), Reflect.setPrototypeOf(above, a));
+}
+
 console.log("start");
 for (const C of [BigInt64Array, BigUint64Array]) (process.argv[2] ? unusual : usual)(C);
+if (process.argv[2]) [BigInt64Array, BigUint64Array].forEach(cyclic);
 const empty = new Float16Array();
 console.log(empty, (empty[0] = 1.5), empty.length, types.isFloat16Array(empty), new SharedArrayBuffer().byteLength);

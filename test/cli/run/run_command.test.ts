@@ -127,6 +127,34 @@ describe.concurrent.skipIf(!isLinux)("a working directory close to PATH_MAX", ()
   });
 });
 
+// https://github.com/oven-sh/bun/issues/50290
+test.skipIf(isWindows).each([
+  [["run", "go"], ["go"]],
+  [["run", "--silent", "go"], []],
+  [["run", "later"], ["prelater"]],
+  [["pm", "pack", "--dry-run"], ["prepack"]],
+])("%j exits with 1 when the shell cannot be started", async (args, failed) => {
+  using dir = tempDir("run-shell-not-started", {
+    "package.json": JSON.stringify({
+      name: "a",
+      version: "1.0.0",
+      scripts: { go: "echo", prelater: "echo", later: "echo", prepack: "echo" },
+    }),
+    "bin/bash": "#!/missing/interpreter\n",
+  });
+  chmodSync(join(String(dir), "bin/bash"), 0o755);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    cwd: String(dir),
+    env: { ...bunEnv, PATH: join(String(dir), "bin") },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect([...stderr.matchAll(/Failed to run script (\w+)/g)].map(match => match[1])).toEqual(failed);
+  expect(exitCode).toBe(1);
+});
+
 test.if(isWindows)("[windows] A file in drive root runs", async () => {
   const path = "C:\\root-file" + Math.random().toString().slice(2) + ".js";
   try {

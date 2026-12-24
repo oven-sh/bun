@@ -108,6 +108,22 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     await compare("arrivals.mjs", PARTS, calls, { small: ["1"], large: ["300000"], thread: ["8"] });
   });
 
+  test("downloads do not hold up an interval for nothing", async () => {
+    const large = Buffer.alloc(2 ** 26);
+    async function* endless() {
+      for (;;) yield large.subarray(0, 2 ** 22);
+    }
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      fetch: ({ url }) => new Response(url.endsWith("large") ? large : endless()),
+    });
+    const kinds = ["chunks", "polls", "bytes", "write"];
+    const calls = product(kinds, ["static", "engine"], [server.url]);
+    await compare("stalls.mjs", PARTS, calls, Object.fromEntries(kinds.map(kind => [kind, ["true"]])));
+  });
+
   test("a top level that waits for nothing", async () => {
     using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Response("text") });
     const kinds = [

@@ -1,10 +1,13 @@
 // Waiting for descriptors and for threads. It goes on working when the engine takes over the event loop.
 
-const [READABLE, WRITABLE, FAILED, HUNG_UP] = [1, 4, 8, 16];
+const [READABLE, WRITABLE, FAILED, HUNG_UP, POLLRDHUP] = [1, 4, 8, 16, 0x2000];
 const watches = [];
 
 /** Of the watch that was served last. A new one goes on from there, or a chain of them would keep a round from ending. */
 let [lastRound, lastTurns] = [0, 0];
+/** How many watches wait for their task, and whether a timeout waits for those. Each then takes all the turns of a round. */
+let [arrivals, areLate] = [0, false];
+$prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0);
 
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
@@ -20,8 +23,8 @@ class Watch {
   isOfThread = false;
   /** Those that wait for their task. */
   #arrived = 0;
-  /** Whether a timeout waits for that task, which then takes all the turns of its round. */
-  #isLate = false;
+  /** How many more times that task may call back. */
+  spareTurns = 0;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -42,19 +45,30 @@ class Watch {
     return (this.#change(events, this.#isHeld), 0);
   }
   callInTask(events) {
-    if (this.#arrived) this.turns = Infinity;
-    else $prelude.afterPoll(Watch.#call, this);
-    [this.#arrived, this.#isLate] = [events, !!this.round];
+    // Another batch would only make the bursts larger, and more connections would end than their pool keeps.
+    if (this.#arrived || (this.round && this.round === polling.round)) this.turns = Infinity;
+    if (!this.#arrived) ($prelude.afterPoll(Watch.#call, this), arrivals++);
+    [this.#arrived, areLate] = [events, areLate || !!this.round];
   }
   static #call(watch) {
     let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
-    watch.#arrived = 0;
-    for (let left = watch.#isLate ? MAX_TURNS : 0; events; left--) {
+    watch.spareTurns = areLate ? MAX_TURNS : 0;
+    [watch.#arrived, areLate] = [0, --arrivals > 0 && areLate];
+    for (let isSlow = false; events;) {
       ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
-      if (!left) return;
+      if (--watch.spareTurns < 0 || !watch.#isSource) return;
+      // Without the jobs, the input that has piled up becomes one chunk, as in Bun.
+      if (isSlow && events === READABLE && watch.#eventsByNow(POLLRDHUP) === READABLE) continue;
+      const start = $prelude.clock(1);
       $prelude.runJobs();
-      events = watch.#events && !(hasSent && $prelude.hasImmediates()) && $sys.socketEvents(watch.fd, watch.#events);
+      isSlow = $prelude.clock(1) > start + SLOW_JOBS;
+      events = watch.#eventsByNow(0);
     }
+  }
+  #eventsByNow(others) {
+    return !this.#events || (hasSent && $prelude.hasImmediates())
+      ? 0
+      : $sys.socketEvents(this.fd, this.#events | others);
   }
   /** Whether a top-level await waits for it, even if it is not held. */
   expect(isSource) {
@@ -71,6 +85,8 @@ class Watch {
 }
 /** Enough to empty the pipe of a child and to see its end. Descriptors take turns, so the others have had as many. */
 const MAX_TURNS = 6;
+/** In milliseconds. If the program takes that long for a chunk, joining the next ones is worth the copy. */
+const SLOW_JOBS = 0.05;
 /** The answer to what a turn has sent over a socket comes after its immediates. */
 let hasSent = false;
 const noteSent = () => void (hasSent = true);

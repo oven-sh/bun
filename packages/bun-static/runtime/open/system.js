@@ -17,6 +17,7 @@
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
+ * - urgeArrivals() tells that a timeout is due. It returns whether any event of a descriptor waits for its task.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
@@ -1227,10 +1228,12 @@ function drainJobs() {
   if (engineLeads) (leaveRest(Rest.END_OF_BEFORE_EXIT), leaveLoop());
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
 }
+/** Whether no timeout has been due since. */
+let hasJustPolled = false;
 /** Waking the engine is slow, so that serves all that one wait has found. */
 function pollForEngine() {
   let hasEvent = false;
-  hasPosted = tasks.length > 0;
+  [hasPosted, hasJustPolled] = [tasks.length > 0, true];
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
   while (hasEvent && (finishEngineTurn(), hasPosted || !tasks.length))
     runReporting(() => ((hasEvent = false), (hasEvent = !!SYSTEM_HOOKS.pollBatch())));
@@ -1239,9 +1242,17 @@ function pollForEngine() {
 }
 /** Of "catchUp", which the engine takes one by one, since the tasks are best run by its own loop. */
 let stepsLeft = 0;
+/** Returns whether the turn is to end. If that is known, the poll of the next one will do. */
+function putsArrivalsFirst(needsPoll) {
+  needsPoll ||= !hasJustPolled;
+  hasJustPolled = false;
+  while (!needsPoll && pollOnce(0, 0, true));
+  return (!needsPoll && !isEnding() && !!SYSTEM_HOOKS.urgeArrivals?.()) || takeArrivals(true);
+}
 /** Before a timeout of the engine's own. */
 function takeArrivalsForEngine(step) {
-  if (step < STEPS_BEFORE_TIMEOUTS && takeArrivals(true)) guestNews |= Guest.PUTS_TASKS_FIRST;
+  if (step >= STEPS_BEFORE_TIMEOUTS) hasJustPolled = false;
+  else if (putsArrivalsFirst(step + 1 === STEPS_BEFORE_TIMEOUTS)) guestNews |= Guest.PUTS_TASKS_FIRST;
 }
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
 function fireForEngine(spare) {
@@ -1250,11 +1261,13 @@ function fireForEngine(spare) {
   const first = $at(timeouts, 0).$$due;
   if (!hasDueTimeout()) stepsLeft = STEPS_BEFORE_TIMEOUTS;
   if (stepsLeft > 0) {
-    (stepsLeft--, (dueUntil = $max($c_sys_clock(1), first)));
-    takeArrivals(true) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
+    // The last step may not poll, so what has become due since the one before gets steps of its own.
+    if (--stepsLeft > 0) dueUntil = $max($c_sys_clock(1), first);
+    putsArrivalsFirst(false) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
     return restInEngine(false);
   }
   if (!mayFireTimeout()) return;
+  hasJustPolled = false;
   do $at(timeouts, 0).$$fire();
   while (goesOnAlone() && mayFireTimeout() && $at(timeouts, 0).$$due <= first + spare);
 }

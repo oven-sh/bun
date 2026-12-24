@@ -372,7 +372,8 @@ class FileReader {
   }
   /** Reading ahead must not take input that another stream or a thread has been asked for. */
   #givesWay() {
-    if (this.#feed.target !== 0 || this.#isAsked()) return false;
+    // A file is read at a position of its own, and has no event that would make it try again.
+    if (this.#type === FILE || this.#feed.target !== 0 || this.#isAsked()) return false;
     // The event comes again until the thread has taken the input.
     if (someJob(readsInput)) return ($sys.sleepFor(0.05), true);
     return rivals.length > (this.#isRival ? 1 : 0) && rivals.some(other => other.#isAsked());

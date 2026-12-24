@@ -156,6 +156,8 @@ const steps = {
     for (let n = 0; n < 100 && count() > most; n++) (Bun.gc(true), await Bun.sleep(5));
     log(count() <= most);
   },
+  awaitWhole: () => Bun.stdin.bytes(),
+  awaitWholeByPath: () => Bun.file("/dev/stdin").bytes(),
   task: () => Bun.file("/").stat(),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),

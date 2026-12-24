@@ -1,8 +1,8 @@
 // Which input a program gets of stdin, which it leaves for others, and when it ends.
 import { dlopen } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { closeSync, constants, openSync, readSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "../../../test/harness";
 import { buildInParts, hasTier, run } from "./comparing";
 
@@ -160,6 +160,18 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const readers of [`ref ${step}`, `${step} ref`, `lock ${step}`])
       await expectOutput("pipe", `feed ${readers}${" wait feed".repeat(19)} wait end`, /^\w+ "(line \d+\\n){20}"\n$/);
   });
+  test.concurrent.each(["numbers", "/dev/null"])(
+    "the stream of a file goes on while a Blob reads it: %s",
+    async path => {
+      const stdout = `${statSync(resolve(`${directory}`, path)).size}\n`;
+      for (const step of ["awaitWhole", "awaitWholeByPath"])
+        for (const engine of ["", "engine"]) {
+          const script = `"$0" ${engine} lock release ${step} count < ${path}`;
+          const result = await run(["sh", "-c", script, programOf("steps")], `${directory}`);
+          expect({ script, ...result }).toEqual({ script, stdout, stderr: "", exitCode: 0 });
+        }
+    },
+  );
   test.concurrent("the process waits for the read of a later reader", async () => {
     await expectOutput("pipe", "feed line wait line feedLater", /^line line 1\nline line 2\n$/);
     for (const steps of ["read", "lock cross read", "read cross"])

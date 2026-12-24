@@ -47,6 +47,9 @@ pub(super) fn remove_dependencies_from_package_json(
         for list in DependencyGroup::FOUR {
             any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop(), request.name);
         }
+        // On its own, it declares an optional peer.
+        any_changes |=
+            PackageJSONEditor::remove_entry(package_json, b"peerDependenciesMeta", request.name);
     }
     any_changes
 }
@@ -403,7 +406,7 @@ fn update_package_json_and_install_with_manager_with_updates(
 /// Runs after the install. Removes what's left in the root `node_modules` of the packages that the
 /// command removed.
 pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
-    if !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON) {
+    if !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON) || manager.options.lockfile_only {
         return;
     }
     let subcommand = manager.subcommand;
@@ -431,7 +434,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
     let buffers = &manager.lockfile.buffers;
     for request in manager.update_requests.iter() {
         // A path or URL has no name here.
-        if request.name.is_empty() {
+        if !crate::dependency::is_safe_install_folder_name(request.name) {
             continue;
         }
         // Only top-level folders are removed. Nested copies are left alone.

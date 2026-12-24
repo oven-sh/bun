@@ -735,6 +735,54 @@ it.concurrent.each(["../src", "./bar", "file:./bar"])(
   },
 );
 
+it.concurrent.each(["@scope/..", "@scope/."])("bun remove foo %s leaves the other packages", async name => {
+  using dir = tempDir("bun-remove-dots", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ name: "root", dependencies: { foo: "file:./foo", "@scope/bar": "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install")).exitCode).toBe(0);
+
+  await remove(String(dir), "foo", name);
+  expect(existsSync(join(String(dir), "node_modules", "@scope", "bar", "package.json"))).toBe(true);
+});
+
+it.concurrent("bun remove --lockfile-only leaves node_modules", async () => {
+  using dir = tempDir("bun-remove-lockfile-only", {
+    ...localBin("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ name: "root", dependencies: { foo: "file:./foo", bar: "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install")).exitCode).toBe(0);
+
+  const { exitCode } = await remove(String(dir), "foo", "--lockfile-only");
+  expect(await file(join(String(dir), "bun.lock")).text()).not.toContain("foo");
+  expect(existsSync(join(String(dir), "node_modules", "foo", "package.json"))).toBe(true);
+  expect(binEntries(String(dir))).toEqual(binFiles("foo"));
+  expect(exitCode).toBe(0);
+});
+
+it.concurrent("bun remove drops the entry in peerDependenciesMeta", async () => {
+  using dir = tempDir("bun-remove-peer-meta", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({
+      name: "root",
+      peerDependencies: { foo: "file:./foo", bar: "file:./bar" },
+      peerDependenciesMeta: { foo: { optional: true }, bar: { optional: true } },
+    }),
+  });
+
+  const { exitCode } = await remove(String(dir), "foo");
+  expect(await file(join(String(dir), "package.json")).json()).toEqual({
+    name: "root",
+    peerDependencies: { bar: "file:./bar" },
+    peerDependenciesMeta: { bar: { optional: true } },
+  });
+  expect(await file(join(String(dir), "bun.lock")).text()).not.toContain("foo");
+  expect(exitCode).toBe(0);
+});
+
 it.concurrent("bun r is an alias of bun remove", async () => {
   using dir = tempDir("bun-r-alias", {
     ...local("foo"),

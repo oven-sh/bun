@@ -221,7 +221,7 @@ none is if the program has the bundler's semantics (see [Limits](#limits)) or sp
 - They end with the program, and a crash of one ends it. After `SIGKILL` of the main thread, the process 1 has to wait for them.
 - Changing the user or the groups fails with `ENOTSUP`. `process.execve` of an executable file ends all workers for good, even if it then fails.
 - A transferred buffer and a long string are copied, which takes longer than in Bun. So do a `Blob` and a `BigInt64Array`.
-- A `SharedArrayBuffer` that can grow, is of WebAssembly or is above 512 MB cannot be posted. Nor can a `WebAssembly.Module` or a `BlockList`. The CPU profile of a worker is empty.
+- A `SharedArrayBuffer` that can grow, is of WebAssembly or is above 512 MB cannot be posted. Nor can an `ArrayBuffer` of 2 GB, a `WebAssembly.Module` or a `BlockList`. `getEventListeners` misses those of a port that the engine has seen. The CPU profile of a worker is empty.
 - A worker with `eval`, `preload`, `execArgv` or `SHARE_ENV`, or whose script is not in the executable, runs in the engine. It cannot be sent a port of the program's, and hears no broadcast.
 
 All workers run in AOT if the program cannot clone itself when it starts, if `ulimit -v` is below 1 TB, or with `BUN_STATIC_WORKERS=engine`.

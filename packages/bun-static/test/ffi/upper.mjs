@@ -1,5 +1,5 @@
 // A callback keeps so many megabytes, while native code waits for it and has pointers to bytes.
-import { JSCallback, dlopen, ptr, read } from "bun:ffi";
+import { CString, JSCallback, dlopen, ptr, read } from "bun:ffi";
 import { LIBC } from "./common.mjs";
 
 const [megabytes, usesEngine] = process.argv.slice(2);
@@ -27,5 +27,7 @@ const compare = new JSCallback(
 );
 qsort(numbers, COUNT, 8, compare);
 
+const text = Buffer.from("text\0");
+console.log(`${new CString(ptr(text), 1, 2)} ${new CString(ptr(text))}`, text.length);
 console.log(numbers.join(), await Promise.all(waiting));
 console.log(copies.every(({ copy, address, rest }, n) => ptr(copy) === address && copy[0] === n && rest === "=" + n));

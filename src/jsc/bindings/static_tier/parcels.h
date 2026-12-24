@@ -13,7 +13,7 @@ constexpr u32 MIN_LONG_TEXT = 128, RECENT_TEXTS = 64, MAX_INLINE_BYTES = 2048, M
 // As in parcels.js.
 constexpr u32 FIRST_LEAF = 8;
 
-INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : bytes_in(x); }
+INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : std::span((const u8*)BYTES_OF(x), (u64)LEN(x) * (SHORT_TAG(x) == BYTES_TAG ? 1 : element_size(x))); }
 
 // It runs no getter, so it can start again once it knows what is mentioned twice.
 // But parcels.js calls built-ins, which the program may have replaced. So any object may change during "parts_of" and "build".
@@ -208,7 +208,7 @@ struct Reader {
   }
   V elements(void) {
     u32 tag = get<u8>(), count = get<u32>(), size = format_size(tag - I8_TAG);
-    if (!has_room_for_bytes((u64)count * size)) return fail();
+    if (is_too_long(count, size) || !has_room_for_bytes((u64)count * size)) return fail();
     P view = empty_view(tag, prototype_of_views(tag));
     if (count) array_typed(view, count, size, false), contents(BYTES_OF(view), (u64)count * size);
     return P_V(view);

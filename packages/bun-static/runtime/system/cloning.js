@@ -17,6 +17,8 @@ const read = (C, key, o) => Reflect.get(C.prototype, key, o);
 let uncloneable;
 function markAsUncloneable(x) {
   if ($isObject(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x)) (uncloneable ??= new WeakSet()).add(x);
+  // The engine only knows the function of a module that it has been asked for.
+  if ($hasThreads) $prelude.engine("module", "node:worker_threads");
   $inEngine("node:worker_threads.markAsUncloneable")(x);
 }
 

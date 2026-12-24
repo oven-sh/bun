@@ -42,11 +42,13 @@ describe.concurrent.skipIf(!hasTier || isMusl)("bun:ffi", () => {
   });
 
   // AddressSanitizer has its shadow there.
-  test.skipIf(isASAN || targetsASAN).each([
-    { BUN_STATIC_LOWER_HEAP: "6" },
-    { BUN_STATIC_UPPER_HEAP: "always" },
-    { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" },
-  ])("goes on in the upper heap %j", async variables => {
+  test
+    .skipIf(isASAN || targetsASAN)
+    .each([
+      { BUN_STATIC_LOWER_HEAP: "6" },
+      { BUN_STATIC_UPPER_HEAP: "always" },
+      { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" },
+    ])("goes on in the upper heap %j", async variables => {
     using directory = tempDir("bun-static-ffi", {});
     const [entry, exe] = [local("ffi/upper.mjs"), `${directory}/main`];
     await run([bunExe(), local("../cli.ts"), entry, "-o", exe, "--without=inference"], variables);

@@ -144,6 +144,54 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("the Blob of a descriptor has one stream in both tiers", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const [inEngine, keep] = require("node:vm").runInThisContext(process.env.CODE);
+      const [own, crossed] = [file => file.stream(), file => (keep(file), file.stream())];
+      fs.writeFileSync("file", "abc");
+      const open = () => Bun.file(fs.openSync("file"));
+      for (const [first, second] of [[own, inEngine], [inEngine, own], [crossed, inEngine]])
+        for (const file of [open(), new File([open()], "name"), open().slice(1)]) {
+          const stream = first(file);
+          const text = await stream.text();
+          console.log(text, second(file) === stream, await second(file).text().catch(() => "used"));
+        }
+      function dropBlob() {
+        const file = open();
+        return (file.stream().mark = 1), keep(file);
+      }
+      const later = dropBlob();
+      Bun.gc(true), await Bun.sleep(1), Bun.gc(true);
+      console.log(later().mark, await later().text());`,
+      "abc true used\nabc true used\nbc false bc\n".repeat(3) + "1 abc\n",
+      { CODE: "[file => file.stream(), file => () => file.stream()]" },
+    );
+  });
+
+  test("a form's file without a name has none in the engine", async () => {
+    await expectOutput(
+      `const form = new FormData();
+      form.set("a", Bun.file(require("node:fs").openSync("file", "w+")));
+      console.log(require("node:vm").runInThisContext(process.env.CODE)(form.get("a")));`,
+      "undefined\n",
+      { CODE: "file => typeof file.name" },
+    );
+  });
+
+  test("an element of Array.prototype that a query cannot see gets a warning", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `const query = new Bun.SQL(":memory:").unsafe("select ?1 a, ?2 b, ?3 c", ["a", , "c"]);
+        Array.prototype[process.env.INDEX] = "b";
+        await query;`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const stderr = expect.stringContaining("does not see a new element of Array.prototype");
+    expect(await run([output], { INDEX: "1" })).toMatchObject({ stderr, exitCode: 0 });
+    expect(await run([output], { INDEX: "2" })).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
   test("both tiers remember the same size of a Bun.file", async () => {
     await expectOutput(
       `import fs from "node:fs";

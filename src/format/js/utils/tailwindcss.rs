@@ -22,7 +22,7 @@ pub(crate) struct TailwindContext {
     inner_collapse: Collapse,
     /// Which ends of the current template can lose their whitespace, given the `+`s around it.
     outer_collapse: Collapse,
-    /// It's in a call of another function. Strings there aren't sorted.
+    /// It's in a call of another function. Nothing is sorted there.
     pub(crate) is_disabled: bool,
     rules: Rules,
 }
@@ -149,7 +149,6 @@ impl TailwindContext {
                 end: starts_with_white_space(following),
             },
             outer_collapse: Collapse::ALL,
-            is_disabled: false,
             rules: match self.rules {
                 Rules::Oxfmt => Rules::Oxfmt,
                 Rules::Plugin { .. } => Rules::Plugin {
@@ -201,9 +200,7 @@ pub(crate) fn context_of_attribute(name: &[u8], f: &Formatter<'_>) -> Option<Tai
 
 /// The context of the string literal `source`, if it should be sorted. A single class isn't.
 pub(crate) fn context_of_string(source: &[u8], f: &Formatter<'_>) -> Option<TailwindContext> {
-    f.context()
-        .tailwind_context()
-        .filter(|context| !context.is_disabled && has_white_space(source))
+    (f.context().tailwind_context()).filter(|_| has_white_space(source))
 }
 
 /// True if the plugin has already joined the string `e` onto one line by the time Prettier sees it.

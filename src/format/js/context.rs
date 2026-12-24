@@ -207,9 +207,10 @@ impl<'a> JsFormatContext<'a> {
         self.tailwind_contexts.pop();
     }
 
+    /// `None` in a call of a function that doesn't take classes.
     #[inline]
     pub(crate) fn tailwind_context(&self) -> Option<TailwindContext> {
-        self.tailwind_contexts.last().copied()
+        (self.tailwind_contexts.last().copied()).filter(|it| !it.is_disabled)
     }
 
     /// Sets whether the content being written is inside a call to a function that doesn't take classes. Returns the

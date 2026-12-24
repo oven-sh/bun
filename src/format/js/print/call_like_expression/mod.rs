@@ -17,7 +17,7 @@ use crate::{format_args, write};
 
 pub(crate) fn write_call_expression<'a>(e: Expr<'a>, call: Call<'a>, f: &mut Formatter<'a>) {
     let context = context_of_function(call.callee(), f);
-    // Inside a class list, the strings in a call to some other function aren't classes:
+    // Inside a class list, the texts in a call to some other function aren't classes:
     // `cn(a.includes("b c") && "d e")`.
     let was_disabled = match context {
         Some(_) => None,

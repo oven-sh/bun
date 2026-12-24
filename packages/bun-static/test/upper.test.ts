@@ -154,6 +154,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "releases a response that has been dropped",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("unread"), "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main"])).toBe("0\n0\n0");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "may begin within a region",
     async () => {
       using cwd = tempDir("bun-static-upper", {});

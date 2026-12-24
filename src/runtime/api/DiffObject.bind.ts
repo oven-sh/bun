@@ -49,7 +49,10 @@ export const ApplyOptions = b.dictionary(
   { reportedAs: "options", nonObjectAsEmpty: true, allowArray: true },
 );
 
-export const Change = b.dictionary({ value: b.string, added: b.bool, removed: b.bool, count: b.usize });
+export const Change = b.dictionary(
+  { value: b.string.local, added: b.bool, removed: b.bool, count: b.usize },
+  { toJS: true },
+);
 export const ArrayChange = b.dictionary(
   { value: b.jsArray, added: b.bool, removed: b.bool, count: b.usize },
   { toJS: true },
@@ -89,7 +92,7 @@ const texts = { oldText: b.string, newText: b.string } as const;
 const throws = { capability: "heap", throws: true } as const;
 const text = {
   args: { ...texts, options: TextOptions.default({}) },
-  returns: b.array(Change).optional,
+  returns: b.jsArray.optional,
   ...throws,
 } as const;
 

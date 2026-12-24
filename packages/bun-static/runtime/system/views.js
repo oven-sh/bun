@@ -13,6 +13,7 @@ function indexIn(key) {
   // No number starts with a small letter.
   if (typeof key === "string" && key < "a" && (`${+key}` === key || key === "-0")) return +key;
 }
+const bare = d => d && { __proto__: null, ...d };
 const plainElement = value => ({ __proto__: null, value, writable: true, enumerable: true, configurable: true });
 /** An element is read and written in one piece, since a thread of the engine may come to share it. */
 const PAIR = new Int32Array(2);
@@ -82,12 +83,13 @@ class Handler {
   getOwnPropertyDescriptor(target, key) {
     this.updateTarget(target);
     const at = indexIn(key);
-    if (at === undefined) return getOwnPropertyDescriptor(target, key);
+    if (at === undefined) return bare(getOwnPropertyDescriptor(target, key));
     if (this.includes(at)) return plainElement(this.load(at));
   }
   defineProperty(target, key, d) {
     const at = indexIn(key);
-    if (at === undefined) return ((this.isUsual = false), this.changeBoth(Reflect.defineProperty, target, key, d));
+    if (at === undefined)
+      return ((this.isUsual = false), this.changeBoth(Reflect.defineProperty, target, key, bare(d)));
     if (!this.includes(at) || Object.hasOwn(d, "get") || Object.hasOwn(d, "set")) return false;
     if (d.writable === false || d.enumerable === false || d.configurable === false) return false;
     return !Object.hasOwn(d, "value") || this.store(at, d.value);
@@ -126,7 +128,7 @@ function crossing() {
   if (isDetached) twin.buffer.transfer();
   if (!handler.isUsual) {
     for (const key of Reflect.ownKeys(target))
-      if (indexIn(key) === undefined) Reflect.defineProperty(twin, key, getOwnPropertyDescriptor(target, key));
+      if (indexIn(key) === undefined) Reflect.defineProperty(twin, key, bare(getOwnPropertyDescriptor(target, key)));
     Reflect.setPrototypeOf(twin, Reflect.getPrototypeOf(target));
   }
   return (handler.twin = twin);

@@ -245,7 +245,9 @@ function write(x, listed, isOfCopier, extra, portKind) {
     isOfCopier,
   ];
   try {
-    if (!$prelude.writeParcel(x, partsOf, own, isOfCopier)) return false;
+    const isWritten = $prelude.writeParcel(x, partsOf, own, isOfCopier);
+    if (isWritten === undefined) throw typeError();
+    if (!isWritten) return false;
   } finally {
     [handles, ports, isCopy] = [outerHandles, outerPorts, wasCopy];
   }

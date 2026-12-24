@@ -13,6 +13,8 @@ constexpr u32 MIN_LONG_TEXT = 128, RECENT_TEXTS = 64, MAX_INLINE_BYTES = 2048, M
 // As in parcels.js.
 constexpr u32 FIRST_LEAF = 8;
 
+// Unlike is_plain_list, it does not ask what has become of the prototypes.
+INLINE B is_bare_list(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && LAYOUT(v + 16) == list_layout; }
 INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : std::span((const u8*)BYTES_OF(x), (u64)LEN(x) * (SHORT_TAG(x) == BYTES_TAG ? 1 : element_size(x))); }
 
 // It runs no getter, so it can start again once it knows what is mentioned twice.
@@ -34,9 +36,12 @@ struct Writer {
   WTF::Vector<u8, 512> steps = WTF::Vector<u8, 512>(512);
   P at = (P)steps.begin();
 
+  B is_too_large = false;
+  // Without room, the rest of the steps go over the first ones.
   NEVER_INLINE void grow(u64 more) {
     u64 used = at - (P)steps.begin();
-    if (!steps.tryGrow(used + used / 2 + more)) die("out of memory: a message");
+    if (is_too_large || !steps.tryGrow(used + used / 2 + more)) is_too_large = true, used = 0;
+    if (more > steps.size()) die("out of memory: a message");
     at = (P)steps.begin() + used;
   }
   ALWAYS_INLINE void reserve(u64 more) { if (UNLIKELY(at + more > (P)steps.end())) grow(more); }
@@ -108,7 +113,7 @@ struct Writer {
   B object(V o, u32 depth) {
     if (is_repeated(o)) return true;
     if (depth++ > most_depth || is_stack_low()) return false;
-    if (is_plain_list(o) && std::none_of((Stored*)DATA(o), (Stored*)DATA(o) + LEN(o), [](V x) { return x == HOLE; })) return put(List), items(o, 0, depth);
+    if (is_bare_list(o) && std::none_of((Stored*)DATA(o), (Stored*)DATA(o) + LEN(o), [](V x) { return x == HOLE; })) return put(List), items(o, 0, depth);
     if (is_tagged(o, OBJECT_TAG, OBJECT_TAG) && has_plain_class(o))
       if (V plain = unpacked(o); is_in_order(plain, +ACCESSOR | +WITH_SLOT) || is_plain_with_indices(plain)) return record(plain, depth);
     // Nothing else can have the bytes of a view that has no buffer yet.
@@ -125,18 +130,19 @@ struct Writer {
     i32 n = V_i64(x);
     return i64_V(n) == x ? put(Integer, n) : put(Fraction, V_f64(x));
   }
-  B finish(u32 attachments) {
+  V finish(u32 attachments) {
+    if (is_too_large) return 0;
     u64 size = at - (P)steps.begin(), sum = 0;
     for (u32 n = 0; large && n < LEN(large); n++) sum += bytes_to_send(ELEMENT(large, n)).size();
-    if (sum != large_bytes) return false;
+    if (sum != large_bytes) return boolean(false);
     u8* to = Threads::newDraft(sizeof size + size + large_bytes, attachments);
-    if (!to) die("out of memory: a message");
+    if (!to) return 0;
     to = (u8*)mempcpy(mempcpy(to, &size, sizeof size), steps.begin(), size);
     for (u32 n = 0; large && n < LEN(large); n++) {
       auto bytes = bytes_to_send(ELEMENT(large, n));
       to = (u8*)mempcpy(to, bytes.data(), bytes.size());
     }
-    return keep(made), true;
+    return keep(made), boolean(true);
   }
 };
 
@@ -174,7 +180,7 @@ struct Reader {
     V list = note(place, new_list(count));
     while (count-- && !has_failed) {
       V item = value();
-      if (place && !is_plain_list(list)) return fail();
+      if (place && !is_bare_list(list)) return fail();
       part_push(list, item);
     }
     return list;
@@ -271,12 +277,12 @@ RARE void review_windows(Marker& m) {
 
 static void review_shared_buffers(Marker& m) { if (UNLIKELY(Parcels::windows)) Parcels::review_windows(m); }
 
-// Makes the draft, with room for the attachments that "parts_of" lists meanwhile. False if that gives up or throws.
-static B parcel_write(V x, P parts_of, P attachments, V tag_key, V is_copy) {
-  if (!HAS_PARTS) return false;
+// Makes the draft, with room for the attachments that "parts_of" lists meanwhile. False if that gives up or throws, and undefined if it is too large.
+static V parcel_write(V x, P parts_of, P attachments, V tag_key, V is_copy) {
+  if (!HAS_PARTS) return boolean(false);
   for (HashMap<V, u32> repeated;;) {
     Parcels::Writer writer { .parts_of = P_V(parts_of), .most_depth = is_true(is_copy) ? UINT32_MAX : Parcels::MAX_DEPTH, .repeated = repeated, .tag_key = (Key)tag_key };
-    if (!writer.value(x, 0)) return false;
+    if (!writer.value(x, 0)) return boolean(false);
     if (writer.is_second_round || repeated.isEmpty()) return keep(x), writer.finish(LEN(attachments));
   }
 }

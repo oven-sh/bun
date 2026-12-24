@@ -103,6 +103,25 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
         expect((await run([output, way, oddity])).stdout).toBe((await run([bunExe(), source, way, oddity])).stdout);
   });
 
+  test("clone after the prototypes have been changed", async () => {
+    using directory = tempDir("bun-static-workers", {
+      "worker.mjs": "",
+      "change.mjs": "Array.prototype[7] = 1; delete Array.prototype[7];",
+      "main.mjs": `import "./change.mjs";
+        import ${JSON.stringify(join(import.meta.dir, "scenes/clones.mjs"))};
+        new Worker(new URL("./worker.mjs", import.meta.url));
+        const view = new BigInt64Array(2);
+        Object.prototype.get = () => {};
+        view.key = new Proxy(view, {})[1] = 1n;
+        const entries = Object.entries(view);
+        delete Object.prototype.get;
+        console.log(entries);`,
+    });
+    const [source, output] = await build(`${directory}/main.mjs`, String(directory), "--check");
+    for (const oddity of "012")
+      expect((await run([output, "port", oddity])).stdout).toBe((await run([bunExe(), source, "port", oddity])).stdout);
+  });
+
   test("bear with replaced built-ins", async () => {
     using directory = tempDir("bun-static-workers", {});
     const [source, output] = await build("patched.mjs", String(directory), "--check");

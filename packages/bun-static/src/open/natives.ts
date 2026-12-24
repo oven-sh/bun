@@ -136,7 +136,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_stop_jobs: runs("", VOID),
   dyn_distrust_species: runs("", VOID),
   dyn_plan_copy: runs("vf", ANY),
-  parcel_write: runs("vfavv", BOOLEAN),
+  parcel_write: runs("vfavv", ANY),
   parcel_read: runs("f", ANY),
   parcel_open_window: pure("oi", BOOLEAN),
   parcel_view_window: pure("ovii", VOID),

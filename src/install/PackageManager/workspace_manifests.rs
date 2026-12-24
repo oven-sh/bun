@@ -539,6 +539,11 @@ pub(crate) fn relation_graph(
                     sbuf,
                 )
                 .and_then(|path| index_by_path.get(path.slice(sbuf)).copied()),
+                DependencyValue::Folder(folder) => index_by_path.get(folder.slice(sbuf)).copied(),
+                DependencyValue::Symlink(target) => {
+                    crate::dependency::linked_folder(target.slice(sbuf))
+                        .and_then(|folder| index_by_path.get(folder).copied())
+                }
                 _ => None,
             };
             let Some(to) = to else {

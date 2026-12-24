@@ -9,11 +9,11 @@ use bun_paths::{MAX_PATH_BYTES, Path, from_portable, to_portable};
 
 use crate::Position;
 use crate::bun_fs::FileSystem;
-use crate::dependency::Behavior;
+use crate::dependency::{Behavior, linked_folder};
 use crate::lockfile::Lockfile;
 use crate::lockfile::package::PackageColumns as _;
 use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
-use crate::{PackageID, PackageNameHash};
+use crate::{OptionalPackageID, PackageID, PackageNameHash};
 
 pub struct Candidate<'a> {
     pub name: &'a [u8],
@@ -429,6 +429,25 @@ impl WorkspaceGraph {
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
 
+        let string_buf = lockfile.buffers.string_bytes.as_slice();
+        let mut by_path: HashMap<&[u8], Position> = HashMap::with_capacity(n);
+        for (res, name_hash) in pkg_resolutions.iter().zip(name_hashes) {
+            if let ResolutionKind::Workspace(workspace) = res.kind()
+                && let Some(&i) = by_hash.get(name_hash)
+            {
+                by_path.insert(workspace.slice(string_buf), Position::new(i as usize));
+            }
+        }
+        // A `file:` or `link:` path to the folder of a workspace.
+        let candidate_at = |pkg_id: OptionalPackageID| {
+            let folder = match pkg_resolutions.get(pkg_id)?.kind() {
+                ResolutionKind::Folder(folder) => folder.slice(string_buf),
+                ResolutionKind::Symlink(target) => linked_folder(target.slice(string_buf))?,
+                _ => return None,
+            };
+            by_path.get(folder).copied()
+        };
+
         let candidate_of: IdVec<PackageID, Option<Position>> = pkg_resolutions
             .iter()
             .zip(name_hashes)
@@ -454,7 +473,9 @@ impl WorkspaceGraph {
                 if dep.behavior == Behavior::WORKSPACE {
                     continue;
                 }
-                let Some(&Some(to)) = candidate_of.get(dep_pkg) else {
+                let Some(to) = (candidate_of.get(dep_pkg).copied().flatten())
+                    .or_else(|| candidate_at(dep_pkg))
+                else {
                     continue;
                 };
                 if to == from {

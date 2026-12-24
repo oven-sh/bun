@@ -416,6 +416,23 @@ test.concurrent.each<[string, Workspace[]]>([
   await expectAddedOnlyTo(dir, before, edited);
 });
 
+test.concurrent.each(["link:../pkg-a", "file:../pkg-a"])("a relation follows %s to a workspace", async spec => {
+  const dir = await makeMonorepo({
+    "api": { name: "api", dependencies: { a: spec } },
+    "pkg-a": { name: "pkg-a", dependencies: { "a-dep": "1.0.1" } },
+  });
+
+  expect((await run(["install", "--filter", "api..."], dir, { linker: "isolated" })).exitCode).toBe(0);
+  expect(await exists(join(dir, "packages", "pkg-a", "node_modules", "a-dep", "package.json"))).toBeTrue();
+
+  const before = await allPackageJsonTexts(dir);
+  const { stderr, exitCode } = await run(["add", "no-deps", "--filter", "...^pkg-a"], dir);
+  expect(stderr).not.toContain("error:");
+  expect(exitCode).toBe(0);
+
+  await expectAddedOnlyTo(dir, before, ["api"]);
+});
+
 test.concurrent("a negated relation subtracts the whole closure", async () => {
   {
     const dir = await makeMonorepo(GRAPH);

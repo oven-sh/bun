@@ -591,6 +591,11 @@ pub(crate) fn is_link_path(target: &[u8]) -> bool {
     !target.is_empty() && !strings::is_npm_package_name(target)
 }
 
+/// The directory that a stored `link:` target names, spelled like the path of a workspace.
+pub(crate) fn linked_folder(target: &[u8]) -> Option<&[u8]> {
+    is_link_path(target).then(|| bun_paths::without_leading_dot_slash(target))
+}
+
 /// Why the resolver and both linkers refuse one (`Lockfile::is_trusted_folder_dependency`).
 pub(crate) const LINK_PATH_RULE: &str =
     "only the root package.json, a workspace, or a top-level override may link to a path";

@@ -102,6 +102,7 @@ pub struct TranspileSettings {
     pub jsx: JsxSettings,
     pub experimental_decorators: bool,
     pub emits_decorator_metadata: bool,
+    pub preserves_imports_not_used_as_values: bool,
     pub use_define_for_class_fields: Option<bool>,
     pub bun_run_assigns_class_fields: bool,
 }
@@ -249,6 +250,7 @@ struct ParsedConfig {
     paths_directory: Vec<u8>,
     jsx: JsxFields,
     emits_decorator_metadata: Option<bool>,
+    preserves_imports_not_used_as_values: Option<bool>,
     experimental_decorators: Option<bool>,
     use_define_for_class_fields: Option<bool>,
     has_compiler_options: bool,
@@ -273,6 +275,12 @@ impl ParsedConfig {
             .filter(|text| !text.is_empty())
             .map(|text| join(config_dir, &text));
         let paths = get_first(options, b"paths").and_then(Json::as_object);
+        let is_verbatim = bool_entry(options, b"verbatimModuleSyntax");
+        let preserves_imports = match string_entry(options, b"importsNotUsedAsValues") {
+            Some(b"preserve" | b"error") => Some(true),
+            Some(b"remove") => is_verbatim.or(Some(false)),
+            _ => is_verbatim,
+        };
         ParsedConfig {
             extends,
             paths: paths.map(|entries| parse_paths(entries, config_dir, has_base_url)),
@@ -280,6 +288,7 @@ impl ParsedConfig {
             base_url,
             jsx: JsxFields::parse(options),
             emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata"),
+            preserves_imports_not_used_as_values: preserves_imports,
             experimental_decorators: bool_entry(options, b"experimentalDecorators"),
             use_define_for_class_fields: bool_entry(options, b"useDefineForClassFields"),
             has_compiler_options: true,
@@ -297,6 +306,9 @@ impl ParsedConfig {
         self.emits_decorator_metadata = self
             .emits_decorator_metadata
             .or(parent.emits_decorator_metadata);
+        self.preserves_imports_not_used_as_values = self
+            .preserves_imports_not_used_as_values
+            .or(parent.preserves_imports_not_used_as_values);
         self.experimental_decorators = self
             .experimental_decorators
             .or(parent.experimental_decorators);
@@ -403,6 +415,8 @@ impl<'h> Resolver<'h> {
             },
             experimental_decorators: stated.experimental_decorators == Some(true),
             emits_decorator_metadata: stated.emits_decorator_metadata == Some(true),
+            preserves_imports_not_used_as_values: stated.preserves_imports_not_used_as_values
+                == Some(true),
             use_define_for_class_fields: stated.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         });
@@ -524,6 +538,8 @@ impl<'h> Resolver<'h> {
             },
             experimental_decorators: config.experimental_decorators == Some(true),
             emits_decorator_metadata: config.emits_decorator_metadata == Some(true),
+            preserves_imports_not_used_as_values: config.preserves_imports_not_used_as_values
+                == Some(true),
             use_define_for_class_fields: config.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         })

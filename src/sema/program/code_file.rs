@@ -448,6 +448,7 @@ fn analyze<'s, 'r>(
         jsx_fragment_root: root(&file_jsx.fragment),
         jsx_paths: [written(&file_jsx.factory), written(&file_jsx.fragment)],
         emits_decorator_metadata: settings.emits_decorator_metadata,
+        preserves_imports_not_used_as_values: settings.preserves_imports_not_used_as_values,
         hoists_top_level_variables: host.hoists_top_level_variables(path),
         object_prototype_takes_names: host.object_prototype_takes_names(),
     };

@@ -246,6 +246,7 @@ impl Options<'_, '_> {
                 commonjs_at_runtime: f.commonjs_at_runtime,
                 unwrap_commonjs_to_esm: f.unwrap_commonjs_to_esm,
                 emit_decorator_metadata: f.emit_decorator_metadata,
+                preserve_imports_not_used_as_values: f.preserve_imports_not_used_as_values,
                 standard_decorators: f.standard_decorators,
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
@@ -315,6 +316,8 @@ impl Options<'_, '_> {
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
         self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
         self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
+        self.features.preserve_imports_not_used_as_values =
+            config.preserve_imports_not_used_as_values == Some(true);
         // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
         self.features.standard_decorators = !self.ts
             || !(config.experimental_decorators == Some(true)

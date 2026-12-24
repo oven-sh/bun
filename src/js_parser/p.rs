@@ -6938,9 +6938,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The lookup of a name missed a declaration below its class, which so lacks this use.
     /// It counts where a type below names it too: without that, an import of a type would stop linking.
     fn count_use_of_name_declared_below(&mut self, ref_: Ref) {
-        if self.is_control_flow_dead
-            || (self.symbols[ref_.inner_index() as usize].namespace_alias).is_some()
-        {
+        if (self.symbols[ref_.inner_index() as usize].namespace_alias).is_some() {
             return;
         }
         let name = self.load_name_from_ref(ref_);
@@ -6951,9 +6949,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if let Some(declared) = declared
             && declared != ref_
             && self.is_named_by_metadata_type.contains(declared)
-            && self.ts_use_counts[declared.inner_index() as usize] != 0
         {
-            self.symbols[declared.inner_index() as usize].use_count_estimate += 1;
+            self.ts_use_counts[declared.inner_index() as usize] += 1;
+            self.note_metadata_use(declared);
+            if !self.is_control_flow_dead {
+                self.symbols[declared.inner_index() as usize].use_count_estimate += 1;
+            }
         }
     }
 

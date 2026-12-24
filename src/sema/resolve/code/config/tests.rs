@@ -462,6 +462,7 @@ fn settings_start_from_command_line() {
         jsx: JsxSettings::default(),
         experimental_decorators: false,
         emits_decorator_metadata: false,
+        preserves_imports_not_used_as_values: false,
         use_define_for_class_fields: None,
         bun_run_assigns_class_fields: false,
     };

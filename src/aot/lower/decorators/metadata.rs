@@ -188,7 +188,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let found = find_metadata_reference(references, MetadataReference::TypeName(node));
         debug_assert!(
             found.is_some(),
-            "the binder records the binding of every visited name"
+            "the binder records the binding of every serialized name"
         );
         let found = found?;
         Some(MetadataRoot {

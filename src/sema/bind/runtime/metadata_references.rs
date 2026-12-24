@@ -8,7 +8,7 @@ use crate::bind::decorator_metadata::{
 };
 use crate::bind::{ClassOwner, ScopeId};
 use crate::hir::*;
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort};
 use smallvec::SmallVec;
 
 struct PendingReference {
@@ -19,12 +19,16 @@ struct PendingReference {
 }
 
 #[derive(Default)]
-struct SerializedGlobals {
+struct SerializedNames {
     first_members: SmallVec<[(MetadataGlobal, MemberId); 9]>,
+    type_names: FxHashSet<TypeNodeId>,
 }
 
-impl SerializedGlobals {
+impl SerializedNames {
     fn add(&mut self, member: MemberId, metadata: Metadata) {
+        if let Metadata::Name(node) | Metadata::QualifiedName(node) = metadata {
+            self.type_names.insert(node);
+        }
         for global in metadata.serialized().globals().into_iter().flatten() {
             if !self.first_members.iter().any(|entry| entry.0 == global) {
                 self.first_members.push((global, member));
@@ -48,9 +52,9 @@ impl SerializedGlobals {
     }
 }
 
-fn collect_class(collector: &mut MetadataCollector<'_, '_>, class: ClassId) -> SerializedGlobals {
+fn collect_class(collector: &mut MetadataCollector<'_, '_>, class: ClassId) -> SerializedNames {
     let hir = collector.hir;
-    let mut serialized = SerializedGlobals::default();
+    let mut serialized = SerializedNames::default();
     let mut has_constructor_implementation = false;
     for member in hir[class].members.iter() {
         let node = hir[member];
@@ -103,7 +107,9 @@ impl ReferencePass<'_, '_> {
         let mut collector = MetadataCollector::new(hir);
         let serialized = collect_class(&mut collector, class);
         for visited in collector.visited() {
-            if let Some(name) = first_name(hir, visited.node) {
+            let keeps_import = self.options.preserves_imports_not_used_as_values
+                || serialized.type_names.contains(&visited.node);
+            if keeps_import && let Some(name) = first_name(hir, visited.node) {
                 pending.push(PendingReference {
                     reference: MetadataReference::TypeName(visited.node),
                     scope: class_scope,

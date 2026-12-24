@@ -508,10 +508,75 @@ describe("an import that only decorator metadata reads", () => {
       `,
     });
     expect(await buildAndRun(String(dir), flags)).toEqual({
-      stdout: "evaluated\nArray,Object,Object,Array,Array\nString,class\nArray,Array,class\nObject,class\n",
+      stdout: "Array,Object,Object,Array,Array\nString,class\nArray,Array,class\nObject,class\n",
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["not bundled", ["--no-bundle"]],
+    ["bundled", ["--target=bun"]],
+  ])("needs no module if no metadata names it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "item.d.ts": `export interface Item {}`,
+      "node_modules/only-types/package.json": `{ "name": "only-types", "types": "index.d.ts" }`,
+      "node_modules/only-types/index.d.ts": `export default interface Default {} export interface Item {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import { Item } from "./item";
+        import Default, * as All from "only-types";
+        class Foo { @dec method(a: Item[], b: Default[], c: All.Item[]) {} }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array,Array,Array\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["bundled", ["--target=bun"]],
+  ])("runs its module under an inherited verbatimModuleSyntax: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "base.json": `{ "compilerOptions": { "verbatimModuleSyntax": true } }`,
+      "tsconfig.json": `{ "extends": "./base.json", "compilerOptions": { "emitDecoratorMetadata": true } }`,
+      "unused.ts": `console.log("evaluated"); export class Unused {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import { Unused } from "./unused.ts";
+        class Foo { @dec method(a: Unused[]) {} }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "evaluated\nArray\n", stderr: "", exitCode: 0 });
+  });
+
+  const byName = `import { A } from "m";`;
+  const bare = `import"m";`;
+  const array = `${byName} class B { @dec a: A[] }`;
+  test.each([
+    [array, {}, undefined],
+    [`${byName} class B { @dec a: A | string }`, {}, undefined],
+    [`${byName} class B { @dec a: A["a"] }`, {}, undefined],
+    [`${byName} class B<T> { @dec a: T extends A ? 1 : 2 }`, {}, undefined],
+    [`${byName} class B { @dec declare a: A }`, {}, undefined],
+    [`${byName} declare class B { @dec a: A }`, {}, undefined],
+    [`${byName} @dec class B { constructor(a: A); constructor(a: any) {} }`, {}, undefined],
+    [`${array} class C { @dec a: A }`, {}, byName],
+    [`${array} new A()`, {}, byName],
+    [`${array} if (false) new A()`, {}, bare],
+    [`if (false) { class C { @dec a: A } } ${array}`, {}, bare],
+    [array, { verbatimModuleSyntax: true }, bare],
+    [array, { verbatimModuleSyntax: false }, undefined],
+    [array, { importsNotUsedAsValues: "preserve" }, bare],
+    [array, { importsNotUsedAsValues: "error" }, bare],
+    [array, { importsNotUsedAsValues: "remove" }, undefined],
+  ])("%s with %j leaves %s", (code, options, expected) => {
+    const tsconfig = JSON.stringify({ compilerOptions: { emitDecoratorMetadata: true, ...options } });
+    const importWith = (trimUnusedImports: boolean) =>
+      new Bun.Transpiler({ loader: "ts", trimUnusedImports, tsconfig }).transformSync(code).match(/import.*"m";/)?.[0];
+    expect([importWith(true), importWith(false)]).toEqual([expected, byName]);
   });
 
   test.concurrent.each([

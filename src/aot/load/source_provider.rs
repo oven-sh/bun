@@ -412,7 +412,7 @@ pub fn ts_config_of(settings: &TranspileSettings) -> TSConfig {
         emit_decorator_metadata: Some(settings.emits_decorator_metadata),
         experimental_decorators: Some(settings.experimental_decorators),
         use_define_for_class_fields: settings.use_define_for_class_fields,
-        ..Default::default()
+        preserve_imports_not_used_as_values: Some(settings.preserves_imports_not_used_as_values),
     }
 }
 

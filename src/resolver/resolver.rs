@@ -1921,6 +1921,9 @@ impl<'a> Resolver<'a> {
                     settings.use_define_for_class_fields = tsconfig
                         .use_define_for_class_fields
                         .or(settings.use_define_for_class_fields);
+                    settings.preserve_imports_not_used_as_values = tsconfig
+                        .preserve_imports_not_used_as_values
+                        .or(settings.preserve_imports_not_used_as_values);
                     result.ts_config = settings;
                 }
             }

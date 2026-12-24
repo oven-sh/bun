@@ -600,9 +600,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     Metadata::MBoolean
                                 } else {
                                     let ref_ = self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref;
-                                    self.note_metadata_use(ref_);
-                                    // It keeps the module, and `record_metadata_use` the name
+                                    // `record_metadata_use` counts it if it is what the annotation comes to
                                     self.ignore_usage(ref_);
+                                    if self.options.features.preserve_imports_not_used_as_values {
+                                        self.note_metadata_use(ref_);
+                                    } else {
+                                        self.ts_use_counts[ref_.inner_index() as usize] -= 1;
+                                    }
                                     self.is_named_by_metadata_type.insert(ref_);
                                     Metadata::MIdentifier(ref_)
                                 };

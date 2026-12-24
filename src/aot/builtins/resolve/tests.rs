@@ -239,6 +239,7 @@ fn with_parts<R>(
             jsx_paths: [hir.jsx_pragmas.factory, hir.jsx_pragmas.fragment_factory]
                 .map(|written| written.is_some().then_some(written)),
             emits_decorator_metadata: setup.emits_decorator_metadata,
+            preserves_imports_not_used_as_values: false,
             hoists_top_level_variables: false,
             object_prototype_takes_names: false,
         }),

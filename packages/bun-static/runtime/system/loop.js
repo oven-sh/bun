@@ -9,10 +9,16 @@ let [lastRound, lastTurns] = [0, 0];
 let [arrivals, areLate] = [0, false];
 /** While the engine leads: the descriptors that have had events since the poll of this turn, or have begun to wait. */
 const recent = [];
+/** There may be no poll for a long time. */
+const MAX_RECENT = 1024;
+function noteRecent(watch) {
+  if (!watch.isOfThread && $prelude.engineLeads() && recent.length < MAX_RECENT) recent.push(watch.fd);
+}
 /** Whether the batch may have more, and whether the poll of this turn has only gone on with an old one. */
 let [hasLeftovers, isPollStale] = [false, false];
 /** Unlike the arrivals, those need a poll for each read. */
 function othersHaveMore() {
+  if (recent.length === MAX_RECENT) return true;
   while (recent.length) {
     const watch = watches[recent.pop()];
     if (watch && !watch.isOfThread && $sys.socketEvents(watch.fd, watch.events)) return true;
@@ -55,7 +61,7 @@ class Watch {
     if (error && events) return error;
     while (watches.length <= this.fd) watches.push(undefined);
     watches[this.fd] = events ? this : undefined;
-    if (events && !this.isOfThread && $prelude.engineLeads()) recent.push(this.fd);
+    if (events) noteRecent(this);
     return (this.#change(events, this.#isHeld), 0);
   }
   callInTask(events) {
@@ -111,7 +117,7 @@ function serve(event, round) {
   if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   [lastRound, lastTurns] = [round, watch.turns];
-  if (!watch.isOfThread && $prelude.engineLeads()) recent.push(watch.fd);
+  noteRecent(watch);
   if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
   else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;

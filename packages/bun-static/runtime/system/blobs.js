@@ -86,7 +86,12 @@ function amendedBlob(real, part) {
 function realBlobOf(part, file) {
   const { range, name, lastModified } = part;
   const real = amendedBlob(range ? (file ?? $inEngine("Bun.file")(range.store.target)) : realBytesOf(part), part);
-  if (part.isFile) return constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
+  if (part.isFile) {
+    const made = constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
+    // That of a form may have no name.
+    if (part.shownName === undefined) made.name = undefined;
+    return made;
+  }
   if (name !== undefined) real.name = name;
   return real;
 }

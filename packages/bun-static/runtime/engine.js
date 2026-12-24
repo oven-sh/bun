@@ -2775,12 +2775,15 @@ function bridge(roots, units, open) {
       newResponse: (body, statusText, headers, method) =>
         OPERATIONS.new(Response, body, { __proto__: null, statusText, headers, method }),
       /** Undefined unless all items are flat, like the rows of a query. So nothing of the program runs. */
-      textOfRows(list) {
-        if (!isInert(list) || "toJSON" in list) return;
+      textOfRows(list, from = 0, to) {
+        if (!isInert(list) || "toJSON" in list || to > list.length) return;
         // To ask for the getter of each would make a string of its index.
         const isPlain = binding.hasPlainElements(list);
-        for (let n = 0; n < list.length; n++) if (!isFlat(isPlain ? list[n] : dataAt(list, n))) return;
-        return stringify(list);
+        for (let n = from; n < (to ?? list.length); n++) if (!isFlat(isPlain ? list[n] : dataAt(list, n))) return;
+        if (!to) return stringify(list);
+        const portion = [];
+        for (let n = from; n < to; n++) portion.push(list[n]);
+        return stringify(portion).slice(1, -1);
       },
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),

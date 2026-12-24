@@ -93,4 +93,10 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     using server = await serve("engine", 0);
     expect(await server.ask("/bytes", Buffer.alloc(7e7, 1))).toBe("140000026");
   }, 60_000);
+
+  test("the text of a long list from the engine is not in both heaps", async () => {
+    using server = await serve("engine", 1700);
+    expect(await server.ask("/bytes", Buffer.alloc(9.44e7, 255))).toBe("377600026");
+    expect(+(await server.ask("/peak"))).toBeLessThan(1700);
+  }, 60_000);
 });

@@ -1019,6 +1019,12 @@ impl<'a> Tokenizer<'a, '_> {
                 value: value.map(|value| value.of(text)),
             });
         }
+        // The `>` of `a=<%= b %>` isn't the end of the start tag.
+        if let Some(tag) = self.text[start..self.pos].strip_suffix(b"%")
+            && strings::rsplit_once(tag, b"<%").is_some_and(|it| !strings::contains(it.1, b"%>"))
+        {
+            return Err(self.error(start));
+        }
         let kind = if self.attempt_char_code(47) {
             TokenType::TagOpenEndVoid
         } else {

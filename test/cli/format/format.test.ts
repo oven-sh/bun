@@ -4992,6 +4992,32 @@ function f(a, b, c, d) {}
     expect(result.exitCode).toBe(0);
   });
 
+  test("leaves a tag of a template language that is a value without quotes in one piece", async () => {
+    const kept = {
+      "a.html": "<a href={{ a }}>b</a>\n",
+      "b.html": '<a class="a" href={% b %} id=c>d</a>\n',
+      "c.html": "<a href={{a}}{{ b }}>c</a>\n",
+    };
+    const quoted = (quote: string) => ({
+      "d.html": `<a href="{{" id=${quote}a${quote}>b</a>\n`,
+      "e.html": `<a href=${quote}{{a}}${quote}>b</a>\n`,
+      "f.html": `<hr id="<%= a %>" width=${quote}1%${quote} />\n`,
+      "g.html": `<a id="<%= a %>" width=${quote}1%${quote}>b</a>\n`,
+    });
+    const files = { ...kept, ...quoted("") };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...kept, ...quoted('"') });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("refuses a start tag that would end at the > of a %>", async () => {
+    const files = { "a.html": "<input value=<%= a %>>\n", "b.html": "<a href=<%=a%>>b</a>\n" };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.stderr).toContain('Opening tag "input" not terminated.');
+    expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(2);
+  });
+
   test("formats MDX like Prettier, with and without an .oxfmtrc.json", async () => {
     const files = { "a.mdx": "import   A from 'a'\n\n#   b\n\n<A   c='d'/>\n" };
     const printed = 'import A from "a";\n\n# b\n\n<A c="d" />\n';

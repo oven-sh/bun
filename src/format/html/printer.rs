@@ -745,7 +745,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             }
             match next {
                 // The words of `{% if a == b %}c{% endif %}` aren't attributes.
-                InStartTag::Attribute(attr) if can_have_tags && Words::is_tag_in(&attr.name) => {
+                InStartTag::Attribute(attr) if can_have_tags && Words::is_tag_in(attr) => {
                     let rest = attr.span.start as usize..end_of_attributes as usize;
                     self.out.text(&options.original_text[rest]);
                     break;
@@ -852,9 +852,16 @@ impl<'t> Words<'t> {
         (b"<%", b"%>"),
     ];
 
-    /// True if a tag starts in `text`.
-    fn is_tag_in(text: &[u8]) -> bool {
-        (Self::TAGS.iter()).any(|(opening, _)| strings::contains(text, opening))
+    /// True if a tag starts in the name of `attr`, or in a value without quotes that ends before it does: `a={{ b }}`.
+    fn is_tag_in(attr: &Attribute<'_>) -> bool {
+        let len_with_quotes = attr.value_span.map(|it| it.len() as usize);
+        let unquoted =
+            (attr.value.filter(|it| Some(it.len()) == len_with_quotes)).unwrap_or_default();
+        Self::TAGS.iter().any(|(opening, closing)| {
+            strings::contains(&attr.name, opening)
+                || strings::last_index_of(unquoted, opening)
+                    .is_some_and(|at| !strings::contains(&unquoted[at..], closing))
+        })
     }
 
     fn new(text: &'t [u8], has_tags: bool) -> Self {

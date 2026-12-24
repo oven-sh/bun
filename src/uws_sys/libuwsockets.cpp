@@ -688,6 +688,11 @@ extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
   return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
 }
 
+extern "C" bool uws_socket_is_h2(us_socket_t *socket)
+{
+  return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
+}
+
 extern "C" uint32_t uws_h2_last_stream_if_behind(us_socket_t *socket)
 {
   auto *connection = uWS::Http2Context::connection(socket);

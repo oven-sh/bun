@@ -33,6 +33,7 @@
 #include "Http3Request.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -610,6 +611,9 @@ struct Http2Context {
 
     std::vector<Http2Connection::Pin> sweepList;
 
+    /* Tells these sockets from others. Naming the table itself would link all of its handlers. */
+    static inline std::atomic<const us_socket_vtable_t *> usedVtable;
+
     static Http2Connection *connection(us_socket_t *s) {
         return *(Http2Connection **) us_socket_ext(s);
     }
@@ -621,6 +625,7 @@ struct Http2Context {
 
     Http2Context(Loop *loop, unsigned idleTimeoutS, uint64_t maxRequestBodySize) : loop(loop), idleTimeoutS(idleTimeoutS), maxRequestBodySize(maxRequestBodySize) {
         us_socket_group_init(&group, (us_loop_t *) loop, &vtable, this);
+        usedVtable.store(&vtable, std::memory_order_relaxed);
     }
 
     ~Http2Context() {

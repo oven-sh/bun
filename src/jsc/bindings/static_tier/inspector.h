@@ -187,7 +187,7 @@ public:
     for (u32 bin = 0; bin < ALL_BINS; bin++) settle_run(bin);
     each_page([&](u64 n, Page& page) {
       if (!page.size) return put_bit(used, page.head * PAGE, true);
-      if (HAS_PARTS && page.bin < BINS && page.size > MAX_COPIED && SWEPT(page) && !count_bits(used, n) && !count_bits(skipped, n) && !count_bits(poisoned, n) && &page != state.current[page.bin])
+      if (page.bin < BINS && page.size > MAX_COPIED && SWEPT(page) && !count_bits(used, n) && !count_bits(skipped, n) && !count_bits(poisoned, n) && &page != state.current[page.bin])
         for (u32 at = 0; at < SWEPT(page); at += page.size) put_bit(used, n * PAGE + at, true);
     });
     for (u32 bin = 0; bin < ALL_BINS; bin++)

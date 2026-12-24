@@ -57,6 +57,11 @@ static P long_string(u64 length, u32 wide) {
   is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = !PAGE_OF(s)->size;
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }
+// The short ropes of "has_many_copies" would take a page each. To take one of the last pages for cells may collect, which only parts allow here.
+static P string_for_rope(u64 length, u32 wide) {
+  B shares_page = HAS_PARTS || (length > MAX_COPIED && !is_prebuilding && page_top * PAGE + (2 << 20) < heap_end());
+  return shares_page ? string_apart(length, wide) : long_string(length, wide);
+}
 // The longer piece of a sum, of that piece and so on, while they are a good part of it. These are the earlier states of a string that grows.
 struct Spine {
   P piece;
@@ -90,7 +95,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   if (u64 end = main.from + main.length; sum.claims_room()) copy_range(sum.data, wide, s, 0, main.from), copy_range(sum.data + (end << wide), wide, s, end, length - end);
   else {
     if (UNLIKELY(s == cramped.rope) && (sum.growing = false, !cramped.fits)) return;
-    sum.outgrows(), sum.move(HAS_PARTS ? string_apart : long_string), (is_draft(s) ? copy_draft : copy_range)(sum.data, wide, s, 0, length);
+    sum.outgrows(), sum.move(string_for_rope), (is_draft(s) ? copy_draft : copy_range)(sum.data, wide, s, 0, length);
     copying_credit = i64_min(copying_credit + 32 * length, 16 << 20), last_flattened = length << wide;
   }
   for (Spine next { s }; next.is_long() && is_rope(s = next.piece) && !is_compressed(s) && IS_WIDE(s) == wide;) {

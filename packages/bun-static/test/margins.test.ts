@@ -12,6 +12,7 @@ const LIMITS = {
   chunks: { chunks: 280, others: 0 },
   gifts: { keys: 460, indices: 400, members: 0, records: 0, yaml: 0 },
   indices: { order: 0, copy: 250 },
+  prefixes: { read: 450 },
   sharing: { lifetimes: 0 },
   trays: { changes: 0, columns: 270, kinds: 280, escaped: 470, listed: 250 },
 };

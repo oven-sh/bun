@@ -1641,6 +1641,15 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("keeps a tag of EJS in a selector as it is", async () => {
+    // Prettier 3.9.9 prints `.a-<%= b % > __c`.
+    const kept = ".a-<%= b %>__c {\n  d: e;\n}\n";
+    const files = { "a.css": kept, "a.scss": kept, "a.less": kept, "b.css": "a[b='<%= c %>']>.d\\%>e{f:g}\n" };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...files, "b.css": 'a[b="<%= c %>"] > .d\\% > e {\n  f: g;\n}\n' });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

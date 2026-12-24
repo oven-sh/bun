@@ -42,6 +42,8 @@ static WORD_END: ByteSet = ByteSet::new(b" \n\t\r()*:;@!&'\"+|~>,[]\\/");
 fn tokenize(css: &[u8], tokens: &mut Vec<Token>) -> Result<(), ParseError> {
     tokens.clear();
     let mut pos = 0;
+    // No `<%` is before it.
+    let mut searched = 0;
     while let Some(&code) = css.get(pos) {
         let (kind, end);
         match code {
@@ -53,6 +55,13 @@ fn tokenize(css: &[u8], tokens: &mut Vec<Token>) -> Result<(), ParseError> {
                 (kind, end) = (TokenKind::Space, at);
             }
             b'+' | b'>' | b'~' | b'|' => {
+                // A tag of EJS or ERB. Prettier prints `.<%= a % >` for `.<%= a %>`.
+                if code == b'>' && css[..pos].ends_with(b"%") && !css[..pos].ends_with(b"\\%") {
+                    if bun_core::strings::contains(&css[searched..pos], b"<%") {
+                        return Err(ParseError);
+                    }
+                    searched = pos;
+                }
                 let mut at = pos + 1;
                 while matches!(css.get(at), Some(b'+' | b'>' | b'~' | b'|')) {
                     at += 1;

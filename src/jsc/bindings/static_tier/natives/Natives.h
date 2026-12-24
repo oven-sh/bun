@@ -251,6 +251,8 @@ inline unsigned pacedJobs;
 void finishReadsBefore(Arguments call);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
+// For a job that has found no descriptor. Returns whether another may have closed one since.
+bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);

@@ -125,9 +125,16 @@ static Value fileJob(std::string name, Argument file, Argument other, double a, 
     List list;
     list.reserve(20);
     int error = Bun__StaticFiles__call(request, { &list });
-    // Bun raises the limit when the engine starts.
-    if (rlimit limit; error == -EMFILE && !getrlimit(RLIMIT_NOFILE, &limit) && std::exchange(limit.rlim_cur, limit.rlim_max) < limit.rlim_max && !setrlimit(RLIMIT_NOFILE, &limit))
-        error = (list.clear(), Bun__StaticFiles__call(request, { &list }));
+    // Bun raises the limit when the engine starts. Another thread may just have done so.
+    if (rlimit limit; error == -EMFILE && !getrlimit(RLIMIT_NOFILE, &limit)) {
+        bool isRaised = std::exchange(limit.rlim_cur, limit.rlim_max) < limit.rlim_max && !setrlimit(RLIMIT_NOFILE, &limit);
+        // A copy of a tree would find its own files.
+        bool triesAgain = isRaised || name != "cp";
+        for (auto start = MonotonicTime::now(), now = start; triesAgain; now = MonotonicTime::now()) {
+            error = (list.clear(), Bun__StaticFiles__call(request, { &list }));
+            triesAgain = error == -EMFILE && name != "cp" && now < start + 1_s && Loop::awaitDescriptor(now);
+        }
+    }
     if (!detour.room.empty() && !error)
         copyPastCache(bytes.data(), detour.room.data(), std::get<double>(list[0].held));
     if (detour.start && !error)

@@ -414,6 +414,8 @@ struct Job : std::vector<Argument> {
     // Of a call on a file, outside servers.
     bool isChange = false;
     bool isInBacklog = false;
+    // See awaitDescriptor.
+    bool isStarved = false;
     MonotonicTime askedAt;
     // See startPlainJob.
     bool isPlain = false;
@@ -1108,6 +1110,20 @@ std::shared_ptr<uint8_t> askForRoom(size_t size, bool isForText)
         locker.unlock(), end = MonotonicTime::infinity();
     }
     return std::move(wish.room);
+}
+
+// Each call that is under way may have one or two for a moment, and Bun may have fewer under way.
+bool awaitDescriptor(MonotonicTime lastTry)
+{
+    if (!jobOfThread || !jobOfThread->askedAt)
+        return false;
+    auto& pace = pool().pace;
+    std::unique_lock locker(pool().lock);
+    SetForScope scope(jobOfThread->isStarved, true);
+    auto mayClose = [&](auto& it) { return !it.job->isStarved && MonotonicTime::now() < std::min(it.start + 1_s, lastTry + 100_ms); };
+    while (pace.lastEnd < lastTry && std::ranges::any_of(pace.active, mayClose))
+        locker.unlock(), usleep(100), locker.lock();
+    return pace.lastEnd >= lastTry;
 }
 
 static bool isOnLoop() { return syscall(SYS_gettid) == getpid(); }

@@ -773,6 +773,8 @@ impl<'a> Printer<'a, '_> {
     fn needs_indentation_of_item(&self, item: &Node, html: &Node, width: usize) -> bool {
         let value = self.str(html.value);
         self.parser == Parser::Markdown
+            // The end of the item cut it off: indented, it takes in one more empty line at each run.
+            && !value.ends_with(b"\n")
             && !self.starts_left_of_content(item, html)
             && (value.iter().take_while(|&&byte| byte == b' ').count() < width
                 || (item.checkbox.is_some() && bun_core::strings::contains_char(value, b'\n')))

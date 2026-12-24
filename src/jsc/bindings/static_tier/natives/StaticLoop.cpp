@@ -233,18 +233,8 @@ static void noteHeldFrames(us_socket_t* socket)
 }
 static bool isOpen(us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET; }
 static bool holds(us_socket_t* socket) { return isOpen(socket) && Network::waitingBytes(socket, true); }
-static void offerFrames(us_socket_t* socket)
-{
-    char nothing = 0;
-    Admission::hasAdmitted = true, us_dispatch_data(socket, &nothing, 0);
-}
-// TLS may end while its connection goes on. Nothing of this socket is held back.
+// TLS may end while its connection goes on. That of this socket has in this turn.
 static us_socket_t* finishing;
-NEVER_INLINE static void finishFrames(us_socket_t* socket)
-{
-    SetForScope scope(finishing, socket);
-    offerFrames(socket);
-}
 // Before the engine waits. A turn lasts for all that was held when it began, since a client may only read once it has all of its answers.
 NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
 {
@@ -271,8 +261,9 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
         int fd = socket->p.state.fd;
         bool isEnding = std::exchange(Admission::sessionOf(fd).hasEnded, false) && (!ends++ || (ends <= 64 && !Admission::isOrGetsPaused()));
         if (isEnding || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
+            char nothing = 0;
             int64_t before = Network::waitingBytes(socket, true);
-            offerFrames(socket);
+            Admission::hasAdmitted = true, us_dispatch_data(socket, &nothing, 0);
             int64_t left = turn == turns && holds(socket) ? Network::waitingBytes(socket, true) : 0;
             auto& session = Admission::sessionOf(fd);
             if ((session.owed = std::min(session.owed ?: before, before) - (before - left)) <= 0)
@@ -292,7 +283,7 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
     auto* socket = reinterpret_cast<us_socket_t*>(poll);
     if (isBroken >= LIBUS_ABOUT_FRAMES) {
         if (isBroken == LIBUS_INPUT_ENDS)
-            return !engineHoldsFrames || !holds(socket) || us_socket_is_shut_down(socket) || (finishFrames(socket), false);
+            return finishing = socket, !engineHoldsFrames || !holds(socket);
         bool mayWait = socket != finishing && type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
         if (mayWait && Admission::passesPlaces())
             Admission::noteStreams(poll->state.fd, Network::openStreams(socket), isBroken > LIBUS_ABOUT_FRAMES);
@@ -395,6 +386,7 @@ void followEngine()
     if (!std::exchange(loopOfEngine, uws_get_loop()))
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
+            finishing = nullptr;
             lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));

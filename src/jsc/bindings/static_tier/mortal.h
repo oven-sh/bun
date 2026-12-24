@@ -70,10 +70,9 @@ struct ImageSearch {
   void mark(V v) { if (V_is_ref(v)) reach(v); }
 
   void scan_roots(P frame) {
-    List<P> skipped;
-    each_stale_word([&](P at) { if (at >= frame) skipped.append(at); });
-    std::ranges::sort(skipped), skipped.append(first_frame);
-    for (P to : skipped) scan(std::exchange(frame, to + 4), to);
+    SkippedWords skipped { frame };
+    each_stale_word([&](P at) { if (skipped.covers(at)) skipped.add(at); });
+    skipped.each_range_between([&](P start, P end) { scan(start, end); });
     u32 from = IMAGE;
     for (auto& piece : pieces) scan(R_P(std::exchange(from, piece.at + piece.size)), R_P(piece.at));
     // The lists of all objects and of the pieces come last.

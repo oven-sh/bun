@@ -278,6 +278,26 @@ RARE void drop_bits(u64* from, u64* to) {
   memset(from, 0, first - (P)from), memset(last, 0, (P)to - last);
 }
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
+// Those of the stack that a search leaves out. Each word has a bit, from the outermost.
+struct SkippedWords {
+  P innermost;
+  List<u32> bits {};
+  B covers(P at) const { return at >= innermost && at < first_frame; }
+  void add(P at) {
+    u64 n = (first_frame - at) / 4;
+    while (bits.size() <= n / 32) bits.append(0);
+    bits[n / 32] |= 1u << 31 >> n % 32;
+  }
+  ALWAYS_INLINE void each_range_between(auto visit) const {
+    P from = innermost;
+    for (u64 n = bits.size(); n--;)
+      for (u32 rest = bits[n]; rest; rest &= rest - 1) {
+        P to = first_frame - 4 * (32 * n + 31 - __builtin_ctz(rest));
+        visit(std::exchange(from, to + 4), to);
+      }
+    visit(from, first_frame);
+  }
+};
 INLINE B is_indexed(P p) { return is_dynamic(p) ? TAG(p) >= ARRAY_TAG : TAG(p) < program.tags && OUTLINE_OF(p).element_size; }
 // Any word in front of a small integer reads as an address of the upper heap, and any integer near a million as the data of an array there.
 INLINE P object_around(Address p) { return page_state[p / PAGE] == USED && has_objects(*PAGE_OF(p)) ? R_P(start_of_cell(p)) : 0; }
@@ -922,20 +942,10 @@ struct Marker {
       if (LIKELY(pinned.size() < 100000) || !std::ranges::contains(pinned.span().last(16), cell)) pinned.append(cell);
     };
     if (HAS_PARTS) each_packed_target(from, keep);
-    // A bit for each word, from the outermost.
-    List<u32> skipped;
-    auto skip = [&](u64 n) {
-      while (skipped.size() <= n / 32) skipped.append(0);
-      skipped[n / 32] |= 1u << 31 >> n % 32;
-    };
+    SkippedWords skipped { from };
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (at >= from && at < first_frame && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skip((first_frame - at) / 4); });
-    for (u64 n = skipped.size(); n--;)
-      for (u32 bits = skipped[n]; bits; bits &= bits - 1) {
-        P to = first_frame - 4 * (32 * n + 31 - __builtin_ctz(bits));
-        each_pointee(std::exchange(from, to + 4), to, keep);
-      }
-    each_pointee(from, first_frame, keep);
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
+    skipped.each_range_between([&](P start, P end) { each_pointee(start, end, keep); });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned), cells_on_stack = pinned.size();
   }

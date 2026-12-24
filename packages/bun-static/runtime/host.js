@@ -1067,6 +1067,11 @@ const reader = () => (request, o, key) => {
   if (request === Op.FRAMES) return o instanceof Error && (__mentions.showsHidden || !key) ? framesOf(o, 0) : "";
   if (key === "dense") return denseLengthOf(o);
   const keys = [];
+  // The engine only counts the indices of arrays.
+  if ($is(o, "list") && !$is(o, "array")) {
+    for (let n = 0; n < denseLengthOf(o); n++) if ($hasOwn(o, n)) $push(keys, `${n}`);
+    $push(keys, "length");
+  }
   $keys(keys, o, 10);
   return hostOnly(listInEngine(keys));
 };

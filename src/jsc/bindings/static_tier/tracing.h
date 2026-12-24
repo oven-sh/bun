@@ -60,8 +60,8 @@ NO_ROOT u64 new_cells;
 // A number that lasts and looks like an address would keep the cell that gets it, and of a linked queue all that follows. See "shun_pages".
 LARGE_TABLE(u8, shunned_pages, PAGE_LIMIT / 8);
 static u64 shunned_count;
-// On each side of a multiple of 2 GB. Limits, headers and pairs of small integers point there.
-constexpr u64 ROUND_PAGES = 2;
+// On each side of a multiple of 2 GB. Limits, headers, pairs of small integers and halves of native pointers point there.
+constexpr u64 ROUND_PAGES = 8;
 // The low half of a double is a multiple of this, if that is an integer of up to 26 bits or a round one.
 constexpr u64 ROUND_HALF = 1 << 27;
 INLINE B is_shunned(u64 n) {

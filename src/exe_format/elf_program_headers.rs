@@ -87,16 +87,24 @@ pub(crate) fn read_header(elf: &[u8]) -> Result<Elf64_Ehdr, ImageError> {
     Ok(ehdr)
 }
 
-/// A new payload replaces the static program, and may need its addresses. `None`: nothing has changed.
-pub(crate) fn remove_static_segments(elf: &mut [u8]) -> Option<()> {
-    let mut table = ProgramHeaderTable::read(elf, &read_header(elf).ok()?).ok()?;
-    let is_image = |header: &&Elf64_Phdr| header.p_type == PT_BUN_STATIC_IMAGE;
-    let image = *table.headers.iter().find(is_image)?;
+/// A new payload replaces the static program, and may need its addresses.
+pub(crate) fn remove_static_segments(elf: &mut [u8]) -> Result<(), ImageError> {
+    // Only a static program has to pass the checks of `read_header`.
+    let ehdr = read_ehdr(elf);
+    let image = bytes_at(elf, ehdr.e_phoff, table_size(usize::from(ehdr.e_phnum)))
+        .into_iter()
+        .flat_map(|bytes| bytes.as_chunks::<PROGRAM_HEADER_SIZE>().0)
+        .map(|bytes| read_struct::<Elf64_Phdr>(bytes))
+        .find(|header| header.p_type == PT_BUN_STATIC_IMAGE);
+    let Some(image) = image else {
+        return Ok(());
+    };
+    let mut table = ProgramHeaderTable::read(elf, &read_header(elf)?)?;
     table.headers.retain(|header| {
         !matches!(header.p_type, PT_LOAD | PT_BUN_STATIC_IMAGE)
             || header.p_vaddr.wrapping_sub(image.p_vaddr) >= image.p_memsz
     });
-    table.write(elf).ok()
+    table.write(elf)
 }
 
 pub(crate) fn bytes_at(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {

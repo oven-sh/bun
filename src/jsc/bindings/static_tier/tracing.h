@@ -872,10 +872,15 @@ struct Marker {
   }
   // A compiler may keep new.target only as it is in state.call, since it folds the shifts that take it out and put it back.
   void each_packed_target(P from, auto visit) {
-    u64 least = (u64)low << TARGET_SHIFT, range = (u64)size << TARGET_SHIFT;
-    for (P at = (P)((u64)from & -8), end = first_frame; at < end; at += 8)
-      if (UNLIKELY(UNTYPED(u64, at) - least < range))
-        if (Address f = UNTYPED(u64, at) >> TARGET_SHIFT; cell_at(f) == f && has_objects(*PAGE_OF(f)) && (u32)SHORT_TAG(f) - FUNCTION_TAG <= HOST_FUNCTION_TAG - FUNCTION_TAG) pin(f), visit(f);
+    P at = (P)((u64)from & -8), end = first_frame;
+    // Of the high half of such a word.
+    u32 first = low >> (32 - TARGET_SHIFT), range = (size >> (32 - TARGET_SHIFT)) + 1;
+    auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)at)[n] - first, ((Words*)at)[n + 1] - first); };
+    while (at < end) {
+      while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < range)) at += 64;
+      for (P stop = std::min(at + 64, end); at < stop; at += 8)
+        if (Address f = UNTYPED(u64, at) >> TARGET_SHIFT; is_inside(f) && cell_at(f) == f && has_objects(*PAGE_OF(f)) && (u32)SHORT_TAG(f) - FUNCTION_TAG <= HOST_FUNCTION_TAG - FUNCTION_TAG) pin(f), visit(f);
+    }
   }
   void search_stack(P from) {
     auto keep = [&](Address cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; };

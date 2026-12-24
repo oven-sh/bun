@@ -260,9 +260,12 @@ export class OpenEmitter extends Emitter {
   #isReference(v: Value) {
     return v.type.bits & ~T.STRING ? isReference(boxed(v)) : YES;
   }
-  /** For a reference that seems to have a certain shape. That may be the length of a long typed array. */
+  /**
+   * For a reference that seems to have the shape of a model. That may be the length of a long typed array.
+   * In parts only the "$$bytes" of a buffer are so long, and nothing asks those for a slot of a model.
+   */
   #hasShape(o: Node) {
-    return this.inference.snapshot.maxBytes < RUNTIME.IMAGE ? YES : likely(below(this.#tagOf(o), TAG.array));
+    return this.inference.snapshot.maxBytes < RUNTIME.SHAPES ? YES : likely(below(this.#tagOf(o), TAG.array));
   }
   #tagOf(o: Node) {
     return node("Load16Z", "w", [o], low(load(HEADER(o))).x);

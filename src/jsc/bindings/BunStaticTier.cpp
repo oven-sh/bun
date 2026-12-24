@@ -20,7 +20,6 @@
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
 #include "CallSite.h"
-#include "ZeroStack.h"
 #include "streams/JSReadableStreamAsyncIterator.h"
 #include "streams/JSReadableStreamDefaultController.h"
 #include "streams/JSStreamPipeToOperation.h"

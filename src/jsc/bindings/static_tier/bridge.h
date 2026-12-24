@@ -1153,8 +1153,6 @@ static void* serve(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   B is_question = BRIDGE.is_answering = BRIDGE.flags & IS_QUESTION;
   u64 lent = BRIDGE.lent, loans = BRIDGE.loans.size();
-  // Its frame has room for arguments that most requests never write.
-  if (UNLIKELY(careful_switches)) Bun__zeroStackBelow();
   JSValue result = perform(word, is_question);
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
@@ -1810,9 +1808,14 @@ static void host_bytes(P bytes) { host_text(bytes); }
 RARE void make_room_for_engine(u64 bytes = 192 << 20) {
   if (!makes_room_beside_heap(bytes) && state.used_pages * PAGE > 8 << 20) collect(AMID_OBJECT | FULLY), makes_room_beside_heap(bytes);
 }
+// The frames that serve a request have words that they never write. This runs on the other stack, so it also reaches that of "serve".
+static UNSANITIZED void scrub_engine_stack(void) {
+  for (auto& word : std::span((volatile u64*)engineStack - 512, 512)) word = 0;
+}
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(!BRIDGE.realm) && lean.is_on) make_room_for_engine();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
+  if (UNLIKELY(careful_switches)) scrub_engine_stack();
   switchStack(&programStack, engineStack, serve);
   while (UNLIKELY(BRIDGE.wanted_room)) {
     if (STRESSING && (provoke(), until_collection < 0)) collect(AMID_OBJECT);

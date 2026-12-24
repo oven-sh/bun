@@ -148,7 +148,29 @@ describe("fake node cli", () => {
     );
   });
 
-  // Bare `node` now matches Node.js: a TTY stdin enters the REPL, a
+  test.each([[[]], [["--input-type=module"]]])("node %j runs the program on a piped stdin", args => {
+    using temp = tempDir("fake-node", {});
+    const result = Bun.spawnSync([bunExe(), "--bun", "node", ...args], {
+      cwd: temp,
+      env: bunEnv,
+      stdin: Buffer.from("console.log(process.argv.length)"),
+    });
+    expect(result.stdout.toString()).toBe("1\n");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("node --test does not read stdin", () => {
+    using temp = tempDir("fake-node", {});
+    const result = Bun.spawnSync([bunExe(), "--bun", "node", "--test"], {
+      cwd: temp,
+      env: bunEnv,
+      stdin: Buffer.from("console.log(1)"),
+    });
+    expect(result.stdout.toString()).toBe("");
+    expect(result.exitCode).toBe(1);
+  });
+
+  // A TTY stdin enters the REPL, an empty
   // non-TTY stdin (pipe) prints "Missing script". fakeNodeRun's default
   // stdin is platform-dependent (Windows may inherit a console), so pin
   // a piped stdin here.

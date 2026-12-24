@@ -2919,6 +2919,18 @@ impl RunCommand {
             if Output::is_stdin_tty() {
                 return Self::exec_node_repl(ctx);
             }
+            // Not after a flag such as `--test`, which Bun skips and for which Node reads no program.
+            if (bun_core::argv().iter())
+                .skip(1 + bun_core::bun_options_argc())
+                .all(|flag| flag.starts_with(b"--input-type="))
+            {
+                let mut program = Vec::new();
+                let read = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut program);
+                if read.is_ok() && !program.is_empty() {
+                    ctx.runtime_options.eval.script = program.leak();
+                    return Self::boot(ctx, synthetic_entry_point(b"[stdin]"), None);
+                }
+            }
             Self::exec_as_if_node_missing_script();
         }
 

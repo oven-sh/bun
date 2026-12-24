@@ -3,17 +3,11 @@ import assert from "node:assert";
 import { execFileSync } from "node:child_process";
 import { closeSync, openSync, promises, readFileSync, readSync, writeSync } from "node:fs";
 import { createGzip, gunzipSync } from "node:zlib";
+import { inaccessible } from "./inaccessible.mjs";
 import { below, digest, thing } from "./things.mjs";
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 const resident = () => /RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
-/** In megabytes, of the low addresses. */
-function inaccessible() {
-  let bytes = 0;
-  for (const [, from, to] of readFileSync("/proc/self/maps", "latin1").matchAll(/^(\w{8})-(\w{8}) ---p/gm))
-    bytes += parseInt(to, 16) - parseInt(from, 16);
-  return bytes / 2 ** 20;
-}
 const atFirst = inaccessible();
 const asleep = () => inaccessible() - atFirst;
 

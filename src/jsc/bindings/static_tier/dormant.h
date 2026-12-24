@@ -35,6 +35,9 @@ class Dormancy {
   };
 
   pthread_t thread = pthread_self();
+  // Since Linux 6.13, a page can be made a guard. That splits no mapping, which is a third of the time that it takes to wake it. An emulator may only pretend to.
+  static constexpr int GUARD_INSTALL = 102, GUARD_REMOVE = 103;
+  B has_guards = !(STRESSING && stress.seed & 2) && !madvise(room, PAGE, GUARD_INSTALL) && !can_read((u64)room) && !madvise(room, PAGE, GUARD_REMOVE);
   u64 dormant = 0, stored = 0;
   // The dormant pages that have woken since "held" was exact, and the pages that the next rest would put to sleep again.
   u64 stale = 0, lost = 0;
@@ -77,6 +80,9 @@ class Dormancy {
   static f64 earned(void) { return thread_time() / 100 + MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000; }
   i64 saved_bytes(void) { return dormant * PAGE - stored; }
   static B protect(u64 from, u64 to, int access) { return !mprotect(PAGE_START(from), (to - from) * PAGE, access); }
+  // Of dormant pages. The first gives their memory back.
+  B hide(u64 from, u64 to) { return !madvise(PAGE_START(from), (to - from) * PAGE, has_guards ? GUARD_INSTALL : MADV_DONTNEED) || !has_guards; }
+  void show(u64 from, u64 to) { if (has_guards && madvise(PAGE_START(from), (to - from) * PAGE, GUARD_REMOVE)) die("out of memory"); }
   void each_run(Sleep stage, auto visit) {
     for (u64 n = first_own() / PAGE, from; (from = n) < page_top; n++) {
       while (stages[n] == stage) n++;
@@ -158,12 +164,14 @@ class Dormancy {
 
   // The contents of "freed" are not needed.
   void wake(u64 from, u64 to, u64 freed = 0) {
+    auto has = [&](Sleep stage) { return std::find(stages + from, stages + to, stage) < stages + to; };
     // A process that has no mappings left can still change whole ones.
-    if (!protect(from, to, PROT_READ | PROT_WRITE)) {
+    if ((!has_guards || has(DROWSY)) && !protect(from, to, PROT_READ | PROT_WRITE)) {
       while (stages[from - 1]) from--;
       while (stages[to]) to++;
       if (!protect(from, to, PROT_READ | PROT_WRITE)) die("out of memory");
     }
+    if (has(DORMANT)) show(from, to);
     for (u64 n = from; n < to; n++) {
       if (sleeping_pages--; std::exchange(stages[n], AWAKE) == DROWSY) continue;
       if (places[n] && n != freed) madvise(PAGE_START(n), PAGE, POPULATE_WRITE), expand(n, PAGE_START(n));
@@ -238,7 +246,7 @@ class Dormancy {
     return std::ranges::none_of(std::span(card_of(n * PAGE), PAGE / CARD), std::identity());
   }
   void compress(u64 from, u64 to) {
-    if (!protect(from, to, PROT_READ)) return wake(from, to);
+    if (!protect(from, to, PROT_READ | has_guards * PROT_WRITE)) return wake(from, to);
     alignas(16) char contents[PAGE];
     if (!dormant) dormant_since = earned(), may_have_garbage = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
     for (u64 n = from; n < to; n++) {
@@ -250,12 +258,12 @@ class Dormancy {
       if (store(n, contents)) hold(n, contents), stages[n] = DORMANT, most_dormant = std::max(most_dormant, ++dormant), compressed++;
     }
     Natives::Memory::dormantBytes = saved_bytes();
-    if (!protect(from, to, PROT_NONE)) return wake(from, to);
+    if (!has_guards && !protect(from, to, PROT_NONE)) return wake(from, to);
     // This splits a huge page. Otherwise the system would only take its parts back once it is short of memory.
     if (std::exchange(last_split, from / PER_HUGE_PAGE) != from / PER_HUGE_PAGE) madvise(PAGE_START(from), PAGE, DEACTIVATE);
     for (u64 n = from, first; (first = n) < to; n++) {
       while (n < to && stages[n] == DORMANT) n++;
-      if (n > first) madvise(PAGE_START(first), (n - first) * PAGE, MADV_DONTNEED);
+      if (n > first && !hide(first, n)) wake(first, n);
       if (n < to && stages[n]) wake(n, n + 1), paid_at += PAGE_COST;
     }
   }
@@ -429,12 +437,13 @@ public:
   void with_all_shown(auto read) {
     if ((stress_credit -= sleeping_pages) < 0) return wake_all(), read();
     auto set = [&](Sleep stage, int access) { each_run(stage, [&](u64 from, u64 to) { if (!protect(from, to, access)) die("out of memory"); }); };
+    each_run(DORMANT, [&](u64 from, u64 to) { show(from, to); });
     set(DORMANT, PROT_READ | PROT_WRITE), each_page(DORMANT, [&](u64 n) { expand(n, PAGE_START(n)); });
     set(DORMANT, PROT_READ), set(DROWSY, PROT_READ);
     u64 count = std::exchange(sleeping_pages, 0);
     read(), sleeping_pages = count;
-    set(DORMANT, PROT_NONE), set(DROWSY, PROT_NONE);
-    each_run(DORMANT, [&](u64 from, u64 to) { madvise(PAGE_START(from), (to - from) * PAGE, MADV_DONTNEED); });
+    set(DORMANT, has_guards ? PROT_READ | PROT_WRITE : PROT_NONE), set(DROWSY, PROT_NONE);
+    each_run(DORMANT, [&](u64 from, u64 to) { if (!hide(from, to)) die("out of memory"); });
   }
 };
 NO_ROOT Dormancy* dormancy;

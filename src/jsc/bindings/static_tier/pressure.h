@@ -209,4 +209,6 @@ static B is_idle_after_growth(void) {
 }
 // Between two turns of the engine. The next allocation may be far off.
 RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, run_parser };
+// Amid a turn, where the engine could have called the program.
+RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser };

@@ -405,6 +405,15 @@ static void watchMemory(us_loop_t* loop)
     if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
+// Of node:http2. It may copy what the program has written to all streams in one turn, while no static code runs that could free that.
+extern "C" void Bun__StaticTier__beforeWrite()
+{
+    if (!Bun__StaticTier__isRunning() || !isMainThread() || !Network::servingInEngine)
+        return;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    Memory::runtime->collectIfPressed();
+}
 extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunning() && isMainThread() && Memory::isNearLimit(Memory::level); }
 // An engine that has only answered questions leaves the turns to static code.
 static bool engineHasTurns;

@@ -3548,6 +3548,7 @@ impl H2FrameParser {
         callback: JsLocal<'_>,
         defer_write_callback: bool,
     ) -> JsResult<JSValue> {
+        bun_jsc::event_loop::Bun__StaticTier__beforeWrite();
         let global_object = cx.global();
         let data = data.to_js();
         let encoding = encoding.to_js();

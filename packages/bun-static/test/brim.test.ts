@@ -67,4 +67,12 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     using server = await start("serve", 250);
     expect(+(await server.ask("/tables"))).toBeLessThan(1200);
   }, 120_000);
+
+  test("chunks that have been copied are freed within the turn", async () => {
+    using server = await start("http2", 300);
+    const session = server.connect();
+    const streams = Array.from({ length: 50 }, () => session.request({ ":path": "/join" }).on("error", () => {}));
+    await Promise.all(streams.map(stream => once(stream, "readable")));
+    expect(+(await server.ask("/"))).toBeLessThan(330);
+  }, 120_000);
 });

@@ -42,6 +42,19 @@ show(() => [...make("yield 1; yield* x", "x", Generator)([2])]);
 console.log(await make("return await x + 1", "x", AsyncFunction)(1));
 console.log(await Array.fromAsync(make("yield await 1", "", AsyncGenerator)()));
 
+for (const comment of [
+  "//# sourceURL=a.js",
+  "//@ sourceURL=/a/é.js ",
+  "//# sourceURL=a\n//# sourceURL=https://b/c[0]",
+  "//# sourceURL=a\n//# sourceURL=b c",
+  '//# sourceURL="a"',
+  "/* //# sourceURL=a\n*/",
+  "`//# sourceURL=a\n`",
+])
+  show(() =>
+    make(`const { stack } = new Error(); return stack.split("\\n")[1];\n${comment}\n`)().replace(/file:[^:]*/, ""),
+  );
+
 // These have the same checksum.
 show(() => ["Aa", "BB"].map(word => make("return '" + word + "'")()));
 

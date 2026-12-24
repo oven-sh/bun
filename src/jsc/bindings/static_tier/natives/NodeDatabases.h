@@ -126,7 +126,7 @@ static int sqliteApplyChanges(int64_t id)
 
 // Statements
 
-static bool sqliteBindReal(int64_t id, int index, double x) { return setParameter(id, index, x); }
+static bool sqliteBindReal(int64_t id, int index, double x) { return *setParameter(id, index, x); }
 static void sqliteRefuseResult(std::string message)
 {
     RELEASE_ASSERT(innermostCall && innermostCall->context);

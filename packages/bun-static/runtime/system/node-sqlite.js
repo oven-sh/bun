@@ -268,7 +268,7 @@ class Database {
           orphan.end(this.callBack);
         } catch (error) {
           // It has nothing to do with this call.
-          $prelude.reportAndGoOn(error);
+          $prelude.report(error);
         }
   }
   leave() {

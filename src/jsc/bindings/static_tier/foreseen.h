@@ -1,10 +1,11 @@
 // clang-format off
 // Functions from strings that the build has compiled, since a recorded run has made them. See src/parts/foreseen.ts.
 
+// All of this is in the image, so an address has 32 bits.
 // Sorted by their length and their checksum, so that a search reads only the text that it finds.
-struct ForeseenText { u32 length, checksum, opening; R text, maker; };
+struct ForeseenText { u32 length, checksum, opening, text, maker; };
 // "sloppy_ends" is a list that ends with 0.
-struct Foreseen { R sloppy_ends; u32 count; ForeseenText texts[]; };
+struct Foreseen { u32 sloppy_ends, count; ForeseenText texts[]; };
 INLINE const Foreseen* foreseen(void) { return HAS_PARTS ? (Foreseen*)R_P(parts.foreseen) : nullptr; }
 
 // A function that makes a new function with that text, or undefined. "opening" is where its body starts.

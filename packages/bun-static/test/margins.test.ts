@@ -38,6 +38,17 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
   }, 900_000);
   afterAll(() => directory[Symbol.dispose]());
 
+  test.if(without !== "inference" && !isASAN)(
+    "all of a nearly full heap can be written to",
+    async () => {
+      await build("written", "written");
+      const [isWhole, peak] = await run(["./written"], { BUN_STATIC_MEMORY_MB: "1000" });
+      expect(isWhole).toBe("true");
+      expect(+peak).toBeLessThan(1000);
+    },
+    300_000,
+  );
+
   describe.if(without === "inference" && !isASAN)("with the engine", () => {
     beforeAll(() => build("engine", "engine"), 300_000);
     const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });

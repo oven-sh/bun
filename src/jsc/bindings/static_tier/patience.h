@@ -36,6 +36,14 @@ RARE B may_relieve_later(void) {
   if (is_relieving_both && !is_pressed) return BRIDGE.hosts.size() - BRIDGE.free_ids.size() < 1 << 16 && !BRIDGE.crumbs;
   return MonotonicTime::now() < patience.vain_until && has_time_to_wait();
 }
+// A young collection first lists each old object that has been written to. This goes by a sample of the pages.
+RARE B lacks_room_for_written(void) {
+  u64 first = first_own() / PAGE, step = (page_top - first) / 128 | 1, bytes = 0;
+  for (u64 n = first; n < page_top; n += step)
+    if (Page& page = state.pages[n]; page_state[n] == USED && page.size && page.used && has_objects(page))
+      bytes += 4 * step * page.used * (PAGE / CARD - std::count(card_of(n * PAGE), card_of(n * PAGE + PAGE), 0)) / (PAGE / CARD);
+  return bytes > 16 << 20 && !has_memory_for(bytes);
+}
 // It works in the middle of a collection. A cell in a span counts as one of the largest.
 RARE i64 most_marked_bytes(void) {
   i64 bytes = 0;

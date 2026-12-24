@@ -1547,6 +1547,7 @@ OUTLINE void collect(u32 reason) {
   asm("" : "+r"(find_errno));
   int error = *find_errno();
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
+  if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);

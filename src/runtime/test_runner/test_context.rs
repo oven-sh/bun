@@ -10,7 +10,6 @@ use bun_jsc::{
     JSPromise, JSValue, JsClass as _, JsResult, Strong, StringJsc as _, WrapperGuard, bun_string_jsc,
 };
 use bun_ptr::CellExt as _;
-use bun_resolver::fs::FileSystem;
 
 use super::bun_test::js_fns::Signature;
 use super::bun_test::{
@@ -505,7 +504,7 @@ fn mode(base: &BaseScope) -> &'static str {
 }
 
 fn file_name(buntest: &BunTest) -> Vec<u8> {
-    bun_paths::Path::relative(FileSystem::get().top_level_dir(), buntest.file.path).into_portable().to_vec()
+    bun_paths::Path::relative(crate::test_command::run_root(), buntest.file.path).into_portable().to_vec()
 }
 
 #[optimize(size)]

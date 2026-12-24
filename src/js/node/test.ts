@@ -681,9 +681,31 @@ function republishChildEvent(
 // spawning parent can rebuild node's event stream.
 const runChildReporterEnabled = process.env[kRunChildEnv] !== undefined;
 
-function emitRunChildEvent(type: string, data: unknown) {
+// A test can mock these.
+const { parse: JSONParse, stringify: JSONStringify } = JSON;
+
+function inspected(value: unknown): string {
   try {
-    process.stdout.write(kRunEventPrefix + JSON.stringify({ type, data }) + "\n");
+    return require("internal/util/inspect").inspect(value);
+  } catch {
+    return `[${typeof value}]`;
+  }
+}
+
+// A value that has no JSON form (a BigInt, a cycle) would cost the parent the whole event.
+function jsonOrInspected(value: unknown) {
+  if (value === undefined || typeof value === "string") return value;
+  try {
+    return JSONParse(JSONStringify(value));
+  } catch {
+    return inspected(value);
+  }
+}
+
+function emitRunChildEvent(type: string, data: Record<string, unknown>) {
+  for (const key in data) data[key] = jsonOrInspected(data[key]);
+  try {
+    process.stdout.write(kRunEventPrefix + JSONStringify({ type, data }) + "\n");
   } catch {}
 }
 
@@ -704,21 +726,34 @@ interface SerializedRunError {
   cause?: SerializedRunError;
 }
 
+function fieldOf(error: any, name: string) {
+  try {
+    return error[name];
+  } catch {}
+}
+
 // Errors cross the process boundary as plain JSON; the parent rebuilds an Error.
 function serializeRunError(error: unknown, depth = 0): SerializedRunError {
   if (Error.isError(error)) {
-    const cause = (error as { cause?: unknown }).cause;
+    const cause = fieldOf(error, "cause");
+    const message = fieldOf(error, "message") ?? "";
     return {
       __proto__: null,
-      message: (error as Error).message,
-      stack: (error as Error).stack,
-      code: (error as { code?: string }).code,
-      failureType: (error as { failureType?: string }).failureType,
-      name: (error as Error).name,
+      message: typeof message === "string" ? message : inspected(message),
+      stack: jsonOrInspected(fieldOf(error, "stack")),
+      code: jsonOrInspected(fieldOf(error, "code")),
+      failureType: jsonOrInspected(fieldOf(error, "failureType")),
+      name: jsonOrInspected(fieldOf(error, "name")),
       cause: cause !== undefined && depth < 8 ? serializeRunError(cause, depth + 1) : undefined,
     };
   }
-  return { __proto__: null, message: String(error), stack: undefined, code: undefined, name: "Error" };
+  let message: string;
+  try {
+    message = String(error);
+  } catch {
+    message = inspected(error);
+  }
+  return { __proto__: null, message, stack: undefined, code: undefined, name: "Error" };
 }
 
 // A test or suite that bun:test will never invoke (the `skip` and `todo`

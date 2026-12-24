@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "fs";
+import { readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -7,6 +7,7 @@ import {
   isDebug,
   isLinux,
   isWindows,
+  libcPathForDlopen,
   normalizeBunSnapshot,
   reservePids,
   tempDir,
@@ -1173,6 +1174,316 @@ test("--parallel work-stealing balances an uneven directory split", async () => 
   const aRows = rows.filter(r => norm(r.file).includes("/a/"));
   expect(aRows.length).toBe(8);
   expect(aRows.some(r => r.pid === fastPid)).toBe(true);
+  expect(exitCode).toBe(0);
+});
+
+describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it cannot write", flags => {
+  /** `left` names the files to read afterwards. */
+  async function run(files: Record<string, string>, args: string[] = [], left: string[] = []) {
+    using dir = tempDir("test-cannot-write", {
+      "b.test.js": `test("b", () => { expect(1).toMatchSnapshot(); expect(2).toMatchSnapshot(); });`,
+      ...files,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, ...args],
+      env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0", CI: "false" },
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const read = (name: string) => readFileSync(path.join(String(dir), name), "utf8");
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(read("__snapshots__/b.test.js.snap")).toBe(
+      `${header}\nexports[\`b 1\`] = \`1\`;\n\nexports[\`b 2\`] = \`2\`;\n`,
+    );
+    return {
+      stderr: normalizeBunSnapshot(stderr, dir),
+      left: Object.fromEntries(left.map(it => [it, read(it)])),
+      exitCode,
+    };
+  }
+  const header = "// Bun Snapshot v1, https://bun.sh/docs/test/snapshots\n";
+  const tooLarge = () => ({
+    "large.js": `
+      import { dlopen, ptr } from "bun:ffi";
+      const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, { setrlimit: { args: ["int", "ptr"], returns: "int" } });
+      const RLIMIT_FSIZE = 1;
+      libc.symbols.setrlimit(RLIMIT_FSIZE, ptr(new BigUint64Array([4096n, 4096n])));
+      export default Buffer.alloc(5000, "a").toString();
+    `,
+  });
+  const takesThePlace = { "a.test.js": `test("a", () => { require("fs").mkdirSync("report"); });` };
+
+  test("an inline snapshot", async () => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `test("a", () => { for (const it of [1, 2]) expect(it).toMatchInlineSnapshot(); });`,
+    });
+    expect(stderr).toContain("Multiple inline snapshots on the same line must all have the same value");
+    expect(exitCode).toBe(1);
+  });
+
+  test("an inline snapshot to a file that no longer parses", async () => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `test("a", () => {
+        expect(1).toMatchInlineSnapshot();
+        const text = require("fs").readFileSync(__filename, "utf8");
+        require("fs").writeFileSync(__filename, text.replace("Snapshot()", 'Snapshot("'));
+      });`,
+    });
+    expect(stderr).toContain("Failed to update inline snapshots");
+    expect(exitCode).toBe(1);
+  });
+
+  test("a sorted .snap file", async () => {
+    const { stderr, left, exitCode } = await run(
+      {
+        "a.test.js": `import { expect, test } from "vitest"; test("a", () => {
+          expect(1).toMatchSnapshot();
+          require("fs").rmSync("__snapshots__/a.test.js.snap");
+          require("fs").mkdirSync("__snapshots__/a.test.js.snap");
+        });`,
+      },
+      ["--reporter=junit", "--reporter-outfile=junit.xml"],
+      ["junit.xml"],
+    );
+    expect(stderr).toContain(`error: Failed to write snapshots to "<dir>/__snapshots__/a.test.js.snap": E`);
+    expect(stderr).toContain(" 0 fail\n 1 error\n");
+    expect(left["junit.xml"].match(/<testsuite name="[^"]*"| failures="\d+"/g)).toEqual([
+      ` failures="1"`,
+      `<testsuite name="a.test.js"`,
+      ` failures="1"`,
+      `<testsuite name="b.test.js"`,
+      ` failures="0"`,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows).each([
+    ["bun:test", header, []],
+    ["bun:test", header, ["-u"]],
+    ["vitest", "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n", []],
+  ])("all of a .snap file of %s, and leaves it as it was (%#)", async (runner, header, args) => {
+    const snap = { "__snapshots__/a.test.js.snap": `${header}\nexports[\`old 1\`] = \`1\`;\n` };
+    const { stderr, left, exitCode } = await run(
+      {
+        "a.test.js": `import { expect, test } from "${runner}"; import large from "./large.js";
+          test("a", () => expect(large).toMatchSnapshot());`,
+        ...tooLarge(),
+        ...snap,
+      },
+      args,
+      Object.keys(snap),
+    );
+    expect(stderr).toContain(`error: Failed to write snapshots to "<dir>/__snapshots__/a.test.js.snap": EFBIG`);
+    expect(left).toEqual(snap);
+    expect(exitCode).toBe(1);
+  });
+
+  const sealed = (seal: number) => ({
+    "sealed.js": `
+      import { dlopen } from "bun:ffi";
+      import { rmSync, symlinkSync, writeSync } from "fs";
+      const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        memfd_create: { args: ["ptr", "u32"], returns: "int" },
+        fcntl: { args: ["int", "int", "int"], returns: "int" },
+      });
+      const [MFD_ALLOW_SEALING, F_ADD_SEALS] = [2, 1033];
+      export default (path, text) => {
+        const fd = libc.symbols.memfd_create(Buffer.from("sealed\\0"), MFD_ALLOW_SEALING);
+        writeSync(fd, text);
+        libc.symbols.fcntl(fd, F_ADD_SEALS, ${seal});
+        rmSync(path, { force: true });
+        symlinkSync("/proc/self/fd/" + fd, path);
+      };
+    `,
+  });
+  const [F_SEAL_SHRINK, F_SEAL_WRITE] = [2, 8];
+
+  test.skipIf(!isLinux).each([
+    [F_SEAL_SHRINK, "EFBIG", [`Failed to undo the partial write to "<dir>/__snapshots__/a.test.js.snap": EPERM`]],
+    [F_SEAL_WRITE, "EPERM", []],
+  ])("all of a .snap file, and says if it is not as it was (%#)", async (seal, code, notUndone) => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `import large from "./large.js"; import seal from "./sealed.js";
+        seal("__snapshots__/a.test.js.snap", ${JSON.stringify(header)});
+        test("a", () => expect(large).toMatchSnapshot());`,
+      "__snapshots__/keep": "",
+      ...tooLarge(),
+      ...sealed(seal),
+    });
+    expect(stderr.match(/Failed to .*/g)).toEqual([
+      `Failed to write snapshots to "<dir>/__snapshots__/a.test.js.snap": ${code}`,
+      ...notUndone,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux)("all of a file snapshot that is not as it was, though the test expects the error", async () => {
+    const { stderr, left, exitCode } = await run(
+      {
+        "a.test.js": `import { expect, test } from "vitest";
+          import large from "./large.js"; import seal from "./sealed.js";
+          seal("a.txt", "old");
+          test.fails("a", () => expect(large).toMatchFileSnapshot("a.txt"));`,
+        ...tooLarge(),
+        ...sealed(F_SEAL_SHRINK),
+      },
+      ["-u", "--reporter=junit", "--reporter-outfile=junit.xml"],
+      ["junit.xml"],
+    );
+    expect(stderr).toContain(`error: Failed to undo the partial write to "<dir>/a.txt": EPERM`);
+    expect(stderr).toContain(" 0 fail\n 1 error\n");
+    expect(left["junit.xml"]).toContain(`message="Failed to undo the partial write to `);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux)("all of an inline snapshot, and says that the test file is not as it was", async () => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `import large from "./large.js"; import seal from "./sealed.js";
+        seal(__filename, require("fs").readFileSync(__filename));
+        test("a", () => expect(large).toMatchInlineSnapshot());`,
+      ...tooLarge(),
+      ...sealed(F_SEAL_SHRINK),
+    });
+    expect(stderr.match(/Failed to .*/g)).toEqual([
+      "Failed to update inline snapshot: Write file error: EFBIG",
+      `Failed to undo the partial write to "<dir>/a.test.js": EPERM`,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows)("all of an inline snapshot, and leaves the test file as it was", async () => {
+    const files = {
+      "a.test.js": `import large from "./large.js"; test("a", () => expect(large).toMatchInlineSnapshot());`,
+    };
+    const { stderr, left, exitCode } = await run({ ...files, ...tooLarge() }, [], ["a.test.js"]);
+    expect(stderr).toContain("Failed to update inline snapshot: Write file error: EFBIG");
+    expect(left).toEqual(files);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows)("all of a file snapshot, and leaves it as it was (the test expects the error)", async () => {
+    const { left, exitCode } = await run(
+      {
+        "a.test.js": `import { expect, test } from "vitest"; import large from "./large.js";
+          test("a", async () => {
+            for (const name of ["a.txt", "empty.txt", "new.txt"])
+              await expect(async () => expect(large).toMatchFileSnapshot(name)).rejects.toThrow("EFBIG");
+            expect(["empty.txt", "new.txt"].map(require("fs").existsSync)).toEqual([true, false]);
+          });`,
+        "a.txt": "old",
+        "empty.txt": "",
+        ...tooLarge(),
+      },
+      ["-u"],
+      ["a.txt"],
+    );
+    expect(left).toEqual({ "a.txt": "old" });
+    expect(exitCode).toBe(0);
+  });
+
+  // Windows drops the slash.
+  test.each(isWindows ? ["report"] : ["report", "missing/"])("the JUnit report to %s", async outfile => {
+    const { stderr, exitCode } = await run(takesThePlace, ["--reporter=junit", "--reporter-outfile=" + outfile]);
+    expect(stderr).toContain("Failed to write JUnit report to " + outfile);
+    expect(exitCode).toBe(1);
+  });
+
+  test("the timings", async () => {
+    const { stderr, exitCode } = await run(takesThePlace, ["--timings=report", "--update-timings"]);
+    expect(stderr).toContain("Failed to write --timings file report");
+    expect(exitCode).toBe(1);
+  });
+
+  test("lcov.info", async () => {
+    const { stderr, exitCode } = await run(
+      { "a.test.js": `import "./lib.js"; test("a", () => {});`, "lib.js": "", "coverage/lcov.info/a": "" },
+      ["--coverage", "--coverage-reporter=lcov"],
+    );
+    expect(stderr).toContain("Failed to write lcov.info");
+    expect(exitCode).toBe(1);
+  });
+});
+
+test.concurrent("a file that no longer parses costs no other file its inline snapshots", async () => {
+  const good = `test("t", () => expect(1).toMatchInlineSnapshot());`;
+  const bad = `test("t", () => {
+    expect(1).toMatchInlineSnapshot();
+    const text = require("fs").readFileSync(__filename, "utf8");
+    require("fs").writeFileSync(__filename, text.replace("Snapshot()", 'Snapshot("'));
+  });`;
+  using dir = tempDir("test-inline-after-error", {
+    "a.test.js": good,
+    "b.test.js": bad,
+    "c.test.js": good,
+    "d.test.js": bad,
+    "e.test.js": good,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test"],
+    env: { ...bunEnv, CI: "false" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.match(/Failed to update inline snapshots/g)).toHaveLength(2);
+  expect([..."ace"].map(name => readFileSync(path.join(String(dir), name + ".test.js"), "utf8"))).toEqual(
+    Array(3).fill(good.replace("Snapshot()", "Snapshot(`1`)")),
+  );
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent.each([[[]], [["--parallel=2"]]])(
+  "bun test %j reports from where it started after process.chdir()",
+  async flags => {
+    using dir = tempDir("test-chdir", {
+      "a.test.js": `import "./lib.js"; test("a", () => process.chdir(__dirname + "/sub"));`,
+      "b.test.js": `test("b", () => { process.chdir(__dirname + "/sub"); throw new Error("b"); });`,
+      "lib.js": "export {};",
+      "ignored.js": "export {};",
+      "c.test.js": `import "./ignored.js"; test("c", () => process.chdir(__dirname + "/sub"));`,
+      "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoveragePathIgnorePatterns = ["ignored.js"]`,
+      "sub": {},
+    });
+    const reports = ["--reporter=junit", "--reporter-outfile=junit.xml", "--timings=t.json", "--update-timings"];
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, ...reports, "--coverage", "--coverage-reporter=lcov"],
+      env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const read = (name: string) => readFileSync(path.join(String(dir), name), "utf8");
+    const names = ["a.test.js", "b.test.js", "c.test.js"];
+
+    expect(stderr).toMatch(/^b\.test\.js:$/m);
+    expect(read("junit.xml").match(/(?<=<testsuite name=")[^"]*/g)).toEqual(names);
+    expect(read("junit.xml")).toMatch(/at (.* \()?b\.test\.js:1:/);
+    expect(Object.keys(JSON.parse(read("t.json")).files).sort()).toEqual(names);
+    expect(read("coverage/lcov.info").match(/^SF:.*/gm)).toEqual(["SF:lib.js"]);
+    expect(exitCode).toBe(1);
+  },
+);
+
+test.concurrent.skipIf(isWindows)("the path of a report follows a link before it goes up", async () => {
+  using dir = tempDir("test-report-behind-link", { "a.test.js": `test("a", () => {});`, "real/sub": {} });
+  symlinkSync("real/sub", path.join(String(dir), "link"));
+  const reports = ["--reporter=junit", "--reporter-outfile=link/../junit.xml", "--timings=link/../t.json"];
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", ...reports, "--update-timings"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect([...new Bun.Glob("**/{junit.xml,t.json}").scanSync(String(dir))].sort()).toEqual([
+    "real/junit.xml",
+    "real/t.json",
+  ]);
   expect(exitCode).toBe(0);
 });
 

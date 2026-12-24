@@ -212,6 +212,8 @@ export class Weigher {
       all |= KIND_OF[this.#reader.typeOf(origin)];
       isOpen ||= origin === Type.Unknown || origin === Type.Data;
     }
+    // As in `count += isMatch`.
+    if (site.instr.op === "binary" && !isOpen && (all & ~KINDS.nullish) === KINDS.boolean) return all;
     all &= sensible;
     if (this.#numeric.has(operand) && (all & KINDS.number || isOpen || all <= KINDS.nullish) && all !== KINDS.other)
       return KINDS.number | (all & KINDS.nullish);

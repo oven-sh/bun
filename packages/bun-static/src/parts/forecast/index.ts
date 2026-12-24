@@ -72,11 +72,15 @@ export const forecast = {
     const [a = 0, b = 0] = predictionFor(flow, i)?.operands ?? [];
     return !!((a | b) & (KINDS.record | KINDS.array | KINDS.function)) && !((a | b) & (KINDS.number | KINDS.string));
   },
+  isBoolean: (flow: Flow, i: RegInstr, r: number) =>
+    (predictionFor(flow, i)?.operands[i.args.indexOf(r)]! & ~KINDS.nullish) === KINDS.boolean,
   whereIs: (flow: Flow, read: RegInstr) => predictionFor(flow, read)?.where,
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;
     if (i.op === "runtime" || i.op === "next") return r === i.args[0] && kinds & KINDS.array ? SEEN.list : 0;
+    // What starts as false is often given a number by a store that is not followed.
+    if (i.op === "binary" && forecast.isBoolean(flow, i, r)) kinds = KINDS.number;
     // A program that asks for a type has reason to expect several.
     const isLink = (i.op === "br" || i.op === "not") && (kinds & ~KINDS.nullish) === KINDS.record;
     if (i.op === "is" || !kinds || (isInLoop && !isLink)) return 0;
@@ -88,10 +92,10 @@ export const forecast = {
     const sorts = [SEEN.number, SEEN.string, SEEN.object].filter(bits => seen & bits);
     return sorts.length > 1 || seen === SEEN.nullish ? 0 : seen;
   },
-  /** What an element is taken to be in. "views" are typed arrays, as positions in VIEWS. */
-  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[] } {
+  /** What an element is taken to be in. "views" are typed arrays, as positions in VIEWS. "someViews" are among unknown ones. */
+  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[]; someViews?: number[] } {
     const prediction = predictionFor(flow, i);
-    if (!prediction || prediction.unknownReceivers) return { isArray: false, views: [] };
+    if (!prediction) return { isArray: false, views: [] };
     const { receivers, operands } = prediction;
     const views = new Set<number>();
     // By how much arrays outweigh typed ones.
@@ -104,6 +108,7 @@ export const forecast = {
       if (view >= 0) (views.add(view), (lead -= share));
       else if (name === "Array") lead += share;
     }
+    if (prediction.unknownReceivers) return { isArray: false, views: [], someViews: [...views] };
     return { isArray: views.size ? lead > 0.5 : (operands[0] & ~KINDS.nullish) === KINDS.array, views: [...views] };
   },
   structOf,

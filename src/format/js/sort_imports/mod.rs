@@ -92,7 +92,7 @@ fn missing_semicolons<'a>(file: &'a File<'a>, movable: &[StmtTag]) -> Vec<Span> 
             && is_after_movable
             && matches!(
                 text.first(),
-                Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/' | b'<')
+                Some(b'(' | b'[' | b'{' | b'`' | b'+' | b'-' | b'/' | b'<')
             )
         {
             found.push(Span::new(end, end));

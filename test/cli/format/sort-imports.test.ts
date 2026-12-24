@@ -1185,6 +1185,23 @@ describe.concurrent("sortImports sources", () => {
     }
   });
 
+  test("a block after an import doesn't become the body of a declaration before it", async () => {
+    const declarations = ["declare function f(): void", "export function f(): void", 'declare module "m"'];
+    const files = Object.fromEntries(
+      declarations.map((it, index) => [`${index}.ts`, `${it}\nimport a from "a"\n{\n  b()\n}\n`]),
+    );
+    const plugins = ["prettier-plugin-organize-imports", "@trivago/prettier-plugin-sort-imports"];
+    plugins.push("@ianvs/prettier-plugin-sort-imports");
+    const results = await Promise.all(
+      plugins.map(name => format({ ".prettierrc": JSON.stringify({ plugins: [name] }), ...files })),
+    );
+    for (const result of results) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      const code = (name: string) => result.files[name].split("\n").filter(it => it && !it.startsWith("import "));
+      expect(Object.keys(files).map(code)).toEqual(declarations.map(it => [`${it};`, "{", "  b();", "}"]));
+    }
+  });
+
   test("a type cast in a comment stays after an import that moves", async () => {
     const files = {
       "a.js": 'import b from "b";\nfunction f() {}\nimport a from "a";\n/** @type {A} */ (a).b(b);\n',

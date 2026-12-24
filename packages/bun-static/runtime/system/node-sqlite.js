@@ -120,9 +120,11 @@ function unusualValuesOf(id, how) {
 function give(id, index, x) {
   if (typeof x === "number") return $sys.sqliteBindReal(id, index, x);
   if (x === undefined || typeof x === "boolean") return;
-  return (
-    $sys.sqliteBind(id, index, x) ?? (ArrayBuffer.isView(x) ? (stage(x), $sys.sqliteBindStaged(id, index)) : undefined)
-  );
+  return $sys.sqliteBind(id, index, x) ?? giveUnusual(id, index, x);
+}
+function giveUnusual(id, index, x) {
+  if (typeof x === "string") throw new RangeError("Out of memory");
+  if (ArrayBuffer.isView(x)) return (stage(x), $sys.sqliteBindStaged(id, index));
 }
 function giveResult(x) {
   if (give(CURRENT_CALL, 0, x ?? null)) return;
@@ -186,6 +188,9 @@ class Prepared {
     this.id = id;
     this.finalizer = releaseWith(owner, this, $sys.sqliteStatementSize(id));
     connection.statements.add(this);
+  }
+  get hasLock() {
+    return !this.connection.depth && $sys.sqliteIsOnRow(this.id);
   }
   end(callBack) {
     const { id, connection } = this;

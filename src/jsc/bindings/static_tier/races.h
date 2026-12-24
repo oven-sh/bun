@@ -23,7 +23,7 @@ struct Prospect {
   u32 losses : 8;
   // Takes nanoseconds, and returns whether a trial is due. No single search decides, since it may have been interrupted. Each loss puts off the next trial.
   B earns(i64 time, i64 cost) {
-    earned = i64_max(earned + (i64_min(time, cost / 3) * PAID / cost >> 2 * std::min(+losses, HOPELESS)), 0);
+    earned = i64_max(earned + (std::clamp<i64>(time, INT64_MIN / PAID, cost / 3) * PAID / cost >> 2 * std::min(+losses, HOPELESS)), 0);
     return (earned > PAID || (STRESSING && !losses)) && (earned = 0, true);
   }
 };
@@ -44,7 +44,7 @@ struct Gates {
   PatternAid aids[MAX_AIDS];
 };
 LARGE_TABLE(Gates, pattern_gates, 1);
-static struct {
+NO_ROOT struct {
   // It lasts until the next collection.
   PatternGraph* graph;
   u32 aid_count, free_aid, serials;
@@ -97,8 +97,10 @@ static void drop_aids(auto is_unwanted) {
 }
 static void review_pattern_aids(Marker& m) {
   if (racing.graph) munmap(std::exchange(racing.graph, nullptr), sizeof(PatternGraph));
-  if (!m.is_young()) drop_aids([&](PatternAid& aid) { return m.is_dead(aid.pattern) || m.reason & TIGHTLY; });
-  if (automata_room && !m.is_young() && m.reason & TIGHTLY) munmap(std::exchange(automata_room, nullptr), AUTOMATA_SIZE);
+  if (m.is_young()) return;
+  B drops_all = m.reason & TIGHTLY || is_pressed;
+  drop_aids([&](PatternAid& aid) { return drops_all || m.is_dead(aid.pattern); });
+  if (automata_room && drops_all) munmap(std::exchange(automata_room, nullptr), AUTOMATA_SIZE);
 }
 INLINE PatternAid* aid_of(P code) {
   for (u64 n = pattern_gates->first_aids[gate_of(P_R(code))]; n; n = pattern_gates->aids[n].next)
@@ -107,10 +109,13 @@ INLINE PatternAid* aid_of(P code) {
 }
 // Gives it an automaton with so much credit, or else clues. If it cannot, it returns as how many losses that counts.
 RARE u32 add_aid(P code, i64 credit) {
+  // See "Little memory" in DESIGN.md.
+  if (std::abs(known_level.left) < known_level.reserve) return 1;
+  if (!racing.graph && !(racing.graph = (PatternGraph*)map_spare_room(sizeof(PatternGraph)))) return 1;
   drop_aids([&](PatternAid& other) { return other.pattern == P_R(code) && other.serial != serial_of(code); });
   if ((!racing.free_aid && racing.aid_count == MAX_AIDS - 1) || (credit && automata_room && std::ranges::count(owners_of_blocks(), 0) < owners_of_blocks().size() / 8))
     drop_aids([](PatternAid& other) { return !std::exchange(other.is_used, false); });
-  PatternGraph& graph = *(racing.graph = racing.graph ?: (PatternGraph*)map_room(sizeof(PatternGraph)));
+  PatternGraph& graph = *racing.graph;
   PatternAid* aid = aid_of(code);
   if (!aid && !racing.free_aid && racing.aid_count == MAX_AIDS - 1) return 1;
   if (!graph.read(code) || (credit && !graph.find_letters())) return Prospect::HOPELESS;
@@ -134,9 +139,15 @@ INLINE i64 re_backtrack(P code, P s, i64 from, i64 sticky, u32 matcher) {
   if (!matcher) matcher = UNTYPED(u32, BYTES_OF(code) + 4ul * (LEN(code) - 1));
   return matcher ? generated<i64>(matcher, s, from, sticky) : re_interpret(code, s, from, sticky);
 }
+// No match starts between the two positions.
+OUTLINE i64 re_backtrack_rest(P code, P s, i64 from, i64 sticky, u32 matcher, i64 rest) {
+  re_head_start = rest - i64_max(from, 0);
+  i64 at = re_backtrack(code, s, rest, sticky, matcher);
+  return re_head_start = 0, at;
+}
 INLINE i64 re_by_automaton(P code, P s, i64 from, i64 sticky, u32 matcher, Automaton& a) {
   i64 at = IS_WIDE(s) ? re_follow<u16>(a, s, from, sticky) : re_follow<u8>(a, s, from, sticky);
-  return LIKELY(at >= -1) ? at : re_backtrack(code, s, undecided_from(at), sticky, matcher);
+  return LIKELY(at >= -1) ? at : re_backtrack_rest(code, s, from, sticky, matcher, undecided_from(at));
 }
 // In nanoseconds, without what the clock takes.
 INLINE i64 time_of_search(auto search) {

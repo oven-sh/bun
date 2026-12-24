@@ -20,7 +20,7 @@ import { areSame, Computed, Constant, numberOf, Virtual } from "./state";
 /** What the emitter knows. Its facts and kinds are only guesses. */
 export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"> {
   /** A stretch does not look out for a time limit. */
-  mayLoop: boolean;
+  mayLoop(head: Block): boolean;
   /** Whether a stretch may stand for the instruction. */
   allows(i: RegInstr, isOuter: boolean): boolean;
   /** Whether the usual code has the value of that register of the outer function. */

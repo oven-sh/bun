@@ -70,7 +70,7 @@ function skipLineComment() {
   while (at + 1 < source.length && !isNewline(codeAt(at + 1))) at++;
   if (!source.startsWith(" sourceURL=", from + 3) || !"#@".includes(source[from + 2])) return;
   const name = source.slice(from + 14, at + 1).trim();
-  if (!hasAny(name, [" ", "\t", '"', "'"])) sourceName = name;
+  sourceName = hasAny(name, [" ", "\t", '"', "'"]) ? "" : name;
 }
 function skipSpace() {
   for (followsNewline = false; ; at++) {

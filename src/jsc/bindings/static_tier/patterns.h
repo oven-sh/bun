@@ -281,6 +281,8 @@ static void delete_program(YarrProgram* p) {
     for (auto* form : std::exchange(entry, {}).forms) delete_form(form);
   fastFree(p);
 }
+// How many positions an automaton had ruled out when backtracking took this search over. See races.h.
+NO_ROOT i64 re_head_start;
 // The rest of a search that has spent its budget. Yarr remembers what has failed, and gives up only where the engine does.
 // The low bits say that the text is wide, and that this is early. Then Yarr only takes over if it can skip some of the text.
 RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last) {
@@ -342,7 +344,7 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and
       return takes_over = false, (void)(progress = { from, progress.granted + length + 512 });
     } else if (is_thorough) spent = { code, data, length, from };
     // Yarr always tries such a pattern where a search starts, and the engine may never get to this place.
-    if (!sticky && std::ranges::any_of(form->m_requiredTexts, &JSC::Yarr::RequiredText::isFirstAttemptAlwaysMade)) from = origin_and_length >> 32;
+    if (!sticky && std::ranges::any_of(form->m_requiredTexts, &JSC::Yarr::RequiredText::isFirstAttemptAlwaysMade)) from = (origin_and_length >> 32) - re_head_start;
     if (!is_early) start = from = yarr_remembered_start(flat, (P)&text, from);
   });
   i64 at = start > length ? -1 : !takes_over ? RE_GO_ON - (start - from) : yarr_run(p, (P)&text, from, sticky);

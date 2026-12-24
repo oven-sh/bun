@@ -203,6 +203,10 @@ class Channel {
   catchUp() {
     if (!this.isConnecting) this.#onEvents(WRITABLE);
   }
+  /** Reads once, if that brings data. */
+  readWaiting() {
+    if (this.fd >= 0 && !this.isConnecting && $sys.socketHasData(this.fd)) this.#onEvents(READABLE);
+  }
   end() {
     if (this.wantsEnd || this.fd < 0) return;
     this.wantsEnd = true;

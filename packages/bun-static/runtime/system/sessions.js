@@ -219,9 +219,15 @@ class H2FrameParser {
     (this.#leave(), (this.#hasHandleClosed = true));
   }
   #reject() {
-    const handle = this.#handle;
-    if (!this.#hasRejectedSend) $prelude.soon(() => handle === this.#handle && handle.close());
+    if (this.#hasRejectedSend) return;
     this.#hasRejectedSend = true;
+    const [handle, readsOn] = [this.#handle, !this.#isServer || !this.#reads];
+    $prelude.soon(() => {
+      // A peer that refuses the rest of a request may have said why. TLS has already waited for that.
+      const channel = readsOn && handle === this.#handle && handle.channel;
+      if (channel instanceof require("./channels").Channel) channel.readWaiting();
+      if (handle === this.#handle) handle.close();
+    });
   }
   hasRejectedSend() {
     return this.#hasRejectedSend;

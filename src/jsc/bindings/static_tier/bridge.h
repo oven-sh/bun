@@ -928,6 +928,8 @@ static void prepare_object(JSObject* o) {
 RARE u64 room_for_long(JSValue x, u64 length) {
   if (length >= TOO_LONG) return UPPER_END;
   if (x.isSymbol()) return 0;
+  // The engine could not flatten such a rope.
+  if (!JSC::asString(x)->is8Bit() && !StringImpl::isValidLength<char16_t>(length)) return UPPER_END;
   auto* text = JSC::asString(x)->tryGetValueImpl();
   return text && original_of_long(text) ? 0 : (with_fence(16 + (length << !JSC::asString(x)->is8Bit())) + PAGE - 1) & -PAGE;
 }

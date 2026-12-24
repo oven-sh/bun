@@ -167,6 +167,15 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
   );
 
   test(
+    "a decoder at the limit",
+    async () => {
+      using cwd = await build("decoder", "inference");
+      await compareOne(cwd, "decoder", [], true);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a server adds up a body and sends it back",
     async () => {
       using cwd = await build("bodies", "inference");

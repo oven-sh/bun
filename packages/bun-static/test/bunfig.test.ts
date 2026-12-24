@@ -98,6 +98,7 @@ describe.concurrent.skipIf(!hasTier)("bunfig.toml", () => {
       ...FILES,
       "bunfig.toml": `[define]\n"process.env.NODE_ENV" = '"development"'`,
       "node_modules/react/jsx-runtime.js": "export function jsx() {}",
+      "node_modules/react/jsx-dev-runtime.js": "export function jsxDEV() {}",
       "index.html": `<script type="module" src="./client.jsx"></script>`,
       "client.jsx": "alert(process.env.NODE_ENV, <a />);",
       "worker.js": PRINT_ALERT,

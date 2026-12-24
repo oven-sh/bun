@@ -117,6 +117,13 @@ struct GiftWriter {
     o->nukeStructureAndSetButterfly(vm, o->structureID(), nullptr), o->setStructure(vm, empty), o->putDirect(vm, vm.propertyNames->value, values);
     return start_holder(Gift::Record, values, count), has_new_garbage = holders.last().has_keys = true;
   }
+  // After a collection. If most atoms are keys that only wait here, one pass over their table is much quicker than a search as each is freed.
+  NEVER_INLINE void unlist_keys(void) {
+    auto& atoms = BRIDGE.realm->vm().atomStringTable()->table();
+    if (!STRESSING && 2 * keys.size() < atoms.size()) return;
+    for (String& key : keys) if (StringImpl* text = key.impl(); text->hasOneRef() && !text->isStatic()) text->setIsAtom(false);
+    atoms.removeIf([](auto& atom) { return !atom->isAtom() && !atom->isStatic(); });
+  }
   NEVER_INLINE void add_next_key(void) { put_text(keys.takeLast(), false), budget.spent += 80; }
   ALWAYS_INLINE B start_record(JSObject* o) {
     if ((o->type() != JSC::FinalObjectType && !as_compiled(o)) || o->getPrototypeDirect() != BRIDGE.realm->objectPrototype()) return false;
@@ -240,10 +247,12 @@ static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
     start_message(), rest_of_gift->writer.clear_sent();
-    if (UNLIKELY(std::exchange(rest_of_gift->writer.has_new_garbage, false)) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
+    B has_new_keys = std::exchange(rest_of_gift->writer.has_new_garbage, false);
+    if (UNLIKELY(has_new_keys) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
     if (UNLIKELY(is_engine_pressed) || (STRESSING && stress.seed > 1 && !stress.below(4 + (BRIDGE.turns + rest_of_gift->writer.sent) / 256))) {
       auto level = (collect_engine(), Natives::Memory::measure(0));
       is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.left > 0 && level.left < level.reserve / 2;
+      if (has_new_keys) rest_of_gift->writer.unlist_keys();
     }
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();
     return programStack;

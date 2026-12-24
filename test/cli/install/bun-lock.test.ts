@@ -3163,6 +3163,31 @@ it.concurrent(
   },
 );
 
+// `latest` is 1.0.0, and the range that is written for it also takes the 1.1.0 that d needs.
+it.concurrent.each([
+  ["hoisted", []],
+  ["hoisted", ["--catalog"]],
+  ["isolated", []],
+])("bun add --peer saves the tree of the version it keeps (%s %j)", async (linker, flags) => {
+  using registry = await serveRegistry({
+    a: { "1.1.0": { dependencies: { b: "1.0.0" }, peerDependencies: { a: "1.1.0" } }, "1.0.0": {} },
+    b: { "1.0.0": { peerDependencies: { a: "^1" } } },
+    d: { "1.0.0": { dependencies: { a: "1.1.0" } } },
+  });
+  using dir = tempDir("add-peer-below-installed-", {
+    "package.json": JSON.stringify({ name: "root", workspaces: [], devDependencies: { d: "1.0.0" } }),
+    "bunfig.toml": Bun.TOML.stringify({ install: { registry: registry.url, linker } }),
+  });
+
+  await installWithOwnCache(String(dir), "--peer", ...flags, "a");
+  expect((await file(join(String(dir), "node_modules", "a", "package.json")).json()).version).toBe("1.1.0");
+  const lockfile = await file(join(String(dir), "bun.lock")).text();
+
+  await installWithOwnCache(String(dir), "--frozen-lockfile");
+  await installWithOwnCache(String(dir));
+  expect(await file(join(String(dir), "bun.lock")).text()).toBe(lockfile);
+});
+
 // p2@2.1.0 is in bun.lock for p1 only, and the root's own range refuses it.
 it.concurrent("the isolated linker never links an unmet optional dependency of the root", async () => {
   using registry = await serveRegistry({

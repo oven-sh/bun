@@ -236,6 +236,8 @@ pub(crate) struct Synced {
     /// A dependency that had resolved to a registry package now has a version range that matches a
     /// workspace, so it was resolved to that workspace instead.
     pub(crate) links: bool,
+    /// A peer has a range now, which another installed version can serve.
+    pub(crate) widens_a_peer: bool,
 }
 
 /// Phase 1, before bun.lock is saved: puts the resolved versions into the in-memory copies of the
@@ -576,11 +578,22 @@ fn sync_lockfile(
     }
     // An override can decide a rewritten row, so the rows are bound once the overrides are synced.
     let link_workspace_packages = manager.options.link_workspace_packages;
-    let mut links = false;
-    for row in rewritten {
-        links |= (manager.lockfile).bind_workspace_link(row, link_workspace_packages);
+    let lockfile = &mut *manager.lockfile;
+    let mut synced = Synced::default();
+    for &row in &rewritten {
+        synced.links |= lockfile.bind_workspace_link(row, link_workspace_packages);
     }
-    Ok(Synced { links })
+    let name_hashes = lockfile.packages.items_name_hash();
+    let rows = (lockfile.buffers.dependencies.iter()).zip(lockfile.buffers.resolutions.iter());
+    synced.widens_a_peer = rows.enumerate().any(|(row, (dependency, package_id))| {
+        dependency.behavior.is_peer()
+            // The range of a `catalog:` row is in the catalog.
+            && (dependency.version.tag() == crate::dependency::Tag::Catalog
+                || rewritten.iter().any(|it| it.index() == row))
+            && (package_id.within(name_hashes))
+                .is_some_and(|id| lockfile.packages_named(name_hashes[id]).len() > 1)
+    });
+    Ok(synced)
 }
 
 fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {

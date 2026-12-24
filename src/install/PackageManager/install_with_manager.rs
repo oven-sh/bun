@@ -632,8 +632,8 @@ pub fn install_with_manager(
 
         let mut moved_by_overrides: Vec<PackageID> = Vec::new();
         let synced = super::package_json_write_back::edit_after_resolve(manager)?;
-        if synced.links {
-            // Removes the registry packages that were resolved for rows that now link a workspace.
+        if synced.links || synced.widens_a_peer {
+            // Removes the registry packages that were resolved for rows that lead elsewhere now.
             manager.lockfile.mark_loaded_packages()?;
             clean_lockfile(manager, log_level)?;
             root = *manager.lockfile.packages.get(0);

@@ -1677,6 +1677,44 @@ test.concurrent.each([
   });
 });
 
+test.concurrent.each(["[client] app", "{old,new}", "+(x)", ...(isWindows ? [] : ["a*", "a?", "a\\[b]"])])(
+  "path filters work below a folder named %s",
+  async folder => {
+    const member = (name: string) => JSON.stringify({ name, scripts: { present: `echo ran-${name}` } });
+    using dir = tempDir("filter-below-glob-syntax", {
+      [`${folder}/package.json`]: JSON.stringify({ name: "ws", workspaces: ["packages/*"] }),
+      [`${folder}/packages/a/package.json`]: member("a"),
+      [`${folder}/packages/b/package.json`]: member("b"),
+    });
+    async function ran(cwd: string, ...filters: string[]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "run", ...filters.map(it => `--filter=${it}`), "present"],
+        cwd: join(String(dir), folder, cwd),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      return { ran: stdout.match(/ran-\w/g)?.sort(), exitCode };
+    }
+    expect(
+      await Promise.all([
+        ran(".", "./packages/a"),
+        ran(".", "./packages/*"),
+        ran(".", "{packages}"),
+        ran(".", "*", "!./packages/b"),
+        ran("packages/a", "."),
+        ran("packages/a", "../b"),
+      ]),
+    ).toEqual(
+      [["ran-a"], ["ran-a", "ran-b"], ["ran-a", "ran-b"], ["ran-a"], ["ran-a"], ["ran-b"]].map(ran => ({
+        ran,
+        exitCode: 0,
+      })),
+    );
+  },
+);
+
 test.concurrent("--filter ./a\\x does not select ax", async () => {
   using dir = tempDir("filter-missing-backslash", {
     "package.json": JSON.stringify({ name: "ws", workspaces: ["*"] }),

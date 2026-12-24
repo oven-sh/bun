@@ -160,6 +160,20 @@ fn only_escapes(mut glob: &[u8]) -> bool {
     true
 }
 
+/// Puts what opens glob syntax in a class of its own, since `\` is a separator on Windows. A name can't have `*` or `?`
+/// there, but `//?/C:/` can.
+fn as_literal(dir: &[u8]) -> Vec<u8> {
+    let mut glob = Vec::with_capacity(dir.len());
+    for &byte in dir {
+        if matches!(byte, b'[' | b'{' | b'(') || (!cfg!(windows) && matches!(byte, b'*' | b'?')) {
+            glob.extend_from_slice(&[b'[', byte, b']']);
+        } else {
+            glob.push(byte);
+        }
+    }
+    glob
+}
+
 /// Accepted shapes: `!`* then `...`/`...^` prefix and/or `...`/`^...` suffix around `*`, `{dir}`, `./path` or a name glob.
 fn parse(raw: &[u8], original_cwd: &[u8]) -> Selector {
     let (mut remain, negated) = strip_negations(raw);
@@ -195,7 +209,7 @@ fn parse(raw: &[u8], original_cwd: &[u8]) -> Selector {
     let resolve = |part: &[u8]| -> Spellings {
         // A glob reads `\` as an escape.
         let escape = |path: &[u8]| strings::replace_owned(&to_portable(path), b"\\", b"\\\\");
-        let base = escape(original_cwd);
+        let base = as_literal(&escape(original_cwd));
         let converted = escape(&bun_sys::converted_spelling(part, from_portable));
         let escaped = if only_escapes(part) { part } else { &converted };
         [&converted, escaped].map(|part| {

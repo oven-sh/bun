@@ -1334,7 +1334,13 @@ export class PartEmitter {
       case "lookup": {
         const isQuiet = () => (this.#countMiss(), this.#test("reads_quietly", a, constantOf(x)));
         const body = a.constant instanceof Link && a.constant.name === "pArray.prototype" ? 16 : 4;
-        return this.#permitting(isQuiet, () => found(this.#getAt(a, this.#siteOfStep(0, x), body)));
+        const site = this.#siteOfStep(0, x);
+        const slowly = () => {
+          // This makes it take the new answer. By chance, that would be after hundreds of misses, each with its pause.
+          this.#line(`Store8 ${this.#word(255)} ${this.#state("site_misses")} 0 ${CONTENTS}`);
+          return this.#stub("get_at", a, site);
+        };
+        return this.#permitting(isQuiet, () => found(this.#getAt(a, site, body, slowly)));
       }
       case "getter": {
         const site = this.#siteOfStep(1, x);

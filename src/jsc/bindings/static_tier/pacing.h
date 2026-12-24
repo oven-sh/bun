@@ -178,7 +178,7 @@ static B is_full_overdue(Marker& m, i64 young) {
 }
 // The garbage that so many live bytes allow for, whatever it takes to mark them. A server of the engine has its output outside of this heap, and needs most of the last memory for that.
 static i64 slack_for(i64 live) {
-  return (UNLIKELY(Natives::Memory::isNearLimit(known_level)) && Natives::Network::servingInEngine ? std::clamp<i64>(known_level.left, live / 8, live) : live) / 8;
+  return (UNLIKELY(Natives::Memory::isNearLimit(known_level)) && Natives::Network::servingInEngine && Natives::Loop::isServing() ? std::clamp<i64>(known_level.left, live / 8, live) : live) / 8;
 }
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {

@@ -62,6 +62,14 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     },
     120_000,
   );
+  test.skipIf(!isInParts)(
+    "but not beside an idle listener",
+    async () => {
+      using server = await start("serve", 1000, 840);
+      expect(+(await server.ask("/alone"))).toBeGreaterThan(858);
+    },
+    120_000,
+  );
 
   test("large buffers take few pages for their marks", async () => {
     using server = await start("serve", 250);

@@ -20,7 +20,7 @@ function growTables() {
 }
 
 const [lasting, held] = [bytes(50000), bytes(50000)];
-let event;
+let event, served;
 async function reuse(round) {
   // The engine has a view of it from now on.
   event ??= new MessageEvent("", { data: held });
@@ -37,7 +37,10 @@ async function answer(path) {
   const [, name, value] = path.split("/");
   if (name === "bytes") return bytes(300000, +value);
   if (name === "fill") while (size() < +value) kept.push(bytes(1 << 20));
-  if (name === "churn") for (let n = 0; n < 4000; n++) recent[n % 8] = bytes(100000);
+  // A listener that is not referenced only counts for 100 ms after its last traffic.
+  if (name === "alone") await (served.unref(), Bun.sleep(300));
+  if (name === "churn" || name === "alone") for (let n = 0; n < 4000; n++) recent[n % 8] = bytes(100000);
+  if (name === "alone") served.ref();
   return String(name === "tables" ? growTables() : name === "reuse" ? await reuse(+value) : peak());
 }
 
@@ -48,7 +51,8 @@ function writeToAll() {
 
 if (process.argv[2] === "serve") {
   const fetch = async ({ url }) => new Response(await answer(new URL(url).pathname));
-  console.log(Bun.serve({ port: 0, hostname: "127.0.0.1", http2: true, idleTimeout: 100, fetch }).port);
+  served = Bun.serve({ port: 0, hostname: "127.0.0.1", http2: true, idleTimeout: 100, fetch });
+  console.log(served.port);
 } else {
   const server = http2.createServer({ maxSessionMemory: 1000 }).on("stream", async (stream, headers) => {
     stream.on("error", () => {}).respond();

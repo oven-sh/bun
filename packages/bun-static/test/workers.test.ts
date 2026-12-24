@@ -99,8 +99,11 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     });
     const [source, output] = await build(`${directory}/main.mjs`, String(directory), "--check");
     for (const way of ["clone", "transfer", "port"])
-      for (const oddity of "012")
-        expect((await run([output, way, oddity])).stdout).toBe((await run([bunExe(), source, way, oddity])).stdout);
+      for (const oddity of "012") {
+        const { stdout } = await run([bunExe(), source, way, oddity]);
+        for (const variables of [{}, { BUN_STATIC_WORKERS: "engine" }])
+          expect((await run([output, way, oddity], variables)).stdout).toBe(stdout);
+      }
   });
 
   test("clone after the prototypes have been changed", async () => {

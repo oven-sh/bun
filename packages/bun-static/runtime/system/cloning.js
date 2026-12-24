@@ -300,6 +300,8 @@ function clone(x, list, successors, check) {
 /** The copy is in an array. Undefined if to make one might run code, or fail. */
 const plainClone = x => (x == null ? [x] : uncloneable ? undefined : $prelude.plainClone(x));
 function cloneWithOptions(x, options, hasOptions) {
+  // A program that has to do without its static workers has the engine's markAsUncloneable, so only the engine knows the marks.
+  if (!$hasThreads && $prelude.engineLeads() && $optional("./threads")) return;
   // Without options, the prelude has tried that.
   if (options == null) return (hasOptions && plainClone(x)) || clone(x);
   if (!$isObject(options)) return;

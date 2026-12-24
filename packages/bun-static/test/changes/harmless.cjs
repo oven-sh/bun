@@ -14,6 +14,7 @@ console.log(require(file).text);
 
 const run = require(process.argv[2]);
 const read = run("const fs = require('fs'); () => fs.added");
+const readKey = run("const fs = require('fs'); key => fs[key]");
 const d = Object.getOwnPropertyDescriptor(fs.Dir.prototype, "path");
 Object.defineProperty(fs.Dir.prototype, "path", { value: 5 });
 console.log(fs.Dir.prototype.path);
@@ -37,6 +38,11 @@ console.log(typeof require("node:tty").ReadStream.prototype.setRawMode);
 
 // A new member is back once the function is.
 const { statSync } = fs;
+fs.statSync = () => {};
+const own = Symbol();
+fs[own] = () => 2;
+console.log(readKey(own)());
+fs.statSync = statSync;
 fs.added = 1;
 fs.statSync = () => {};
 fs.statSync = statSync;

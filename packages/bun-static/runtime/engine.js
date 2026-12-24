@@ -1775,7 +1775,9 @@ function bridge(roots, units, open) {
       lackChange(patch, "new " + member, isLacked, isEarlier);
       if (isLacked) return missChange(o, key, given, owner);
       const it = { o, key, given, owner, textCount: isEarlier ? -1 : textCount };
-      if (given && keyOf(key) === key && (!d || patch.added.has(member))) {
+      // Another copy of the patch would have a symbol of its own.
+      const isNamed = typeof key === "symbol" ? Symbol.keyFor(key) !== undefined : keyOf(key) === key;
+      if (given && isNamed && (!d || patch.added.has(member))) {
         // That has the texts counted.
         if (!d && !hasNewMisses) binding.pollAfter(2);
         patch.added.set(member, it);
@@ -2177,6 +2179,9 @@ function bridge(roots, units, open) {
     Object(error) === error && ownValue(error, "message") === "Maximum call stack size exceeded.";
   /** Whether a built-in has that function elsewhere. */
   function isAlias(o, key, f) {
+    // The functions of these need not have the names of their members.
+    const isBeside = other => other !== key && (firstValues.get(o)?.get(other) ?? ownValue(o, other)) === f;
+    if (typeof f === "function" && twins.includes(o) && Reflect.ownKeys(o).some(isBeside)) return true;
     const name = typeof f === "function" && ownValue(f, "name");
     const hasIt = other => (other !== o || name !== key) && ownValue(other, name) === f;
     return typeof name === "string" && [globalThis, types, ...followedBuiltins, ...followedModules].some(hasIt);

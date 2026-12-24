@@ -12,6 +12,7 @@ const LIMITS = {
   chunks: { chunks: 280, others: 0 },
   gifts: { keys: 460, indices: 425, members: 0, records: 0, yaml: 0 },
   indices: { order: 0, copy: 250 },
+  parsers: { tokens: 200, document: 200, pairs: 810, entries: 2500, semicolons: 0, normalForms: 0, ligatures: 200, merged: 250, values: 350, trailing: 0 },
   prefixes: { read: 450 },
   sharing: { lifetimes: 0 },
   trays: { changes: 0, columns: 270, kinds: 280, escaped: 470, listed: 250 },
@@ -22,6 +23,8 @@ const OWN_LIMITS: Record<string, Record<string, number>> = {
   parts: { text: 195, matches: 155, records: 370, copy: 340 },
   "parts,closed": { text: 195 },
 };
+/** Where a program is to stay within its limit although it could have this much. */
+const MEMORY: Record<string, number> = { pairs: 1000, entries: 3000, ligatures: 1000, values: 8000 };
 const sourceOf = (name: string) => join(import.meta.dir, "scarcity", name + ".mjs");
 
 describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun, --without %s", without => {
@@ -118,7 +121,7 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
         async () => {
           const [[expected], [result, peak]] = await Promise.all([
             run([bunExe(), sourceOf(program), name, "1"]),
-            run(["./" + program, name, "1"], { BUN_STATIC_MEMORY_MB: String(limit || 300) }),
+            run(["./" + program, name, "1"], { BUN_STATIC_MEMORY_MB: String(MEMORY[name] ?? (limit || 300)) }),
           ]);
           expect(result).toBe(expected);
           if (limit) expect(+peak).toBeLessThanOrEqual(limit);
@@ -126,7 +129,7 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
         120_000,
       );
       test("under stress", async () => {
-        const scale = /^(text|decoding|pieces|letters|normal)/.test(name) ? "0.07" : "0.001";
+        const scale = /^(texts?|decoding|pieces|letters|normal)$/.test(name) ? "0.07" : "0.001";
         const [expected] = await run([bunExe(), sourceOf(program), name, scale]);
         const runs = ["2", "7", "13"].map(BUN_STATIC_STRESS =>
           run(["./" + program + "-checked", name, scale], { BUN_STATIC_STRESS }),

@@ -17,7 +17,7 @@
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
- * - takeSignals() makes tasks of those that have come, which Bun runs before it polls again. It returns whether any has.
+ * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
@@ -777,18 +777,19 @@ function runMail() {
   while (!engineLeads && (f = SYSTEM_HOOKS.mail.next()));
   return true;
 }
+const hasMailOrSignal = () => (SYSTEM_HOOKS.takeSignals?.(), hasMail);
 const MAX_REFILLS = 8;
 /** As `EventLoop::tick`. Its first batch may have begun. */
 function runBatches(hasBegun, refills = 0) {
   "use shared";
-  if (hasMail && !hasBegun) SYSTEM_HOOKS.mail.refill();
+  if (!hasBegun && hasMailOrSignal()) SYSTEM_HOOKS.mail.refill();
   for (; ; hasBegun = false) {
     const hadTasks = (hasMail && runMail()) || hasBegun;
     if (!hadTasks) finishTurn();
     if (engineLeads && hadTasks) return ((guestNews |= Guest.IS_AMONG_TASKS), leaveRest(Rest.TASKS | (refills << 8)));
     if (refills++ === MAX_REFILLS) break;
     if (engineLeads) return leaveRest(Rest.REFILL | Rest.TASKS | (refills << 8));
-    if (!(hasMail && SYSTEM_HOOKS.mail.refill()) && !hadTasks) break;
+    if (!(hasMailOrSignal() && SYSTEM_HOOKS.mail.refill()) && !hadTasks) break;
     if (hadTasks) reportRejections();
     if (engineLeads) return leaveRest(Rest.TASKS | (refills << 8));
   }
@@ -809,7 +810,7 @@ function beginTask() {
 function finishTask() {
   "use shared";
   if (beforeTask < 0 || engineLeads) return;
-  if (hasMail || rejections.length > beforeTask) runBatches(true);
+  if (hasMailOrSignal() || rejections.length > beforeTask) runBatches(true);
   beforeTask = -1;
   awaitsEntry &&= topLevels > 0;
 }
@@ -854,8 +855,7 @@ function runTasks() {
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (endOfBatch = endOfTasks(); tasksTaken < endOfBatch && !engineLeads; finishTurn()) runTask();
     if (engineLeads) return leaveTasks();
-    const hasResults = rejections.length > 0 && SYSTEM_HOOKS.takeJobs?.();
-    if (!SYSTEM_HOOKS.takeSignals?.() && !hasResults) break;
+    if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -982,7 +982,7 @@ let hasPutOffPoll = false;
  */
 function runTimers() {
   "use shared";
-  const [beginsWithTasks, isOfEntry] = [!engineLeads && (!!SYSTEM_HOOKS.takeSignals?.() || hasPosted), awaitsEntry];
+  const [beginsWithTasks, isOfEntry] = [!engineLeads && hasPosted, awaitsEntry];
   if (beginsWithTasks) runTasks();
   if (engineLeads) return leaveRest(Rest.POLL);
   // They have ended the entry, and that is looked at before the immediates.
@@ -1066,7 +1066,7 @@ function finishTurnOfEntry() {
 function waitForEntry() {
   // The top level and its jobs come before the first refill, and the batch behind that is never empty.
   if (engineLeads) leaveRest(Rest.REFILL);
-  else if (hasMail) SYSTEM_HOOKS.mail.refill();
+  else if (hasMailOrSignal()) SYSTEM_HOOKS.mail.refill();
   for (runBatches(true, 1); !engineLeads; runBatches()) {
     if (!topLevels || !hasWorkLeft()) return;
     finishTurnOfEntry();
@@ -1082,7 +1082,7 @@ function awaitsReport() {
 }
 function runWhileAlive() {
   for (let isAlive = isLoopAlive(); isAlive && !engineLeads; isAlive = isLoopAlive() || awaitsReport())
-    ((hasMail || hasJobs()) && runBatches(), finishLoopTurn());
+    ((hasMailOrSignal() || hasJobs()) && runBatches(), finishLoopTurn());
 }
 /** As `on_before_exit`, or `unsettled_entry_point` if the entry still waits. */
 function windDown() {

@@ -18,6 +18,7 @@ const latin1 = text => Buffer.from(text, "latin1");
 /** What may have output that waits. */
 const corkable = new Set();
 $prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
+$prelude.hooks.mayCork?.();
 
 class NodeHTTPServerSocket {
   #server;

@@ -1538,7 +1538,12 @@ function bridge(roots, units, open) {
     if (open && !overwritten) (nameAll(), (staticModules = request(Op.SHARE, process)), followAll());
     if (hasVM) expectScripts();
   }
+  /** By path, those that system/process.js calls. The engine's code may replace them with functions that call that file's. */
+  const processMethods = new Map();
+  const PROCESS_METHODS =
+    "on once addListener prependListener prependOnceListener off removeAllListeners emit listeners eventNames exit reallyExit kill _kill";
   function followAll() {
+    for (const key of PROCESS_METHODS.split(" ")) processMethods.set("process." + key, firstAt(process, key));
     // The engine makes these when they are first read, and then they could not be told from what has been stored there.
     for (const key of ["crypto", "navigator", ...TIMER_NAMES.split(" ")]) ownValue(globalThis, key);
     for (const key of "arch argv argv0 browser execArgv execPath pid platform version versions".split(" "))
@@ -2512,6 +2517,7 @@ function bridge(roots, units, open) {
         return binding.isIdle();
       },
       original: path =>
+        processMethods.get(path) ??
         path.split(".").reduce((o, key) => (key.includes(":") ? moduleAt(key) : firstAt(o, key)), globalThis),
       askAboutFrame: (frame, question) =>
         frameNatives.getOrInsertComputed(question, () => binding.native("ModuleGraph.cpp:jsFunction" + question))(

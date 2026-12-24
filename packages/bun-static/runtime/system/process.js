@@ -19,7 +19,8 @@ function emit(name, ...args) {
     try {
       Reflect.apply(entry.listener, process, args);
     } catch (error) {
-      name === "error" ? uncaught(error) : emit("error", error);
+      // Bun does not pass it to the listeners of "error".
+      uncaught(error);
     }
   }
   return list.length > 0;
@@ -134,6 +135,8 @@ const listenersInEngine = name => [...$leaveToEngine("process.listeners", name)]
 const uncork = () => hooks.uncork?.();
 /** A listener of "exit" may write to a connection. */
 function uncorkLast() {
+  // The engine's code sees this listener, so only a program with a server has it.
+  if (!hooks.uncork) return;
   $leaveToEngine("process.off", "exit", uncork);
   addQuietly("on", "exit", uncork);
 }
@@ -148,12 +151,19 @@ function addQuietly(method, name, listener) {
   }
 }
 let sharesExit = false;
-hooks.handOver = () => {
+hooks.mayCork = () => void (sharesExit && listenerCount("exit") && uncorkLast());
+/** Whether the engine's code has added or removed one before this file was loaded. */
+function hasChangedWarningListeners() {
+  const theirs = listenersInEngine("warning");
+  return theirs.length !== listOf("warning").length || theirs.some(f => f.name !== "onWarning");
+}
+hooks.handOver = isLate => {
   if (isShared) return;
   [isShared, sharesExit] = [true, !isExiting];
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
-  $leaveToEngine("process.removeAllListeners", "warning");
+  if (isLate && hasChangedWarningListeners()) events.delete("warning");
+  else $leaveToEngine("process.removeAllListeners", "warning");
   // The engine may have some of its own.
   $sys.keepLastListeners();
   const outer = $sys.context();
@@ -202,21 +212,18 @@ function watchSignal(number) {
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
-    signalWatch = new Watch(fd, () =>
-      $sys.readSome(fd).forEach?.(number => require("./mail").post(() => deliver(number))),
-    );
+    // As in Bun, it comes before what other threads have sent.
+    const post = f => require("./mail")[$prelude.engineLeads() ? "post" : "postOwn"](f);
+    signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => post(() => deliver(number))));
     signalWatch.context = undefined;
-    hooks.takeSignals = () => $sys.hasHadSignal() && (signalWatch.callback(), true);
+    hooks.takeSignals = () => void ($sys.hasHadSignal() && signalWatch.callback());
     signalWatch.inBackground().want(READABLE);
   }
   $sys.listenToSignal(number, namesOf(number).length > 0);
 }
 $provide("process._kill", function _kill(pid, signal) {
   if (isShared || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
-  const errno = $sys.sendSignal(pid | 0, signal | 0);
-  // One that the process sends itself is a task at once. That does not start the loop again.
-  if (!isDrained) hooks.takeSignals?.();
-  return errno;
+  return $sys.sendSignal(pid | 0, signal | 0);
 });
 $provide("process.kill", function kill(pid, signal) {
   const number =
@@ -264,12 +271,7 @@ $provideAccessor(
   () => isExiting || (isShared && $inEngine("process._exiting")),
   () => {},
 );
-let isDrained = false;
-hooks.drained = () => {
-  isDrained = true;
-  emit("beforeExit", process.exitCode ?? 0);
-  isDrained = false;
-};
+hooks.drained = () => void emit("beforeExit", process.exitCode ?? 0);
 hooks.finish = () => {
   emitExit(process.exitCode ?? 0);
   // A listener has started it, and it would run what they have left behind.
@@ -341,4 +343,4 @@ if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
   events.set("warning", [{ listener: onWarning, isOnce: false, keptAt: -1 }]);
 
 module.exports = { SIGNALS, uncaught, rejected, openChannel };
-if ($prelude.engineLeads()) hooks.handOver();
+if ($prelude.engineLeads()) hooks.handOver(true);

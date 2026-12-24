@@ -674,9 +674,35 @@ group("declarations that the build evaluates", () => {
     "b.mjs": `import { v0 } from "./a.mjs"; console.log(v0); ${padding}`,
   });
   agrees("a large cycle", [[...PREBUILT, "--with", "caution"]], largeCycle);
-  test("a large cycle is reported", async () => {
-    expect((await outcomes(largeCycle, PREBUILT)).build.stderr).toContain("--with caution");
-  });
+  const readers = (value: string) =>
+    names.map(name => `export var ${name} = ${value};`).join("") +
+    `export function show() { console.log([${names}].join()); }`;
+  const twoEntries = {
+    "main.mjs": `import(process.argv[9] ? "./b.mjs" : "./a.mjs").then(async () => {
+      for (const { show } of [await import("./a.mjs"), await import("./b.mjs")]) show(); }); ${padding}`,
+    "a.mjs": `import { b } from "./b.mjs"; export var a = [1].map(String); ${readers("[b].join()")}`,
+    "b.mjs": `import { a } from "./a.mjs"; export var b = [1].map(String); ${readers("[a].join()")}`,
+  };
+  const manyReaders = {
+    "main.mjs": `import("./store.mjs").then(({ load }) => (load(), import("./a.mjs"))).then(a => a.show()); ${padding}`,
+    "a.mjs": `import { store } from "./store.mjs"; ${readers('store.read("color")')}`,
+    "store.mjs": `class Store { #map = new Map(); update(f) { f(this.#map); } read(key) { return this.#map.get(key); } }
+    export const store = new Store(), load = () => store.update(map => map.set("color", process.argv.length));`,
+  };
+  for (const [name, files, risk] of [
+    ["a large cycle", largeCycle, "may read before they are set"],
+    ["a large cycle with two entries", twoEntries, "enters their cycle of imports elsewhere"],
+    ["many readers of what a callback changes", manyReaders, "a callback may change"],
+  ] as const) {
+    test(name, async () => {
+      const { build, expected, actual } = await outcomes(files, PREBUILT);
+      expect(actual).toEqual({ ...expected, exitCode: 0 });
+      expect(build.stderr).not.toContain("may be wrong");
+    });
+    test.skipIf(isASAN)(`${name} is reported without caution`, async () => {
+      expect((await outcomes(files, ["--sealed", "--without", "linker,caution"])).build.stderr).toContain(risk);
+    });
+  }
   agrees(
     "a callback and a polyfill in a large program",
     [PREBUILT],

@@ -344,7 +344,7 @@ export function storesOf(
   // Nothing is known of what a callback, or the user of a getter, does to what it is handed.
   const handedOut = (n: Node, fn: Fn, path = ""): string | undefined => {
     const p = n.parent;
-    if (!p || without.includes("caution")) return;
+    if (!p) return;
     if (p.object === n) return handedOut(p, fn, path + "." + keyOf(p));
     if (p.type === "ReturnStatement" ? fn.node.parent?.kind === "get" : p.callee !== n && p.callee?.v?.kind === "param")
       return path;

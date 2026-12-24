@@ -229,11 +229,10 @@ The same goes for built-ins. A declaration is left if it uses a built-in module 
 settings (`inspect`), a global that the program assigns by name (`Date.now = f`), or `Reflect` other than for a standard member.
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
-Code that reads a variable before its declaration may see its value already, which breaks the rule as well. So may code that, around a cycle, reads one
-before the first statement of its module, if the program is above 1 MB and its cycles have more than 512 variables. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
+Code that reads a variable before its declaration may see its value already, which breaks the rule as well. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
 
-The build guards against callbacks and cycles, in a program above 1 MB for as long as that adds little to the start. Beyond that it warns, and `--keep` lists the places in `risks.txt`.
-`--with caution` guards against all that it finds, and `--without caution` drops the warning.
+The build guards against callbacks and cycles, whatever the size of the program, so `--with caution` changes nothing. `--without caution` evaluates those declarations anyway and warns of them,
+and `--keep` then lists the places in `risks.txt`.
 
 A few differences give no error in any build:
 

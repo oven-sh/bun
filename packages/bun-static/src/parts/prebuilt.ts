@@ -11,8 +11,6 @@ export interface Plan {
   /** Makes the table that the image ends in, which is empty so far. No step may read it. */
   frames(): Promise<Uint8Array>;
   modules: number;
-  /** Also those that would slow the start. */
-  takesAllPrecautions: boolean;
   /** The number of a module, or the address of a function, with that of another that gets its result, or 0. To record, with that of its variable. */
   steps: [number, number][];
   /** The address of each variable that one statement sets, then the `Progress` that it waits for if it is lazy, or else zeros. */
@@ -81,7 +79,12 @@ function report(lines: string[][], names: Map<number, string>) {
 }
 
 /** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time, and warnings. */
-export async function prebuild(file: string, size: number, plan: Plan, options: { verify?: boolean; keep?: string }) {
+export async function prebuild(
+  file: string,
+  size: number,
+  plan: Plan,
+  options: { verify?: boolean; keep?: string; without?: string[] },
+) {
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {
@@ -105,7 +108,7 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
       stdin: new Blob([
         new Uint32Array([
           +!!options.verify,
-          +plan.takesAllPrecautions,
+          +!options.without?.includes("caution"),
           ...plan.unsteady,
           0,
           ...plan.declared,
@@ -182,6 +185,6 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
   });
   const caveat =
     `the values of the build may be wrong in ${warnings.size} places, as where ${[...warnings][0]}. ` +
-    "--with caution rules that out but slows the start, and --keep lists them in risks.txt";
+    "That comes of --without caution, and --keep lists them in risks.txt";
   return { slow: slow.map(([, step]): string => names.get(+step)), caveats: risks.length ? [caveat] : [] };
 }

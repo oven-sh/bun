@@ -11,8 +11,6 @@
 // An EFFECT is only tried to see what it changes. It holds up the rest of its module, as does a step that is UNTRIED.
 enum StepKind { DECLARATION, MEMBER, EFFECT, UNTRIED, UNRELATED };
 constexpr u64 MAX_STEP_PAGES = (16 << 20) / PAGE, MAX_STEP_SECONDS = 2;
-// What the precautions may add to the start of a large program: steps and the pages that those allocate, and variables to set.
-constexpr u32 MAX_PRECAUTIONS = 64, MAX_SEEN_EARLY = 512;
 
 #define KEPT(edge, kind) (CHECKING ? __##edge##_static_tier_checked_##kind : __##edge##_static_tier_##kind)
 // The owner of a member of a built-in module.
@@ -81,7 +79,7 @@ static u64 digest_of(V v) {
 
 struct Prebuild {
   // What the children have found out. "is_left" is by the address of a step, or of a variable whose value changes.
-  struct Shared { u64 tried, failed, precautions; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
+  struct Shared { u64 tried, failed; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
   B& is_left(u64 at) { return shared->is_left[(at - IMAGE) / 4]; }
   B& was_tried_in_full(u64 step) { return is_left(step + 4); }
   // A top-level function is at its own address. "time" is that of its declaration, or 0 if it is lazy.
@@ -98,7 +96,7 @@ struct Prebuild {
   WTF::Vector<Repeat> repeats;
   B may_repeat;
   // A time is an index of this, from 1. "changes" are those to objects of its own module.
-  struct Step { u32 at, kind, module; B has_run; WTF::Vector<u32> uses; WTF::Vector<Final> changes; u32 pages = 0; };
+  struct Step { u32 at, kind, module; B has_run; WTF::Vector<u32> uses; WTF::Vector<Final> changes; };
   WTF::Vector<Step> history { Step {} };
   // How many more words may be read to find those. Beyond it, an object is taken to change.
   i64 allowance = 4 << 20;
@@ -124,7 +122,7 @@ struct Prebuild {
   u64 failed;
   // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
   HashSet<u32> unsteady;
-  B takes_all_precautions;
+  B is_cautious;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
@@ -426,13 +424,11 @@ class StaleSteps {
     return found;
   }
   void confirm(const WTF::Vector<Left>& found) { for (auto [time, reason, subject] : found) dprintf(2, "left %u %s %u\n", b.history[time].at, reason, subject); }
-  // Against what hardly ever happens. If it would slow the start of a large program, the steps are only reported.
+  // Against what hardly ever happens. Without caution, the steps are only reported.
   void take_precaution(std::string_view its_reason, auto assume) {
+    if (b.is_cautious) return assume(), confirm(find_stale());
     auto before = std::tuple(causes, exposed, b.shared->starts_over);
     auto found = (assume(), find_stale());
-    u64 cost = b.shared->precautions;
-    for (auto& left : found) cost += 1 + b.history[left.time].pages;
-    if (cost <= MAX_PRECAUTIONS || b.takes_all_precautions) return b.shared->precautions = cost, confirm(found);
     std::tie(causes, exposed, b.shared->starts_over) = std::move(before);
     for (auto [time, reason, subject] : found)
       if (b.is_left(b.history[time].at) = false; reason == its_reason) dprintf(2, "risk %u %s %u\n", b.history[time].at, reason, subject);
@@ -531,7 +527,6 @@ static void end_step(void) {
     if (b.unsteady.contains(b.step)) leave_step("differs", b.step);
   } else if (b.step < CODE) {
     auto& step = b.history.last();
-    step.pages = i64_max(0, state.used_pages - b.pages);
     step.has_run = true, step.uses = b.uses.map([](auto& use) { return use.at; });
     for (auto watched : std::exchange(step.changes, {})) {
       if (!watched.digest || watched.digest != digest_with(watched.object, [](V o) { return o; })) step.changes.append(watched);
@@ -682,32 +677,27 @@ static BitVector modules_seen_early(const WTF::Vector<u32>& counts) {
     if (auto& [count, end] = code[cycles[n]]; b.modules[n].has_code) count++, end = std::min(end, b.modules[n].end);
   WTF::Vector<u32> importers(cycles.size(), [](size_t) { return 0; });
   for (u32 n = 1; n < cycles.size(); n++) EACH_IMPORT(other, n) importers[other]++;
-  WTF::Vector<std::pair<u32, WTF::Vector<u32>>> groups;
-  for (u32 cycle = 1; cycle < cycles.size(); cycle++) {
-    if (!code[cycle].first) continue;
-    WTF::Vector<u32> all { cycle };
-    BitVector seen;
-    seen.set(cycle);
-    for (u32 n = 0; n < all.size(); n++) {
+  WTF::Vector<std::pair<u32, u32>> order;
+  for (u32 cycle = 1; cycle < cycles.size(); cycle++) if (code[cycle].first) order.append({ code[cycle].second, cycle });
+  // From a module outside of both, a cycle that ends later leads to no more than an earlier one has.
+  std::ranges::sort(order);
+  BitVector found, inside, outside;
+  for (auto [end, cycle] : order) {
+    inside.set(cycle);
+    for (WTF::Vector<u32> work { cycle }; !work.isEmpty();) {
+      u32 n = work.takeLast();
       // A run may enter the cycle elsewhere than the build.
-      B is_later = cycles[all[n]] != cycle;
-      EACH_IMPORT(other, all[n]) {
+      B is_later = cycles[n] != cycle;
+      if (counts[n] && (is_later || !b.modules[n].has_code || code[cycle].first > 1)) found.set(n);
+      EACH_IMPORT(other, n) {
         is_later |= cycles[other] == cycle;
-        if ((cycles[other] == cycle || b.modules[other].start >= code[cycle].second || (is_later && importers[other] == 1)) && !seen.set(other)) all.append(other);
+        if (cycles[other] == cycle ? !inside.set(other) : (b.modules[other].start >= end || (is_later && importers[other] == 1)) && !outside.set(other)) work.append(other);
       }
     }
-    all.removeAllMatching([&](u32 n) { return !counts[n] || (cycles[n] == cycle && b.modules[n].has_code && code[cycle].first == 1); });
-    u32 total = 0;
-    for (u32 n : all) total += counts[n];
-    groups.append({ total, std::move(all) });
   }
-  std::ranges::stable_sort(groups, {}, [](auto& group) { return group.first; });
-  BitVector found, reported;
-  for (u32 total = 0; auto& [count, all] : groups)
-    for (total += count; u32 n : all)
-      if (total <= MAX_SEEN_EARLY || b.takes_all_precautions) found.set(n);
-      else if (!found.get(n) && !reported.set(n)) dprintf(2, "risk %u early 0\n", n);
-  return found;
+  if (b.is_cautious) return found;
+  for (u32 n : found) dprintf(2, "risk %u early 0\n", n);
+  return {};
 }
 // A statement that is left may look at a variable that its module sets later, or throw. So that only gets its value once a run is past the statement.
 // Returns those variables.
@@ -817,7 +807,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2], areas[3] };
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
-  b.lists_digests = next(), b.takes_all_precautions = next();
+  b.lists_digests = next(), b.is_cautious = next();
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
   b.modules.fill({}, next());

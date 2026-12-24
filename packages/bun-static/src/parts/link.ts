@@ -813,7 +813,6 @@ export class Linker {
     return {
       frames: this.#frames,
       modules: graph.length,
-      takesAllPrecautions: this.front.takesAllPrecautions,
       declared,
       zones: this.#profile && this.#savesPages ? this.#zones : [],
       unsteady: differing.flatMap(d => d.address || []),

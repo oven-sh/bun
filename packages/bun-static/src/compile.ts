@@ -960,7 +960,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
         { ...given, verify: given.verify || !!given.record },
       );
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
-      if (!given.without?.includes("caution")) result.caveats.push(...caveats);
+      result.caveats.push(...caveats);
       progress("evaluated the declarations");
     }
     if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));

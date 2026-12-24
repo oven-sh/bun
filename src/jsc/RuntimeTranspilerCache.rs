@@ -114,7 +114,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 73: Decorator metadata keeps only the imports that it names.
 /// Version 74: Folds keep the order of evaluation, and what a `with` statement can shadow.
 /// Version 75: The imports that the React Compiler adds to a CommonJS file are `require()` calls.
-const EXPECTED_VERSION: u32 = 75;
+/// Version 76: Fixes for TypeScript namespaces, enums, `export =` and `import a = b.c`.
+const EXPECTED_VERSION: u32 = 76;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

@@ -1,0 +1,395 @@
+# The grammar of mixes.ts. @S is a string, @K a key, @B bytes, @R a record, @N a node, @L a list of strings, @M a map, @Y a symbol, @I an integer and @X a statement.
+# A line with ~ needs dynamic objects, one with % the host, and one with ! the engine too. The first two of a kind have no holes.
+[world]
+let state = 1, sum = 0, scale = 0, slots = 8, serial = 0;
+const r = n => ((state = (Math.imul(state, 1664525) + 1013904223) | 0) >>> 8) % n;
+const add = n => { sum = (Math.imul(sum, 31) + n) | 0; };
+const SIZES = [4, 24, 24, 600, 600, 9000, 34000, 34000, 200000, 1500000];
+const size = () => r(SIZES[r(6 + scale)]);
+const many = () => r(r(8) ? 12 : r(8) ? 200 : 400 << 2 * scale);
+const UNITS = ["ab", "k1,k2,", "k3=v&", "\xe9t\xe9 ", "\u3042b,", "<a>\n"];
+const text = n => { const unit = UNITS[r(6)] + r(1000); return unit.repeat(Math.ceil(n / unit.length)); };
+const cut = s => (s.length > 3 * SIZES[5 + scale] ? s.slice(0, size()) : s);
+const few = l => (l.length > 600 << 2 * scale ? l.slice(0, 9) : l);
+const short = s => s.slice(0, 40);
+function paint(b) { for (let n = 0, x = r(256); n < b.length; n += n < 64 ? 1 : 61) b[n] = (x + n) & 127; return b; }
+function ofText(s) { let h = s.length; for (let n = 0; n < s.length; n += n < 40 || n + 300 > s.length ? 1 : 251) h = (Math.imul(h, 33) + s.charCodeAt(n)) | 0; return h; }
+function ofBytes(b) { let h = b.length; for (let n = 0; n < b.length; n += n < 64 || n + 70 > b.length ? 1 : 61) h = (Math.imul(h, 33) + b[n]) | 0; return h; }
+function ofList(l) { let h = l.length; for (let n = 0; n < l.length; n += n < 20 ? 1 : 37) h = (Math.imul(h, 33) + ofText(l[n] ?? "")) | 0; return h; }
+function ofRecord(o) { let h = 0; for (const k in o) h = (Math.imul(h, 33) + ofText(k) + ofText(o[k])) | 0; return h; }
+function ofMap(m) { let h = m.size; for (const [k, v] of m) h = (Math.imul(h, 33) + ofText(k) + v.id) | 0; return h; }
+function ofNode(o) { return (o.id + ofText(o.s) + ofBytes(o.b) + ofRecord(o.o) + (o.next ? o.next.id : 0) + ofText(o.y.description) + ofText(notes.get(o) ?? "")) | 0; }
+function row(n, from) { const o = {}; for (let k = 0; k < n; k++) o["k" + (from + k)] = "v" + r(50); return o; }
+function light(o) { const p = {}; let n = 0; for (const k in o) if (n++ < 200) p[k] = n < 4 ? o[k] : short(o[k]); return p; }
+const lighter = l => l.map((s, n) => (n < 4 ? s : short(s)));
+const FIRST = Symbol("first"), NONE = new Uint8Array(3);
+class Node { constructor(s, b, o) { this.id = serial++; this.s = s; this.b = b; this.o = o; this.y = FIRST; this.next = null; this.target = null; } }
+const leaf = () => new Node("n" + r(99), NONE, row(r(5), 0));
+const pool = make => { const all = []; for (let n = 0; n < 8; n++) all.push(make()); return all; };
+let texts = pool(() => text(size())), bytes = pool(() => paint(new Uint8Array(size()))), records = pool(() => row(r(12), r(2))), nodes = pool(leaf);
+let lists = pool(() => [text(9), text(30)]), maps = pool(() => new Map([["k1", leaf()]])), symbols = pool(() => Symbol("s" + r(9)));
+let thunks = pool(() => { const o = leaf(); return () => o; }), cursors = pool(() => maps[r(8)].keys());
+let queue = [leaf()], crowd = [leaf()], chunks = [NONE], head = leaf(), tail = head, log = "", current = row(3, 0), scratch = new Uint8Array(700), sparse = [leaf()], members = new Set([head]);
+const notes = new WeakMap(), bySymbol = new WeakMap(), byBytes = new WeakMap(), encoder = new TextEncoder(), decoder = new TextDecoder();
+const at = all => r(Math.min(all.length + 1, slots));
+function* walk(s, b, o) { for (;;) { yield ofText(s); yield ofBytes(b); yield ofRecord(o); } }
+let walker = null, jobs = [];
+function audit() {
+  for (const s of texts) add(ofText(s));
+  for (const b of bytes) add(ofBytes(b) + (byBytes.get(b)?.id ?? 0));
+  for (const b of chunks) add(ofBytes(b));
+  for (const o of records) add(ofRecord(o));
+  for (const l of lists) add(ofList(l));
+  for (const m of maps) add(ofMap(m));
+  for (const y of symbols) add(ofText(y.description) + symbols.indexOf(y) + (bySymbol.has(y) ? ofNode(bySymbol.get(y)) : 0));
+  for (const f of thunks) add(ofNode(f()));
+  for (const all of [nodes, queue, crowd]) for (const o of all) add(ofNode(o) + (members.has(o) ? 1 : 0));
+  for (let o = head; o; o = o.next) add(ofNode(o));
+  add(ofText(log) + ofRecord(current) + ofBytes(scratch));
+}
+[host]
+% const db = new Database(":memory:");
+% const file = process.argv[8] + ".data";
+% const stream = all => new ReadableStream({ pull(c) { all.length ? c.enqueue(all.shift()) : c.close(); } });
+% const gather = async from => { const all = []; for await (const chunk of from) all.push(chunk); return all; };
+% const echo = (() => { let socket, left, got, done; return async all => { if (!socket) { const server = net.createServer(peer => peer.unref().setNoDelay().pipe(peer)); await new Promise(go => server.listen(0, "127.0.0.1", go)); socket = net.connect(server.unref().address().port, "127.0.0.1").setNoDelay().on("data", b => { got.push(b); if (!(left -= b.length)) done(Buffer.concat(got)); }); } got = [], left = 1; for (const x of all) left += Buffer.byteLength(x), socket.write(x); socket.ref().write("."); return new Promise(go => (done = go)).finally(() => socket.unref()); }; })();
+% const post = (() => { let server; return body => { if (!server) (server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: async request => new Response(await (request.url.endsWith("string") ? request.text() : request.bytes())) })).unref(); return fetch("http://127.0.0.1:" + server.port + "/" + typeof body, { method: "POST", body }); }; })();
+% const target = o => (o.target ??= new AbortController().signal);
+% const heard = [];
+% const local = new AsyncLocalStorage();
+! const reaper = (() => { const dead = new Set(), registry = new FinalizationRegistry(id => void (dead.size < 50000 && dead.add(id))); return o => (registry.register(o, o.id), dead.has(o.id) ? null : o); })();
+! const worker = (() => { let w; return x => new Promise(done => { (w ??= new Worker(URL.createObjectURL(new Blob(["onmessage = e => postMessage(e.data)"])))).onmessage = e => (w.unref(), done(e.data)); w.ref(), w.postMessage(x); }); })();
+! const mail = x => new Promise(done => { const { port1, port2 } = new MessageChannel(); port2.onmessage = e => (port2.close(), done(e.data)); port1.postMessage(x); });
+! const context = vm.createContext({ held: {} });
+! const far = EVALUATE("/* bun:jsc */ (() => { const held = new Map(), weak = new WeakMap(); return { same: x => x, swap(k, x) { const old = held.get(k) ?? x; held.set(k, x); return old; }, tie(k, x) { if (!weak.has(k)) weak.set(k, x); return weak.get(k); }, box: x => ({ x }), bind: x => () => x, call: (f, x) => f(x), text: (s, n) => (s + n).toUpperCase(), part: (s, n) => s.substring(n), key: s => Object.keys({ [s]: 1 })[0], bytes: (n, x) => new Uint8Array(n).fill(x), poke(b, x) { b[b.length >> 1] = x; return b; }, copy: o => ({ ...o }), put(o, k, x) { o[k] = x; return o; }, list: l => [...l], symbol: s => Symbol(s), later: async x => x }; })()");
+[S]
+texts[r(texts.length)]
+text(size())
+@N.s
+log
+cut(@S + @S)
+cut(@S + r(99))
+cut(r(99) + @S)
+@S.slice(r(50))
+@S.slice(r(50), size())
+@S.slice(-size())
+@S.toUpperCase()
+@S.trim()
+@S.padEnd(size(), "xy")
+cut(@S.replaceAll("b", "bc"))
+cut(@S.replace(/[1-4]/g, "<$&"))
+cut(@S.replace(/k\d/, m => m + @S))
+(/(?<x>\d+)(?<y>[^]*)/.exec(@S)?.groups.y ?? "")
+(@R[@K] ?? "")
+(@R.k1 ?? "")
+(@L[r(9)] ?? "")
+(@L.pop() ?? "")
+(@L.shift() ?? "")
+cut(lighter(@L).join(","))
+cut(JSON.stringify(light(@R)))
+cut(JSON.stringify(@S))
+String(JSON.parse(JSON.stringify(@S)))
+cut(encodeURIComponent(@S.toWellFormed()))
+decoder.decode(@B)
+cut(Buffer.from(@B).toString("base64"))
+Buffer.from(@B).toString("latin1")
+@Y.description
+(notes.get(@N) ?? "")
+~ (cursors[r(cursors.length)].next().value ?? "")
+(() => { let s = @S; for (let n = r(9); n--; ) s += @S; return cut(s); })()
+(() => { let s = ""; for (let n = r(9); n--; ) { s += text(size()); texts[at(texts)] = s; } return cut(s); })()
+% db.query("select ?1 || 'x' as s").get(@S.toWellFormed()).s
+% cut(Bun.escapeHTML(@S))
+% String(deserialize(serialize(@S)))
+! structuredClone(@S)
+% (await new Response(@S).text())
+% cut(await new Blob([@S, @B]).text())
+% cut(await Bun.readableStreamToText(stream([@B, @B])))
+% (fs.writeFileSync(file, @S), fs.readFileSync(file, "utf8"))
+% (await fs.promises.writeFile(file, @S), await Bun.file(file).text())
+% new TextDecoder("latin2").decode(@B)
+% cut((await echo([@S, @B, @S])).toString())
+% cut(await (await post(@S)).text())
+% cut((await gather(stream([@B, @B]).pipeThrough(new TextDecoderStream()))).join(""))
+% createHash("md5").update(@S).update(@B).digest("hex")
+% new URLSearchParams({ q: @S }).get("q")
+! (await mail(@S))
+! (await worker(@S))
+((1n << BigInt(size() % 40000)) - BigInt(r(99))).toString(16)
+cut(@S.normalize("NFD"))
+! (context.s = @S, vm.runInContext("(s + 1).toLowerCase()", context))
+! far.same(@S)
+! far.swap("s" + r(9), @S)
+! far.text(@S, r(9))
+! far.part(far.text(@S, r(9)), r(9000))
+! far.key(@S)
+! far.box(@S).x
+! far.call(s => cut(s + @S), @S)
+! (await far.later(@S))
+[K]
+("k" + r(6))
+("k" + r(40))
+String(r(9))
+("u" + r(100000))
+short(@S)
+@S.slice(0, 300)
+[B]
+bytes[r(bytes.length)]
+paint(new Uint8Array(size()))
+new Uint8Array(size())
+@N.b
+scratch
+chunks[r(chunks.length)]
+@B.subarray(r(20))
+@B.subarray(size())
+@B.slice(r(20), size())
+@B.toReversed()
+@B.subarray(r(99), size()).fill(r(128))
+@B.copyWithin(r(9), r(99))
+@B.subarray(0, 5000).map(x => (x + 1) & 127)
+new Uint8Array(@B)
+encoder.encode(cut(@S))
+paint(new Uint8Array(new ArrayBuffer(size() + 8), 8))
+new Uint8Array(new Int32Array(size() >> 2).fill(r(99)).buffer)
+(b => new Uint8Array(b.buffer, b.byteOffset, b.length))(@B)
+Buffer.from(cut(@S))
+Buffer.alloc(size(), r(99))
+Buffer.concat([@B, @B], size())
+~ new Uint8Array(new Uint8Array(@B).buffer.transfer())
+~ new Uint8Array(new Uint8Array(@B).buffer.transfer(size()))
+~ (b => (paint(new Uint8Array(b)), b.resize(size()), new Uint8Array(b, 0, b.byteLength)))(new ArrayBuffer(size(), { maxByteLength: SIZES[5 + scale] }))
+% Bun.gunzipSync(Bun.gzipSync(@B, { level: 1 }))
+% zlib.inflateSync(zlib.deflateSync(@B, { level: 1 }))
+% (await new Promise(done => zlib.deflate(new Uint8Array(@B), { level: 0 }, (_, b) => done(zlib.inflateSync(b)))))
+% (db.query("select ?1 as b").get(@B).b ?? NONE)
+% Bun.concatArrayBuffers([@B, @B], size() + 1, true)
+! (b => structuredClone(b, { transfer: [b.buffer] }))(new Uint8Array(@B))
+% (await new Response(@B).bytes())
+% (await gather(stream([@B, @B]).pipeThrough(new TransformStream())))[r(2)]
+% (fs.writeFileSync(file, @B), fs.readFileSync(file))
+% (await fs.promises.writeFile(file, @B), await fs.promises.readFile(file))
+% (await echo([@B, @S])).subarray(0, size())
+% (await (await post(@B)).bytes())
+% (await gather(new ReadableStream({ start(c) { for (let n = 2 + r(99); n--; ) c.enqueue(encoder.encode("c" + n)); c.close(); } }).pipeThrough(new TransformStream())))[r(2)]
+% createCipheriv("aes-128-ctr", new Uint8Array(16), new Uint8Array(16)).update(@B)
+! (await mail(new Uint8Array(@B)))
+! far.same(@B)
+! (await worker(new Uint8Array(@B)))
+! paint(new Uint8Array(new WebAssembly.Memory({ initial: 1, maximum: 1 }).buffer, 0, r(999))).slice()
+new Uint8Array(Float64Array.from(Array.from(@B.subarray(0, 5000), x => x + 0.5)).sort())
+! far.swap("b" + r(9), @B)
+! far.bytes(size(), r(99))
+! far.bytes(1 + r(9), r(99))
+! far.poke(@B, r(99))
+[R]
+records[r(records.length)]
+row(r(12), r(2))
+row(r(140), 0)
+(() => { const o = {}; for (let n = r(20); n--; ) o[n * 3] = "i" + r(9); return o; })()
+(() => { const o = Object.create(null); for (const k of @L.slice(0, 9)) o[short(k)] = k; return o; })()
+(({ k0, ...rest }) => rest)(@R)
+@N.o
+current
+light(@R)
+({ ...@R })
+({ ...light(@R), [@K]: @S })
+({ [@K]: @S, [@K]: @S })
+Object.assign(row(r(4), 0), light(@R))
+Object.fromEntries(Object.entries(@R).slice(r(3)))
+JSON.parse(JSON.stringify(light(@R)))
+({ .../(?<k0>.?)(?<k1>[^]*)/.exec(@S).groups })
+! structuredClone(light(@R))
+% db.query("select ?1 as k0, ?2 as k1").get(@S.toWellFormed(), "v" + r(9))
+% (await new Response(JSON.stringify(light(@R))).json())
+! far.copy(@R)
+! (await worker(light(@R)))
+~ Object.create(light(@R))
+~ ({ ...Object.freeze(light(@R)) })
+~ ({ ...new Proxy(@R, {}) })
+~ Object.setPrototypeOf(@R, r(2) ? null : Object.prototype)
+~ Object.defineProperties({}, Object.getOwnPropertyDescriptors(light(@R)))
+! far.put(@R, @K, @S)
+! far.swap("r" + r(9), @R)
+[N]
+nodes[r(nodes.length)]
+leaf()
+new Node(@S, @B, @R)
+new Node(@S, @B, @R)
+thunks[r(thunks.length)]()
+crowd[r(crowd.length)]
+(queue.shift() ?? leaf())
+(@M.get(@K) ?? leaf())
+(bySymbol.get(@Y) ?? leaf())
+(byBytes.get(@B) ?? leaf())
+(sparse[r(9) * 70001] ?? leaf())
+~ new WeakRef(@N).deref()
+~ Reflect.construct(Node, [@S, @B, @R], class extends Node {})
+~ (@N[@Y] ?? leaf())
+! far.same(@N)
+~ (o => (o.ref ??= new WeakRef(o)).deref())(@N)
+! reaper(@N)
+% (target(@N).dispatchEvent(new Event("x")), heard.splice(0)[0] ?? leaf())
+% (await local.run(@N, async () => (await pause(), local.getStore())))
+% (await gather(stream([@N, @N])))[r(2)]
+! (context.o = @N, context.k = r(9), vm.runInContext("[held[k] ?? o, held[k] = o][0]", context))
+! far.swap("n" + r(9), @N)
+! far.tie(@N, @N)
+! far.tie(@Y, @N)
+! far.tie(@B, @N)
+! (@N.box?.x ?? leaf())
+[L]
+lists[r(lists.length)]
+Array.from({ length: many() }, () => "e" + r(99))
+[@S, @S]
+/(?<k0>.?)(?<k1>.?)([^]*)/.exec(@S)
+@S.split(",", many())
+@L.slice(r(4))
+few(@L.concat(@L))
+@L.splice(r(3), many())
+@L.filter(s => s.length & 1)
+lighter(@L).sort()
+Object.keys(@R)
+Object.values(@R)
+[...@M.keys()]
+[...new Set(lighter(@L))]
+[...@S.slice(0, 3000).matchAll(/(?<n>\d)(\w)/g)].map(m => m.groups.n + m[2] + m.index)
+JSON.parse(JSON.stringify(lighter(@L)))
+% db.query("select value from json_each(?1)").all(JSON.stringify(lighter(@L).map(s => s.toWellFormed().replaceAll("\0", "")))).map(o => o.value)
+% (await new Response(JSON.stringify(lighter(@L))).json())
+! far.list(@L)
+! far.swap("l" + r(9), @L)
+[M]
+maps[r(maps.length)]
+new Map([["k" + r(6), leaf()]])
+new Map(@M)
+@M.set(@K, @N)
+@M.set(@S, @N)
+! far.swap("m" + r(9), @M)
+[Y]
+symbols[r(symbols.length)]
+Symbol("y" + r(99))
+Symbol(@S)
+@N.y
+! far.symbol(@K)
+! far.swap("y" + r(9), @Y)
+[I]
+r(9)
+queue.length
+ofText(@S)
+ofBytes(@B)
+ofRecord(@R)
+ofNode(@N)
+ofList(@L)
+(@S === @S ? 1 : 0)
+(@S < @S ? 1 : 0)
+(@B === @B ? 1 : 0)
+(@Y === @Y ? 1 : 0)
+(@K in @R ? 1 : 0)
+(Object.hasOwn(@R, @K) ? 1 : 0)
+@S.indexOf(@K)
+Object.keys(@R).length
+ofText(Object.keys(@R)[0] ?? "")
+@B.indexOf(r(99))
+Buffer.compare(@B, @B)
+ofText(Symbol.keyFor(Symbol.for(@K)))
+(walker ? walker.next().value : 0)
+% Bun.hash.crc32(@B)
+% Bun.hash.crc32(@S)
+% (Bun.deepEquals(light(@R), light(@R)) ? 1 : 0)
+[X]
+add(r(9));
+log = cut(log + r(99));
+add(@I);
+add(@I + @I);
+texts[at(texts)] = @S;
+bytes[at(bytes)] = @B;
+records[at(records)] = @R;
+nodes[at(nodes)] = @N;
+lists[at(lists)] = @L;
+maps[at(maps) % 16] = @M;
+symbols[at(symbols)] = @Y;
+cursors[r(8)] = @M.keys();
+log = cut(log + @S);
+current = @R;
+scratch = @B;
+@N.s = @S;
+@N.b = @B;
+@N.o = @R;
+@N.y = @Y;
+@R[@K] = @S;
+@R.k2 = @S;
+delete @R[@K];
+@B[r(9)] = r(128);
+@L.push(@S);
+@L.unshift(@S);
+@M.delete(@K);
+@M.clear();
+notes.set(@N, @S);
+bySymbol.set(@Y, @N);
+byBytes.set(@B, @N);
+sparse[r(9) * 70001] = @N;
+delete sparse[r(9) * 70001];
+Object.assign(@R, light(@R));
+walker = walk(@S, @B, @R);
+{ const o = @N; thunks[at(thunks)] = () => o; }
+{ const l = @L; l.length = Math.min(l.length, r(9)); }
+{ const to = @B, from = @B; to.set(from.subarray(0, to.length)); }
+{ const b = @B; if (b.length > 8) new DataView(b.buffer, b.byteOffset).setUint16(r(4), r(99)); }
+{ const b = paint(new Uint8Array(size())); @X add(ofBytes(b)); }
+{ const b = new Float64Array(1 + (size() >> 3)).fill(r(99)); @X add(b[b.length - 1]); }
+{ const own = { b: paint(new Uint8Array(size())), o: row(r(9), 0) }; @X own.b = new Uint8Array(size()); own.o[@K] = @S; @X add(ofBytes(own.b) + ofRecord(own.o)); }
+{ const own = []; for (let n = r(5); n--; ) own.push({ b: paint(new Uint8Array(size())), o: row(r(9), 0) }); @X for (const o of own) add(ofBytes(o.b) + ofRecord(o.o)); }
+{ let s = text(size()); for (let n = r(4); n--; ) { s += @S; @X } add(ofText(s)); }
+{ const o = @R; let left = 3; for (const k of Object.keys(o)) { if (!left--) break; @X add(ofText(o[k] ?? "")); } }
+{ let left = 3; for (const [k, o] of @M) { if (!left--) break; @X add(ofText(k) + o.id); } }
+{ let left = 3; for (const x of @B) { if (!left--) break; @X add(x); } }
+{ const m = @M, o = @N; if (m.size < 500 << 2 * scale) for (let n = many(); n--; ) m.set("u" + r(100000), o); }
+{ const m = @M; let left = many(); for (const k of m.keys()) { if (!left--) break; m.delete(k); } }
+{ queue.push(@N); if (queue.length > slots) while (queue.length) add(queue.shift().id); }
+{ tail = tail.next = new Node(@S, @B, @R); if (!r(slots)) head = tail; }
+{ if (crowd.length > 800 << 2 * scale) crowd = crowd.filter((_, n) => n % 9 === 0); for (let n = many(); n--; ) crowd.push(leaf()); }
+{ if (!r(4 * slots)) chunks = chunks.filter((_, n) => n % 9 === 0); chunks.push(@B); }
+{ if (members.size > slots) members = new Set(); members.add(@N); }
+for (let n = many(); n--; ) bySymbol.set(Symbol("w"), leaf());
+try { const b = @B; if (r(2)) throw new Error(@S); add(ofBytes(b)); } catch (e) { add(ofText(e.message)); }
+if (!r(40)) { texts = texts.slice(); records = records.map(light); nodes = nodes.slice(); bytes = bytes.slice(); }
+{ await null; jobs.push((async (s, b) => { await pause(); return ofText(s) + ofBytes(b); })(@S, new Uint8Array(@B))); }
+await pause();
+~ @N[@Y] = @N;
+~ Object.defineProperty(@R, @K, { value: @S, enumerable: true, writable: true, configurable: true });
+% { const o = @N; target(@N).addEventListener("x", () => void heard.push(o), { once: true }); }
+% for (let n = many(); n--; ) { const o = leaf(); target(o).addEventListener("x", () => void heard.push(o)); if (!r(50)) nodes[at(nodes)] = o; }
+% for (const o of nodes.slice(0, 50)) { o.target?.dispatchEvent(new Event("x")); for (const p of heard.splice(0)) add(ofNode(p)); }
+! if (scale > 2 && chunks.length < 9000 && !r(20)) for (let n = 20000; n--; ) chunks.push(far.bytes(1 + r(12), r(99)));
+! @N.box = far.box(@N);
+! { const o = @N; o.box = far.box(o); }
+! thunks[at(thunks)] = far.bind(@N);
+! { if (chunks.length > 800 << 2 * scale) chunks.length = 1; for (let n = many(); n--; ) chunks.push(far.bytes(1 + r(9), r(99))); }
+[main]
+const pause = () => new Promise(done => setImmediate(done));
+async function main(seed, steps, megabytes, unused) {
+  let ballast = [], blanks = [], chosen = [0];
+  for (let step = (state = seed, 0); step < steps; step++) {
+    if (step % Math.ceil(steps / 12) === 0) {
+      chosen = Array.from({ length: 3 + r(2 * COUNT) }, () => r(COUNT));
+      // Memory turns short or plentiful, and the heap large or small.
+      const wanted = r(3) ? (megabytes * (6 + r(5))) / 10 : 0;
+      while (ballast.length > wanted) ballast.pop();
+      while (ballast.length < wanted) ballast.push(new Uint8Array(1 << 20).fill(1));
+      if (r(2)) blanks = [];
+      else while (blanks.length * 8 < unused) blanks.push(new Uint8Array(8 << 20));
+      if (!r(3)) audit();
+    }
+    const n = chosen[r(chosen.length)];
+    if (n < WAITING) act(n);
+    else await actLater(n);
+    if (!r(16)) await pause();
+    if (jobs.length > 8) for (const job of jobs.splice(0)) add(await job);
+    if (step % 16 === 0 || tells) console.log(step, n, sum, state);
+  }
+  audit();
+  console.log(sum, ballast.length, blanks.length);
+}
+const given = process.argv.slice(2).map(Number), tells = process.argv.length > 9;
+scale = given[2], slots = given[3];
+main(given[0], given[1], given[4], given[5]);

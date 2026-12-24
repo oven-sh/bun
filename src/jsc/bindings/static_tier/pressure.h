@@ -91,7 +91,7 @@ RARE void collect_engine_too(void) {
   // A message that is being read may point at the engine's bytes.
   NO_ROOT u64 last_turn;
   if (!is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
-    run_errand([] { return collect_engine(), programStack; });
+    RUN_ERRAND([] { return collect_engine(), programStack; });
 }
 // After the collection.
 RARE void end_pressure(void) {

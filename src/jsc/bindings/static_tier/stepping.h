@@ -111,7 +111,7 @@ static B host_watch(u64 id) {
   NO_ROOT JSC::JSPromise* promise;
   promise = host_is_promise(id) ? uncheckedDowncast<JSC::JSPromise>(BRIDGE.hosts[id].object) : nullptr;
   if (!promise || promise->status() != JSC::JSPromise::Status::Pending || !BRIDGE.watchers[(int)Watched::Value] || BRIDGE.is_tracing) return false;
-  run_errand([] {
+  RUN_ERRAND([] {
     return promise->performPromiseThenWithContext(promise->vm(), BRIDGE.realm, BRIDGE.watchers[(int)Watched::Value], PART(Reject), JSC::jsUndefined(), promise), programStack;
   });
   return true;
@@ -174,6 +174,6 @@ static i64 host_step_in_form(u64 id) {
   NO_ROOT Stepped outcome;
   if (BRIDGE.form_entries % 64 == 0 || BRIDGE.start || is_engine_pressed || !BRIDGE.hosts[id].has_object()) return (i64)Stepped::Not;
   iterator = BRIDGE.hosts[id].object;
-  run_errand([] { return outcome = step_in_form(iterator), programStack; });
+  RUN_ERRAND([] { return outcome = step_in_form(iterator), programStack; });
   return (i64)outcome;
 }

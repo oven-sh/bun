@@ -471,11 +471,8 @@ INLINE void get_attention(void) { if (UNLIKELY(outing) && outing->waits_alone) i
 }
 // The engine's code runs for the program without a request, so that cannot be called meanwhile, even by the handler of a signal.
 NO_ROOT volatile B is_on_errand;
-INLINE void run_errand(void* (*errand)()) {
-  is_on_errand = true;
-  switchStack(&programStack, threadStack(), errand);
-  is_on_errand = false;
-}
+// test/reentry.txt goes by the function that switches.
+#define RUN_ERRAND(...) do { is_on_errand = true; switchStack(&programStack, threadStack(), __VA_ARGS__); is_on_errand = false; } while (0)
 using namespace WebAssembly::Exported;
 #define HAS_WASM UNLIKELY(WebAssembly::world)
 extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue, size_t last = SIZE_MAX);

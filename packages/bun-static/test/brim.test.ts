@@ -62,4 +62,9 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     },
     120_000,
   );
+
+  test("large buffers take few pages for their marks", async () => {
+    using server = await start("serve", 250);
+    expect(+(await server.ask("/tables"))).toBeLessThan(1200);
+  }, 120_000);
 });

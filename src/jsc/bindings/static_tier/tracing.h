@@ -416,7 +416,7 @@ struct Marker {
     u64 *from = bits + first_own() / GRANULE / 64, *to = bits + page_top * PAGE / GRANULE / 64;
     // A young collection sets few of these, and there may be one for each turn.
     if (UNLIKELY(upper_size) && bits == lone_bits && to - from > 1 << 19) return drop_bits(from, to), bits;
-    return UNLIKELY(to - from > 1 << 17) ? clear_sparingly(from, to) : (void)memset(from, 0, 8 * (to - from)), bits;
+    return UNLIKELY(to - from > 1 << (has_little_memory ? 14 : 17)) ? clear_sparingly(from, to) : (void)memset(from, 0, 8 * (to - from)), bits;
   }
   u64* new_bits(void) {
     u64 size = (page_top * PAGE - low) / GRANULE / 8, skipped = low / GRANULE / 64;

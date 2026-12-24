@@ -247,7 +247,7 @@ const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys
 const usedPages = () => $c_dyn_used_pages();
 function collectsMuch() {
   const before = $c_dyn_used_pages();
-  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
+  return ($c_collect_released(), 8 * $c_dyn_used_pages() < 7 * before);
 }
 /** For `mirror` in engine.js. */
 function traceTables() {

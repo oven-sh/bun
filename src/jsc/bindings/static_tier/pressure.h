@@ -6,6 +6,8 @@ using MemoryLevel = Natives::Memory::Level;
 NO_ROOT i64 pressure_bar;
 // Garbage among live cells gives no memory back. So once that has got short, later collections come before its holes are used up. Otherwise 0.
 NO_ROOT i64 ceiling_bytes;
+// Whether the pressure leaves no time to wait for anything.
+NO_ROOT B is_pressed_hard;
 // Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
 INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(std::abs(level.left) / 2, level.reserve / 16); }
 static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
@@ -31,7 +33,7 @@ RARE void check_memory(i64 coming) {
   if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
-    is_pressed = true, is_engine_pressed = is_connected();
+    is_pressed = true, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
     if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
@@ -98,13 +100,13 @@ RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
-  is_pressed = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
+  is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
 }
-// See hosts.h.
-RARE void park_hosts(void) {
+// See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
+static void consider_parking(auto&& ids, u64 least, auto park) {
   Hosts& hosts = BRIDGE.hosts;
   auto* global = defaultGlobalObject(BRIDGE.realm);
-  u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11), count = 0;
+  u64 count = 0;
   if (hosts.indexed < least || BRIDGE.has_realms || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
   if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();

@@ -1,0 +1,49 @@
+// clang-format off
+// A full collection of a large heap takes seconds, and there are many reasons to ask for one.
+// Those that are unlikely to free anything wait.
+
+NO_ROOT struct Patience {
+  // If the last full one has freed next to nothing: when the program will have run for some times as long.
+  MonotonicTime vain_until;
+  // The same for the last one that could find old handles, and the least that has survived in the engine since.
+  MonotonicTime settled_until;
+  u64 engine_bytes;
+  // The last trace that has found little to be held only by the bridge.
+  u64 firm_at;
+} patience;
+// About a tenth of a second.
+INLINE B is_marking_long(void) { return UNLIKELY(full_work > 128 << 20) && !is_prebuilding && !has_finished; }
+RARE B has_time_to_wait(void) {
+  auto level = Natives::Memory::measure(0), heap = level_of_heap();
+  return !is_pressed_hard && (!level.reserve || level.left > level.reserve / 4) && !lean.is_on && heap.left > heap.reserve;
+}
+INLINE u64 engine_survivors(void) { return is_connected() ? BRIDGE.realm->vm().heap.sizeAfterLastCollection() : 0; }
+// Takes the bytes that a young one would have left, and the reason.
+RARE void note_long_collection(i64 before, u32 reason, MonotonicTime start) {
+  auto now = MonotonicTime::now();
+  patience.vain_until = marked_bytes > before - before / 64 ? now + 4 * (now - start) : MonotonicTime();
+  if (reason & FOR_OWNERS) patience.settled_until = now + 16 * (now - start), patience.engine_bytes = engine_survivors();
+}
+// Otherwise each other full collection would be followed by one for the handles.
+RARE B may_settle_later(void) {
+  if (!is_connected()) return false;
+  patience.engine_bytes = std::min(patience.engine_bytes, engine_survivors());
+  return MonotonicTime::now() < patience.settled_until && engine_survivors() < patience.engine_bytes + marked_bytes / 8;
+}
+// If memory is short. A trace is always a full collection, and finds the handles that have died unless there are very many.
+RARE B may_relieve_later(void) {
+  if (!is_marking_long()) return false;
+  if (is_relieving_both && !is_pressed) return BRIDGE.hosts.size() - BRIDGE.free_ids.size() < 1 << 16 && !BRIDGE.crumbs;
+  return MonotonicTime::now() < patience.vain_until && has_time_to_wait();
+}
+// It works in the middle of a collection. A cell in a span counts as one of the largest.
+RARE i64 most_marked_bytes(void) {
+  i64 bytes = 0;
+  for (u64 n = first_own() / PAGE; n < page_top; n++)
+    if (Page& page = state.pages[n]; page_state[n] == USED) bytes += is_span(page) ? count_bits(live_bits, n) * 4 * PAGE : page.size ? count_bits(live_bits, n) * page.size : has_bit(live_bits, page.head * PAGE) * PAGE;
+  return bytes;
+}
+// For what the engine has let go of after a trace, unless the program has asked for that.
+static void collect_released(void) {
+  if (!is_marking_long() || collections > patience.firm_at + 2 || BRIDGE.page_limit != UINT64_MAX || !has_time_to_wait()) collect_all();
+}

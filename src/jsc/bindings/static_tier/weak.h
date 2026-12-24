@@ -366,7 +366,9 @@ struct LooseGraph {
 // if only the tables keep it alive or else 0, then the edges among the nodes, which are numbered without gaps.
 // An edge to a negative number tells about how many objects its node stands for. "held" is the array that has the list, if any.
 static void trace_listed(std::span<V> listed, P held, Vector& words) {
+  NO_ROOT i64 firm_bytes;
   ask({ { { P_R(held) }, bridge_lists[0], bridge_lists[1], bridge_lists[2] }, [&](Marker& m, std::span<Waiting> waiting) {
+    firm_bytes = is_marking_long() ? most_marked_bytes() : 0;
     LooseGraph graph { m };
     // The engine may still have the key of such an entry, or the collection.
     for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key.word, word_for(v) }); });
@@ -382,6 +384,7 @@ static void trace_listed(std::span<V> listed, P held, Vector& words) {
     for (Waiting w : waiting) graph.note_target(w);
     for (u64 n = 0; n < listed.size(); n++) words.items[first + n] = graph.node_of(listed[n]);
   } });
+  patience.firm_at = firm_bytes && most_marked_bytes() + (i64)state.outside_bytes < firm_bytes + firm_bytes / 64 ? collections : 0;
 }
 static P dyn_trace(P held) {
   Vector words {};

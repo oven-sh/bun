@@ -1400,6 +1400,7 @@ static i64 full_work, settling_work;
 static u64 timed_collections;
 INLINE B is_starting_up(void) { return timed_collections < 64; }
 INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.code_size / 16, (2 + is_starting_up()) << 20) : 192 << 10; }
+#include "patience.h"
 #include "pacing.h"
 #include "tour.h"
 #include "upper.h"
@@ -1424,6 +1425,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
+  if (!m.is_young() && is_marking_long() && start) note_long_collection(before + usage.newcomers, m.reason, start);
   if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
@@ -1443,14 +1445,14 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   Survivors &once = survived_once, &twice = survived_twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
-  if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
+  if ((reason & FOR_OWNERS && settling_work <= 0 && !(is_marking_long() && may_settle_later())) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
   if (reason & FULLY && !(reason & TOURED) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
   Address low = reason & COMPLETELY ? HEAP : first_own();
   // Inferred code fills an object before it allocates again.
   if (!program.realm) reason &= ~AMID_OBJECT;
-  auto start = HAS_PARTS ? MonotonicTime::now() : MonotonicTime();
+  auto start = HAS_PARTS || state.used_pages > (16 << 20) / PAGE ? MonotonicTime::now() : MonotonicTime();
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
   // An even seed tests the skipping.
   if (STRESSING && stress.seed & 1) poison_stale_words();
@@ -1544,7 +1546,7 @@ OUTLINE void collect(u32 reason) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
-  if (has_cleared_pieces | is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) reason |= FULLY;
+  if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);

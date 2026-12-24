@@ -151,6 +151,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_bytes: native("t", VOID),
   host_switch: native("iii", VOID),
   collect_all: native("", VOID),
+  collect_released: native("", VOID),
   settle_all: native("", VOID),
   host_tidy: native("", VOID),
   host_collected: native("", T.INT32),

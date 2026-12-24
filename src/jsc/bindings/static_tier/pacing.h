@@ -29,8 +29,10 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   peak_live -= young / 256;
   if (m.is_young()) rate = 256 * (live - before) / i64_max(young, step);
   else {
+    // The upper heap is only mapped a little ahead.
+    B is_only_growing = upper_size && is_marking_long() && patience.vain_until && !lean.is_on;
     // A mark takes longer once the heap is larger than the caches.
-    headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, room / 2);
+    headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, (is_only_growing ? i64_max(room_in_heap(), room) : room) / 2);
     base = live, limit = live + headroom, peak_live = i64_max(peak_live, live), rate -= rate / 16;
     // If the heap swells and dies again and again, a limit just below its crest would have all of it marked each time, right before it dies.
     if (2 * live < top_live && (top_live = 0, waves++) && top_limit > peak_bytes && top_limit < live + most_dirty_bytes()) peak_bytes = top_limit, held = 64 * top_limit;

@@ -105,7 +105,7 @@ NEVER_INLINE static bool hasBeenLarge() { return Memory::Report("/proc/self/stat
 static void reviewTurn()
 {
     static uint64_t endedAt, relievedAt, retries, looks;
-    static int64_t usedBefore, goal, retryAbove;
+    static int64_t usedBefore, lowest, goal, retryAbove;
     uint64_t now = us_internal_coarse_ms();
     bool wasLong = now - std::exchange(endedAt, now) >= 24;
     if (looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale())
@@ -114,6 +114,7 @@ static void reviewTurn()
     auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };
     int64_t grown = used() - std::exchange(usedBefore, used());
     bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.left > 0 && (grown > level.left / 3 || hasBeenLarge());
+    lowest = std::min(lowest, used());
     if (used() < goal)
         retries = looks = 0;
     if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && now >= relievedAt + 8)) [[likely]]
@@ -121,8 +122,9 @@ static void reviewTurn()
     Memory::runtime->relieve();
     endedAt = relievedAt = us_internal_coarse_ms();
     // It may still be in use for the answer. To fill a megabyte takes about a millisecond.
+    // The turn has begun with its input, so that level is no measure of what has gone.
     if (isBurst)
-        goal = usedBefore - grown / 2, retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
+        goal = lowest + (usedBefore - lowest) / 4, lowest = used(), retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
     else
         retries--;
     usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;

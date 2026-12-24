@@ -51,6 +51,21 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
     300_000,
   );
 
+  test.if(without === "inference" && !isASAN)(
+    "what a long turn has left goes before the next, even if its input went at once",
+    async () => {
+      await build("turns", "turns");
+      const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: "1000" };
+      await using server = Bun.spawn({ cmd: ["./turns"], cwd: String(directory), env });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      let size = 0;
+      for (const step of ["start", ...Array(30).fill("read"), "parse", "answer", ...Array(5).fill("read")])
+        size = (await (await fetch(`http://127.0.0.1:${port}/${step}`)).json()).size;
+      expect(size).toBeLessThan(200);
+    },
+    300_000,
+  );
+
   describe.if(without === "inference" && !isASAN)("with the engine", () => {
     beforeAll(() => build("engine", "engine"), 300_000);
     const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });

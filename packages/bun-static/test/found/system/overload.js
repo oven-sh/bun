@@ -38,11 +38,26 @@ const viaServe = work => () => {
 };
 const pieces = () => Array.from({ length: 20 }, () => Buffer.alloc(MB));
 const writeAll = target => pieces().forEach(piece => target.write(piece));
+let served = 0;
+function writeRows(target) {
+  for (let n = 0; n < 5000; n++) target.write(Buffer.alloc(4000, "a").toString());
+  if (++served === 100) console.log("all are written");
+}
+/** Resolves once it has them all. */
+function readRows(client) {
+  const { promise, resolve } = Promise.withResolvers();
+  let size = 0;
+  client.resume().on("data", x => {
+    if ((size += x.length) > 20 * MB || !x.equals(Buffer.alloc(x.length, "a"))) console.log("wrong bytes at", size);
+    if (size >= 20 * MB) resolve();
+  });
+  return promise;
+}
 
 /** The server, the number of clients, and what each sends. */
 const CASES = {
   writes: [viaNet(writeAll), 100, requests],
-  rows: [viaNet(x => Array.from({ length: 5000 }, () => x.write(Buffer.alloc(4000, "a").toString()))), 100, requests],
+  rows: [viaNet(writeRows), 100, requests],
   together: [viaNet(x => all.push(x) === 100 && all.forEach(y => setImmediate(writeAll, y))), 100, requests],
   greetings: [() => portOf(net.createServer(x => (x.on("error", nothing).write("ok"), writeAll(x)))), 100, () => ""],
   corked: [
@@ -167,16 +182,21 @@ else if (name === "steady") {
   const [, count, input] = CASES[name];
   const onExit = (_, code) => (console.log("the server has ended with", code), process.exit());
   const child = Bun.spawn([process.execPath, name, "server"], { onExit });
-  const port = parseInt(Buffer.from((await child.stdout.getReader().read()).value));
+  const reports = child.stdout.getReader();
+  const port = parseInt(Buffer.from((await reports.read()).value));
   const [idle, bytes] = [connect(port), Buffer.from(input?.() ?? "")];
   function newClient() {
     const client = input ? connect(port) : session(port).request({ ":path": "/work" }).on("error", nothing);
     if (input) client.pause().write(bytes);
     // One that does not read hears nothing of an ordinary end.
     if (isLocal) setInterval(() => client.write("\r\n"), 100);
-    return new Promise(resolve => client.on("close", resolve));
+    return client;
   }
-  await Promise.any(Array.from({ length: count }, newClient));
+  const clients = Array.from({ length: count }, newClient);
+  const outcomes = clients.map(client => new Promise(resolve => client.on("close", resolve)));
+  // Rows leave the heap for a backlog when the kernel takes a little more. If that is soon enough, no client has to go.
+  if (name === "rows") outcomes.push(reports.read().then(() => Promise.all(clients.map(readRows))));
+  await Promise.any(outcomes);
   while (!(await (input ? ask(connect(port)) : isAnswered(session(port).request().on("error", nothing)))));
   // In these, the kernel cannot tell it from the others.
   const isSpared = /sessions|greetings|together|uploads local/.test(name) || !idle.destroyed;

@@ -53,6 +53,13 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     expect(Math.min(...peaks.map(Number))).toBeLessThan(80);
   }, 600_000);
 
+  test("takes the memory that the engine's garbage had", async () => {
+    await build(here("scarcity/refills.mjs"), "refills", "--sealed --without=inference");
+    const shares = [];
+    for (let n = 0; n < 3; n++) shares.push(Number(await run(["./refills", "40", "200"], within(512))));
+    expect(Math.min(...shares)).toBeLessThan(0.4);
+  }, 600_000);
+
   async function serve(limit: number, cmd = ["./server"]) {
     const proc = Bun.spawn(cmd, { cwd: String(directory), env: within(limit) });
     const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());

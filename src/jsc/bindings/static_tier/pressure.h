@@ -28,11 +28,17 @@ constexpr i64 PLENTY = 8l << 30;
 static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
 // The most that this process has had left since both heaps were last collected together.
 NO_ROOT i64 most_left;
+// If malloc has kept what that freed, only the engine's own count shows its growth. This is the least since then, or else 0.
+NO_ROOT i64 least_engine_size;
+// Whether nothing but the growth asks for the next time.
+NO_ROOT B is_precaution;
 // That cannot be done amid an allocation, and what has been gathered may be joined into a copy at once. So the garbage that they hold for each other
 // has to go while twice the growth still fits. For text and bytes, that takes less time than the growth has.
 static void review_growth(MemoryLevel level) {
   i64 left = level.left + level.others, growth = (most_left = i64_max(most_left, left)) - left;
-  if (level.left > level.reserve && 2 * growth > level.left && is_connected() && growth > 4 * work_of_both()) is_engine_pressed = true, most_left = left;
+  if (least_engine_size && is_connected()) least_engine_size = i64_min(least_engine_size, engine_size()), growth = i64_max(growth, engine_size() - least_engine_size);
+  if (level.left > level.reserve && 2 * growth > level.left && is_connected() && growth > 4 * work_of_both())
+    is_precaution |= !is_engine_pressed, is_engine_pressed = true, most_left = left, least_engine_size = 0;
 }
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
@@ -47,7 +53,7 @@ RARE void check_memory(i64 coming) {
   if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
-    is_pressed = true, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
+    is_pressed = true, is_precaution = false, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
     if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
@@ -155,11 +161,19 @@ RARE void park_newcomers(void) {
 RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
   u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
+  B was_precaution = std::exchange(is_precaution, false) && is_engine_pressed;
+  i64 engine_before = engine_size(), pages_before = pages_in_use();
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
   for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   park_hosts(), call_part(PART(Relieve), {});
-  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = 0;
+  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = least_engine_size = 0;
   if (twins) free_spent_texts();
+  // The garbage was the engine's, which has gathered too little to need more than is left. It would only fault the same memory in again.
+  // But the holes may not suit another kind of load. So this has to repeat itself, and a server takes no such risk.
+  NO_ROOT u64 repeats;
+  i64 size = engine_size();
+  repeats = was_precaution && !is_pressed && engine_before - size > 8 * (i64)PAGE * std::abs(pages_before - (i64)pages_in_use()) ? repeats + 1 : 0;
+  if (repeats > 1 && !Natives::Loop::isServing() && has_memory_for(2 * size)) return (void)(least_engine_size = size);
   end_pressure();
 }
 

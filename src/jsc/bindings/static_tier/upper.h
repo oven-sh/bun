@@ -87,7 +87,7 @@ NO_ROOT i64 large_since_shortage;
 // The free pages may be many, but in short runs. Then every few large cells would take a full collection.
 RARE B extends_instead(u64 bytes) {
   static B was_short;
-  B is_soon = std::exchange(large_since_shortage, 0) + (i64)bytes < marked_bytes / 16;
+  B is_soon = std::exchange(large_since_shortage, 0) + (i64)bytes < marked_bytes / (upper_size ? 1 : 4);
   return std::exchange(was_short, true) && is_soon && extend_heap(bytes) && !lacks_pages_for(bytes);
 }
 // The question of "extend_heap", but it does not start an upper heap.

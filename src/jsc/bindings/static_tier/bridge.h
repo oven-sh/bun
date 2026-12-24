@@ -1515,6 +1515,13 @@ BINDING(addAbortAlgorithm) {
   auto* signal = dynamicDowncast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0));
   return signal && !signal->isAborted() && ARGUMENT(1).isCallable() ? signal->addAbortAlgorithm(realm, ARGUMENT(1)) : JSC::jsUndefined();
 }
+// Takes whether the listener is for one event. See resistStopPropagation in Bun's internal/shared.
+BINDING(resistingOptions) {
+  auto& vm = realm->vm();
+  JSObject* options = JSC::constructEmptyObject(vm, realm->nullPrototypeObjectStructure());
+  options->putDirect(vm, JSC::Identifier::fromString(vm, "once"_s), ARGUMENT(0));
+  return options->putDirect(vm, WebCore::builtinNames(vm).kResistStopPropagationPrivateName(), JSC::jsBoolean(true)), options;
+}
 BINDING(removeAbortAlgorithm) { return downcast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0))->removeAbortAlgorithm(realm, ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
@@ -1720,7 +1727,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
-  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
+  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X
   return binding;

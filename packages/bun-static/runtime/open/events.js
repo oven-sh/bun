@@ -95,7 +95,8 @@ function moveListeners(target, real, usual, count = 0) {
 }
 function moveEntry(target, entry) {
   const { type, callback, capture, once, passive, resists, signal } = entry;
-  const options = { capture, once, passive, signal: undefined, $kResistStopPropagation: resists };
+  if (resists) return void engine("addResistingListener", target.$$real, type, callback, once);
+  const options = { capture, once, passive, signal: undefined };
   // Otherwise it is about to remove the listener.
   if (
     signal &&
@@ -237,6 +238,8 @@ provideClass(
         !(signal === undefined || isStaticSignal(signal))
       ) {
         if (options?.$kFollows && addAbortAlgorithm(this, callback)) return;
+        if (options?.$kResistStopPropagation)
+          return void engine("addResistingListener", this, type, callback, !!options.once);
         if (arguments.length < 2) return forward(EventTarget.prototype.addEventListener, this);
         return $unsupported("these arguments");
       }

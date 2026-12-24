@@ -1974,6 +1974,10 @@ function bridge(roots, units, open) {
     adoptEvent: binding.adoptEvent,
     finishDispatch: binding.finishDispatch,
     addAbortAlgorithm: binding.addAbortAlgorithm,
+    addResistingListener(target, type, f, once) {
+      const add = firstAt(firstAt(globalThis, "EventTarget").prototype, "addEventListener");
+      Reflect.apply(add, target, [type, f, binding.resistingOptions(once)]);
+    },
     removeAbortAlgorithm: binding.removeAbortAlgorithm,
     fakeTimer(name, mayBeTraced) {
       const start = globalThis.setTimeout;

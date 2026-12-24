@@ -126,7 +126,7 @@ module.exports = {
     },
     kEmptyObject: Object.freeze({ __proto__: null }),
     kWeakHandler: Symbol("kWeak"),
-    resistStopPropagation: options => options,
+    resistStopPropagation: options => ((options.$kResistStopPropagation = true), options),
     isInsideNodeModules: () => true,
     enabledHooksExist: () => false,
     get AsyncResource() {

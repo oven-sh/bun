@@ -101,5 +101,5 @@ RARE B could_extend_heap(u64 bytes) {
 static i64 plan_room(Marker& m) {
   u64 used = state.used_pages * PAGE;
   if (upper_size || !m.is_young()) extend_heap_to(std::min(HEAP + used + used / (upper_size ? 4 : 16), UPPER_END));
-  return heap_end() - HEAP - used - (lean.is_on && !program.lower_room ? pages_in_gap * PAGE : 0);
+  return heap_end() - HEAP - used - ((lean.is_on && !program.lower_room) || heap_end() == UPPER_END ? pages_in_gap * PAGE : 0);
 }

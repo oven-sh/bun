@@ -3728,6 +3728,25 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    // Vue reads a handler without a `;` as one expression. Prettier 3.9.9 drops every `;` of the first four.
+    test.each([
+      ['<a @click="b = 1; c()" />', '<a\n    @click="\n      b = 1;\n      c();\n    "\n  />'],
+      ['<a @click="if (b) c();" />', '<a @click="if (b) c();" />'],
+      [
+        '<a v-on:click="if (b) { c(); }" />',
+        '<a\n    v-on:click="\n      if (b) {\n        c();\n      }\n    "\n  />',
+      ],
+      ['<a @click="if (b) { c() };" />', '<a\n    @click="\n      if (b) {\n        c();\n      }\n    "\n  />'],
+      ['<a @click="b = 1;" />', '<a @click="b = 1" />'],
+      ['<a @click=";[b(), c()]" />', '<a @click=";[b(), c()]" />'],
+      ['<a @click="b()\n;[c].d()" />', '<a\n    @click="\n      b()\n      ;[c].d()\n    "\n  />'],
+    ])("a handler with statements keeps its semicolons under --no-semi: %j", async (before, after) => {
+      const files = { "a.vue": inTemplate(before), "b.vue": inTemplate(after) };
+      const result = await formatChecked(files, ["--no-semi"], { reads: ["a.vue", "b.vue"] });
+      expect(result.files).toEqual({ "a.vue": inTemplate(after), "b.vue": inTemplate(after) });
+      expect(result.exitCode).toBe(0);
+    });
+
     test("keeps a comment at the end of v-for inside the quotes", async () => {
       // Prettier 3.9.9 prints `v-for="a in b" // c`, which it can't parse.
       const files = { "a.vue": inTemplate('<div   v-for="a in b // c">x</div>') };

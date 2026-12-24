@@ -466,13 +466,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             Kind::Root => {
                 let last = self.last_descendant(node);
                 let source = self.source(last);
+                let has_kept_none = strings::index_of_char_usize(source, b'\n')
+                    .is_none_or(|newline| source[newline + 1..].iter().all(|byte| *byte == b' '));
                 let should_print_hardline = !(matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
                         && last.chomping == Chomping::Keep)
                         // In oxfmt a file always ends with a line break, and here the scalar kept none.
-                        || (self.flavor == Flavor::Oxfmt
-                            && strings::index_of_char_usize(source, b'\n').is_none_or(|newline| {
-                                source[newline + 1..].iter().all(|byte| *byte == b' ')
-                            }));
+                        || (self.flavor == Flavor::Oxfmt && has_kept_none);
                 let mut keeps_line_breaks = false;
                 for (index, child) in tree.items(node.children).enumerate() {
                     let document = self.node(child);
@@ -493,9 +492,13 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         document.next.map(|next| self.node(next)),
                     ) {
                         keeps_line_breaks = false;
-                        if should_print_hardline
-                            && !(self.flavor == Flavor::Oxfmt && self.is_empty(document))
-                        {
+                        // Prettier only looks at how the file ends, and makes the marker part of the value.
+                        let is_line_open =
+                            should_print_hardline || has_kept_none || !self.is_last_document;
+                        if match self.is_empty(document) {
+                            true => should_print_hardline && self.flavor != Flavor::Oxfmt,
+                            false => is_line_open,
+                        } {
                             self.out.hard_line();
                         }
                         self.out.token("...");

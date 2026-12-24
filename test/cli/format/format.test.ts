@@ -2984,6 +2984,9 @@ describe.concurrent("bun fmt", () => {
     test.each([
       ["? |+\n  a\n\n:   m\n", "? |+\n  a\n\n: m\n", "? |+\n  a\n\n\n: m\n"],
       ["k:   l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n\n"],
+      ["a:   1\n...\n---\nb: |+\n  k\n\n", "a: 1\n...\n---\nb: |+\n  k\n\n", "a: 1...\n---\nb: |+\n  k\n\n"],
+      ["a:   |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n  ...\nb: >+\n  k\n"],
+      ["a:   |+\n...\n", "a: |+\n...", "a: |+..."],
       ["---   ---\n", "--- ---\n", "---\n---\n"],
       ["---   ... x\n", "--- ... x\n", "---\n... x\n"],
       ["? \ufeffa\n:   m\n", "? \ufeffa\n: m\n", "\ufeffa: m\n"],

@@ -1,0 +1,48 @@
+import path from "node:path";
+import { peak } from "./peak.mjs";
+
+const scaled = count => Math.ceil(count * process.argv[3]);
+const filled = (count, text) => Buffer.alloc(scaled(count) * Buffer.byteLength(text), text);
+const summary = text => [text.length, text.charCodeAt(text.length >> 1), text.slice(-12)].join();
+const cases = {
+  async urls() {
+    const parse = () => summary(new URL("http://a/" + "€".repeat(scaled(8e6))).href);
+    const first = parse();
+    await Bun.sleep(1);
+    return first + parse();
+  },
+  upper: () => summary("ΐ".repeat(scaled(3e7)).toUpperCase()),
+  letters() {
+    const texts = ["aΣ ΣΑΣ.İ𐐀𐐨\ud800", "ßŉǰΐﬃ€ÿµ", "あa", "Āā"].map(text => text.repeat(scaled(6e5)));
+    return texts.flatMap(text => [summary(text.toLowerCase()), summary(text.toUpperCase())]).join();
+  },
+  escape: () => summary(RegExp.escape("あ" + '<"'.repeat(scaled(1e7)))),
+  escapes() {
+    let hash = 0;
+    for (let code = 0; code < scaled(0x10100); code++)
+      for (const c of RegExp.escape(String.fromCodePoint(code, code, 97, 49, code)))
+        hash = (hash * 31 + c.codePointAt(0)) | 0;
+    return hash + RegExp.escape("");
+  },
+  slashes: () => path.normalize("/".repeat(scaled(1e8))),
+  paths() {
+    const pieces = ["a/./b//../", "../", "./", "/.a/..b/.../", "/..", "x/.", "ab/"];
+    return pieces.map(piece => summary(path.normalize(piece.repeat(scaled(8e6 / piece.length))))).join();
+  },
+  async form(text = "%41", count = 3e7) {
+    const headers = { "content-type": "application/x-www-form-urlencoded" };
+    const form = await new Response(filled(count, text), { headers }).formData();
+    return [...form].flat().map(summary).join();
+  },
+  async forms() {
+    const found = [];
+    for (const text of ["a+=%4", "%e2%82%ac", "%ff+", "abcd", "%%41"]) found.push(await cases.form(text, 2e6));
+    return found.join();
+  },
+  sums() {
+    const [text, all] = [filled(400, "a").toString(), []];
+    for (let n = 0; n < scaled(2e6); n++) all.push(text + n + (n % 9 ? n >> 8 : "€"));
+    return [9, 10, 11].map(n => summary(all.at(-n))).join();
+  },
+};
+console.log(await cases[process.argv[2]](), peak());

@@ -300,11 +300,18 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
         turnHasTraffic = hasHadClient = hasHadClient || loop->data.quic_head || someListener(loop, hasClient);
     }
 }
+// The engine may take in much while no static code runs, and while no client can be told to wait: with downloads, or over QUIC.
+static void watchMemory(us_loop_t* loop)
+{
+    // A process that has never used much of its memory has little to free.
+    if ((Memory::level.reserve > Memory::limit.bytes / 64 || loop->data.quic_head) && !Admission::pausedAt && Memory::isStale())
+        Memory::runtime->checkAndCollect();
+}
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
     if (!std::exchange(loopOfEngine, uws_get_loop()))
-        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), reviewAdmission(), beginTick(loop); });
+        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop), beginTick(loop); });
 }
 
 bool isServing()

@@ -162,4 +162,6 @@ RARE void relieve_for_clients(void) {
   if (lean.is_on) makes_room_beside_heap(2 * level_under_limit().reserve);
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room };
+// Between two turns of the engine. The next allocation may be far off.
+RARE void check_and_collect(void) { if (check_memory(0); is_pressed && !has_finished) relieve_for_clients(); }
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect };

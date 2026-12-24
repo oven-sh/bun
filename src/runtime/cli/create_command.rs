@@ -230,7 +230,7 @@ impl<'a> Obstacles<'a> {
     fn exit_unless_folder_is_writable(&self, path: &[u8]) {
         let folder = Path::from(bun_paths::dirname_or_root(path));
         if let Err(err) = bun_sys::access(&folder, bun_sys::posix::W_OK) {
-            exit_could_not("write into", &folder, err.name(), self.progress);
+            exit_could_not("write into", &folder, &err, self.progress);
         }
     }
 
@@ -301,7 +301,7 @@ impl<'a> Obstacles<'a> {
             if let Err(err) = removed
                 && err.get_errno() != bun_sys::E::ENOENT
             {
-                exit_could_not("remove", path, err.name(), self.progress);
+                exit_could_not("remove", path, &err, self.progress);
             }
         }
     }
@@ -396,14 +396,14 @@ fn exit_with_conflicts<'a>(obstacles: &Obstacles<'_>, paths: impl Iterator<Item 
 }
 
 #[cold]
-fn exit_could_not(verb: &str, what: &[u8], reason: &[u8], progress: &Progress) -> ! {
+fn exit_could_not(verb: &str, what: &[u8], err: &impl Output::ErrName, progress: &Progress) -> ! {
     progress.end();
     progress.refresh();
     pretty_errorln!(
         "<r><red>error<r><d>:<r> could not {} {}: {}",
         verb,
         bun_core::fmt::escape_control_chars(what),
-        bstr::BStr::new(reason),
+        bstr::BStr::new(err.name()),
     );
     Global::exit(1);
 }
@@ -636,8 +636,7 @@ impl CreateCommand {
                     },
                 );
                 if let Err(bun_archive::Error::Sys(errno)) = extracted {
-                    let reason = <&'static str>::from(errno).as_bytes();
-                    exit_could_not("write the template into", destination, reason, &progress);
+                    exit_could_not("write the template into", destination, &errno, &progress);
                 }
                 extracted?;
 
@@ -738,7 +737,7 @@ impl CreateCommand {
                     let (contents, file) = bun_sys::File::open(&path, bun_sys::O::RDWR, 0)
                         .and_then(|file| Ok((file.read_to_end()?, file)))
                         .unwrap_or_else(|err| {
-                            exit_could_not("read", b"package.json", err.name(), &progress)
+                            exit_could_not("read", b"package.json", &err, &progress)
                         });
                     package_json_file = (!contents.is_empty()).then_some(file);
                     package_json_contents.list = contents;
@@ -991,13 +990,13 @@ impl CreateCommand {
                         ..Default::default()
                     },
                 ) {
-                    exit_could_not("write", b"package.json", err.name().as_bytes(), &progress);
+                    exit_could_not("write", b"package.json", &err, &progress);
                 }
                 let written = package_json_writer.ctx.get_written();
                 if let Err(err) = package_json_file.pwrite_all(written, 0).and_then(|()| {
                     bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
                 }) {
-                    exit_could_not("write", b"package.json", err.name(), &progress);
+                    exit_could_not("write", b"package.json", &err, &progress);
                 }
             }
         }
@@ -1008,7 +1007,7 @@ impl CreateCommand {
             let left = links_over_files.len();
             links_over_files.retain(|(path, target)| {
                 !bun_archive::extract::replace_file_with_symlink(destination, path, target)
-                    .unwrap_or_else(|err| exit_could_not("replace", path, err.name(), &progress))
+                    .unwrap_or_else(|err| exit_could_not("replace", path, &err, &progress))
             });
             if links_over_files.len() == left {
                 break;

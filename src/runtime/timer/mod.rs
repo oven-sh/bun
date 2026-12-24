@@ -544,13 +544,15 @@ impl All {
         if Bun__StaticTier__takeArrivals() {
             put_static_tasks_first()?;
         }
-        self.next(drain)
+        self.next::<true>(drain)
     }
 
     /// Pop the next due timer.
     #[inline(always)]
-    fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
-        self.fire_static_timeouts(drain)?;
+    fn next<const IS_STATIC: bool>(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
+        if IS_STATIC {
+            self.fire_static_timeouts(drain)?;
+        }
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
         let started = *drain.started.get_or_insert_with(|| {
@@ -575,7 +577,8 @@ impl All {
         if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch) {
             return None;
         }
-        if Bun__StaticTier__hasArrivals()
+        if IS_STATIC
+            && Bun__StaticTier__hasArrivals()
             && matches!(
                 first.tag,
                 EventLoopTimerTag::TimeoutObject | EventLoopTimerTag::AbortSignalTimeout
@@ -593,7 +596,7 @@ impl All {
         self.timers.delete_min()
     }
 
-    pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
+    pub(crate) fn drain_timers<const IS_STATIC: bool>(&self, vm: &VirtualMachine) {
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
@@ -605,7 +608,7 @@ impl All {
             is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
-        while let Some(t) = self.next(&mut drain) {
+        while let Some(t) = self.next::<IS_STATIC>(&mut drain) {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
             if fold_timer(vm, fired).is_err() {

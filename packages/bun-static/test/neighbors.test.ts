@@ -144,9 +144,10 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     "an idle server gives back garbage that takes much of its memory, --without %s",
     async without => {
       await build("spike", without);
-      const after = async (size: number, seconds: number) =>
-        (await run(["./spike", String(seconds)], { BUN_STATIC_MEMORY_MB: String(size) }))[0];
-      expect(await Promise.all([after(600, 60), after(4000, 8)])).toEqual(["freed", "kept"]);
+      const after = async (held: number, size: number, seconds: number) =>
+        (await run(["./spike", String(held), String(seconds)], { BUN_STATIC_MEMORY_MB: String(size) }))[0];
+      const all = await Promise.all([after(250, 600, 60), after(250, 4000, 8), after(500, 1700, 8)]);
+      expect(all).toEqual(["freed", "kept", "kept"]);
     },
     300_000,
   );

@@ -169,11 +169,11 @@ RARE void relieve_for_clients(void) {
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
 // Without rest.h, garbage stays for as long as a program waits. Another process could take the memory, or the limit be lowered, faster than it would notice.
-// So it collects once if it has taken a quarter of what was left, and then mostly waits.
+// So where memory is scarce, it collects once if it has taken a quarter of what was left, and then mostly waits.
 static B is_idle_after_growth(void) {
   NO_ROOT f64 spent;
   NO_ROOT MonotonicTime since;
-  if (program.has_system || !known_level.reserve || known_level.left < 0 || known_level.own - least_own < i64_max(known_level.left / 3, known_level.reserve)) return since = {}, false;
+  if (program.has_system || !known_level.reserve || !known_level.isScarce() || known_level.left < 0 || known_level.own - least_own < i64_max(known_level.left / 3, known_level.reserve)) return since = {}, false;
   auto now = MonotonicTime::now();
   if (since && now < since + 1.5_s) return false;
   auto from = std::exchange(since, now);

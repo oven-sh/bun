@@ -45,6 +45,23 @@ function nativeBytes(...call) {
   const bytes = callNative(...call) ? $typed("Buffer", $c_native_take_number(0) >>> 0) : undefined;
   return (bytes && $c_native_take_bytes(0, bytes), bytes);
 }
+/** For a codec, which reads its input where that is. Undefined also if the output finds no room. */
+function takeOutput(count) {
+  const size = count ? $c_native_take_number(0) : Infinity;
+  const fits = size <= HUGE || (size <= mostOutput(size) && $c_has_room_for_bytes(size >>> 0));
+  const bytes = $typed("Buffer", fits ? size >>> 0 : 0);
+  return ($c_native_take_bytes(0, bytes), fits ? bytes : undefined);
+}
+const mostOutput = most => $min(most, __leavesBytes ? 2 ** 29 : MAX_BYTES);
+function wholeOutput(codec, data, most) {
+  const prepare = () => ($c_native_number(0, codec), $c_native_number(2, mostOutput(most)));
+  if (typeof data === "string") {
+    const count = (prepare(), $c_native_call_on_text(Native.codecWhole | 0, 3, 1, data));
+    if (count !== 1) return takeOutput(count);
+  }
+  const input = bytesOf(data);
+  return (prepare(), takeOutput($c_native_call_on(Native.codecWhole | 0, 3, 1, input, 1, input)));
+}
 
 // Buffer. "Binary" is a string with one character for each byte.
 

@@ -136,6 +136,15 @@ extern "C" fn Bun__StaticCodec__step(
     outcome(with_context!(codec, it => step(it, flush, input.get(), out.get_mut())))
 }
 
+/// Owns the bytes that a `Taker` gets.
+struct Output(Vec<u8>);
+type Taker = extern "C" fn(*mut c_void, *mut u8, usize, usize, Box<Output>);
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__freeOutput(output: Option<Box<Output>>) {
+    drop(output.map(|it| it.0));
+}
+
 /// Calls `take` with the output and what is left of the input, unless the work has to be done in steps.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__whole(
@@ -143,12 +152,12 @@ extern "C" fn Bun__StaticCodec__whole(
     input: &Lent<u8>,
     max: usize,
     to: *mut c_void,
-    take: extern "C" fn(*mut c_void, *const u8, usize, usize),
+    take: Taker,
 ) {
     let (input, mut out) = (input.get(), Vec::new());
     let result = with_context!(codec, it => it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max)));
     if let Some(Some(Ok(left))) = result {
-        take(to, out.as_ptr(), out.len(), left);
+        take(to, out.as_mut_ptr(), out.len(), left, Box::new(Output(out)));
     }
 }
 
@@ -159,14 +168,14 @@ extern "C" fn Bun__StaticCodec__oneShot(
     input: &Lent<u8>,
     level: c_int,
     to: *mut c_void,
-    take: extern "C" fn(*mut c_void, *const u8, usize, usize),
+    take: Taker,
 ) {
     use bun_zlib::deflate::Container::{Gzip, Raw};
     use bun_zlib::one_shot::{Level, compress_to_vec};
     if let Some(level) = Level::new(level)
-        && let Ok(out) = compress_to_vec(input.get(), if is_gzip { Gzip } else { Raw }, level)
+        && let Ok(mut out) = compress_to_vec(input.get(), if is_gzip { Gzip } else { Raw }, level)
     {
-        take(to, out.as_ptr(), out.len(), 0);
+        take(to, out.as_mut_ptr(), out.len(), 0, Box::new(Output(out)));
     }
 }
 

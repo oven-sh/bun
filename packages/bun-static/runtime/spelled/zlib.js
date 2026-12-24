@@ -9,7 +9,7 @@ function converted(mode, data, options = {}) {
   if (typeof data !== "string" && !$is(data, "typed")) return;
   if (!$is(options, "object") || $is(options, "remote") || $prototypeOf(options) !== Object.prototype) return;
   if (!namesOf(options, false).every(key => OPTIONS.includes(key))) return;
-  const { level = -1, memLevel = 8, strategy = 0, chunkSize = 16384, maxOutputLength = 2 ** 28 } = options;
+  const { level = -1, memLevel = 8, strategy = 0, chunkSize = 16384, maxOutputLength = 2 ** 31 - 1 } = options;
   const { windowBits = mode === 2 || mode === 4 || mode === 7 ? 0 : 15 } = options;
   if (!isBetween(level, -1, 9) || !isBetween(memLevel, 1, 9) || !isBetween(strategy, 0, 4)) return;
   if (
@@ -23,13 +23,16 @@ function converted(mode, data, options = {}) {
     [windowBits, level, memLevel, strategy].forEach((x, n) =>
       $c_bytes_set(parameters, 4 * (n & 3), 4, 0, numberOnly(x) | 0),
     );
-  const input = bytesOf(data);
-  if (isTooLongForNatives(input)) return;
+  if (typeof data !== "string" && isTooLongForNatives(bytesOf(data))) return;
   const codec = nativeNumber(Native.codecOpen, mode, parameters, -1);
-  let output = nativeBytes(Native.codecWhole, codec, input, maxOutputLength);
+  let output = wholeOutput(codec, data, numberOnly(maxOutputLength));
   if (!output) {
     callNative(Native.codecReset, codec);
-    output = nativeBytes(Native.codecDrain, codec, input, mode < BROTLI ? 4 : 2, chunkSize, maxOutputLength);
+    const input = bytesOf(data);
+    [codec, 0, mode < BROTLI ? 4 : 2, chunkSize, maxOutputLength].forEach((x, n) =>
+      $c_native_number(n & 7, numberOnly(x)),
+    );
+    output = takeOutput($c_native_call_on(Native.codecDrain | 0, 5, 1, input, 1, input));
   }
   return (callNative(Native.codecClose, codec), output?.length <= maxOutputLength ? output : undefined);
 }

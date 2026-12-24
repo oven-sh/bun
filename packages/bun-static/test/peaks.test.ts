@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import { readdirSync } from "node:fs";
+import { readdirSync, truncateSync } from "node:fs";
 import { createServer } from "node:http";
 import { release } from "node:os";
 import { join } from "node:path";
@@ -44,6 +44,34 @@ console.log(areSmall("a", assigned), areSmall("b", assigned, Object.freeze), are
     await build(cwd, "--without", "inference");
     expect(await run(cwd, "./main")).toBe("true true true\n");
   }, 300_000);
+
+  test.each(["inference", "parts", "closed,parts"])(
+    "long data is not held twice, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+import { gunzipSync, gzipSync } from "node:zlib";
+const name = process.argv[2], size = process.argv.length * 1e8;
+const results = {
+  bytes: () => gzipSync(Buffer.alloc(size, "ab"), { level: 1 }).length < 2e7,
+  text: () => gzipSync("a".repeat(size), { level: 1 }).length < 2e7,
+  output: () => gunzipSync(readFileSync("packed")).lastIndexOf(98) === size - 1,
+  file: async () => (await Bun.file("plain").text()).length === size,
+  marked: async () => (await Bun.file("marked").text()).startsWith("é字"),
+  others: () => ["é", "字", "\\ud800", ""].map(s => s.repeat(size / 200)).every(s => gunzipSync(gzipSync(s)).equals(Buffer.from(s))),
+};
+console.log(await results[name](), peak() < 400);`,
+        plain: "",
+        marked: "\ufeffé字" + Buffer.alloc(2e6, "a"),
+        packed: Buffer.from(Bun.gzipSync(Buffer.alloc(3e8, "ab"), { level: 1 })),
+      });
+      truncateSync(join(`${cwd}`, "plain"), 3e8);
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      for (const name of ["bytes", "text", "output", "file", "marked", "others"])
+        expect(await run(cwd, "./main", name), name).toBe("true true\n");
+    },
+    300_000,
+  );
 
   test.each(["inference", "closed"])(
     "a pattern does not keep the text that it is from, --without %s",

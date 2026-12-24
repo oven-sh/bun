@@ -225,8 +225,10 @@ class Handle {
   writeAllSync(input, most) {
     this.#checkIdle();
     if (this.#hasBegun) return;
-    const bytes = typeof input === "string" ? !$isHugeText(input) && Buffer.from(input) : $steadyBytes(input);
-    const result = bytes && !this.#mayExceed(bytes, most) && $sys.codecWhole(this.#id, bytes, most);
+    const whole = data => data && !this.#mayExceed(data, most) && $sys.codecWhole(this.#id, data, most);
+    const isText = typeof input === "string";
+    let result = isText ? input.length > 2 ** 20 && whole(input) : whole($steadyBytes(input));
+    if (isText && result === false && !$isHugeText(input)) result = whole(Buffer.from(input));
     this.#release();
     this.#context = undefined;
     if (typeof result === "object" && result[0].length <= most) return result[0];
@@ -239,7 +241,7 @@ class Handle {
     const bytes = lastingBytes(input);
     if (this.#mayExceed(bytes, limit)) return false;
     const isQuick = bytes.length <= this.#quickLength;
-    const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
+    const most = Math.min(limit, isQuick ? 2 ** 20 : 2 ** 28);
     const use = result => {
       // Without a result, the steps start again from there, and a buffer of the engine's may be gone by now.
       this.buffer = bytes;

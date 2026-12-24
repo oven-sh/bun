@@ -42,15 +42,23 @@ function readInput() {
   }
 }
 /** Undefined if that fails or takes long. */
-function readSmall(path) {
+function readSmall(path, takesText) {
   "use shared";
   try {
     if (
       kindOfPath(path) === FILE_KINDS.isFile &&
       $c_sys_status_field(SIZE_FIELD) < (engineLeads ? 2 ** 20 : __leavesBytes ? 2 ** 29 : MAX_BYTES)
     )
-      return withFile(path, 0, "open", readAll);
+      return (takesText ? readLongText(path) : undefined) ?? withFile(path, 0, "open", readAll);
   } catch {}
+}
+/** Of a long file, without holding its bytes too. Undefined if it may start with a byte order mark. */
+function readLongText(path) {
+  "use shared";
+  const size = $c_sys_status_field(SIZE_FIELD);
+  if (size < 2 ** 20 || size >= TOO_LONG) return;
+  const text = withFile(path, 0, "open", fd => $c_sys_file_text(fd, size | 0));
+  if (text && text.charCodeAt(0) < 0xfeff) return text;
 }
 /** Undefined unless the kernel has all of it in memory. */
 function readCached(path) {
@@ -58,7 +66,7 @@ function readCached(path) {
   const fd = isPlainPath(path) ? $c_sys_open_cached(path) : -1;
   if (fd >= 0) return cachedBytes(fd);
 }
-/** The second function, if any, makes the same of a text in ASCII as the first would of its bytes. */
+/** The second function, if any, makes the same of a text as the first would of its bytes. */
 const reader = (convert, convertText) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
@@ -86,7 +94,7 @@ const reader = (convert, convertText) =>
     }
     // All the clients of a server would wait for a slow disk.
     const mustNotWait = !inlinesFiles() || (engineLeads && $c_host_is_serving());
-    const bytes = typeof file !== "string" ? undefined : mustNotWait ? readCached(file) : readSmall(file);
+    const bytes = typeof file !== "string" ? undefined : mustNotWait ? readCached(file) : readSmall(file, !!convertText);
     const take = () => {
       const text = $c_native_take_text(0);
       return convertText && text ? convertText(text) : convert(takeBytesOfFile());
@@ -103,7 +111,9 @@ const reader = (convert, convertText) =>
       if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0))
         return void inEngine();
       settleWith(() =>
-        convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())),
+        typeof bytes === "string"
+          ? convertText?.(bytes)
+          : convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())),
       );
     };
     return (soon(finish), promise);

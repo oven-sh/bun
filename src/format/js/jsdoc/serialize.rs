@@ -2,7 +2,7 @@
 
 use super::imports::process_import_tags;
 use super::line_buffer::LineBuffer;
-use super::markdown::format_description;
+use super::markdown::{any_line_outside_fences, format_description};
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
 use super::text::trim_end_matches;
@@ -43,6 +43,28 @@ impl JsdocFormatter<'_> {
             return Some(FormattedJsdoc::Empty);
         }
         let sorted_tags = sort_tags_by_groups(doc.tags());
+        // The tags of a signature belong to an `@overload` by their order, and any other tag ends it.
+        let has_overload = sorted_tags.iter().any(|it| it.1 == b"overload");
+        if !(sorted_tags.iter())
+            .skip_while(|it| it.1 != b"overload")
+            .is_sorted_by_key(|it| it.0.kind.span.start)
+        {
+            return None;
+        }
+        // A name on the line after its type isn't found: the `*` that starts the line is.
+        if sorted_tags.iter().any(|&(tag, kind)| {
+            is_type_name_comment_tag(kind)
+                && (tag.type_name_comment().1).is_some_and(|name| name.parsed() == b"*")
+        }) {
+            return None;
+        }
+        // After a backtick or a brace that isn't closed, the tags are read as text, which would be joined.
+        if has_line_with_tag(&description)
+            || (sorted_tags.iter())
+                .any(|it| has_line_with_tag(&it.0.comment().parsed_preserving_whitespace()))
+        {
+            return None;
+        }
 
         // Merge the description and the `@description` tags.
         let mut merged_description = strings::trim_unicode_whitespace(&description).to_vec();
@@ -93,7 +115,9 @@ impl JsdocFormatter<'_> {
             out.extend_from_slice(&description);
         }
 
-        reorder_param_tags(&mut effective_tags, file, doc.comment_span().end);
+        if !has_overload {
+            reorder_param_tags(&mut effective_tags, file, doc.comment_span().end);
+        }
         let (import_lines, parsed_import_indices) =
             process_import_tags(&effective_tags, self.quote_style());
         let mut import_lines = Some(import_lines).filter(|lines| !lines.is_empty());
@@ -391,6 +415,17 @@ fn tag_sort_priority(kind: &[u8]) -> u32 {
 
 pub(super) fn is_known_tag(kind: &[u8]) -> bool {
     tag_sort_priority(kind) != UNKNOWN_TAG_PRIORITY
+}
+
+fn has_line_with_tag(text: &[u8]) -> bool {
+    strings::contains(text, b"\n@")
+        && any_line_outside_fences(text, |line| {
+            line.strip_prefix(b"@").is_some_and(|rest| {
+                let len = rest.iter().take_while(|it| it.is_ascii_alphabetic());
+                let (name, after) = rest.split_at(len.count());
+                matches!(after, [] | [b' ' | b'\t', ..]) && is_known_tag(normalize_tag_kind(name))
+            })
+        })
 }
 
 /// `TAGS_GROUP_HEAD`

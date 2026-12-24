@@ -160,6 +160,16 @@ fn map_lines<'a>(
     }
 }
 
+/// True if `test` holds for a line of `text` outside fenced code.
+pub(super) fn any_line_outside_fences(text: &[u8], test: impl Fn(&[u8]) -> bool) -> bool {
+    let mut found = false;
+    map_lines(text, |_, line, _| {
+        found |= test(line);
+        false
+    });
+    found
+}
+
 /// `1- foo` becomes `1. foo`.
 fn normalize_legacy_ordered_list_markers(text: &[u8]) -> Bytes<'_> {
     map_lines(text, |_, line, out| {

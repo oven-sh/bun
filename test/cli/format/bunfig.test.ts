@@ -444,6 +444,32 @@ describe.concurrent("sortPackageJson", () => {
 });
 
 describe.concurrent("jsdoc", () => {
+  test.each([
+    [
+      [
+        "@overload",
+        "@param {string} a",
+        "@returns {string}",
+        "",
+        "@overload",
+        "@param {number} a",
+        "@returns {number}",
+      ],
+    ],
+    [["@template T", "@overload", "@param {T} a", "@returns {T}"]],
+    [["@overload", "@param {number} b", "@param {string} a", "@returns {void}"]],
+    [["@class", "@overload", "@param {string} a", "@returns {void}"]],
+    [["@overload", "@param {string} a", "@returns {Generator<string>}", "@yields {string}"]],
+    [["@typedef {string | number}", "Key"]],
+    [["Uses `module.exports'.", "", "@param {string} a First", "@param {number} b Second"]],
+    [["@param {string} a Is `this`` here", "@param {number} b Second"]],
+    [["Text.", "", "@extends ns.Base"]],
+    [["Text.", "", "@this ns.Base"]],
+  ])("keeps what TypeScript reads in %j", async lines => {
+    const text = ["/**", ...lines.map(it => ` * ${it}`.trimEnd()), " */", "export function f(a, b) {}", ""].join("\n");
+    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
+  });
+
   const input = `/**
  * adds two numbers
  * @returns {number} the sum

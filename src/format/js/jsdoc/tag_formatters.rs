@@ -502,7 +502,9 @@ impl JsdocFormatter<'_> {
             self.content_lines.push(tag_line);
             return;
         }
-        let desc_text = if should_capitalize {
+        // `@extends a.B`: the braces of these types are optional.
+        let is_type = type_part.is_none() && matches!(normalized_kind, b"extends" | b"this");
+        let desc_text = if should_capitalize && !is_type {
             capitalize_first(desc_text)
         } else {
             Cow::Borrowed(desc_text)

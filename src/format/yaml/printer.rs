@@ -79,20 +79,34 @@ fn should_print_end_comments(node: &Node<'_>) -> bool {
 }
 
 /// `splitWithSingleSpace`: `" a   b c   d e   f "` becomes `[" a   b", "c   d", "e   f "]`.
-fn split_with_single_space(text: &[u8]) -> Vec<&[u8]> {
+fn split_with_single_space(text: &[u8], kind: Kind) -> Vec<&[u8]> {
     let mut words = Vec::new();
     if text.is_empty() {
         return words;
     }
     let mut start = 0;
     for i in 1..text.len().saturating_sub(1) {
-        if text[i] == b' ' && text[i - 1] != b' ' && text[i + 1] != b' ' {
+        if text[i] == b' '
+            // A tab next to a line break is no longer part of the text, or stops the folding. Prettier breaks there.
+            && !matches!(text[i - 1], b' ' | b'\t')
+            && !matches!(text[i + 1], b' ' | b'\t')
+            && !is_escaped_blank(text, i, kind)
+        {
             words.push(&text[start..i]);
             start = i + 1;
         }
     }
     words.push(&text[start..]);
     words
+}
+
+/// True if `line[at]` is a space or a tab after a backslash in double quotes. Prettier breaks the line there or trims
+/// it, and the backslash then escapes the line break.
+fn is_escaped_blank(line: &[u8], at: usize, kind: Kind) -> bool {
+    let Some((before, [b' ' | b'\t', ..])) = line.split_at_checked(at) else {
+        return false;
+    };
+    kind == Kind::QuoteDouble && before.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
 /// One line of a scalar, either split into words or whole.
@@ -767,15 +781,16 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         {
             return Words::line(content).write_fill(self.out);
         }
-        for (index, words) in self
-            .flow_scalar_line_contents(node.kind, content)
-            .iter()
-            .enumerate()
-        {
+        let lines = self.flow_scalar_line_contents(node.kind, content);
+        for (index, words) in lines.iter().enumerate() {
             if index > 0 {
                 self.out.hard_line();
             }
             words.write_fill(self.out);
+            // See [`is_escaped_blank`].
+            if index + 1 < lines.len() && words.ends_with_space_or_tab() {
+                self.out.keep_trailing_whitespace();
+            }
         }
     }
 
@@ -783,11 +798,15 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     fn flow_scalar_line_contents<'c>(&self, kind: Kind, content: &'c [u8]) -> Vec<Words<'c>> {
         let mut raw_lines: Vec<&'c [u8]> = strings::split(content, b"\n").collect();
         let count = raw_lines.len();
+        let trim_end = |line: &'c [u8]| {
+            let len = strings::trim_js_whitespace_end(line).len();
+            &line[..len + usize::from(is_escaped_blank(line, len, kind))]
+        };
         for (index, line) in raw_lines.iter_mut().enumerate() {
             *line = match (index == 0, index + 1 == count) {
                 (true, true) => line,
-                (false, false) => strings::trim_js_whitespace(line),
-                (true, false) => strings::trim_js_whitespace_end(line),
+                (false, false) => trim_end(strings::trim_js_whitespace_start(line)),
+                (true, false) => trim_end(line),
                 (false, true) => strings::trim_js_whitespace_start(line),
             };
         }
@@ -796,14 +815,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         }
         let mut lines: Vec<Vec<&'c [u8]>> = Vec::new();
         for (index, line) in raw_lines.iter().enumerate() {
-            let words = split_with_single_space(line);
+            let words = split_with_single_space(line, kind);
             match lines.last_mut() {
                 Some(last)
                     if index > 0
                         && !raw_lines[index - 1].is_empty()
                         && !words.is_empty()
-                        // A backslash at the end of a line in double quotes stays there.
-                        && !(kind == Kind::QuoteDouble && last.last().is_some_and(|word| word.ends_with(b"\\"))) =>
+                        // A backslash at the end of a line in double quotes stays there, with the blank it escapes.
+                        && !(kind == Kind::QuoteDouble && last.last().is_some_and(|word| matches!(word.last(), Some(b'\\' | b' ' | b'\t')))) =>
                 {
                     last.extend(words);
                 }
@@ -864,7 +883,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     match self.flavor == Flavor::Oxfmt && text::starts_with_white_space(line) {
                         // A more-indented line isn't folded, so oxfmt leaves it unchanged.
                         true => vec![*line],
-                        false => split_with_single_space(line),
+                        false => split_with_single_space(line, node.kind),
                     };
                 // Prettier tests the array, which is coerced to its words joined by commas.
                 let is_whitespace_at = |word: Option<&&[u8]>, at_start: bool| {
@@ -1140,6 +1159,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // A backslash at the end of a line: `/\\$/m`
         let source = self.source(node);
         if source.ends_with(b"\\") || strings::contains(source, b"\\\n") {
+            return false;
+        }
+        // Some lines in quotes aren't joined. Prettier prints what follows without indentation, which can't be parsed.
+        if node.kind != Kind::Plain
+            && node.position.start.line != node.position.end.line
+            && let [_, content @ .., _] = source
+            && self.flow_scalar_line_contents(node.kind, content).len() > 1
+        {
             return false;
         }
         let value = scalar_source(node.kind, source);

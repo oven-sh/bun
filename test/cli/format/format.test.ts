@@ -2910,6 +2910,37 @@ describe.concurrent("bun fmt", () => {
       },
     );
 
+    describe("an escaped space or tab in double quotes", () => {
+      // Prettier 3.9.9 ends the line with the backslash, which then escapes the line break.
+      test.each([
+        ["always", 'a: "bbbbbb\\ cccccc dd"\n', 'a:\n  "bbbbbb\\ cccccc\n  dd"\n'],
+        ["always", 'a: "bbbbbb\\\\\\ cccccc dd"\n', 'a:\n  "bbbbbb\\\\\\ cccccc\n  dd"\n'],
+        ["always", 'a: "bbbbbb\\\t cccccc dd"\n', 'a:\n  "bbbbbb\\\t cccccc\n  dd"\n'],
+        ["always", 'a: "b\\ \n  c\\\t\n  d"\n', 'a: "b\\ \n  c\\\t\n  d"\n'],
+        ["never", 'a: "b\\ \n  c\n  d"\n', 'a: "b\\ \n  c d"\n'],
+        ["never", '? "b\\ \n  c"\n: d\n', '? "b\\ \n  c"\n: d\n'],
+        ["never", 'a: "b\\\\ \n  c"\n', 'a: "b\\\\\n  c"\n'],
+        ["preserve", 'a: "b\\   \n  c\\\t\n  d"\n', 'a: "b\\ \n  c\\\t\n  d"\n'],
+        // The backslash is escaped, or it's no escape.
+        ["always", 'a: "bbbbbb\\\\ cccccc"\n', 'a:\n  "bbbbbb\\\\\n  cccccc"\n'],
+        ["always", "a: 'bbbbbb\\ cccccc'\n", "a:\n  'bbbbbb\\\n  cccccc'\n"],
+        ["always", "a: bbbbbb\\ cccccc\n", "a:\n  bbbbbb\\\n  cccccc\n"],
+        // A tab beside a space, and a line break beside a quote.
+        ["always", "a: bbbbbb\t cccccc dd\n", "a:\n  bbbbbb\t cccccc\n  dd\n"],
+        ["always", "a: >\n  bbbbbb \tcccccc dd\n", "a: >\n  bbbbbb \tcccccc\n  dd\n"],
+        ["never", 'a: "\n  b"\n', 'a: "\n  b"\n'],
+        ["never", "a: 'b\n  '\n", 'a: "b\n  "\n'],
+      ])("--prose-wrap=%s %j", async (proseWrap, before, after) => {
+        expect(Bun.YAML.parse(after)).toEqual(Bun.YAML.parse(before));
+        const files = { "a.yaml": before };
+        const flags = [`--prose-wrap=${proseWrap}`, "--print-width=12"];
+        const result = await formatChecked(files, flags, { reads: ["a.yaml"] });
+        expect(result.files).toEqual({ "a.yaml": after });
+        const again = await formatChecked({ "a.yaml": after }, flags, { reads: ["a.yaml"] });
+        expect(Bun.YAML.parse(again.files["a.yaml"]!)).toEqual(Bun.YAML.parse(before));
+      });
+    });
+
     test("--debug-check reports a scalar that would change", async () => {
       // With no indentation, as in Prettier, the text of the scalar becomes the next key: `a: >\nb: c\n`.
       const files = { "a.yaml": "a: >\n  b: c\n", "b.yaml": "a:   b\n" };

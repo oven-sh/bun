@@ -216,7 +216,7 @@ RARE B makes_room_outside(u64 size) {
   int error = errno;
   outside = outside ?: new Outside;
   auto fits = [&](Holes& holes) { return holes.bytes && holes.by_size.rbegin()->first >= size; };
-  B has_it = fits(outside->clean) || outside->grow(size) || (collect(AMID_OBJECT | FULLY), outside->purge(), fits(outside->clean));
+  B has_it = fits(outside->clean) || outside->grow(size) || (wake_all_pages(), collect(AMID_OBJECT | FULLY), outside->purge(), fits(outside->clean));
   return errno = error, has_it;
 }
 // As "has_room", for the bytes of a typed array.

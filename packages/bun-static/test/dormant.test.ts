@@ -11,7 +11,8 @@ async function run(cwd: string, cmd: string[], env = {}) {
     cmd,
     cwd: String(cwd),
     stderr: "pipe",
-    env: { ...bunEnv, BUN_STATIC_STATS: "dormancy", ...env },
+    // No page sleeps with an upper heap.
+    env: { ...bunEnv, BUN_STATIC_STATS: "dormancy", BUN_STATIC_UPPER_HEAP: undefined, ...env },
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ cmd, env, stderr, exitCode }).toMatchObject({ exitCode: 0 });
@@ -19,8 +20,9 @@ async function run(cwd: string, cmd: string[], env = {}) {
   return { stdout, pages: +pages, woken: +woken };
 }
 const pathOf = (name: string) => join(import.meta.dir, "dormant", name);
-const build = (cwd: string, name: string, ...flags: string[]) =>
-  run(cwd, [bunExe(), join(import.meta.dir, "../cli.ts"), pathOf(name), "-o", "main", ...flags]);
+const buildWith = (env: object, cwd: string, name: string, ...flags: string[]) =>
+  run(cwd, [bunExe(), join(import.meta.dir, "../cli.ts"), pathOf(name), "-o", "main", ...flags], env);
+const build = buildWith.bind(null, {});
 
 describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
   for (const flags of [
@@ -43,6 +45,40 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
       }
       if (!flags.includes("--with=dormancy")) expect(total).toBe(0);
       else expect(total).toBeGreaterThan(500);
+    });
+
+  test("wake for good when an upper heap starts, and never sleep under a limit", async () => {
+    using cwd = tempDir("bun-static-dormant", {});
+    const flags = ["--check", "--with=dormancy", "--without=inference"];
+    await buildWith({ BUN_STATIC_UPPER_HEAP: "soon" }, cwd, "shuffle.mjs", ...flags);
+    const expected = await run(cwd, [bunExe(), pathOf("shuffle.mjs"), "400", "1", "grows"]);
+    async function pagesWith(start: number, limit = "") {
+      const env = { BUN_STATIC_STRESS: "1x100", BUN_STATIC_UPPER_SEED: String(start) };
+      const { stdout, pages } = await run(cwd, ["sh", "-c", limit + "exec ./main 400 1 grows"], env);
+      expect(stdout).toBe(expected.stdout);
+      return pages;
+    }
+    const [LOWER, UPPER, BETWEEN] = [0, 1, 0xfe000000 - 16 * 2 ** 20];
+    expect(await pagesWith(BETWEEN)).toBeGreaterThan(50);
+    expect(await pagesWith(UPPER)).toBe(0);
+    for (const kind of "vd") expect(await pagesWith(LOWER, `ulimit -${kind} 2000000; `)).toBe(0);
+  });
+
+  for (const [name, env] of Object.entries({
+    "keep their bytes outside": { BUN_STATIC_ACT_LARGE: "1" },
+    "give up the bytes outside of dead holders": { BUN_STATIC_ACT_LARGE: "1" },
+    "keep their cells in spans": {},
+    "wake at the end of the lower heap": { BUN_STATIC_LOWER_HEAP: "64" },
+    "wake when the gap is closed": { BUN_STATIC_BYTES_INSIDE: "1" },
+    "count against the memory": { BUN_STATIC_MEMORY_MB: "300" },
+  }))
+    test(name, async () => {
+      using cwd = tempDir("bun-static-dormant", {});
+      const { BUN_STATIC_MEMORY_MB, BUN_STATIC_BYTES_INSIDE, ...ofBuild } = env as Record<string, string>;
+      await buildWith(ofBuild, cwd, "large.mjs", "--with=dormancy", "--without=inference");
+      const { stdout, pages } = await run(cwd, ["./main", name], env);
+      expect(stdout).toBe("done\n");
+      expect(pages).toBeGreaterThan(1500);
     });
 
   test.skipIf(isMusl)("stay awake for a native library", async () => {

@@ -217,6 +217,8 @@ struct Level {
 Level measure(int64_t coming = 0);
 // Memory of its own that the kernel lists as shared.
 inline int64_t sharedBytes;
+// What dormant pages would take on top of that if they woke, which they may do at any time.
+inline int64_t dormantBytes;
 // Whether it is time to measure again.
 bool isStale();
 // See pressure.h.

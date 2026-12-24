@@ -89,6 +89,14 @@ const CASES = {
     Bun.gc(true);
     assert(refs.filter(ref => ref.deref()).length < 3);
   },
+  async "keeps the weak entries of dormant symbols"() {
+    const notes = new WeakMap();
+    const holders = Array.from({ length: 5000 }, () => ({ key: Symbol() }));
+    holders.forEach(({ key }, n) => notes.set(key, row(n)));
+    await sleep();
+    for (let n = 0; n < 200_000; n++) notes.set(Symbol(), row(-n));
+    holders.forEach(({ key }, n) => assert(notes.get(key).name === "row " + n));
+  },
   async "frees dead pages without expanding them"() {
     const more = Array.from({ length: 300_000 }, (_, n) => row(n));
     rows = [];

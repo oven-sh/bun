@@ -73,6 +73,7 @@ static B extend_heap_to(u64 least) {
   if (least <= heap_end()) return true;
   if (!may_extend_heap() || least > UPPER_END) return false;
   SetForScope keeps(errno, +errno);
+  wake_all_pages();
   least = (std::max(least, UPPER + 1) + step - 1) & -step;
   for (u64 spare = state.used_pages * PAGE / 4 & -step; (was_heap_refused = !map_heap_to(std::min(least + spare, UPPER_END))); spare = spare / 2 & -step)
     if (!spare) return false;

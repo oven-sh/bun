@@ -3,7 +3,7 @@ import assert from "node:assert";
 import { readFileSync } from "node:fs";
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
-const resident = () => /RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+export const resident = () => /RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
 
 function inaccessible() {
   let bytes = 0;
@@ -13,7 +13,7 @@ function inaccessible() {
 }
 
 let rows, atFirst;
-const row = n => ({ id: n, name: "row " + n, tags: [n % 7, "tag"], place: { line: n % 80 } });
+export const row = n => ({ id: n, name: "row " + n, tags: [n % 7, "tag"], place: { line: n % 80 } });
 /** In megabytes. */
 export const asleep = () => inaccessible() - atFirst;
 

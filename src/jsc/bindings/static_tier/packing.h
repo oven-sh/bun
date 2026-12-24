@@ -83,7 +83,7 @@ INLINE B put_in_new(P at, const Field& field, V value) {
   if (field.size == 8) return UNTYPED(V, at) = value, true;
   if (field.size == 1) return *at = value, value < 4;
   if (field.type == TYPE_INT) return i64_V(UNTYPED(i32, at) = V_i64(value)) == value;
-  return UNTYPED(R, at) = value, !V_is_number(value);
+  return !V_is_number(value) && (UNTYPED(R, at) = value, true);
 }
 // The search of the stack may still find the copy.
 RARE V stay_unpacked(V o, V copy, V size) { return memset(V_P(copy) + 20, 0, size - 20), o; }

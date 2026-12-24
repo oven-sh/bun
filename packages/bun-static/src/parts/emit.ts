@@ -3530,7 +3530,7 @@ export class PartEmitter {
     const quickly = (need: Need) => {
       const [shape] = struct.names.map((key, n) => this.#shape(struct.id, n, CLAIMS_WRITES, key));
       this.#needShape(made, shape, need);
-      const slots = this.#field(this.#as(made, "V"), 12, LAYOUTS);
+      const slots = this.#pointer("Slots", this.#as(made, "V"), 12, LAYOUTS);
       const values = struct.fields.map((_, n): Value => ({ type: ANY, rep: "V", line: this.#load(slots, 8 * n) }));
       struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
       const o = this.#stub("packed_like", made, f(), declaration());

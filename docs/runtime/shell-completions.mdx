@@ -1,0 +1,66 @@
+---
+title: Shell Completions
+description: Install and configure shell completions for Bun commands.
+---
+
+On non-Windows platforms, Bun provides shell completions for Bash, Fish, and Zsh. The `bun completions` command installs the appropriate completion script for your shell.
+
+## Automatic installation
+
+Bun automatically installs shell completions during installation and upgrades when a supported shell is detected.
+
+## Shell detection
+
+Bun uses the `SHELL` environment variable to determine which shell to configure.
+
+On Unix-like systems, `SHELL` often identifies your login shell, which may differ from the shell you are currently using.
+
+For example, if your login shell is Bash but you are currently using Fish, Bun may install Bash completions instead of Fish completions.
+
+You can explicitly select a shell by setting `SHELL` when running the command:
+
+~~~sh
+env SHELL=fish bun completions
+~~~
+
+Replace `fish` with `bash` or `zsh` as needed.
+
+## Manual installation
+
+To install completions manually, run:
+
+~~~sh
+bun completions
+~~~
+
+Bun attempts to install the appropriate completion script in a standard completion directory.
+
+### Print completions to a file
+
+To output the completion script instead of installing it, redirect standard output:
+
+~~~sh
+bun completions > path-to-file
+~~~
+
+The selected shell is determined by the `SHELL` environment variable.
+
+### Install to a specific directory
+
+To install completions into a specific directory, pass the directory as an argument:
+
+~~~sh
+bun completions /absolute/path/to/completions/directory
+~~~
+
+The directory must already exist.
+
+## Supported shells
+
+On non-Windows platforms, Bun supports:
+
+- Bash
+- Fish
+- Zsh
+
+On Windows, native shell completion installation is not currently implemented. PowerShell completions are not supported.

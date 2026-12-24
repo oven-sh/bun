@@ -1202,6 +1202,7 @@ _bun() {
             'build\:"Bundle TypeScript & JavaScript into a single file" '
             'compile\:"Compile TypeScript & JavaScript into a standalone executable" '
             'upgrade\:"Get the latest version of bun" '
+            'completions\:"Install shell completions" '
             'help\:"Show all supported flags and commands" '
         )
         main_commands=($main_commands)

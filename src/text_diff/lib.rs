@@ -153,12 +153,16 @@ impl Elem for u32 {
     fn common_prefix(a: &[u32], b: &[u32]) -> usize {
         // Most runs are shorter, and end before a comparison of blocks pays off.
         const SHORT_RUN: usize = 8;
+        #[inline(never)]
+        fn by_blocks(a: &[u32], b: &[u32]) -> usize {
+            u8::common_prefix(slice_as_bytes(a), slice_as_bytes(b)) / size_of::<u32>()
+        }
         let (n, mut same) = (a.len().min(b.len()).min(SHORT_RUN), 0);
         while same < n && a[same] == b[same] {
             same += 1;
         }
         match same {
-            SHORT_RUN => u8::common_prefix(slice_as_bytes(a), slice_as_bytes(b)) / size_of::<u32>(),
+            SHORT_RUN => by_blocks(a, b),
             same => same,
         }
     }
@@ -1720,8 +1724,8 @@ fn diff_shared_tokens(
     }
     let mut changed = vec![false; na + nb];
     let (changed_a, changed_b) = changed.split_at_mut(na);
-    let ra = without_unshared(ta, changed_a, &occurs, 1);
-    let rb = without_unshared(tb, changed_b, &occurs, 0);
+    let ra = without_unshared(ta, changed_a, &occurs, Input::B);
+    let rb = without_unshared(tb, changed_b, &occurs, Input::A);
     drop(occurs);
 
     // A token that survives does so on both sides.
@@ -1752,14 +1756,21 @@ fn diff_shared_tokens(
     hunks
 }
 
+#[derive(Clone, Copy)]
+enum Input {
+    A,
+    B,
+}
+
 /// `tokens` without those that do not occur on side `other`, which are marked in `changed`.
-#[inline(always)]
+#[inline(never)]
 fn without_unshared<'a>(
     tokens: &'a [u32],
     changed: &mut [bool],
     occurs: &[[bool; 2]],
-    other: usize,
+    other: Input,
 ) -> Cow<'a, [u32]> {
+    let other = other as usize;
     if occurs.iter().all(|it| it[other] || !it[1 - other]) {
         return Cow::Borrowed(tokens);
     }

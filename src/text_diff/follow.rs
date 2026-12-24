@@ -5,7 +5,8 @@
 
 use core::ops::Range;
 
-use bun_core::strings::{CodeUnits, PathByte, index_of};
+use bun_core::slice_as_bytes;
+use bun_core::strings::{CodeUnits, index_of};
 
 use crate::Hunk;
 use crate::tokens::{
@@ -459,35 +460,43 @@ fn find_sample(
     near: usize,
     compared: &mut usize,
 ) -> Option<usize> {
-    let (a, b) = (short.text, long.text);
-    as_slices!(a, b => {
-        let sample = a[short.start(token)..].first_chunk::<SAMPLE>()?;
-        let is_at = |at: &usize| {
-            window.contains(at)
-                && b[long.start(*at)..].first_chunk::<SAMPLE>().is_some_and(|it| is_same(sample, it))
-        };
-        let found = (0..NEAR).find_map(|by| [near + by, near.wrapping_sub(by)].into_iter().find(is_at));
-        if found.is_some() {
-            return found;
+    let a = short.text;
+    let wide = as_slice!(a => a[short.start(token)..].first_chunk::<SAMPLE>()?.map(u16::from));
+    let narrow = wide.map(|unit| unit as u8);
+    // As bytes in the width of `long`.
+    let (sample, bytes) = match long.text {
+        CodeUnits::U16(text) => (slice_as_bytes(&wide), slice_as_bytes(text)),
+        CodeUnits::U8(text) if narrow.map(u16::from) == wide => (&narrow[..], text),
+        CodeUnits::U8(_) => return None,
+    };
+    let (width, first) = (sample.len() / SAMPLE, sample.first_chunk::<SAMPLE>());
+    let is_at = |&at: &usize| {
+        let rest = &bytes[long.start(at) * width..];
+        rest.first_chunk() == first && rest.starts_with(sample)
+    };
+    let mut close = (0..NEAR).flat_map(|by| [near + by, near.wrapping_sub(by)]);
+    if let Some(at) = close.find(|at| window.contains(at) && is_at(at)) {
+        return Some(at);
+    }
+    let found = match (long.offsets, long.text) {
+        (None, CodeUnits::U8(text)) => {
+            let text = &text[window.start..text.len().min(window.end + SAMPLE - 1)];
+            index_of(text, sample).map(|at| window.start + at)
         }
-        let found = match long.offsets {
-            Some(_) => window.clone().find(is_at),
-            None => {
-                let text = &b[window.start..b.len().min(window.end + SAMPLE - 1)];
-                let found = match (PathByte::units(text), PathByte::units(sample)) {
-                    (CodeUnits::U8(text), CodeUnits::U8(sample)) => index_of(text, sample),
-                    _ => text.array_windows::<SAMPLE>().position(|it| is_same(sample, it)),
-                };
-                found.map(|at| window.start + at)
-            }
-        };
-        *compared += found.unwrap_or(window.end) - window.start;
-        found
-    })
+        (None, CodeUnits::U16(text)) => {
+            let places = text[window.start..].array_windows().take(window.len());
+            window
+                .clone()
+                .zip(places)
+                .find_map(|(at, place)| (*place == wide).then_some(at))
+        }
+        (Some(_), _) => window.clone().find(is_at),
+    };
+    *compared += found.unwrap_or(window.end) - window.start;
+    found
 }
 
 /// A search that ends within `rounds` takes at least this many: one for each token of `short` with no match in reach.
-#[inline(never)]
 fn least_rounds(short: &Sampled<'_>, long: &Sampled<'_>, rounds: usize) -> usize {
     let (surplus, stride) = (long.count - short.count, (rounds / SAMPLES).max(SAMPLE));
     let (mut shift, mut least, mut compared) = (0, 0, 0);
@@ -511,6 +520,23 @@ fn least_rounds(short: &Sampled<'_>, long: &Sampled<'_>, rounds: usize) -> usize
         short.for_each_key(from..to, |key| least += usize::from(!is_in_window[key]));
     }
     least
+}
+
+/// Whether a search that is expected to take `rounds` has too many tokens ahead without a match to end in `max_steps`.
+#[inline(never)]
+fn will_run_out(
+    a: &Sampled<'_>,
+    b: &Sampled<'_>,
+    rounds: usize,
+    max_steps: usize,
+    max_edits: usize,
+) -> bool {
+    let (short, long) = if a.count <= b.count { (a, b) } else { (b, a) };
+    let surplus = long.count - short.count;
+    let max_rounds = (edits_within(surplus, max_steps) - surplus) / 2;
+    // If `max_edits` ends the search within the budget, nothing is lost.
+    (max_edits - surplus) / 2 > max_rounds
+        && least_rounds(short, long, max_steps.isqrt()) > max_rounds.saturating_sub(rounds)
 }
 
 pub(crate) enum Followed {
@@ -592,17 +618,9 @@ pub(crate) fn follow<T: Text>(a: &mut T, b: &mut T, max_edits: usize) -> Followe
             if spent > (budget / 16).max(SAMPLE_FROM)
                 && !core::mem::replace(&mut has_sampled, true)
                 && let Some((a, b)) = a.sampled().zip(b.sampled())
+                && will_run_out(&a, &b, rounds, budget / step_cost(rounds), max_edits)
             {
-                let (short, long) = if n <= m { (a, b) } else { (b, a) };
-                let max_steps = budget / step_cost(rounds);
-                let max_rounds = (edits_within(surplus, max_steps) - surplus) / 2;
-                let spare = max_rounds.saturating_sub(rounds);
-                // If `max_edits` ends the search within the budget, nothing is lost.
-                if (max_edits - surplus) / 2 > max_rounds
-                    && least_rounds(&short, &long, max_steps.isqrt()) > spare
-                {
-                    return Followed::GaveUp;
-                }
+                return Followed::GaveUp;
             }
         }
     }
@@ -655,7 +673,9 @@ fn backtrack(points: &[u32], up: isize, down: isize, mut round: isize) -> Vec<Hu
 
 #[cfg(test)]
 mod tests {
-    use super::{CodeUnits, Followed, Sampled, Side, Text, Units, follow, least_rounds};
+    use super::{
+        CodeUnits, Followed, Sampled, Side, Text, Units, find_sample, follow, least_rounds,
+    };
 
     /// With the rounds that were searched.
     struct Counted<'a>(Units<'a>, usize);
@@ -698,6 +718,36 @@ mod tests {
         ));
         // The edits before the end take 122.
         assert!(a.1 < 80, "{}", a.1);
+    }
+
+    #[test]
+    fn find_sample_compares_units_of_either_width() {
+        let narrow: Vec<u8> = (0..200).collect();
+        let wide: Vec<u16> = (0..200).collect();
+        let same_low_bytes: Vec<u16> = (0x100..0x100 + 200).collect();
+        let offsets: Vec<u32> = (0..=200).collect();
+        let texts = [CodeUnits::U8(&narrow), CodeUnits::U16(&wide)];
+        for offsets in [None, Some(&offsets[..])] {
+            let sampled = |text| Sampled {
+                text,
+                count: 200,
+                offsets,
+            };
+            for (long, near) in texts.into_iter().flat_map(|it| [(it, 0), (it, 95)]) {
+                let find = |short| {
+                    find_sample(
+                        &sampled(short),
+                        100,
+                        &sampled(long),
+                        &(10..200),
+                        near,
+                        &mut 0,
+                    )
+                };
+                assert_eq!(texts.map(find), [Some(100); 2]);
+                assert_eq!(find(CodeUnits::U16(&same_low_bytes)), None);
+            }
+        }
     }
 
     #[test]

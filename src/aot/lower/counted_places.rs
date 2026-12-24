@@ -111,6 +111,10 @@ impl Finder<'_, '_> {
             self.hir.unmoved_position(start),
             self.hir.unmoved_position(end),
         );
+        let parent = match kind {
+            b'o' | b'r' => parent.map(|position| self.hir.unmoved_position(position)),
+            _ => parent,
+        };
         let description = &mut self.places.description;
         description.push(kind);
         let _ = write!(description, " {start} {end}");

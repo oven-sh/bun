@@ -9590,6 +9590,27 @@ try {
       expect(exitCode).toBe(0);
     });
 
+    test("prettier-plugin-organize-imports: removes no import when `extends` names a file that isn't found", async () => {
+      const jsx = `import React from "react";\nexport const a = <div />;\n`;
+      const extended = { hidden: "hidden/react.json", absent: "absent/tsconfig.json", relative: "./absent.json" };
+      const reads = Object.keys(extended).map(name => `${name}/a.tsx`);
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "node_modules/hidden/package.json": `{ "exports": { ".": "./index.js" } }`,
+          "node_modules/hidden/react.json": `{ "compilerOptions": { "jsx": "react" } }`,
+          ...Object.fromEntries(reads.map(name => [name, jsx])),
+          ...Object.fromEntries(
+            Object.entries(extended).map(([name, it]) => [`${name}/tsconfig.json`, JSON.stringify({ extends: it })]),
+          ),
+        },
+        reads,
+        { reads },
+      );
+      expect(files).toEqual(Object.fromEntries(reads.map(name => [name, jsx])));
+      expect(exitCode).toBe(0);
+    });
+
     test("prettier-plugin-organize-imports: a Flow function type whose parameter has no name", async () => {
       const { files, exitCode } = await format(
         {

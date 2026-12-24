@@ -1004,7 +1004,7 @@ impl Frontend {
 }
 
 /// Adds the JSX settings from the `tsconfig.json` at `path`, after those of the files it extends.
-/// If one of them can't be read or parsed, no import is removed.
+/// If one of them can't be found, read or parsed, no import is removed.
 fn read_tsconfig(path: &[u8], settings: &mut Settings) {
     struct Open {
         path: Vec<u8>,
@@ -1078,6 +1078,9 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
             false => resolve_config(name, &paths::to_native(last.path.clone()))
                 .map(|it| paths::from_native(&it)),
         };
+        if found.is_none() {
+            has_unread_file.set(true);
+        }
         // Skip a file that's already in the chain, to avoid a cycle.
         let found = found.filter(|found| chain.iter().all(|it| it.path != *found));
         chain.extend(found.and_then(open));

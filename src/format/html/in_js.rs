@@ -164,24 +164,27 @@ pub(crate) enum Label {
     EmbedWithoutHug,
 }
 
-/// Returns the label on `e`'s document if `e` is a template, tagged or not, that's formatted as HTML and isn't just
-/// ` `` `.
-pub(crate) fn label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<Label> {
+/// True if `e` is a template, tagged or not, that's formatted as HTML, isn't just ` `` `, and has one of `labels` on its
+/// document. The text is only parsed if that decides it.
+pub(crate) fn has_label<'a>(e: Expr<'a>, labels: &[Label], f: &Formatter<'a>) -> bool {
     let quasi = match e.kind() {
         ExprKind::TaggedTemplate(call) => call.template(),
         _ => Some(e),
     };
-    let (quasi, ExprKind::Template(template)) = quasi.map(|quasi| (quasi, quasi.kind()))? else {
-        return None;
+    let Some((quasi, ExprKind::Template(template))) = quasi.map(|quasi| (quasi, quasi.kind()))
+    else {
+        return false;
     };
-    let parser = parser_of(quasi, template, f).filter(|_| !is_blank(template))?;
+    let Some(parser) = parser_of(quasi, template, f).filter(|_| !is_blank(template)) else {
+        return false;
+    };
     let text = text_with_placeholders(template, f.options().html_template_depth);
-    let parse = || super::can_be_parsed(&text, parser);
-    let parses = (f.context()).template_parses(quasi, TemplateLanguage::Html, parse);
-    parses.then(|| match surrounding_line(&text, f.options()) {
+    let label = match surrounding_line(&text, f.options()) {
         Some(_) => Label::Embed,
         None => Label::EmbedWithoutHug,
-    })
+    };
+    let parse = || super::can_be_parsed(&text, parser);
+    labels.contains(&label) && (f.context()).template_parses(quasi, TemplateLanguage::Html, parse)
 }
 
 /// The callback of the `mapDoc` in `printEmbedHtmlLike`.

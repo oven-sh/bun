@@ -394,13 +394,15 @@ fn may_break_after_short_prefix<'a>(body: Expr<'a>, f: &Formatter<'a>) -> bool {
         ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Jsx(_) => true,
         ExprKind::Fn(func) => func.is_arrow(),
         ExprKind::Template(_) | ExprKind::TaggedTemplate(_) => {
-            let html = crate::html::in_js::label(body, f);
-            html != Some(crate::html::in_js::Label::EmbedWithoutHug)
-                && (html.is_some()
-                    || is_multiline_and_starts_on_same_line(body, f.source_text())
-                    || crate::css::embed::has_embed_label(body, f)
-                    || crate::graphql::embed::has_embed_label(body, f)
-                    || crate::markdown::embed::has_embed_label(body, f))
+            use crate::html::in_js::{Label, has_label};
+            match is_multiline_and_starts_on_same_line(body, f.source_text())
+                || crate::css::embed::has_embed_label(body, f)
+                || crate::graphql::embed::has_embed_label(body, f)
+                || crate::markdown::embed::has_embed_label(body, f)
+            {
+                true => !has_label(body, &[Label::EmbedWithoutHug], f),
+                false => has_label(body, &[Label::Embed], f),
+            }
         }
         _ => false,
     }

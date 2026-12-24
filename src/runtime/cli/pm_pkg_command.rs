@@ -168,6 +168,7 @@ impl PmPkgCommand {
         ) {
             Ok(r) => r,
             Err(e) => {
+                let _ = log.print(Output::error_writer());
                 Output::err_generic("Failed to parse package.json: {s}", (e.name(),));
                 Global::exit(1);
             }

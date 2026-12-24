@@ -66,7 +66,7 @@ impl MapEntry {
             ..Default::default()
         };
         let heap = bun_alloc::Arena::borrowing_default();
-        let parsed = parse_package_json(&printed, log, &heap, false)?;
+        let parsed = parse_package_json(&printed, log, &heap, JSON_OPTIONS)?;
         let root = json::clone_out_of_store(&parsed.root, &printed, log, &heap)?;
         // Moving the `Vec` keeps its buffer, which `root` points into.
         let old = core::mem::replace(&mut self.source.contents, printed.contents);
@@ -78,21 +78,19 @@ impl MapEntry {
 
 pub type Map = StringHashMap<MapEntry>;
 
+const JSON_OPTIONS: json::JSONOptions = json::JSONOptions {
+    json_warn_duplicate_keys: false,
+    ..json::PACKAGE_JSON_OPTS
+};
+
 fn parse_package_json(
     source: &Source,
     log: &Log,
     bump: &bun_alloc::Arena,
-    guess_indentation: bool,
+    options: json::JSONOptions,
 ) -> Result<json::JsonResult, crate::Error> {
     Ok(json::parse_package_json_utf8_with_opts(
-        json::JSONOptions {
-            json_warn_duplicate_keys: false,
-            guess_indentation,
-            ..json::PACKAGE_JSON_OPTS
-        },
-        source,
-        log,
-        bump,
+        options, source, log, bump,
     )?)
 }
 
@@ -130,9 +128,18 @@ impl<'a> GetResult<'a> {
 #[derive(Default)]
 pub struct WorkspacePackageJSONCache {
     pub map: Map,
+    pub(crate) ignore_text_after_value: bool,
 }
 
 impl WorkspacePackageJSONCache {
+    /// For `bunx` and auto-install, which write nothing into the project.
+    pub(crate) fn lenient() -> Self {
+        Self {
+            ignore_text_after_value: true,
+            ..Default::default()
+        }
+    }
+
     /// Given an absolute path to a workspace package.json, return the AST
     /// and contents of the file. If the package.json is not present in the
     /// cache, it will be read from disk and parsed, and stored in the cache.
@@ -208,7 +215,12 @@ impl WorkspacePackageJSONCache {
         }
 
         let heap = bun_alloc::Arena::borrowing_default();
-        let parsed = match parse_package_json(&source, log, &heap, opts.guess_indentation) {
+        let options = json::JSONOptions {
+            guess_indentation: opts.guess_indentation,
+            ignore_text_after_value: self.ignore_text_after_value,
+            ..JSON_OPTIONS
+        };
+        let parsed = match parse_package_json(&source, log, &heap, options) {
             Ok(p) => p,
             Err(err) => {
                 return GetResult::ParseErr(err);

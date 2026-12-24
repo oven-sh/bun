@@ -232,6 +232,7 @@ pub(super) fn fetch_entry_in<'a>(
     ) {
         GetResult::Entry(entry) => entry,
         GetResult::ParseErr(err) | GetResult::ReadErr(err) => {
+            let _ = log.print(Output::error_writer());
             Output::err_generic(
                 "failed to read/parse package.json for workspace '{}': {}",
                 (BStr::new(&target.name), err.name()),

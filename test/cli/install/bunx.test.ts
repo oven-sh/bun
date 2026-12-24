@@ -2552,6 +2552,18 @@ describe("a package in node_modules", () => {
     });
   });
 
+  it.concurrent("is found from a subfolder when package.json has text after its root object", async () => {
+    using box = sandbox();
+    addLocalPackage(box.cwd, "tool", "1.0.0", "tool-cli");
+    writeFileSync(join(box.cwd, "package.json"), `{ "name": "app" } }`);
+    mkdirSync(join(box.cwd, "src"), { recursive: true });
+
+    expect(await box.run(["--no-install", "tool"], { cwd: join(box.cwd, "src") })).toMatchObject({
+      stdout: "tool-cli of tool 1.0.0\n",
+      exitCode: 0,
+    });
+  });
+
   it.concurrent("with several bins, runs the one named like the package", async () => {
     using box = sandbox();
     addLocalPackage(box.cwd, "@corp/cli", "1.0.0", "cli");

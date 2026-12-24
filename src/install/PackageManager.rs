@@ -1978,18 +1978,16 @@ fn find_workspace_root_above<'a>(
                 }
                 break;
             };
-            let log = bun_ast::Log::init();
             // An error here is about some other workspace. A command that needs that workspace
             // reports it later.
             let _ = workspace_names.process_names_array(
                 workspace_package_json_cache,
-                &log,
+                &bun_ast::Log::init(),
                 names,
                 &json_source,
                 prop.loc,
                 Package::WorkspaceMap::MissingWorkspace::Skip,
             );
-            drop(log);
 
             let root_dir = Package::WorkspaceMap::package_json_dir(&json_source);
             let child_path = Path::relative(root_dir, child_cwd).into_portable();
@@ -1999,6 +1997,21 @@ fn find_workspace_root_above<'a>(
             {
                 let name_hash = Semver::string::Builder::string_hash(&entry.name);
                 return Ok(Some((parent, json_file, name_hash)));
+            }
+
+            // It must not pass for a project of its own.
+            let package_json = package_json_in(child_cwd);
+            if Package::WorkspaceMap::WorkspaceMap::lists(names, &json_source, child_cwd)
+                && let crate::GetJsonResult::ParseErr(err) = workspace_package_json_cache
+                    .get_with_path(log, &package_json, Default::default())
+            {
+                let _ = log.print(Output::error_writer());
+                Output::err(
+                    err,
+                    "failed to parse '{}'",
+                    (bstr::BStr::new(package_json.as_bytes()),),
+                );
+                Global::exit(1);
             }
 
             break;
@@ -2104,7 +2117,7 @@ pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
     initialize_store();
     find_project(
         without_trailing_sep(cwd),
-        &mut WorkspacePackageJSONCache::default(),
+        &mut WorkspacePackageJSONCache::lenient(),
         &mut None,
     )
     .map(|(project, _)| project)
@@ -2182,9 +2195,7 @@ pub fn init(
     let original_cwd: &[u8] = &original_cwd_clone;
 
     let mut workspace_names = Package::WorkspaceMap::WorkspaceMap::init();
-    let mut workspace_package_json_cache = WorkspacePackageJSONCache {
-        map: Default::default(),
-    };
+    let mut workspace_package_json_cache = WorkspacePackageJSONCache::default();
 
     let mut workspace_name_hash: Option<PackageNameHash> = None;
     let mut root_package_json_name_at_time_of_init: Box<[u8]> = Box::default();
@@ -2606,7 +2617,7 @@ fn init_with_runtime_once(
         None => importer_dir,
     };
     let importer_dir = without_trailing_sep(importer_dir);
-    let mut workspace_package_json_cache = WorkspacePackageJSONCache::default();
+    let mut workspace_package_json_cache = WorkspacePackageJSONCache::lenient();
     let mut unreadable = None;
     let project = find_project(
         importer_dir,

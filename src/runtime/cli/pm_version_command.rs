@@ -223,6 +223,7 @@ impl PmVersionCommand {
         ) {
             Ok(r) => r,
             Err(err) => {
+                let _ = ctx.log.print(Output::error_writer());
                 Output::err_generic("Failed to parse package.json: {}", (err.name(),));
                 Global::exit(1);
             }

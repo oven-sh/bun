@@ -764,6 +764,7 @@ impl CreateCommand {
                 let parsed = match JSON::parse_package_json_utf8_with_opts(
                     JSON::JSONOptions {
                         guess_indentation: true,
+                        ignore_text_after_value: true,
                         ..JSON::JSONOptions::DEFAULT
                     },
                     &source,

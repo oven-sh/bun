@@ -21,6 +21,8 @@ pub struct JSONOptions {
     pub was_originally_macro: bool,
     pub guess_indentation: bool,
     pub record_value_locs: bool,
+    /// Only `parse_package_json_utf8_with_opts` reads it.
+    pub ignore_text_after_value: bool,
 }
 
 impl JSONOptions {
@@ -32,6 +34,7 @@ impl JSONOptions {
         was_originally_macro: false,
         guess_indentation: false,
         record_value_locs: false,
+        ignore_text_after_value: false,
     };
 }
 
@@ -508,6 +511,7 @@ pub struct JsonResult {
 }
 
 /// package.json with runtime options, into the classic AST plus the document's guessed indentation.
+/// For a file that may be written back, so text after the value is an error instead of being dropped.
 pub fn parse_package_json_utf8_with_opts(
     opts: JSONOptions,
     source: &bun_ast::Source,
@@ -520,7 +524,7 @@ pub fn parse_package_json_utf8_with_opts(
             ..Default::default()
         });
     }
-    let out = parse_classic(source, log, bump, opts, false)?;
+    let out = parse_classic(source, log, bump, opts, !opts.ignore_text_after_value)?;
     Ok(JsonResult {
         root: out.root,
         indentation: out.indentation,

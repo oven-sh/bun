@@ -30,6 +30,52 @@ afterAll(() => {
   registry.stop();
 });
 
+it("a workspace whose package.json cannot be parsed is not taken for a project of its own", async () => {
+  using dir = tempDir("member-text-after", {
+    "package.json": JSON.stringify({ name: "root", workspaces: ["member"] }),
+    "member/package.json": `{ "name": "member" } }`,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "pm", "bin"],
+    cwd: join(String(dir), "member"),
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(err).toContain("Unexpected }");
+  expect(err).toContain("failed to parse");
+  expect(out).toBe("");
+  expect(exitCode).toBe(1);
+});
+
+it.each(["install", "add a-dep@1.0.1", "remove no-deps", "pm pkg set a=b", "pm version patch --no-git-tag-version"])(
+  "bun %s changes nothing when package.json has text after its root object",
+  async command => {
+    const { packageDir, packageJson } = await registry.createTestDir();
+    await write(packageJson, JSON.stringify({ name: "foo", dependencies: { "no-deps": "1.0.0" } }));
+    await runBunInstall(env, packageDir);
+    const lockfile = await file(join(packageDir, "bun.lock")).text();
+
+    const closedEarly = `{ "name": "foo" },\n"dependencies": { "no-deps": "1.0.0" } }`;
+    await write(packageJson, closedEarly);
+    await using proc = spawn({
+      cmd: [bunExe(), ...command.split(" ")],
+      cwd: packageDir,
+      env,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(err).toContain("Unexpected ,");
+    expect(await file(packageJson).text()).toBe(closedEarly);
+    expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
+    expect(existsSync(join(packageDir, "node_modules", "no-deps", "package.json"))).toBeTrue();
+    expect(exitCode).toBe(1);
+  },
+);
+
 it("should write plaintext lockfiles", async () => {
   const { packageDir, packageJson } = await registry.createTestDir();
   // copy bar-0.0.2.tgz to package_dir

@@ -64,6 +64,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["keys", "--without inference --check"],
     ["edges", "--without closed --check"],
     ["edges", "--without inference"],
+    ["last-cycle", "--without inference"],
     ["reparenting", "--without closed --check"],
     ["reparenting", "--without inference"],
     ["above-process", "--without inference"],

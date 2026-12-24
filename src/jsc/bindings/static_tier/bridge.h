@@ -1680,12 +1680,16 @@ BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView
 // Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
-  if (!ARGUMENT(1).isObject()) anchor_tied();
-  if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
   auto weakened = std::exchange(BRIDGE.weakened, {});
-  for (auto& [id, is_isolated, object] : weakened) object = JSC::Weak(BRIDGE.hosts[id].get()), BRIDGE.hosts.clear(id);
   auto loosened = std::exchange(BRIDGE.loosened, {});
-  for (u64 key : loosened) BRIDGE.anchored.remove(key);
+  auto let_go = [&] __attribute__((noinline)) {
+    if (!ARGUMENT(1).isObject()) anchor_tied();
+    if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
+    for (auto& [id, is_isolated, object] : weakened) object = JSC::Weak(BRIDGE.hosts[id].get()), BRIDGE.hosts.clear(id);
+    for (u64 key : loosened) BRIDGE.anchored.remove(key);
+  };
+  // Or the last of those would show through the collector's frames, every time.
+  let_go(), scrub_stack();
   if (!ARGUMENT(0).isTrue()) vm.heap.collectSync();
   else if (ARGUMENT(2).isTrue()) vm.heap.collectSync(JSC::CollectionScope::Full);
   // A native object lets go of what it holds when it is swept.

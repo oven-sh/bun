@@ -236,7 +236,7 @@ static u64 collect_jointly(B is_full, B at_once) {
   JointCollection c;
   if (std::exchange(BRIDGE.traced_in, 0) != BRIDGE.turns || c.j.named != c.j.exposed.size()) return 0;
   u64 turns = BRIDGE.turns;
-  c.let_go(is_full || c.j.round != BRIDGE.round);
+  c.let_go(is_full || c.j.round != BRIDGE.round), scrub_stack();
   c.vm.heap.collectSync(is_full ? JSC::CollectionScope::Full : JSC::CollectionScope::Eden);
   RELEASE_ASSERT(turns == BRIDGE.turns);
   c.take_back();

@@ -116,6 +116,9 @@ fn needs_markdown_parsing(text: &[u8]) -> bool {
 /// Prefix of the placeholder that replaces a `{@link ...}` while the text is parsed. It looks like a word.
 const PLACEHOLDER_PREFIX: &[u8] = b"\x02JDLNK";
 
+/// Replaces the spaces of `[a](<b c>)` while lines are wrapped: with a line break there it's no link.
+const UNBREAKABLE_SPACE: u8 = 0x03;
+
 /// For each line of `text`, true if it's in a fenced code block, below the opening fence.
 fn fenced_lines(text: &[u8]) -> impl Iterator<Item = bool> {
     let mut tree = Tree::default();
@@ -340,7 +343,11 @@ impl<'a> Serializer<'a> {
     /// `](url "title")`
     fn push_destination(&self, node: &Node, out: &mut Vec<u8>) {
         out.extend_from_slice(b"](");
+        let start = out.len();
         out.extend_from_slice(self.str(node.value));
+        if out[start..].trim_ascii_start().starts_with(b"<") {
+            strings::replace_char_in_place(&mut out[start..], b' ', UNBREAKABLE_SPACE);
+        }
         if !node.second.is_null() {
             out.extend_from_slice(b" \"");
             out.extend_from_slice(self.str(node.second));
@@ -595,14 +602,20 @@ impl<'a> Serializer<'a> {
             }
             Kind::Definition => {
                 let out = lines.begin_line();
+                let start = out.len();
                 out.push(b'[');
                 out.extend_from_slice(self.str(if node.third.is_null() {
                     node.identifier
                 } else {
                     node.third
                 }));
-                out.extend_from_slice(b"]: ");
-                out.extend_from_slice(self.str(node.value));
+                out.extend_from_slice(b"]:");
+                let written = self.source[node.start as usize..].strip_prefix(&out[start..]);
+                let url = self.str(node.value);
+                out.extend(match written.map(<[u8]>::trim_ascii_start) {
+                    Some([b'<', ..]) => [b" <", url, b">"].concat(),
+                    _ => [b" ", url].concat(),
+                });
             }
             Kind::Html => {
                 for line in super::text::lines(self.str(node.value)) {
@@ -1025,5 +1038,7 @@ pub(super) fn format_description(
     };
     let mut lines = LineBuffer::new();
     serializer.serialize_children(root, 0, tag_string_length, &mut lines);
-    restore_placeholders(lines.into_bytes(), &placeholders)
+    let mut text = lines.into_bytes();
+    strings::replace_char_in_place(&mut text, UNBREAKABLE_SPACE, b' ');
+    restore_placeholders(text, &placeholders)
 }

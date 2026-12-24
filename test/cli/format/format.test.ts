@@ -1768,6 +1768,19 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("the jsdoc option keeps the escapes of links, images and definitions", async () => {
+    const lines = String.raw`See [a](b\)c), [d](e "f \" g"), [h](i 'j " k'), ![l\]m](n&amp;o), [p][q\]r].
+
+The line is full in the middle of the destination of this link
+[a](<b c d e f>).
+
+[q\]r]: <s t>`.split("\n");
+    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f(a) {}\n`;
+    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(text);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats Handlebars", async () => {
     const result = await format({ "a.hbs": '<div   class="a  b">{{foo   bar}}</div>\n', "b.handlebars": "{{a}}" }, [], {
       reads: ["a.hbs", "b.handlebars"],

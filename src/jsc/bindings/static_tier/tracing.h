@@ -64,9 +64,12 @@ static u64 shunned_count;
 constexpr u64 ROUND_PAGES = 8;
 // The low half of a double is a multiple of this, if that is an integer of up to 26 bits or a round one.
 constexpr u64 ROUND_HALF = 1 << 27;
+// The same for 31 bits, as the counter of a long loop has. Only a large heap is likely to be hit.
+constexpr u64 FINER_HALF = 1 << 22;
 INLINE B is_shunned(u64 n) {
   // Other words in front of a small integer: a key of the image, and the high half of a double from 1 to 2 ** 32.
   if (u32 low = u32(n * PAGE); UNLIKELY(n > LOWER_PAGES) && (low - IMAGE < program.data_size || low - 0x3ff00000 < 32 << 20)) return true;
+  if (UNLIKELY(n * PAGE % FINER_HALF == 0) && n < LOWER_PAGES && state.used_pages > (64 << 20) / PAGE) return true;
   return n * PAGE % ROUND_HALF == 0 || (n + ROUND_PAGES) * PAGE % (1ul << 31) < 2 * ROUND_PAGES * PAGE || (shunned_count && shunned_pages[n / 8] >> n % 8 & 1);
 }
 // Each becomes a large cell without references, which is garbage from the start.
@@ -1543,7 +1546,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
-  u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + shunned_count) * PAGE;
+  u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + 2 * state.used_pages * PAGE / FINER_HALF + shunned_count) * PAGE;
   B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();

@@ -8,10 +8,13 @@ import type { UnreadReason } from "./graph.ts";
 
 export const elfRecordSectionName = ".bun_removable_entry_points";
 export const isCode = (output: string) => output === ".text" || output.startsWith(".text.");
-export const isMovable = (output: string) => isCode(output) || output === ".rodata" || output === ".bun_builtins";
+// The static tier's list of its own instructions (static_tier/sites.h). It stays whole, with whatever refers to its start.
+export const sitesOutput = "static_tier_sites";
+export const isMovable = (output: string) =>
+  isCode(output) || output === ".rodata" || output === ".bun_builtins" || output === sitesOutput;
 export const mayMove = /^\.(text|rodata|bun_builtins)(\.|$)/;
 export const isOrdinary = (output: string) => isMovable(output) || [".data", ".data.rel.ro", ".bss"].includes(output);
-// The static tier's list of its own instructions keeps none of them (static_tier/sites.h).
+// Their input sections are no nodes, and keep nothing.
 export const ignoredOutputs =
   /^\.(debug|gdb_index|symtab|strtab|comment|shstrtab|eh_frame|rela|tbss)|^static_tier_sites$/;
 

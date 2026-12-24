@@ -357,6 +357,12 @@ INLINE P last_href(void) {
   StringView text = *last_url;
   return LIKELY(text.is8Bit()) ? str_of_kept(*last_url) : str_narrowed(text.span16().data(), text.length());
 }
+// Passes on the result. The parser would keep a long URL until the next one has been parsed.
+INLINE P done_with_url(P result, u64 length_of_base = 0) {
+  if (!is_much((last_url ? last_url->length() : 0) + length_of_base)) return result;
+  String other = "a:"_s;
+  return last_url = Bun__StaticTier__parseURL(other.impl(), other.impl()), Bun__StaticTier__partOfURL(0), result;
+}
 // Most URLs of the web are spelled as the parser would write them, but for the slash of an empty path. Null if that is not certain.
 static P url_as_given(P s) {
   static constexpr auto set_of = [](std::string_view marks, B has_capitals) {
@@ -410,7 +416,7 @@ static P url_parse_fully(P text, P base, B has_base) {
   // No URL is empty, so that stands for one without room.
   return str_fits(last_url->length(), 0) ? last_href() : EMPTY;
 }
-static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: url_parse_fully(text, base, has_base); }
+static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base), LEN(base)); }
 // Cuts a part out of the text, which the parser has written. Null for an origin that is not in it.
 static P url_cut(P href, u64 part) {
   enum { PROTOCOL, USERNAME, PASSWORD, HOST, HOSTNAME, PORT, PATHNAME, HASH, SEARCH };
@@ -455,7 +461,7 @@ static P url_part(P href, u64 part, B changes, P given) {
   EagerPurging eagerly(given);
   StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_of(given).impl()) : Bun__StaticTier__partOfURL(part);
   if (!result) die("out of memory");
-  if (!changes) return str_of(*result);
+  if (!changes) return done_with_url(str_of(*result));
   last_url = result;
-  return last_href();
+  return done_with_url(last_href());
 }

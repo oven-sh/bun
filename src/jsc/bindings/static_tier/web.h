@@ -78,20 +78,28 @@ static V part_join_ascii(V list, V are_spent) {
 
 // Forms
 
+constexpr u64 SHORT_QUERY = 1 << 17;
 // Null unless it is UTF-8.
 static P text_of_field(std::span<const u8> field) {
   if (field.empty()) return EMPTY;
   if (std::ranges::none_of(field, [](u8 c) { return c == '%' || c == '+'; })) return str_latin1((const char*)field.data(), field.size());
-  WTF::Vector<u8, 256> out(field.size());
   u64 count = 0;
-  for (u64 n = 0; n < field.size(); n++)
-    if (field[n] == '%' && n + 2 < field.size() && isASCIIHexDigit(field[n + 1]) && isASCIIHexDigit(field[n + 2])) out[count++] = toASCIIHexValue(field[n + 1], field[n + 2]), n += 2;
-    else out[count++] = field[n] == '+' ? ' ' : field[n];
+  auto each_byte = [&](auto visit) {
+    for (u64 n = 0; n < field.size(); n++)
+      if (field[n] == '%' && n + 2 < field.size() && isASCIIHexDigit(field[n + 1]) && isASCIIHexDigit(field[n + 2])) visit(toASCIIHexValue(field[n + 1], field[n + 2])), n += 2;
+      else visit(field[n] == '+' ? ' ' : field[n]);
+  };
+  if (u8 bits = 0; UNLIKELY(field.size() > SHORT_QUERY) && (each_byte([&](u8 c) { bits |= c, count++; }), bits < 128)) {
+    P s = str_new(count, 0), at = DATA(s);
+    return each_byte([&](u8 c) { *at++ = c; }), s;
+  }
+  WTF::Vector<u8, 256> out(std::exchange(count, 0) ?: field.size());
+  each_byte([&](u8 c) { out[count++] = c; });
   return simdutf::validate_utf8((const char*)out.span().data(), count) ? str_decode(out.span().data(), count) : nullptr;
 }
-// The names and values of a short query in ASCII, in turn.
+// The names and values of a query in ASCII, in turn. For a long one, Bun's parser is faster, but makes more copies.
 static V part_plain_pairs(V bytes) {
-  if (!is_bytes(bytes) || LEN(bytes) > 1 << 17 || !is_ascii(BYTES_OF(bytes), LEN(bytes))) return 0;
+  if (!is_bytes(bytes) || (LEN(bytes) > SHORT_QUERY && !(is_much(LEN(bytes)) && LEN(bytes) < MAX_LENGTH / 2 && has_room(3ul * LEN(bytes)))) || !is_ascii(BYTES_OF(bytes), LEN(bytes))) return 0;
   V list = new_list(16);
   for (const u8 *at = (u8*)BYTES_OF(bytes), *last = at + LEN(bytes), *end; at < last; at = end + 1) {
     if (end = std::find(at, last, '&'); end == at) continue;

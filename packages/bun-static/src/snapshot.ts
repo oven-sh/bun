@@ -1559,6 +1559,9 @@ export class Snapshot {
       Object.defineProperty(realm, name, { get, set: outside, configurable: true });
     }
     for (const name of ["process", "console", "Buffer"]) Object.defineProperty(realm, name, { value: realm[name] });
+    // Inference may find these in TIMER_FUNCTIONS before any code has named them, and they need their paths by then.
+    if (this.open && !this.parts?.hasSystem)
+      for (const name of this.prelude("TIMER_NAMES").split(" ")) void realm[name];
     this.builtins.add(realm.Buffer.prototype);
     const iterators = vm.runInContext(
       `[[], "", new Map(), new Set()].map(o => o[Symbol.iterator]().__proto__)`,

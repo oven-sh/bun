@@ -1,0 +1,47 @@
+// What a server takes beyond its data, when that nearly fills its memory.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import http2 from "node:http2";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])("brim, --without %s", without => {
+  const isInParts = without === "inference";
+  let directory: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    directory = tempDir("bun-static-brim", {});
+    const here = (path: string) => join(import.meta.dir, path);
+    const cmd = [bunExe(), here("../cli.ts"), here("scarcity/brim.mjs"), "-o", "server", "--without", without];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  async function start(kind: string, limit: number, filled = 0) {
+    const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: String(limit), BUN_JSC_logGC: "1" };
+    const proc = Bun.spawn(["./server", kind], { cwd: String(directory), env, stderr: "pipe" });
+    const log = proc.stderr.text();
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    const connect = () => http2.connect("http://127.0.0.1:" + port).on("error", () => {});
+    const session = connect();
+    const ask = async (path: string) => Buffer.concat(await session.request({ ":path": path }).toArray());
+    /** Ends the server, and returns how often its engine has collected. */
+    async function download(count: number) {
+      for (let n = 0; n < count; n++) expect((await ask("/bytes/" + n)).equals(Buffer.alloc(300000, n))).toBe(true);
+      return (proc.kill(9), (await log).match(/=> (Eden|Full)Collection/g)!.length);
+    }
+    await ask("/fill/" + filled);
+    return { connect, ask, download, [Symbol.dispose]: () => proc.kill(9) };
+  }
+
+  test.skipIf(isInParts)(
+    "output does not make the engine collect all the time",
+    async () => {
+      using server = await start("http2", 400, 320);
+      expect(await server.download(1000)).toBeLessThan(150);
+    },
+    120_000,
+  );
+});

@@ -24,6 +24,7 @@ NO_ROOT i64 asked_bytes;
 // The least that the process has had since it has last collected for being idle.
 NO_ROOT i64 least_own;
 constexpr i64 PLENTY = 8l << 30;
+static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
 // About the bytes that collecting both heaps has to read.
 static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
 // The most that this process has had left since both heaps were last collected together.

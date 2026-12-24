@@ -829,7 +829,10 @@ impl H2FrameParser {
             return;
         }
 
-        global.vm().deprecated_report_extra_memory(rest.len());
+        // No collection frees these. See share_bytes in static_tier/bridge.h.
+        if !bun_jsc::event_loop::Bun__StaticTier__isNearLimit() {
+            global.vm().deprecated_report_extra_memory(rest.len());
+        }
         loop {
             let (chunk, after) = rest.split_at(rest.len().min(MAX_PAYLOAD_SIZE_WITHOUT_FRAME));
             rest = after;

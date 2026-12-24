@@ -549,11 +549,15 @@ RARE void release_waitable(void) {
     return contents->hasOneRef() && (next == awaited.end() || *next >= (P)entry.value->data() + entry.value->byteLength());
   });
 }
+// See pressure.h.
+static B is_near_limit(void);
 static JSObject* share_bytes(P bytes, B is_shared) {
   auto buffer = is_shared ? share_among_threads(bytes) : buffer_around(bytes);
   if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
-  return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer));
+  // Near the limit, each collection that the engine starts is a full one, and its heap is so small that a few buffers start one. Their weight counts anyway.
+  u64 uncounted = is_near_limit() ? buffer->byteLength() : 0;
+  return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer), uncounted);
 }
 
 // Detaches a buffer and gives its storage to an empty one, unless the engine may still be using that.

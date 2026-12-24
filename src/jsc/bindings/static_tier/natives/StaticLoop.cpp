@@ -5,6 +5,7 @@
 
 #include "BunProcess.h"
 #include "BunSignalActions.h"
+#include "BunStaticTierLikeness.h"
 #include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"
@@ -404,6 +405,7 @@ static void watchMemory(us_loop_t* loop)
     if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
+extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunning() && isMainThread() && Memory::isNearLimit(Memory::level); }
 // An engine that has only answered questions leaves the turns to static code.
 static bool engineHasTurns;
 void reviewAdmission() { reviewAdmission(!engineHasTurns); }

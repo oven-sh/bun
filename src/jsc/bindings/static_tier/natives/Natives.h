@@ -240,6 +240,8 @@ inline int64_t sharedBytes;
 inline bool isLimited;
 // Whether it is time to measure again.
 bool isStale();
+// Far beyond the limit, that is evidently none.
+inline bool isNearLimit(const Level& level) { return level.left < 2 * level.reserve && level.left > -level.reserve; }
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();

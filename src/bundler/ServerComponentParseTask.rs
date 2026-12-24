@@ -46,8 +46,8 @@ pub enum Data<'a> {
 pub struct ReferenceProxy<'a> {
     pub(crate) other_source: Source<'a>,
     pub(crate) named_exports: NamedExports,
-    /// What the client file has. See `AstFlags::PROXY_OF_DYNAMIC_EXPORTS`.
-    pub(crate) exports_kind: bun_ast::ExportsKind,
+    /// See `AstFlags::HAS_UNLISTED_EXPORTS`.
+    pub(crate) has_unlisted_exports: bool,
 }
 
 pub struct ClientEntryWrapper {
@@ -138,8 +138,8 @@ fn task_callback(
     bundled_ast.wrapper_ref = hmr_api_ref;
     if let Data::ClientReferenceProxy(data) = &task.data {
         (bundled_ast.flags).set(
-            crate::bundled_ast::Flags::PROXY_OF_DYNAMIC_EXPORTS,
-            data.exports_kind.is_dynamic(),
+            crate::bundled_ast::Flags::HAS_UNLISTED_EXPORTS,
+            data.has_unlisted_exports,
         );
     }
 

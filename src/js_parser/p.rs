@@ -211,6 +211,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) allow_private_identifiers: bool,
 
     pub(crate) has_top_level_return: bool,
+    /// Also set for the dev server, where the file stays an ES module.
+    pub(crate) has_live_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
@@ -8349,6 +8351,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            has_top_level_return: self.has_live_top_level_return,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8638,6 +8641,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             // ─── all remaining fields default ───
             allow_private_identifiers: false,
             has_top_level_return: false,
+            has_live_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,

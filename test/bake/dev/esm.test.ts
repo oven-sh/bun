@@ -3775,6 +3775,17 @@ const linkCases: Record<
     },
     logs: "undefinedobject",
   },
+  // `bun build` makes a file with a top-level `return` CommonJS. The dev server runs it as an ES module.
+  "top-level-return": {
+    entry: "app.js",
+    files: {
+      "dep.js": `export const d = 1;`,
+      "legacy.js": `if (globalThis.legacy) return; globalThis.legacy = 1;`,
+      "legacy-import.js": `import { d } from "./dep.js"; if (!d) return; globalThis.legacy += d;`,
+      "app.js": `import legacy, { named } from "./legacy.js"; import other from "./legacy-import.js"; console.log(typeof legacy + typeof named + typeof other + globalThis.legacy);`,
+    },
+    logs: "undefinedundefinedundefined2",
+  },
   // The names of a CommonJS module are not known before it runs.
   "commonjs": {
     entry: "app.js",

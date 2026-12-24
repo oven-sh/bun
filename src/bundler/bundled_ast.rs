@@ -136,10 +136,11 @@ bitflags::bitflags! {
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
-        /// Dev server: the reference proxy of a "use client" file whose exports are on `module.exports`.
-        /// `bun build` reads the names of `exports.x = ...` from the statements of the file. The parser of the
-        /// dev server does not, so `named_exports` of the proxy can lack a name that the file has.
-        const PROXY_OF_DYNAMIC_EXPORTS = 1 << 10;
+        /// Dev server: `bun build` gives the file exports that `named_exports` lacks, or reports no missing
+        /// export for it. The file has a top-level `return` (see `Ast::has_top_level_return`), or it is the
+        /// reference proxy of a "use client" file whose exports are on `module.exports`: `bun build` reads
+        /// the names of `exports.x = ...` from the statements, and the parser of the dev server does not.
+        const HAS_UNLISTED_EXPORTS = 1 << 10;
         // _padding: u6 fills the rest
     }
 }
@@ -194,7 +195,7 @@ impl<'arena> BundledAst<'arena> {
             named_exports: &self.named_exports,
             export_star_import_records: &self.export_star_import_records,
             has_unlisted_exports: (self.flags)
-                .intersects(Flags::FORCE_CJS_TO_ESM | Flags::PROXY_OF_DYNAMIC_EXPORTS),
+                .intersects(Flags::FORCE_CJS_TO_ESM | Flags::HAS_UNLISTED_EXPORTS),
         }
     }
 
@@ -206,6 +207,7 @@ impl<'arena> BundledAst<'arena> {
         flags.set(Flags::USES_EXPORT_KEYWORD, ast.export_keyword.len > 0);
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);
         flags.set(Flags::COMMONJS_LIFTED_TO_ESM, ast.commonjs_lifted_to_esm);
+        flags.set(Flags::HAS_UNLISTED_EXPORTS, ast.has_top_level_return);
         flags.set(Flags::HAS_LAZY_EXPORT, ast.has_lazy_export);
         flags.set(
             Flags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED,

@@ -27,6 +27,26 @@ const PEAK = `import { readFileSync } from "node:fs";
 const peak = () => /VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;`;
 
 describe.concurrent.skipIf(!hasTier || isASAN)("peak memory", () => {
+  test.each(["inference", "parts"])(
+    "what a local list has given up is freed, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, size) {
+  const text = "x".repeat(size), jobs = [];
+  for (let n = 0; n < 400; n++) jobs.push(n + text + n);
+  let count = 0;
+  while (jobs.length) count += !(name === "pop" ? jobs.pop() : jobs.shift()).includes("yz");
+  return count;
+}
+console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
+      });
+      await build(cwd, "--without", without);
+      for (const name of ["pop", "shift"]) expect(await run(cwd, "./main", name)).toBe("400 true\n");
+    },
+    300_000,
+  );
+
   test("the copies of a small dictionary share a shape", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}

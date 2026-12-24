@@ -1959,12 +1959,14 @@ export class Emitter {
           if (i.op === "push") return this.#push(array, cls, b);
           if (i.op === "reserve") return this.#reserve(array, cls, this.index(b));
           if (i.op === "truncate") return i.x !== "changes" && [index(), this.#truncate(array, cls)];
-          const p = array.code;
+          const [p, place] = [array.code, this.#element(array, cls, i.op === "shift" ? int(0) : INDEX)];
           return [
             checkBounds(array, int(0)),
             set(INDEX, sub(lengthOf(p), 1)),
             store(LENGTH(p), INDEX),
             this.#unlessHole(this.#loadElement(array, cls, i.op === "shift" ? int(0) : INDEX), absent(), true),
+            // The collector may search all the storage of an array that the stack points to.
+            this.plan.isTraced(cls.elements.type) && /^[RV]$/.test(place.rep) && store(place, zero(place.rep)),
             // One less of capacity, and SHIFTED.
             i.op === "shift" && [
               increase(DATA(p), this.#elementSize(cls)),

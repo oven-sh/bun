@@ -282,10 +282,10 @@ SHORTCUT(array_push) {
 SHORTCUT(array_pop) {
   NEED(is_changeable(self));
   if (!LEN(self)) return 0;
-  u64 n = --LEN(self);
-  V last = element_or_undefined(self, n);
-  // If a word on the stack points at the storage, all of that is searched.
-  return UNTYPED(V, DATA(V_P(self)) + 8 * n) = 0, last;
+  // The collector may search all the storage of an array that the stack points to.
+  P data = DATA(self);
+  V last = std::exchange(UNTYPED(V, data + 8ul * --LEN(self)), 0);
+  return last == HOLE ? 0 : last;
 }
 SHORTCUT(array_shift) {
   NEED(is_changeable(self) && LEN(self) - 1 < 16);

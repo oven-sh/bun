@@ -68,7 +68,7 @@ namespace InLanes {
 WITH_LANES u64 drain_round(Marker&, u32* batch, u64 length);
 WITH_LANES u32 *flush(Marker&, u32* end), *pass_small_objects(Marker&, const u32* at, const u32* end);
 WITH_LANES u32 *find_words(Marker&, u32* out, P at, u64 count, u32 pattern), *find_written_pages(u32* out, u64 from, u64 to, u8 ages);
-WITH_LANES void search_run(u32 bin), scan_pages(Marker&, std::span<u32>), review_survivors(B again), sweep_pages(Marker&, Usage&);
+WITH_LANES void search_run(u32 bin), scan_pages(Marker&, std::span<u32>), review_survivors(B again), sweep_pages(Marker&, Usage&, Usage& of_spans);
 }
 // A lane has no room for an address of the upper heap.
 #define IF_LANES(condition, ...) if (has_lanes && !upper_size && (condition)) __VA_ARGS__
@@ -1504,7 +1504,7 @@ static Usage sweep_pages(Marker& m) {
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
-  IF_LANES(!STRESSING && !uses_spans, InLanes::sweep_pages(m, usage));
+  IF_LANES(!STRESSING, InLanes::sweep_pages(m, usage, of_spans));
   else for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);

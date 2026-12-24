@@ -283,15 +283,17 @@ WITH_LANES u32* find_written_pages(u32* out, u64 from, u64 to, u8 ages) {
   }
   return out;
 }
-struct Pages { Lanes numbers, size, swept, used, head; u32 are_used, have_young; };
+// Those of spans are not among the used ones.
+struct Pages { Lanes numbers, size, swept, used, head; u32 are_used, are_spans, have_young; };
 ON_LANES Pages read_pages(u64 from, u64 to) {
-  static_assert(sizeof(Page) == 16 && offsetof(Page, size) == 2 && offsetof(Page, free) == 4 && offsetof(Page, used) == 6 && offsetof(Page, head) == 8);
+  static_assert(sizeof(Page) == 16 && offsetof(Page, bin) == 0 && offsetof(Page, size) == 2 && offsetof(Page, free) == 4 && offsetof(Page, used) == 6 && offsetof(Page, head) == 8);
   auto [first, wanted] = next_pages(from, to);
   Lanes w[4];
   transpose(w, [pages = state.pages + first](u32 n) { return pages + n; });
   Page young { .has_young = true };
   u32 are_used = lanes_where(read_bytes(page_state + first) == (u32)USED), have_young = lanes_where((w[0] & UNTYPED(u32, &young)) != 0);
-  return { first + LANE_NUMBERS, w[0] >> 16, w[1] & 0xffff, w[1] >> 16, w[2], are_used & wanted, have_young & wanted };
+  u32 are_spans = lanes_where((w[0] & 0xff) == (u32)SPAN_BIN);
+  return { first + LANE_NUMBERS, w[0] >> 16, w[1] & 0xffff, w[1] >> 16, w[2], are_used & wanted & ~are_spans, are_used & wanted & are_spans, have_young & wanted };
 }
 // The marker's stack is empty before and after marking.
 WITH_LANES void review_survivors(B again) {
@@ -308,18 +310,21 @@ ON_LANES Usage age_survivors(u64 n, u32 reason) {
   i64 counts = __builtin_reduce_add(__builtin_elementwise_popcount(live) | __builtin_elementwise_popcount(newcomers) << 16 | __builtin_elementwise_popcount(a ^ b) << 32);
   return state.pages[n].has_young = counts >> 32, Usage { .live = (u16)counts, .newcomers = (u16)(counts >> 16), .young = counts >> 32 };
 }
-WITH_LANES void sweep_pages(Marker& m, Usage& all) {
+WITH_LANES void sweep_pages(Marker& m, Usage& all, Usage& of_spans) {
   Usage usage {};
-  u32 *pages = mark_stack, *others = pages + PAGES_AT_ONCE + LANE_COUNT, reason = m.reason, always = m.is_young() ? 0 : ~0u;
-  for (u64 least = first_own() / PAGE, to = page_top, from; to > least; to = from) {
+  u32 *pages = mark_stack, *others = pages + PAGES_AT_ONCE + LANE_COUNT, *spans = others + PAGES_AT_ONCE + LANE_COUNT, reason = m.reason, always = m.is_young() ? 0 : ~0u;
+  for (u64 least = first_own() / PAGE, to = page_top, last_span = to, from; to > least; to = from) {
     from = std::max(to - PAGES_AT_ONCE, least);
-    u32 *changed = pages, *heads = others;
+    u32 *changed = pages, *heads = others, *in_spans = spans;
     for (u64 n = from; n < to; n += LANE_COUNT) {
       Pages p = read_pages(n, to);
       changed = append_lanes(changed, p.numbers, p.are_used & lanes_where(p.size != 0) & (lanes_where(p.swept != 0) | p.have_young | always));
       heads = append_lanes(heads, p.numbers, p.are_used & lanes_where((p.size == 0) & (p.head == p.numbers)));
       medium_pages += std::popcount(p.are_used & lanes_where((p.size >= (u32)MIN_MEDIUM) & (p.used != 0)));
+      if (UNLIKELY(p.are_spans)) in_spans = append_lanes(in_spans, p.numbers, p.are_spans);
     }
+    // The lowest may begin in front of these pages.
+    while (in_spans-- > spans) if (*in_spans < last_span) last_span = sweep_span(m, *in_spans, of_spans);
     *(Lanes*)changed = Lanes {} + (u32)from;
     for (u32* at = pages; at < changed; at++) {
       for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(&BITS_OF_PAGE(bits, at[LANE_COUNT]));

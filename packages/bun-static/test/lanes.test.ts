@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bunEnv, bunExe, tempDir } from "../../../test/harness";
-import { hasTier } from "./tier";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier, targetsASAN } from "./tier";
 
 const hasLanes = hasTier && /^flags.* avx2 .*bmi2/m.test(readFileSync("/proc/cpuinfo", "utf8"));
 // The best kind of lanes, those for AVX2, and none.
@@ -29,9 +29,10 @@ const PROGRAM = `let seed = process.argv.length, ids = 0;
 const random = limit => ((seed = (Math.imul(seed, 1103515245) + 12345) | 0) >>> 8) % limit;
 const box = () => ({ id: ids++, next: null });
 const text = length => (ids++).toString(36).padEnd(length, "-").toUpperCase();
+const longest = +(process.env.LONGEST ?? 40);
 function leaf() {
   switch (random(12)) {
-    case 0: return text(8 + random(40));
+    case 0: return text(8 + random(longest));
     case 1: return text(300).slice(1, 200);
     case 2: return text(300) + text(280);
     case 3: return random(1e6) / 7;
@@ -72,6 +73,7 @@ const kinds = [${fixedKinds.join("")}
   { most: 30, make(length) { const a = list(length + 40); while (a.length > length) a.shift(); return a; }, ...byIndex },
   { most: 40, make: keyed(Map), ...byKey },
   { most: 4, make: keyed(WeakMap), ...byKey },
+  { most: 6, make: length => Object.fromEntries(Array.from({ length }, () => [Symbol(text(12)), 0])), get: (o, at) => Object.getOwnPropertySymbols(o)[at].description, set() {} },
   { most: 40, make: length => Object.fromEntries(Array.from({ length }, () => ["-" + text(12), 0])), get: (o, at) => Object.keys(o)[at], set() {} },
 ];
 function hold(kind) {
@@ -102,9 +104,15 @@ async function run(cwd: string, cmd: string[], env = {}) {
 const COMPILE = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main"];
 const IN_PARTS = ["--without", "inference"];
 async function compare(cwd: string, size: number, { isOn = true, env = {} } = {}) {
-  const { stdout } = await run(cwd, [bunExe(), "main.mjs", `${size}`]);
+  const { stdout } = await run(cwd, [bunExe(), "main.mjs", `${size}`], env);
   for (const implementation of IMPLEMENTATIONS) {
-    const all = { ...env, BUN_STATIC_STATS: "lanes", SIMDUTF_FORCE_IMPLEMENTATION: implementation };
+    // There would be no lanes in a heap that starts above 4 GB.
+    const all = {
+      ...env,
+      BUN_STATIC_UPPER_SEED: "0",
+      BUN_STATIC_STATS: "lanes",
+      SIMDUTF_FORCE_IMPLEMENTATION: implementation,
+    };
     const usesLanes = isOn && hasLanes && implementation !== "westmere";
     expect(await run(cwd, ["./main", `${size}`], all), implementation ?? "best").toEqual({ stdout, usesLanes });
   }
@@ -139,6 +147,29 @@ describe.concurrent.skipIf(!hasTier)("the collector keeps what all kinds and siz
     await run(cwd, [...COMPILE, ...IN_PARTS], env);
     await compare(cwd, 5, { env });
   }, 600_000);
+
+  test("in spans", async () => {
+    using cwd = directory();
+    await run(cwd, [...COMPILE, ...IN_PARTS]);
+    await compare(cwd, 30, { env: { LONGEST: "40000" } });
+  }, 600_000);
+
+  test("with bytes outside of the heap", async () => {
+    using cwd = directory();
+    await run(cwd, [...COMPILE, ...IN_PARTS], { BUN_STATIC_ACT_LARGE: "1" });
+    await compare(cwd, 30);
+  }, 600_000);
+
+  // AddressSanitizer has its shadow there.
+  test.skipIf(isASAN || targetsASAN)(
+    "while the upper heap starts",
+    async () => {
+      using cwd = directory();
+      await run(cwd, [...COMPILE, ...IN_PARTS], { BUN_STATIC_LOWER_HEAP: "12" });
+      await compare(cwd, 120);
+    },
+    600_000,
+  );
 
   test("with --without lanes", async () => {
     using cwd = directory();

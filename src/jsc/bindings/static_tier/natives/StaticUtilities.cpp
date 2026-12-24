@@ -93,7 +93,8 @@ uint64_t Bun__StaticTier__hash(uint32_t kind, const Units&, uint64_t seed);
 int Bun__StaticTier__semverOrder(const Units&, const Units&);
 bool Bun__StaticTier__semverSatisfies(const Units&, const Units&);
 bool Bun__StaticTier__diff(uint32_t kind, const Units&, const Units&, bool ignoresCase, bool ignoresSpaces, double maxEdits, double context, const Sink&);
-bool Bun__StaticTier__parseData(size_t kind, const Units&, const Sink&);
+void* Bun__StaticTier__parseData(size_t kind, const Units&, Units& reply);
+void Bun__StaticTier__freeReply(void*);
 void Bun__StaticTier__markdownToHTML(const Units&, uint32_t given, uint32_t on, const Sink&);
 bool Bun__StaticTier__isNameInJSON5(const Units&);
 bool Bun__StaticTier__globMatches(const Units& pattern, const Units& path);
@@ -131,20 +132,29 @@ static Value textDiff(uint32_t kind, StringView before, StringView after, bool i
     onThreadStack([&] { isDone = Bun__StaticTier__diff(kind, unitsOf(before), unitsOf(after), ignoresCase, ignoresSpaces, maxEdits, context, { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
+static void runParser(size_t length, auto parse)
+{
+    if (length < 1 << 20 || !Memory::runtime) [[likely]]
+        onThreadStack(parse);
+    else
+        Memory::runtime->runParser(length, [&] { onThreadStack(parse); });
+}
 static Value dataTokens(size_t kind, const Argument& input)
 {
     std::string copy;
     Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = input.utf8());
-    List out;
-    bool isDone;
-    onThreadStack([&] { isDone = text.length <= INT32_MAX && Bun__StaticTier__parseData(kind, text, { &out }); });
-    return isDone ? Value(std::move(out)) : Value();
+    Units reply;
+    void* owner;
+    runParser(text.length, [&] { owner = text.length <= INT32_MAX ? Bun__StaticTier__parseData(kind, text, reply) : nullptr; });
+    if (!owner)
+        return {};
+    return Block { { static_cast<uint8_t*>(const_cast<void*>(reply.data)), [owner](uint8_t*) { Bun__StaticTier__freeReply(owner); } }, reply.length };
 }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }
 static List markdownToHTML(std::string text, uint32_t given, uint32_t on)
 {
     List out;
-    onThreadStack([&] { Bun__StaticTier__markdownToHTML(unitsOf(text), given, on, { &out }); });
+    runParser(text.size(), [&] { Bun__StaticTier__markdownToHTML(unitsOf(text), given, on, { &out }); });
     return out;
 }
 static bool json5IsName(StringView text) { return Bun__StaticTier__isNameInJSON5(unitsOf(text)); }

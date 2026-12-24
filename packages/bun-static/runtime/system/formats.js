@@ -2,7 +2,8 @@
 
 /** As in static_tier_formats.rs. */
 const KINDS = ["YAML", "TOML", "JSON5", "JSONC", "XML"];
-const [ERROR, AS_JSON, CONSTANT, SCALAR, ALIAS, SEQUENCE] = [0, 1, 2, 3, 4, 5];
+const [ERROR, AS_JSON] = [0, 1];
+const [CONSTANT, ALIAS, SEQUENCE] = [0, 1, 2];
 
 const define = (o, key, value) =>
   Object.defineProperty(o, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
@@ -10,8 +11,10 @@ function fromTokens(tokens) {
   const [made, pending] = [[], []];
   let at = 0;
   function next() {
-    const [token, operand] = [tokens[at++], tokens[at++]];
-    if (token <= ALIAS) return token === SCALAR ? operand : (token === CONSTANT ? [false, true, null] : made)[operand];
+    const scalar = tokens[at++];
+    if (scalar !== null) return scalar;
+    const [token, operand] = [tokens[at] & 3, tokens[at++] >>> 2];
+    if (token <= ALIAS) return token === CONSTANT ? (operand ? NaN : null) : made[operand];
     const o = made[made.push(token === SEQUENCE ? [] : {}) - 1];
     // A key that is a collection may not be complete yet.
     for (let n = 0, waits; n < operand; n++) {
@@ -29,10 +32,16 @@ function fromTokens(tokens) {
 function parse(name, input) {
   const source = typeof input === "string" ? input : name === "JSONC" ? undefined : $typedArrayOf(input);
   if (source === undefined) return;
-  const isEmpty = name === "JSONC" && !source.length;
-  const tokens = isEmpty ? [ERROR, "Unexpected end of input"] : $sys.dataTokens(KINDS.indexOf(name), source);
-  if (tokens?.[0] === ERROR) throw new SyntaxError(`${name} Parse error: ${tokens[1]}`);
-  return tokens && (tokens[0] === AS_JSON ? $prelude.parseJSON(tokens[1]) : fromTokens(tokens));
+  if (name === "JSONC" && !source.length) throw new SyntaxError("JSONC Parse error: Unexpected end of input");
+  const reply = $sys.dataTokens(KINDS.indexOf(name), source);
+  if (!reply) return;
+  const kind = reply[0];
+  let value = kind === ERROR ? undefined : $prelude.parseBytes(reply, 1, reply.length);
+  const text = value === undefined && reply.toString("utf8", 1);
+  $sys.freeBytes(reply);
+  if (kind === ERROR) throw new SyntaxError(`${name} Parse error: ${text}`);
+  if (text) value = $prelude.parseJSON(text);
+  return kind === AS_JSON ? value : fromTokens(value);
 }
 
 // The writers cannot share Bun's code, which works on the engine's values. They read the same properties in the same order.

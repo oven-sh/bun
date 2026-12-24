@@ -236,6 +236,7 @@ inline const struct Runtime {
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
     void (*checkAndCollect)();
+    void (*runParser)(size_t length, const std::function<void()>&);
 }* runtime;
 }
 namespace Loop {

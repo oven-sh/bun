@@ -1443,6 +1443,38 @@ pub mod formatter {
         }
     }
 
+    pub enum DateStyle {
+        Console,
+        TestRunner,
+    }
+
+    /// What a Date prints as, given its JSON.
+    pub struct DateText<'a> {
+        pub json: &'a [u8],
+        pub style: DateStyle,
+        pub max_object_len: Option<usize>,
+    }
+
+    impl core::fmt::Display for DateText<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match (self.json, self.max_object_len) {
+                ([b'"', text @ .., b'"'], _) if !text.is_empty() => {
+                    write!(f, "{}", bstr::BStr::new(text))
+                }
+                (b"null", _) => f.write_str(match self.style {
+                    DateStyle::Console => "Invalid Date",
+                    // As stored snapshots have it.
+                    DateStyle::TestRunner => "ul",
+                }),
+                (json, Some(max)) if json.len() > max => {
+                    let start = strings::truncate_to_char_boundary(json, max);
+                    write!(f, "Date({}...)", bstr::BStr::new(start))
+                }
+                (json, _) => write!(f, "Date({})", bstr::BStr::new(json)),
+            }
+        }
+    }
+
     pub struct Formatter<'a> {
         pub global_this: &'a JSGlobalObject,
 
@@ -4019,33 +4051,24 @@ pub mod formatter {
                 failed: false,
                 estimated_line_length: &mut self.estimated_line_length,
             };
-            let str = value.json_stringify(self.global_this, self.indent)?;
+            let is_date = js_type == jsc::JSType::JSDate;
+            let indent = if is_date { 0 } else { self.indent };
+            let str = value.json_stringify(self.global_this, indent)?;
             writer.add_for_new_line(str.length());
-            if js_type == jsc::JSType::JSDate {
-                // in the code for printing dates, it never exceeds this amount
-                let mut iso_string_buf = [0u8; 36];
-                let mut out_buf: &[u8] = {
-                    use std::io::Write as _;
-                    let mut cursor = &mut iso_string_buf[..];
-                    let start_len = cursor.len();
-                    let _ = write!(cursor, "{str}");
-                    let written = start_len - cursor.len();
-                    &iso_string_buf[..written]
-                };
-
-                if out_buf == b"null" {
-                    out_buf = b"Invalid Date";
-                } else if let [_, inner @ .., _] = out_buf
-                    && !inner.is_empty()
-                {
-                    // trim the quotes
-                    out_buf = inner;
+            if is_date {
+                let json = str.to_utf8();
+                if !matches!(json.slice(), [b'"', _, .., b'"'] | b"null") {
+                    writer.add_for_new_line("Date()".len());
                 }
-
                 writer.print(format_args!(
                     "{}{}{}",
                     pfmt!("<r><magenta>", C),
-                    bstr::BStr::new(out_buf),
+                    DateText {
+                        json: json.slice(),
+                        style: DateStyle::Console,
+                        // It is text by now, so the limits of depth and items don't reach it.
+                        max_object_len: Some(256),
+                    },
                     pfmt!("<r>", C)
                 ));
                 if writer.failed {

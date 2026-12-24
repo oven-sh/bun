@@ -158,6 +158,8 @@ export class State {
   ends: RegInstr[] = [];
   /** How many elements of virtual arrays have been read. */
   picked = 0;
+  /** Whether each way here has stored to a virtual array or spread an object, since it has left the outer function. */
+  hasFilled = false;
 
   constructor(
     public frames: Frame[],

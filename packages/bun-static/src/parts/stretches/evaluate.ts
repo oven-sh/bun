@@ -343,6 +343,7 @@ export class Evaluator {
     return elements[index.x] ?? (this.#needUndisturbed(), UNDEFINED);
   }
   #setElement(list: Virtual, index: Term, v: Term) {
+    this.state.hasFilled = true;
     must(index instanceof Constant && typeof index.x === "number");
     if (list.fields.has(index.x)) return void list.fields.set(index.x, v);
     must(index.x === list.fields.size);
@@ -448,7 +449,7 @@ export class Evaluator {
     o.fields.set(key, v);
   }
   #spread(to: Virtual, from: Term) {
-    to.isCopy = true;
+    to.isCopy = this.state.hasFilled = true;
     if (within(from.type, OTHER)) return to;
     must(hasKeys(from));
     for (const [key, v] of from.fields as Map<string, Term>) if (!key.startsWith(PRIVATE)) this.#set(to, key, v, true);
@@ -534,8 +535,10 @@ export class Evaluator {
     // A receiver is hardly ever a primitive, unless the profile says so.
     if (linkIn(f) === "psloppyThis" && args[0] instanceof Computed)
       throw this.advisor.isRare(this.origin.flow, this.origin.block) === false ? IS_BEYOND : FAILS;
-    if (isArray(self) && linkIn(f) === "pArray.prototype.push")
+    if (isArray(self) && linkIn(f) === "pArray.prototype.push") {
+      this.state.hasFilled = true;
       return (this.#needUndisturbed(), this.#push(self, args), new Constant(self.fields.size));
+    }
     if (isArray(self) && linkIn(f) === "pArray.prototype.slice") {
       const range = args.map(v => (must(v instanceof Constant && typeof v.x === "number"), (v as Constant).x));
       this.#needUndisturbed();

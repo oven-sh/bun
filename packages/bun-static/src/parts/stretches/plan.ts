@@ -36,9 +36,6 @@ const STEPS_PER_OBJECT = 48;
 const [STEPS_PER_OPERATOR, MAX_DISCOUNT] = [2, 6];
 /** How many rounds a loop is taken to have. */
 const USUAL_ROUNDS = 4;
-/** A way that does this is as likely as any, as where a function fills either a new object or the one that it is given. */
-const builds = ({ op, x }: RegInstr) =>
-  op === "set" || op === "new" || (op === "runtime" && (x === "spread" || x === "clone"));
 
 export interface Stretch {
   /** Each comes behind those that it takes values from. */
@@ -89,7 +86,10 @@ class Attempt {
   #waiting: State[] = [];
   #followed = 0;
   #hasMade = false;
-  /** Without a profile, the ways that a stretch cannot go are taken for rare ones, if their call has others. */
+  /**
+   * Without a profile, the ways that a stretch cannot go are taken for rare ones, if their call has others.
+   * One that fills a new object does not count: the function is as likely to be given an old one.
+   */
   #stuck: State[] = [];
   #returned = new Set<RegInstr>();
   /** By the key of each round that is repeated, whether it gains by the stretch. */
@@ -175,6 +175,7 @@ class Attempt {
     state.rounds = state.rounds.filter(round => states.every(({ rounds }) => rounds.includes(round)));
     state.made = Math.max(...states.map(({ made }) => made));
     state.picked = Math.max(...states.map(({ picked }) => picked));
+    state.hasFilled = states.every(({ hasFilled }) => hasFilled);
     state.saved = Math.max(...states.map(({ saved }) => saved));
     state.ends = [...new Set(states.flatMap(({ ends }) => ends))];
     if (!isHead) return state;
@@ -278,6 +279,7 @@ class Attempt {
       if (isOuter && !state.loop) this.instrs.add(i);
       if (i.fact?.isReached === false || i.guards?.isUnreached) return;
       evaluator.origin = { flow, block, i };
+      if (isOuter) state.hasFilled = false;
       if (i.op === "jmp") return this.#goTo(state, evaluator, block.succs[0]);
       try {
         if (i.op === "br") return this.#branch(state, evaluator);
@@ -287,9 +289,9 @@ class Attempt {
         const isRare = this.#isRare(state);
         if (reason === FAILS || isRare.includes(true)) return;
         const mayBeRare = !isOuter && !isRare.includes(false) && !state.frames.slice(1).some(isInLoop);
-        return void (mayBeRare && !builds(i) ? this.#stuck.push(state) : this.#retreat(state));
+        return void (mayBeRare ? this.#stuck.push(state) : this.#retreat(state));
       }
-      if (i.op === "ret" && state.frames.length === 1) this.#returned.add(evaluator.origin.i);
+      if (i.op === "ret" && state.frames.length === 1 && !state.hasFilled) this.#returned.add(evaluator.origin.i);
       if (i.op === "ret") return void this.#waiting.push(state);
     }
   }

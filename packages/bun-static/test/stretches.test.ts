@@ -71,6 +71,10 @@ const SHORT_LIVED = {
     function f(n) { const o = new Heir(n); return o.x * o.unit; }`,
   "copies": `const moved = (p, by) => ({ ...p, x: p.x + by }), completed = p => ({ y: 1, z: 2, ...p });
     function f(n) { const p = completed(moved({ x: n, y: 3 }, 4)); return p.x + p.y * p.z; }`,
+  "the objects around a lazy initialization": `${VECTOR}
+    const cache = { unit: null };
+    function scaled(v) { if (cache.unit === null) cache.unit = 3; return v.times(cache.unit).x; }
+    const f = n => scaled(new Vector(n, 1).times(2));`,
   "rest parameters": `function total(...all) { let sum = 0; for (const { value } of all) sum += value; return sum; }
     const forward = (...all) => total({ value: 1 }, ...all);
     const f = n => forward({ value: n }, { value: 2 });`,
@@ -81,8 +85,11 @@ const SHORT_LIVED = {
 const ENDINGS = {
   "an array that a callee is given, and would otherwise make": `const scratch = [0];
     function fill(x, out) { out = out || []; out[0] = x; return out; }
-    const last = x => fill(x, scratch)[0];`,
-  "the conversion of a string": `const options = JSON.parse('{ "unit": "2" }'), last = x => x * Number(options.unit);`,
+    const last = v => fill(v.x, scratch)[0] + v.y;`,
+  "such a list, which is pushed to": `const scratch = { length: 0, push(x) { this.length = x; } };
+    function fill(x, out) { out = out || []; out.push(x); return out.length; }
+    const last = v => fill(v.x, scratch) + v.y;`,
+  "the conversion of a string": `const options = JSON.parse('{ "unit": "2" }'), last = v => Number(options.unit) * v.x;`,
 };
 const looping = (source: string) => `${source}
 function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += f(n); return sum; }
@@ -137,9 +144,11 @@ describe.concurrent.skipIf(!hasTier).each([
   });
   test.each(Object.entries(ENDINGS))("a stretch ends in front of %s", async (_, ending) => {
     const source = `${VECTOR} ${ending}
-    function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += last(new Vector(n, 1).times(3).x); return sum; }
+    function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += last(new Vector(n, 1).times(2).times(3).times(4).times(5)); return sum; }
     console.log(loop(process.argv[2] ? 1e4 : 3e6), loop(1));`;
-    expect(await collectionsOf(source, isProfiled, flags, "inference,ownership")).toBeLessThan(5);
+    const without = (more: string) => collectionsOf(source, isProfiled, flags, "inference,ownership" + more);
+    // Only the last of the five vectors is made.
+    expect(await without("")).toBeLessThan((await without(",stretches")) / 2);
   });
   test.each(Object.entries({ ...CHANGES, ...(!isProfiled && OF_BUILT_INS) }))(
     "the usual code takes over if %s",

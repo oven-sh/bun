@@ -331,6 +331,8 @@ public:
   // Without success, the program goes on below 4 GB, which patched sites are right for too.
   [[gnu::cold, gnu::noinline]] B run(u64 behind_symbols) {
     static std::optional<B> outcome;
+    // This reads all of the generated code, and much of the runtime's.
+    end_sparing(true);
     if (outcome || !find_sites()) return outcome == true;
     if (sites.isEmpty()) return true;
     if (!plan(behind_symbols)) return *(outcome = false);

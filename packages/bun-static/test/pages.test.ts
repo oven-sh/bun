@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { BUILT, groupsOf, Sets, UNUSED } from "../src/parts/groups";
+import { targetsASAN } from "./tier";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -44,6 +45,8 @@ function canWatchWrites() {
 }
 /** These decide how any disk is treated. */
 const [QUICK_DISK, SLOW_DISK] = [1e9, 0].map(time => `BUN_STATIC_MAX_READ_TIME=${time}`);
+/** For when the tests are run with BUN_STATIC_UPPER_HEAP. The upper heap takes back the advice that they look for. */
+const STAYS_LOW = "BUN_STATIC_UPPER_SEED=0";
 /** Drops a file from the page cache, and returns whether its file system has done so. */
 function evict(path: string) {
   const { posix_fadvise, mincore, mmap, munmap } = dlopen("libc.so.6", {
@@ -267,7 +270,7 @@ if (process.argv[2]) {
       const { IMAGE, CODE } = (await import("../src/runtime")).RUNTIME;
       async function adviceOf(disk: string, ...args: string[]) {
         const expected = await run(cwd, bunExe(), "main.mjs", ...args);
-        expect(await run(cwd, "env", disk, "./main", ...args)).toEqual({ ...expected, exitCode: 0 });
+        expect(await run(cwd, "env", STAYS_LOW, disk, "./main", ...args)).toEqual({ ...expected, exitCode: 0 });
         return adviceIn("smaps");
       }
       function adviceIn(file: string) {
@@ -311,7 +314,37 @@ console.log(hasAdvice());`,
     evict(join(cwd, "main"));
     expect(await run(cwd, "env", SLOW_DISK, "./main")).toEqual({ stdout: "false\nfalse\n", stderr: "", exitCode: 0 });
     const stdout = `${evict(join(cwd, "main"))}\nfalse\n`;
-    expect(await run(cwd, "env", QUICK_DISK, "./main")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    expect(await run(cwd, "env", STAYS_LOW, QUICK_DISK, "./main")).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN || targetsASAN)("are read as usual once the upper heap needs a copy of all code", async () => {
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+function report() {
+  const smaps = readFileSync("/proc/self/smaps", "latin1");
+  const hasAdvice = smaps.matchAll(/\\/main$[^]*?^VmFlags:(.*)/gm).some(([, flags]) => / rr| dd/.test(flags));
+  const hasUpperHeap = /^\\w+-1(?!0000)\\w{8} rw/m.test(smaps);
+  console.log(hasAdvice, hasUpperHeap);
+}
+const faults = () => +readFileSync("/proc/self/stat", "latin1").split(" ")[11];
+report();
+const before = faults();
+const rows = Array.from({ length: 2e5 * process.argv.length }, (_, n) => ({ name: "row " + n }));
+console.error(String(faults() - before));
+report();
+console.log(rows.every(({ name }, n) => name === "row " + n));`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without=inference"];
+    expect(await run(cwd, "env", "BUN_STATIC_LOWER_HEAP=8", ...command)).toMatchObject({ exitCode: 0 });
+    evict(join(cwd, "main"));
+    expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+    async function faultsWith(disk: string) {
+      const isSparing = evict(join(cwd, "main")) && disk === QUICK_DISK;
+      const { stderr, ...rest } = await run(cwd, "env", disk, "./main");
+      expect(rest).toEqual({ stdout: `${isSparing} false\nfalse true\ntrue\n`, exitCode: 0 });
+      return +stderr;
+    }
+    expect(await faultsWith(QUICK_DISK)).toBeLessThan(1.5 * (await faultsWith(SLOW_DISK)) + 32);
   });
 
   test("are not read one by one in a long constant that the profile lacks", async () => {

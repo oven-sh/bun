@@ -575,14 +575,6 @@ impl ArrayIterator {
 // raw-ptr returns). Those drafts were dropped; only the methods without a live
 // counterpart remain.
 impl Expr {
-    #[inline]
-    pub fn as_string_literal<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
-        let Data::EString(s) = &self.data else {
-            return None;
-        };
-        Some(s.string(bump))
-    }
-
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
     /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.

@@ -238,6 +238,46 @@ test("object destructuring of a macro result keeps every bound property regardle
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([
+  ["bun run", null],
+  ["bun build", []],
+  ["bun build --minify", ["--minify"]],
+])("destructuring of a macro result keeps what each pattern reads: %s", async (_, flags) => {
+  using dir = tempDir("macro-destructure-reads", {
+    "m.ts": `
+      const o = { p: 1, q: 2 }, a = [1, 2, 3];
+      export const twice = () => ({ o, o2: o, a, a2: a });
+      export const pair = () => [o, o];
+      export const keys = () => ({ a: 1, ab: 2, 0: 3 });
+    `,
+    "index.ts": `
+      import { twice, pair, keys } from "./m.ts" with { type: "macro" };
+      const { o: { p }, o2: { q }, a: [first], a2: [, , last] } = twice();
+      const { o: { p: p2 }, o2: whole } = twice();
+      const { o: { p: p3 }, o: { q: q3 } } = twice();
+      const [{ p: p4 }, { q: q4 }] = pair();
+      const { a, [String("ab")]: computed } = keys();
+      const { ["a" + "b"]: folded } = keys();
+      const { 0: numeric } = keys();
+      console.log(JSON.stringify([p, q, first, last, p2, whole, p3, q3, p4, q4, a, computed, folded, numeric]));
+    `,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // Debug builds print "[macro] call <name>" to stdout first.
+    return { lastLine: stdout.trim().split("\n").pop(), stderr, exitCode };
+  };
+  if (flags) {
+    expect(await run("build", "index.ts", "--outfile=out.js", ...flags)).toMatchObject({ stderr: "", exitCode: 0 });
+  }
+  expect(await run(flags ? "out.js" : "index.ts")).toEqual({
+    lastLine: `[1,2,1,3,1,{"p":1,"q":2},1,2,1,2,1,2,2,3]`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // A `const` initialized with a macro result is inlined at each use, so every use shares one AST object.
 test("spreading a macro result into JSX doesn't change the other uses of its const", async () => {
   using dir = tempDir("macro-jsx-spread-run", {

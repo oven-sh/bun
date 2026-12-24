@@ -723,82 +723,80 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
-        match binding.data {
-            BData::BObject(bound_object) => {
-                let bound_object = bound_object.get();
-                if let ExprData::EObject(mut object) = expr.data {
-                    if object.was_originally_macro {
-                        for property in bound_object.properties() {
-                            if property.flags.contains(flags::Property::IsSpread) {
-                                return;
-                            }
-                        }
-                        let mut end: u32 = 0;
-                        for property in bound_object.properties() {
-                            if let Some(name) = property.key.as_string_literal(self.arena) {
-                                if let Some(query) = object.as_property(name) {
-                                    match query.expr.data {
-                                        ExprData::EObject(_) | ExprData::EArray(_) => {
-                                            self.visit_binding_and_expr_for_macro(
-                                                property.value,
-                                                query.expr,
-                                            );
-                                        }
-                                        _ => {
-                                            if self.options.features.inlining {
-                                                if let BData::BIdentifier(id) = property.value.data
-                                                {
-                                                    let value = Self::value_or_default(
-                                                        query.expr,
-                                                        property.default_value,
-                                                    );
-                                                    self.put_const_value(id.r#ref, value);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let i = query.i as usize;
-                                    if i >= end as usize {
-                                        object.properties.slice_mut().swap(i, end as usize);
-                                        end += 1;
-                                    }
-                                }
-                            }
-                        }
-                        object.properties.truncate(end as usize);
+    /// Returns what `binding` reads of `expr`, in new nodes: a node can be in several places of the result.
+    fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) -> Expr {
+        match (binding.data, expr.data) {
+            (BData::BObject(bound_object), ExprData::EObject(object))
+                if object.was_originally_macro =>
+            {
+                let bound_properties = bound_object.get().properties();
+                if (bound_properties.iter())
+                    .any(|property| property.flags.contains(flags::Property::IsSpread))
+                {
+                    return expr;
+                }
+                let mut read = E::Object {
+                    properties: G::PropertyList::init_capacity(bound_properties.len()),
+                    ..*object
+                };
+                let mut can_read_any_property = false;
+                for property in bound_properties {
+                    let Some(mut key) = property.key.unwrap_inlined().data.e_string() else {
+                        can_read_any_property = true;
+                        continue;
+                    };
+                    let name = key.slice(self.arena);
+                    let Some(query) = object.as_property(name) else {
+                        continue;
+                    };
+                    let value = self.visit_value_for_macro(
+                        property.value,
+                        query.expr,
+                        property.default_value,
+                    );
+                    match read.as_property(name) {
+                        Some(first) => read.properties[first.i as usize].value = Some(query.expr),
+                        None => read.properties.push(G::Property {
+                            value: Some(value),
+                            ..object.properties[query.i as usize]
+                        }),
                     }
                 }
-            }
-            BData::BArray(bound_array) => {
-                let bound_array = bound_array.get();
-                if let ExprData::EArray(mut array) = expr.data {
-                    if array.was_originally_macro && !bound_array.has_spread {
-                        let bound_items = bound_array.items();
-                        let trunc_n = array.items.len().min(bound_items.len());
-                        array.items.truncate(trunc_n);
-                        let n = array.items.len_u32() as usize;
-                        for (item, child_expr) in bound_items[..n]
-                            .iter()
-                            .zip(array.items.slice_mut().iter_mut())
-                        {
-                            if matches!(item.binding.data, BData::BMissing(_)) {
-                                *child_expr = self.new_expr(E::Missing {}, expr.loc);
-                                continue;
-                            }
-                            let value = Self::value_or_default(*child_expr, item.default_value);
-                            self.visit_binding_and_expr_for_macro(item.binding, value);
-                        }
-                    }
+                if can_read_any_property {
+                    return expr;
                 }
+                self.new_expr(read, expr.loc)
             }
-            BData::BIdentifier(id) => {
-                if self.options.features.inlining {
-                    self.put_const_value(id.r#ref, expr);
+            (BData::BArray(bound_array), ExprData::EArray(array))
+                if array.was_originally_macro && !bound_array.get().has_spread =>
+            {
+                let bound_items = bound_array.get().items();
+                let mut items = js_ast::ExprNodeList::init_capacity(bound_items.len());
+                for (item, &value) in bound_items.iter().zip(array.items.iter()) {
+                    items.push(match item.binding.data {
+                        BData::BMissing(_) => self.new_expr(E::Missing {}, expr.loc),
+                        _ => self.visit_value_for_macro(item.binding, value, item.default_value),
+                    });
                 }
+                self.new_expr(E::Array { items, ..*array }, expr.loc)
             }
-            BData::BMissing(_) => {}
+            _ => expr,
         }
+    }
+
+    fn visit_value_for_macro(
+        &mut self,
+        binding: Binding,
+        value: Expr,
+        default: Option<Expr>,
+    ) -> Expr {
+        let BData::BIdentifier(id) = binding.data else {
+            return self.visit_binding_and_expr_for_macro(binding, value);
+        };
+        if self.options.features.inlining {
+            self.put_const_value(id.r#ref, Self::value_or_default(value, default));
+        }
+        value
     }
 
     pub(crate) fn visit_decl(&mut self, decl: &mut G::Decl, opts: VisitDeclOpts) {
@@ -822,7 +820,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             BData::BObject(_) | BData::BArray(_) => {
                 if Self::ALLOW_MACROS {
                     if could_be_macro && let Some(value) = decl.value {
-                        self.visit_binding_and_expr_for_macro(decl.binding, value);
+                        decl.value =
+                            Some(self.visit_binding_and_expr_for_macro(decl.binding, value));
                     }
                 }
             }

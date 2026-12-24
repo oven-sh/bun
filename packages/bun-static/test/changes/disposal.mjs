@@ -134,8 +134,13 @@ const OPENERS = {
     Bun.file(directory + "/sink")
       .writer()
       .write("a");
-    const isSink = fd =>
-      fs.existsSync("/proc/self/fd/" + fd) && fs.readlinkSync("/proc/self/fd/" + fd).endsWith("/sink");
+    const isSink = fd => {
+      try {
+        return fs.readlinkSync("/proc/self/fd/" + fd).endsWith("/sink");
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    };
     return () => fs.readdirSync("/proc/self/fd").some(isSink);
   },
   "WebAssembly": hear => void WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(hear),

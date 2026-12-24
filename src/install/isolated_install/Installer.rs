@@ -2994,7 +2994,11 @@ fn needs_copy(hardlink_err: &sys::Error) -> bool {
     hardlink_err.syscall == sys::Tag::link
         && matches!(
             hardlink_err.get_errno(),
-            sys::Errno::EXDEV | sys::Errno::EACCES | sys::Errno::EPERM | sys::Errno::ENOTSUP
+            sys::Errno::EXDEV
+                | sys::Errno::EACCES
+                | sys::Errno::EPERM
+                | sys::Errno::EMLINK
+                | sys::Errno::ENOTSUP
         )
 }
 

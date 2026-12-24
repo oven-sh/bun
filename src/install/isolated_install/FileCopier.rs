@@ -80,11 +80,14 @@ impl FileCopier {
                         bun_sys::make_path::make_path(&dest_dir, entry.path)?;
                     }
                 } else if let Err(first_err) = bun_sys::copy_file::copy_file(&src, &dest) {
-                    // No parent to create, so this is the real error. Skipping it would publish an incomplete entry.
-                    let Some(entry_dirname) = bun_paths::dirname(entry.path) else {
-                        return Err(first_err);
-                    };
-                    let _ = bun_sys::make_path::make_path(&dest_dir, entry_dirname);
+                    // `dest` can be a hard link of `src`, which CopyFileW cannot overwrite.
+                    if bun_sys::unlink_w(&dest).is_err() {
+                        // No parent to create, so this is the real error. Skipping it would publish an incomplete entry.
+                        let Some(entry_dirname) = bun_paths::dirname(entry.path) else {
+                            return Err(first_err);
+                        };
+                        let _ = bun_sys::make_path::make_path(&dest_dir, entry_dirname);
+                    }
                     bun_sys::copy_file::copy_file(&src, &dest)?;
                 }
             }

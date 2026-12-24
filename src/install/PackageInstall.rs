@@ -1565,6 +1565,7 @@ impl PackageFiles<'_> {
                                     sys::E::EXDEV
                                     | sys::E::EACCES
                                     | sys::E::EPERM
+                                    | sys::E::EMLINK
                                     | sys::E::ENOTSUP => crate::Error::NotSameFileSystem,
                                     _ => err.into(),
                                 }

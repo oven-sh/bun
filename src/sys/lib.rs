@@ -7863,7 +7863,10 @@ pub use win_symlink_impl::{mkdir_w, symlink_or_junction, symlink_w, unlink_w};
 /// `link(u16, ...)` Windows arm — `CreateHardLinkW` with errno mapping.
 #[cfg(windows)]
 pub fn link_w(src: &bun_core::WStr, dest: &bun_core::WStr) -> Maybe<()> {
-    windows::CreateHardLinkW(dest, src).map_err(|err| Error::from_win32(err, Tag::link))
+    windows::CreateHardLinkW(dest, src).map_err(|err| match err {
+        windows::Win32Error::TOO_MANY_LINKS => Error::from_code(E::EMLINK, Tag::link),
+        err => Error::from_win32(err, Tag::link),
+    })
 }
 
 /// `rmdir` — `rmdirat(FD.cwd(), to)`. Exposed on all

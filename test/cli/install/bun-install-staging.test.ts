@@ -160,7 +160,7 @@ static int interrupted(const char *name) {
   if (!syscall_name || strcmp(syscall_name, name) != 0) return 0;
   if (__sync_add_and_fetch(&calls, 1) <= atoi(getenv("STAGING_TEST_AFTER"))) return 0;
   if (getenv("STAGING_TEST_KILL")) kill(getpid(), SIGKILL);
-  errno = ENOSPC;
+  errno = getenv("STAGING_TEST_EMLINK") ? EMLINK : ENOSPC;
   return 1;
 }
 
@@ -860,6 +860,26 @@ describe.skipIf(!shimDir)("a link that runs out of space midway", () => {
     );
   }
 });
+
+test.concurrent.skipIf(!shimDir).each(Object.entries(packageDirs))(
+  "%s linker: copies once a cached file has as many links as the file system takes",
+  async (linker, packageDir) => {
+    const tgz = await new Bun.Archive(archiveEntries, { compress: "gzip" }).bytes();
+    using registry = serveRegistry({ "many-files": { tgz } });
+    using dir = tempDir(`staging-emlink-${linker}`, {
+      "package.json": JSON.stringify({ name: "app", dependencies: { "many-files": "1.0.0" } }),
+      "bunfig.toml": ({ root }) =>
+        Bun.TOML.stringify({ install: { registry: registry.url.href, cache: join(root, ".bun-cache"), linker } }),
+    });
+    const root = String(dir);
+
+    const env = { ...shimEnv({ syscall: "linkat", after: 300 }, false), STAGING_TEST_EMLINK: "1" };
+    const { stderr, exitCode } = await install(root, [], env);
+    expect(stderr).not.toContain("EMLINK");
+    expect(compareWithExpectedTree(packageDir(root))).toEqual(completeTree);
+    expect(exitCode).toBe(0);
+  },
+);
 
 // Nests directories inside `parent`, with a file in the deepest one, until their
 // joined path is longer than any path the filesystem takes. Short chains are made

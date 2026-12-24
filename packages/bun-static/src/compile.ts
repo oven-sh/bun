@@ -19,7 +19,7 @@ import {
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, syncsExports, withNamespaces, workerName, type Bundle } from "./bundle";
-import { GIVEN_FLAGS } from "./bunfig";
+import { GIVEN_FLAGS, PAGE_DEFINES } from "./bunfig";
 import { asksForThread, caveatsOfListings } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { product } from "./dist";
@@ -617,6 +617,8 @@ export function compileWithRuntime(args: string[], cwd?: string, isChecked = fal
   const kept = {
     BUN_STATIC_KEEPS_RUNTIME: "1",
     BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
+    // See page_bundles.rs.
+    BUN_STATIC_PAGE_DEFINES: Object.entries(PAGE_DEFINES).flat().join("\x1f"),
   };
   return runBun(["compile", ...flags, ...args], undefined, cwd, TARGET, kept);
 }

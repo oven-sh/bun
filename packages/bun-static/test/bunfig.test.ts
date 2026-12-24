@@ -71,19 +71,41 @@ describe.concurrent.skipIf(!hasTier)("bunfig.toml", () => {
     expect(await run("/", `${cwd}/program`)).toEqual(expected);
   });
 
-  test("defines hold for a page, as in AOT", async () => {
+  const PRINT_ALERT = `
+    import page from "./index.html";
+    console.log(/alert.*/.exec(await Bun.file(page.files[0].path).text())[0]);`;
+
+  test("a page only gets the defines of [serve.static]", async () => {
     using directory = tempDir("bun-static-bunfig", {
       ...FILES,
-      "index.html": `<script src="./client.js"></script>`,
-      "client.js": `alert(VERSION, process.env.NODE_ENV);`,
-      "worker.js": `
-        import page from "./index.html";
-        console.log(/alert.*/.exec(await Bun.file(page.files[0].path).text())[0]);`,
+      "bunfig.toml": `${FILES["bunfig.toml"]}\n[serve.static.define]\nPUBLIC = '"3=4"'`,
+      "index.html": `<script type="module" src="./client.js"></script>`,
+      "client.js": `alert(VERSION, process.env.API, typeof import.meta.env.X, PUBLIC, process.env.NODE_ENV, import.meta.env.MODE);`,
+      "worker.js": PRINT_ALERT,
     });
     for (const entry of ["worker.js", "threaded.js"]) {
       expect(await build(`${directory}`, entry, "--without=inference")).toMatchObject({ stderr: "", exitCode: 0 });
       expect(await run("/", `${directory}/program`)).toEqual({
-        stdout: `alert("1=2", "staging");\n`,
+        stdout: `alert(VERSION, process.env.API, "undefined", "3=4", "production", "production");\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    }
+  });
+
+  test("a page is for production, whatever the program is for", async () => {
+    using directory = tempDir("bun-static-bunfig", {
+      ...FILES,
+      "bunfig.toml": `[define]\n"process.env.NODE_ENV" = '"development"'`,
+      "node_modules/react/jsx-runtime.js": "export function jsx() {}",
+      "index.html": `<script type="module" src="./client.jsx"></script>`,
+      "client.jsx": "alert(process.env.NODE_ENV, <a />);",
+      "worker.js": PRINT_ALERT,
+    });
+    for (const entry of ["worker.js", "threaded.js"]) {
+      expect(await build(`${directory}`, entry, "--without=inference")).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await run("/", `${directory}/program`)).toEqual({
+        stdout: `alert("production", /* @__PURE__ */ jsx("a", {}));\n`,
         stderr: "",
         exitCode: 0,
       });
@@ -94,7 +116,7 @@ describe.concurrent.skipIf(!hasTier)("bunfig.toml", () => {
     const settings = `jsxImportSource = "preact"\n[serve.static]\nplugins = ["a"]`;
     using directory = tempDir("bun-static-bunfig", { "bunfig.toml": settings, "main.js": "" });
     expect(await build(`${directory}`, "main.js")).toMatchObject({
-      stderr: ["jsxImportSource", "serve.static"]
+      stderr: ["jsxImportSource", "serve.static.plugins"]
         .map(name => `warning: the build ignores "${name}" of bunfig.toml\n`)
         .join(""),
       exitCode: 0,

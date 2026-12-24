@@ -30,22 +30,24 @@ template<WordForm form, i32 offset> INLINE void store_site(u32& word, Address ad
 // A branch has to reach the stubs from all of the runtime, and a debug build is too large for that.
 #elif CPU(ARM64) && !defined(__PIC__) && !ASAN_ENABLED && !ASSERT_ENABLED
 #define RUNTIME_HAS_SITES 1
+// These are usual instructions. Only the relocation keeps the linker from folding a function into one that has other sites, or none.
+#define PLAIN_SITE(instruction) SITE(".reloc 1b, BFD_RELOC_NONE, %c[form]\n" instruction)
 // The move has the width of its source.
 template<B is_key, i32 sign> INLINE u64 site_for(u64 x) {
-  if constexpr (sign < 0) asm inline(SITE("mov %0, %1") : "=r"(x) : "r"(x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
-  else asm inline(SITE("mov %w0, %w1") : "=r"(x) : "r"((u32)x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
+  if constexpr (sign < 0) asm inline(PLAIN_SITE("mov %0, %1") : "=r"(x) : "r"(x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
+  else asm inline(PLAIN_SITE("mov %w0, %w1") : "=r"(x) : "r"((u32)x), [form] "i"(is_key ? KEY_WORD : CELL_WORD));
   return x;
 }
 // An operand in memory cannot have an offset here, but the start of the struct is mostly in a register.
 template<WordForm form, i32 offset> INLINE Address load_site(const u32& word) {
   Address address;
   auto* start = (const char(*)[offset + 4])((P)&word - offset);
-  asm inline(SITE("ldr %w0, [%1, %2]") : "=r"(address) : "r"(start), "i"(offset), "Q"(*start), [form] "i"(form));
+  asm inline(PLAIN_SITE("ldr %w0, [%1, %2]") : "=r"(address) : "r"(start), "i"(offset), "Q"(*start), [form] "i"(form));
   return address;
 }
 template<WordForm form, i32 offset> INLINE void store_site(u32& word, Address address) {
   auto* start = (char(*)[offset + 4])((P)&word - offset);
-  asm inline(SITE("str %w1, [%2, %3]") : "+Q"(*start) : "r"(address), "r"(start), "i"(offset), [form] "i"(form));
+  asm inline(PLAIN_SITE("str %w1, [%2, %3]") : "+Q"(*start) : "r"(address), "r"(start), "i"(offset), [form] "i"(form));
 }
 #else
 #define RUNTIME_HAS_SITES 0

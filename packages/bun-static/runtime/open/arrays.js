@@ -83,6 +83,7 @@ class IndexSteps extends Steps {
     const next = this.$$index + 1;
     if (!(next < 2147483647)) return false;
     const more = next < ($is(list, "typed") ? (checkAttached(list), list.length) : lengthOfList(list));
+    if (__mentions.transfer && !more && !$is(list, "indexed") && hasWords(list)) checkAttached(viewOnly(list.$$words));
     this.$$index = more ? next : 2147483647;
     return more;
   }
@@ -507,6 +508,8 @@ function checkedView(made, length, name = "prototype.slice") {
           ? "Argument needs to be a typed array."
           : "species constructor did not return a TypedArray View",
     );
+  if (name === "prototype.slice" && hasBigInts(made))
+    throwTypeError("Content types of source and created typed arrays are different");
   checkAttached(made);
   return made.length < length
     ? throwTypeError(`TypedArray.${name} constructed typed array of insufficient length`)

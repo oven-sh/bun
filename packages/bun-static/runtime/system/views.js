@@ -5,7 +5,7 @@ const { isSharedArrayBuffer } = require("node:util/types");
 const { create, getOwnPropertyDescriptor, hasOwn } = Object;
 const { entries, join, keys, values } = Array.prototype;
 
-const MAX_COUNT = 2 ** 26;
+const [MAX_COUNT, MAX_JOINED] = [2 ** 26, 2 ** 20];
 const isPosition = x => x === undefined || typeof x === "number";
 /** Converts a relative position. */
 const twice = x => (x === undefined ? x : 2 * Math.trunc(x));
@@ -13,7 +13,7 @@ function indexIn(key) {
   // No number starts with a small letter.
   if (typeof key === "string" && key < "a" && (`${+key}` === key || key === "-0")) return +key;
 }
-const plainElement = value => ({ value, writable: true, enumerable: true, configurable: true });
+const plainElement = value => ({ __proto__: null, value, writable: true, enumerable: true, configurable: true });
 
 class Handler {
   /** It has its first prototype and only elements. */
@@ -53,7 +53,7 @@ class Handler {
   }
   /** The prelude's members of typed arrays come here. */
   callMember(f, name, view, args) {
-    const result = $prelude.isDetached(this.words) ? args : callMember(this, name, view, args);
+    const result = callMember(this, name, view, args);
     return result === args ? $prelude.engine("call", f, view, ...args) : result;
   }
 
@@ -68,14 +68,17 @@ class Handler {
     return !this.includes(at) || Reflect.set(create(null), key, value, receiver);
   }
   has(target, key) {
+    this.updateTarget(target);
     const at = indexIn(key);
     return at === undefined ? key in target : this.includes(at);
   }
   ownKeys(target) {
+    this.updateTarget(target);
     const others = Reflect.ownKeys(target).filter(key => indexIn(key) === undefined);
     return [...Array.from({ length: this.words.length / 2 }, (_, n) => `${n}`), ...others];
   }
   getOwnPropertyDescriptor(target, key) {
+    this.updateTarget(target);
     const at = indexIn(key);
     if (at === undefined) return getOwnPropertyDescriptor(target, key);
     if (this.includes(at)) return plainElement(this.load(at));
@@ -88,6 +91,7 @@ class Handler {
     return !("value" in d) || this.store(at, d.value);
   }
   deleteProperty(target, key) {
+    this.updateTarget(target);
     const at = indexIn(key);
     return at === undefined ? this.changeBoth(Reflect.deleteProperty, target, key) : !this.includes(at);
   }
@@ -100,6 +104,10 @@ class Handler {
   preventExtensions(target) {
     for (let at = 0; this.includes(at); at++) Reflect.defineProperty(target, at, plainElement());
     return Reflect.preventExtensions(target);
+  }
+  /** Those go when it is detached. */
+  updateTarget(target) {
+    if (!this.words.length) for (let at = 0; hasOwn(target, at); at++) delete target[at];
   }
   changeBoth(change, target, ...args) {
     return change(target, ...args) && (!this.twin || change(this.twin, ...args));
@@ -136,21 +144,13 @@ function viewOfList(C, name, list) {
   return view;
 }
 
-function reverse(words) {
-  words.reverse();
-  for (let n = 0; n < words.length; n += 2) [words[n], words[n + 1]] = [words[n + 1], words[n]];
-}
 function search({ words, name }, value, from, step) {
   if (typeof value !== "bigint") return -1;
   if (value !== (name === "BigInt64Array" ? BigInt.asIntN(64, value) : BigInt.asUintN(64, value))) return -1;
-  const [low, high] = [Number(value & 0xffffffffn) | 0, Number(value >> 32n) | 0];
-  // Mostly it is the lower words that differ.
-  for (let at = 2 * from; at >= 0; at += step) {
-    if ((at = step > 0 ? words.indexOf(low, at) : words.lastIndexOf(low, at)) < 0) break;
-    if (!(at & 1) && words[at + 1] === high) return at / 2;
-  }
-  return -1;
+  if (from < 0 || from >= words.length / 2) return -1;
+  return $prelude.findWords(words, Number(value & 0xffffffffn), Number(value >> 32n), from, step);
 }
+const joinedBy = (separator, text) => (separator === "," ? text : text.split(",").join(separator));
 function sort({ words, name }, view, compare) {
   if (!compare) return $prelude.sortWords(words, name === "BigInt64Array");
   const list = Array.from({ length: view.length }, (_, n) => view[n]).sort(compare);
@@ -172,7 +172,7 @@ function callMember(handler, name, view, args) {
     case "get byteOffset":
       return words.byteOffset;
   }
-  if (!handler.isUsual) return args;
+  if (!handler.isUsual || $prelude.isDetached(words)) return args;
   switch (name) {
     case "subarray":
     case "slice":
@@ -212,7 +212,8 @@ function callMember(handler, name, view, args) {
     case "entries":
       return entries.call(view);
     case "join":
-      return join.call(view, a);
+      if ((a !== undefined && typeof a !== "string") || length > MAX_JOINED) return join.call(view, a);
+      return joinedBy(a ?? ",", $prelude.joinWords(words, handler.name === "BigInt64Array"));
     case "includes":
     case "indexOf": {
       if (b !== undefined && !Number.isInteger(b)) return args;
@@ -220,12 +221,13 @@ function callMember(handler, name, view, args) {
       return name === "includes" ? at >= 0 : at;
     }
     case "lastIndexOf":
-      return args.length > 1 ? args : search(handler, a, length - 1, -1);
+      if (args.length > 1 && !Number.isInteger(b)) return args;
+      return search(handler, a, b < 0 ? b + length : b < length ? b : length - 1, -1);
     case "reverse":
-      return handler.shared ? args : (reverse(words), view);
+      return handler.shared ? args : ($prelude.reverseWords(words), view);
     case "toReversed": {
       const copy = new Int32Array(words);
-      return (reverse(copy), handler.over(copy));
+      return ($prelude.reverseWords(copy), handler.over(copy));
     }
     case "sort":
     case "toSorted": {
@@ -261,7 +263,7 @@ function callMember(handler, name, view, args) {
     case "filter": {
       if (!handler.isItsOwnSpecies) break;
       const kept = [];
-      for (let n = 0, x; n < length; n++) if (visit((x = view[n]), n)) $arrayPush(kept, x);
+      for (let n = 0, x; n < length; n++) if (visit((x = view[n]), n)) $arrayPush(kept, x ?? 0n);
       return viewOfList(handler.C, handler.name, kept);
     }
     case "reduce":

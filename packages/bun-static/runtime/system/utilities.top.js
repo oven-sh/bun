@@ -34,3 +34,6 @@ function $describeExport(module, key) {
   const [get, set] = [() => module[key], value => void (module[key] = value)];
   return { get, set, enumerable: !(flags & UNLISTED), configurable: true };
 }
+
+/** A "finally" block that starts with this also runs after a timeout of node:vm, as the destructors of native code do. */
+var $evenIfStopped;

@@ -73,9 +73,17 @@ function pathOf(x) {
 
 // Values
 
+function bytesOf(view) {
+  try {
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  } catch {
+    // It is detached or out of bounds.
+    return new Uint8Array();
+  }
+}
 /** Copies a view, which may be the engine's, to the memory of SQLite. */
 function stage(view) {
-  const bytes = view.buffer.detached ? new Uint8Array() : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  const bytes = bytesOf(view);
   const { length } = bytes;
   if (length >= 2 ** 31) throw sqliteError(["string or blob too big", , 18, , "string or blob too big"]);
   if (!$sys.sqliteStage(length)) throw codedError(Error, "ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory");
@@ -149,6 +157,7 @@ class Connection {
     try {
       for (const statement of this.statements) statement.end(callBack);
     } finally {
+      $evenIfStopped;
       for (const statement of this.statements) statement.end();
     }
   }
@@ -160,8 +169,13 @@ class Connection {
     try {
       this.finalizeStatements(callBack);
     } finally {
-      (this.dropSessions(), this.finalizer.cancel(), $sys.sqliteClose(this.id));
-      ((this.id = 0), this.depth--);
+      $evenIfStopped;
+      this.depth--;
+      // Some are left if the stack has run out. The next call tries again.
+      if (!this.statements.size) {
+        (this.dropSessions(), this.finalizer.cancel(), $sys.sqliteClose(this.id));
+        this.id = 0;
+      }
     }
   }
 }
@@ -175,7 +189,7 @@ class Prepared {
   }
   end(callBack) {
     const { id, connection } = this;
-    (connection.statements.delete(this), connection.orphans.delete(this), this.finalizer.cancel());
+    (this.finalizer.cancel(), connection.orphans.delete(this), connection.statements.delete(this));
     this.id = 0;
     $sys.callingFromSQL(callBack, $sys.sqliteFinalize, id, 0, 0);
   }
@@ -245,10 +259,10 @@ class Database {
     if (!this.isOpen) throw badState("database is not open");
     return this.connection.id;
   }
-  /** Returns what "leave" takes. */
+  /** Callers count the depth themselves, since the stack may have no room for a call that does. */
   enter() {
     const { connection } = this;
-    if (!connection.depth++ && connection.orphans.size)
+    if (connection.depth === 1 && connection.orphans.size)
       for (const orphan of connection.orphans)
         try {
           orphan.end(this.callBack);
@@ -256,22 +270,25 @@ class Database {
           // It has nothing to do with this call.
           $prelude.reportAndGoOn(error);
         }
-    return connection;
   }
-  leave(connection) {
-    if (--connection.depth || this.isOpen || !connection.id) return;
+  leave() {
+    const { connection } = this;
+    if (connection.depth || this.isOpen || !connection.id) return;
     try {
       connection.release(this.callBack);
     } finally {
-      ((this.#functions = []), this.#numbers.clear());
+      $evenIfStopped;
+      if (!connection.id) (this.#numbers.clear(), (this.#functions = []));
     }
   }
   busy(f) {
-    const connection = this.enter();
+    const { connection } = this;
+    connection.depth++;
     try {
-      return f();
+      return (this.enter(), f());
     } finally {
-      this.leave(connection);
+      $evenIfStopped;
+      (connection.depth--, this.leave());
     }
   }
 
@@ -294,6 +311,7 @@ class Database {
   }
 
   open() {
+    this.leave();
     if (this.connection.id) throw badState("database is already open");
     const { path, isReadOnly, hasQuotedStrings, hasForeignKeys, timeout } = this;
     const id = checked($sys.sqliteOpenForNode(path, isReadOnly, hasQuotedStrings, hasForeignKeys, timeout));
@@ -306,7 +324,7 @@ class Database {
   close() {
     this.id;
     this.isOpen = false;
-    (this.connection.depth++, this.leave(this.connection));
+    this.leave();
   }
   dispose() {
     if (this.isOpen) this.close();
@@ -326,10 +344,15 @@ class Database {
     // SQLite may compile it although the authorizer has thrown.
     let thrown;
     const callBack = (...args) => {
+      let answer = NaN;
       try {
-        return thrown ? NaN : apply(this.callBack, undefined, args);
+        if (!thrown) answer = apply(this.callBack, undefined, args);
       } catch (error) {
-        return ((thrown = { error }), NaN);
+        thrown = { error };
+      } finally {
+        $evenIfStopped;
+        if (answer !== answer) thrown ??= { error: "Script execution was terminated" };
+        return answer;
       }
     };
     const id = $sys.callingFromSQL(callBack, $sys.sqlitePrepare, this.id, sql, flags);
@@ -553,6 +576,7 @@ class Statement {
     try {
       $sys.callingFromSQL(this.database.callBack, $sys.sqliteReset, id, 0, 0);
     } finally {
+      $evenIfStopped;
       this.isRunning = false;
     }
   }
@@ -613,6 +637,7 @@ class Statement {
         define(rows, rows.length, row);
       }
     } finally {
+      $evenIfStopped;
       this.isRunning = false;
       if (this.#isOnRow && (rows || how & ONE_ROW)) this.reset(id);
     }
@@ -631,24 +656,30 @@ class Statement {
         ? { changes: BigInt(changes), lastInsertRowid: BigInt($sys.sqliteLastRowid(true)) }
         : { changes, lastInsertRowid: $sys.sqliteLastRowid(false) };
     } finally {
+      $evenIfStopped;
       this.isRunning = false;
     }
   }
   /** Once it has its parameters. */
   perform(id, what) {
-    if (what === GET) return this.read(id, ONE_ROW, undefined) ?? undefined;
+    if (what === GET) {
+      const row = this.read(id, ONE_ROW, undefined);
+      return row && (Array.isArray(row) ? row : this.#columns).length ? row : undefined;
+    }
     if (what === ALL) return this.read(id, 0, []);
     return what === RUN ? this.#change(id) : ROWS.wrap(new Rows(this));
   }
   #call(what, values) {
-    const connection = this.database.enter();
-    this.depth++;
+    const { connection } = this.database;
+    (connection.depth++, this.depth++);
     try {
+      this.database.enter();
       const { id } = this;
       (this.checkIdle(), this.reset(id), this.#bindAll(id, values));
       return this.perform(id, what);
     } finally {
-      (this.depth--, this.database.leave(connection));
+      $evenIfStopped;
+      (this.depth--, connection.depth--, this.database.leave());
     }
   }
   run(...values) {
@@ -726,9 +757,10 @@ class Rows {
   next() {
     if (this.#isDone) return stepWith(null);
     const { statement } = this;
-    const connection = statement.database.enter();
-    statement.depth++;
+    const { connection } = statement.database;
+    (connection.depth++, statement.depth++);
     try {
+      statement.database.enter();
       const { id } = statement;
       if (this.resets !== statement.resets) throw badState("iterator was invalidated");
       statement.checkIdle();
@@ -736,10 +768,12 @@ class Rows {
       try {
         return stepWith((row = statement.read(id, 0, undefined)));
       } finally {
+        $evenIfStopped;
         if (!row && !$sys.sqliteIsOnRow(id)) this.#isDone = true;
       }
     } finally {
-      (statement.depth--, statement.database.leave(connection));
+      $evenIfStopped;
+      (statement.depth--, connection.depth--, statement.database.leave());
     }
   }
   return() {
@@ -773,6 +807,7 @@ class Session {
         const { callBack, id } = database;
         return unstage(checked($sys.callingFromSQL(callBack, $sys.sqliteChangesOfSession, id, position, isPatch)));
       } finally {
+        $evenIfStopped;
         this.#isInUse = false;
       }
     });
@@ -903,6 +938,8 @@ function expose(State, name, prototype, methods, getters = []) {
   return {
     wrap(state, own = prototype) {
       const o = new Wrapper(create(own), state);
+      // Without a tag, structuredClone would take it for plain data.
+      if (!name) $prelude.addHiddenSlot(o);
       for (let n = 0; n < getters.length; n++) defineProperty(o, getters[n], descriptors[n]);
       return o;
     },

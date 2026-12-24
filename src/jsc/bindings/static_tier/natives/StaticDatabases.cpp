@@ -177,7 +177,7 @@ Row* rowOf(int64_t id)
     columns.resize(sqlite3_data_count(statement.stmt.get()));
     for (size_t n = 0; n < columns.size(); n++)
         readColumn(columns[n], sqlite3_column_value(statement.stmt.get(), n));
-    return columns.isEmpty() ? nullptr : &statement.row;
+    return columns.isEmpty() && !sqlite3_stmt_busy(statement.stmt.get()) ? nullptr : &statement.row;
 }
 bool setParameter(int64_t id, int index, const Parameter& value)
 {

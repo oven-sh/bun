@@ -221,7 +221,9 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
 HOST["node:util.types"].isProxy = function test(x) {
   return (
     $runtimeOnly(),
-    $is(x, "host") ? !!forward(test, undefined, x) : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive")
+    $is(x, "host")
+      ? !!forward(test, undefined, x)
+      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !hasWords(x)
   );
 };
 function hasOnlyElements(x) {
@@ -330,7 +332,7 @@ function cloneOf(x, copies, depth) {
   const plain = clonePlainly(x, copies, depth);
   if (plain) return plain;
   // With an anchor, it may have been marked as uncloneable.
-  if ($hasOwn(x, "$$makeReal") || $hasOwn(x, "$$anchor")) return copies;
+  if ($hasOwn(x, "$$makeReal") || $hasOwn(x, "$$anchor") || (__inParts && $hasOwn(x, "$$isUnusual"))) return copies;
   let base = $prototypeOf(x);
   while (base && base !== Object.prototype && isOrdinaryData(base) && !$hasOwn(base, Symbol.toStringTag))
     base = $prototypeOf(base);

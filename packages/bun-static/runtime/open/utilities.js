@@ -266,6 +266,10 @@ Object.assign(SYSTEM, {
   slotsOfView: o => [o.$$target, o.$$handler],
   addHiddenSlot: o => void (objectOnly(o).$$isUnusual = true),
   sortWords: (words, isSigned) => $c_typed_sort_words(viewOnly(words), isSigned ? 1 : 0),
+  findWords: (words, low, high, from, step) =>
+    $c_typed_find_words(viewOnly(words), low | 0, high | 0, from | 0, step > 0 ? 1 : -1),
+  reverseWords: words => $c_typed_reverse_words(viewOnly(words)),
+  joinWords: (words, isSigned) => $c_typed_join_words(viewOnly(words), isSigned ? 1 : 0),
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
   localBytes: x => localBytes(x, true),

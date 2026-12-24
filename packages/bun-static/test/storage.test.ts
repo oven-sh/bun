@@ -85,6 +85,61 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("a connection of node:sqlite outlasts a timeout of node:vm", () =>
+    expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      import { runInNewContext } from "node:vm";
+      const db = new DatabaseSync("data", { open: false });
+      let spins;
+      const spin = () => { while (spins); return 0; };
+      for (const use of [
+        s => s.get(), s => s.all(), s => s.run(), s => s.iterate().next(),
+        s => { for (spins = false; ; ) s.all(); },
+        () => db.exec("select spin()"),
+        () => db.createTagStore().get(["select spin()"]),
+        () => (db.setAuthorizer(spin), db.prepare("select 1")),
+      ]) {
+        db.open(), db.function("spin", spin), db.exec("begin exclusive");
+        const s = db.prepare("select spin() as x");
+        try {
+          spins = true, runInNewContext("use(s)", { use, s }, { timeout: 50 });
+        } catch (error) {
+          spins = false, console.log(error.code, s.get().x);
+        }
+        s.close(), db.close();
+      }`,
+      "ERR_SCRIPT_EXECUTION_TIMEOUT 0\n".repeat(8),
+    ));
+
+  test("a connection of node:sqlite outlasts the end of the stack", () =>
+    expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      const db = new DatabaseSync("data", { open: false });
+      // With ever more room, until it succeeds.
+      function atEnd(f) {
+        try {
+          atEnd(f);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          f();
+        }
+      }
+      for (const use of [
+        s => s.get(), s => s.all(), s => s.run(), s => [...s.iterate()], s => s[Symbol.dispose](),
+        () => db.exec("select f()"),
+        () => db.createTagStore().get(["select f()"]),
+        () => db.createSession().changeset(),
+        () => db[Symbol.dispose](),
+      ]) {
+        db.open(), db.function("f", () => 0), db.exec("begin exclusive");
+        const s = db.prepare("select f()");
+        atEnd(() => use(s));
+        s[Symbol.dispose](), db[Symbol.dispose]();
+      }
+      db.open(), db.exec("begin exclusive"), console.log(db.isTransaction);`,
+      "true\n",
+    ));
+
   test("an idle program gives up the lock of a dropped statement", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import { Database } from "bun:sqlite";

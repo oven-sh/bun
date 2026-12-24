@@ -11,15 +11,45 @@ const show = (...fs) => {
 const VALUES = [3n, -1n, 0n, 2n ** 63n, 2n ** 63n - 1n, 2n ** 32n, -(2n ** 32n), 2n ** 64n + 5n, -(2n ** 70n) - 2n, 3n];
 const TypedArray = Object.getPrototypeOf(Int8Array);
 
+function detaching(C) {
+  const detach = a => a.buffer.detached || a.buffer.transfer();
+  for (const f of [
+    a => a.buffer === (detach(a), a.buffer),
+    a => (detach(a), [a.length, a.byteLength, a.byteOffset]),
+    a => (detach(Object.preventExtensions(a)), [0 in a, Object.keys(a)]),
+    a => a.filter(() => detach(a)),
+    a => {
+      for (const x of a) console.log(x, !!detach(a));
+    },
+  ])
+    show(() => f(new C(VALUES)));
+}
+
+function withBuiltins(C) {
+  const [a, long] = [new C(VALUES), new C(99).fill(5n).fill(-1n, 40, 60).fill(0n, 50, 52)];
+  console.log(
+    long.indexOf(0n),
+    long.lastIndexOf(0n),
+    long.indexOf(long[40]),
+    long.reverse().indexOf(0n),
+    new C().join("-"),
+  );
+  console.log(types.isProxy(a), crypto.getRandomValues(long) === long, new Set(long).size);
+  for (const name of ["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange"])
+    console.log(name, Atomics[name](a, 1, 2n ** 64n - 6n, 9n), Atomics[name](a, 1, -6n, 8n), a[1]);
+  show(() => Object.assign(new Uint8Array(8), { constructor: { [Symbol.species]: C } }).subarray(0, 1));
+}
+
 function usual(C) {
+  (detaching(C), withBuiltins(C));
   const a = () => new C(VALUES);
   console.log(new C(), new C(2), a(), new C(a()), C.of(1n, "2", true), C.from([1, 2], BigInt), C.from(new Set([4n])));
   // prettier-ignore
   const calls = {
     subarray: [[], [2], [-3, -1], [4, 2], [1.5, NaN], [-Infinity, Infinity]], slice: [[], [2], [-3, -1], [0.5, 99]],
     set: [[[7n, "8"]], [new BigInt64Array([-2n]), 9], [[], 10]], fill: [[0n], [-5n, 1, -2], [1n, 20]], copyWithin: [[0, 5], [2, 0, -3]],
-    at: [[0], [-1], [10], [-11]], with: [[1, 9n], [-10, -9n]], join: [[], ["-"]], toString: [[]], reverse: [[]], toReversed: [[]],
-    indexOf: [[3n], [3n, 1], [3n, -1], [3], [-1n], [2n ** 64n - 1n], [2n ** 64n + 3n]], includes: [[0n], [undefined]], lastIndexOf: [[3n], [77n]],
+    at: [[0], [-1], [10], [-11]], with: [[1, 9n], [-10, -9n]], join: [[], ["-"], [""], ["$&"], [null]], toString: [[]], reverse: [[]], toReversed: [[]],
+    indexOf: [[3n], [3n, 1], [3n, -1], [3], [-1n], [2n ** 64n - 1n], [2n ** 64n + 3n]], includes: [[0n], [undefined]], lastIndexOf: [[3n], [77n], [0n], [3n, 8], [3n, -10], [3n, -11], [3n, 1e30]],
     sort: [[], [(x, y) => (x < y) - (x > y)]], toSorted: [[]], map: [[(x, n) => x * BigInt(n)]], filter: [[x => x > 2n]],
     forEach: [[(x, n, all) => void (all[n] = -x)]], some: [[x => x === 5n], [() => 0]], every: [[x => x], [() => 1]],
     find: [[x => x > 3n], [() => 0]], findIndex: [[x => !x]], findLast: [[x => x > 3n]], findLastIndex: [[() => 0]],

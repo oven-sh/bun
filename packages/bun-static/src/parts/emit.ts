@@ -5218,7 +5218,7 @@ export class PartEmitter {
         return this.#made(i.x === "pattern" ? this.#pattern(i, args, instrs[position + 1]) : this.#runtime(i.x, args));
       case "catch":
         return this.#made(
-          this.around.passesStops ? this.#stub("catch_unless_stopped", UNDEFINED) : this.#stub("catch"),
+          this.around.passesStops && !i.x ? this.#stub("catch_unless_stopped", UNDEFINED) : this.#stub("catch"),
         );
       case "typeof":
       case "delete":

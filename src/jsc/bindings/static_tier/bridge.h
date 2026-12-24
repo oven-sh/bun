@@ -1059,6 +1059,14 @@ INLINE JSObject* replacements_of(JSValue method) {
   auto* all = uncheckedDowncast<JSC::JSWeakMap>(PART(Replacements));
   return UNLIKELY(all->size()) && method.isObject() ? all->get(method.getObject()).getObject() : nullptr;
 }
+// In line, its slot would take room on the stack during each request.
+OUTLINE JSValue replaced_member(JSObject* o, JSObject* replacements, const JSC::Identifier& name, JSValue original) {
+  auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
+  JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::Get);
+  B is_found = replacements->getPropertySlot(BRIDGE.realm, name, slot);
+  RETURN_IF_EXCEPTION(scope, {});
+  RELEASE_AND_RETURN(scope, is_found ? slot.getValue(BRIDGE.realm, name) : original);
+}
 static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
   auto& vm = BRIDGE.realm->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1082,10 +1090,7 @@ static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
   RETURN_IF_EXCEPTION(scope, {});
   JSObject* replacements = replacements_of(found);
   if (LIKELY(!replacements) || slot.slotBase() == o) return found;
-  JSC::PropertySlot other(o, JSC::PropertySlot::InternalMethodType::Get);
-  is_found = replacements->getPropertySlot(BRIDGE.realm, name, other);
-  RETURN_IF_EXCEPTION(scope, {});
-  RELEASE_AND_RETURN(scope, is_found ? other.getValue(BRIDGE.realm, name) : found);
+  RELEASE_AND_RETURN(scope, replaced_member(o, replacements, name, found));
 }
 // One of the two functions given to "then" has to run. So if the value cannot cross, the second gets the error.
 constexpr auto REACTION = JSC::JSFunctionWithFields::Field::ExecutorResolve, FALLBACK = JSC::JSFunctionWithFields::Field::ExecutorReject;
@@ -1120,8 +1125,9 @@ static JSValue perform(Word word, B is_question) {
     auto key = values.at(2).toPropertyKey(realm);
     RETURN_IF_EXCEPTION(scope, {});
     scope.release();
+    if (word == Word::Get) return get_member(o, key, values.at(2).isString() && (u64)last < HEAP ? P_R(last) : 0);
     JSC::PutPropertySlot slot(o, true);
-    return word == Word::Get ? get_member(o, key, values.at(2).isString() && (u64)last < HEAP ? P_R(last) : 0) : (JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined());
+    return JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined();
   }
   scope.release();
   if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3).isTrue());

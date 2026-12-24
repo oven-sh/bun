@@ -114,11 +114,12 @@ const textOf = bytes =>
 const readBytes = reader(bytes => new Uint8Array(bytes.buffer));
 /** The program may go on to change them. */
 const copyToWrite = bytes => resized(bytes, bytes.length);
-/** The engine gets what is not a regular file, and words an error. */
+/** The engine gets what is not a regular file. */
 function writeOnThread(write, path, data) {
   const [promise, size] = [newPromise(), data.length];
+  const receive = replyTaker(rejecterOf(promise), () => answerLater(() => fulfill(promise, size)));
   startChange("writeRegular", path, data, 0, 0, count => {
-    if (!errnoOfReply(count)) return answerLater(() => fulfill(promise, size));
+    if (errnoOfReply(count) !== EINVAL) return receive(count);
     followInEngine(promise, hostOnly(forward(write, undefined, path, data)), x => numberOnly(x), false);
   });
   return promise;

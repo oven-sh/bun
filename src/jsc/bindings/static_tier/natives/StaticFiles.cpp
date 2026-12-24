@@ -662,8 +662,11 @@ static Value filePlainJob(std::string name, Argument file, Argument other, doubl
     struct statx s;
     int error = checked([&] { return syscall(SYS_statx, AT_FDCWD, path.c_str(), name == "lstat" ? AT_SYMLINK_NOFOLLOW : 0, STATX_BASIC_STATS | STATX_BTIME, &s); });
     bool isRegular = !error && S_ISREG(s.stx_mode);
+    // This one makes the directories.
+    if (name == "writeRegular" && error)
+        return fileJob("writeBlob", file, other, true, true, 0, 0);
     if (name == "writeRegular")
-        return isRegular || error ? fileJob("writeFile", file, other, O_WRONLY | O_CREAT | O_TRUNC, 0666, 0, 0) : failure("open"_s, path, -EINVAL);
+        return isRegular ? fileJob("writeFile", file, other, O_WRONLY | O_CREAT | O_TRUNC, 0666, 0, 0) : failure("open"_s, path, -EINVAL);
     if (name != "readSmall")
         return error ? failure(StringView::fromLatin1(name.c_str()), path, error) : success(Buffer(asByteSpan(s)));
     // In place of the content, it replies with three items for a large file, which are its size, and for an unusual one if "a" says so.

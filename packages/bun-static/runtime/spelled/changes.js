@@ -52,11 +52,14 @@ for (const [name, attempt] of __mixed ? Object.entries(CHANGES) : []) {
         followInEngine(promise, hostOnly(forward(call, undefined, path, ...rest)), x => narrow(x, rest[0]), false);
       const done = value => answerLater(() => void resolvePromise(promise, value));
       const change = (_, file, other, a = 0, b = 0) => {
-        // Without "recursive", it must not remove a directory.
-        startChange(name === "rm" && !a ? "unlink" : name, file, other, a, b, count => {
+        const unlinked = count => {
           const errno = errnoOfReply(count);
-          !errno || (errno === ENOENT && b) ? done(result()) : inEngine();
-        });
+          !errno || (errno === ENOENT && b) ? done(undefined) : inEngine();
+        };
+        // Bun first asks whether it is a directory, and goes on in a later turn.
+        if (name === "rm" && !a) answerLater(() => startChange("unlink", file, "", 0, 0, unlinked));
+        // The engine must not try again: by then, the program may have made the file. The error of mkdtemp has the name that was tried.
+        else changeOnThread(name, file, other, name === "mkdtemp" ? 1 : a, b, rejecterOf(promise), () => done(result()));
         return true;
       };
       return !engineLeads && !inlinesFiles() && attempt(change, path, ...rest) ? promise : inEngine();

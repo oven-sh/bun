@@ -2,7 +2,7 @@
 
 use bstr::BStr;
 use bun_core::fmt::escape_control_chars;
-use bun_core::{Output, ZBox, fmt as bun_fmt};
+use bun_core::{Output, ZBox, ZStr, fmt as bun_fmt};
 use bun_install::package_manager_real::directories::CacheEntryKind as Kind;
 use bun_sys::{self, Dir, E, EntryKind, PosixStat};
 
@@ -44,6 +44,21 @@ fn read_entries(dir: &Dir, path: &[u8]) -> Option<Vec<Entry>> {
             }
         }
     }
+}
+
+/// How the name of a directory starts while it's deleted.
+const DELETING: &str = ".deleting-";
+
+/// An install takes what's left of a package for all of it, so the name goes before the files.
+fn delete_directory(parent: &Dir, name: &ZStr) -> bun_sys::Maybe<()> {
+    if !name.as_bytes().starts_with(DELETING.as_bytes()) {
+        let unique = bun_wyhash::hash(name.as_bytes()) ^ bun_core::time::nano_timestamp() as u64;
+        let aside = ZBox::from_bytes(format!("{DELETING}{unique:016x}"));
+        if bun_sys::renameat(parent.fd(), name, parent.fd(), &aside).is_ok() {
+            return parent.delete_tree(aside.as_bytes());
+        }
+    }
+    parent.delete_tree(name.as_bytes())
 }
 
 /// Sum of the file sizes under `dir`. Symlinks are not followed.
@@ -111,6 +126,14 @@ impl Prune {
                     drop(sub);
                     if !self.dry_run {
                         self.remove_if_empty(dir, entry, &sub_prefix);
+                    }
+                }
+                // An earlier run was interrupted.
+                Kind::Other if !self.dry_run && name.starts_with(DELETING.as_bytes()) => {
+                    if let Err(err) = dir.delete_tree(name) {
+                        let display = [prefix, name].concat();
+                        Output::err(err, "Could not delete {s}", (BStr::new(&display),));
+                        self.failed += 1;
                     }
                 }
                 Kind::Index | Kind::Other => {}
@@ -202,7 +225,7 @@ impl Prune {
                 Ok(sub) => tree_size(&sub, &display),
                 Err(_) => 0,
             };
-            if let Err(err) = dir.delete_tree(name) {
+            if let Err(err) = delete_directory(dir, &entry.name) {
                 Output::err(err, "Could not delete {s}", (BStr::new(&display),));
                 self.failed += 1;
                 return;
@@ -214,6 +237,28 @@ impl Prune {
 }
 
 impl PmCachePruneCommand {
+    /// Deletes everything in the cache. Continues past an entry that cannot be deleted, and reports
+    /// the first error. Returns whether anything failed.
+    pub(crate) fn clear(cache_dir: &Dir, cache_path: &[u8]) -> bool {
+        let Some(entries) = read_entries(cache_dir, cache_path) else {
+            return true;
+        };
+        let mut result = Ok(());
+        for entry in &entries {
+            let deleted = if entry.kind == EntryKind::Directory {
+                delete_directory(cache_dir, &entry.name)
+            } else {
+                cache_dir.delete_tree(entry.name.as_bytes())
+            };
+            result = result.and(deleted);
+        }
+        let Err(err) = result else {
+            return false;
+        };
+        Output::err(err, "Could not delete {s}", (BStr::new(cache_path),));
+        true
+    }
+
     /// Returns whether anything failed.
     pub(crate) fn exec(cache_path: &[u8], max_age_days: u32, dry_run: bool) -> bool {
         let cache_dir = match Dir::open(cache_path) {

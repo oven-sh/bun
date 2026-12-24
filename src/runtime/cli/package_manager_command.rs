@@ -486,9 +486,8 @@ impl PackageManagerCommand {
                             bstr::BStr::new(rm_path),
                         );
                     } else if let Some(rm_dir) = &rm_dir
-                        && let Err(err) = rm_dir.delete_children()
+                        && PmCachePruneCommand::clear(rm_dir, rm_path)
                     {
-                        Output::err(err, "Could not delete {s}", (bstr::BStr::new(rm_path),));
                         had_err = true;
                     } else {
                         bun_core::prettyln!("Cleared 'bun install' cache");

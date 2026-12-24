@@ -2255,6 +2255,46 @@ describe.concurrent("bun pm cache prune", () => {
   });
 });
 
+// Serial: `unprivilegedSpawnOptions` may change and restore the modes of directories above the test's own.
+test.serial.skipIf(isWindows).each([["rm"], ["prune", "--max-age", "0"]])(
+  "bun pm cache %s leaves no part of a package under its name, and the next run deletes the rest",
+  async (...args) => {
+    const packages = ["bar@0.0.2@@@1", "@GH@owner-repo-abc123@@@1", "@scope/baz@1.0.0@@@1"];
+    using dir = tempDir("pm-cache-partly-deleted", {
+      ...sideFiles,
+      ...projectFiles,
+      ...Object.fromEntries(packages.map(name => [`cache/${name}/locked/index.js`, ""])),
+    });
+    const cache = join(String(dir), "cache");
+    const locked = () =>
+      readdirSync(cache, { recursive: true, encoding: "utf8" }).filter(path => basename(path) === "locked");
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+    async function run() {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "pm", "cache", ...args],
+        cwd: join(String(dir), "proj"),
+        env: cacheEnv(String(dir), { BUN_INSTALL_CACHE_DIR: cache }),
+        stdout: "ignore",
+        stderr: "pipe",
+        ...unprivileged,
+      });
+      return await Promise.all([proc.stderr.text(), proc.exited]);
+    }
+
+    for (const path of locked()) await chmod(join(cache, path), 0o555);
+    const [stderr, exitCode] = await run();
+    const left = locked();
+    for (const path of left) await chmod(join(cache, path), 0o755);
+    expect(stderr).toContain("EACCES");
+    expect(exitCode).toBe(1);
+    expect(left).toHaveLength(packages.length);
+    expect(await Promise.all(packages.map(name => exists(join(cache, name))))).toEqual([false, false, false]);
+
+    expect(await run()).toEqual(["", 0]);
+    expect(await readdirSorted(cache)).toEqual([]);
+  },
+);
+
 describe.concurrent.each(["rm", "prune"] as const)("the directory of bun pm cache %s", action => {
   const done =
     action === "rm" ? cleared : { stdout: "Removed 1 package older than 30 days (2 bytes)\n", stderr: "", exitCode: 0 };

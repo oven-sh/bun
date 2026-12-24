@@ -460,6 +460,66 @@ test.concurrent.each([
   ]);
 });
 
+test.concurrent.each([
+  ["dependencies", 200],
+  ["peerDependencies", 200],
+  ["dependencies", 404],
+] as const)("links the bins of a package on a cycle of %s that is downloaded last (%d)", async (group, status) => {
+  const packages: Record<string, object> = {
+    early: { bin: { early: "cli.js", both: "cli.js" }, [group]: { late: "1.0.0" } },
+    late: { bin: { late: "cli.js", both: "cli.js" }, dependencies: { early: "1.0.0" } },
+  };
+  const storeEntry = (name: string) => {
+    const store = join(String(dir), "node_modules", ".bun");
+    const entry = existsSync(store) && readdirSync(store).find(entry => entry.startsWith(`${name}@`));
+    return join(store, entry || name, "node_modules");
+  };
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      const name = pathname.slice(1).replace(/-1\.0\.0\.tgz$/, "");
+      const manifest = { name, version: "1.0.0", ...packages[name] };
+      if (!pathname.endsWith(".tgz")) {
+        const versions = { "1.0.0": { ...manifest, dist: { tarball: `${origin}/${name}-1.0.0.tgz` } } };
+        return Response.json({ name, "dist-tags": { latest: "1.0.0" }, versions });
+      }
+      if (name === "late") {
+        // The own bin of `early` is its last step.
+        while (!existsSync(join(storeEntry("early"), ".bin", isWindows ? "early.bunx" : "early"))) {
+          if (req.signal.aborted) break;
+          await Bun.sleep(1);
+        }
+        if (status !== 200) return new Response(null, { status });
+      }
+      const files = { "package/package.json": JSON.stringify(manifest), "package/cli.js": "#!/usr/bin/env node\n" };
+      return new Response(await new Bun.Archive(files, { compress: "gzip" }).bytes());
+    },
+  });
+  using dir = tempDir("isolated-cycle-bins", {
+    "package.json": JSON.stringify({ name: "app", dependencies: { late: "1.0.0" } }),
+    "bunfig.toml": `[install]\nlinker = "isolated"\ncache = "./.bun-cache"\nregistry = "${server.url.href}"\n`,
+  });
+  const install = async (flag: string) => {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", flag],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: undefined },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    return await proc.exited;
+  };
+
+  expect(await install("--lockfile-only")).toBe(0);
+  expect(await install("--frozen-lockfile")).toBe(status === 200 ? 0 : 1);
+
+  expect(await readdirSorted(join(storeEntry("early"), ".bin"))).toHaveBins(
+    status === 200 ? ["both", "early", "late"] : ["both", "early"],
+  );
+  if (!isWindows) expect(readlinkSync(join(storeEntry("early"), ".bin", "both"))).toBe("../early/cli.js");
+});
+
 test.concurrent("early dedupe keeps declarer-specific resolutions of an unprovided peer", async () => {
   // `dedupe-divergent-peers` pulls in two declarers of the peer name
   // `no-deps` with divergent ranges: `dedupe-cycle-peer` wants 1.0.0 and

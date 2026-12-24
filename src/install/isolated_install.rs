@@ -2072,6 +2072,7 @@ pub(crate) fn install_isolated_packages(
                 result: installer::Result::None,
                 relink: installer::Relink::Off,
                 newly_trusted: false,
+                linked_bins_early: false,
                 blocked_scripts: 0,
                 scripts: None,
                 left_out_links: Vec::new(),
@@ -2450,6 +2451,7 @@ pub(crate) fn install_isolated_packages(
         );
 
         installer.relink_bins_of_members_with_scripts();
+        installer.relink_bins_of_cycles();
         installer.unlink_left_out_entries();
         installer.warn_left_out_links();
         installer.record_update_request_trust();

@@ -509,6 +509,7 @@ impl<'a> Installer<'a> {
         }
 
         self.summary.fail += 1;
+        self.tasks[entry_id.index()].linked_bins_early = false;
 
         INBOX.decrement_pending_tasks();
         self.resume_unblocked_tasks(entry_id);
@@ -599,6 +600,32 @@ impl<'a> Installer<'a> {
                 self.on_task_fail(dependent, &err);
             }
         }
+    }
+
+    /// Main thread, once every task is done. The packages of a cycle don't wait for each other.
+    pub(crate) fn relink_bins_of_cycles(&mut self) {
+        for index in 0..self.tasks.len() {
+            let entry_id = self.tasks[index].entry_id;
+            if self.tasks[index].linked_bins_early
+                && !self.left_out_entries.contains(&entry_id)
+                && let Err(err) = (self.link_dependency_bins(entry_id))
+                    .and_then(|()| self.link_own_bins(entry_id))
+            {
+                self.manager().increment_pending_tasks(1);
+                self.on_task_fail(entry_id, &err);
+            }
+        }
+    }
+
+    /// A workspace is left to `relink_bins_of_members_with_scripts`.
+    fn has_unfinished_dependency_with_bin(&self, entry_id: StoreEntryId) -> bool {
+        let entries = &self.store.entries;
+        let pkg_bins = self.lockfile().packages.items_bin();
+        (entries.items_dependencies()[entry_id].slice().iter()).any(|dep| {
+            entries.items_step()[dep.entry_id].load(Ordering::Acquire) != Step::Done as u32
+                && pkg_bins[self.store.pkg_id(dep.entry_id)].tag != bin::Tag::None
+                && !self.is_member(dep.entry_id)
+        })
     }
 
     /// Main thread only.
@@ -924,6 +951,8 @@ pub struct Task {
     /// The relink task continues with the lifecycle script steps. See
     /// `Installer::is_newly_trusted`.
     pub(crate) newly_trusted: bool,
+    /// See `Installer::relink_bins_of_cycles`.
+    pub(crate) linked_bins_early: bool,
     /// Set by `Step::RunPreinstall` on the task thread, read by `on_task_complete` like `relink`.
     pub(crate) blocked_scripts: u8,
     /// Set by `Step::RunPreinstall`. The main thread reads it while the task isn't running.
@@ -1141,6 +1170,9 @@ impl Task {
                             .remove_planted_links_in(entry_id, Installer::store_path_len())
                             .map_err(|err| TaskError::Binaries(err.into()))?;
                     }
+                    // An entry of the global store does not change once it is in place.
+                    self.linked_bins_early = !installer.entry_uses_global_store(entry_id)
+                        && installer.has_unfinished_dependency_with_bin(entry_id);
                     installer.link_dependency_bins(entry_id)?;
 
                     if pkg_res.can_enqueue_install_task() {
@@ -1155,20 +1187,7 @@ impl Task {
                 }
 
                 Step::Binaries => {
-                    // A tarball without a package name has no folder and no bin.
-                    if pkgs.items_bin()[pkg_id].tag != bin::Tag::None
-                        && let Some(own_name) = installer
-                            .entry_store_node_modules_package_name(entry_id)
-                            .filter(|name| !name.is_empty())
-                    {
-                        installer
-                            .bin_links(entry_id)
-                            .map_err(crate::Error::from)
-                            .and_then(|mut links| {
-                                installer.link_bins(&mut links, pkg_id, own_name, false)
-                            })
-                            .map_err(TaskError::Binaries)?;
-                    }
+                    installer.link_own_bins(entry_id)?;
                     installer
                         .commit_global_store_entry(entry_id)
                         .map_err(TaskError::LinkPackage)?;
@@ -2211,6 +2230,23 @@ impl<'a> Installer<'a> {
             return Ok(());
         }
         Err(TaskError::DependencyBinaries(failed.into_boxed_slice()))
+    }
+
+    /// After `link_dependency_bins`, because a package's own bin wins the name.
+    fn link_own_bins(&self, entry_id: StoreEntryId) -> TaskResult<()> {
+        let pkg_id = self.store.pkg_id(entry_id);
+        // A tarball without a package name has no folder and no bin.
+        if self.lockfile().packages.items_bin()[pkg_id].tag != bin::Tag::None
+            && let Some(own_name) = self
+                .entry_store_node_modules_package_name(entry_id)
+                .filter(|name| !name.is_empty())
+        {
+            self.bin_links(entry_id)
+                .map_err(crate::Error::from)
+                .and_then(|mut links| self.link_bins(&mut links, pkg_id, own_name, false))
+                .map_err(TaskError::Binaries)?;
+        }
+        Ok(())
     }
 
     fn bin_links(&self, entry_id: StoreEntryId) -> sys::Result<BinLinks> {

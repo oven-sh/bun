@@ -205,4 +205,5 @@ await inParallel(async n => {
   const end = left() - Math.max(start - left(), 10);
   while (again && left() > (end < 45 ? 0 : end) && (await again()));
 });
-finish(...(process.env.PLANS || process.env.SUBJECTS ? [] : COUNTS));
+// These programs seldom or never get to the last ones. Those of ../fuzzers/memory/mixes.ts are made for that.
+finish(...(process.env.PLANS || process.env.SUBJECTS ? [] : COUNTS.slice(0, COUNTS.indexOf("trays"))));

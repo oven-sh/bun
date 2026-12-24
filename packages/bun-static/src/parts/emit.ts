@@ -420,7 +420,8 @@ const STOPPING_STUBS = stubsLike(/^(overflow|check_(own_)?stack|walk_item)$/);
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
-const costs = new WeakMap<Flow, Cost | undefined>();
+const isTiny = ({ size, runs }: Cost) => size <= MEDIUM && runs <= TINY;
+const [costs, leastCosts] = [new WeakMap<Flow, Cost | undefined>(), new WeakMap<Flow, Cost>()];
 /** Where the values of each begin. */
 const FRAMED: Record<string, number> = { object: 20, array: 32, closure: CAPTURES, cell: 8, record: 8, make: 8 };
 /** The built-ins that each function of the runtime is the shortcut of. */
@@ -3693,13 +3694,21 @@ export class PartEmitter {
 
   // Calls
 
+  /** If its direct calls were free. To follow those of every function would load much of the program for each batch. */
+  #leastCostOf(flow: Flow) {
+    return leastCosts.getOrInsertComputed(flow, () =>
+      costOf(flow, this.around.profile?.countsOf(flow.code.id, flow.blocks.length), ({ x }) =>
+        x.known ? { size: 0, runs: 0 } : undefined,
+      ),
+    );
+  }
   #costOf(flow: Flow, depth = 0): Cost | undefined {
     if (costs.has(flow) || depth > 8) return costs.get(flow);
     costs.set(flow, undefined);
     const cost = costOf(flow, this.around.profile?.countsOf(flow.code.id, flow.blocks.length), ({ x }) => {
       const callee = x.known && !x.spread && this.around.otherFunction(x.known.id);
-      const inner = callee && !callee.resume && this.#costOf(callee, depth + 1);
-      return inner && inner.size <= MEDIUM && inner.runs <= TINY ? inner : undefined;
+      const inner = callee && !callee.resume && isTiny(this.#leastCostOf(callee)) && this.#costOf(callee, depth + 1);
+      return inner && isTiny(inner) ? inner : undefined;
     });
     return (costs.set(flow, cost), cost);
   }
@@ -3729,6 +3738,7 @@ export class PartEmitter {
       size * (this.around.forecast?.callersOf(id) ?? Infinity) <= MEDIUM;
     const flow = this.around.otherFunction(id);
     if (!flow || flow.resume || flow.lowering.runsOnce(flow.lowering.fn)) return;
+    if (this.#leastCostOf(flow).size > Math.max(limit, profile ? 2 * MEDIUM : MEDIUM)) return;
     const instrs = flow.blocks.flatMap(b => b.instrs);
     const cost = this.#costOf(flow)!;
     const { size } = cost;

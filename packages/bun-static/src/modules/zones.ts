@@ -10,10 +10,6 @@ import { resolveAlone, type Edit } from "../sloppy";
 import { unitsOf } from "./awaits";
 import { define, isTarget, loaderOf, transpile } from "./file";
 
-/** A larger file is a bundle itself. */
-const MAX_FILE = 1_000_000;
-/** A flag is set at run time, so what follows it cannot be prebuilt. A larger program only checks the constants that need none. */
-const MAX_WITH_FLAGS = 1_000_000;
 const CALLS_BACK =
   /^(forEach|map|flatMap|filter|some|every|find\w*|reduce\w*|sort|toSorted|from|groupBy|replace\w*|Promise)$/;
 const WHOLE = /(Statement|Declaration)$/;
@@ -97,13 +93,10 @@ export class DeadZones {
     /** The files whose variables count. */
     private paths = /^/,
   ) {}
-  #textAt(position: number) {
-    return this.origins.map.sourcesContent[this.origins.fileAt(position)] ?? "";
-  }
 
   /** For each statement of the top level, in order. */
   add(s: Node, level = this.#levels[0]) {
-    if (/^(Import|Export)/.test(s.type) || this.#textAt(s.end - 1).length > MAX_FILE) return;
+    if (/^(Import|Export)/.test(s.type)) return;
     const { callee, arguments: [wrapper] = [] } = s.declarations?.[0].init ?? {};
     if (callee?.name === "__commonJS" && wrapper?.type === "FunctionExpression") {
       this.#levels.push((level = { variables: new Map(), steps: [] }));
@@ -247,14 +240,13 @@ export class DeadZones {
         .get(origins.lineAt(v.at))
         ?.find(({ name }) => name === (/_default\d*$/.test(v.name) ? "default" : origins.wordAt(v.at)));
       if (!original || (original.isInlined && origins.fileAt(n.start) === file)) continue;
-      const isLarge = this.source.length > MAX_WITH_FLAGS;
-      if (isLarge && !original.isObject) continue;
-      const flag = isLarge
+      const flag = original.isObject
         ? n.name
         : flags.getOrInsertComputed(v, () => {
             const name = stem + flags.size;
             if (!v.isDeclared) added += `var ${name};\n`;
-            return (edits.push([v.ready, v.ready, `, ${name} = true`]), name);
+            // The outline would take `true` for state, and then nothing that reads it could be prebuilt.
+            return (edits.push([v.ready, v.ready, `, ${name} = 1`]), name);
           });
       const checked = `(${flag} || ${stem}(${JSON.stringify(origins.wordAt(n.start) || original.name)}), ${n.name})`;
       edits.push([n.start, n.end, n.parent.shorthand ? `${n.name}: ${checked}` : checked]);

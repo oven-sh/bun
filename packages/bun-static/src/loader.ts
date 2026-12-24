@@ -55,8 +55,6 @@ export const runsScripts = (source: string) => source.includes("runInThisContext
 /** In front of what may be an import or an export, so that those are found without another parse of everything. */
 export const LINK = `/*${crypto.randomUUID()}*/`;
 
-/** A larger bundle only has the dead zones of modules/zones.ts. All would cost it code and the outline of its variables. */
-const MAX_EXACT_SOURCE = 1_000_000;
 const ASKS_FOR_RELATIVES =
   /\bmodule\d*\)?\??\.(parent|children|loaded|paths?|id|filename)\b|\brequire\.main\b|__require\.main\b|\.mainModule\b/;
 export const asksForRelatives = (source: string) =>
@@ -331,7 +329,6 @@ export function emulateLoader(
   /** Whether the exports of a CommonJS file may be the result of that converter. */
   let exportsNamespace = false;
 
-  const isExact = source.length < MAX_EXACT_SOURCE;
   for (const s of statementsOf(source)) {
     const comment =
       isBundled &&
@@ -368,8 +365,7 @@ export function emulateLoader(
     // The bundler does not rename a variable that hides a helper which is not needed there.
     if (imports.length > earlierImports && hasInCode(text(s), /\b__toESM = |\bfunction __toESM\(/g))
       imports.length = earlierImports;
-    if (isBundled && isExact && !file.includes("/node_modules/"))
-      (wrapper ? wrapper.body.body : [s]).forEach(restoreKeyword);
+    if (isBundled && !file.includes("/node_modules/")) (wrapper ? wrapper.body.body : [s]).forEach(restoreKeyword);
     if (wrapper) visitFile(s, id.name, wrapper);
     if (converter && wrapper?.params?.[1])
       exportsNamespace ||= text(s).includes("__toCommonJS(") && /\.exports = (?!\{|function|class )/.test(text(s));

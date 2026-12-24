@@ -775,3 +775,43 @@ group("declarations that the build evaluates", () => {
     }),
   );
 });
+
+group("large programs", () => {
+  /** With a package of so many megabytes. */
+  const large = (size: number, files: Files, [[entry, text]] = Object.entries(files)) => ({
+    ...files,
+    [entry]: text + (entry.endsWith(".cjs") ? 'require("padding");' : 'import "padding";'),
+    "node_modules/padding/index.js": `globalThis.text = "${Buffer.alloc(size * 1e6, "word ")}";`,
+  });
+  const tried = (code: string) => `try { console.log(${code}); } catch (error) { console.log(error.name); }`;
+  const zones = `function read(n) { return n ? text : count; }
+    ${tried("read(0)")} ${tried("read(1)")}
+    let count = process.argv[9];
+    const text = [1].join();
+    console.log(read(0), read(1));`;
+  agrees(
+    "dead zones of the entry",
+    [USUAL, SEALED],
+    large(
+      2,
+      esm(`const readers = new Map([[1, () => n]]); ${tried("readers.get(1)()")} ${tried("n = 5")}
+      let n = process.argv.length; console.log(n);`),
+    ),
+  );
+  agrees(
+    "dead zones of packages and cycles",
+    [USUAL, SEALED],
+    large(
+      2,
+      lazy({
+        "a.mjs": `import "p"; import "./b.mjs"; export const n = [1].join();`,
+        "b.mjs": `import { n } from "./a.mjs"; ${tried("n")}`,
+        "node_modules/p/index.mjs": zones,
+      }),
+    ),
+  );
+  agrees("dead zones of a large file", [USUAL], {
+    "main.mjs": `import "p";`,
+    "node_modules/p/index.mjs": `${zones} // ${Buffer.alloc(2e6, "word ")}`,
+  });
+});

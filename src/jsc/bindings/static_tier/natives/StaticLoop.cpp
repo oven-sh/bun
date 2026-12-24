@@ -111,6 +111,7 @@ void describe()
 namespace Loop {
 static int64_t connectionCount();
 static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20);
+static bool waitsInVain();
 }
 
 #include "StaticMemory.h"
@@ -288,6 +289,28 @@ constexpr int largeInput = 32 << 10;
 static bool goesOnAnyway(us_socket_t* socket)
 {
     return uws_socket_is_h2(socket) && socket != lastHolder && (Admission::isShort() || (Admission::pacedFrom && Admission::isPaced(MonotonicTime::now()))) && !uws_h2_fills_memory(socket, largeInput);
+}
+extern "C" bool uws_h2_is_used();
+extern "C" bool uws_socket_awaits_request(us_socket_t*, bool onlyFirst);
+// Whether only new clients wait, and no other has anything under way. Their sessions would pile up requests meanwhile, and then go on anyway.
+static bool waitsInVain()
+{
+    // Work may outlast its request. If that is what fills the memory, one pause soon follows another.
+    static MonotonicTime askedAt;
+    auto now = MonotonicTime::now();
+    if (now < std::exchange(askedAt, now) + 2_s || !uws_h2_is_used() || (clients && !clients->isEmpty()))
+        return false;
+    double length = (now - Admission::pausedAt).milliseconds();
+    auto isUnderWay = [&](us_socket_t* socket) {
+        bool waits = Admission::wasKeptWaiting(socket->p.state.fd, length);
+        return uws_socket_is_h2(socket) ? waits || holds(socket) || Network::openStreams(socket) : !uws_socket_awaits_request(socket, waits);
+    };
+    for (auto* loop : { Network::servingInEngine, loopOfLodger })
+        for (auto* group = loop ? loop->data.head : nullptr; group; group = group->next)
+            for (auto* socket = group->head_sockets; socket; socket = socket->next)
+                if (Network::isClient(socket) && isUnderWay(socket))
+                    return false;
+    return true;
 }
 
 static int admitsPoll(us_poll_t* poll, int isBroken)

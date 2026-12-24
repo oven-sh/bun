@@ -310,7 +310,7 @@ NEVER_INLINE static void reviewPause()
         bool areLight = (charge(level), credit > 0);
         // Where the buffers of sockets count, waiting may be what fills the memory.
         bool doesHarm = level.queued - lastPause.queued > std::max<int64_t>(level.left / 2, 1 << 20);
-        if (!areLight && !doesHarm && (isNew || now < pausedAt + patience))
+        if (!areLight && !doesHarm && (isNew || now < pausedAt + patience) && (level.left < lastResort(level) || !Loop::waitsInVain()))
             return void(reliefIsDue = std::min(now + std::max(2 * (now - start), 10_ms), pausedAt + patience));
         threshold = lower;
         if (int64_t veryLast = lastResort(level) / 4; level.left < (areLight ? veryLast : lastResort(level))) {

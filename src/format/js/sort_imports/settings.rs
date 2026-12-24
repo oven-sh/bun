@@ -320,14 +320,13 @@ impl Settings {
                     Some(b"inline") => Some(TypeOrder::Inline),
                     Some(value) => return Err(invalid(b"organizeImportsTypeOrder", value)),
                 },
-                jsx_needs_import: matches!(
-                    self.get(b"tsconfig.jsx"),
-                    Some(b"react" | b"react-native")
-                ),
                 jsx_namespace: (self.get(b"tsconfig.jsxFactory").map(first_name))
                     .or_else(|| self.get(b"tsconfig.reactNamespace"))
-                    .unwrap_or(b"React")
-                    .into(),
+                    .or_else(|| match self.get(b"tsconfig.jsx")? {
+                        b"react" | b"react-native" => Some(b"React"),
+                        _ => None,
+                    })
+                    .map(Box::from),
                 jsx_fragment_factory: self
                     .get(b"tsconfig.jsxFragmentFactory")
                     .map(|it| first_name(it).into()),

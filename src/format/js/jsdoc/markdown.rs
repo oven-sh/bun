@@ -3,7 +3,7 @@
 use super::embedded::{format_embedded_js, format_embedded_language, is_js_ts_lang};
 use super::line_buffer::LineBuffer;
 use super::markers::{ListMarker, list_marker};
-use super::normalize::{append_trailing_dot, capitalize_first};
+use super::normalize::{append_trailing_dot, capitalize_first, touches_word};
 use super::text::{lines, parse_index, push_number, push_spaces, trim_start_matches};
 use super::wrap::{format_table_block, wrap_paragraph, wrap_plain_paragraphs};
 use crate::markdown::ast::{Kind, Node, NodeId, ReferenceType, Tree};
@@ -115,6 +115,37 @@ fn needs_markdown_parsing(text: &[u8]) -> bool {
 /// Prefix of the placeholder that replaces a `{@link ...}` while the text is parsed. It looks like a word.
 const PLACEHOLDER_PREFIX: &[u8] = b"\x02JDLNK";
 
+/// Replaces the spaces of `[a](<b c>)` while lines are wrapped: with a line break there it's no link.
+const UNBREAKABLE_SPACE: u8 = 0x03;
+
+pub(super) fn may_have_fence(text: &[u8]) -> bool {
+    strings::contains(text, b"```") || strings::contains(text, b"~~~")
+}
+
+/// For each line of `text`, true if it's in a fenced code block, below the opening fence.
+fn fenced_lines(text: &[u8]) -> impl Iterator<Item = bool> {
+    let mut tree = Tree::default();
+    if may_have_fence(text) {
+        crate::markdown::parse_plain(text, &mut tree);
+    }
+    let mut blocks = tree.nodes;
+    blocks.retain(|it| {
+        // Indented by four spaces, a fence starts other kinds of code.
+        matches!(it.kind, Kind::Code | Kind::InlineCode)
+            && matches!(
+                text[it.start as usize..].trim_ascii_start(),
+                [b'`', b'`', b'`', ..] | [b'~', b'~', b'~', ..]
+            )
+    });
+    let mut next_line = 0;
+    strings::split(text, b"\n").map(move |line| {
+        let start = next_line;
+        next_line += line.len() as u32 + 1;
+        let opened = &blocks[..blocks.partition_point(|it| it.start < start)];
+        opened.last().is_some_and(|it| start < it.end)
+    })
+}
+
 /// Rewrites `text` line by line. `change` appends a line's replacement and returns true, or returns false to keep the
 /// line.
 fn map_lines<'a>(
@@ -137,6 +168,23 @@ fn map_lines<'a>(
     } else {
         Cow::Borrowed(text)
     }
+}
+
+/// True if `test` holds for a line of `text` outside fenced code.
+pub(super) fn any_line_outside_fences(text: &[u8], test: impl Fn(&[u8]) -> bool) -> bool {
+    (lines(text).zip(fenced_lines(text))).any(|(line, is_fenced)| !is_fenced && test(line))
+}
+
+/// [`fenced_lines`], also below a fence that four spaces hide from Markdown. Empty if there's no fence.
+pub(super) fn fenced_lines_at_any_indent(text: &[u8]) -> Vec<bool> {
+    if !may_have_fence(text) {
+        return Vec::new();
+    }
+    let trimmed = strings::split(text, b"\n").map(strings::trim_unicode_whitespace);
+    let trimmed = super::text::join(trimmed, b"\n");
+    (fenced_lines(text).zip(fenced_lines(&trimmed)))
+        .map(|(as_written, trimmed)| as_written || trimmed)
+        .collect()
 }
 
 /// `1- foo` becomes `1. foo`.
@@ -180,6 +228,19 @@ fn convert_star_list_markers(text: &[u8]) -> Bytes<'_> {
         out.extend_from_slice(after_star);
         true
     })
+}
+
+/// Both of the above, except in fenced code.
+fn normalize_list_markers(text: &[u8]) -> Bytes<'_> {
+    let ordered = normalize_legacy_ordered_list_markers(text);
+    let changed = convert_star_list_markers(&ordered);
+    if *changed == *text {
+        return Cow::Borrowed(text);
+    }
+    // A fence behind `1- ` only opens a block in the changed text.
+    let lines = (lines(text).zip(lines(&changed)).zip(fenced_lines(&changed)))
+        .map(|((written, changed), is_fenced)| if is_fenced { written } else { changed });
+    Cow::Owned(super::text::join(lines, b"\n"))
 }
 
 /// Replaces each `{@link ...}` with a placeholder of the same length. Also returns the links that were replaced.
@@ -255,29 +316,48 @@ fn restore_placeholders(text: Vec<u8>, placeholders: &[&[u8]]) -> Vec<u8> {
     result
 }
 
-// ───────────────────────────── inline content ─────────────────────────────
-
-/// Prettier's `getMinNotPresentContinuousCount`, for backticks.
-fn min_not_present_backtick_run(text: &[u8]) -> usize {
-    let mut present: Vec<bool> = Vec::new();
-    let mut current = 0usize;
-    for &byte in text.iter().chain(b" ") {
-        if byte == b'`' {
-            current += 1;
-        } else if current > 0 {
-            if present.len() <= current {
-                present.resize(current + 1, false);
-            }
-            present[current] = true;
-            current = 0;
+/// `__text__` becomes `**text**`, `*text*` becomes `_text_`.
+pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
+    if !strings::contains(text, b"__") && !strings::contains_char(text, b'*') {
+        return Cow::Borrowed(text);
+    }
+    let (protected, placeholders) = protect_jsdoc_links(text);
+    let fenced = fenced_lines_at_any_indent(&protected);
+    let mut without_code = protected.to_vec();
+    for (line, is_fenced) in without_code.split_mut(|it| *it == b'\n').zip(fenced) {
+        let markers = line.iter_mut().filter(|it| matches!(it, b'*' | b'_'));
+        markers.filter(|_| is_fenced).for_each(|it| *it = b'x');
+    }
+    let mut tree = Tree::default();
+    if crate::markdown::parse_plain(&without_code, &mut tree).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut bytes = protected.into_owned();
+    let spans = |kind| {
+        let nodes = tree.nodes.iter().filter(move |it| it.kind == kind);
+        nodes.map(|it| (it.start as usize, it.end as usize))
+    };
+    for (start, end) in spans(Kind::Strong) {
+        if let Some([a @ b'_', b, .., c, d]) = bytes.get_mut(start..end) {
+            (*a, *b, *c, *d) = (b'*', b'*', b'*', b'*');
         }
     }
-    present
-        .iter()
-        .skip(1)
-        .position(|is_present| !is_present)
-        .map_or_else(|| present.len().max(1), |at| at + 1)
+    for (start, end) in spans(Kind::Emphasis) {
+        // Two in a row are strong emphasis.
+        let touches_underscore = bytes[..start].ends_with(b"_") || bytes[end..].starts_with(b"_");
+        if !touches_underscore
+            && !touches_word(&bytes, start, end)
+            && let [opening @ b'*', content @ .., closing] = &mut bytes[start..end]
+            && !content.starts_with(b"_")
+            && !content.ends_with(b"_")
+        {
+            (*opening, *closing) = (b'_', b'_');
+        }
+    }
+    Cow::Owned(restore_placeholders(bytes, &placeholders))
 }
+
+// ───────────────────────────── inline content ─────────────────────────────
 
 struct Serializer<'a> {
     tree: &'a Tree,
@@ -287,6 +367,7 @@ struct Serializer<'a> {
     capitalize: bool,
     description_with_dot: bool,
     prefer_code_fences: bool,
+    text_of: TextOf,
     wrapping: LineWrappingStyle,
     format_options: &'a FormatOptions,
     stack: &'a Stack,
@@ -319,7 +400,11 @@ impl<'a> Serializer<'a> {
     /// `](url "title")`
     fn push_destination(&self, node: &Node, out: &mut Vec<u8>) {
         out.extend_from_slice(b"](");
+        let start = out.len();
         out.extend_from_slice(self.str(node.value));
+        if out[start..].trim_ascii_start().starts_with(b"<") {
+            strings::replace_char_in_place(&mut out[start..], b' ', UNBREAKABLE_SPACE);
+        }
         if !node.second.is_null() {
             out.extend_from_slice(b" \"");
             out.extend_from_slice(self.str(node.second));
@@ -350,6 +435,15 @@ impl<'a> Serializer<'a> {
         let Some(node) = self.node(id) else {
             return;
         };
+        // An escaped end is decoded, so that `write_formatted` leaves the comment as it is.
+        if node.kind == Kind::Text {
+            let start = out.len();
+            crate::markdown::unescape(self.str(node.value), out);
+            if strings::contains(&out[start.saturating_sub(1)..], b"*/") {
+                return;
+            }
+            out.truncate(start);
+        }
         let wrapped = |marker: &[u8], out: &mut Vec<u8>| {
             out.extend_from_slice(marker);
             self.collect_children(id, out, inside_link);
@@ -357,12 +451,15 @@ impl<'a> Serializer<'a> {
         };
         match node.kind {
             Kind::Text | Kind::Html => out.extend_from_slice(self.str(node.value)),
+            Kind::Emphasis if touches_word(self.source, node.start as usize, node.end as usize) => {
+                wrapped(b"*", out);
+            }
             Kind::Emphasis => wrapped(b"_", out),
             Kind::Strong => wrapped(b"**", out),
             Kind::Delete => wrapped(b"~~", out),
             Kind::InlineCode => {
                 let value = self.str(node.value);
-                let delimiter_len = min_not_present_backtick_run(value);
+                let delimiter_len = crate::markdown::code_span_fence_len(value, node);
                 let is_space_or_newline = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\n'));
                 let needs_padding = value.starts_with(b"`")
                     || value.ends_with(b"`")
@@ -571,14 +668,20 @@ impl<'a> Serializer<'a> {
             }
             Kind::Definition => {
                 let out = lines.begin_line();
+                let start = out.len();
                 out.push(b'[');
                 out.extend_from_slice(self.str(if node.third.is_null() {
                     node.identifier
                 } else {
                     node.third
                 }));
-                out.extend_from_slice(b"]: ");
-                out.extend_from_slice(self.str(node.value));
+                out.extend_from_slice(b"]:");
+                let written = self.source[node.start as usize..].strip_prefix(&out[start..]);
+                let url = self.str(node.value);
+                out.extend(match written.map(<[u8]>::trim_ascii_start) {
+                    Some([b'<', ..]) => [b" <", url, b">"].concat(),
+                    _ => [b" ", url].concat(),
+                });
             }
             Kind::Html => {
                 for line in super::text::lines(self.str(node.value)) {
@@ -791,6 +894,10 @@ impl<'a> Serializer<'a> {
                             }
                         } else if !line.is_empty() {
                             push_spaces(out, indent);
+                            // A paragraph comes indented.
+                            if kind != Some(Kind::Paragraph) {
+                                push_spaces(out, marker_width);
+                            }
                             out.extend_from_slice(line);
                         }
                     }
@@ -863,12 +970,40 @@ impl<'a> Serializer<'a> {
             _ => format_embedded_js(value, width, self.format_options),
         }
         .map_or(Cow::Borrowed(value), Cow::Owned);
-        if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences {
-            lines.push([b"```", lang.unwrap_or_default()].concat());
+        let rest = self.source.get(code.start as usize..).unwrap_or_default();
+        let before = self.tree.kind(code.previous);
+        // Without the fence, the next run would take the code for text, or such lines for list items.
+        let needs_fence = || {
+            matches!(rest.first(), Some(b'`' | b'~'))
+                && (self.text_of == TextOf::Tag
+                    || matches!(before, None | Some(Kind::List | Kind::ThematicBreak)))
+                || matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
+                || matches!(
+                    normalize_legacy_ordered_list_markers(&formatted),
+                    Cow::Owned(_)
+                )
+        };
+        if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences || needs_fence() {
+            // As written: the node has the escapes resolved.
+            let info = lang
+                .and_then(|_| strings::split(rest, b"\n").next())
+                .map_or(&[][..], |line| {
+                    let is_fence = |c| line.first().is_some_and(|&it| c == char::from(it));
+                    strings::trim_unicode_whitespace(trim_start_matches(line, is_fence))
+                });
+            let unit = match strings::contains_char(info, b'`') {
+                true => b'~',
+                false => b'`',
+            };
+            let closing_lines = (super::text::lines(&formatted).map(<[u8]>::trim_ascii))
+                .filter(|line| line.iter().all(|&byte| byte == unit));
+            let longest = closing_lines.map(<[u8]>::len).max().unwrap_or(0);
+            let fence = vec![unit; (longest + 1).max(3)];
+            lines.push([&fence[..], info].concat());
             for line in super::text::lines(&formatted) {
                 lines.push(line);
             }
-            lines.push(b"```");
+            lines.push(fence);
             return;
         }
         // Without a language it's indented by exactly four spaces.
@@ -913,12 +1048,18 @@ fn is_block_kind(kind: Kind) -> bool {
     )
 }
 
+#[derive(Copy, Clone, PartialEq)]
+pub(super) enum TextOf {
+    Comment,
+    Tag,
+}
+
 /// Wraps `text` into lines of at most `max_width` columns. The first line gets `tag_string_length` fewer.
 pub(super) fn format_description(
     text: &[u8],
     max_width: usize,
     tag_string_length: usize,
-    capitalize: bool,
+    text_of: TextOf,
     format_options: &FormatOptions,
     stack: &Stack,
 ) -> Vec<u8> {
@@ -926,6 +1067,8 @@ pub(super) fn format_description(
         return Vec::new();
     }
     let jsdoc_options = format_options.jsdoc.as_ref();
+    let capitalize =
+        text_of == TextOf::Comment && jsdoc_options.is_some_and(|it| it.capitalize_descriptions);
     let description_with_dot = jsdoc_options.is_some_and(|it| it.description_with_dot);
     let wrapping = jsdoc_options.map_or(LineWrappingStyle::Greedy, |it| it.line_wrapping_style);
 
@@ -957,8 +1100,7 @@ pub(super) fn format_description(
         return out;
     }
 
-    let text = normalize_legacy_ordered_list_markers(text);
-    let text = convert_star_list_markers(&text);
+    let text = normalize_list_markers(text);
     let (protected, placeholders) = protect_jsdoc_links(&text);
     let mut tree = Tree::default();
     let Some(root) = crate::markdown::parse_plain(&protected, &mut tree) else {
@@ -971,11 +1113,14 @@ pub(super) fn format_description(
         capitalize,
         description_with_dot,
         prefer_code_fences: jsdoc_options.is_some_and(|it| it.prefer_code_fences),
+        text_of,
         wrapping,
         format_options,
         stack,
     };
     let mut lines = LineBuffer::new();
     serializer.serialize_children(root, 0, tag_string_length, &mut lines);
-    restore_placeholders(lines.into_bytes(), &placeholders)
+    let mut text = lines.into_bytes();
+    strings::replace_char_in_place(&mut text, UNBREAKABLE_SPACE, b' ');
+    restore_placeholders(text, &placeholders)
 }

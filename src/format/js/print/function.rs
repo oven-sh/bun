@@ -2,7 +2,7 @@ use super::arrow_function_expression::{FormatMaybeCachedFunctionBody, FunctionCa
 use super::block_statement::is_empty_block;
 use super::parameters::FormatFormalParameters;
 use super::program::FormatStatements;
-use super::semicolon::OptionalSemicolon;
+use super::semicolon::{OptionalSemicolon, SemicolonInsteadOfBody};
 use super::type_parameters::type_parameters;
 use crate::js::format::{
     ExprOptions, FormatTypeAnnotation, format_node, identifier, write_expression,
@@ -105,6 +105,8 @@ pub(crate) fn write_function<'a>(
                 }
             ]
         );
+    } else if let Node::Stmt(statement) = func.owner() {
+        write!(f, SemicolonInsteadOfBody(statement));
     } else {
         write!(f, OptionalSemicolon);
     }

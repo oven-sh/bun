@@ -4,6 +4,7 @@
 
 use super::Parser;
 use super::error::{ErrorKind, SyntaxError};
+use super::printer::Words;
 use crate::text::CommentKind;
 use bun_core::strings;
 
@@ -997,6 +998,7 @@ impl<'a> Tokenizer<'a, '_> {
         let parts = self.consume_prefix_and_name(is_name_end)?;
         *open_token = Some(self.end_token(parts)?);
         self.skip_whitespace();
+        let mut template_tag = None;
         loop {
             if self.parser.tokenizes_angular_syntax() {
                 let comment_start = self.pos;
@@ -1012,12 +1014,30 @@ impl<'a> Tokenizer<'a, '_> {
             if is_attribute_terminator(self.peek()) {
                 break;
             }
+            let attribute_start = self.pos;
             let (name, value) = self.consume_attribute()?;
             let text = self.text;
+            let unquoted = match self.tokens.last().map(|it| it.kind) {
+                Some(TokenType::AttrQuote) => &text[attribute_start..name.end as usize],
+                _ => &text[attribute_start..self.pos],
+            };
+            for rest in (0..unquoted.len()).map(|at| &unquoted[at..]) {
+                template_tag = match template_tag {
+                    Some((_, closing)) => template_tag.filter(|_| !rest.starts_with(closing)),
+                    None => (Words::TAGS.into_iter()).find(|it| rest.starts_with(it.0)),
+                };
+            }
             self.attributes.push(LexedAttribute {
                 name: name.of(text),
                 value: value.map(|value| value.of(text)),
             });
+        }
+        // The `>` of `{% if a > b %}` or `a=<%= b %>` isn't the end of the start tag.
+        if let Some((opening, closing)) = template_tag
+            && let Some(rest) = strings::split(&self.text[self.pos - 1..], opening).next()
+            && strings::contains(rest, closing)
+        {
+            return Err(self.error(start));
         }
         let kind = if self.attempt_char_code(47) {
             TokenType::TagOpenEndVoid

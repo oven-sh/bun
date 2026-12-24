@@ -22,6 +22,8 @@ pub(crate) struct FormatJsArrowFunctionExpressionOptions {
     pub(crate) call_argument_layout: Option<GroupedCallArgumentLayout>,
     /// Controls whether the formatted output is cached so it can be written again.
     pub(crate) cache_mode: FunctionCacheMode,
+    /// An arrow function around it writes what goes before the `)` of the call. Prettier writes the comma twice.
+    pub(crate) is_closed_by_outer_arrow: bool,
 }
 
 /// The call argument that's hugged: printed right after the `(` or right before the `)`, while the others stay on one
@@ -176,7 +178,10 @@ fn write_arrow<'a>(
 
     let format_body = FormatArrowBody {
         arrow: tail,
-        options,
+        options: FormatJsArrowFunctionExpressionOptions {
+            is_closed_by_outer_arrow: options.is_closed_by_outer_arrow || !is_body_on_same_line,
+            ..options
+        },
         has_own_line_comment,
     };
     // Prettier's `bodyComments`: the trailing comments of the arrow functions after the first in a chain.
@@ -195,9 +200,10 @@ fn write_arrow<'a>(
             }
             return write!(f, [space(), format_body, format_body_comments]);
         }
-        let trailing_comma = expand_last_arg.then_some(FormatTrailingCommas::All);
+        let closes_call = expand_last_arg && !options.is_closed_by_outer_arrow;
+        let trailing_comma = closes_call.then_some(FormatTrailingCommas::All);
         // The `)` of the call, or the `}` in JSX, goes on its own line if the body does.
-        let should_add_soft_line = (expand_last_arg
+        let should_add_soft_line = (closes_call
             || matches!(e.ast_parent(), AstNodes::JSXExpressionContainer(_)))
             && !f.comments().has_comments(arrow.as_ast_nodes());
         let trailing_line = should_add_soft_line.then_some(soft_line_break());
@@ -394,13 +400,15 @@ fn may_break_after_short_prefix<'a>(body: Expr<'a>, f: &Formatter<'a>) -> bool {
         ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Jsx(_) => true,
         ExprKind::Fn(func) => func.is_arrow(),
         ExprKind::Template(_) | ExprKind::TaggedTemplate(_) => {
-            let html = crate::html::in_js::label(body, f);
-            html != Some(crate::html::in_js::Label::EmbedWithoutHug)
-                && (html.is_some()
-                    || is_multiline_and_starts_on_same_line(body, f.source_text())
-                    || crate::css::embed::has_embed_label(body, f)
-                    || crate::graphql::embed::has_embed_label(body, f)
-                    || crate::markdown::embed::has_embed_label(body, f))
+            use crate::html::in_js::{Label, has_label};
+            match is_multiline_and_starts_on_same_line(body, f.source_text())
+                || crate::css::embed::has_embed_label(body, f)
+                || crate::graphql::embed::has_embed_label(body, f)
+                || crate::markdown::embed::has_embed_label(body, f)
+            {
+                true => !has_label(body, &[Label::EmbedWithoutHug], f),
+                false => has_label(body, &[Label::Embed], f),
+            }
         }
         _ => false,
     }

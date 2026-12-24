@@ -836,20 +836,16 @@ impl<'a> Printer<'a, '_> {
                         printer.sink.start_without_lines();
                     }
                     printer.print_value(statement, *value, None);
+                    // `var(--a) b` needs the comma of `--a: c,`. Prettier and oxfmt drop it.
+                    if statement.is_custom_property() && statement.values.ends_with_comma(*value) {
+                        printer.sink.token(",");
+                    }
                     if is_without_lines {
                         printer.sink.end_without_lines();
                     }
-                    // `$a: 1,` is a one-item list in SCSS, and oxfmt keeps the comma.
-                    if printer.flavor == Flavor::Oxfmt
-                        && node.prop.starts_with(b"$")
-                        && bun_core::strings::trim_js_whitespace_end(printer.context.of(raw.value))
-                            .ends_with(b",")
-                        && top_level_group(statement.values, *value).is_none_or(|group| {
-                            let it = statement.values.node(group);
-                            it.kind != ValueKind::ParenGroup
-                                || it.open != 0
-                                || statement.values.groups(group).len() == 1
-                        })
+                    if (printer.flavor == Flavor::Oxfmt || printer.syntax() == Syntax::Scss)
+                        && is_scss_variable(&node.prop)
+                        && is_list_of_one(statement, *value)
                     {
                         printer.sink.token(",");
                     }
@@ -1194,6 +1190,12 @@ impl<'a> Printer<'a, '_> {
                 self.sink.start_group(false);
                 self.sink.token(" ");
                 self.print_value(statement, value, None);
+                if self.syntax() == Syntax::Scss
+                    && (is_control_directive || matches!(node.name, b"return" | b"debug"))
+                    && is_list_of_one(statement, value)
+                {
+                    self.sink.token(",");
+                }
                 match (is_control_directive, has_parens) {
                     (false, _) => {}
                     (true, true) => self.sink.token(" "),
@@ -1847,6 +1849,29 @@ pub(crate) fn top_level_group(values: &Values, root: ValueId) -> Option<ValueId>
     let value = Some(values.node(root.group))
         .filter(|value| root.kind == ValueKind::Root && value.kind == ValueKind::Value)?;
     Some(value.group)
+}
+
+/// `$a`, `module.$a`
+fn is_scss_variable(prop: &[u8]) -> bool {
+    prop.starts_with(b"$")
+        || bun_core::strings::contains(prop, b".$") && !bun_core::strings::contains(prop, b"#{")
+}
+
+/// `$a: 1,` and `@each $a, $b in $c,` have a one-item list in SCSS.
+fn is_list_of_one(statement: Statement<'_, '_>, root: ValueId) -> bool {
+    let values = statement.values;
+    let has_in = |&group: &ValueId| {
+        (values.groups(group).iter()).any(|&it| values.value(it).is_some_and(|it| it == b"in"))
+    };
+    values.node(values.node(root).group).ends_with_comma
+        && top_level_group(values, root).is_none_or(|group| {
+            let it = values.node(group);
+            it.kind != ValueKind::ParenGroup
+                || it.open != 0
+                || values.groups(group).len() == 1
+                || statement.node().name == b"each"
+                    && values.groups(group).last().is_some_and(has_in)
+        })
 }
 
 /// `-apple-system`, `+3em`: postcss-value-parser treats a sign that isn't at the start of a value as an operator, so

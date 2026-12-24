@@ -60,6 +60,8 @@ bitflags::bitflags! {
         const PRESERVES_CONTENT = 1 << 15;
         /// Set on an element in a Vue file that has `v-pre` or an ancestor with `v-pre`.
         const IS_IN_V_PRE = 1 << 16;
+        /// The text ends in this element, in `<body>`, and in an element that HTML doesn't let end there.
+        const IS_LEFT_OPEN = 1 << 17;
     }
 }
 

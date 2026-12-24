@@ -24,7 +24,7 @@ src/server.ts
 Formatted 2 files, 2 unchanged [3.47ms]
 ```
 
-`bun fmt` rewrites the files in the current directory that need it and prints their names. It skips `node_modules`, anything in your `.gitignore` or `.git/info/exclude`, minified files (`*.min.js`, `*.min.css`) and lock files such as `package-lock.json`.
+`bun fmt` rewrites the files in the current directory that need it and prints their names. It skips `node_modules`, anything in your `.gitignore` or `.git/info/exclude`, minified files (`*.min.js`, `*.min.css`) and lock files such as `package-lock.json`. A Handlebars template whose name says that it generates another language, such as `config.yaml.hbs` or `index.ts.hbs`, is left as it is.
 
 To format specific files, pass paths or globs.
 

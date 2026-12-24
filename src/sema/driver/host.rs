@@ -162,6 +162,14 @@ pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((to_native(directory).to_vec(), name))
 }
 
+/// The file that `extends` finds for `name`, which isn't a path, in the configuration file at `from`. The paths are native.
+pub fn resolve_config(name: &[u8], from: &[u8]) -> Option<Vec<u8>> {
+    let from = from_native(from);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&from));
+    let found = bun_sema::resolve::resolve_config(&disk, &session, name, &from)?;
+    Some(to_native(&found).to_vec())
+}
+
 /// What `require()` adds to `main` to find the file.
 pub const ENDS_OF_MAIN: [&[u8]; 3] = [b"", b".js", b"/index.js"];
 

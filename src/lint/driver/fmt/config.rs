@@ -31,6 +31,7 @@ use bun_lint::linter::write_json;
 use bun_lint::options::Json;
 use bun_paths::portable::from_portable_rooted;
 use bun_sema::util::FxHashMap;
+use bun_sema_driver::host::resolve_config;
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1003,6 +1004,7 @@ impl Frontend {
 }
 
 /// Adds the JSX settings from the `tsconfig.json` at `path`, after those of the files it extends.
+/// If one of them can't be found, read or parsed, no import is removed.
 fn read_tsconfig(path: &[u8], settings: &mut Settings) {
     struct Open {
         path: Vec<u8>,
@@ -1010,11 +1012,16 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
         /// The number of extended files processed so far.
         extended: usize,
     }
+    let has_unread_file = std::cell::Cell::new(false);
     let open = |path: Vec<u8>| {
-        let json = bun_lint::json::parse(&fs::read(&path).ok()?)?;
+        let text = fs::read(&path).ok();
+        let json = text.as_deref().and_then(bun_lint::json::parse);
+        if json.is_none() && text.is_none_or(|it| !it.trim_ascii().is_empty()) {
+            has_unread_file.set(true);
+        }
         Some(Open {
             path,
-            json,
+            json: json?,
             extended: 0,
         })
     };
@@ -1033,14 +1040,18 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
                 b"jsxFragmentFactory",
                 b"reactNamespace",
             ] {
-                if let Some(value) = (last.json)
-                    .get(b"compilerOptions")
-                    .and_then(|it| it.get(name))
-                    .and_then(Json::as_str)
-                {
-                    let name = [b"tsconfig.", name].concat();
-                    settings.retain(|it| it.0 != name);
-                    settings.push((name, value.to_vec()));
+                let value = (last.json.get(b"compilerOptions")).and_then(|it| it.get(name));
+                let key = [b"tsconfig.", name].concat();
+                // `null` takes back what an extended file sets.
+                if let Some(Json::String(_) | Json::Null) = value {
+                    settings.retain(|it| it.0 != key);
+                }
+                if let Some(value) = value.and_then(Json::as_str) {
+                    let value = match name {
+                        b"jsx" => value.to_ascii_lowercase(),
+                        _ => value.to_vec(),
+                    };
+                    settings.push((key, value));
                 }
             }
             chain.pop();
@@ -1064,13 +1075,20 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
                 .into_iter()
                 .find(|it| fs::is_file(it)),
             // A package.
-            false => paths::ancestors(directory)
-                .flat_map(|it| candidates(paths::join(&paths::join(it, b"node_modules"), name)))
-                .find(|it| fs::is_file(it)),
+            false => resolve_config(name, &paths::to_native(last.path.clone()))
+                .map(|it| paths::from_native(&it)),
         };
+        if found.is_none() {
+            has_unread_file.set(true);
+        }
         // Skip a file that's already in the chain, to avoid a cycle.
         let found = found.filter(|found| chain.iter().all(|it| it.path != *found));
         chain.extend(found.and_then(open));
+    }
+    // That file may name an import that JSX needs.
+    if has_unread_file.get() {
+        let name = b"organizeImportsSkipDestructiveCodeActions";
+        settings.push((name.to_vec(), b"true".to_vec()));
     }
 }
 
@@ -2037,6 +2055,14 @@ impl<'c> Configs<'c> {
             true => self.options_for(scope, path).ok()?.options.parser,
             false => None,
         }
+    }
+
+    /// True if `[[fmt.overrides]]` sets `parser` for the file at `path`. The project's Prettier isn't told about those.
+    pub(crate) fn has_parser_in_bunfig_override(&self, path: &[u8]) -> bool {
+        self.overrides.iter().any(|it| {
+            it.settings.iter().any(|it| it.0 == b"parser")
+                && it.matches(&paths::relative(&self.bunfig_base_directory, path))
+        })
     }
 
     pub(crate) fn may_set_parser(&self, scope: &Scope) -> bool {

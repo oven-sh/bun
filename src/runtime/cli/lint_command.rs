@@ -201,6 +201,9 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
         for (name, value) in git::Command::VARIABLES {
             variables.put(name, value);
         }
+        if let Some(index_file) = command.index_file {
+            variables.put(b"GIT_INDEX_FILE", index_file);
+        }
     };
     match run_to_end(argv, command.cwd, &adapt, &[command.input]) {
         Ok(result) => Ok(git::Finished {

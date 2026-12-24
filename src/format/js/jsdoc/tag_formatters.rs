@@ -4,19 +4,19 @@ use super::embedded::{
     embedded_options, format_embedded_js, format_type_via_formatter, is_js_ts_lang,
     update_template_depth,
 };
+use super::markdown::{fenced_lines_at_any_indent, normalize_markdown_emphasis};
 use super::normalize::{
-    append_trailing_dot, capitalize_first, normalize_markdown_emphasis, normalize_type,
-    normalize_type_preserve_quotes, normalize_type_return, strip_jsdoc_stars_preserve_newlines,
-    strip_optional_type_suffix,
+    append_trailing_dot, capitalize_first, normalize_type, normalize_type_preserve_quotes,
+    normalize_type_return, strip_jsdoc_stars_preserve_newlines, strip_optional_type_suffix,
 };
 use super::serialize::{
     JsdocFormatter, format_default_value, is_known_tag, is_named_generic_tag,
     should_preserve_description_verbatim, should_skip_description_formatting,
     strip_default_is_suffix,
 };
-use super::text::{lines, trim_start_matches};
+use super::text::{join, lines, trim_start_matches};
 use bun_core::strings;
-use bun_lint::ast::jsdoc::JSDocTag;
+use bun_lint::ast::jsdoc::{JSDocCommentPart, JSDocTag};
 use std::borrow::Cow;
 
 type Bytes<'a> = Cow<'a, [u8]>;
@@ -44,6 +44,41 @@ fn dedent_lines(text: &[u8], base_indent: usize) -> Vec<u8> {
     result
 }
 
+/// `comment.parsed_preserving_whitespace()`, but the indentation of the lines below the tag doesn't get into fenced
+/// code.
+fn parsed_with_whitespace(comment: JSDocCommentPart<'_>) -> Vec<u8> {
+    let text = comment.parsed_preserving_whitespace();
+    match strings::split_once_char(&text, b'\n') {
+        Some((first, rest)) if fenced_lines_at_any_indent(&text).contains(&true) => {
+            [first, b"\n", &dedent_lines(rest, usize::MAX)].concat()
+        }
+        _ => text,
+    }
+}
+
+/// `comment.parsed()`, but fenced code keeps its empty lines and its indentation.
+pub(super) fn parsed_keeping_code(comment: JSDocCommentPart<'_>) -> Vec<u8> {
+    let text = parsed_with_whitespace(comment);
+    let fenced = fenced_lines_at_any_indent(&text);
+    if fenced.is_empty() {
+        return comment.parsed();
+    }
+    let mut fence_indent = 0;
+    let lines = lines(&text).zip(fenced).filter_map(|(line, is_fenced)| {
+        let indent = line.len() - line.trim_ascii_start().len();
+        if is_fenced {
+            return Some(&line[indent.min(fence_indent)..]);
+        }
+        fence_indent = indent;
+        Some(strings::trim_unicode_whitespace(line)).filter(|it| !it.is_empty())
+    });
+    join(lines, b"\n")
+}
+
+fn starts_with_fence(text: &[u8]) -> bool {
+    fenced_lines_at_any_indent(text).get(1) == Some(&true)
+}
+
 /// True if there's an empty line between a tag and `raw`, the text that follows it.
 fn starts_with_blank_line(raw: &[u8]) -> bool {
     let rest = trim_start_matches(raw, |c| c == ' ');
@@ -61,13 +96,12 @@ fn split_dash(text: &[u8]) -> (bool, &[u8]) {
 
 /// Appends `. Default is `value``.
 fn push_default(out: &mut Vec<u8>, value: &[u8]) {
-    if !out.is_empty() {
-        out.extend_from_slice(if matches!(out.last(), Some(b'.' | b'!' | b'?')) {
-            b" "
-        } else {
-            b". "
-        });
-    }
+    out.extend_from_slice(match out.last() {
+        None => b"",
+        _ if fenced_lines_at_any_indent(out).last() == Some(&true) => b"\n\n",
+        Some(b'.' | b'!' | b'?') => b" ",
+        _ => b". ",
+    });
     out.extend_from_slice(b"Default is `");
     out.extend_from_slice(value);
     out.push(b'`');
@@ -322,7 +356,7 @@ impl JsdocFormatter<'_> {
             tag_line.extend_from_slice(&name);
         }
 
-        let desc_with_whitespace = comment_part.parsed_preserving_whitespace();
+        let desc_with_whitespace = parsed_with_whitespace(comment_part);
         let desc_normalized =
             normalize_markdown_emphasis(strings::trim_unicode_whitespace(&desc_with_whitespace));
         let desc_raw = strings::trim_unicode_whitespace(&desc_normalized);
@@ -336,12 +370,21 @@ impl JsdocFormatter<'_> {
             return;
         }
 
+        let len_as_written = desc_raw.len();
         // The default of `@template [T=Value]` is syntax.
-        let default_value_for_desc = default_value
-            .filter(|_| self.options.add_default_to_description && normalized_kind != b"template");
-        let desc_raw = match default_value_for_desc {
-            Some(_) => strings::trim_unicode_whitespace(strip_default_is_suffix(desc_raw)),
-            None => desc_raw,
+        let (desc_raw, default_value_for_desc) = default_value
+            .filter(|_| self.options.add_default_to_description && normalized_kind != b"template")
+            .and_then(|value| Some((strip_default_is_suffix(desc_raw)?, Some(value))))
+            .unwrap_or((desc_raw, None));
+        // Text that starts below the tag only gets a default if it had one.
+        let below_tag = |text: &[u8]| {
+            let mut text = text.to_vec();
+            if let Some(value) = default_value_for_desc
+                && desc_raw.len() < len_as_written
+            {
+                push_default(&mut text, value);
+            }
+            text
         };
         if desc_raw.is_empty() && default_value.is_none() {
             self.content_lines.push(tag_line);
@@ -350,7 +393,7 @@ impl JsdocFormatter<'_> {
         if starts_with_blank_line(&desc_with_whitespace) && !desc_raw.is_empty() {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
-            self.push_wrapped_desc(desc_raw);
+            self.push_wrapped_desc(&below_tag(desc_raw));
             return;
         }
         let (first_line, rest_of_desc) = match strings::split_once_char(desc_raw, b'\n') {
@@ -360,11 +403,11 @@ impl JsdocFormatter<'_> {
         let first_text_line = strings::trim_unicode_whitespace(first_line);
         // Two spaces at the end of a line are a hard line break in Markdown.
         let first_hard_break = rest_of_desc.is_some() && first_line.ends_with(b"  ");
-        if first_text_line.starts_with(b"```") {
+        if first_text_line.starts_with(b"```") || first_text_line.starts_with(b"~~~") {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
             self.push_wrapped_desc_after_blank_line(
-                desc_raw,
+                &below_tag(desc_raw),
                 Self::CONTINUATION_INDENT,
                 self.indented_width(),
             );
@@ -418,7 +461,7 @@ impl JsdocFormatter<'_> {
         // `@param {Type} name -` and the description on the next line.
         if has_dash && first_text.is_empty() && has_remaining {
             self.content_lines.push([&tag_line[..], b" -"].concat());
-            self.push_wrapped_desc(&remaining_desc);
+            self.push_wrapped_desc(&below_tag(&remaining_desc));
             return;
         }
         let mut full_desc = first_text.into_owned();
@@ -430,15 +473,7 @@ impl JsdocFormatter<'_> {
             full_desc.extend_from_slice(&remaining_desc);
         }
         if let Some(value) = default_value_for_desc {
-            // Added even if there's nothing before it.
-            full_desc.extend_from_slice(if matches!(full_desc.last(), Some(b'.' | b'!' | b'?')) {
-                b" "
-            } else {
-                b". "
-            });
-            full_desc.extend_from_slice(b"Default is `");
-            full_desc.extend_from_slice(value);
-            full_desc.push(b'`');
+            push_default(&mut full_desc, value);
         }
         let first_word_width = strings::split_unicode_whitespace(&full_desc)
             .next()
@@ -494,7 +529,7 @@ impl JsdocFormatter<'_> {
             self.push_type(&mut tag_line, &normalized_type, has_no_space_before_type);
         }
 
-        let parsed = comment_part.parsed();
+        let parsed = parsed_keeping_code(comment_part);
         let desc_normalized =
             normalize_markdown_emphasis(strings::trim_unicode_whitespace(&parsed));
         let desc_text = strings::trim_unicode_whitespace(&desc_normalized);
@@ -502,12 +537,19 @@ impl JsdocFormatter<'_> {
             self.content_lines.push(tag_line);
             return;
         }
-        let desc_text = if should_capitalize {
+        // `@extends a.B`: the braces of these types are optional.
+        let is_type = type_part.is_none() && matches!(normalized_kind, b"extends" | b"this");
+        let desc_text = if should_capitalize && !is_type {
             capitalize_first(desc_text)
         } else {
             Cow::Borrowed(desc_text)
         };
 
+        if starts_with_fence(&desc_text) {
+            self.content_lines.push(tag_line);
+            self.push_wrapped_desc(&desc_text);
+            return;
+        }
         // After a multiline type, a single word stays on the type's last line, and anything longer gets its own lines.
         if let Some(last_line_break) = strings::last_index_of_char(&tag_line, b'\n') {
             let last_line_width =
@@ -566,12 +608,15 @@ impl JsdocFormatter<'_> {
         should_capitalize: bool,
     ) {
         let tag_line = [b"@", normalized_kind].concat();
-        let raw_with_whitespace = tag.comment().parsed_preserving_whitespace();
+        let mut raw_with_whitespace = tag.comment().parsed_preserving_whitespace();
         let has_leading_blank_line = starts_with_blank_line(&raw_with_whitespace);
         let desc_starts_on_new_line =
             trim_start_matches(&raw_with_whitespace, |c| c == ' ').starts_with(b"\n");
+        if desc_starts_on_new_line {
+            raw_with_whitespace = parsed_with_whitespace(tag.comment());
+        }
 
-        let parsed = tag.comment().parsed();
+        let parsed = parsed_keeping_code(tag.comment());
         let desc_normalized =
             normalize_markdown_emphasis(strings::trim_unicode_whitespace(&parsed));
         let desc_text = strings::trim_unicode_whitespace(&desc_normalized);
@@ -585,7 +630,8 @@ impl JsdocFormatter<'_> {
             return;
         }
 
-        let is_named = is_named_generic_tag(normalized_kind);
+        let starts_with_fence = starts_with_fence(desc_text);
+        let is_named = is_named_generic_tag(normalized_kind) && !starts_with_fence;
         let desc_text: Bytes<'_> = if matches!(normalized_kind, b"default" | b"defaultValue") {
             match is_raw_multiline {
                 true => Cow::Borrowed(desc_text),
@@ -631,7 +677,9 @@ impl JsdocFormatter<'_> {
             }
             return;
         }
-        if matches!(normalized_kind, b"remarks" | b"privateRemarks") {
+        if matches!(normalized_kind, b"remarks" | b"privateRemarks")
+            || (starts_with_fence && !skip_formatting && is_known_tag(normalized_kind))
+        {
             self.content_lines.push(tag_line);
             self.push_wrapped_desc(&desc_text);
             return;

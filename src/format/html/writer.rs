@@ -489,6 +489,13 @@ impl<'w, 'f> Writer<'w, 'f> {
         attempt
     }
 
+    /// What was written since `attempt` started.
+    pub(crate) fn written_in(&self, attempt: &Attempt) -> Interned {
+        let start = attempt.slot as u32 + 1;
+        let len = self.f.storage.pool.len() as u32 - start;
+        Interned { start, len }
+    }
+
     /// Ends the attempt. Its content becomes part of the document if `is_kept`, which is also the return value.
     pub(crate) fn end_attempt(&mut self, attempt: Attempt, is_kept: bool) -> bool {
         match is_kept {

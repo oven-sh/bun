@@ -2,10 +2,11 @@
 
 use super::imports::process_import_tags;
 use super::line_buffer::LineBuffer;
-use super::markdown::format_description;
+use super::markdown::{TextOf, any_line_outside_fences, format_description, may_have_fence};
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
-use super::text::trim_end_matches;
+use super::tag_formatters::parsed_keeping_code;
+use super::text::{lines, trim_end_matches, trim_start_matches};
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
 use bun_core::strings;
@@ -43,6 +44,46 @@ impl JsdocFormatter<'_> {
             return Some(FormattedJsdoc::Empty);
         }
         let sorted_tags = sort_tags_by_groups(doc.tags());
+        // The tags of a signature belong to an `@overload` by their order, and any other tag ends it.
+        let has_overload = sorted_tags.iter().any(|it| it.1 == b"overload");
+        let start_from_overload = |tags: &mut dyn Iterator<Item = JSDocTag<'a>>| {
+            let tags = tags.skip_while(|it| it.kind.parsed() != b"overload");
+            tags.map(|it| it.kind.span.start).collect::<Vec<_>>()
+        };
+        if has_overload
+            && start_from_overload(&mut doc.tags())
+                != start_from_overload(&mut sorted_tags.iter().map(|it| it.0))
+        {
+            return None;
+        }
+        // A name on the line after its type isn't found: the `*` that starts the line is.
+        if sorted_tags.iter().any(|&(tag, kind)| {
+            is_type_name_comment_tag(kind)
+                && (tag.type_name_comment().1).is_some_and(|name| name.parsed() == b"*")
+        }) {
+            return None;
+        }
+        // After a backtick or a brace that isn't closed, the tags are read as text, which would be joined.
+        if has_line_with_tag(&description)
+            || (sorted_tags.iter())
+                .any(|it| has_line_with_tag(&it.0.comment().parsed_preserving_whitespace()))
+        {
+            return None;
+        }
+
+        // How far code is indented is counted from the `*`.
+        if may_have_fence(content) {
+            let mut indents_without_star =
+                (lines(content).skip(1)).filter_map(|line| match line.trim_ascii_start() {
+                    [] | b"*/" => None,
+                    [b'*', ..] => Some(None),
+                    text => Some(Some(line.len() - text.len())),
+                });
+            let first = indents_without_star.next();
+            if indents_without_star.any(|it| Some(it) != first) {
+                return None;
+            }
+        }
 
         // Merge the description and the `@description` tags.
         let mut merged_description = strings::trim_unicode_whitespace(&description).to_vec();
@@ -58,7 +99,7 @@ impl JsdocFormatter<'_> {
                 effective_tags.push((tag, normalized_kind));
                 continue;
             }
-            let parsed = tag.comment().parsed();
+            let parsed = parsed_keeping_code(tag.comment());
             let parsed = strings::trim_unicode_whitespace(&parsed);
             if !parsed.is_empty() {
                 if !merged_description.is_empty() {
@@ -82,7 +123,7 @@ impl JsdocFormatter<'_> {
                 &merged_description,
                 self.wrap_width,
                 0,
-                self.options.capitalize_descriptions,
+                TextOf::Comment,
                 self.format_options,
                 self.stack,
             );
@@ -93,7 +134,9 @@ impl JsdocFormatter<'_> {
             out.extend_from_slice(&description);
         }
 
-        reorder_param_tags(&mut effective_tags, file, doc.comment_span().end);
+        if !has_overload {
+            reorder_param_tags(&mut effective_tags, file, doc.comment_span().end);
+        }
         let (import_lines, parsed_import_indices) =
             process_import_tags(&effective_tags, self.quote_style());
         let mut import_lines = Some(import_lines).filter(|lines| !lines.is_empty());
@@ -280,7 +323,7 @@ impl JsdocFormatter<'_> {
             text,
             max_width,
             tag_string_length,
-            false,
+            TextOf::Tag,
             self.format_options,
             self.stack,
         )
@@ -391,6 +434,17 @@ fn tag_sort_priority(kind: &[u8]) -> u32 {
 
 pub(super) fn is_known_tag(kind: &[u8]) -> bool {
     tag_sort_priority(kind) != UNKNOWN_TAG_PRIORITY
+}
+
+fn has_line_with_tag(text: &[u8]) -> bool {
+    strings::contains(text, b"\n@")
+        && any_line_outside_fences(text, |line| {
+            line.strip_prefix(b"@").is_some_and(|rest| {
+                let len = rest.iter().take_while(|it| it.is_ascii_alphabetic());
+                let (name, after) = rest.split_at(len.count());
+                matches!(after, [] | [b' ' | b'\t', ..]) && is_known_tag(normalize_tag_kind(name))
+            })
+        })
 }
 
 /// `TAGS_GROUP_HEAD`
@@ -578,36 +632,40 @@ pub(super) fn format_default_value(value: &[u8], quote_style: QuoteStyle) -> Cow
     Cow::Owned(result)
 }
 
-/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`.
-pub(super) fn strip_default_is_suffix(desc: &[u8]) -> &[u8] {
-    let before = |pos: usize| {
-        let before = strings::trim_unicode_whitespace_end(&desc[..pos]);
-        strings::trim_unicode_whitespace_end(before.strip_suffix(b".").unwrap_or(before))
-    };
-    if let Some(pos) = strings::index_of(desc, b"Default is ") {
-        return before(pos);
+/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`. `None` if there's
+/// more to that sentence than the value, or more text follows it.
+pub(super) fn strip_default_is_suffix(desc: &[u8]) -> Option<&[u8]> {
+    let mut before = desc;
+    while let Some(pos) = strings::last_index_of(before, b"Default") {
+        before = &desc[..pos];
+        // The two words can be on two lines.
+        let value = match &desc[pos + b"Default".len()..] {
+            [space, rest @ ..] if space.is_ascii_whitespace() => {
+                rest.trim_ascii_start().strip_prefix(b"is")
+            }
+            _ => None,
+        };
+        let Some(value) = value.filter(|it| it.first().is_none_or(u8::is_ascii_whitespace)) else {
+            continue;
+        };
+        let value = value.trim_ascii();
+        let is_last = match value.strip_suffix(b".").unwrap_or(value) {
+            code if code.starts_with(b"```") && strings::contains_char(code, b'\n') => false,
+            code @ [b'`', .., b'`'] => {
+                let is_fence = |c| c == '`';
+                let code = trim_end_matches(trim_start_matches(code, is_fence), is_fence);
+                !strings::contains_char(code, b'`')
+            }
+            word => !(word.iter()).any(|it| it.is_ascii_whitespace() || *it == b'`'),
+        };
+        let before = strings::trim_unicode_whitespace_end(before);
+        let starts_sentence = matches!(before, [] | b"-" | [.., b'.' | b'!' | b'?'])
+            || strings::contains_char(&desc[before.len()..pos], b'\n');
+        return (is_last && starts_sentence).then(|| {
+            strings::trim_unicode_whitespace_end(before.strip_suffix(b".").unwrap_or(before))
+        });
     }
-    let trimmed = strings::trim_unicode_whitespace_end(desc);
-    if trimmed.ends_with(b"Default is") {
-        return before(trimmed.len() - b"Default is".len());
-    }
-    // The two words can be on two lines.
-    let is_space = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r' | b'\t');
-    let mut from = 0;
-    while let Some(at) = strings::index_of(&desc[from..], b"Default") {
-        let pos = from + at;
-        let after = &desc[pos + 7..];
-        let spaces = after.iter().take_while(|&&byte| is_space(byte)).count();
-        if spaces > 0
-            && after[spaces..]
-                .strip_prefix(b"is")
-                .is_some_and(|rest| rest.first().is_some_and(|&byte| is_space(byte)))
-        {
-            return before(pos);
-        }
-        from = pos + 7;
-    }
-    desc
+    Some(desc)
 }
 
 /// Formats the comment `doc` of `file`. Returns `None` if it should stay as it is. `available_width` is the line width

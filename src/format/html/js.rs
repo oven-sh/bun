@@ -172,6 +172,44 @@ enum Attempt {
     Written(bool),
 }
 
+/// Vue only compiles a handler as statements if there's a `;` in it, and as one expression otherwise. Without
+/// semicolons, Prettier prints `a = 1; b()` as two lines that have none. The head of a `for` keeps its own.
+fn is_vue_handler_with_statements<'a>(file: &'a File<'a>, in_html: InHtml) -> bool {
+    if in_html.root != HtmlRoot::VueEventBinding
+        || !strings::contains_char(file.text(), b';')
+        || file.has_stmts([StmtTag::For])
+    {
+        return false;
+    }
+    let mut statements = (file.body().iter()).filter(|it| it.tag() != StmtTag::Empty);
+    if statements.next().is_none_or(|it| it.tag() == StmtTag::Expr) && statements.next().is_none() {
+        return false;
+    }
+    let mut ends = SemicolonAfterStatement(false);
+    walk(file, &mut ends);
+    ends.0
+}
+
+/// Finds a statement that ends in a `;`, other than the one that starts the line `;[a].b()`, which Prettier prints.
+struct SemicolonAfterStatement(bool);
+
+impl<'a> Visitor<'a> for SemicolonAfterStatement {
+    fn enter(&mut self, node: Node<'a>) {
+        if let Node::Stmt(statement) = node
+            && let (text, end) = (statement.file().text(), statement.span().end as usize)
+            && let ([before @ .., b';'], after) = text.split_at(end)
+        {
+            let code = before.trim_ascii_end();
+            let starts_line =
+                code.is_empty() || strings::contains_char(&before[code.len()..], b'\n');
+            self.0 |= !starts_line
+                || !matches!(after.first(), Some(b'[' | b'(' | b'`' | b'+' | b'-' | b'/'));
+        }
+    }
+
+    fn exit(&mut self, _: Node<'a>) {}
+}
+
 /// Parses `code` as the file at each of `paths` until one has no errors, then calls `write` with that file and a
 /// formatter that continues `f`'s document. Returns what `write` returns, or `false`, with nothing written, if `code`
 /// doesn't parse.
@@ -250,7 +288,11 @@ pub(crate) fn with_file(
                         result = Attempt::Sorted(sorted);
                         return;
                     }
-                    let context = JsFormatContext::new(file, options.clone(), comments);
+                    let mut options = options.clone();
+                    if is_vue_handler_with_statements(file, in_html) {
+                        options.semicolons = Semicolons::Always;
+                    }
+                    let context = JsFormatContext::new(file, options, comments);
                     let is_written = match file.comment_count() {
                         0 => f.write_embedded(context, file.text(), |f| write(file, f)),
                         // Prettier's `ensureAllCommentsPrinted`. It throws, so the code is left as written:
@@ -491,6 +533,15 @@ fn write_statements<'b>(file: &'b File<'b>, f: &mut Formatter<'b>) {
     );
 }
 
+/// What a `<script>` is in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ScriptHost {
+    /// It may be the template of a server.
+    Page,
+    /// Of Vue or Svelte.
+    Component,
+}
+
 /// `textToDoc(code, { parser })` for a program. `flavor` is the flavor to format it in. Returns true if it was written.
 pub(crate) fn write_program(
     f: &mut Formatter<'_>,
@@ -499,6 +550,7 @@ pub(crate) fn write_program(
     source_type: SourceType,
     in_html: InHtml,
     flavor: Flavor,
+    host: ScriptHost,
 ) -> bool {
     with_file(
         f,
@@ -508,10 +560,34 @@ pub(crate) fn write_program(
         in_html,
         Piece::Script(flavor),
         &mut |file, f| {
-            write_statements(file, f);
-            true
+            let mut placeholder = Placeholder(false);
+            if host == ScriptHost::Page && strings::contains(code, b"{{") {
+                walk(file, &mut placeholder);
+            }
+            if !placeholder.0 {
+                write_statements(file, f);
+            }
+            !placeholder.0
         },
     )
+}
+
+/// Finds `{{ a }}` in place of a statement or of a function's body: a tag of a template language that parses as a block.
+struct Placeholder(bool);
+
+impl<'a> Visitor<'a> for Placeholder {
+    fn enter(&mut self, node: Node<'a>) {
+        if let Node::Stmt(statement) = node
+            && statement.tag() == StmtTag::Block
+        {
+            let (text, span) = (statement.file().text(), statement.span());
+            let before = text.get(..span.start as usize).unwrap_or_default();
+            let after = text.get(span.end as usize..).unwrap_or_default();
+            self.0 |= before.ends_with(b"{") && after.starts_with(b"}");
+        }
+    }
+
+    fn exit(&mut self, _: Node<'a>) {}
 }
 
 /// The wrapper that `formatAttributeValue` puts around the document.

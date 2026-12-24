@@ -21,6 +21,14 @@ pub(crate) fn has_babel_tree(file: &File<'_>, options: &FormatOptions) -> bool {
         || !matches!(options.in_html.root, HtmlRoot::None | HtmlRoot::Program)
 }
 
+/// See [`JsFormatContext::template_parses`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum TemplateLanguage {
+    Css,
+    GraphQl,
+    Html,
+}
+
 pub(crate) struct JsFormatContext<'a> {
     /// `None` for a document that isn't JavaScript.
     file: Option<&'a File<'a>>,
@@ -52,6 +60,8 @@ pub(crate) struct JsFormatContext<'a> {
     /// Caches the last member access nested in many member accesses, and whether it stays on its object's line. The
     /// enclosing member access has the same answer.
     pub(crate) long_member_chain: Cell<Option<(Expr<'a>, bool)>>,
+    /// Caches the last answer of [`JsFormatContext::template_parses`].
+    last_parsed_template: Cell<Option<(Expr<'a>, TemplateLanguage, bool)>>,
     /// Caches an offset and the start of its line.
     pub(crate) line_start: Cell<(u32, u32)>,
     /// True if the `a | b` being written is a Vue value and filter.
@@ -96,6 +106,7 @@ impl<'a> JsFormatContext<'a> {
             comments_without_printer: Vec::new(),
             line_start: Cell::new((0, 0)),
             long_member_chain: Cell::new(None),
+            last_parsed_template: Cell::new(None),
             is_vue_filter_sequence: Cell::new(false),
             parse_javascript: None,
         }
@@ -111,6 +122,24 @@ impl<'a> JsFormatContext<'a> {
     #[inline]
     pub(crate) fn has_babel_tree(&self) -> bool {
         self.has_babel_tree
+    }
+
+    /// Returns `parse()`, which tells if the template `e` can be formatted as `language`. The layout of one call asks
+    /// more than once, and each answer takes parsing the whole template.
+    pub(crate) fn template_parses(
+        &self,
+        e: Expr<'a>,
+        language: TemplateLanguage,
+        parse: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some((last, last_language, parses)) = self.last_parsed_template.get()
+            && (last, last_language) == (e, language)
+        {
+            return parses;
+        }
+        let parses = parse();
+        self.last_parsed_template.set(Some((e, language, parses)));
+        parses
     }
 
     /// True if there's enough stack left to write one more nested expression, statement or type. If not, this sets
@@ -178,9 +207,10 @@ impl<'a> JsFormatContext<'a> {
         self.tailwind_contexts.pop();
     }
 
+    /// `None` in a call of a function that doesn't take classes.
     #[inline]
     pub(crate) fn tailwind_context(&self) -> Option<TailwindContext> {
-        self.tailwind_contexts.last().copied()
+        (self.tailwind_contexts.last().copied()).filter(|it| !it.is_disabled)
     }
 
     /// Sets whether the content being written is inside a call to a function that doesn't take classes. Returns the

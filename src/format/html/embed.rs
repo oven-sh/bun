@@ -243,9 +243,13 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         };
         let program = |syntax: Syntax, printer: &mut Self| {
             let flavor = printer.options.script_flavor;
+            let host = match printer.options.parser {
+                Parser::Vue => js::ScriptHost::Component,
+                _ => js::ScriptHost::Page,
+            };
             printer
                 .out
-                .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor))
+                .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor, host))
         };
         match parser {
             // A style sheet's output only depends on its surroundings through the remaining width, which is known in an
@@ -294,9 +298,15 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 }
             }
             EmbeddedParser::Script(ScriptLanguage::TypeScript) => program(Syntax::TypeScript, self),
-            EmbeddedParser::Yaml => self.write_printed_text(self.printed_text(|options, out| {
-                crate::yaml::format(code, options, &mut Default::default(), out)
-            })),
+            EmbeddedParser::Yaml => {
+                let printed = self.printed_text(|options, out| {
+                    crate::yaml::format(code, options, &mut Default::default(), out)
+                });
+                // A template comes back as it is, with the indentation that it has in the file.
+                self.write_printed_text(
+                    printed.filter(|it| !(it[..] == *code && strings::contains(code, b"{{"))),
+                )
+            }
             EmbeddedParser::Markdown(markdown::Parser::Markdown) => {
                 let printed = self.printed_text(|options, out| {
                     markdown::format(code, options, &mut Default::default(), out)
@@ -501,6 +511,8 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             self.out.built_text(|out| tags.opening_tag_prefix(id, out));
             let is_written = self.text_to_doc(value, parser, source_type);
             self.out.built_text(|out| tags.closing_tag_suffix(id, out));
+            self.script_ends_with_comment =
+                is_written && ends_with_line_suffix(self.out.written_in(&attempt), self.out.f);
             return self.out.end_attempt(attempt, is_written);
         }
         if tree[parent].kind != Kind::Interpolation {

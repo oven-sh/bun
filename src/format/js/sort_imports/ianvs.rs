@@ -7,6 +7,7 @@ use super::compare::natural_sort_case_sensitive;
 use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
+use bun_lint::ast::StmtTag;
 use bun_lint::regex::Regex;
 use bun_lint::span::Span;
 use bun_lint::utils::node::is_builtin_module;
@@ -103,6 +104,21 @@ fn has_kind(model: &Model, declaration: &Declaration, kind: SpecifierKind) -> bo
         .any(|it| model.specifiers[*it as usize].kind == kind)
 }
 
+/// The plugin doesn't ask, and gives the names of both imports the attributes of the one that it keeps.
+fn has_same_attributes<'a>(model: &Model<'a>, a: &Declaration<'a>, b: &Declaration<'a>) -> bool {
+    let entries = |declaration: &Declaration<'a>| -> Vec<(&'a [u8], &'a [u8])> {
+        (declaration.import.attributes().map(|it| it.entries()))
+            .into_iter()
+            .flatten()
+            .filter_map(|it| {
+                let quoted = model.file.slice(it.value()?.span());
+                Some((it.key()?.name()?.bytes(), quoted.get(1..)?.split_last()?.1))
+            })
+            .collect()
+    };
+    a.has_attributes == b.has_attributes && (!a.has_attributes || entries(a) == entries(b))
+}
+
 /// `mergeNodes`. Returns true if `forget` was merged into `keep`.
 fn merge_nodes(model: &mut Model, keep: u32, forget: u32) -> bool {
     let (kept, forgotten) = (
@@ -161,7 +177,7 @@ fn merge_nodes_with_matching_import_flavors(
 ) {
     let text_start = model.text_start();
     let mut deleted: Vec<u32> = Vec::new();
-    // For each source, the node that others are merged into.
+    // For each source and its attributes, the node that others are merged into.
     let mut context: Vec<u32> = Vec::new();
     for import_kind in [ImportKind::Value, ImportKind::Type] {
         if !options.combine_type_and_value_imports {
@@ -179,10 +195,10 @@ fn merge_nodes_with_matching_import_flavors(
                 continue;
             }
             let source = model.source_of(&declaration);
-            let Some(at) = context
-                .iter()
-                .position(|it| model.source_of(&model.declarations[*it as usize]) == source)
-            else {
+            let Some(at) = context.iter().position(|it| {
+                let other = &model.declarations[*it as usize];
+                model.source_of(other) == source && has_same_attributes(model, other, &declaration)
+            }) else {
                 context.push(node);
                 continue;
             };
@@ -241,7 +257,8 @@ fn explode_type_and_value_specifiers(model: &mut Model, nodes: &mut Vec<u32>) {
                 lines: None,
                 import_kind,
                 specifiers,
-                has_attributes: false,
+                // The plugin drops them from both. `import type` can't have those of a value import.
+                has_attributes: declaration.has_attributes && import_kind == ImportKind::Value,
                 comments: Attached::default(),
                 ..declaration
             });
@@ -683,6 +700,9 @@ pub(super) fn preprocess(
         .for_each(|it| remove_comments(&it.1));
     removed.extend(model.directives.iter().map(|it| it.span));
     removed.extend(model.interpreter.iter().map(|it| it.0));
+    if !model.is_contiguous {
+        removed.extend(super::missing_semicolons(model.file, &[StmtTag::Import]));
+    }
     crate::sort::sort_by_key(&mut removed[..], |span| span.start);
 
     let printer = Printer::new(model, AttributesKeyword::With, end_of_line)
@@ -730,6 +750,9 @@ pub(super) fn preprocess(
     for span in removed {
         if span.start > at {
             keep(&mut out, at, span.start);
+        }
+        if span.is_empty() {
+            out.push(b';');
         }
         at = at.max(span.end);
     }

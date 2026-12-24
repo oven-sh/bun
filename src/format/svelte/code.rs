@@ -455,7 +455,10 @@ fn write_body(
             ..InHtml::default()
         };
         let (source_type, flavor) = (SourceType::Unknown, settings.script_flavor);
-        match out.foreign(|f| js::write_program(f, content, syntax, source_type, in_html, flavor)) {
+        let host = js::ScriptHost::Component;
+        match out
+            .foreign(|f| js::write_program(f, content, syntax, source_type, in_html, flavor, host))
+        {
             true => Ok(true),
             false => Err(error_in_script(content, settings.parse)),
         }

@@ -128,11 +128,60 @@ fn trim<'a>(text: &Cow<'a, [u8]>) -> Cow<'a, [u8]> {
     )
 }
 
-/// Matches `/(\s*)(!default).*$/`, or the same with `!global`, and returns the match's start.
+/// Reads a value from left to right to tell what's in a string. Prettier's regular expressions match there too.
+struct Strings<'t> {
+    text: &'t [u8],
+    at: usize,
+    quote: Option<u8>,
+    is_in_url: bool,
+}
+
+impl<'t> Strings<'t> {
+    fn of(text: &'t [u8]) -> Self {
+        Strings {
+            text,
+            at: 0,
+            quote: None,
+            is_in_url: false,
+        }
+    }
+
+    /// `offset` isn't before the one of the last call.
+    fn contain(&mut self, offset: usize) -> bool {
+        while self.at < offset
+            && let Some(&byte) = self.text.get(self.at)
+        {
+            self.at += 1;
+            match (byte, self.quote) {
+                (b'\\', _) => self.at += 1,
+                (b'"' | b'\'', None) => self.quote = Some(byte),
+                (b'(' | b')', None) => {
+                    self.is_in_url = (self.text[..self.at].last_chunk::<4>())
+                        .is_some_and(|it| it.eq_ignore_ascii_case(b"url("));
+                }
+                (b'/', None) if self.text.get(self.at) == Some(&b'/') && !self.is_in_url => {
+                    let rest = &self.text[self.at..];
+                    self.at += bun_core::strings::index_of_any(rest, b"\n\r").unwrap_or(rest.len());
+                }
+                (b'/', None) if self.text.get(self.at) == Some(&b'*') => {
+                    self.at = text::index_of_from(self.text, b"*/", self.at + 1)
+                        .map_or(self.text.len(), |end| end + 2);
+                }
+                (_, Some(quote)) if quote == byte => self.quote = None,
+                _ => {}
+            }
+        }
+        self.quote.is_some()
+    }
+}
+
+/// Matches `/(\s*)(!default).*$/`, or the same with `!global`, outside of strings and returns the match's start.
 fn find_directive(value: &[u8], directive: &[u8]) -> Option<usize> {
     let mut from = 0;
+    let mut strings = Strings::of(value);
     while let Some(at) = text::index_of_from(value, directive, from) {
-        if bun_core::strings::index_of_any(&value[at..], b"\n\r").is_none()
+        if !strings.contain(at)
+            && bun_core::strings::index_of_any(&value[at..], b"\n\r").is_none()
             && !bun_core::strings::contains(&value[at..], "\u{2028}".as_bytes())
         {
             return Some(bun_core::strings::trim_js_whitespace_end(&value[..at]).len());
@@ -171,9 +220,10 @@ fn move_space_after_parenthesis(params: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `params.replace(/(\$\S+?)(\s+)?\.{3}/, "$1...$2")`
+/// `params.replace(/(\$\S+?)(\s+)?\.{3}/, "$1...$2")`, unless the dots are in a string.
 fn move_space_after_dots(params: &[u8]) -> Option<Vec<u8>> {
     let mut from = 0;
+    let mut strings = Strings::of(params);
     while let Some(dollar) = bun_core::strings::index_of_char_pos(params, b'$', from) {
         // `\S+?` is lazy and doesn't match whitespace.
         let mut at = dollar + 1;
@@ -186,6 +236,9 @@ fn move_space_after_dots(params: &[u8]) -> Option<Vec<u8>> {
             if params[at + spaces..].starts_with(b"...") {
                 if spaces == 0 {
                     return None;
+                }
+                if strings.contain(at) {
+                    break;
                 }
                 let mut out = Vec::with_capacity(params.len());
                 out.extend_from_slice(&params[..at]);
@@ -412,7 +465,7 @@ impl<'a> Context<'a> {
             // Prettier parses `node.params`, where `postcss` has already stripped most comments. It then reads the text
             // of the remaining comments at offsets that assume nothing was stripped: `@a: b /* c */ d/* e */f` becomes
             // `@a: b d  c */ d f`.
-            let mut value = match postcss::leading_colon_len(&clean_params) {
+            let value = match postcss::leading_colon_len(&clean_params) {
                 None => {
                     let colon_and_whitespace_len = after_name_prefix_len(node.after_name) as u32;
                     self.concat(&[
@@ -426,14 +479,7 @@ impl<'a> Context<'a> {
                 Some(len) => skip(&clean_params, len),
             };
             if !bun_core::strings::trim_js_whitespace(&value).is_empty() {
-                for directive in [&b"!default"[..], b"!global"] {
-                    if let Some(at) = find_directive(&value, directive) {
-                        match &mut value {
-                            Cow::Borrowed(value) => *value = &value[..at],
-                            Cow::Owned(value) => value.truncate(at),
-                        }
-                    }
-                }
+                // Prettier drops `!default`, `!global` and whatever follows them.
                 node.value = parse(value, value_root_offset(node), parsed)?;
             }
         }

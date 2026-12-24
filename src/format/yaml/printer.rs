@@ -22,6 +22,8 @@ pub(crate) struct Printer<'t, 'a> {
     pub(crate) flavor: Flavor,
     /// True if the document being printed is the last one.
     pub(crate) is_last_document: bool,
+    /// Where the text goes on after the last scalar that keeps its line breaks. An empty line there is in its value.
+    pub(crate) after_kept_scalar: usize,
     /// A comment that's printed after the `[` or `{` at the given position instead of after the key before it.
     pub(crate) comment_in_brackets: Option<(Id, u32)>,
     /// `printedEmptyLineCache`: for each offset, true if the line after a node that ends there was already checked.
@@ -29,6 +31,8 @@ pub(crate) struct Printer<'t, 'a> {
     pub(crate) last_group_id: u32,
     /// Number of keys that enclose the node being printed.
     pub(crate) key_depth: u32,
+    /// True once a `{{ a }}` has been printed.
+    pub(crate) has_placeholder: bool,
     /// Offset of the first non-whitespace character in the text.
     pub(crate) start_of_content: u32,
     /// The output doc.
@@ -78,21 +82,39 @@ fn should_print_end_comments(node: &Node<'_>) -> bool {
         )
 }
 
+fn has_one_line(source: &[u8]) -> bool {
+    strings::split_once_char(source, b'\n').is_none_or(|it| it.1.iter().all(|byte| *byte == b' '))
+}
+
 /// `splitWithSingleSpace`: `" a   b c   d e   f "` becomes `[" a   b", "c   d", "e   f "]`.
-fn split_with_single_space(text: &[u8]) -> Vec<&[u8]> {
+fn split_with_single_space(text: &[u8], kind: Kind) -> Vec<&[u8]> {
     let mut words = Vec::new();
     if text.is_empty() {
         return words;
     }
     let mut start = 0;
     for i in 1..text.len().saturating_sub(1) {
-        if text[i] == b' ' && text[i - 1] != b' ' && text[i + 1] != b' ' {
+        if text[i] == b' '
+            // A tab next to a line break is no longer part of the text, or stops the folding. Prettier breaks there.
+            && !matches!(text[i - 1], b' ' | b'\t')
+            && !matches!(text[i + 1], b' ' | b'\t')
+            && !is_escaped_blank(text, i, kind)
+        {
             words.push(&text[start..i]);
             start = i + 1;
         }
     }
     words.push(&text[start..]);
     words
+}
+
+/// True if `line[at]` is a space or a tab after a backslash in double quotes. Prettier breaks the line there or trims
+/// it, and the backslash then escapes the line break.
+fn is_escaped_blank(line: &[u8], at: usize, kind: Kind) -> bool {
+    let Some((before, [b' ' | b'\t', ..])) = line.split_at_checked(at) else {
+        return false;
+    };
+    kind == Kind::QuoteDouble && before.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
 /// One line of a scalar, either split into words or whole.
@@ -189,6 +211,24 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         node
     }
 
+    /// True if a comment follows the last scalar that keeps its line breaks. The last of those is written with it.
+    fn has_comment_after_kept_scalar(&self) -> bool {
+        self.text.get(self.after_kept_scalar) == Some(&b'#')
+    }
+
+    /// Call it when `node` is printed. True if it's a scalar that has to write the last line break of the file.
+    fn ends_file(&mut self, node: &Node<'a>, is_last_descendant: bool) -> bool {
+        if node.chomping != Chomping::Keep {
+            return false;
+        }
+        let rest = &self.text[node.position.end.offset as usize..];
+        self.after_kept_scalar = self.text.len() - rest.trim_ascii_start().len();
+        is_last_descendant
+            && self.is_last_document
+            && self.key_depth == 0
+            && !self.has_comment_after_kept_scalar()
+    }
+
     fn start_align(&mut self, width: u32) {
         self.out
             .start_indent(IndentCommand::Align(Alignment::Spaces(width)));
@@ -206,7 +246,9 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     /// source has one before `next`.
     fn print_line_break_before(&mut self, next: u32) {
         self.out.hard_line();
-        if is_previous_line_empty(self.text, next as usize) {
+        if next as usize != self.after_kept_scalar
+            && is_previous_line_empty(self.text, next as usize)
+        {
             self.out.hard_line();
         }
     }
@@ -377,15 +419,35 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         };
         if is_ignored {
             // `replaceEndOfLine`
-            for (index, line) in
-                strings::split(strings::trim_js_whitespace_end(self.source(node)), b"\n")
-                    .enumerate()
-            {
+            let (source, last) = (self.source(node), self.last_descendant(node));
+            // The body of a document goes on below its last value.
+            let len = (last.position.end.offset).saturating_sub(node.position.start.offset);
+            let (value, below) = source.split_at(source.len().min(len as usize));
+            // Prettier also trims the end of a block scalar, which is in its value.
+            let source = match last.kind {
+                _ if self.ends_file(last, is_last_descendant)
+                    && !has_one_line(self.source(last)) =>
+                {
+                    source
+                }
+                Kind::BlockLiteral | Kind::BlockFolded
+                    if below.trim_ascii().is_empty()
+                        && (last.chomping == Chomping::Keep
+                            || !has_one_line(self.source(last).trim_ascii_end())) =>
+                {
+                    value.strip_suffix(b"\n").unwrap_or(value)
+                }
+                _ => strings::trim_js_whitespace_end(source),
+            };
+            for (index, line) in strings::split(source, b"\n").enumerate() {
                 if index > 0 {
                     self.out.line(Line::Literal);
                     self.out.break_parent();
                 }
                 self.out.text(line);
+            }
+            if let Some(b' ' | b'\t') = source.last() {
+                self.out.keep_trailing_whitespace();
             }
         } else {
             self.out.start_group(Group::default());
@@ -426,13 +488,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             }
             let tree = self.tree;
             for comment in tree.items(node.end_comments) {
-                self.out.hard_line();
-                if is_previous_line_empty(
-                    self.text,
-                    self.node(comment).position.start.offset as usize,
-                ) {
-                    self.out.hard_line();
-                }
+                self.print_line_break_before(self.node(comment).position.start.offset);
                 self.print(comment, false);
             }
             if is_aligned {
@@ -449,14 +505,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         match node.kind {
             Kind::Root => {
                 let last = self.last_descendant(node);
-                let source = self.source(last);
+                let has_kept_none = has_one_line(self.source(last));
                 let should_print_hardline = !(matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
                         && last.chomping == Chomping::Keep)
                         // In oxfmt a file always ends with a line break, and here the scalar kept none.
-                        || (self.flavor == Flavor::Oxfmt
-                            && strings::index_of_char_usize(source, b'\n').is_none_or(|newline| {
-                                source[newline + 1..].iter().all(|byte| *byte == b' ')
-                            }));
+                        || (self.flavor == Flavor::Oxfmt && has_kept_none);
                 let mut keeps_line_breaks = false;
                 for (index, child) in tree.items(node.children).enumerate() {
                     let document = self.node(child);
@@ -477,9 +530,15 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         document.next.map(|next| self.node(next)),
                     ) {
                         keeps_line_breaks = false;
-                        if should_print_hardline
-                            && !(self.flavor == Flavor::Oxfmt && self.is_empty(document))
-                        {
+                        // Prettier only looks at how the file ends, and makes the marker part of the value.
+                        let is_line_open = should_print_hardline
+                            || has_kept_none
+                            || !self.is_last_document
+                            || self.has_comment_after_kept_scalar();
+                        if match self.is_empty(document) {
+                            true => should_print_hardline && self.flavor != Flavor::Oxfmt,
+                            false => is_line_open,
+                        } {
                             self.out.hard_line();
                         }
                         self.out.token("...");
@@ -548,14 +607,20 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.print_comments(node.end_comments);
             }
             Kind::DocumentBody => {
-                self.print_children(node, is_last_descendant);
+                let last = self.last_descendant(node);
+                let is_block = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral);
+                let is_kept = is_block && last.chomping == Chomping::Keep;
+                self.print_children(
+                    node,
+                    is_last_descendant || (is_kept && !node.end_comments.is_empty()),
+                );
                 if let (Some(last_child), Some(first_comment)) =
                     (node.children.last(), node.end_comments.first())
                 {
-                    let last = self.last_descendant(node);
                     let start = self.node(first_comment).position.start.offset as usize;
-                    let is_block = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral);
-                    let hard_lines = if self.flavor == Flavor::Oxfmt
+                    let hard_lines = if start == self.after_kept_scalar {
+                        1
+                    } else if self.flavor == Flavor::Oxfmt
                         && !has_newline_backwards(self.text, start)
                     {
                         // It stays on its line. A tag or anchor with nothing after it has already printed a space.
@@ -563,17 +628,10 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                             self.out.token(" ");
                         }
                         0
-                    } else if self.flavor == Flavor::Oxfmt
-                        && !(is_block && last.chomping == Chomping::Keep)
-                    {
+                    } else if self.flavor == Flavor::Oxfmt {
                         1 + usize::from(is_previous_line_empty(self.text, start))
                     } else if is_block {
-                        // A block scalar that keeps its line breaks already ends with one.
-                        if last.chomping == Chomping::Keep {
-                            0
-                        } else {
-                            2
-                        }
+                        if is_kept { 1 } else { 2 }
                     } else {
                         let keeps_empty_line = self.node(last_child).kind == Kind::Mapping
                             && is_previous_line_empty(self.text, start);
@@ -767,15 +825,16 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         {
             return Words::line(content).write_fill(self.out);
         }
-        for (index, words) in self
-            .flow_scalar_line_contents(node.kind, content)
-            .iter()
-            .enumerate()
-        {
+        let lines = self.flow_scalar_line_contents(node.kind, content);
+        for (index, words) in lines.iter().enumerate() {
             if index > 0 {
                 self.out.hard_line();
             }
             words.write_fill(self.out);
+            // See [`is_escaped_blank`].
+            if index + 1 < lines.len() && words.ends_with_space_or_tab() {
+                self.out.keep_trailing_whitespace();
+            }
         }
     }
 
@@ -783,11 +842,15 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     fn flow_scalar_line_contents<'c>(&self, kind: Kind, content: &'c [u8]) -> Vec<Words<'c>> {
         let mut raw_lines: Vec<&'c [u8]> = strings::split(content, b"\n").collect();
         let count = raw_lines.len();
+        let trim_end = |line: &'c [u8]| {
+            let len = strings::trim_js_whitespace_end(line).len();
+            &line[..len + usize::from(is_escaped_blank(line, len, kind))]
+        };
         for (index, line) in raw_lines.iter_mut().enumerate() {
             *line = match (index == 0, index + 1 == count) {
                 (true, true) => line,
-                (false, false) => strings::trim_js_whitespace(line),
-                (true, false) => strings::trim_js_whitespace_end(line),
+                (false, false) => trim_end(strings::trim_js_whitespace_start(line)),
+                (true, false) => trim_end(line),
                 (false, true) => strings::trim_js_whitespace_start(line),
             };
         }
@@ -796,14 +859,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         }
         let mut lines: Vec<Vec<&'c [u8]>> = Vec::new();
         for (index, line) in raw_lines.iter().enumerate() {
-            let words = split_with_single_space(line);
+            let words = split_with_single_space(line, kind);
             match lines.last_mut() {
                 Some(last)
                     if index > 0
                         && !raw_lines[index - 1].is_empty()
                         && !words.is_empty()
-                        // A backslash at the end of a line in double quotes stays there.
-                        && !(kind == Kind::QuoteDouble && last.last().is_some_and(|word| word.ends_with(b"\\"))) =>
+                        // A backslash at the end of a line in double quotes stays there, with the blank it escapes.
+                        && !(kind == Kind::QuoteDouble && last.last().is_some_and(|word| matches!(word.last(), Some(b'\\' | b' ' | b'\t')))) =>
                 {
                     last.extend(words);
                 }
@@ -864,7 +927,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     match self.flavor == Flavor::Oxfmt && text::starts_with_white_space(line) {
                         // A more-indented line isn't folded, so oxfmt leaves it unchanged.
                         true => vec![*line],
-                        false => split_with_single_space(line),
+                        false => split_with_single_space(line, node.kind),
                     };
                 // Prettier tests the array, which is coerced to its words joined by commas.
                 let is_whitespace_at = |word: Option<&&[u8]>, at_start: bool| {
@@ -987,6 +1050,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.start_line_suffix();
             }
             self.out.token(" ");
+            // That line is in the value.
+            self.suppress_next_empty_line(comment);
             self.print(comment, false);
             if self.flavor == Flavor::Oxfmt {
                 self.out.end_line_suffix();
@@ -1009,6 +1074,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.start_align(indent.saturating_sub(1));
             }
         }
+        let ends_file = self.ends_file(node, is_last_descendant);
         let out = &mut *self.out;
         let literal_line = |out: &mut Elements| {
             out.line(Line::Literal);
@@ -1033,11 +1099,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         out.end_indent();
                     }
                 }
-            } else if node.chomping == Chomping::Keep
-                && is_last_descendant
-                && self.is_last_document
-                && self.key_depth == 0
-            {
+            } else if ends_file {
                 out.start_indent(IndentCommand::DedentToRoot);
                 match words.is_empty() {
                     true => out.hard_line(),
@@ -1053,6 +1115,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     /// `printFlowMapping` and `printFlowSequence`
     fn print_flow_mapping(&mut self, node: &'t Node<'a>, is_last_descendant: bool) {
         let is_mapping = node.kind == Kind::FlowMapping;
+        // `{{ a }}` is a placeholder of Helm, Jinja or Mustache, and `{ { a } }` isn't.
+        let source = self.source(node);
+        if source.starts_with(b"{{") && source.ends_with(b"}}") {
+            self.has_placeholder = true;
+            return self.out.text(source);
+        }
         let bracket_spacing = match is_mapping && !node.children.is_empty() && self.bracket_spacing
         {
             true => Line::Space,
@@ -1140,6 +1208,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // A backslash at the end of a line: `/\\$/m`
         let source = self.source(node);
         if source.ends_with(b"\\") || strings::contains(source, b"\\\n") {
+            return false;
+        }
+        // Some lines in quotes aren't joined. Prettier prints what follows without indentation, which can't be parsed.
+        if node.kind != Kind::Plain
+            && node.position.start.line != node.position.end.line
+            && let [_, content @ .., _] = source
+            && self.flow_scalar_line_contents(node.kind, content).len() > 1
+        {
             return false;
         }
         let value = scalar_source(node.kind, source);

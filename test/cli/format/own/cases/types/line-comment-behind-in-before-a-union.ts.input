@@ -9,3 +9,8 @@ type B = {
   [K in // c
   keyof T]: 1;
 };
+type C = {
+  [K in // c
+    | keyof A
+    | keyof B]: 1;
+};

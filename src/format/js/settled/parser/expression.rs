@@ -250,6 +250,8 @@ impl Parser<'_> {
                 require(
                     self.token() == T::In && min < Precedence::Compare && !self.has(ctx::NO_IN),
                 )?;
+                let is_before_parenthesis = self.peek().0 == T::OpenParen;
+                self.unsure_if(is_before_parenthesis);
                 name
             }
             _ => self.unary()?,
@@ -1052,6 +1054,11 @@ impl Parser<'_> {
                 require(!self.tree.list(params).iter().any(has_value))?;
                 if flags & flag::DECLARATION != 0 {
                     self.semicolon()?;
+                    // The `;` stays before a block, which the formatter has to see.
+                    require(
+                        self.style.semicolons.is_always()
+                            || !matches!(self.token(), T::OpenBrace | T::Semicolon),
+                    )?;
                 }
                 NONE
             }

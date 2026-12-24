@@ -229,9 +229,13 @@ fn max_continuous_count(text: &[u8], marker: u8) -> usize {
     runs_of(text, marker).max().unwrap_or(0)
 }
 
-/// Prettier's `getMinNotPresentContinuousCount`
-fn min_not_present_continuous_count(text: &[u8], marker: u8) -> usize {
-    let mut present: smallvec::SmallVec<[usize; 8]> = runs_of(text, marker).collect();
+/// How many backticks go around `code`, the text of the code span `node`. Prettier's `getMinNotPresentContinuousCount`,
+/// which only looks at `code`: after a lone backtick it prints a fence of one, which closes that backtick instead.
+pub(crate) fn code_span_fence_len(code: &[u8], node: &Node) -> usize {
+    let mut present: smallvec::SmallVec<[usize; 8]> = runs_of(code, b'`').collect();
+    if node.number != 0 {
+        present.extend((1..=32).filter(|len| node.number >> (len - 1) & 1 != 0));
+    }
     crate::sort::sort(&mut present[..]);
     present.dedup();
     (1..)
@@ -593,12 +597,20 @@ impl<'a> Printer<'a, '_> {
         let indent = self
             .node(item.first_child)
             .map_or(0, |first| self.column(first.start)) as usize;
+        // So is the `>` of each quote around it.
+        let quotes = std::iter::successors(self.node(item.parent), |it| self.node(it.parent))
+            .filter(|it| it.kind == Kind::Blockquote)
+            .count();
         let mut from = 0;
         while let Some(at) = bun_core::strings::index_of_char_usize(&source[from..], b'\n') {
             from += at + 1;
+            let mut markers = 0;
             let whitespace_len = source[from..]
                 .iter()
-                .take_while(|it| matches!(it, b' ' | b'\t'))
+                .take_while(|it| {
+                    markers += usize::from(**it == b'>');
+                    matches!(it, b' ' | b'\t' | b'>') && markers <= quotes
+                })
                 .count();
             if whitespace_len <= indent && source.get(from + whitespace_len) == Some(&b'\n') {
                 return true;
@@ -743,12 +755,41 @@ impl<'a> Printer<'a, '_> {
         previous.kind == Kind::Paragraph
             && self.end_line(previous) + 1 == self.start_line(node)
             && match parent.kind {
-                Kind::ListItem => self
-                    .node(parent.first_child)
-                    .is_some_and(|first| self.column(node.start) < self.column(first.start)),
+                Kind::ListItem => self.starts_left_of_content(parent, node),
                 Kind::Blockquote => self.column(node.start) <= self.column(parent.start),
                 _ => false,
             }
+    }
+
+    /// True if `html`, a child of `item`, isn't indented like the item's content.
+    fn starts_left_of_content(&self, item: &Node, html: &Node) -> bool {
+        let content = match item.checkbox {
+            // The paragraph of a task starts after its `[x]`.
+            Some(_) => bun_core::strings::index_of_char_usize(self.source(item), b'[')
+                .map(|at| item.start + at as u32),
+            None => self.node(item.first_child).map(|first| first.start),
+        };
+        let width_before = |offset: u32| {
+            let line = self.tree.line_start(offset) as usize..offset as usize;
+            let line = self.original.get(line).unwrap_or_default();
+            line.iter().fold(0u32, |width, byte| match byte {
+                b'\t' => (width + 4) / 4 * 4,
+                _ => width + 1,
+            })
+        };
+        content.is_some_and(|content| width_before(html.start) < width_before(content))
+    }
+
+    /// True if `html` is indented like the content of `item` and needs the `width` columns of the item's marker: without
+    /// them it leaves the item, or its lines lose indentation. Prettier omits them below a task and after a tab.
+    fn needs_indentation_of_item(&self, item: &Node, html: &Node, width: usize) -> bool {
+        let value = self.str(html.value);
+        self.parser == Parser::Markdown
+            // The end of the item cut it off: indented, it takes in one more empty line at each run.
+            && !value.ends_with(b"\n")
+            && !self.starts_left_of_content(item, html)
+            && (value.iter().take_while(|&&byte| byte == b' ').count() < width
+                || (item.checkbox.is_some() && bun_core::strings::contains_char(value, b'\n')))
     }
 
     // ───────────────────────────── children ─────────────────────────────
@@ -1950,7 +1991,7 @@ impl<'a> Printer<'a, '_> {
             }
             code = Cow::Owned(escaped);
         }
-        let backticks = vec![b'`'; min_not_present_continuous_count(&code, b'`')];
+        let backticks = vec![b'`'; code_span_fence_len(&code, node)];
         let is_space_or_line_break = |byte: &u8| matches!(byte, b'\n' | b' ');
         let needs_padding = code.first() == Some(&b'`')
             || code.last() == Some(&b'`')
@@ -2091,9 +2132,12 @@ impl<'a> Printer<'a, '_> {
                 code,
                 width: (self.options.line_width.value() as usize).saturating_sub(self.indentation),
             })?;
-            return Some(lines_of(bun_core::strings::trim_js_whitespace_end(
-                &formatted,
-            )));
+            let lines = lines_of(bun_core::strings::trim_js_whitespace_end(&formatted));
+            // Prettier prints the lines of a template without the `>`, so they leave the quote.
+            return Some(match self.kind(node.parent) {
+                Some(Kind::Blockquote) => mark_as_root(lines),
+                _ => lines,
+            });
         }
         if node.kind != Kind::Code || node.second.is_null() {
             return None;
@@ -2327,13 +2371,17 @@ impl<'a> Printer<'a, '_> {
                 && matches!((first, second), (Some(first), Some(second))
                 if first.next == node.last_child
                     && second.kind == Kind::Html
-                    && printer.column(first.start) != printer.column(second.start));
+                    && printer.column(first.start) != printer.column(second.start)
+                    && !printer.needs_indentation_of_item(node, second, prefix.len()));
             let len = prefix.len();
             if is_html_out_of_line {
-                return Some(docs![prefix, printer.print_list_item(item, node, len)]);
+                // Only the first line of the HTML can be left of a task's content.
+                let html = if node.checkbox.is_some() { len } else { 0 };
+                let contents = printer.print_list_item(item, node, len, html);
+                return Some(docs![prefix, contents]);
             }
             let contents =
-                printer.indented(len, |printer| printer.print_list_item(item, node, len));
+                printer.indented(len, |printer| printer.print_list_item(item, node, len, 0));
             let contents = printer.content_of_container(contents);
             Some(docs![prefix, align_with_spaces(len as u32, contents)])
         })
@@ -2347,8 +2395,14 @@ impl<'a> Printer<'a, '_> {
         }
     }
 
-    /// Prettier's `printListItem`
-    fn print_list_item(&mut self, id: NodeId, item: &Node, list_prefix_len: usize) -> Doc<'a> {
+    /// Prettier's `printListItem`. `html_alignment` indents the lines of an HTML child after its first.
+    fn print_list_item(
+        &mut self,
+        id: NodeId,
+        item: &Node,
+        list_prefix_len: usize,
+        html_alignment: usize,
+    ) -> Doc<'a> {
         let prefix = match item.checkbox {
             None => "",
             Some(Checkbox::Unchecked) => "[ ] ",
@@ -2358,15 +2412,23 @@ impl<'a> Printer<'a, '_> {
         let tab_width = self.options.indent_width.value() as usize;
         let children = self.print_children_with(id, |printer, child| {
             let kind = printer.kind(child)?;
-            // oxfmt: HTML goes in the column of the item's content, like indented code.
-            if kind == Kind::Html && child != first && printer.options.flavor.is_oxfmt() {
-                return Some(printer.print(child));
-            }
-            if (child == first && kind != Kind::List)
-                || (kind == Kind::Html && printer.parser == Parser::Markdown)
+            // The lines of a template start in the column of the item's content. Prettier lets them leave the item.
+            let in_item = |doc| match kind {
+                Kind::Jsx => mark_as_root(doc),
+                _ => doc,
+            };
+            // HTML goes in the column of the item's content, like indented code. In a task, Prettier indents its lines
+            // after the first by four more columns each time.
+            if kind == Kind::Html
+                && child != first
+                && (printer.options.flavor.is_oxfmt() || printer.parser == Parser::Markdown)
             {
+                let doc = printer.indented(html_alignment, |printer| printer.print(child));
+                return Some(align_with_spaces(html_alignment as u32, doc));
+            }
+            if child == first && kind != Kind::List {
                 let doc = printer.indented(prefix.len(), |printer| printer.print(child));
-                return Some(align_with_spaces(prefix.len() as u32, doc));
+                return Some(in_item(align_with_spaces(prefix.len() as u32, doc)));
             }
             if is_indented_code(printer.original, printer.tree, child) {
                 return Some(printer.print(child));
@@ -2374,10 +2436,10 @@ impl<'a> Printer<'a, '_> {
             // Four or more would make it indented code.
             let alignment = tab_width.saturating_sub(list_prefix_len).min(3);
             let doc = printer.indented(alignment, |printer| printer.print(child));
-            Some(docs![
+            Some(in_item(docs![
                 spaces(alignment),
                 align_with_spaces(alignment as u32, doc)
-            ])
+            ]))
         });
         docs![prefix, children]
     }

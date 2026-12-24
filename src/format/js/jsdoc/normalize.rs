@@ -32,89 +32,10 @@ pub(super) fn normalize_tag_kind(kind: &[u8]) -> &[u8] {
     }
 }
 
-/// Returns the index of the `*` that closes the emphasis opened by the `*` at `opener`.
-fn find_emphasis_end(bytes: &[u8], opener: usize) -> Option<usize> {
-    let len = bytes.len();
-    let mut j = opener + 1;
-    while j < len {
-        if bytes[j] == b'`' {
-            // Skip inline code.
-            j += 1;
-            while j < len && bytes[j] != b'`' {
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
-        }
-        if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'*') {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'*' && j > opener + 1 && !bytes[j - 1].is_ascii_whitespace() {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-/// `__text__` becomes `**text**`, `*text*` becomes `_text_`.
-pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
-    if !strings::contains(text, b"__") && !strings::contains_char(text, b'*') {
-        return Cow::Borrowed(text);
-    }
-    let mut bytes = text.to_vec();
-    let len = bytes.len();
-    let mut has_changed = false;
-    let mut in_code = false;
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-        } else if !in_code && bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_') {
-            bytes[i] = b'*';
-            bytes[i + 1] = b'*';
-            has_changed = true;
-            i += 1;
-        }
-        i += 1;
-    }
-    in_code = false;
-    i = 0;
-    while i < len {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            i += 1;
-            continue;
-        }
-        if in_code || bytes[i] != b'*' {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            continue;
-        }
-        // It opens emphasis if it's followed by something other than whitespace.
-        if bytes
-            .get(i + 1)
-            .is_some_and(|next| !next.is_ascii_whitespace())
-            && let Some(closer) = find_emphasis_end(&bytes, i)
-        {
-            bytes[i] = b'_';
-            bytes[closer] = b'_';
-            has_changed = true;
-            i = closer;
-        }
-        i += 1;
-    }
-    if has_changed {
-        Cow::Owned(bytes)
-    } else {
-        Cow::Borrowed(text)
-    }
+/// True if a letter or a digit touches `text[start..end]`. An underscore there neither starts nor ends emphasis.
+pub(super) fn touches_word(text: &[u8], start: usize, end: usize) -> bool {
+    let is_word = |it: Option<(char, usize)>| it.is_some_and(|(it, _)| it.is_alphanumeric());
+    is_word(text.get(..start).and_then(last_char)) || is_word(text.get(end..).and_then(first_char))
 }
 
 /// Capitalizes the first letter if it's an ASCII letter, except in code or a URL. Any number of leading `- ` is skipped

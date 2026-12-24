@@ -444,6 +444,41 @@ describe.concurrent("sortPackageJson", () => {
 });
 
 describe.concurrent("jsdoc", () => {
+  test.each([
+    [
+      [
+        "@overload",
+        "@param {string} a",
+        "@returns {string}",
+        "",
+        "@overload",
+        "@param {number} a",
+        "@returns {number}",
+      ],
+    ],
+    [["@template T", "@overload", "@param {T} a", "@returns {T}"]],
+    [["@overload", "@param {number} b", "@param {string} a", "@returns {void}"]],
+    [["@class", "@overload", "@param {string} a", "@returns {void}"]],
+    [["@overload", "@param {string} a", "@returns {Generator<string>}", "@yields {string}"]],
+    [["@overload", "@deprecated", "@param {string} a"]],
+    [["@typedef {string | number}", "Key"]],
+    [["Uses `module.exports'.", "", "@param {string} a First", "@param {number} b Second"]],
+    [["@param {string} a Is `this`` here", "@param {number} b Second"]],
+    [["Text.", "", "@extends ns.Base"]],
+    [["Text.", "", "@this ns.Base"]],
+  ])("keeps what TypeScript reads in %j", async lines => {
+    const text = ["/**", ...lines.map(it => ` * ${it}`.trimEnd()), " */", "export function f(a, b) {}", ""].join("\n");
+    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
+  });
+
+  // oxfmt moves @overload to the top, where @class ends the signature.
+  test("leaves a comment with a tag before @overload alone if another comment follows it directly", async () => {
+    const file = (second: string) =>
+      `/**\n * @constructor\n * @overload\n * @param {string}   a\n *//**\n * @private\n * ${second}\n */\nfunction A(a) {}\n`;
+    const result = await format({ ".oxfmtrc.json": `{ "jsdoc": true }`, "a.js": file("@param {number}   a   thing") });
+    expect(result.files["a.js"]).toBe(file("@param {number} a Thing"));
+  });
+
   const input = `/**
  * adds two numbers
  * @returns {number} the sum
@@ -486,6 +521,169 @@ export function add(a, b) {}
 export function add(a, b) {}
 `);
     expect(over.files["a.js"]).toBe(table.files["a.js"]);
+  });
+
+  test.each([
+    ["what follows the language", ["```ts import.meta.vitest", "add(1, 2);", "```"]],
+    ["lines that look like list items", ["```txt", "* * * * * run", "1- first", "```"]],
+    ["its fence if it has such lines and no language", ["```", "* * * * * run", "```"]],
+    ["the backslashes behind the language", ["```sh /\\/ho.*\\./", "cd /home.", "```"]],
+    ["a fence inside the code", ["````md", "```js", "a(  1 )", "```", "", "*More*", "````"]],
+    ["a backtick behind the language", ["~~~txt a`b", "* a", "~~~"]],
+    ["its lines behind the marker of a list item", ["- ```txt", "  * a", "  1- b", "  ```"]],
+    ["its lines in a quote in a list item", ["- > ```txt", "  > * a", "  > ```"]],
+    ["its lines in a list item in a quote", ["> - ```txt", ">   * a", ">   ```"]],
+  ])("a fenced block keeps %s", async (_, block) => {
+    const file = (item: string) => {
+      const lines = ["Text.", "", ...block, "", item].map(it => ` * ${it}`.trimEnd());
+      return ["/**", ...lines, " */", "export const a = 1;", ""].join("\n");
+    };
+    const [first, second] = await Promise.all([
+      format({ "a.ts": file("1- item") }, ["--jsdoc", "."]),
+      format({ "a.ts": file("1. Item") }, ["--jsdoc", "."]),
+    ]);
+    expect([first.files["a.ts"], second.files["a.ts"]]).toEqual([file("1. Item"), file("1. Item")]);
+  });
+
+  test.each([
+    [
+      ["* ```txt", "  * a", "  ```", "* b"],
+      ["- ```txt", "  * a", "  ```", "- B"],
+    ],
+    [
+      ["1- ```txt", "   * a", "   ```", "2- b"],
+      ["1. ```txt", "   * a", "   ```", "2. B"],
+    ],
+    [
+      ["- ```txt", "  * a", "", "1- b"],
+      ["- ```txt", "  * a", "  ```", "", "1. B"],
+    ],
+    [
+      ["Text.", "", "    ~~~txt", "    * a b", "    ~~~"],
+      ["Text.", "", "```", "~~~txt", "* a b", "~~~", "```"],
+    ],
+  ])("only changes the markers of list items around a fenced block: %j", async (before, after) => {
+    const file = (lines: string[]) =>
+      ["/**", ...lines.map(it => ` * ${it}`.trimEnd()), " */", "export const a = 1;", ""].join("\n");
+    expect((await format({ "a.ts": file(before) }, ["--jsdoc", "."])).files["a.ts"]).toBe(file(after));
+  });
+
+  test.each([
+    "@param a",
+    "@param [a=1] Text",
+    "@returns {string}",
+    "@returns Text",
+    "@remarks",
+    "@todo",
+    "@custom Text",
+  ])("a fenced block below %s keeps its code", async tag => {
+    const code = ["def f():", '    if __name__ == "__main__":', "", "        return *a*"];
+    const file = (indent: string) =>
+      [
+        "/**",
+        ` * ${tag}`,
+        ...["~~~py", ...code, "~~~"].map(it => ` * ${indent}${it}`.trimEnd()),
+        " */",
+        "f();",
+        "",
+      ].join("\n");
+    const { files } = await format({ "a.js": file(""), "b.js": file("    ") }, ["--jsdoc", "."]);
+    for (const text of Object.values(files)) {
+      const lines = text.split("\n");
+      const fence = lines.findIndex(it => /^ \* +(~~~|```)py$/.test(it));
+      const column = lines[fence].length - "~~~py".length;
+      expect(lines.slice(fence + 1, fence + 5).map(it => it.slice(column))).toEqual(code);
+      expect(lines[fence + 5]).toBe(lines[fence].slice(0, -"py".length));
+    }
+    expect((await format(files, ["--jsdoc", "."])).files).toEqual(files);
+  });
+
+  test("only changes the markers of what is emphasis in the text of a tag", async () => {
+    const file = (text: string) => `/** @param a {@link __proto__} [b](c/__init__.py) *_d_* ${text} */\nf();\n`;
+    expect((await format({ "a.js": file("__e__ *f*") }, ["--jsdoc", "."])).files["a.js"]).toBe(file("**e** _f_"));
+  });
+
+  test.each([
+    ["**Default:** 1", "**Default:** 1"],
+    ["**[A](b)** c", "**[A](b)** c"],
+    ["*(A)* b", "_(A)_ b"],
+  ])("keeps the emphasis at the start of the text of a tag: %s", async (before, after) => {
+    const file = (text: string) => `/**\n * @param a ${text}\n * @param b Text\n */\nf();\n`;
+    expect((await format({ "a.js": file(before) }, ["--jsdoc", "."])).files["a.js"]).toBe(file(after));
+  });
+
+  test.each([
+    [
+      ["A", "CODE"],
+      ["A", "CODE", "", "Default is `2`"],
+    ],
+    [
+      ["A", "CODE", "", "Default is `1`"],
+      ["A", "CODE", "", "Default is `2`"],
+    ],
+    [
+      ["A", "CODE", "", "B. Default is `1`"],
+      ["A", "CODE", "", "B. Default is `2`"],
+    ],
+    [
+      ["A. Default is `2`", "CODE"],
+      ["A. Default is `2`", "CODE"],
+    ],
+    [
+      ["A. Default is `2`. B `c`", "", "D"],
+      ["A. Default is `2`. B `c`", "", "D"],
+    ],
+    [
+      ["A", "", "If so, Default is used"],
+      ["A", "", "If so, Default is used"],
+    ],
+    [
+      ["A", "", "B. Default is ``1``"],
+      ["A", "", "B. Default is `2`"],
+    ],
+    [
+      ["A. Default is", "CODE"],
+      ["A. Default is", "CODE"],
+    ],
+    [
+      ["", "CODE", "", "Default is `1`"],
+      ["", "CODE", "", "Default is `2`"],
+    ],
+    [
+      ["", "", "A. Default is `1`"],
+      ["", "", "A. Default is `2`"],
+    ],
+    [
+      ["-", "A. Default is `1`"],
+      ["-", "A. Default is `2`"],
+    ],
+  ])("writes the default of a parameter without touching other text: %j", async (before, after) => {
+    const file = ([first, ...rest]: string[]) => {
+      const lines = rest.flatMap(it => (it === "CODE" ? ["", "```py", "f()", "```"] : it));
+      const text = [`@param [a=2] ${first}`, ...lines.map(it => `  ${it}`)];
+      return `/**\n${text.map(it => ` * ${it}`.trimEnd() + "\n").join("")} */\nf();\n`;
+    };
+    expect((await format({ "a.js": file(before) }, ["--jsdoc", "."])).files["a.js"]).toBe(file(after));
+  });
+
+  test.each([
+    ["@todo A", "", "  ```", "  if a:", "      b   c", "  ```"],
+    ["@returns {T}", "  ```", "  if a:", "      b   c", "  ```"],
+    ["```", "if a:", "    b   c", "```"],
+    ["- A", "", "```", "if a:", "    b   c", "```"],
+  ])("keeps a fence without a language where indented code would be read as text: %s", async (...lines) => {
+    const text = `/**\n${lines.map(it => ` * ${it}`.trimEnd() + "\n").join("")} */\nf();\n`;
+    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
+  });
+
+  test("keeps the ** at the start of a line without a * in front of it", async () => {
+    const { files } = await format({ "a.js": "/**\nA\n\n**(B)** c\n*/\nf();\n" }, ["--jsdoc", "."]);
+    expect(files["a.js"]).toBe("/**\n * A\n *\n * **(B)** c\n */\nf();\n");
+  });
+
+  test("leaves a comment alone if indented code has no * in front of it", async () => {
+    const text = "/**\n  @remarks\n  ```py\n  def f():\n      return 1\n  ```\n*/\nf();\n";
+    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
   });
 
   test.each([
@@ -761,6 +959,14 @@ let a = 1;
 </style>
 `);
     expect(both.files["a.svelte"]).toBe(byTable);
+  });
+
+  test("prettier-plugin-organize-imports leaves the imports that only the markup uses", async () => {
+    const config = { plugins: ["prettier-plugin-svelte", "prettier-plugin-organize-imports"] };
+    const component = '<script>\n  import B from "./B.svelte";\n  import { c } from "c";\n</script>\n\n<B a={$c} />\n';
+    const files = { "a.svelte": component, "a.md": "```svelte\n" + component + "```\n" };
+    const result = await format({ ".prettierrc": JSON.stringify(config) + "\n", ...files });
+    expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
   });
 
   test("can be turned on, turned off and configured for some files", async () => {

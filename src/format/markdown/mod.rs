@@ -15,6 +15,8 @@ mod spans;
 mod strings;
 mod unicode_tables;
 
+pub(crate) use strings::unescape;
+
 use crate::css::doc;
 use crate::front_matter;
 use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock, ScriptLanguage};
@@ -22,6 +24,7 @@ use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, css, html, json};
+pub(crate) use printer::code_span_fence_len;
 
 /// True if Prettier treats the file at `path` as Markdown.
 pub fn is_markdown_path(path: &[u8]) -> bool {

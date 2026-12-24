@@ -6,8 +6,8 @@ use crate::js::format::format_node;
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::print::class::dangling_comments_with_marker;
 use crate::js::print::flow::is_match_expression_case;
-use crate::js::utils::jsx::WrapState;
-use crate::js::utils::suppressed::FormatSuppressedNode;
+use crate::js::utils::jsx::{WrapState, has_line_break, is_jsx_whitespace, is_meaningful_jsx_text};
+use crate::js::utils::suppressed::{FormatSuppressedNode, FormatTemplateText};
 use crate::prelude::*;
 use crate::{best_fitting, format_args, write};
 
@@ -104,6 +104,11 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         let mut children = self.jsx.children_with_whitespace();
         match (children.next(), children.next()) {
             (None, _) if !self.jsx.is_fragment() => ElementLayout::NoChildren,
+            (Some(JsxChild::Whitespace(span)), None)
+                if is_meaningful_jsx_text(self.expr.file().slice(span)) =>
+            {
+                ElementLayout::Spaces(span)
+            }
             (Some(JsxChild::Whitespace(_)), None) if !self.jsx.is_fragment() => {
                 ElementLayout::NoChildren
             }
@@ -129,6 +134,26 @@ impl<'a> AnyJsxTagWithChildren<'a> {
 
         match self.layout() {
             ElementLayout::NoChildren => write!(f, [format_opening, format_closing]),
+            ElementLayout::Spaces(mut span) => {
+                let text = self.expr.file().slice(span);
+                let mut indents = text.split(|it| !is_jsx_whitespace(*it));
+                let before = indents.next().filter(|it| has_line_break(it));
+                let after = indents.next_back().filter(|it| has_line_break(it));
+                span.start += before.unwrap_or_default().len() as u32;
+                span.end -= after.unwrap_or_default().len() as u32;
+                write!(
+                    f,
+                    [
+                        format_opening,
+                        indent(&format_args!(
+                            before.map(|_| hard_line_break()),
+                            FormatTemplateText(span)
+                        )),
+                        after.map(|_| hard_line_break()),
+                        format_closing
+                    ]
+                );
+            }
             ElementLayout::Template(expression) => {
                 write!(
                     f,
@@ -255,6 +280,9 @@ fn should_expand(parent: AstNodes<'_>) -> bool {
 enum ElementLayout<'a> {
     /// `<a></a>`
     NoChildren,
+    /// Only spaces such as U+00A0. They are text to Babel. TypeScript and Bun drop them for as long as there's a line
+    /// break among them.
+    Spaces(Span),
     /// ``<a>{`b`}</a>``: the template is printed right after the tag.
     Template(Expr<'a>),
     Default,

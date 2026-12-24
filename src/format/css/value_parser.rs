@@ -138,6 +138,12 @@ fn tokenize(
                         break;
                     }
                 }
+                // postcss-values-parser doesn't count these, and Prettier cuts off the comments on later lines.
+                let content = &css[pos..close];
+                if let Some(last) = bun_core::strings::last_index_of_char(content, b'\n') {
+                    line += bun_core::strings::count_char(content, b'\n') as u32;
+                    offset = (pos + last) as i64;
+                }
                 (kind, end, next) = (TokenKind::String, close + 1, close);
             }
             b'@' => {
@@ -369,6 +375,8 @@ pub(crate) struct ValueNode {
     /// `value-paren_group` only.
     pub(crate) open: ValueId,
     pub(crate) close: ValueId,
+    /// For parentheses and for the whole value: the last token in it that isn't a comment is a comma.
+    pub(crate) ends_with_comma: bool,
     /// `groups`: a range of `Values::lists`.
     groups: (u32, u32),
     pub(crate) loc: Loc,
@@ -395,6 +403,7 @@ impl ValueNode {
             group: 0,
             open: 0,
             close: 0,
+            ends_with_comma: false,
             groups: (0, 0),
             loc: Loc::default(),
             first_child: 0,
@@ -1045,6 +1054,7 @@ impl Grouper<'_> {
         });
 
         let mut next = self.node(id).first_child;
+        let mut is_after_comma = false;
         for i in 0..len {
             let id = next;
             let node = self.node(id);
@@ -1148,6 +1158,10 @@ impl Grouper<'_> {
                 }
             }
 
+            let ends_with_comma = is_after_comma;
+            if node.kind != ValueKind::Comment {
+                is_after_comma = node.kind == ValueKind::Comma;
+            }
             match node.kind {
                 ValueKind::Paren if node.first_byte == b'(' => {
                     self.values.open_parens.push(OpenParen {
@@ -1172,6 +1186,7 @@ impl Grouper<'_> {
                     let group = self.add_group(&ValueNode {
                         open: paren.open,
                         close: id,
+                        ends_with_comma,
                         groups,
                         ..ValueNode::new(ValueKind::ParenGroup)
                     });
@@ -1189,6 +1204,7 @@ impl Grouper<'_> {
                 _ => self.values.group.push(id),
             }
         }
+        self.values.nodes[id as usize].ends_with_comma = is_after_comma;
         // An unclosed parenthesis can't get here. Its groups would be lost, as in Prettier.
         if let Some(paren) = self.values.open_parens.last().copied()
             && self.values.group.len() > paren.group_start
@@ -1244,6 +1260,12 @@ impl Values {
 
     pub(crate) fn node(&self, id: ValueId) -> &ValueNode {
         &self.nodes[id as usize]
+    }
+
+    /// True if the last node of the value `root` is a comma, which belongs to no group.
+    pub(crate) fn ends_with_comma(&self, root: ValueId) -> bool {
+        let value = self.node(self.node(root).group);
+        self.node(value.last_child).kind == ValueKind::Comma
     }
 
     pub(crate) fn text(&self, (start, end): Span) -> &[u8] {

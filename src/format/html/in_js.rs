@@ -11,7 +11,7 @@ pub(crate) use super::utilities::is_placeholder_in_js;
 use crate::css::embed::is_blank;
 use crate::ir::element::{Group, Interned, LineMode};
 use crate::ir::printer::PrinterOptions;
-use crate::js::context::JsFormatContext;
+use crate::js::context::{JsFormatContext, TemplateLanguage};
 use crate::js::print::template::write_embedded_template_expression;
 use crate::options::{HtmlRoot, HtmlWhitespaceSensitivity, LineEnding};
 use crate::prelude::*;
@@ -164,22 +164,27 @@ pub(crate) enum Label {
     EmbedWithoutHug,
 }
 
-/// Returns the label on `e`'s document if `e` is a template, tagged or not, that's formatted as HTML and isn't just
-/// ` `` `.
-pub(crate) fn label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<Label> {
+/// True if `e` is a template, tagged or not, that's formatted as HTML, isn't just ` `` `, and has one of `labels` on its
+/// document. The text is only parsed if that decides it.
+pub(crate) fn has_label<'a>(e: Expr<'a>, labels: &[Label], f: &Formatter<'a>) -> bool {
     let quasi = match e.kind() {
         ExprKind::TaggedTemplate(call) => call.template(),
         _ => Some(e),
     };
-    let (quasi, ExprKind::Template(template)) = quasi.map(|quasi| (quasi, quasi.kind()))? else {
-        return None;
+    let Some((quasi, ExprKind::Template(template))) = quasi.map(|quasi| (quasi, quasi.kind()))
+    else {
+        return false;
     };
-    let parser = parser_of(quasi, template, f).filter(|_| !is_blank(template))?;
+    let Some(parser) = parser_of(quasi, template, f).filter(|_| !is_blank(template)) else {
+        return false;
+    };
     let text = text_with_placeholders(template, f.options().html_template_depth);
-    super::can_be_parsed(&text, parser).then(|| match surrounding_line(&text, f.options()) {
+    let label = match surrounding_line(&text, f.options()) {
         Some(_) => Label::Embed,
         None => Label::EmbedWithoutHug,
-    })
+    };
+    let parse = || !has_slash_to_keep(&text, parser) && super::can_be_parsed(&text, parser);
+    labels.contains(&label) && (f.context()).template_parses(quasi, TemplateLanguage::Html, parse)
 }
 
 /// The callback of the `mapDoc` in `printEmbedHtmlLike`.
@@ -325,6 +330,25 @@ fn keeps_substitution_count(
             == strings::split(&printed, PLACEHOLDER_START).count()
 }
 
+/// True if a value without quotes ends at a `/>`. `htm` closes `<a b=c/>` there, and an HTML parser takes the `/` for a part of
+/// the value.
+fn has_slash_to_keep(text: &[u8], parser: Parser) -> bool {
+    if parser != Parser::Html {
+        return false;
+    }
+    let before_last = strings::last_index_of(text, b"/>").map(|at| &text[..at]);
+    (before_last
+        .into_iter()
+        .flat_map(|it| strings::split(it, b"/>")))
+    .any(|before| {
+        let word = before
+            .rsplit(|it| it.is_ascii_whitespace() || *it == b'<')
+            .next()
+            .unwrap_or_default();
+        strings::contains_char(word, b'=') && !matches!(word.last(), Some(b'"' | b'\''))
+    })
+}
+
 /// Writes the template `e` as HTML if Prettier treats it as HTML: `printEmbedHtmlLike`. Returns true if it did, and
 /// false if the text can't be parsed.
 pub(crate) fn write_template<'a>(
@@ -341,6 +365,9 @@ pub(crate) fn write_template<'a>(
     }
     let counter = f.options().html_template_depth;
     let text = text_with_placeholders(template, counter);
+    if has_slash_to_keep(&text, parser) {
+        return false;
+    }
     let text = match f.options().tailwind.as_deref() {
         Some(how) => {
             let parse = super::js::Parse::new(f.context().parse_javascript, f.options());

@@ -96,6 +96,33 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         .map(|(_, parser)| *parser)
 }
 
+/// True if `text` starts with a `<`, or has only front matter and tags of a template language before it.
+pub fn starts_with_tag(text: &[u8]) -> bool {
+    let text = strings::without_utf8_bom(text);
+    let front_matter_end = front_matter::parse(text).map_or(0, |it| it.end);
+    let mut rest = text[front_matter_end..].trim_ascii_start();
+    while !rest.starts_with(b"<") {
+        let Some((_, closing)) = (printer::Words::TAGS.iter()).find(|it| rest.starts_with(it.0))
+        else {
+            return false;
+        };
+        // `{{!-- {{a}} --}}` ends behind its dashes.
+        let needs_dashes = rest.starts_with(b"{{!--") || rest.starts_with(b"{{~!--");
+        loop {
+            let Some((before, after)) = strings::split_once(rest, closing) else {
+                return false;
+            };
+            rest = after;
+            if !needs_dashes || before.ends_with(b"--") || before.ends_with(b"--~") {
+                break;
+            }
+        }
+        // `{{{ a }}}`
+        rest = rest.strip_prefix(b"}").unwrap_or(rest).trim_ascii_start();
+    }
+    true
+}
+
 /// Allocations for formatting a text, reused for the next one.
 #[derive(Default)]
 pub struct Scratch {
@@ -392,6 +419,7 @@ fn write_document_with_cursor(
         has_typescript_script: None,
         has_tsx_script: None,
         cursor,
+        script_ends_with_comment: false,
         css_scratch: Default::default(),
     };
     printer.print_root(!is_embedded);
@@ -455,6 +483,7 @@ fn format_angular_expression(
             has_typescript_script: None,
             has_tsx_script: None,
             cursor: Cursor::Nowhere,
+            script_ends_with_comment: false,
             css_scratch: Default::default(),
         };
         let in_html = InHtml {

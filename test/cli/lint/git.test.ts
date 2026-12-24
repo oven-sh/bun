@@ -476,6 +476,29 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(await git(root, "status", "--porcelain")).toBe("");
   });
 
+  test.skipIf(isWindows).each(["main", "linked"])("in a hook of `git commit <path>`, %s work tree", async tree => {
+    using repo = await repository({ "a.js": tidy, "b.js": tidy });
+    const hook = ".git/hooks/pre-commit";
+    const words = [bunExe(), ...writing[command], "--staged"].map(it => `'${it}'`).join(" ");
+    write(repo.root, hook, `#!/bin/sh\ngit add new.js\nexec ${words}\n`);
+    chmodSync(join(repo.root, hook), 0o755);
+    using other = tempDir("bun-lint-git", {});
+    const root = tree === "main" ? repo.root : join(realpathSync(String(other)), "linked");
+    if (tree === "linked") await git(repo.root, "worktree", "add", "-q", root);
+
+    write(root, "a.js", before);
+    write(root, "b.js", before);
+    write(root, "new.js", before);
+    await git(root, "add", "a.js", "b.js");
+    // The hook gets an index that is thrown away after the commit.
+    await git(root, "commit", "-q", "-m", "one path", "a.js");
+    expect(await git(root, "show", "HEAD:a.js")).toBe(after[command]);
+    expect(await git(root, "show", ":a.js")).toBe(after[command]);
+    expect(await git(root, "show", ":new.js")).toBe(after[command]);
+    expect(await git(root, "show", ":b.js")).toBe(before);
+    expect(await git(root, "status", "--porcelain")).toBe("M  b.js\n");
+  });
+
   test.skipIf(isWindows)("git never runs programs named in the repository's config", async () => {
     using repo = await repository({ "a.js": tidy, "b.js": tidy, ".gitattributes": "*.js diff=mine\n" });
     const { root } = repo;

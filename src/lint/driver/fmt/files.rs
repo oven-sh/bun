@@ -221,6 +221,69 @@ impl Kind {
     }
 }
 
+/// True if the name of a Handlebars template says that it doesn't generate HTML: `a.yaml.hbs`, `README.hbs`, `.env.hbs`.
+/// The printer fills the lines with its text, and the line breaks and the indentation would be lost.
+pub(crate) fn is_template_of_other_language(path: &[u8], text: &[u8]) -> bool {
+    let Some((generated, _)) = strings::rsplit_once_char(paths::basename(path), b'.') else {
+        return false;
+    };
+    if generated.starts_with(b".")
+        || generated.starts_with(b"Dockerfile")
+        || matches!(generated, b"README" | b"LICENSE" | b"Makefile")
+    {
+        return true;
+    }
+    let Some((_, extension)) = strings::rsplit_once_char(generated, b'.') else {
+        return false;
+    };
+    match Kind::of(generated, None) {
+        Some(Kind::Html(bun_format::html::Parser::Vue)) => true,
+        Some(Kind::Html(_) | Kind::Handlebars) => false,
+        // `welcome.es.hbs` is in Spanish.
+        Some(_) => extension != b"es",
+        // `a.cs.hbs` is C# or in Czech, and any other name can be a language that isn't listed.
+        None if !bun_format::html::starts_with_tag(text) => true,
+        None => matches!(
+            &extension.to_ascii_lowercase()[..],
+            b"astro"
+                | b"bash"
+                | b"bat"
+                | b"c"
+                | b"cfg"
+                | b"conf"
+                | b"cpp"
+                | b"csv"
+                | b"dart"
+                | b"env"
+                | b"go"
+                | b"gradle"
+                | b"h"
+                | b"hpp"
+                | b"ini"
+                | b"java"
+                | b"kt"
+                | b"kts"
+                | b"lua"
+                | b"php"
+                | b"prisma"
+                | b"properties"
+                | b"proto"
+                | b"ps1"
+                | b"py"
+                | b"rb"
+                | b"rs"
+                | b"sh"
+                | b"sql"
+                | b"svelte"
+                | b"swift"
+                | b"text"
+                | b"tf"
+                | b"toml"
+                | b"txt"
+        ),
+    }
+}
+
 /// Other names that Prettier and oxfmt treat as JavaScript, which they take from GitHub's linguist.
 fn is_other_javascript_name(name: &[u8], extension: &[u8]) -> bool {
     matches!(

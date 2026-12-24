@@ -1143,15 +1143,25 @@ impl<'a> Printer<'a, '_> {
                         .is_some_and(|it| is_the_word(it, b"with"))
             });
         // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
-        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
-        let is_one_value = self.flavor == Flavor::Oxfmt
-            && count == 1
-            && !node.group(0).is_some_and(is_key_value_pair);
-        let is_scss_map_item = is_scss_map_item && !is_one_value;
+        let is_one_value = count == 1 && !node.group(0).is_some_and(is_key_value_pair);
+        let is_scss_map_item = is_scss_map_item && !(is_one_value && self.flavor == Flavor::Oxfmt);
+        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma, and the other
+        // doesn't get one.
+        let is_one_value =
+            is_one_value && self.syntax() == Syntax::Scss && !parent.is_some_and(is_func);
+        // A pair can come after a comment.
+        let is_comma_significant =
+            is_one_value && !node.group(0).is_some_and(|it| it.groups().any(is_colon));
+        // `a: (b,)` and `a: (b)` compile to the same CSS.
+        let is_value_of_property = || {
+            let prop = &statement.node().prop;
+            statement.node().kind == Kind::Decl
+                && self.is_top_level_of_value(statement)
+                && !(prop.starts_with(b"--") || bun_core::strings::contains_char(prop, b'$'))
+        };
         let is_list_of_one = is_one_value
-            && self.syntax() == Syntax::Scss
-            && !parent.is_some_and(is_func)
-            && self.has_comma_before_closing_parenthesis(node);
+            && node.node().ends_with_comma
+            && (self.flavor == Flavor::Oxfmt || is_comma_significant && !is_value_of_property());
         let should_break = is_configuration || (is_scss_map_item && !is_key);
         let should_dedent = is_configuration || is_key;
 
@@ -1211,7 +1221,11 @@ impl<'a> Printer<'a, '_> {
                     || (child.kind() == ValueKind::CommaGroup && child.groups().all(is_comment));
                 if is_list_of_one || (is_var && self.has_comma_before_closing_parenthesis(node)) {
                     self.sink.token(",");
-                } else if !is_only_comments && self.trailing_comma && is_scss_map_item {
+                } else if !is_only_comments
+                    && !is_comma_significant
+                    && self.trailing_comma
+                    && is_scss_map_item
+                {
                     self.sink.if_break(",");
                 }
             }

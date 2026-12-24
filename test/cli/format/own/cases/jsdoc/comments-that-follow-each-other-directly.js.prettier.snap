@@ -3,8 +3,8 @@
 -------------------------------
 class A {
   /**
-   * @constructor
    * @overload
+   * @constructor
    * @param {string}   a
    *//**
    * @constructor
@@ -32,8 +32,8 @@ function f(a) {}
 --------------------------------
 class A {
   /**
-   * @constructor
    * @overload
+   * @constructor
    * @param {string}   a
    *//**
    * @constructor

@@ -1715,6 +1715,27 @@ test.concurrent.each(["[client] app", "{old,new}", "+(x)", ...(isWindows ? [] : 
   },
 );
 
+test.concurrent("relays output that is not UTF-8 as it is", async () => {
+  using dir = tempDir("filter-bytes", {
+    "package.json": JSON.stringify({ name: "ws", workspaces: ["a"] }),
+    "a/package.json": JSON.stringify({ name: "a", scripts: { x: "cat bytes" } }),
+    "a/bytes": Buffer.from("\xe9 line\n\xff rest", "latin1"),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", "--filter", "a", "x"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: Buffer.from(stdout).latin1Slice(), stderr, exitCode }).toEqual({
+    stdout: "a x: \xe9 line\na: \xff rest\na x: Exited with code 0\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent("--filter ./a\\x does not select ax", async () => {
   using dir = tempDir("filter-missing-backslash", {
     "package.json": JSON.stringify({ name: "ws", workspaces: ["*"] }),

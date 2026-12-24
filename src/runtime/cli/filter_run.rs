@@ -123,11 +123,11 @@ impl ScriptOutput<'_> {
             }
             write!(
                 buf,
-                "{} {}: {}",
+                "{} {}: ",
                 bun_core::fmt::escape_control_chars(&self.config.package_name),
                 bun_core::fmt::escape_control_chars(&self.config.script_name),
-                bstr::BStr::new(line),
             )?;
+            buf.extend_from_slice(line);
             self.buffer.clear();
         }
         self.buffer.extend_from_slice(content);
@@ -406,12 +406,13 @@ impl<'a> State<'a> {
             let mut buf = print_buf.take();
             // flush any remaining buffer
             if !handle.output.buffer.is_empty() {
-                writeln!(
+                write!(
                     buf,
-                    "{}: {}",
+                    "{}: ",
                     bun_core::fmt::escape_control_chars(&handle.output.config.package_name),
-                    bstr::BStr::new(&handle.output.buffer),
                 )?;
+                buf.extend_from_slice(&handle.output.buffer);
+                buf.push(b'\n');
                 handle.output.buffer.clear();
             }
             // print exit status

@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { chmodSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Two directories each holding an executable of the same name. `which tool`
@@ -53,6 +53,28 @@ test.concurrent("which searches $PATH for bare names and the shell cwd for ./ na
   expect(stdout).toBe(expected);
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+// macOS and Windows have no such names.
+test.concurrent.skipIf(!isLinux)("which prints a path that is not UTF-8 as it is", async () => {
+  using dir = tempDir("which-bytes", {});
+  const folder = Buffer.concat([Buffer.from(String(dir)), Buffer.from("/d\xe9", "latin1")]);
+  const tool = Buffer.concat([folder, Buffer.from("/tool")]);
+  mkdirSync(folder);
+  writeFileSync(tool, "", { mode: 0o755 });
+  await using proc = Bun.spawn({
+    cmd: ["/bin/sh", "-c", `PATH="$(echo "$PWD"/d*)" exec "$0" exec "which tool"`, bunExe()],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: Buffer.from(stdout).latin1Slice(), stderr, exitCode }).toEqual({
+    stdout: tool.latin1Slice() + "\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 // The line has no prefix on a file descriptor: see "which" in bunshell.test.ts.

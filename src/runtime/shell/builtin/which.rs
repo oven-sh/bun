@@ -38,7 +38,7 @@ pub(crate) fn print(
         let found = bun_which::which(path_env.unwrap_or_default(), cwd, &arg);
         missing |= found.is_none();
         let _ = match &found {
-            Some(path) => writeln!(out, "{}", BStr::new(path.as_bytes())),
+            Some(path) => (out.write_all(path.as_bytes())).and_then(|()| writeln!(out)),
             None if is_fd => writeln!(out, "{} not found", BStr::new(&arg)),
             // Only captured output has the prefix.
             None => writeln!(out, "which: {} not found", BStr::new(&arg)),

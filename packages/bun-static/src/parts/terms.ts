@@ -1,5 +1,7 @@
 // The lines of a function as terms in SSA form, and the paths that lead to each. For audit.ts.
 
+import { FUNCTIONS } from "../runtime";
+
 /** Two operations without effects on the same operands are the same term. */
 export interface Term {
   id: number;
@@ -48,6 +50,8 @@ const GIVES_WORD = /^(Trunc|Load8|Load16|Equal|NotEqual|Below|Above|Less|Greater
 const KEEPS_WIDTH = /^(Add|Sub|Mul|Neg|Clz|Bit(And|Or|Xor)|Shl|[SZ]Shr)$/;
 /** How many tests of phis a path remembers, and how many steps a proof may take for each block. */
 const [MAX_PENDING, STEPS] = [3, 40];
+
+const MAY_WRITE = new RegExp(`^(Store|Invoke(?! i ${[...FUNCTIONS.keys()].indexOf("part_count_block") + 1} ))`);
 
 export class Terms {
   /** By line. */
@@ -184,7 +188,7 @@ export class Terms {
   /** A coroutine loads a register from its first operand in each block. It finds the same as long as nothing writes. */
   #earlierLoad(line: number, base: Term) {
     if (base.op !== "Parameter" || base.x !== "0") return;
-    for (let [block, n] = [this.blockOf[line], line - 1]; !/^(Store|Invoke)/.test(this.lines[n]); n--) {
+    for (let [block, n] = [this.blockOf[line], line - 1]; !MAY_WRITE.test(this.lines[n]); n--) {
       if (this.lines[n] === this.lines[line]) return n;
       if (n > block.start) continue;
       if (block.edges.length !== 1) return;

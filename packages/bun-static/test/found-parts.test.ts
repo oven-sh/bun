@@ -65,3 +65,33 @@ test.concurrent.skipIf(!hasTier).each([
   },
   900_000,
 );
+
+test.concurrent.skipIf(!hasTier).each([
+  [
+    "counts its blocks",
+    "async function run_$(p) { const [a, b = await 1, ...c] = await p, [d] = await p; return [a, b, c, d]; }",
+  ],
+  ["always throws", "function C_$(a) { if (true) throw a; return a; } function run_$() { return new C_$(1).e; }"],
+  [
+    "is taken for another",
+    "function run_$(list, o, a, b) { const C = class { #a; static x = list.map(() => o.#a).find(() => a); static { log(b); } }; }",
+  ],
+])(
+  "the audit follows a function that %s",
+  async (_, text) => {
+    using directory = scratch();
+    const [file, kinds] = [directory.file("finding.json"), ["arr", "obj", "bool", "any"]];
+    const mode = { flags: text.includes("class") ? ["--sealed"] : [], profile: "fresh" };
+    await Bun.write(
+      file,
+      JSON.stringify({
+        case: { seed: 1, text, rounds: 200, kinds, isAsync: text.startsWith("async") },
+        mode,
+        plan: { seed: 1, change: -1 },
+      }),
+    );
+    const again = [process.execPath, join(import.meta.dir, "fuzzers/parts/reduce.ts"), file];
+    expect((await run(again, { AGAIN: "1", BUN_STATIC_AUDIT: "1" }, 600)).out).toContain("passes");
+  },
+  900_000,
+);

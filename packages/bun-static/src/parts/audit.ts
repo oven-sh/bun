@@ -256,7 +256,8 @@ class Audit extends Terms {
     if (op === "Slot") return this.#claimed.get(term) ?? tagged(TAG.function);
     if (op === "Load" && this.#isAccessorPair(a)) return 1 | FUNCTION;
     if (op === "Load" && this.#siteOf(a)?.x.startsWith("c1")) return tagged(TAG.array);
-    return this.#claimed.get(term) ?? ALL;
+    // The claim is about a phi, and there is none if the inlined constructor always throws.
+    return this.#claimed.get(term) ?? (op === "Invoke" && /^new\d?$/.test(STUBS[+x]) ? REFERENCE : ALL);
   }
   #provenOf(value: Term, start: number, end: number) {
     return this.#proven.get(value)?.filter(({ from }) => start < from && from <= end) ?? [];
@@ -490,7 +491,7 @@ class Audit extends Terms {
       return !(offset >= 0 && offset + size <= +rest[0].args[1].x) && "a place in a box";
     const fixed = take(({ op }) => op === "Link" || op === "Slot");
     if (fixed?.op === "Slot" && (size === 8 ? offset % 4 === 0 : writes))
-      return (!!rest.length || offset + size > +fixed.x) && "a place in the frame";
+      return (!!rest.length || offset + size > +fixed.x) && !this.#isMistaken(fixed) && "a place in the frame";
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
@@ -650,6 +651,14 @@ class Audit extends Terms {
     const isLink = (term: Term, kind: string) => bare(term).op === "Link" && bare(term).x === kind + id;
     if (this.#holds("Equal", [f], (a, b, [g]) => a === g && isLink(b, "f"), true)) return true;
     return this.#is(f, FUNCTION) && this.#holds("Equal", [f], (a, b, [g]) => isLink(b, "i") && fieldOf(a, g, 20), true);
+  }
+  /** Whether a closure in the frame has passed for one of another function, which it never does. */
+  #isMistaken(slot: Term) {
+    const store = new RegExp(`^Store \\d+ ${slot.line} 20 `);
+    const [own, ...more] = this.lines.flatMap((text, n) => (store.test(text) ? bare(this.at(n).args[1]) : []));
+    const isInfo = (term?: Term) => term?.op === "Link" && term.x[0] === "i";
+    const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
+    return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
   }
   /** What is claimed of the runtime's result has to be shown of its fast paths. */
   #hasType(phi: Term, kinds: number) {

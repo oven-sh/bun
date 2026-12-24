@@ -828,6 +828,7 @@ enum class Turn {
     Rejections,
     Results,
     EarlyTasks = 16,
+    Arrivals,
 };
 // Added to one of those.
 constexpr int IsIdle = 4;
@@ -905,6 +906,10 @@ static thread_local unsigned tasksOfPoll;
 // Since the last poll.
 static thread_local bool hasRunTasks;
 static bool putsTasksFirst;
+// In this turn.
+static thread_local bool hasArrivals, isCatchingUp;
+// How often they have come before the timeout that is due.
+static thread_local unsigned stepsOfArrivals;
 // How many of the tasks in the engine's queue are these.
 static unsigned postedBatches;
 static JSC::EncodedJSValue taskCallback;
@@ -957,6 +962,9 @@ extern "C" bool Bun__StaticTier__postTasks()
 extern "C" void Bun__StaticTier__afterPoll() { hasRunTasks = false, tasksOfPoll = newTasks; }
 extern "C" void Bun__StaticTier__afterTimers()
 {
+    hasArrivals = false;
+    if (!std::exchange(isCatchingUp, false))
+        stepsOfArrivals = 0;
     if (tasksOfPoll) [[unlikely]]
         postTasks(tasksOfPoll);
 }
@@ -994,6 +1002,8 @@ static NEVER_INLINE void takeRareNews(unsigned news)
         WebCore::ScriptExecutionContext::postTaskTo(realm->scriptExecutionContext()->identifier(), takeTasks(newTasks));
     if (news & PutsTasksFirst)
         putsTasksFirst = true;
+    if (news & HasArrivals)
+        hasArrivals = true;
 }
 
 void wakeAt(double due, unsigned news)
@@ -1073,6 +1083,15 @@ extern "C" bool Bun__StaticTier__fireTimeouts(uint64_t spare)
     firstDue = INFINITY;
     give(Turn::Timeouts, spare / 1e6);
     return std::exchange(putsTasksFirst, false);
+}
+extern "C" bool Bun__StaticTier__hasArrivals() { return hasArrivals; }
+// The same before a timeout of the engine.
+extern "C" bool Bun__StaticTier__takeArrivals()
+{
+    give(Turn::Arrivals, stepsOfArrivals++);
+    if (!(hasArrivals = std::exchange(putsTasksFirst, false)))
+        stepsOfArrivals = 0;
+    return isCatchingUp = hasArrivals;
 }
 // Returns whether the turn is to end for that. Otherwise they run now, so that nothing else overtakes the timeouts with them.
 extern "C" bool Bun__StaticTier__putTasksFirst(size_t waiting, bool hasUncaughtError)

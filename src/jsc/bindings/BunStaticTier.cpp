@@ -847,6 +847,8 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
+extern "C" bool Bun__StaticTier__hasArrivals() { return false; }
+extern "C" bool Bun__StaticTier__takeArrivals() { return false; }
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }

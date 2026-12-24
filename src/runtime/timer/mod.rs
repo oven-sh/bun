@@ -530,14 +530,19 @@ impl All {
                 break;
             };
             if Bun__StaticTier__fireTimeouts(spare) {
-                let vm = VirtualMachine::get();
-                let has_failed = vm.unhandled_error_counter.get() > 0;
-                if Bun__StaticTier__putTasksFirst(vm.event_loop().waiting_count(), has_failed) {
-                    return None;
-                }
+                put_static_tasks_first()?;
             }
         }
         Some(())
+    }
+
+    /// Lets a static program take what has arrived for it before a timeout of this heap fires, as it does before its own.
+    #[cold]
+    fn next_behind_static_arrivals(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
+        if Bun__StaticTier__takeArrivals() {
+            put_static_tasks_first()?;
+        }
+        self.next(drain)
     }
 
     /// Pop the next due timer.
@@ -566,6 +571,14 @@ impl All {
         let epoch = self.epoch.get();
         if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch) {
             return None;
+        }
+        if Bun__StaticTier__hasArrivals()
+            && matches!(
+                first.tag,
+                EventLoopTimerTag::TimeoutObject | EventLoopTimerTag::AbortSignalTimeout
+            )
+        {
+            return self.next_behind_static_arrivals(drain);
         }
         if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {
             if self.is_delayed(first, &started) && !first.is_due_when_idle.get() {
@@ -722,6 +735,8 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
     safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64) -> bool;
+    safe fn Bun__StaticTier__hasArrivals() -> bool;
+    safe fn Bun__StaticTier__takeArrivals() -> bool;
     safe fn Bun__StaticTier__putTasksFirst(waiting: usize, has_failed: bool) -> bool;
     safe fn Bun__StaticTier__runImmediates(
         is_first: bool,
@@ -734,6 +749,13 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__postTasks() -> bool;
     pub(crate) safe fn Bun__StaticTier__afterPoll();
     pub(crate) safe fn Bun__StaticTier__afterTimers();
+}
+
+/// Returns `None` if the timers are to wait for the next turn. Otherwise the tasks have run.
+fn put_static_tasks_first() -> Option<()> {
+    let vm = VirtualMachine::get();
+    let has_failed = vm.unhandled_error_counter.get() > 0;
+    (!Bun__StaticTier__putTasksFirst(vm.event_loop().waiting_count(), has_failed)).then_some(())
 }
 
 /// Behind the immediates, queues the new tasks of a static program. Unless something else is waiting for the next turn,

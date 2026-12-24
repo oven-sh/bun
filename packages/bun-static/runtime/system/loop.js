@@ -17,6 +17,8 @@ class Watch {
   isOfThread = false;
   /** Those that wait for their task. */
   #arrived = 0;
+  /** Whether a timeout waits for that task, which then takes all the turns of its round. */
+  #isLate = false;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -39,17 +41,25 @@ class Watch {
   callInTask(events) {
     if (this.#arrived) this.turns = Infinity;
     else $prelude.afterPoll(Watch.#call, this);
-    this.#arrived = events;
+    [this.#arrived, this.#isLate] = [events, !!this.round];
   }
   static #call(watch) {
-    const events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
+    let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
     watch.#arrived = 0;
-    if (events) ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
+    for (let left = watch.#isLate ? MAX_TURNS : 0; events; left--) {
+      ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
+      if (!left) return;
+      $prelude.runJobs();
+      events = watch.#events && !(hasSent && $prelude.hasImmediates()) && $sys.socketEvents(watch.fd, watch.#events);
+    }
   }
-  /** Not even a top-level await waits for it then. */
+  /** Whether a top-level await waits for it, even if it is not held. */
+  expect(isSource) {
+    if (isSource !== this.#isSource && this.#events) $prelude.expectEvents(isSource ? 1 : -1);
+    return ((this.#isSource = isSource), this);
+  }
   inBackground() {
-    if (this.#isSource && this.#events) $prelude.expectEvents(-1);
-    return ((this.#isSource = false), this.hold(false));
+    return this.expect(false).hold(false);
   }
   /** Whether it keeps the process alive while it wants something. */
   hold(isHeld) {

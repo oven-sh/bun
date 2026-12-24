@@ -214,6 +214,7 @@ const Guest = {
   HAS_NEW_TASKS: 16384,
   HAS_POSTED: 32768,
   PUTS_TASKS_FIRST: 65536,
+  HAS_ARRIVALS: 131072,
 };
 /** Comes before the first request that is more than a question. */
 function handOver() {

@@ -88,6 +88,9 @@ class Connection {
   #tls;
   #name;
   #isOfFetch;
+  #isExpected = true;
+  /** Below all layers of TLS. */
+  #watch;
   #sendsProbes;
   #namesRefusals;
   #sessionKey;
@@ -163,14 +166,14 @@ class Connection {
       (this.channel = channel).owner = this;
       this.fd = fd;
       // A connection may outlive the request that made it.
-      channel.watch.context = undefined;
+      (this.#watch = channel.watch).context = undefined;
       if (port >= 0 && this.#sendsProbes) $sys.socketKeepAlive(fd, true, 60);
       tls ? this.startTLS(tls, !!this.#sessionKey) : this.onOpen();
     };
     const fd = $sys.socketConnect(addresses.shift(), port);
     const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
     if (!channel) return onClose(fd);
-    if (this.#isOfFetch) channel.watch.inBackground().isOfThread = true;
+    if (this.#isOfFetch) channel.watch.expect(this.#isExpected).isOfThread = true;
     (this.#attempts.add(channel), channel.hold(this.#isHeld));
     if (addresses.length) this.#timer = setTimeout((this.#next = next), ATTEMPT_DELAY).unref();
   }
@@ -297,6 +300,12 @@ class Connection {
     this.channel?.hold(isHeld);
     if (!this.channel) for (const channel of this.#attempts) channel.hold(isHeld);
     this.#isHeld = isHeld;
+  }
+  /** As "hold", but also for a top-level await. */
+  expect(isExpected) {
+    this.#watch?.expect(isExpected);
+    if (!this.channel) for (const channel of this.#attempts) channel.watch?.expect(isExpected);
+    this.hold((this.#isExpected = isExpected));
   }
   close(resets) {
     this.#isClosed = true;

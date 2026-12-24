@@ -1131,6 +1131,10 @@ function pollForEngine() {
 }
 /** Of "catchUp", which the engine takes one by one, since the tasks are best run by its own loop. */
 let stepsLeft = 0;
+/** Before a timeout of the engine's own. */
+function takeArrivalsForEngine(step) {
+  if (step < STEPS_BEFORE_TIMEOUTS && takeArrivals(true)) guestNews |= Guest.PUTS_TASKS_FIRST;
+}
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
 function fireForEngine(spare) {
   if (!timeouts.length) return;
@@ -1185,7 +1189,7 @@ const keepsTimeouts = () => true;
 /** The test runner may hold them back. */
 const keepsImmediates = () => !__mentions.testRunner;
 // prettier-ignore
-const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8, TASKS: 9, REJECTIONS: 10, RESULTS: 11, EARLY_TASKS: 16 };
+const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8, TASKS: 9, REJECTIONS: 10, RESULTS: 11, EARLY_TASKS: 16, ARRIVALS: 17 };
 let hasJoined = false;
 /** What the engine is told once. */
 let guestNews = 0;
@@ -1225,6 +1229,7 @@ function takeTurn(turn, detail) {
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
@@ -1327,6 +1332,7 @@ const SYSTEM = {
   /** For an error that nothing has taken, once it is printed. A server outlasts one that is not fatal. */
   noteError,
   hasFailed: () => hasFailed,
+  hasImmediates: () => immediates.length > 0,
   hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */
   outlastTimeout(f) {
@@ -1553,11 +1559,14 @@ const SYSTEM = {
   needRoomToCopy: count => needRoomToCopy(numberOnly(count)),
   /** As "soon", but before the immediates that are waiting. */
   post(f, value) {
-    SYSTEM.afterPoll(f, value);
+    ((hasPosted = true), SYSTEM.soon(f, value));
     if (hasJoined) guestNews |= Guest.HAS_POSTED;
   },
   /** As "post", for what the present poll has found. */
-  afterPoll: (f, value) => ((hasPosted = true), SYSTEM.soon(f, value)),
+  afterPoll(f, value) {
+    ((hasPosted = true), SYSTEM.soon(f, value));
+    if (hasJoined) guestNews |= Guest.HAS_ARRIVALS;
+  },
   noteMail: isThere => void (hasMail = !!isThere),
   /** The present event is a task in Bun, where another thread has the socket. */
   noteTask: beginTask,

@@ -355,6 +355,8 @@ enum News : unsigned {
     HasPosted = 32768,
     // The tasks are to run before the timeout that is due.
     PutsTasksFirst = 65536,
+    // A poll has found what would come from another thread in Bun, and so may be older than a timeout that is due.
+    HasArrivals = 131072,
 };
 // StaticTurn in src/jsc/event_loop.rs.
 extern struct RestOfTurn {

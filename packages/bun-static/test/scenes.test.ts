@@ -1,7 +1,10 @@
 // Each program in scenes/ has to print what Bun prints and end with its code, wherever the engine starts.
 import { describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -68,6 +71,42 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     ["closed", []],
     ["open", OPEN],
   ])("a listener for a rejection of the top level, %s", (_, flags) => compare("top-rejection.mjs", flags, [[]]));
+
+  test("a top level that waits for an exchange which is not referenced", async () => {
+    await using server = createServer(socket => {
+      socket.on("error", () => {});
+      socket.once("data", request => {
+        const head = `HTTP/1.1 200 OK\r\nContent-Length: `;
+        if (request.includes("GET /whole")) return socket.write(`${head}0\r\n\r\n`), socket.once("data", cut);
+        if (request.includes("GET")) return cut();
+        socket.write(`${head}3000001\r\n\r\n${Buffer.alloc(3e6, "a")}`);
+        (socket.pause(), setTimeout(() => socket.resume(), 1200));
+        socket.on("data", data => `${data.slice(-5)}` === "0\r\n\r\n" && socket.write("b"));
+        function cut() {
+          (socket.write(`${head}5\r\n\r\n`), setTimeout(() => socket.end(), 700));
+        }
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    await compare("exchanges.mjs", PARTS, product(["upload", "pipe", "revived"], ["never", "first"], [url]));
+  });
+
+  test("what has arrived while the program was busy comes before its timeout", async () => {
+    using directory = tempDir("bun-static-scenes", {});
+    using server = Bun.serve({
+      port: 0,
+      tls,
+      idleTimeout: 0,
+      async fetch({ headers }) {
+        while (!existsSync(headers.get("busy")!)) await Bun.sleep(5);
+        return new Response(Buffer.alloc(+headers.get("size")!));
+      },
+    });
+    const timers = ["static", "static signal", "engine", "engine signal"];
+    const calls = product(["small", "large", "thread"], timers, [[server.url, directory]]);
+    await compare("arrivals.mjs", PARTS, calls, { small: ["1"], large: ["300000"], thread: ["8"] });
+  });
 
   test("a top level that waits for nothing", async () => {
     using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Response("text") });

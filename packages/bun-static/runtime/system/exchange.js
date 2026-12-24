@@ -190,7 +190,7 @@ class Link {
   rest(pool, lifetime) {
     if (this.socket.isClosed || this.#deferred.length) return this.close();
     [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
-    this.socket.hold(false);
+    this.socket.expect(false);
     this.allow(lifetime);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
@@ -203,7 +203,7 @@ class Link {
   /** The loop may not have had a turn since the server closed it. */
   revive() {
     if ($prelude.clock(1) > this.#until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
-    return (this.#leave(), this.socket.hold(true), this);
+    return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
     (this.#leave(), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
@@ -255,7 +255,7 @@ function preconnect(plan) {
     event === "open" ? link.rest(pool, pool.lifetime) : link.close();
   }
   link.user = { hear: event => event === "drain" || hear(event), doze() {} };
-  link.socket.hold(false);
+  link.socket.expect(false);
 }
 
 /** What a signal and a connection have of an exchange that only its stream keeps. */

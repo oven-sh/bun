@@ -44,4 +44,13 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     },
     120_000,
   );
+
+  test("the bytes of a response need no collection of the engine", async () => {
+    using server = await start("serve", 400, 320);
+    expect(await server.download(1000)).toBeLessThan(65);
+  }, 120_000);
+  test("they can still be used", async () => {
+    using server = await start("serve", 400, 320);
+    for (let n = 1; n < 50; n++) expect(String(await server.ask("/reuse/" + n))).toBe("true");
+  }, 120_000);
 });

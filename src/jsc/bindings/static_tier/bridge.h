@@ -1538,18 +1538,26 @@ BINDING(addTask) { return Natives::Guest::addTask(realm, ARGUMENT(0), ARGUMENT(1
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
 BINDING(reportRejections) { return uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->handleRejectedPromises(), JSC::jsUndefined(); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
+// Of a wrapper that has crossed only once. Otherwise 0.
+static u64 key_if_new(JSObject* o) {
+  JSValue id = static_id(o);
+  auto found = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(table_key(id.asNumber())) : BRIDGE.wrappers.end();
+  return found == BRIDGE.wrappers.end() || !found->value.is_new || found->value.object.get() != o || BRIDGE.anchored.contains(found->key) ? 0 : found->key;
+}
+static void take_for_collected(u64 key) {
+  auto& entry = BRIDGE.wrappers.find(key)->value;
+  entry.object.clear(), BRIDGE.weight -= std::exchange(entry.weight, 0), BRIDGE.collected.append(key);
+}
 // Changes whenever static code has run.
 // Takes a value that has just arrived, and that no code has seen. If its wrapper was made for that, it counts as collected.
 BINDING(release) {
   JSObject* o = ARGUMENT(0).getObject();
-  JSValue id = o && handler_of(o) ? static_id(o) : JSC::jsUndefined();
-  auto found = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(table_key(id.asNumber())) : BRIDGE.wrappers.end();
-  if (found == BRIDGE.wrappers.end() || !found->value.is_new || found->value.object.get() != o || BRIDGE.anchored.contains(found->key)) return JSC::jsUndefined();
+  u64 key = o && handler_of(o) ? key_if_new(o) : 0;
+  if (!key) return JSC::jsUndefined();
   auto& held = BRIDGE.recently_sent;
   for (u64 n = held.size(), left = 256; n-- && left--;) {
     if (held[n].get() != o) continue;
-    held[n].swap(held.last()), held.removeLast();
-    found->value.object.clear(), BRIDGE.weight -= std::exchange(found->value.weight, 0), BRIDGE.collected.append(found->key);
+    held[n].swap(held.last()), held.removeLast(), take_for_collected(key);
     break;
   }
   return JSC::jsUndefined();
@@ -1557,6 +1565,19 @@ BINDING(release) {
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 // Asks for a call of `follow` behind the message that is being read.
 BINDING(followLater) { return BRIDGE.has_promises = true, JSC::jsUndefined(); }
+// As "release", for a buffer or a view whose bytes the engine has copied. Otherwise it takes a collection of each heap to free those.
+BINDING(releaseBytes) {
+  JSObject* o = ARGUMENT(0).getObject();
+  if (!o || !is_near_limit()) return JSC::jsUndefined();
+  auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o);
+  auto* wrapper = view && view->hasArrayBuffer() ? view->possiblySharedBuffer()->m_wrapper.get() : dynamicDowncast<JSC::JSArrayBuffer>(o);
+  auto* buffer = wrapper ? wrapper->impl() : nullptr;
+  if (!buffer || !buffer->isDetachable() || buffer->isWasmMemory() || (view ? view->byteLength() : buffer->byteLength()) < (STRESSING ? 1 : 16 << 10)) return JSC::jsUndefined();
+  u64 outer = key_if_new(o), inner = key_if_new(wrapper);
+  if (!outer || !inner) return JSC::jsUndefined();
+  if (view) take_for_collected(outer);
+  return take_for_collected(inner), buffer->detach(realm->vm()), JSC::jsUndefined();
+}
 BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
 // One with no frames of its own. Takes its ErrorType.
@@ -1794,7 +1815,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
-  X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
+  X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)
 #undef X
   return binding;
 }

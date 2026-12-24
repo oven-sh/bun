@@ -2335,7 +2335,9 @@ function bridge(roots, units, open) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
       if (EVALUATORS.has(F)) expectTexts(...args);
-      return new F(...withBodies(F, args));
+      const made = new F(...withBodies(F, args));
+      if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
+      return made;
     },
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {

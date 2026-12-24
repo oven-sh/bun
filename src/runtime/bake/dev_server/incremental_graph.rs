@@ -128,6 +128,8 @@ pub(crate) struct File {
     code_hash: u64,
     /// Whether that build changed the JavaScript.
     code_changed: bool,
+    /// Whether the loader of that build was TypeScript. A file that exports a name of this one again can name a type.
+    pub(crate) can_export_types: bool,
     // ── server-side ────────────────────────────────────────────────────
     pub(crate) is_rsc: bool,
     pub(crate) is_ssr: bool,
@@ -196,6 +198,7 @@ impl Default for File {
             state: BuildState::Stale,
             code_hash: 0,
             code_changed: false,
+            can_export_types: false,
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
@@ -707,11 +710,14 @@ impl DevServer {
         };
         let scb = ctx.server_to_client_bitset.is_set(index.get() as usize);
         let f = &mut graph.bundled_files.values_mut()[file_index.get() as usize];
+        // The server graphs share the record, also with the JavaScript that stands for a client component.
+        f.can_export_types |= ctx.loaders[index.get() as usize].is_typescript();
         let result = &mut self.graphs.incremental_result;
         if !found_existing {
             *f = File {
                 kind: new_kind,
                 state: BuildState::Built,
+                can_export_types: f.can_export_types,
                 is_rsc: server_graph == ServerGraph::Rsc,
                 is_ssr: server_graph == ServerGraph::Ssr,
                 is_client_component_boundary: scb,
@@ -799,6 +805,7 @@ impl DevServer {
         if let ReceiveChunkContent::Js { code, .. } = &content {
             file.set_code(code);
         }
+        file.can_export_types = ctx.loaders[index.get() as usize].is_typescript();
         let existing = &*file;
         // Bundled again only because an importer was, with the same output. A stale file always goes in.
         if !existing.is_stale()
@@ -814,6 +821,7 @@ impl DevServer {
             state,
             code_hash,
             code_changed,
+            can_export_types,
             html_route_bundle_index,
             is_special_framework_file,
             ..
@@ -870,6 +878,7 @@ impl DevServer {
             state: BuildState::Built,
             code_hash,
             code_changed,
+            can_export_types,
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,

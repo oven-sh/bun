@@ -11,7 +11,9 @@ use bun_ast::Loc;
 use bun_ast::{Binding, E, Expr, ExprNodeList, G, S, Stmt, StmtData, b};
 use bun_collections::{HashMap, VecExt};
 
-use crate::linker_context_mod::{LinkerContext, StmtList, StmtListWhich};
+use crate::linker_context_mod::{
+    LinkerContext, StmtList, StmtListWhich, is_unread_import, reexport_can_be_type,
+};
 
 /// For CommonJS, all statements are copied `inside_wrapper_suffix` and this returns.
 /// The conversion logic is completely different for format .internal_bake_dev
@@ -53,6 +55,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     part_stmts: &[bun_ast::Stmt],
     bump: &'bump Bump,
     ast: &mut JSAst<'a>,
+    source_index: u32,
     namespace: &mut NamespaceStmts,
 ) {
     let hmr_api_ref = ast.wrapper_ref;
@@ -248,7 +251,8 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                         ));
                     }
 
-                    stmts.append(StmtListWhich::OutsideWrapperPrefix, *stmt);
+                    let linked = import_to_link(c, ast, source_index, st, stmt.loc, bump);
+                    stmts.append(StmtListWhich::OutsideWrapperPrefix, linked.unwrap_or(*stmt));
                 }
             }
             _ if namespace_assignment(stmt, hmr_api_ref).is_some() => namespace_stmt = Some(*stmt),
@@ -333,6 +337,89 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         namespace.assign = assign;
         namespace.reexports = reexports;
     }
+}
+
+/// The printer lists the names of an import statement, and the loader of the HMR runtime throws for a name that the
+/// other module does not export. Returns the statement without the names that `bun build` does not report, if it
+/// has one.
+fn import_to_link(
+    c: &LinkerContext,
+    ast: &JSAst,
+    source_index: u32,
+    st: &S::Import,
+    loc: Loc,
+    bump: &Bump,
+) -> Option<Stmt> {
+    use bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK;
+
+    let record = &ast.import_records[st.import_record_index as usize];
+    let loaders = c.parse_graph().input_files.items_loader();
+    // The dev server has one module for a file, whatever loader an import of it asks for.
+    let links_nothing = record.attributes.loader().is_some()
+        || BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK
+            .get()
+            .unwrap_or(false);
+    // The dev server gives a JavaScript import no source index.
+    let imports_typescript = || {
+        if record.source_index.is_valid() {
+            return loaders[record.source_index.get() as usize].is_typescript();
+        }
+        // The record has the file of the graph that it resolved in.
+        let target = match record.tag {
+            ImportRecordTag::BakeResolveToSsrGraph => bun_ast::Target::ServerComponentsSsr,
+            _ => ast.target,
+        };
+        let graphs = &c.parse_graph().build_graphs;
+        let index = (graphs[target].get_path(&record.path))
+            // The first import of a file puts it in the graph of its importer.
+            .or_else(|| graphs[ast.target].get_path(&record.path));
+        match index {
+            Some(index) => loaders[index as usize].is_typescript(),
+            // An error for a name that can be a type is worse than a name that the loader does not check.
+            None => !(record.flags).contains(ImportRecordFlags::IMPORTS_CACHED_NON_TYPESCRIPT),
+        }
+    };
+    let is_unlinked = |name: bun_ast::Ref| {
+        if links_nothing {
+            return true;
+        }
+        let Some(symbol) = c.graph.symbols.get_const(name) else {
+            return false;
+        };
+        // Only `emitDecoratorMetadata` reads it.
+        if symbol.import_item_status == bun_ast::ImportItemStatus::MaybeType {
+            return true;
+        }
+        let Some(import) = ast.named_imports.get(&name) else {
+            return false;
+        };
+        // The HMR lowering merged the statements of a path. `import` has the record of its own statement.
+        (ast.import_records.as_slice())
+            .get(import.import_record_index as usize)
+            .is_some_and(|own| own.flags.contains(ImportRecordFlags::IS_BARREL_REEXPORT))
+            || reexport_can_be_type(
+                import.is_exported,
+                imports_typescript,
+                loaders[source_index as usize].is_typescript(),
+                || is_unread_import(symbol, import),
+            )
+    };
+    let unlinks_default = st.default_name.is_some_and(|name| is_unlinked(name.ref_));
+    if !unlinks_default && !st.items.iter().any(|item| is_unlinked(item.name.ref_)) {
+        return None;
+    }
+    let items: Vec<_> = (st.items.iter().copied())
+        .filter(|item| !is_unlinked(item.name.ref_))
+        .collect();
+    let import = S::Import {
+        items: bun_ast::StoreSlice::new_mut(bump.alloc_slice_copy(&items)),
+        default_name: st.default_name.filter(|_| !unlinks_default),
+        namespace_ref: st.namespace_ref,
+        star_name_loc: st.star_name_loc,
+        import_record_index: st.import_record_index,
+        is_single_line: st.is_single_line,
+    };
+    Some(Stmt::alloc(import, loc))
 }
 
 /// What `ConvertESMExportsForHmr::finalize` made for the exports of a module.

@@ -3130,6 +3130,24 @@ struct ImportMatcher<'m, 'a> {
     log: &'m Log,
 }
 
+/// Missing re-exports in TypeScript files are indistinguishable from types.
+/// The dev server links each file alone, and asks this of the file that exports the name again.
+pub(crate) fn reexport_can_be_type(
+    is_exported: bool,
+    imports_typescript: impl FnOnce() -> bool,
+    can_export_types: bool,
+    is_unread: impl FnOnce() -> bool,
+) -> bool {
+    is_exported && (imports_typescript() || (can_export_types && is_unread()))
+}
+
+/// Whether no code reads the import as a value.
+pub(crate) fn is_unread_import(symbol: &bun_ast::Symbol, import: &NamedImport) -> bool {
+    // "export { name }" counts as a use
+    symbol.use_count_estimate <= u32::from(import.is_exported)
+        || symbol.import_item_status == ImportItemStatus::MaybeType
+}
+
 impl<'m, 'a> ImportMatcher<'m, 'a> {
     fn get_source(&self, index: crate::IndexInt) -> &'m Source<'a> {
         &self.bundle.graph.input_files.items_source()[index as usize]
@@ -3336,12 +3354,13 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
         }
 
-        // Missing re-exports in TypeScript files are indistinguishable from types
         let loaders = self.bundle.graph.input_files.items_loader();
-        if is_exported
-            && (loaders[other_id as usize].is_typescript()
-                || (loaders[id as usize].is_typescript() && self.is_matching_unread_import()))
-        {
+        if reexport_can_be_type(
+            is_exported,
+            || loaders[other_id as usize].is_typescript(),
+            loaders[id as usize].is_typescript(),
+            || self.is_matching_unread_import(),
+        ) {
             return ImportTrackerIterator {
                 value: Default::default(),
                 status: ImportTrackerStatus::ProbablyTypescriptType,
@@ -3389,9 +3408,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .get(&start.import_ref)
             && let Some(symbol) = self.symbols.get_const(start.import_ref)
         {
-            // "export { name }" counts as a use
-            return symbol.use_count_estimate <= u32::from(import.is_exported)
-                || symbol.import_item_status == ImportItemStatus::MaybeType;
+            return is_unread_import(symbol, import);
         }
         false
     }

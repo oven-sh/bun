@@ -93,7 +93,7 @@ impl<'a> ImportRecord<'a> {
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
-    pub struct Flags: u32 {
+    pub struct Flags: u64 {
         /// require() / await import() / require.resolve() inside the try or
         /// catch body of a try/catch, or import('x').catch(..) / .then(_, ..):
         /// don't fail the build when the path can't be resolved.
@@ -198,6 +198,14 @@ bitflags::bitflags! {
 
         /// An `import()` of a CommonJS module that `require()` runs again after it threw.
         const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
+
+        /// Dev server: the file is in the incremental graph from an earlier bundle, and its loader is not
+        /// TypeScript. Without this, a file that the bundle did not parse can be TypeScript.
+        const IMPORTS_CACHED_NON_TYPESCRIPT = 1 << 32;
+
+        /// Dev server: a named re-export of a file that the barrel optimization applies to.
+        /// `bun build` defers the record until a file asks for one of its names.
+        const IS_BARREL_REEXPORT = 1 << 33;
     }
 }
 

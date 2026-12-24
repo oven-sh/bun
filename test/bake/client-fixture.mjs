@@ -118,6 +118,10 @@ function createWindow(windowUrl) {
     if (typeof url === "string") {
       url = new URL(url, windowUrl).href;
     }
+    // happy-dom sends an ArrayBuffer of the page's realm as the text "[object ArrayBuffer]".
+    if (util.types.isArrayBuffer(options?.body)) {
+      options = { ...options, body: Buffer.from(options.body) };
+    }
     return await original_window_fetch(url, options);
   };
 

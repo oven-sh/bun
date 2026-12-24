@@ -120,18 +120,11 @@ fn apply_barrel_optimization_impl<'a>(
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }
-    // An entry point's exports are the public interface of the build. No file
-    // imports an entry point, so nothing seeds `requested_exports` for it and a
-    // deferred record would never be un-deferred. The linked output would then
-    // emit the export clause with the re-exported bindings shaken away.
-    if this
+    let is_entry_point = this
         .graph
         .entry_points
         .iter()
-        .any(|ep| ep.get() == source_index)
-    {
-        return Ok(());
-    }
+        .any(|ep| ep.get() == source_index);
 
     let ast = &mut result.ast;
     if ast.import_records.len() == 0 {
@@ -148,10 +141,37 @@ fn apply_barrel_optimization_impl<'a>(
         }
     }
 
+    // `bun build` links a named re-export of this file only when a file asks for the name. The dev server
+    // keeps more of them live (a merged statement, a name of an earlier build, every name for `import()`),
+    // so its loader checks none of them. This does not depend on what the build knows of other files: a file that
+    // was saved is an entry point of the dev server's next build, and whether a file is the target of an
+    // `export *` depends on which file was parsed first.
+    if this.dev_server_handle().is_some() {
+        for i in 0..ast.named_exports.count() {
+            let entry = ast.named_exports.values()[i];
+            if let Some(imp) = ast.named_imports.get(&entry.ref_)
+                && let Some(record) =
+                    (ast.import_records.as_mut_slice()).get_mut(imp.import_record_index as usize)
+            {
+                record
+                    .flags
+                    .insert(import_record::Flags::IS_BARREL_REEXPORT);
+            }
+        }
+    }
+
     // If this barrel is a star target of another barrel, can't safely defer
     if this.graph.input_files.items_flags()[source_index as usize]
         .contains(InputFileFlags::IS_EXPORT_STAR_TARGET)
     {
+        return Ok(());
+    }
+
+    // An entry point's exports are the public interface of the build. No file
+    // imports an entry point, so nothing seeds `requested_exports` for it and a
+    // deferred record would never be un-deferred. The linked output would then
+    // emit the export clause with the re-exported bindings shaken away.
+    if is_entry_point {
         return Ok(());
     }
 

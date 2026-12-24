@@ -1477,6 +1477,102 @@ devTest("build error in a file imported by a 'use client' component", {
     await dev.fetch("/").equals("object");
   },
 });
+devTest("a 'use client' component with `export *` of a stylesheet is registered without running it", {
+  framework: minimalFramework,
+  files: {
+    "routes/manifest.ts": `
+      import { serverManifest } from "bun:bake/server";
+      export default function (req, meta) {
+        return Response.json(Object.keys(serverManifest).sort());
+      }
+    `,
+    "routes/index.ts": `
+      import * as Comp from "../Comp";
+      export default function (req, meta) {
+        return new Response(typeof Comp.Button);
+      }
+    `,
+    "Comp.ts": `
+      "use client";
+      export * from "./inner";
+      export * from "./card.module.css";
+      import { save } from "./actions";
+      export function Button() { return save; }
+    `,
+    "inner.ts": `
+      export const Inner = 1;
+    `,
+    "card.module.css": `.card { color: red; }`,
+    "actions.ts": `
+      export function save() { return 1 +; }
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    expect(await dev.fetch("/manifest").json()).toEqual(["Comp.ts#Button", "Comp.ts#Inner"]);
+  },
+});
+// The dev server links the imports of each file alone. A name that a file exports again from TypeScript can be a
+// type. The first import of a file puts it in the graph of its importer, so `types.ts` is in the SSR graph only if
+// a file of that graph imports it.
+for (const [where, first, files] of [
+  [
+    "that a file of the SSR graph imports",
+    `import "../ssr-side.ts" with { bunBakeGraph: "ssr" };`,
+    { "ssr-side.ts": `import "./types.ts";` },
+  ],
+  ["that only this import reaches", ``, {}],
+] as const) {
+  devTest(`a JavaScript file can export a type again from a TypeScript file of the SSR graph ${where}`, {
+    framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents: separateSSRGraph },
+    files: {
+      "routes/index.ts": `
+        ${first}
+        import { v } from "../hop1.js";
+        export default () => new Response("v: " + v);
+      `,
+      ...files,
+      "hop1.js": `export * from "./hop2.js";`,
+      "hop2.js": `export * from "./hop3.js";`,
+      "hop3.js": `export * from "./barrel.js";`,
+      "barrel.js": `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v };`,
+      "types.ts": `export type T = number; export const v = 1;`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("v: 1");
+      await dev.write("types.ts", `export type T = number; export const v = 2;`);
+      await dev.fetch("/").equals("v: 2");
+      await dev.write(
+        "barrel.js",
+        `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v }; // saved`,
+      );
+      await dev.fetch("/").equals("v: 2");
+    },
+  });
+}
+// The server gets a generated file for a "use client" file, with the export names of that file. `bun build --app`
+// reads the names of `exports.x = ...` from the statements, and the parser of the dev server does not.
+devTest("a server file can import a name from a 'use client' file that has its exports on `exports`", {
+  framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents: separateSSRGraph },
+  files: {
+    "routes/index.ts": `
+      import { ready } from "../server.js";
+      export default () => new Response(ready);
+    `,
+    "server.js": `
+      import { Button } from "./Comp.js";
+      globalThis.Button = Button;
+      export const ready = "ready";
+    `,
+    "Comp.js": `
+      "use client";
+      exports.Button = function () {};
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("ready");
+  },
+});
 devTest("deinit with a free-list slot in DirectoryWatchStore.dependencies", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

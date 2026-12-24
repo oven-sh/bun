@@ -138,6 +138,19 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             self.symbols[namespace_ref.inner_index() as usize].original_name = name;
         }
     }
+
+    /// The dev server reads every import from its namespace already. This only marks such a name, and
+    /// `convert_stmts_for_chunk_for_dev_server` leaves it out of the names that the loader checks.
+    #[cold]
+    fn mark_possible_types(&mut self, import: &S::Import) {
+        let names = (import.default_name.iter()).chain(import.items.iter().map(|item| &item.name));
+        for name in names {
+            let index = name.ref_.inner_index() as usize;
+            if self.metadata_use_counts.get(&name.ref_) == Some(&self.ts_use_counts[index]) {
+                self.symbols[index].import_item_status = js_ast::ImportItemStatus::MaybeType;
+            }
+        }
+    }
 }
 
 impl<'a> ImportScanner<'a> {
@@ -646,11 +659,14 @@ impl<'a> ImportScanner<'a> {
                         && !p.metadata_use_counts.is_empty()
                         && !keep_unused_imports
                         && !has_phase
-                        && !is_hot_module_reloading
                         && st.star_name_loc.is_empty()
                         && !p.module_scope().contains_direct_eval
                     {
-                        p.read_possible_types_from_namespace(st);
+                        if is_hot_module_reloading {
+                            p.mark_possible_types(st);
+                        } else {
+                            p.read_possible_types_from_namespace(st);
+                        }
                     }
                 }
 

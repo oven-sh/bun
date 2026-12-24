@@ -104,6 +104,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     part_stmts,
                     arena,
                     &mut ast,
+                    part_range.source_index.get(),
                     &mut namespace,
                 );
             }

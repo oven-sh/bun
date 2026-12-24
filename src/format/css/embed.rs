@@ -3,6 +3,7 @@
 use super::doc::{self, Doc, Line};
 use super::sink::Sink;
 use crate::ir::element::{Condition, Group, GroupMode, LineMode, PrintMode, TextWidth};
+use crate::js::context::TemplateLanguage;
 use crate::js::print::template::write_embedded_template_expression;
 use crate::prelude::*;
 use crate::text;
@@ -543,9 +544,11 @@ pub(crate) fn has_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     else {
         return false;
     };
+    let parse = || print_embed_css(template, f.options(), Action::Check);
     is_candidate(quasi, template, f.options())
         && (tag_alone_decides_template_layout(f)
-            || (!is_blank(template) && print_embed_css(template, f.options(), Action::Check)))
+            || (!is_blank(template)
+                && (f.context()).template_parses(quasi, TemplateLanguage::Css, parse)))
 }
 
 /// oxc's `embed_hug`: oxfmt lays out a template with a language's tag in a call or after `=>` as if it were formatted

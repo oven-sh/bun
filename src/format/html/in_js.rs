@@ -11,7 +11,7 @@ pub(crate) use super::utilities::is_placeholder_in_js;
 use crate::css::embed::is_blank;
 use crate::ir::element::{Group, Interned, LineMode};
 use crate::ir::printer::PrinterOptions;
-use crate::js::context::JsFormatContext;
+use crate::js::context::{JsFormatContext, TemplateLanguage};
 use crate::js::print::template::write_embedded_template_expression;
 use crate::options::{HtmlRoot, HtmlWhitespaceSensitivity, LineEnding};
 use crate::prelude::*;
@@ -176,7 +176,9 @@ pub(crate) fn label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<Label> {
     };
     let parser = parser_of(quasi, template, f).filter(|_| !is_blank(template))?;
     let text = text_with_placeholders(template, f.options().html_template_depth);
-    super::can_be_parsed(&text, parser).then(|| match surrounding_line(&text, f.options()) {
+    let parse = || super::can_be_parsed(&text, parser);
+    let parses = (f.context()).template_parses(quasi, TemplateLanguage::Html, parse);
+    parses.then(|| match surrounding_line(&text, f.options()) {
         Some(_) => Label::Embed,
         None => Label::EmbedWithoutHug,
     })

@@ -4,6 +4,7 @@ use super::comments::{self, Attached};
 use super::parser::{self, Tree};
 use super::printer::Builder;
 use crate::ir::element::LineMode;
+use crate::js::context::TemplateLanguage;
 use crate::js::print::template::write_embedded_template_expression;
 use crate::prelude::*;
 use smallvec::SmallVec;
@@ -178,9 +179,11 @@ pub(crate) fn has_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     else {
         return false;
     };
+    let parse = || parse(template).is_some();
     is_candidate(quasi, template, f)
         && (crate::css::embed::tag_alone_decides_template_layout(f)
-            || (!is_blank_template(template) && parse(template).is_some()))
+            || (!is_blank_template(template)
+                && (f.context()).template_parses(quasi, TemplateLanguage::GraphQl, parse)))
 }
 
 /// The line break between the parts that Prettier's `printEmbedGraphQL` joins. `None` before the first part.

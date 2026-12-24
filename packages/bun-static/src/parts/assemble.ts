@@ -7,6 +7,7 @@ import { isSite } from "../words";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
 import { MACHINE, split } from "./split";
+import { fuseStackChecks, X64 } from "./x64";
 
 export interface Procedure {
   name: string;
@@ -147,6 +148,7 @@ export function translate(parts: { procedures: Procedure[]; text: Uint8Array }[]
   const functions = readUnlinked(stdout).values();
   function next(p: Procedure) {
     const { alignment, saves, fixups, code, live } = functions.next().value!;
+    if (MACHINE === X64) fuseStackChecks(code);
     return [p, saves, { group: p.group, alignment, code, fixups, live }] as const;
   }
   return parts.map(({ procedures }) => procedures.map(next));

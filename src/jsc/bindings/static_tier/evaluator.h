@@ -287,7 +287,7 @@ OUTLINE V compared(u32 op, V a, V b) {
 // The arguments are only valid until other code runs, so Given comes before any other instruction.
 // With "saved", it goes on where it was suspended, and "args" are the two values for that place.
 OUTLINE V run(V f, V self, u64 count, const V* args, V target, P saved) {
-  if (is_stack_low()) return ask(COMPLAINER, i64_V(TOO_DEEP));
+  if (is_own_stack_low()) return note_overflow(), ask(COMPLAINER, i64_V(TOO_DEEP));
   release_region();
   V unit = CAPTURE(f, ITS_UNIT);
   const Routine* routine = routine_of(unit);

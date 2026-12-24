@@ -74,7 +74,6 @@ static void start_parts(void) {
   if (parts.runtime && parts.runtime != (u64)state.functions[0]) die("the static program was linked for another executable");
   throwing = &THROWING;
   shape_places = (u32*)R_P(parts.shape_places);
-  state.stack_limit = STACK_BOTTOM + 8 * MB;
   if (program.code_size > 16 << 20) use_all_memos();
   state.plain_layout = list_layout = layout_of(REALM->empty_shape, REALM->array), object_prototype = REALM->object;
   advise(start_of_huge_pages() + delay_of_huge_pages(), mapped_end() + SEGMENT * lean.is_on, MADV_HUGEPAGE);
@@ -253,7 +252,12 @@ RARE V part_removed(void) { return end_by_fact(__builtin_return_address(0), "the
 INLINE B is_stopping(void) { return (i64)__atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED) < 0; }
 // That, or the stack is low.
 INLINE B is_at_limit(void) { return UNLIKELY((u64)currentStackPointer() < __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED)); }
-ONLY_COUNTED(overflow, V) { return state.waiter = 0, is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
+// See recursion.h.
+RARE void note_overflow(void);
+RARE B is_call_refused(u64 pc);
+static void allow_whole_stack(void);
+INLINE B is_own_stack_low(void) { return UNLIKELY((u64)currentStackPointer() < state.own_stack_limit); }
+ONLY_COUNTED(overflow, V) { return state.waiter = 0, note_overflow(), is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
 ONLY_COUNTED(catch_unless_stopped, V) { return is_stopping() ? (*throwing = true, 0) : part_catch(); }
 
 // Objects and variables

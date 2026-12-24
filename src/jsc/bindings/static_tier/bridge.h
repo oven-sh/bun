@@ -1559,7 +1559,7 @@ BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024)
 // One with no frames of its own. Takes its ErrorType.
 BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
-BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
+BINDING(expectRealms) { return allow_whole_stack(), JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 // The keys of a copy, but for those that its class makes.
 BINDING(addedKeys) {
   auto& vm = realm->vm();

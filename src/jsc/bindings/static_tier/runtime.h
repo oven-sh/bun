@@ -587,6 +587,7 @@ OUTLINE u32 prepare_start(void) {
   if (seed && program.prebuilt == PREBUILDS) program.inspects = INSPECTS_THE_BUILD;
   else if (seed && program.prebuilt != RESTORES) Fast::start_inspector(seed);
   if (CHECKING && program.finds_dangling && program.prebuilt != PREBUILDS && program.prebuilt != RESTORES) move_heap_for_dangling();
+  allow_whole_stack();
   if (program.parts) start_parts();
   return seed;
 }

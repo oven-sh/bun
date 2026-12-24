@@ -1,5 +1,6 @@
 // Checks the contracts a program asks for, and explains the compiler's decisions to whoever writes the annotations.
 
+import { allocates } from "./allocating";
 import type { Emitter } from "./emit";
 import type { Class, Instance } from "./infer";
 import type { Ownership } from "./ownership";
@@ -24,23 +25,14 @@ export function placeOf(i: Instr, instance: Instance, source: string) {
   return `${instance.fn.name || (instance.fn.parent ? "<anonymous>" : "<top level>")}: \`${text.slice(0, 70)}\``;
 }
 
-export function brokenNoHeapContracts({ plan, onStack }: Ownership): [Instr, string][] {
-  const allocates = (i: Instr) => {
-    if (created(i).some(c => !plan.values.has(c)) && !onStack.has(i)) return true;
-    if (["push", "reserve", "keys", "copy"].includes(i.op) || i.arms.some(a => a.how === "computed")) return true;
-    if (created(i).some(c => plan.layout(c).table)) return true;
-    if (i.op === "set")
-      return i.arms.some(a => (a.field ? a.field.external : a.type.cls[0]?.kind === "array" && !a.safe));
-    if (i.op === "get") return i.arms.some(a => a.how === "element" && !a.type.cls.length);
-    if (i.op === "tostring") return !T.within(i.args[0].type, T.STRING);
-    return ["binary", "concat", "native"].includes(i.op) && !!(i.type.bits & T.STR);
-  };
+export function brokenNoHeapContracts(ownership: Ownership): [Instr, string][] {
+  const { plan } = ownership;
   const errors: [Instr, string][] = [];
   const below = new Set([...plan.owner.keys()].filter(i => i.op === "call" && i.x.noHeap).flatMap(targets));
   for (const instance of below) {
     for (const i of instance.instrs()) {
       if (i.block.instrs.at(-1)!.op === "throw") continue;
-      if (allocates(i)) errors.push([i, "noHeap: this may allocate"]);
+      if (allocates(ownership, i)) errors.push([i, "noHeap: this may allocate"]);
       for (const t of targets(i)) below.add(t);
     }
   }

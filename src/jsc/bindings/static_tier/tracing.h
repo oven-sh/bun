@@ -916,15 +916,28 @@ struct Marker {
     }
   }
   void search_stack(P from) {
-    auto keep = [&](Address cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; };
+    // The frames of a recursion have the same cells over and over.
+    auto keep = [&](Address cell) {
+      work += 32, may_be_pinned[cell / 16 % 4096] = true;
+      if (LIKELY(pinned.size() < 100000) || !std::ranges::contains(pinned.span().last(16), cell)) pinned.append(cell);
+    };
     if (HAS_PARTS) each_packed_target(from, keep);
-    List<P> skipped;
+    // A bit for each word, from the outermost.
+    List<u32> skipped;
+    auto skip = [&](u64 n) {
+      while (skipped.size() <= n / 32) skipped.append(0);
+      skipped[n / 32] |= 1u << 31 >> n % 32;
+    };
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (at >= from && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.append(at); });
-    std::ranges::sort(skipped), skipped.append(first_frame);
-    for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, keep);
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (at >= from && at < first_frame && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skip((first_frame - at) / 4); });
+    for (u64 n = skipped.size(); n--;)
+      for (u32 bits = skipped[n]; bits; bits &= bits - 1) {
+        P to = first_frame - 4 * (32 * n + 31 - __builtin_ctz(bits));
+        each_pointee(std::exchange(from, to + 4), to, keep);
+      }
+    each_pointee(from, first_frame, keep);
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
-    std::ranges::sort(pinned), removeRepeatedElements(pinned);
+    std::ranges::sort(pinned), removeRepeatedElements(pinned), cells_on_stack = pinned.size();
   }
   B is_unfinished(Address cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && std::ranges::binary_search(pinned, cell); }
   // Guessing would take all of their entries for strong. From here on, the pinned cells stay the same.
@@ -1419,6 +1432,7 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "pacing.h"
 #include "tour.h"
 #include "upper.h"
+#include "recursion.h"
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = plan_room(m);
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
@@ -1564,6 +1578,7 @@ OUTLINE void collect(u32 reason) {
   int error = *find_errno();
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
+  is_descending = follow_descent(reason);
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
@@ -1573,6 +1588,7 @@ OUTLINE void collect(u32 reason) {
   if (UNLIKELY(is_pressed)) end_pressure();
   else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
+  if (UNLIKELY(is_descending)) review_descent();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;

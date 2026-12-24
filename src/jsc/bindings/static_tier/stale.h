@@ -32,6 +32,10 @@ struct LiveWords {
 // The outer frames are those that last. A larger heap pays for more.
 constexpr u32 MOST_FRAMES = 256;
 
+// Whether the latest collection has found a deep stack deeper than those before it, and how many cells that had. See recursion.h.
+static B is_descending;
+static u32 cells_on_stack;
+
 // Each takes only as many of its "halves" as it needs.
 LARGE_TABLE(u8, live_rows, (MOST_FRAMES + 32) * sizeof(LiveWords));
 // A function is decoded from its start, and most frames are still there at the next collection.
@@ -60,7 +64,9 @@ template<typename Visit> OUTLINE UNSANITIZED i64 each_stale_word(Visit visit, u3
   auto has_caller = [](u64* fp) { return has_own_caller(fp) && *fp > (u64)fp && *fp < state.stack_top; };
   u64* fp = (u64*)__builtin_frame_address(0);
   u32 depth = 0;
-  for (u64* ahead = fp; has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + more_frames + state.used_pages / 4) fp = (u64*)*fp;
+  // The inner frames may be what makes the heap so large.
+  B takes_all = is_descending && state.used_pages > (16 << 20) / PAGE;
+  for (u64* ahead = fp; !takes_all && has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + more_frames + state.used_pages / 4) fp = (u64*)*fp;
 
   if (!program.live_words) return 0;
   i64 work = 0;

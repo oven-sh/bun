@@ -60,7 +60,7 @@ OUTLINE V call_or_loop(SIX) {
   TAIL DIRECT(f)(f, self, a, b, c, d);
 }
 OUTLINE V call_deeply(SIX) {
-  if (is_stack_low()) TAIL counted<overflow_in_call>(f, self, a, b, c, d);
+  if (is_own_stack_low() && (is_stack_low() || is_call_refused(return_address(OWN_FRAME)))) TAIL counted<overflow_in_call>(f, self, a, b, c, d);
   // Going back to the loop takes longer than several calls. That can wait, since this leaves no frame in the way.
   if (innermost_loop - (u64)OWN_FRAME < 8 << 10 && state.stack_top > DEEP) TAIL DIRECT(f)(f, self, a, b, c, d);
   TAIL call_or_loop(f, self, a, b, c, d);

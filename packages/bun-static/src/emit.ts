@@ -1,5 +1,6 @@
 // SSA with types and ownership to the low-level IR.
 import { types } from "node:util";
+import { allocatingInstances } from "./allocating";
 import { Builders } from "./builders";
 import { Chains } from "./chains";
 import { isAppending, isFilledInLoop } from "./filling";
@@ -89,7 +90,7 @@ import { isConstructor } from "./open/lower";
 import { parameterOf, type Ownership } from "./ownership";
 import { Patterns } from "./patterns";
 import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
-import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
+import { created, flagsOf, isVisible, measuredOperands, targets, written, type Plan, type Rep } from "./plan";
 import {
   byteAt,
   bytesOf,
@@ -2277,17 +2278,24 @@ export class Emitter {
     }
     return [code, this.#unreachable()];
   }
-  #lacksStack(needed = 0) {
+  /** The collector may end a recursion of the program early. See recursion.h. */
+  #lacksStack(needed = 0, mayEndEarly = false) {
     const { fn } = this.instance;
     const isLess = (room: number) => below(slot("top", 4), RUNTIME.STACK_BOTTOM + room + needed);
     if (hasDirective(fn, "use reserve")) return unlikely(isLess(STACK_RESERVE / 2));
     const lacksReserve = fn.prelude ? or(eq(load(state("is_in_message")), 0), isLess(STACK_RESERVE / 2)) : YES;
-    return and(unlikely(isLess(STACK_RESERVE)), lacksReserve);
+    const isLow = mayEndEarly ? below(slot("top", 4), load(state("own_stack_limit"))) : isLess(STACK_RESERVE);
+    return and(unlikely(isLow), lacksReserve);
   }
+  #allocating?: Set<Instance>;
   protected checkStack(i: Instr): Code {
     if (!this.plan.recursions.has(i)) return false;
     const stops = !this.instance.fn.prelude && this.plan.inference.snapshot.realm?.__mentions?.limitsFromDisk;
-    return when(or(this.#lacksStack(), stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
+    // The prelude may count on the room that it has checked for, but not on what the program's functions do.
+    const isOwn = !this.instance.fn.prelude || (i.op !== "entry" && targets(i).every(f => !f.fn.prelude));
+    this.#allocating ??= this.hasParts ? new Set() : allocatingInstances(this.ownership);
+    const lacksStack = this.#lacksStack(0, isOwn && this.#allocating.has(this.instance));
+    return when(or(lacksStack, stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
   }
   #loops = new Map<Instance, Procedure>();
   /** Stands in for `f` once the stack is deep. See tails.ts. */
@@ -2567,7 +2575,8 @@ export class Emitter {
         undefined,
         this.literal(name === "too_long"),
       ]);
-      define(name, [], [withReserve(make), store(this.#thrown, as(made, "V")), store(this.throwing, YES)]);
+      const note = name === "stack_overflow" && native("note_overflow");
+      define(name, [], [note, withReserve(make), store(this.#thrown, as(made, "V")), store(this.throwing, YES)]);
     }
     const [report] = this.#invoke(roots.uncaught, [
       undefined,

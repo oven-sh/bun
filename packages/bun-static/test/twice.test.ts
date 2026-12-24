@@ -93,4 +93,13 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
       (await server.ask("/slowForm", Buffer.alloc(8e6, "a&")), sizes.push(await server.ask("/size")));
     expect(sizes.sort((a, b) => a - b)[1]).toBeLessThan(150);
   }, 60_000);
+
+  test("does not meet it either if the engine has only answered a question", async () => {
+    const sizes = [];
+    for (let n = 0; n < 3; n++) {
+      using server = await serve(400, ["./requests", "question"]);
+      (await server.ask("/slowFill"), sizes.push(await server.ask("/size")));
+    }
+    expect(Math.min(...sizes)).toBeLessThan(150);
+  }, 60_000);
 });

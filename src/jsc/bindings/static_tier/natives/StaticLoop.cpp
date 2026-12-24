@@ -404,7 +404,9 @@ static void watchMemory(us_loop_t* loop)
     if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
-void reviewAdmission() { reviewAdmission(!loopOfEngine); }
+// An engine that has only answered questions leaves the turns to static code.
+static bool engineHasTurns;
+void reviewAdmission() { reviewAdmission(!engineHasTurns); }
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
@@ -412,7 +414,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), isNewTurn = true;
+            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), engineHasTurns = isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop);

@@ -225,7 +225,7 @@ fn runs_of(text: &[u8], marker: u8) -> impl Iterator<Item = usize> {
 }
 
 /// The longest run of `marker` in `text`.
-fn max_continuous_count(text: &[u8], marker: u8) -> usize {
+pub(crate) fn max_continuous_count(text: &[u8], marker: u8) -> usize {
     runs_of(text, marker).max().unwrap_or(0)
 }
 

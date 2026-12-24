@@ -7,6 +7,7 @@ use super::normalize::{append_trailing_dot, capitalize_first};
 use super::text::{lines, parse_index, push_number, push_spaces, trim_start_matches};
 use super::wrap::{format_table_block, wrap_paragraph, wrap_plain_paragraphs};
 use crate::markdown::ast::{Kind, Node, NodeId, ReferenceType, Tree};
+use crate::markdown::max_continuous_count;
 use crate::options::{FormatOptions, LineWrappingStyle};
 use crate::stack::Stack;
 use crate::text::first_char;
@@ -115,19 +116,39 @@ fn needs_markdown_parsing(text: &[u8]) -> bool {
 /// Prefix of the placeholder that replaces a `{@link ...}` while the text is parsed. It looks like a word.
 const PLACEHOLDER_PREFIX: &[u8] = b"\x02JDLNK";
 
-/// Rewrites `text` line by line. `change` appends a line's replacement and returns true, or returns false to keep the
-/// line.
+/// The character and the length of the code fence that `line` starts with, and what follows it.
+fn code_fence(line: &[u8]) -> Option<(u8, usize, &[u8])> {
+    let line = strings::trim_unicode_whitespace(line);
+    let marker = *line.first().filter(|byte| matches!(byte, b'`' | b'~'))?;
+    let len = line.iter().take_while(|&&byte| byte == marker).count();
+    let info = &line[len..];
+    (len >= 3 && (marker == b'~' || !strings::contains_char(info, b'`')))
+        .then_some((marker, len, info))
+}
+
+/// Rewrites `text` line by line, except for fenced code. `change` appends a line's replacement and returns true, or
+/// returns false to keep the line.
 fn map_lines<'a>(
     text: &'a [u8],
     mut change: impl FnMut(usize, &'a [u8], &mut Vec<u8>) -> bool,
 ) -> Bytes<'a> {
     let mut result = Vec::with_capacity(text.len());
     let mut has_changed = false;
+    let mut open_fence = None;
     for (index, line) in lines(text).enumerate() {
         if index > 0 {
             result.push(b'\n');
         }
-        match change(index, line, &mut result) {
+        match (open_fence, code_fence(line)) {
+            (None, Some((marker, len, _))) => open_fence = Some((marker, len)),
+            (Some((opening, opening_len)), Some((marker, len, [])))
+                if marker == opening && len >= opening_len =>
+            {
+                open_fence = None;
+            }
+            _ => {}
+        }
+        match open_fence.is_none() && change(index, line, &mut result) {
             true => has_changed = true,
             false => result.extend_from_slice(line),
         }
@@ -863,12 +884,31 @@ impl<'a> Serializer<'a> {
             _ => format_embedded_js(value, width, self.format_options),
         }
         .map_or(Cow::Borrowed(value), Cow::Owned);
-        if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences {
-            lines.push([b"```", lang.unwrap_or_default()].concat());
+        // Without the fence, the next run would take such lines for list items.
+        let needs_fence = || {
+            matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
+                || matches!(
+                    normalize_legacy_ordered_list_markers(&formatted),
+                    Cow::Owned(_)
+                )
+        };
+        if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences || needs_fence() {
+            // As written: the node has the escapes resolved.
+            let info = lang
+                .and_then(|_| self.source.get(code.start as usize..))
+                .and_then(|rest| strings::split(rest, b"\n").next())
+                .and_then(code_fence)
+                .map_or(&[][..], |it| strings::trim_unicode_whitespace(it.2));
+            let unit = match strings::contains_char(info, b'`') {
+                true => b'~',
+                false => b'`',
+            };
+            let fence = vec![unit; (max_continuous_count(&formatted, unit) + 1).max(3)];
+            lines.push([&fence[..], info].concat());
             for line in super::text::lines(&formatted) {
                 lines.push(line);
             }
-            lines.push(b"```");
+            lines.push(fence);
             return;
         }
         // Without a language it's indented by exactly four spaces.

@@ -15,6 +15,8 @@ mod spans;
 mod strings;
 mod unicode_tables;
 
+pub(crate) use printer::max_continuous_count;
+
 use crate::css::doc;
 use crate::front_matter;
 use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock, ScriptLanguage};

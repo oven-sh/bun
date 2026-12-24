@@ -489,6 +489,25 @@ export function add(a, b) {}
   });
 
   test.each([
+    ["what follows the language", ["```ts import.meta.vitest", "add(1, 2);", "```"]],
+    ["lines that look like list items", ["```txt", "* * * * * run", "1- first", "```"]],
+    ["its fence if it has such lines and no language", ["```", "* * * * * run", "```"]],
+    ["the backslashes behind the language", ["```sh /\\/ho.*\\./", "cd /home.", "```"]],
+    ["a fence inside the code", ["````md", "```js", "a(  1 )", "```", "", "*More*", "````"]],
+    ["a backtick behind the language", ["~~~txt a`b", "* a", "~~~"]],
+  ])("a fenced block keeps %s", async (_, block) => {
+    const file = (item: string) => {
+      const lines = ["Text.", "", ...block, "", item].map(it => ` * ${it}`.trimEnd());
+      return ["/**", ...lines, " */", "export const a = 1;", ""].join("\n");
+    };
+    const [first, second] = await Promise.all([
+      format({ "a.ts": file("1- item") }, ["--jsdoc", "."]),
+      format({ "a.ts": file("1. Item") }, ["--jsdoc", "."]),
+    ]);
+    expect([first.files["a.ts"], second.files["a.ts"]]).toEqual([file("1. Item"), file("1. Item")]);
+  });
+
+  test.each([
     [`jsdoc = "all"`, "expected boolean or object but received string"],
     ["jsdoc = { capitalize = true }", `Unknown key "capitalize" in [fmt.jsdoc]\n`],
     ["jsdoc = { descriptionTag = 1 }", "expected boolean but received number"],

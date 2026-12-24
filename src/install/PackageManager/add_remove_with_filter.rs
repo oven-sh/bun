@@ -260,7 +260,7 @@ pub(crate) fn store_entry(
 pub(crate) fn write_target(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {
     let entry = fetch_entry(manager, target);
     let path = Path::from(&target.package_json_path);
-    match File::write_file(Fd::cwd(), &path, &entry.source.contents) {
+    match File::overwrite_file(Fd::cwd(), &path, &entry.source.contents) {
         Ok(()) => true,
         Err(err) => {
             if target.name.is_empty() {

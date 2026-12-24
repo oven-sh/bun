@@ -385,6 +385,37 @@ impl File {
         let f = Self::openat(dir, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)?;
         f.write_all(data)
     }
+    /// [`File::write_file`] by way of [`File::overwrite`].
+    pub fn overwrite_file(dir: impl AsFd, path: &ZStr, data: &[u8]) -> Maybe<()> {
+        let file = Self::openat(dir.as_fd(), path, O::RDWR | O::CREAT, 0o664)?;
+        file.overwrite(&file.read_to_end()?, data)
+    }
+    /// Replaces `old`, the text of the file. If that fails (full disk, quota, file size limit), it
+    /// tries to put `old` back.
+    pub fn overwrite(&self, old: &[u8], data: &[u8]) -> Maybe<()> {
+        let mut written = 0;
+        let result = loop {
+            if written == data.len() {
+                if written >= old.len() {
+                    return Ok(());
+                }
+                break ftruncate(self.handle, written as i64);
+            }
+            match pwrite(self.handle, &data[written..], written as i64) {
+                Ok(0) => break Err(Error::from_code(E::EIO, Tag::write)),
+                Ok(count) => written += count,
+                Err(err) => break Err(err),
+            }
+        };
+        if result.is_err() {
+            // A file size limit also refuses to rewrite the old bytes that are past it.
+            let _ = self.pwrite_all(&old[..written.min(old.len())], 0);
+            if written > old.len() {
+                let _ = ftruncate(self.handle, old.len() as i64);
+            }
+        }
+        result
+    }
     /// Like [`File::write_file`] but takes the platform-native path type so Windows
     /// callers can pass a `&WStr` without round-tripping through UTF-8.
     #[cfg(windows)]

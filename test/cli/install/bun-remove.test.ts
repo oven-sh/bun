@@ -17,6 +17,37 @@ import { createTestContext, destroyTestContext, dummyAfterAll, dummyBeforeAll } 
 beforeAll(dummyBeforeAll);
 afterAll(dummyAfterAll);
 
+// With `ulimit -f` a write fails with EFBIG at that many blocks into a file, much like on a full disk.
+it.concurrent.skipIf(isWindows).each([
+  [0, "remove", "dep"],
+  [1, "remove", "dep"],
+  [0, "pm", "pkg", "set", "a=b"],
+  [1, "pm", "pkg", "delete", "version"],
+  [0, "pm", "version", "major", "--no-git-tag-version"],
+  [16, "pm", "pkg", "set", "grows=" + Buffer.alloc(32 * 1024, "x").toString()],
+])("package.json keeps its text when writing it fails (ulimit -f %d, bun %s %s)", async (blocks, ...args) => {
+  const text = JSON.stringify({
+    name: "foo",
+    version: "1.0.0",
+    dependencies: { dep: "file:dep" },
+    description: Buffer.alloc(4096, "x").toString(),
+  });
+  using dir = tempDir("remove-write-fails", { "package.json": text, "dep/package.json": '{"name":"dep"}' });
+
+  await using proc = spawn({
+    cmd: ["sh", "-c", `ulimit -f ${blocks} && exec "$0" "$@"`, bunExe(), ...(args as string[])],
+    cwd: String(dir),
+    env,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(err).toContain("ailed to write package.json: EFBIG");
+  expect(readFileSync(join(String(dir), "package.json"), "utf8")).toBe(text);
+  expect(exitCode).toBe(1);
+});
+
 it.concurrent("should remove existing package", async () => {
   const ctx = await createTestContext();
   try {
@@ -994,3 +1025,21 @@ for (const linker of ["hoisted", "isolated"] as const) {
     expect(exitCode).toBe(0);
   });
 }
+
+it.concurrent("bun pm trust leaves nothing of a longer package.json behind", async () => {
+  const packageJson = {
+    name: "foo",
+    dependencies: { dep: "file:./dep" },
+    config: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`key${i}`, i])),
+  };
+  using dir = tempDir("bun-trust-shrinks", {
+    "package.json": JSON.stringify(packageJson, null, 8),
+    "dep/package.json": JSON.stringify({ name: "dep", scripts: { postinstall: "exit 0" } }),
+  });
+  for (const args of [["install"], ["pm", "trust", "dep"]]) {
+    await using proc = spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env, stdout: "ignore", stderr: "ignore" });
+    expect(await proc.exited).toBe(0);
+  }
+  const text = await file(join(String(dir), "package.json")).text();
+  expect(JSON.parse(text)).toEqual({ ...packageJson, trustedDependencies: ["dep"] });
+});

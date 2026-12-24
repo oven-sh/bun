@@ -214,7 +214,7 @@ impl UpdateInteractiveCommand {
             return Err(err.into());
         }
 
-        if let Err(err) = bun_sys::File::write_file(
+        if let Err(err) = bun_sys::File::overwrite_file(
             bun_sys::Fd::cwd(),
             package_json_path,
             &package_json.source.contents,

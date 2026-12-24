@@ -117,16 +117,16 @@ static void readColumn(Column& column, sqlite3_value* value)
         column.size = 0;
     }
 }
-static int give(auto sink, const Parameter& value)
+static std::optional<int> give(auto sink, const Parameter& value)
 {
     if (auto* x = std::get_if<int64_t>(&value))
         return sink.int64(*x);
     if (auto* x = std::get_if<double>(&value))
         return sink.real(*x);
     if (auto* x = std::get_if<StringView>(&value)) {
-        // No static string is too long for this.
         auto utf8 = UTF8View::tryCreate(*x);
-        RELEASE_ASSERT(utf8);
+        if (!utf8) [[unlikely]]
+            return std::nullopt;
         return sink.text(utf8->span());
     }
     if (auto* x = std::get_if<std::span<const uint8_t>>(&value))
@@ -151,15 +151,18 @@ Row* rowOf(int64_t id)
     // The rows of PRAGMA incremental_vacuum have no columns.
     return columns.isEmpty() && !sqlite3_stmt_busy(statement.stmt.get()) ? nullptr : &statement.row;
 }
-bool setParameter(int64_t id, int index, const Parameter& value)
+std::optional<bool> setParameter(int64_t id, int index, const Parameter& value)
 {
     if (id == currentCall) {
         RELEASE_ASSERT(innermostCall && innermostCall->context);
-        return give(SqliteResult { innermostCall->context }, value), true;
+        return give(SqliteResult { innermostCall->context }, value) ? std::optional(true) : std::nullopt;
     }
     auto* stmt = stmtAt(id);
-    if (give(SqliteParameter { stmt, index }, value) == SQLITE_OK) [[likely]]
+    auto code = give(SqliteParameter { stmt, index }, value);
+    if (code == SQLITE_OK) [[likely]]
         return true;
+    if (!code)
+        return std::nullopt;
     return fail(Failure::of(sqlite3_db_handle(stmt))), false;
 }
 
@@ -193,7 +196,7 @@ static double sqliteStageColumn(int64_t id, unsigned index, bool isRaw)
 static bool sqliteBindStaged(int64_t id, int index)
 {
     auto unstage = makeScopeExit(sqliteUnstage);
-    return setParameter(id, index, std::span<const uint8_t>(staged));
+    return *setParameter(id, index, std::span<const uint8_t>(staged));
 }
 
 // Calls of the program's functions

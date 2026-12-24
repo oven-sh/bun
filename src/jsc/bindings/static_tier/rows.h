@@ -76,7 +76,7 @@ ONLY_COUNTED(sqlite_rows, V f, V id, V flags, V names, V model, V rows) {
   }
 }
 
-// Returns whether SQLite took it. That is undefined for an object other than a static typed array, and for a BigInt of more than 64 bits.
+// Returns whether SQLite took it. That is undefined for an object other than a static typed array, a BigInt of more than 64 bits, and a text that is too long.
 static V bind_value(i64 statement, int index, V x) {
   Databases::Parameter value;
   if (V_is_number(x)) {
@@ -91,10 +91,11 @@ static V bind_value(i64 statement, int index, V x) {
     if (WORD_COUNT(words) > 1) return 0;
     value.emplace<int64_t>(big_word(words, 0));
   } else if (x > 1) return 0;
-  B is_taken = Databases::setParameter(statement, index, value);
+  auto is_taken = Databases::setParameter(statement, index, value);
+  if (UNLIKELY(!is_taken)) return keep(x), 0;
   // SQLite keeps a copy for as long as the statement lasts.
   if ((is_text(x) || is_tagged(x, I8_TAG, BUFFER_TAG)) && UNLIKELY(LEN(x) > 4096)) part_count_native(i64_V(LEN(x)));
-  return keep(x), boolean(is_taken);
+  return keep(x), boolean(*is_taken);
 }
 static V part_sqlite_bind(V statement, V index, V x) { return bind_value(V_i64(statement), V_i64(index), x); }
 // The usual cases of "bind" in sqlite.js, which run no code and throw nothing. After false, that starts afresh.

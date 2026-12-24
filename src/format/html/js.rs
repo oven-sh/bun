@@ -533,6 +533,15 @@ fn write_statements<'b>(file: &'b File<'b>, f: &mut Formatter<'b>) {
     );
 }
 
+/// What a `<script>` is in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ScriptHost {
+    /// It may be the template of a server.
+    Page,
+    /// Of Vue or Svelte.
+    Component,
+}
+
 /// `textToDoc(code, { parser })` for a program. `flavor` is the flavor to format it in. Returns true if it was written.
 pub(crate) fn write_program(
     f: &mut Formatter<'_>,
@@ -541,6 +550,7 @@ pub(crate) fn write_program(
     source_type: SourceType,
     in_html: InHtml,
     flavor: Flavor,
+    host: ScriptHost,
 ) -> bool {
     with_file(
         f,
@@ -551,7 +561,7 @@ pub(crate) fn write_program(
         Piece::Script(flavor),
         &mut |file, f| {
             let mut placeholder = Placeholder(false);
-            if strings::contains(code, b"{{") {
+            if host == ScriptHost::Page && strings::contains(code, b"{{") {
                 walk(file, &mut placeholder);
             }
             if !placeholder.0 {
@@ -571,8 +581,9 @@ impl<'a> Visitor<'a> for Placeholder {
             && statement.tag() == StmtTag::Block
         {
             let (text, span) = (statement.file().text(), statement.span());
-            self.0 |= text[..span.start as usize].ends_with(b"{")
-                && text[span.end as usize..].starts_with(b"}");
+            let before = text.get(..span.start as usize).unwrap_or_default();
+            let after = text.get(span.end as usize..).unwrap_or_default();
+            self.0 |= before.ends_with(b"{") && after.starts_with(b"}");
         }
     }
 

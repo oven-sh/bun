@@ -243,9 +243,13 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         };
         let program = |syntax: Syntax, printer: &mut Self| {
             let flavor = printer.options.script_flavor;
+            let host = match printer.options.parser {
+                Parser::Vue => js::ScriptHost::Component,
+                _ => js::ScriptHost::Page,
+            };
             printer
                 .out
-                .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor))
+                .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor, host))
         };
         match parser {
             // A style sheet's output only depends on its surroundings through the remaining width, which is known in an

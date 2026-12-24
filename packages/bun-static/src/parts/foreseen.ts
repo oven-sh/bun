@@ -21,6 +21,8 @@ interface Text {
   opening: number;
   /** Where the functions end that have a null "caller". */
   sloppyEnds: number[];
+  /** What a comment calls it. */
+  name: string;
 }
 const HEAD = '() { "use sloppy"; return ';
 
@@ -67,12 +69,19 @@ function examine(text: string): Text | undefined {
       if (!/^[gs]et$/.test(n.parent.kind)) sloppyEnds.push(n.end - head.length);
     return children(n).every(child => fits(child, made));
   };
+  let name = "";
+  // As "skipLineComment" of the evaluator.
+  function onComment(isBlock: boolean, comment: string) {
+    const given = isBlock ? undefined : /^[#@] sourceURL=(.*)/.exec(comment)?.[1].trim();
+    if (given !== undefined) name = /[ \t"']/.test(given) ? "" : given;
+  }
   try {
-    Checked.parse(source, { ecmaVersion: "latest", sourceType: "module" });
+    Checked.parse(source, { ecmaVersion: "latest", sourceType: "module", onComment });
     const program = resolveAlone(parse(source));
     const made = program.body[0].body.body.at(-1).argument;
     if (made?.type !== "FunctionExpression" || made.end - made.start !== text.length) return;
-    if (fits(made) && !makeSloppy(program).length) return { text, opening: made.body.start - head.length, sloppyEnds };
+    if (fits(made) && !makeSloppy(program).length)
+      return { text, opening: made.body.start - head.length, sloppyEnds, name };
   } catch (error) {
     if (error instanceof TypeError) throw error;
   }
@@ -134,7 +143,7 @@ export class ForeseenOrigins extends Origins {
     return (position: number) => {
       if (position <= start) return find(position);
       const n = lastUpTo(starts, position);
-      return n < 0 ? null : { ...finders[n](position - starts[n])!, file };
+      return n < 0 ? null : { ...finders[n](position - starts[n])!, file: texts[n].name || file };
     };
   }
 }

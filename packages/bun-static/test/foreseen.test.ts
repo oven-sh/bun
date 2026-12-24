@@ -59,13 +59,13 @@ describe.concurrent.skipIf(!hasTier)("functions from strings that a profile has"
     expect(await run([exe, text])).toBe("1500\n");
   });
 
-  test("keep their names with --no-function-names, as in the evaluator", async () => {
+  test("are left to the evaluator with --no-function-names", async () => {
     using directory = tempDir("bun-static-foreseen", {
       "main.js": "const f = Function(process.argv[2]); console.log(f.name, f().name)",
     });
     const [entry, exe, profile] = ["main.js", "main", "profile"].map(name => `${directory}/${name}`);
-    for (const [count, flag] of ["--record", "--profile"].entries()) {
-      expect(await build(entry, exe, "--no-function-names", flag, profile)).toBe(count);
+    for (const flag of ["--record", "--profile"]) {
+      expect(await build(entry, exe, "--no-function-names", flag, profile)).toBe(0);
       expect(await run([exe, "return class Inner {}"])).toBe("anonymous Inner\n");
     }
   });

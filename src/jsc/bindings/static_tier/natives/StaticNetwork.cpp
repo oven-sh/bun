@@ -468,8 +468,8 @@ static Value tlsRead(uint64_t id)
             break;
         }
     }
-    // A server has many connections, and most of them are idle.
-    if (ssl && SSL_is_server(ssl) && sessionOf(ssl)->input.capacity() > 1024 && !BIO_pending(SSL_get_rbio(ssl)))
+    // There may be many connections, most of them idle.
+    if (ssl && sessionOf(ssl)->input.capacity() > 1024 && !BIO_pending(SSL_get_rbio(ssl)))
         SSL_set0_rbio(ssl, BIO_new(BIO_s_mem())), sessionOf(ssl)->input.clear();
     List result(3);
     result[0] = std::move(out), result[1] = std::move(end), result[2] = std::move(renegotiation);

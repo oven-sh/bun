@@ -1646,6 +1646,37 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+// https://github.com/oven-sh/bun/issues/21670
+test.concurrent.each([
+  [["Packages/*"], ["--filter", "*"]],
+  [["Packages/*"], ["--workspaces"]],
+  [["Packages/*"], ["--parallel", "--filter", "*"]],
+  [
+    ["Packages/camelCase", "Packages/lower"],
+    ["--filter", "*"],
+  ],
+  [["**"], ["--filter", "./Packages/*"]],
+])("folders with capital letters, workspaces %j, %j", async (workspaces, flags) => {
+  using dir = tempDir("filter-case", {
+    "package.json": JSON.stringify({ workspaces }),
+    "Packages/camelCase/package.json": JSON.stringify({ name: "a", scripts: { go: "echo ran-a" } }),
+    "Packages/lower/package.json": JSON.stringify({ name: "b", scripts: { go: "echo ran-b" } }),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", ...flags, "go"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ ran: stdout.match(/ran-./g)?.sort(), stderr: exitCode ? stderr : "", exitCode }).toEqual({
+    ran: ["ran-a", "ran-b"],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent("--filter ./a\\x does not select ax", async () => {
   using dir = tempDir("filter-missing-backslash", {
     "package.json": JSON.stringify({ name: "ws", workspaces: ["*"] }),

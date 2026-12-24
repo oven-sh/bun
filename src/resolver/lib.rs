@@ -1534,7 +1534,8 @@ pub mod dir_entry_accessor {
         #[inline]
         fn next(&mut self) -> Maybe<Option<walk::AccessorDirEntry<'_>>> {
             if let Some(value) = &mut self.value {
-                let Some((key, entry)) = value.next() else {
+                // The key is in lower case.
+                let Some((_, entry)) = value.next() else {
                     return Ok(None);
                 };
                 // This iterator holds a
@@ -1554,7 +1555,10 @@ pub mod dir_entry_accessor {
                     // The walker gets to apply its own broken-symlink handling.
                     EntryKind::Dangling => walk::AccessorEntryKind::SymLink,
                 };
-                Ok(Some(walk::AccessorDirEntry { name: key, kind }))
+                Ok(Some(walk::AccessorDirEntry {
+                    name: entry.base(),
+                    kind,
+                }))
             } else {
                 Ok(None)
             }

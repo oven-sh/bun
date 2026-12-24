@@ -233,12 +233,12 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
-test.skipIf(!hasTier)(
-  "a field or a variable that only the build uses keeps the target of a weak reference",
-  async () => {
+test.skipIf(!hasTier).each(["owners", "bound"])(
+  "a field or a variable that only the build uses keeps the target of a weak reference: %s",
+  async name => {
     using cwd = tempDir("bun-static-stale", {});
     const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
-    const source = join(import.meta.dir, "stale/owners.mjs");
+    const source = join(import.meta.dir, `stale/${name}.mjs`);
     await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main");
     expect(await run("./main")).toEqual(await run(bunExe(), source));
   },

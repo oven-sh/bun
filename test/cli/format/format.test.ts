@@ -3322,15 +3322,17 @@ function f(a, b, c, d) {}
   });
 
   test.each([".prettierrc", ".oxfmtrc.json"])(
-    "a carriage return in a GraphQL string stays escaped (%s)",
+    "a control character in a GraphQL string stays escaped (%s)",
     async config => {
       // Prettier 3.9.9 prints the character itself, which ends the line before the string is closed.
       const files = {
-        "a.graphql": String.raw`{ a(b: "\r\n", c: "\u000D") }` + "\n",
+        "a.graphql": String.raw`{ a(b: "\r\n", c: "\u000D", d: "\b\f\u0000\u{7F}\u00e9") }` + "\n",
         "b.js": 'gql`{ a(b: "\\\\r") }`;\n',
       };
       const result = await format({ [config]: "{}\n", ...files }, [], { reads: Object.keys(files) });
-      expect(result.files["a.graphql"]).toBe(String.raw`{${"\n"}  a(b: "\r\n", c: "\r")${"\n"}}` + "\n");
+      expect(result.files["a.graphql"]).toBe(
+        "{\n" + String.raw`  a(b: "\r\n", c: "\r", d: "\b\f\u0000\u{7F}` + '\u00e9")\n}\n',
+      );
       expect(result.files["b.js"]).toBe('gql`\n  {\n    a(b: "\\\\r")\n  }\n`;\n');
       expect(result.exitCode).toBe(0);
     },
@@ -5027,6 +5029,16 @@ function f(a, b, c, d) {}
     const files = { ...kept, "e.html": script("a( `${{ b }}` )") };
     const result = await format(files, [], { reads: Object.keys(files) });
     expect(result.files).toEqual({ ...kept, "e.html": script("a(`${{ b }}`);") });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("formats a block in a block in the script of a component", async () => {
+    const before = "<script>\nif (a) {{ b() }}\n</script>\n";
+    const after = "<script>\nif (a) {\n  {\n    b();\n  }\n}\n</script>\n";
+    const files = { "a.vue": before, "b.svelte": before };
+    const config = JSON.stringify({ plugins: ["prettier-plugin-svelte"], svelteIndentScriptAndStyle: false });
+    const result = await format({ ".prettierrc": config, ...files }, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ "a.vue": after, "b.svelte": after });
     expect(result.exitCode).toBe(0);
   });
 

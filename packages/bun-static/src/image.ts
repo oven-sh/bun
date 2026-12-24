@@ -1,5 +1,6 @@
 // The build-time heap as bytes. It is mapped at a fixed address, so its pointers are constants.
 
+import { types } from "node:util";
 import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
 import { SEES_DEATHS } from "./queues";
@@ -350,13 +351,17 @@ export class Image {
    */
   #keepUnread(values: Set<any>) {
     const { snapshot, globals } = this.plan.inference;
-    for (const { fn, env } of snapshot.closures.values())
-      for (const v of fn.prelude ? [] : fn.free)
-        if (!v.fn.prelude && !globals.has(snapshot.global(v, env))) values.add(snapshot.global(v, env).value);
+    // A bound function is a closure of the prelude.
+    for (const [f, { fn, env }] of snapshot.closures)
+      for (const v of fn.prelude && snapshot.paths.has(f) ? [] : fn.free)
+        if ((!v.fn.prelude || v.fn.parent) && !globals.has(snapshot.global(v, env)))
+          values.add(snapshot.global(v, env).value);
     for (const o of values) {
       if (Object(o) !== o || snapshot.paths.has(o)) continue;
       if (this.#addresses.has(o)) this.address(o);
-      else for (const [, value] of snapshot.entriesIn(o)) values.add(value);
+      else if (snapshot.isOfHost(o) || types.isProxy(o)) continue;
+      else if (snapshot.hidesValues(o)) return this.#addresses.forEach((_, other) => this.address(other));
+      else for (const [, value] of [[, Object.getPrototypeOf(o)], ...snapshot.entriesIn(o)]) values.add(value);
     }
   }
 

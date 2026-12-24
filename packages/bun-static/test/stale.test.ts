@@ -234,6 +234,27 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
+test.concurrent
+  .skipIf(!hasTier)
+  .each([
+    "current.close.bind(current)",
+    "Object.create({ current })",
+    "[current].values()",
+    "(function* (x) { yield x; })(current)",
+  ])(
+  "an unused %s keeps an object of the build that alone leads to a long chain",
+  async holder => {
+    const text = await Bun.file(join(import.meta.dir, "stale/bound.mjs")).text();
+    using cwd = tempDir("bun-static-stale", {
+      "main.mjs": text.replace("(shared = chain())", "chain()").replace("current.close.bind(current)", holder),
+    });
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+    expect(await run("./main")).toEqual(await run(bunExe(), "main.mjs"));
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier).each(["owners", "bound"])(
   "a field or a variable that only the build uses keeps the target of a weak reference: %s",
   async name => {

@@ -1722,6 +1722,11 @@ export class Snapshot {
     if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) for (const x of entry) yield [undefined, x];
     if (types.isSet(o)) for (const x of Set.prototype.values.call(o)) yield [undefined, x];
   }
+  /** Whether it may hold any object without `entriesIn` showing that. */
+  hidesValues(o: object) {
+    const tag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(o) ?? o, Symbol.toStringTag)?.value;
+    return types.isGeneratorObject(o) || (typeof tag === "string" && /Iterator|DisposableStack/.test(tag));
+  }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
     if (out) return out;

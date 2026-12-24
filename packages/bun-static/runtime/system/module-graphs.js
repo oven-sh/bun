@@ -33,9 +33,18 @@ function contextOfOwner(o) {
   const owner = owners.size && owners.get(graphs.get(o));
   if (owner) return $prelude.contextFor(owner.frame, undefined);
 }
+function inGraphOf(context, f) {
+  const outer = $sys.context();
+  if (graphOf(outer) === graphOf(context)) return f();
+  try {
+    return ($sys.setContext(context), f());
+  } finally {
+    $sys.setContext(outer);
+  }
+}
 function unlessDisposed(f, drop) {
   const context = $sys.context();
   return graphOf(context) ? value => (isDisposed(context) ? drop?.(value) : f(value)) : f;
 }
 
-module.exports = { graphOf, firstContextOf, isDisposed, own, disown, contextOfOwner, unlessDisposed };
+module.exports = { graphOf, firstContextOf, isDisposed, own, disown, contextOfOwner, inGraphOf, unlessDisposed };

@@ -151,6 +151,7 @@ class FileReader {
   /** While it delivers all that there was. A stream pulls again at once, and need not ask the kernel. */
   #isDrained = false;
   #hasFailed = false;
+  #isAbandoned = false;
   isDone = false;
   /** That of a read, until a pull gets it. */
   #error;
@@ -184,6 +185,7 @@ class FileReader {
     else if (kind === S_IFIFO || this.#isTerminal || (isNonblocking && this.#canBePolled()))
       this.#type = isNonblocking ? NONBLOCKING_PIPE : PIPE;
     this.#size = size;
+    if (this.#type !== FILE && !isStandard) $optional("./module-graphs")?.own(this, reader => reader.#abandon());
     if (this.#type === FILE && (!size || size > LONGEST_READ)) this.#chunkSize = USUAL_PIPE;
     [this.#at, this.#toSkip, this.#limit] = this.#feed.extent(this.#type === FILE);
     this.#flow = FLOWING;
@@ -203,6 +205,7 @@ class FileReader {
       this.#isDrained && !view ? this.#arm() : (bytes = this.#readForPull(size));
       this.#isDrained = false;
     }
+    if (this.#isAbandoned) return new Deferred().promise;
     if (bytes) return ((closer[0] = this.isDone && !this.#error), this.#fitted(bytes));
     if (!this.isDone) return (this.#pending = new Deferred()).promise;
     const error = this.#error;
@@ -347,8 +350,14 @@ class FileReader {
   #pause() {
     ((this.#isPaused = true), this.#disarm());
   }
+  /** Its Bun.ModuleGraph is gone. No read is answered any more. */
+  #abandon() {
+    [this.#pending, this.onClose, this.#isAbandoned] = [undefined, undefined, true];
+    this.#close();
+  }
   #close() {
     ((this.isDone = true), this.#disarm());
+    if (this.#type !== FILE && this.#guard) $optional("./module-graphs")?.disown(this);
     if (this.#guard) this.#guard = this.#guard.release = void this.#guard.release();
   }
   #takePending() {

@@ -11,6 +11,7 @@ import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import os from "node:os";
+import perf_hooks from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import zlib from "node:zlib";
 
@@ -48,6 +49,7 @@ const connected = connect => async hear => {
     .unref();
   return () => !socket.destroyed;
 };
+const countDescriptors = () => fs.readdirSync("/proc/self/fd").length;
 const bunSocket = hear => ({ data() {}, close: hear, end: hear, error: hear });
 
 /** Each may return a function that says whether it is still open. */
@@ -129,6 +131,50 @@ const OPENERS = {
   },
   spawn: hear => runs(child_process.spawn("sleep", ["5"]).on("exit", hear).on("close", hear).pid),
   "Bun.spawn": hear => runs(Bun.spawn(["sleep", "5"], { onExit: hear }).pid),
+  pipes(hear) {
+    const before = countDescriptors();
+    Bun.spawn(["sleep", "5"], { stdio: ["pipe", "pipe", "pipe"] })
+      .stdout.text()
+      .then(hear, hear);
+    return () => countDescriptors() > before;
+  },
+  "pipes of child_process"(hear) {
+    const before = countDescriptors();
+    child_process.spawn("sleep", ["5"]).stdout.on("end", hear).on("close", hear).resume();
+    return () => countDescriptors() > before;
+  },
+  async "pipe of a grandchild"(hear) {
+    const before = countDescriptors();
+    const reader = Bun.spawn(["sh", "-c", "while echo; do sleep 0.01; done 2>&- &"]).stdout.getReader();
+    await reader.read();
+    reader
+      .read()
+      .then(() => reader.read())
+      .then(() => reader.read())
+      .then(hear, hear);
+    return () => countDescriptors() > before;
+  },
+  async "named pipe"(hear) {
+    child_process.execFileSync("mkfifo", [directory + "/fifo"]);
+    const fd = fs.openSync(directory + "/fifo", "r+");
+    const before = countDescriptors();
+    const reader = Bun.file(directory + "/fifo")
+      .stream()
+      .getReader();
+    fs.writeSync(fd, "a");
+    await reader.read();
+    reader.read().then(hear, hear);
+    return () => (fs.writeSync(fd, "a"), countDescriptors() > before);
+  },
+  PerformanceObserver(hear) {
+    new PerformanceObserver(hear).observe({ entryTypes: ["mark"] });
+    return () => void performance.mark("a");
+  },
+  "PerformanceObserver of perf_hooks"(hear) {
+    new perf_hooks.PerformanceObserver(hear).observe({ entryTypes: ["measure", "function"] });
+    performance.measure("a");
+    return () => void (performance.measure("b"), perf_hooks.performance.timerify(() => {})());
+  },
   "Bun.$": hear => void Bun.$`sleep 0.01`.then(hear, hear),
   writer() {
     Bun.file(directory + "/sink")

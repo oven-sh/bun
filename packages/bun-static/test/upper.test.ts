@@ -419,13 +419,14 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
       using cwd = tempDir("bun-static-upper", {});
       // What the switch skips counts as free, as gaps do.
       await build(cwd, sourceOf("gaps"), without, { BUN_STATIC_UPPER_HEAP: "always" });
-      async function timeFrom(seed: number) {
-        const env = { ...bunEnv, BUN_STATIC_UPPER_SEED: String(seed) };
-        await using proc = Bun.spawn({ cmd: ["./main", "1", "500"], cwd: String(cwd), env, stdout: "ignore" });
+      const env = { ...bunEnv, BUN_STATIC_UPPER_SEED: String(44e8) };
+      async function timeWith(links: string) {
+        await using proc = Bun.spawn({ cmd: ["./main", "1", "500", links], cwd: String(cwd), env, stdout: "ignore" });
         expect(await proc.exited).toBe(0);
         return Number(proc.resourceUsage()!.cpuTime.user);
       }
-      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(5);
+      // Both are in the upper heap, since it depends on the processor how much slower a store is there.
+      expect((await timeWith("6e6")) / (await timeWith("0"))).toBeLessThan(3);
     },
     600_000,
   );

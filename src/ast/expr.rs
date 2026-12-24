@@ -575,14 +575,6 @@ impl ArrayIterator {
 // raw-ptr returns). Those drafts were dropped; only the methods without a live
 // counterpart remain.
 impl Expr {
-    #[inline]
-    pub fn as_string_literal<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
-        let Data::EString(s) = &self.data else {
-            return None;
-        };
-        Some(s.string(bump))
-    }
-
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
     /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.
@@ -693,19 +685,8 @@ impl Expr {
         )
     }
 
-    pub fn join_all_with_comma(all: &[Expr]) -> Expr {
-        debug_assert!(!all.is_empty());
-        match *all {
-            [only] => only,
-            [first, second] => Expr::join_with_comma(first, second),
-            _ => {
-                let mut expr = all[0];
-                for it in &all[1..] {
-                    expr = Expr::join_with_comma(expr, *it);
-                }
-                expr
-            }
-        }
+    pub fn join_all_with_comma(all: &[Expr]) -> Option<Expr> {
+        all.iter().copied().reduce(Expr::join_with_comma)
     }
 
     pub fn extract_numeric_values_in_safe_range(left: &Data, right: &Data) -> Option<[f64; 2]> {
@@ -1128,7 +1109,12 @@ impl Expr {
 
     #[inline]
     pub fn has_value_for_this_in_call(&self) -> bool {
-        matches!(self.data, Data::EDot(_) | Data::EIndex(_))
+        match self.data {
+            Data::EDot(_) | Data::EIndex(_) => true,
+            // "with (a) b()" can be "a.b()"
+            Data::EIdentifier(id) => id.must_keep_due_to_with_stmt(),
+            _ => false,
+        }
     }
 
     /// The given "expr" argument should be the operand of a "!" prefix operator
@@ -1211,7 +1197,8 @@ impl Expr {
                 }
             }
             Data::ENumber(num) => num.to_string(bump).map(|s| s.slice()),
-            Data::ERegExp(regexp) => Some(regexp.value.slice()),
+            // "/a/ig" turns into "/a/gi"
+            Data::ERegExp(regexp) if regexp.flags().is_sorted() => Some(regexp.value.slice()),
             Data::EDot(dot) => 'brk: {
                 // This is dumb but some JavaScript obfuscators use this to generate string literals
                 if dot.name == b"constructor" {

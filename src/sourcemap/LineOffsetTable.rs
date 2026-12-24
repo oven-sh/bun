@@ -134,18 +134,20 @@ impl LineOffsetTable {
             let len_ = strings::wtf8_byte_sequence_length_with_invalid(b0);
             // After the SIMD skip below lands, the loop head
             // is overwhelmingly an ASCII '\r'/'\n' or a non-ASCII lead byte, so keep the
-            // 1-byte path branch-only and confine the zero+copy pad to the cold
-            // multibyte arm.
-            // `len_` is the lead byte's *declared* width; a source whose final bytes are
-            // a truncated multibyte sequence declares more bytes than remain, so every
-            // slice below (decode, SIMD-skip offset, advance) must use the clamped width.
-            let cp_len = (len_ as usize).min(remaining.len());
-            let c: i32 = if len_ == 1 {
-                b0 as i32
+            // 1-byte path branch-only. `len_` is only the width that the lead byte declares.
+            let (c, cp_len): (i32, usize) = if len_ == 1 {
+                (b0 as i32, 1)
             } else {
-                let mut cp_bytes = [0u8; 4];
-                cp_bytes[..cp_len].copy_from_slice(&remaining[..cp_len]);
-                strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0)
+                let cp_bytes = remaining.first_chunk().copied().unwrap_or_else(|| {
+                    let mut last = [0u8; 4];
+                    last[..remaining.len()].copy_from_slice(remaining);
+                    last
+                });
+                match strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0) {
+                    // Not UTF-8: the bytes after it are characters of their own, maybe a newline.
+                    0 => (strings::UNICODE_REPLACEMENT as i32, 1),
+                    c => (c, len_ as usize),
+                }
             };
 
             let offset = (remaining.as_ptr() as usize - base) as u32;

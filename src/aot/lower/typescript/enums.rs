@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::enum_values::EnumMemberValue;
-use crate::ir::{FunctionKey, PropertyKeyId, ValueId};
+use crate::ir::{FunctionKey, PropertyKeyId, TypeTable, ValueId};
 use crate::lower::function::{print_number, print_string};
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, object};
@@ -85,6 +85,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 EnumMemberValue::Missing => stored_both_ways(b"void 0"),
                 EnumMemberValue::PreviousPlusOne => {
                     stored_both_ways(&[&previous[..], b" + 1"].concat())
+                }
+                EnumMemberValue::PreviousPlusOneIfNumber => {
+                    let test = [&b"typeof "[..], &previous, b" === \"number\" ? "].concat();
+                    stored_both_ways(&[&test[..], &previous, b" + 1 : void 0"].concat())
                 }
                 EnumMemberValue::Computed(initializer)
                 | EnumMemberValue::ComputedNumber(initializer) => {
@@ -241,6 +245,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     let previous = previous.expect("a member with an initializer comes first");
                     self.builder.increment(previous)
                 }
+                EnumMemberValue::PreviousPlusOneIfNumber => {
+                    let previous = previous.expect("a member with an initializer comes first");
+                    self.lower_number_after(previous)
+                }
                 EnumMemberValue::Missing => self.emit_constant(Constant::Undefined),
             };
             previous = Some(lowered);
@@ -248,7 +256,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             put_property(self, name, lowered);
             let reverse_name = match value {
                 EnumMemberValue::String(_) | EnumMemberValue::ComputedString(_) => continue,
-                EnumMemberValue::Computed(_) => {
+                EnumMemberValue::Computed(_) | EnumMemberValue::PreviousPlusOneIfNumber => {
                     PropertyName::Computed(self.builder.to_property_key(lowered))
                 }
                 EnumMemberValue::Missing => {
@@ -261,5 +269,23 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let text = self.emit_constant(Constant::String(data.name));
             put_property(self, reverse_name, text);
         }
+    }
+
+    /// `undefined` after anything but a number.
+    fn lower_number_after(&mut self, previous: ValueId) -> ValueId {
+        let join = self.create_block();
+        let next = self.builder.add_parameter(join, None);
+        let split = self.split_on_type(previous, TypeTable::NUMBER);
+
+        self.builder.switch_to(split.taken);
+        let number = self.builder.increment(split.taken_value);
+        self.jump_with(join, &[number]);
+
+        self.builder.switch_to(split.not_taken);
+        let undefined = self.builder.undefined();
+        self.jump_with(join, &[undefined]);
+
+        self.continue_in(join);
+        next
     }
 }

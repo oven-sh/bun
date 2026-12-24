@@ -254,6 +254,8 @@ pub mod Runtime {
         pub unwrap_commonjs_to_esm: bool,
 
         pub emit_decorator_metadata: bool,
+        /// A type that `emit_decorator_metadata` reads keeps its module, also if no metadata names it.
+        pub preserve_imports_not_used_as_values: bool,
         pub standard_decorators: bool,
 
         /// If true and if the source is transpiled as cjs, don't wrap the module.
@@ -330,6 +332,7 @@ pub mod Runtime {
                 defers_requires: false,
                 unwrap_commonjs_to_esm: false,
                 emit_decorator_metadata: false,
+                preserve_imports_not_used_as_values: false,
                 standard_decorators: false,
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
@@ -370,7 +373,7 @@ pub mod Runtime {
         //
         // Takes `Wyhash` (NOT `Wyhash11`).
         pub(crate) fn hash_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
-            let bools: [bool; 19] = [
+            let bools: [bool; 20] = [
                 self.top_level_await,
                 self.auto_import_jsx,
                 self.allow_runtime,
@@ -386,6 +389,7 @@ pub mod Runtime {
                 self.code_coverage,
                 self.commonjs_at_runtime,
                 self.emit_decorator_metadata,
+                self.preserve_imports_not_used_as_values,
                 self.standard_decorators,
                 self.lower_using,
                 self.repl_mode,

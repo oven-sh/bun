@@ -27,6 +27,7 @@ mod made_own_require;
 pub(crate) mod manual_mocks;
 pub(crate) mod module_paths;
 pub(crate) mod modules_with_queries;
+mod moved_exports;
 pub(crate) mod objects_created_below;
 pub(crate) mod plugin_modules;
 pub mod project;

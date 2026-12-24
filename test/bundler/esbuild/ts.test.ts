@@ -378,6 +378,21 @@ describe("bundler", () => {
       stdout: `[123,null]`,
     },
   });
+  itBundled("ts/ExportEqualsAboveDeclaration", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const all = [require("./class.ts"), require("./const.ts"), require("./let.ts"), require("./enum.ts"), require("./namespace.ts"), require("./call.ts")];
+        console.log(all.map(it => it.value).join());
+      `,
+      "/class.ts": `export = A; class Base {} class A extends Base { static value = 1 }`,
+      "/const.ts": `export = a; const a = { value: 2 }`,
+      "/let.ts": `export = a; let a = { value: 0 }; a = { value: 3 }`,
+      "/enum.ts": `export = A; enum A { value = 4 }`,
+      "/namespace.ts": `export = A; namespace A { export const value = 5 }`,
+      "/call.ts": `export = { value: get() }; const a = [6]; function get() { return a[0] }`,
+    },
+    run: [{ stdout: "1,2,3,4,5,6" }, { file: "/entry.cjs", stdout: "1,2,3,4,5,6" }],
+  });
   itBundled("ts/ExportNamespace", {
     files: {
       "/a.ts": /* ts */ `
@@ -734,6 +749,25 @@ describe("bundler", () => {
       api.expectFile("/out.js").toBe("module.exports = 1;\n");
     },
   });
+  itBundled("ts/NestedNamespaceAboveItsEnum", {
+    files: {
+      "/entry.ts": /* ts */ `
+        namespace A {
+          export namespace B { export const y = 1 }
+          export enum B { X = 2 }
+          namespace C { export const y = 3 }
+          enum C { X = 4 }
+          enum D { X = 5 }
+          namespace D { export const y = 6 }
+          console.log(JSON.stringify([B, C, D]))
+        }
+      `,
+    },
+    run: ["/out.js", "/entry.ts"].map(file => ({
+      file,
+      stdout: '[{"2":"X","y":1,"X":2},{"4":"X","y":3,"X":4},{"5":"X","X":5,"y":6}]',
+    })),
+  });
   itBundled("ts/ImportEqualsEliminationTest", {
     files: {
       "/entry.ts": /* ts */ `
@@ -841,6 +875,54 @@ describe("bundler", () => {
     bundling: false,
     minifySyntax: true,
     run: [{ stdout: "3 true" }, { file: "/entry.ts", stdout: "3 true" }],
+  });
+  for (const minifySyntax of [false, true]) {
+    itBundled("ts/ImportEqualsUnusedInNamespace" + (minifySyntax ? "Minified" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { Types, Color, Size } from './import.ts'
+          namespace Local { export type T = number }
+          import Top = Local
+          namespace A {
+            export const later = () => Green
+            import Deep = Inner.Deep
+            import T = Top.T
+            import Inner = Types.Inner
+            import Red = Color.Red
+            import Green = Color.Green
+            import Small = Size.Small
+            export const deep: Deep & T = 1, size = Size
+            export namespace B {
+              import Again = Inner.Deep
+              export const red: Red | Small | Again = 2
+            }
+          }
+          console.log(A.deep, A.B.red, A.later(), A.size[0])
+        `,
+        "/import.ts": /* ts */ `
+          export namespace Types.Inner { export type Deep = number }
+          export enum Color { Red, Green }
+          export enum Size { Small }
+        `,
+      },
+      minifySyntax,
+      run: [{ stdout: "1 2 1 Small" }, { file: "/entry.ts", stdout: "1 2 1 Small" }],
+    });
+  }
+  itBundled("ts/ImportEqualsUnusedInNamespaceKeepsExports", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import m = require('./import.ts')
+        const { a } = m
+        namespace A {
+          import unused = m.a
+          export const all = m
+        }
+        console.log(Object.keys(A.all).join())
+      `,
+      "/import.ts": `export const a = 1, b = 2`,
+    },
+    run: { stdout: "a,b" },
   });
   itBundled("ts/MinifiedBundleES6", {
     files: {
@@ -2154,6 +2236,27 @@ describe("bundler", () => {
     minifySyntax: false, // intentionally disabled. enum inlining always happens
     run: { file: "/test.js" },
   });
+  for (const bundling of [false, true]) {
+    itBundled("ts/SiblingNamespaceAssign" + (bundling ? "Bundle" : "NoBundle"), {
+      files: {
+        "/entry.ts": /* ts */ `
+          export namespace x { export let a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0 }
+          export namespace x {
+            a = 1;
+            b += 2;
+            [c] = [3];
+            ({ d } = { d: 4 });
+            for (e of [5]);
+            export function next() { return ++f }
+            export namespace y { g = 7 }
+          }
+          console.log(x.a, x.b, x.c, x.d, x.e, x.next(), x.f, x.g);
+        `,
+      },
+      bundling,
+      run: { stdout: "1 2 3 4 5 1 1 7" },
+    });
+  }
   itBundled("ts/SiblingEnum", {
     files: {
       "/number.ts": /* ts */ `
@@ -2776,6 +2879,40 @@ describe("bundler", () => {
       ]);
     },
   });
+  for (const minifySyntax of [false, true]) {
+    itBundled("ts/EnumMemberAfterConstVariable" + (minifySyntax ? "MinifySyntax" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { imported } from "./other";
+          const base = 100;
+          namespace ns { export const value = 5; export enum Inner { X = 7 } }
+          enum A { Ok = base, Created, "a-b", Next = Created + 10, Last, Two = 2, Three }
+          enum B { X = imported, Y }
+          enum C { X = ns.value, Y, Z = ns.Inner.X, W }
+          console.log(A.Ok, A.Created, A["a-b"], A.Next, A.Last, A.Three, A[101], B.Y, C.Y, C.W);
+        `,
+        "/other.ts": `export const imported = -2;`,
+      },
+      minifySyntax,
+      run: { stdout: "100 101 102 111 112 3 Created -1 6 8" },
+    });
+    itBundled("ts/EnumMemberAfterValueThatIsNoNumber" + (minifySyntax ? "MinifySyntax" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          enum Big { A = 1n as any, B, C }
+          enum Unique { A = Symbol() as any, B, C }
+          function after(value: any) {
+            enum E { A = value, B, C }
+            return [E.B, E.C];
+          }
+          const values = [1n, Symbol(), "30", null, true, { valueOf() { throw 1 } }];
+          console.log([Big.B, Big.C, Unique.B, Unique.C, ...values.flatMap(after)].every(it => it === undefined), after(1).join());
+        `,
+      },
+      minifySyntax,
+      run: [{ stdout: "true 2,3" }, { file: "/entry.ts", stdout: "true 2,3" }],
+    });
+  }
   itBundled("ts/EnumUseBeforeDeclare", {
     files: {
       "/entry.ts": /* ts */ `

@@ -1648,6 +1648,8 @@ fn parse_other_loader<'a>(
                 let mut duplicate_key_checker: bun_collections::StringHashMap<u32> =
                     bun_collections::StringHashMap::default();
                 // duplicate_key_checker drops at end of scope (defer .deinit())
+                // The variables that are not named like their key. Nothing renames them later.
+                let mut renamed = bun_collections::StringHashMap::<()>::default();
                 let mut count: usize = 0;
                 // reshaped for borrowck — cannot zip 4
                 // slices with one mutable borrow into `decls` and
@@ -1680,8 +1682,23 @@ fn parse_other_loader<'a>(
 
                     symbols[count] = bun_ast::Symbol {
                         original_name: {
-                            let boxed = bun_core::MutableString::ensure_valid_identifier(name);
-                            arena.alloc_slice_copy(&boxed)
+                            let mut variable =
+                                bun_core::MutableString::ensure_valid_identifier(name).into_vec();
+                            if variable != name
+                                || bun_ast::lexer_tables::keyword(name).is_some()
+                                // TOML dates are printed as calls on the global `Temporal`.
+                                || matches!(name, b"await" | b"eval" | b"arguments" | b"Temporal")
+                                || renamed.contains_key(name)
+                            {
+                                // `name` is in the checker, so an equal variable gets a number.
+                                while duplicate_key_checker.contains_key(&variable[..])
+                                    || renamed.contains_key(&variable[..])
+                                {
+                                    variable.extend_from_slice(count.to_string().as_bytes());
+                                }
+                                renamed.put(&variable, ());
+                            }
+                            arena.alloc_slice_copy(&variable)
                         },
                         ..Default::default()
                     };

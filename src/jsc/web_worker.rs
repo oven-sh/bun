@@ -55,7 +55,7 @@ use bun_threading::Guarded;
 use crate::bindgen::{JsLocal, JsScope};
 use crate::compiled_program::ReservedPages;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{self, ErrorOrigin, VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{self, ErrorOrigin, MacroRole, VirtualMachine, runtime_hooks};
 use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
 use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -118,6 +118,7 @@ pub struct WebWorker {
     // ---- Immutable after `create()` (any thread) ----------------------------
     /// The parent's `--hot` / `--watch` mode, inherited by the worker VM.
     hot_reload: crate::virtual_machine::HotReload,
+    macro_role: MacroRole,
     /// Whether the worker VM arms `bun_jsc::vm_handle`'s test gate (debug
     /// builds, `BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE`, first-level workers only:
     /// a nested worker parked on a post to its worker parent would keep that
@@ -407,6 +408,10 @@ impl WebWorker {
 
         let worker = Arc::new(WebWorker {
             hot_reload: parent.hot_reload.get(),
+            macro_role: match parent.macro_role() {
+                MacroRole::None => MacroRole::None,
+                MacroRole::RunsMacros | MacroRole::StartedByMacro => MacroRole::StartedByMacro,
+            },
             arm_test_gate: cfg!(debug_assertions)
                 && parent.is_main_thread()
                 && bun_core::env_var::feature_flag::BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE::get()
@@ -760,6 +765,7 @@ impl WebWorker {
         });
         *vm.proxy_env_storage.lock() = proxy_env_slots;
         VirtualMachine::set_is_main_thread_vm(false);
+        vm.set_macro_role(self.macro_role);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
 
         // From now on a concurrent request_termination() (parent, or an exiting ancestor)

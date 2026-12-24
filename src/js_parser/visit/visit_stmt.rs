@@ -78,7 +78,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(*stmt);
             }
 
-            StmtData::SEnum(mut sr) => {
+            StmtData::SEnum(mut sr) if TYPESCRIPT => {
                 Self::s_enum(p, stmts, stmt, &mut *sr, was_after_after_const_local_prefix)
             }
             StmtData::SLocal(mut sr) => {
@@ -109,7 +109,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             StmtData::SForOf(mut sr) => Self::s_for_of(p, stmts, stmt, &mut *sr),
             StmtData::STry(mut sr) => Self::s_try(p, stmts, stmt, &mut *sr),
             StmtData::SSwitch(mut sr) => Self::s_switch(p, stmts, stmt, &mut *sr),
-            StmtData::SNamespace(mut sr) => Self::s_namespace(p, stmts, stmt, &mut *sr),
+            StmtData::SNamespace(mut sr) if TYPESCRIPT => {
+                Self::s_namespace(p, stmts, stmt, &mut *sr)
+            }
+            StmtData::SEnum(_) | StmtData::SNamespace(_) => unreachable!(),
 
             // Only used by the bundler for lazy export ASTs.
             StmtData::SLazyExport(_) => unreachable!(),
@@ -613,26 +616,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             data.default_name = p.create_default_name(stmt.loc);
                         }
 
-                        // Capture the original function name before any `mem::take` below resets
-                        // `func.func` to its default; the name is needed for the
-                        // react_fast_refresh temp-var emission that follows.
-                        let func_name = func.func.name;
-
-                        if let HookCalls::Seen(hook) = hook_calls {
-                            let signature_cb = hook.signature_cb;
-                            stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-
-                            let func_expr = p.new_expr(
-                                E::Function {
-                                    func: core::mem::take(&mut func.func),
-                                },
-                                stmt.loc,
-                            );
-                            data.value = js_ast::StmtOrExpr::Expr(
-                                p.get_react_refresh_hook_signal_init(&hook, func_expr),
-                            );
-                        }
-
                         if let Some(entry) = replacement {
                             if let ReplaceableExport::Replace(replace_expr) = *entry {
                                 data.value = js_ast::StmtOrExpr::Expr(replace_expr);
@@ -649,106 +632,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
 
-                        if p.options.features.react_fast_refresh
-                            && (ReactRefresh::is_componentish_name(name)
-                                || name == js_ast::ClauseItem::DEFAULT_ALIAS)
-                        {
-                            // If server components or react refresh had wrapped the value (convert to .expr)
-                            // then a temporary variable must be emitted.
-                            //
-                            // > export default _s(function App() { ... }, "...")
-                            // > $RefreshReg(App, "App.tsx:default")
-                            //
-                            // > const default_export = _s(function App() { ... }, "...")
-                            // > export default default_export;
-                            // > $RefreshReg(default_export, "App.tsx:default")
-                            let ref_ = if let js_ast::StmtOrExpr::Expr(e) = data.value {
-                                'emit_temp_var: {
-                                    let ref_to_use = 'brk: {
-                                        if let Some(loc_ref) = func_name {
-                                            // Input:
-                                            //
-                                            //  export default function Foo() {}
-                                            //
-                                            // Output:
-                                            //
-                                            //  const Foo = _s(function Foo() {})
-                                            //  export default Foo;
-                                            if let Some(r) = loc_ref.ref_.to_nullable() {
-                                                break 'brk r;
-                                            }
-                                        }
-
-                                        let temp_id = p.generate_temp_ref(Some(b"default_export"));
-                                        VecExt::append(&mut p.current_scope.generated, temp_id);
-                                        break 'brk temp_id;
-                                    };
-
-                                    stmts.push(Stmt::alloc(
-                                        S::Local {
-                                            kind: S::Kind::KConst,
-                                            decls: G::DeclList::from_slice(&[G::Decl {
-                                                binding: Binding::alloc(
-                                                    p.arena,
-                                                    B::Identifier { r#ref: ref_to_use },
-                                                    stmt.loc,
-                                                ),
-                                                value: Some(e),
-                                            }]),
-                                            ..Default::default()
-                                        },
-                                        stmt.loc,
-                                    ));
-
-                                    data.value = js_ast::StmtOrExpr::Expr(Expr::init_identifier(
-                                        ref_to_use, stmt.loc,
-                                    ));
-
-                                    break 'emit_temp_var ref_to_use;
-                                }
-                            } else {
-                                data.default_name.ref_
-                            };
-
-                            if p.options.features.server_components.wraps_exports() {
-                                let inner = if let js_ast::StmtOrExpr::Expr(e) = data.value {
-                                    e
-                                } else {
-                                    p.new_expr(
-                                        E::Function {
-                                            func: core::mem::take(&mut func.func),
-                                        },
-                                        stmt.loc,
-                                    )
-                                };
-                                data.value = js_ast::StmtOrExpr::Expr(
-                                    p.wrap_value_for_server_component_reference(inner, b"default"),
-                                );
-                            }
-
-                            stmts.push(*stmt);
-                            p.emit_react_refresh_register(
-                                stmts,
-                                name,
-                                ref_,
-                                ReactRefreshExportKind::Default,
+                        if p.options.features.server_components.wraps_exports() {
+                            let func_expr = p.new_expr(
+                                E::Function {
+                                    func: core::mem::take(&mut func.func),
+                                },
+                                stmt.loc,
                             );
-                        } else {
-                            if p.options.features.server_components.wraps_exports() {
-                                let func_expr = p.new_expr(
-                                    E::Function {
-                                        func: core::mem::take(&mut func.func),
-                                    },
-                                    stmt.loc,
-                                );
-                                data.value = js_ast::StmtOrExpr::Expr(
-                                    p.wrap_value_for_server_component_reference(
-                                        func_expr, b"default",
-                                    ),
+                            data.value = js_ast::StmtOrExpr::Expr(
+                                p.wrap_value_for_server_component_reference(func_expr, b"default"),
+                            );
+                        }
+
+                        stmts.push(*stmt);
+
+                        if p.options.features.react_fast_refresh {
+                            let ref_ = data.default_name.ref_;
+                            if let HookCalls::Seen(hook) = hook_calls {
+                                Self::sign_function_declaration(p, stmts, &hook, ref_);
+                            }
+                            if ReactRefresh::is_componentish_name(name)
+                                || name == js_ast::ClauseItem::DEFAULT_ALIAS
+                            {
+                                p.emit_react_refresh_register(
+                                    stmts,
+                                    name,
+                                    ref_,
+                                    ReactRefreshExportKind::Default,
                                 );
                             }
-
-                            stmts.push(*stmt);
                         }
 
                         restore_dead!();
@@ -826,6 +738,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.push(*stmt);
         restore_dead!();
         record_on_exit!();
+    }
+
+    /// `var _s = $RefreshSig$(); _s(name, "<hash>");`
+    fn sign_function_declaration(
+        p: &mut Self,
+        stmts: &mut StmtList<'a>,
+        hook: &crate::HookContext,
+        name: Ref,
+    ) {
+        let loc = bun_ast::Loc::EMPTY;
+        stmts.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+        p.record_usage(name);
+        let value = p.get_react_refresh_hook_signal_init(hook, Expr::init_identifier(name, loc));
+        stmts.push(p.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            loc,
+        ));
     }
 
     fn s_function(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Function) {
@@ -941,19 +873,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.react_fast_refresh {
             if let HookCalls::Seen(hook) = hook_calls {
-                let signature_cb = hook.signature_cb;
-                stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-                let init = p.get_react_refresh_hook_signal_init(
-                    &hook,
-                    Expr::init_identifier(name_ref, bun_ast::Loc::EMPTY),
-                );
-                stmts.push(p.s(
-                    S::SExpr {
-                        value: init,
-                        ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                ));
+                Self::sign_function_declaration(p, stmts, &hook, name_ref);
             }
 
             if p.is_in_module_scope() {
@@ -2229,6 +2149,47 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// "typeof Enum['Previous'] === 'number' ? Enum['Previous'] + 1 : void 0"
+    fn number_after_enum_member(
+        &mut self,
+        arg: Ref,
+        previous: &'a [u8],
+        loc: bun_ast::Loc,
+    ) -> Expr {
+        let [tested, counted] = [(); 2].map(|()| {
+            self.record_usage(arg);
+            let index = E::String::init_re_encode_utf8(previous, self.arena);
+            let read = E::Index {
+                target: Expr::init_identifier(arg, loc),
+                index: self.new_expr(index, loc),
+                optional_chain: None,
+                is_import_property_use: false,
+            };
+            self.new_expr(read, loc)
+        });
+        let type_of = E::Unary {
+            op: js_ast::OpCode::UnTypeof,
+            value: tested,
+            flags: E::UnaryFlags::empty(),
+        };
+        let is_number = E::Binary {
+            op: js_ast::OpCode::BinStrictEq,
+            left: self.new_expr(type_of, loc),
+            right: self.new_expr(E::String::init(b"number"), loc),
+        };
+        let sum = E::Binary {
+            op: js_ast::OpCode::BinAdd,
+            left: counted,
+            right: self.new_expr(E::Number::new(1.0), loc),
+        };
+        let choice = E::If {
+            test: self.new_expr(is_number, loc),
+            yes: self.new_expr(sum, loc),
+            no: self.new_expr(E::Undefined {}, loc),
+        };
+        self.new_expr(choice, loc)
+    }
+
     fn s_enum(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -2271,6 +2232,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // without initializers are initialized to undefined.
         let mut next_numeric_value: Option<f64> = Some(0.0);
 
+        // The previous member, if its value is only known at run time. tsc knows
+        // it in "const base = 1; enum Foo { A = base, B }".
+        let mut computed_member: Option<&'a [u8]> = None;
+
         let mut value_exprs: BumpVec<'a, Expr> = BumpVec::with_capacity_in(values.len(), p.arena);
 
         let mut all_values_are_pure = true;
@@ -2292,6 +2257,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let name: &'a [u8] = value.name.slice();
 
             let mut has_string_value = false;
+            let previous_computed_member = computed_member.take();
             if let Some(enum_value) = value.value {
                 next_numeric_value = None;
 
@@ -2331,6 +2297,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => {
                         if visited.known_primitive() == js_ast::expr::PrimitiveType::String {
                             has_string_value = true;
+                        } else {
+                            computed_member = Some(name);
                         }
 
                         if !p.expr_can_be_removed_if_unused(&visited) {
@@ -2348,6 +2316,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 p.ref_to_ts_namespace_member
                     .insert(value.ref_, js_ast::ts::Data::EnumNumber(num));
+            } else if let Some(previous) = previous_computed_member {
+                value.value = Some(p.number_after_enum_member(data.arg, previous, value.loc));
+                computed_member = Some(name);
             } else {
                 value.value = Some(p.new_expr(E::Undefined {}, value.loc));
             }
@@ -2473,6 +2444,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.enclosing_namespace_arg_ref = Some(data.arg);
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Entry, stmt.loc);
         p.record_declared_symbol(data.arg);
+        // A `var` in a block became a member after the argument was named.
+        p.rename_namespace_arg_if_shadowed(data.arg);
         p.visit_stmts_and_prepend_temp_refs(&mut prepend_list, &mut prepend_temp_refs);
         p.pop_scope();
         p.enclosing_namespace_arg_ref = old_enclosing_namespace_arg_ref;

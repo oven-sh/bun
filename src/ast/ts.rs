@@ -124,6 +124,12 @@ pub struct TSNamespaceMember {
 pub enum Data {
     /// "namespace ns { export let it }"
     Property,
+    /// "namespace ns { export function it() {} }"
+    Function,
+    /// "namespace ns { export class it {} }"
+    Class,
+    /// "namespace ns { export import it = a.b }"
+    Alias,
     /// "namespace ns { export namespace it {} }"
     Namespace(crate::nodes::StoreRef<TSNamespaceMemberMap>),
     /// "enum ns { it }"

@@ -153,6 +153,7 @@ fn call_macro(
 
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
+        bun_threading::WorkPool::leave_to_parsers();
         let cli_args = TransformOptions::clone(host.options.cli_args());
         start_thread(host.env().clone_loaded(), cli_args)
     });

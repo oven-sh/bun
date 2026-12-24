@@ -759,6 +759,7 @@ fn find_erased_declarations(hir: &hir::File<'_>) -> FxHashSet<Decl> {
 fn stub_of<'s>(hir: &mut hir::File<'s>) -> hir::File<'s> {
     hir::File {
         text: std::mem::take(&mut hir.text),
+        moved_exports: std::mem::take(&mut hir.moved_exports),
         kind: hir.kind,
         source_len: hir.source_len,
         has_module_syntax: hir.has_module_syntax,

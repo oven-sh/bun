@@ -82,6 +82,7 @@ use crate::load::module_paths::{
 use crate::load::modules_with_queries::{
     ModulesWithQueries, find_worker_constructor, has_vite_suffix,
 };
+use crate::load::moved_exports;
 use crate::load::objects_created_below::construct_objects_created_below;
 use crate::load::plugin_modules::{
     DeferredReads, ModuleText, PluginModules, PluginResolution, StoredText,
@@ -2291,6 +2292,10 @@ impl CodeHost for LoadHost<'_> {
         let diagnostics = (read_differently.flatten().into_iter())
             .map(|range| FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
             .collect();
+        if is_compiled {
+            let parse = |text: &[u8]| parse_for_compile(arena, &compile_options, text, atoms);
+            moved_exports::move_to_end(&mut hir, parsed_text, parse);
+        }
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()

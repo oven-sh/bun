@@ -934,6 +934,27 @@ test.concurrent.each([
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([stdout, "", 0]);
 });
 
+test.concurrent.each([
+  { "a-b": 1, "a_b": 2, "a+b": 3, "a_b1": 4 },
+  { "+": 1, "-": 2, "": 3 },
+  { class: 1, null: 2, await: 3, eval: 4, arguments: 5, let: 6, _let: 7 },
+])("--no-bundle gives each key of %j a variable of its own", async data => {
+  using dir = tempDir("no-bundle-data", { "data.json": JSON.stringify(data) });
+  const cmd = [bunExe(), "build", "--no-bundle", "data.json", "--outfile=data.mjs"];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stdout: "ignore" });
+  expect(await proc.exited).toBe(0);
+  expect({ ...(await import(join(String(dir), "data.mjs"))) }).toEqual({ ...data, default: data });
+});
+
+test.concurrent("--no-bundle keeps the global Temporal for a TOML date", async () => {
+  using dir = tempDir("no-bundle-data", { "data.toml": "Temporal = 1\nd = 1979-05-27\n" });
+  const cmd = [bunExe(), "build", "--no-bundle", "data.toml", "--outfile=data.mjs"];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stdout: "ignore" });
+  expect(await proc.exited).toBe(0);
+  const { Temporal, d } = await import(join(String(dir), "data.mjs"));
+  expect([Temporal, String(d)]).toEqual([1, "1979-05-27"]);
+});
+
 describe.concurrent("--no-bundle with --outdir", () => {
   test("CSS keeps its URLs and is compiled for --css-target", async () => {
     using dir = tempDir("no-bundle-css", {

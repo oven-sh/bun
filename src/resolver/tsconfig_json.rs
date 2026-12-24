@@ -216,7 +216,7 @@ impl Default for TSConfigJSON {
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
             jsx_files: Vec::new(),
-            preserve_imports_not_used_as_values: Some(false),
+            preserve_imports_not_used_as_values: None,
             emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
@@ -370,6 +370,7 @@ impl TSConfigJSON {
             emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
             experimental_decorators: self.experimental_decorators,
             use_define_for_class_fields: self.use_define_for_class_fields,
+            preserve_imports_not_used_as_values: self.preserve_imports_not_used_as_values,
         }
     }
 
@@ -552,6 +553,7 @@ impl TSConfigJSON {
             let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
             let mut jsx_import_source_v: Option<&bun_ast::E::JsonValue> = None;
             let mut imports_not_used_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut verbatim_module_syntax_v: Option<&bun_ast::E::JsonValue> = None;
             let mut module_suffixes_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut paths_v: Option<&bun_ast::E::JsonValue> = None;
 
@@ -582,6 +584,9 @@ impl TSConfigJSON {
                         }
                         b"importsNotUsedAsValues" if imports_not_used_v.is_none() => {
                             imports_not_used_v = Some((value, loc))
+                        }
+                        b"verbatimModuleSyntax" if verbatim_module_syntax_v.is_none() => {
+                            verbatim_module_syntax_v = Some(value)
                         }
                         b"moduleSuffixes" if module_suffixes_v.is_none() => {
                             module_suffixes_v = Some((value, loc))
@@ -672,6 +677,11 @@ impl TSConfigJSON {
                 }
             }
 
+            // Parse "verbatimModuleSyntax"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = verbatim_module_syntax_v {
+                result.preserve_imports_not_used_as_values = Some(val);
+            }
+
             // Parse "importsNotUsedAsValues"
             if let Some((jsx_prop, loc)) = imports_not_used_v {
                 // This should never allocate since it will be utf8
@@ -684,7 +694,9 @@ impl TSConfigJSON {
                         ImportsNotUsedAsValue::Preserve | ImportsNotUsedAsValue::Err => {
                             result.preserve_imports_not_used_as_values = Some(true);
                         }
-                        ImportsNotUsedAsValue::Remove => {}
+                        ImportsNotUsedAsValue::Remove => {
+                            (result.preserve_imports_not_used_as_values).get_or_insert(false);
+                        }
                         _ => {
                             let _ = log.add_range_warning_fmt(
                                 Some(source),
@@ -974,7 +986,7 @@ mod tests {
             |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
             |it| it.jsx_flags = JsxField::Factory.into(),
             |it| it.jsx_files.push(Default::default()),
-            |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.preserve_imports_not_used_as_values = Some(true),
             |it| it.emit_decorator_metadata = Some(true),
             |it| it.experimental_decorators = Some(true),
             |it| it.use_define_for_class_fields = Some(true),

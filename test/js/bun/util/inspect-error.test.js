@@ -710,6 +710,28 @@ test.concurrent.each([
   expect((stdout + stderr).split(/\r?\n/)[0]).toBe(first);
 });
 
+test.concurrent.each([`throw new Error("boom");`, "xyz"])(
+  "the source preview of a file without a source map leaves no line out: %s",
+  async last => {
+    using dir = tempDir("inspect-error-prebuilt", { "index.js": `// @bun\nvar a = 1;\n\nvar b = 2;\n${last}\n` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.js"],
+      env: { ...bunEnv, NO_COLOR: "1" },
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr.split(/\r?\n/).slice(0, 5)).toEqual([
+      "1 | // @bun",
+      "2 | var a = 1;",
+      "3 | ",
+      "4 | var b = 2;",
+      `5 | ${last}`,
+    ]);
+    expect(exitCode).toBe(1);
+  },
+);
+
 test.concurrent("reports the right position for a multi-line `new` expression in a 16-bit source", async () => {
   const source = `/* 中 */
 function code() {

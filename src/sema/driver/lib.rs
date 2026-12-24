@@ -947,7 +947,7 @@ fn region_pool() -> &'static bun_threading::ThreadPool {
     if let Some(pool) = POOL_OF_TEST.get() {
         return pool;
     }
-    dedicated_pool().unwrap_or_else(|| bun_threading::WorkPool::get())
+    dedicated_pool().unwrap_or_else(bun_threading::WorkPool::for_parsers)
 }
 
 thread_local! {

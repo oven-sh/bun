@@ -139,7 +139,7 @@ impl Directives {
     pub(super) fn preceding(&mut self, file: FileId, hir: &hir::File, start: u32) -> u32 {
         let file_entry = self.0.entry(file);
         match file_entry.or_insert_with(|| FileDirectives::new(hir)) {
-            Some(directives) => directives.preceding(&hir.text, start),
+            Some(directives) => directives.preceding(&hir.text, hir.unmoved_position(start)),
             None => NO_DIRECTIVE,
         }
     }

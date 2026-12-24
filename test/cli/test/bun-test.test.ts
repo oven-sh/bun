@@ -2136,6 +2136,23 @@ describe.concurrent("--react-compiler", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("a CommonJS file", async () => {
+    const more = {
+      "setup.tsx": "",
+      "Common.jsx": component("Common").replace("export ", "") + "module.exports = { Common };",
+      "compiled.test.tsx": `
+        import * as all from "./Common.jsx";
+        test("renders", () => {
+          all.Common({ items: [1] });
+          ${printCompiled}
+        });
+      `,
+    };
+    const result = await compiled(more, ["--react-compiler"]);
+    expect(result.compiled).toBe("Common");
+    expect(result.exitCode).toBe(0);
+  });
+
   describe("in a workspace, run from apps/web", () => {
     const workspace = {
       ...Object.fromEntries(Object.entries(files).filter(([path]) => path.startsWith("node_modules/react/"))),

@@ -411,6 +411,41 @@ for (const name of ["first", "second", "third", "fourth"]) {
 `,
 };
 
+const exportedAboveOtherCode = {
+  "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+  "store.ts": `function mark(..._: unknown[]) {}
+
+export = () => {
+  class Marked {
+    @mark
+    neverCalled(
+      @mark
+      value: string,
+    ) {
+      return value;
+    }
+  }
+  return class NeverMade extends Marked {
+    constructor(
+      private readonly name: string,
+    ) {
+      super();
+    }
+  };
+};
+
+mark("below");
+`,
+  "store.test.ts": `import { expect, test } from "bun:test";
+
+for (const name of ["first", "second", "third", "fourth"]) {
+  test(name, () => {
+    expect(require("./store.ts")().name).toBe("NeverMade");
+  });
+}
+`,
+};
+
 async function report(flags: string[], bunfig = "", project: Record<string, string> = files) {
   using dir = tempDir("test-aot-coverage", { ...project, "bunfig.toml": bunfig });
   await using proc = spawn({
@@ -474,6 +509,13 @@ test("what nothing reads runs as it does in bun test --coverage", async () => {
   const project = neverRead;
   const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
   expect(plain.table).toContain("things.ts");
+  expect(compiled).toEqual(plain);
+});
+
+test("an `export =` above other code", async () => {
+  const project = exportedAboveOtherCode;
+  const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
+  expect(plain.table).toContain("store.ts");
   expect(compiled).toEqual(plain);
 });
 

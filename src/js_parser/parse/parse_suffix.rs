@@ -546,6 +546,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             loc,
         );
+        Self::end_after_postfix(p);
         Ok(Continuation::Next)
     }
 
@@ -566,7 +567,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             loc,
         );
+        Self::end_after_postfix(p);
         Ok(Continuation::Next)
+    }
+
+    /// `a++` cannot be called, indexed or be a tag, so a line break before such a token ends the statement.
+    fn end_after_postfix(p: &mut Self) {
+        if p.lexer.has_newline_before
+            && matches!(
+                p.lexer.token,
+                T::TOpenParen
+                    | T::TOpenBracket
+                    | T::TNoSubstitutionTemplateLiteral
+                    | T::TTemplateHead
+            )
+        {
+            p.after_arrow_body_loc = p.lexer.loc();
+        }
     }
 
     fn sfx_t_comma(p: &mut Self, level: Level, left: &mut Expr) -> CResult {

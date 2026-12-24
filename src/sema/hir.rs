@@ -3177,6 +3177,14 @@ pub struct CopiedFactory {
     pub written_start: u32,
 }
 
+/// An `export = value` above other code. It runs last, so it's parsed behind the text of the file. Set by the loader.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct MovedExport {
+    pub start: u32,
+    pub end: u32,
+    pub written_start: u32,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ScriptContent {
     Code,
@@ -3224,6 +3232,7 @@ pub struct FileIn<S: Storage> {
     pub settled_evals: S::Few<CallId>,
     /// Sorted by sequence and by start.
     pub copied_factories: S::Few<CopiedFactory>,
+    pub moved_exports: S::Few<MovedExport>,
     /// Has a top-level `import` or `export`.
     pub has_module_syntax: bool,
     /// The parser rejected the file, so the HIR is partial or empty. Only parse errors are reported for it.
@@ -3731,6 +3740,24 @@ impl<S: Storage> FileIn<S> {
         copied.map_or(pos, |it| pos - it.start + it.written_start)
     }
 
+    pub fn end_of_file(&self) -> u32 {
+        (self.moved_exports.first()).map_or(self.source_len, |first| first.start - 1)
+    }
+
+    /// Where the file has what is at `pos`, if that is in `moved_exports`.
+    #[inline]
+    pub fn unmoved_position(&self, pos: u32) -> u32 {
+        let mut moved = self.moved_exports.iter();
+        let moved = moved.find(|it| (it.start..=it.end).contains(&pos));
+        moved.map_or(pos, |it| pos - it.start + it.written_start)
+    }
+
+    /// Where a stack trace shows what is at `pos`.
+    #[inline]
+    pub fn shown_position(&self, pos: u32) -> u32 {
+        self.unmoved_position(self.written_position(pos))
+    }
+
     #[inline]
     pub fn copied_factory_of(&self, sequence: ExprId) -> Option<&CopiedFactory> {
         let all = &self.copied_factories[..];
@@ -4155,6 +4182,7 @@ macro_rules! file_in_storage {
             known_evaluations: $few!($this.known_evaluations),
             settled_evals: $few!($this.settled_evals),
             copied_factories: $few!($this.copied_factories),
+            moved_exports: $few!($this.moved_exports),
             has_module_syntax: $this.has_module_syntax,
             has_errors: $this.has_errors,
             ran_out_of_stack: $this.ran_out_of_stack,
@@ -4312,6 +4340,7 @@ impl FileBuilder {
             known_evaluations,
             settled_evals,
             copied_factories,
+            moved_exports,
             has_module_syntax,
             has_errors,
             ran_out_of_stack,
@@ -4424,6 +4453,7 @@ impl FileBuilder {
         known_evaluations.clear();
         settled_evals.clear();
         copied_factories.clear();
+        moved_exports.clear();
         *has_module_syntax = Default::default();
         *has_errors = Default::default();
         *ran_out_of_stack = Default::default();

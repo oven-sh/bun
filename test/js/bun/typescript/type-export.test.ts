@@ -482,6 +482,166 @@ describe("an import that only decorator metadata reads", () => {
     expect(code).toContain(`import { A } from "barrel";`);
   });
 
+  test.concurrent.each([
+    ["run", undefined],
+    ["not bundled", ["--no-bundle"]],
+    ["bundled", ["--target=bun"]],
+    ["minified", ["--minify"]],
+  ])("is not imported by name if no metadata names it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "unused.ts": `console.log("evaluated"); export class Unused {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import Default, { Type, Item, Types, Class } from "./types.ts";
+        import * as All from "./unused.ts";
+        import { Unused } from "./unused.ts";
+        @dec class Foo {
+          @dec field: Item[];
+          @dec declare declared: Item;
+          constructor(a: Type);
+          constructor(a: Type | string, b?: Class | Class) {}
+          @dec types(a: Default[], b: Type & Item, c: Type["a"], d: Types.Inner[], e: (Type | Item)[]): Item[] {}
+          @dec conditional(a: Type extends Item ? string : "a", b: Type extends Item ? Class : Class) {}
+          @dec values(a: Unused[], b: All.Unused[], c: Class | null) {}
+        }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({
+      stdout: "Array,Object,Object,Array,Array\nString,class\nArray,Array,class\nObject,class\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["not bundled", ["--no-bundle"]],
+    ["bundled", ["--target=bun"]],
+  ])("needs no module if no metadata names it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "item.d.ts": `export interface Item {}`,
+      "node_modules/only-types/package.json": `{ "name": "only-types", "types": "index.d.ts" }`,
+      "node_modules/only-types/index.d.ts": `export default interface Default {} export interface Item {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import { Item } from "./item";
+        import Default, * as All from "only-types";
+        class Foo { @dec method(a: Item[], b: Default[], c: All.Item[]) {} }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array,Array,Array\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["bundled", ["--target=bun"]],
+  ])("runs its module under an inherited verbatimModuleSyntax: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "base.json": `{ "compilerOptions": { "verbatimModuleSyntax": true } }`,
+      "tsconfig.json": `{ "extends": "./base.json", "compilerOptions": { "emitDecoratorMetadata": true } }`,
+      "unused.ts": `console.log("evaluated"); export class Unused {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import { Unused } from "./unused.ts";
+        class Foo { @dec method(a: Unused[]) {} }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "evaluated\nArray\n", stderr: "", exitCode: 0 });
+  });
+
+  const byName = `import { A } from "m";`;
+  const bare = `import"m";`;
+  const array = `${byName} class B { @dec a: A[] }`;
+  test.each([
+    [array, {}, undefined],
+    [`${byName} class B { @dec a: A | string }`, {}, undefined],
+    [`${byName} class B { @dec a: A["a"] }`, {}, undefined],
+    [`${byName} class B<T> { @dec a: T extends A ? 1 : 2 }`, {}, undefined],
+    [`${byName} class B { @dec declare a: A }`, {}, undefined],
+    [`${byName} declare class B { @dec a: A }`, {}, undefined],
+    [`${byName} @dec class B { constructor(a: A); constructor(a: any) {} }`, {}, undefined],
+    [`${array} class C { @dec a: A }`, {}, byName],
+    [`${array} new A()`, {}, byName],
+    [`${array} if (false) new A()`, {}, bare],
+    [`if (false) { class C { @dec a: A } } ${array}`, {}, bare],
+    [array, { verbatimModuleSyntax: true }, bare],
+    [array, { verbatimModuleSyntax: false }, undefined],
+    [array, { importsNotUsedAsValues: "preserve" }, bare],
+    [array, { importsNotUsedAsValues: "error" }, bare],
+    [array, { importsNotUsedAsValues: "remove" }, undefined],
+  ])("%s with %j leaves %s", (code, options, expected) => {
+    const tsconfig = JSON.stringify({ compilerOptions: { emitDecoratorMetadata: true, ...options } });
+    const importWith = (trimUnusedImports: boolean) =>
+      new Bun.Transpiler({ loader: "ts", trimUnusedImports, tsconfig }).transformSync(code).match(/import.*"m";/)?.[0];
+    expect([importWith(true), importWith(false)]).toEqual([expected, byName]);
+  });
+
+  test.concurrent.each([
+    ["an import", "Class", `import { Class } from "./types.ts";`, undefined],
+    ["a namespace import", "All.Class", `import * as All from "./types.ts";`, undefined],
+    ["an alias", "Alias", `import Alias = Above.Class;`, undefined],
+    ["an alias in a bundle", "Alias", `import Alias = Above.Class;`, ["--target=bun"]],
+    ["require() in a bundle", "All.Class", `const All = require("./types.ts");`, ["--target=bun"]],
+    ["import() in a bundle", "Class", `const { Class } = await import("./types.ts");`, ["--target=bun"]],
+  ])("stays if metadata above it names it: %s", async (_, type, declaration, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        namespace Above { export class Class { static id = "class" } }
+        function above() { class Foo { @dec method(a: ${type}) {} } }
+        ${declaration}
+        class Bar { @dec method(a: ${type}[]) {} }
+        above();
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array\nclass\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["an alias", "Alias", `import Alias = Above.Class;`, undefined],
+    ["require() in a bundle", "All.Class", `const All = require("./types.ts");`, ["--target=bun"]],
+  ])("stays if it shadows what metadata above it names: %s", async (_, type, declaration, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        namespace Above { export class Class { static id = "class" } }
+        class Alias {}
+        class All {}
+        namespace Inner {
+          function above() { class Foo { @dec method(a: ${type}) {} } }
+          ${declaration}
+          class Bar { @dec method(a: ${type}[]) {} }
+          above();
+        }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array\nclass\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["bundled", ["--target=bun"]],
+  ])("goes if only metadata above it and code that is dropped name it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import Unused = Types.Inner;
+        if (false) console.log(Alias);
+        class Foo { @dec method(a: Types.Inner, b: Alias) {} }
+        import { Types } from "./types.ts";
+        namespace Below { export class Class {} }
+        import Alias = Below.Class;
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Object,Object\n", stderr: "", exitCode: 0 });
+  });
+
   const fromBun = `import Bun, { Server } from "bun"; class A { @dec m(a: Bun.Glob, b: Server) {} }`;
   test.concurrent.each([
     ['from "bun"', fromBun, undefined, "Glob,Object"],

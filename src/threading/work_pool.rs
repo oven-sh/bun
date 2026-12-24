@@ -123,6 +123,8 @@ impl Batch {
 }
 
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
+/// See [`WorkPool::leave_to_parsers`].
+static POOL_WITHOUT_PARSERS: OnceLock<&'static ThreadPool> = OnceLock::new();
 
 #[cold]
 fn create() -> ThreadPool {
@@ -132,10 +134,46 @@ fn create() -> ThreadPool {
     })
 }
 
+/// `None`: the system refuses it a thread.
+#[cold]
+fn start(pool: &'static OnceLock<ThreadPool>) -> Option<&'static ThreadPool> {
+    let pool = pool.get_or_init(create);
+    pool.warm(1);
+    pool.has_workers().then_some(pool)
+}
+
 impl WorkPool {
     #[inline]
     pub fn get() -> &'static ThreadPool {
+        match POOL_WITHOUT_PARSERS.get() {
+            Some(pool) => pool,
+            None => Self::for_parsers(),
+        }
+    }
+
+    /// The pool for tasks that can call a macro. Always the same one.
+    #[inline]
+    pub fn for_parsers() -> &'static ThreadPool {
         POOL.get_or_init(create)
+    }
+
+    /// Call it before the first macro runs. A parser sleeps until its macro returns, so parsers can
+    /// hold every thread of their pool while a macro waits for a task. From now on
+    /// [`get`](Self::get) is another pool, unless the system refuses it a thread.
+    #[cold]
+    pub fn leave_to_parsers() {
+        static SECOND: OnceLock<ThreadPool> = OnceLock::new();
+        if let Some(pool) = start(&SECOND) {
+            let _ = POOL_WITHOUT_PARSERS.set(pool);
+        }
+    }
+
+    /// The pool for tasks that a macro waits for and that can call a macro themselves.
+    #[cold]
+    pub fn for_parsers_of_macros() -> &'static ThreadPool {
+        static THIRD: OnceLock<ThreadPool> = OnceLock::new();
+        static STARTED: OnceLock<&'static ThreadPool> = OnceLock::new();
+        STARTED.get_or_init(|| start(&THIRD).unwrap_or_else(Self::get))
     }
 
     /// SAFETY: as [`Batch::from`].

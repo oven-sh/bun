@@ -951,6 +951,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn check_if_defined_helper(&mut self, expr: Expr) -> Expr {
+        self.check_type_of_helper(expr, b"undefined")
+    }
+
+    /// `typeof expr === type_name`
+    pub(crate) fn check_type_of_helper(&mut self, expr: Expr, type_name: &'static [u8]) -> Expr {
         let p = self;
         let flags = if matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
             E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER
@@ -965,7 +970,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             bun_ast::Loc::EMPTY,
         );
-        let right = p.new_expr(E::EString::from_static(b"undefined"), bun_ast::Loc::EMPTY);
+        let right = p.new_expr(E::EString::from_static(type_name), bun_ast::Loc::EMPTY);
         p.new_expr(
             E::Binary {
                 op: js_ast::OpCode::BinStrictEq,

@@ -19,6 +19,7 @@ use bun_sema_driver::host::to_native;
 
 use crate::diagnostics::LoadMessages;
 use crate::load::is_in_node_modules;
+use crate::load::moved_exports::text_to_parse;
 use crate::load::react_compiler::module_items::{POSITION, finish_file, put_around_body};
 use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
@@ -454,7 +455,7 @@ fn ask_parser(
     provider.expand_globs(&ComponentFile {
         module,
         resolve_dir: resolve_dir.map(to_native),
-        contents: &request.hir.text,
+        contents: &text_to_parse(&request.hir.text, &request.hir.moved_exports),
         loader: source.loader,
         mode: ReactCompilerMode::Disabled,
         settings: request.settings,

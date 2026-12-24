@@ -205,6 +205,7 @@ pub(super) fn analyze<R>(
             jsx_fragment_root: None,
             jsx_paths: [None; 2],
             emits_decorator_metadata: false,
+            preserves_imports_not_used_as_values: false,
             hoists_top_level_variables: false,
             object_prototype_takes_names: false,
         }),

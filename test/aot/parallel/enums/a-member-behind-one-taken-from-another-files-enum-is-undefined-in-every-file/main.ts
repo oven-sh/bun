@@ -1,5 +1,5 @@
-// `bun run` looks at one file at a time: a member whose value comes from another file's enum is worked out at run time, and the member behind it, which has no value of its own, is undefined.
-// TypeScript says 3. What matters here is that every file of the program sees one value.
+// `bun run` looks at one file at a time: a member whose value comes from another file's enum is worked out at run time, and so is the member behind it.
+// What matters here is that every file of the program sees one value.
 import * as space from "./codes";
 import { BehindConstant, failure, here, Inlined, Level, Third } from "./codes";
 const made = failure("disk");

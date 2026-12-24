@@ -19,6 +19,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let declare_loc: bun_ast::Loc;
         let mut is_inside_with_scope = false;
         let mut scope_use = true;
+        let mut namespace_arg = None;
         // This function can show up in profiling.
         // That's part of why we do this.
         // Instead of rehashing `name` for every scope, we do it just once.
@@ -80,6 +81,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if let Some(member) = exported.get(name) {
                             if member.data.is_enum() == ts.is_enum_scope {
                                 declare_loc = member.loc;
+                                namespace_arg = Some(ts.arg_ref);
                                 // If this is an identifier from a sibling TypeScript namespace, then we're
                                 // going to have to generate a property access instead of a simple reference.
                                 // Lazily-generate an identifier that represents this property access.
@@ -133,6 +135,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             break 'brk new_ref;
         };
+
+        if let Some(arg_ref) = namespace_arg {
+            self.rename_namespace_arg_if_shadowed(arg_ref);
+        }
 
         // If we had to pass through a "with" statement body to get to the symbol
         // declaration, then this reference could potentially also refer to a

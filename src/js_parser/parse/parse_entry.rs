@@ -246,6 +246,7 @@ impl Options<'_, '_> {
                 commonjs_at_runtime: f.commonjs_at_runtime,
                 unwrap_commonjs_to_esm: f.unwrap_commonjs_to_esm,
                 emit_decorator_metadata: f.emit_decorator_metadata,
+                preserve_imports_not_used_as_values: f.preserve_imports_not_used_as_values,
                 standard_decorators: f.standard_decorators,
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
@@ -315,6 +316,8 @@ impl Options<'_, '_> {
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
         self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
         self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
+        self.features.preserve_imports_not_used_as_values =
+            config.preserve_imports_not_used_as_values == Some(true);
         // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
         self.features.standard_decorators = !self.ts
             || !(config.experimental_decorators == Some(true)
@@ -1194,7 +1197,6 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         let mut before = BumpVec::<js_ast::Part>::new_in(p.arena);
-        let mut after = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut parts = BumpVec::<js_ast::Part>::with_capacity_in(stmts.len() + 2, p.arena);
         let mut hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut imports_after_hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
@@ -1306,6 +1308,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 p.current_scope.next_child = 0;
             }
 
+            let mut after = BumpVec::<js_ast::Part>::new_in(arena);
+
             // When tree shaking is enabled, each top-level statement is potentially a separate part.
             for (i, stmt) in stmts.iter().enumerate() {
                 let moved_parts = match mock_hoist_order.map(|order| order[i]) {
@@ -1413,12 +1417,18 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                         p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc) + 1;
                     }
+                    // tsc prints "module.exports = value" at the end of the file
+                    js_ast::StmtData::SExportEquals(_) => {
+                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        p.append_part(&mut after, sliced)?;
+                    }
                     _ => {
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
                         p.append_part(&mut parts, sliced)?;
                     }
                 }
             }
+            parts.append(&mut after);
         }
 
         debug_assert!(p.has_visited_child_scopes());
@@ -2726,6 +2736,30 @@ impl<'a, 'log> Parser<'a, 'log> {
                     format_args!("React Compiler: {error}"),
                 );
             }
+            if wrap_mode == WrapMode::BunCommonjs {
+                for stmt in core::mem::take(&mut rc_stmts) {
+                    let js_ast::StmtData::SImport(import) = &stmt.data else {
+                        rc_stmts.push(stmt);
+                        continue;
+                    };
+                    let record =
+                        &mut p.import_records.items_mut()[import.import_record_index as usize];
+                    record.flags.insert(bun_ast::ImportRecordFlags::IS_UNUSED);
+                    let path: &'a [u8] = record.path.text;
+                    let imports: Vec<(&'static [u8], js_ast::Ref)> = (import.items.iter())
+                        .map(|item| (item.alias.slice(), item.name.ref_))
+                        .collect();
+                    p.generate_import_stmt(
+                        path,
+                        &imports,
+                        &mut before,
+                        import_kind,
+                        b"",
+                        js_ast::PartTag::ReactCompiler,
+                    )
+                    .expect("unreachable");
+                }
+            }
             if !rc_stmts.is_empty() {
                 let mut declared_symbols = bun_ast::DeclaredSymbolList::default();
                 let mut import_record_indices: js_ast::PartImportRecordIndices =
@@ -2809,12 +2843,8 @@ impl<'a, 'log> Parser<'a, 'log> {
             exports_kind,
         );
 
-        if !before.is_empty() || !after.is_empty() {
-            // Single up-front reserve; the inner
-            // reserve() calls in prepend_from / append become no-ops.
-            parts.reserve(before.len() + after.len());
+        if !before.is_empty() {
             parts.prepend_from(&mut before);
-            parts.append(&mut after);
         }
 
         // Pop the module scope to apply the "ContainsDirectEval" rules

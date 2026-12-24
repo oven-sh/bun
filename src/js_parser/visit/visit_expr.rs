@@ -603,6 +603,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if was_name && out.substituted == Substituted::NameWithPath {
             *kind = E::CallKind::AsPrinted;
         }
+        if was_name && matches!(callee.data, Data::EIdentifier(_)) && kind.drops_this_of(callee) {
+            *kind = E::CallKind::AsPrinted;
+        }
         // Unlike in esbuild, this is "import_ns.fn()": CommonJS packages read "this" in their exports
         if was_name && self.options.bundle && matches!(callee.data, Data::EImportIdentifier(_)) {
             *kind = E::CallKind::AsPrinted;

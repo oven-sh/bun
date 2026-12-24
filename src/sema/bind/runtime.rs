@@ -42,6 +42,7 @@ pub struct RuntimeBindOptions {
     pub jsx_fragment_root: Option<Atom>,
     pub jsx_paths: [Option<Atom>; 2],
     pub emits_decorator_metadata: bool,
+    pub preserves_imports_not_used_as_values: bool,
     pub hoists_top_level_variables: bool,
     pub object_prototype_takes_names: bool,
 }

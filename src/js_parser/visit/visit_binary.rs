@@ -93,6 +93,28 @@ fn data_eql<'a, const STRICT: bool, const TYPESCRIPT: bool>(
     }
 }
 
+/// Not `known_primitive`, which walks all of `expr`: this is asked at every level of a nested sum.
+fn is_primitive_at_a_glance(expr: Expr) -> bool {
+    use Op::Code::*;
+    match expr.data {
+        ExprData::EUnary(_) => true,
+        ExprData::ETemplate(e) => e.tag.is_none(),
+        // These give back one of their operands
+        ExprData::EBinary(e) => !matches!(
+            e.op,
+            BinComma
+                | BinAssign
+                | BinLogicalOr
+                | BinLogicalAnd
+                | BinNullishCoalescing
+                | BinLogicalOrAssign
+                | BinLogicalAndAssign
+                | BinNullishCoalescingAssign
+        ),
+        _ => expr.unwrap_inlined().is_primitive_literal(),
+    }
+}
+
 pub struct BinaryExpressionVisitor {
     /// Arena handle to the in-place `E::Binary` node.
     /// `StoreRef` is the safe arena back-reference: `Copy` + `Deref`/`DerefMut`
@@ -355,9 +377,13 @@ impl BinaryExpressionVisitor {
                         return res;
                     }
 
-                    // "(x + 'abc') + 'xyz'" => "'abcxyz'"
+                    // "(x + 'abc') + 'xyz'" => "x + 'abcxyz'"
                     if let Some(left) = e_.left.data.e_binary() {
-                        if left.op == Op::Code::BinAdd {
+                        // An object "x" is converted before the right operand is evaluated
+                        if left.op == Op::Code::BinAdd
+                            && (e_.right.unwrap_inlined().is_primitive_literal()
+                                || is_primitive_at_a_glance(left.left))
+                        {
                             if let Some(result) = fold_string_addition(
                                 left.right,
                                 e_.right,

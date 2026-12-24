@@ -1460,6 +1460,62 @@ describe("bundler", () => {
       });
     }
 
+    for (const minifySyntax of [false, true]) {
+      const stdout = "Object,Object,Object,Object,Users\nObject,Object,Users";
+      itBundled(`decorator_metadata/ImportEqualsOfType${minifySyntax ? "Minified" : ""}`, {
+        files: entry(`
+          import Timeout = NodeJS.Timeout;
+          import Multer = Express.Multer;
+          import File = Multer.File;
+          namespace Values { export class Users {} export namespace Types { export type Deep = 1 } }
+          import Deep = Values.Types.Deep;
+          import Kept = Values.Users;
+          import Outer = Ambient.Outer;
+          class A { @dec method(a: Timeout, b: File, c: Multer.Other, d: Deep, e: Kept) {} }
+          namespace N {
+            import Inner = Outer.Inner;
+            import Again = Values.Users;
+            export class B { @dec method(a: Inner, b: Timeout, c: Again) {} }
+          }
+        `),
+        minifySyntax,
+        run: [{ stdout }, { file: "/entry.ts", setCwd: true, stdout }],
+      });
+    }
+
+    for (const minify of [false, true]) {
+      const stdout = "Object,Object,Object\nUsers,Users,Object";
+      itBundled(`decorator_metadata/ImportEqualsBelowClass${minify ? "Minified" : ""}`, {
+        files: entry(`
+          namespace Values { export class Users {} }
+          namespace N {
+            class A { @dec method(a: Below, b: All.Users, c: Timeout) {} }
+            export function later() {
+              class B { @dec method(a: Below, b: All.Users, c: Timeout) {} }
+            }
+            import Below = Values.Users;
+            import All = Values;
+            import Timeout = NodeJS.Timeout;
+          }
+          N.later();
+        `),
+        minifySyntax: minify,
+        minifyIdentifiers: minify,
+        keepNames: minify,
+        run: [{ stdout }, { file: "/entry.ts", setCwd: true, stdout }],
+      });
+    }
+
+    itBundled("decorator_metadata/DottedTypeThroughImportEquals", {
+      files: entry(`
+        namespace Values { export class Users {} }
+        import All = Values;
+        import Ambient = NodeJS;
+        class A { @dec method(a: All.Users, b: Ambient.Timeout) {} }
+      `),
+      run: { stdout: "Users,Object" },
+    });
+
     itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
       files: {
         ...entry(`
@@ -1548,5 +1604,78 @@ describe("bundler", () => {
     run: {
       stdout: "true\n",
     },
+  });
+
+  describe("exports of a namespace", () => {
+    const files = {
+      "/entry.ts": /* ts */ `
+        Reflect.metadata = (key, types) => () => {
+          if (key === "design:paramtypes") console.log(types.map(type => type.label ?? type.name).join());
+        };
+        function dec() {}
+        namespace X { export class Y { static label = "X.Y" } }
+        namespace N {
+          export class Event { static label = "N.Event" }
+          export namespace Inner { export class K { static label = "N.Inner.K" } }
+          export interface Type {}
+          export const Schema = {}, Brand = () => {};
+          export type Schema = {};
+          export type Brand = {};
+          export function Fn() {}
+          export interface Fn {}
+          export namespace Fn { export class K { static label = "N.Fn.K" } }
+          export enum Enum { A }
+          export namespace Inner { export const Schema = {}; export type Schema = {} }
+          export namespace Inner { export const Brand = () => {}; export type Brand = {} }
+          export namespace Inner { export function Fn() {} export interface Fn {} }
+          export import AliasOfSchema = Inner.Schema;
+          export import AliasOfBrand = Inner.Brand;
+          class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema) {} }
+        }
+        namespace N {
+          class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema, d: Fn, e: Enum, f: Enum.A, g: Inner.Schema) {} }
+          class NoClassEither { @dec method(a: Inner.Brand, b: Inner.Fn, c: AliasOfBrand) {} }
+          class InFunction { @dec method(a: Fn.K) {} }
+          export import Alias = X.Y;
+          class A { @dec method(a: Event, b: Inner.K, c: Alias, d: Type) {} }
+          export function later(N) {
+            class B { @dec method(a: Event, b: Inner.K, c: Alias, d: Below) {} }
+          }
+          function shadows() {
+            class Event { static label = "local" }
+            class C { @dec method(a: Event) {} }
+          }
+          shadows();
+        }
+        namespace N { export class Below { static label = "N.Below" } }
+        N.later(1);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    };
+    const stdout = [
+      "Object,Object,Object",
+      "Object,Object,Object,Object,Object,Object,Object",
+      "Object,Object,Object",
+      "N.Fn.K",
+      "N.Event,N.Inner.K,X.Y,Object",
+      "local",
+      "N.Event,N.Inner.K,X.Y,N.Below\n",
+    ].join("\n");
+
+    itBundled("decorator_metadata/ReadsExportOfNamespace", { files, run: { stdout } });
+    itBundled("decorator_metadata/ReadsExportOfNamespaceMinified", {
+      files,
+      minifyIdentifiers: true,
+      minifySyntax: true,
+      keepNames: true,
+      run: { stdout },
+    });
+
+    test("bun run", async () => {
+      using dir = tempDir("exports-of-a-namespace", files);
+      await using proc = Bun.spawn({ cmd: [bunExe(), "entry.ts"], cwd: String(dir), env: bunEnv });
+      expect(await proc.stdout.text()).toBe(stdout);
+      expect(await proc.exited).toBe(0);
+    });
   });
 });

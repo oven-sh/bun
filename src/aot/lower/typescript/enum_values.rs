@@ -18,6 +18,7 @@ pub(super) enum EnumMemberValue {
     ComputedNumber(ExprId),
     ComputedString(ExprId),
     PreviousPlusOne,
+    PreviousPlusOneIfNumber,
     Missing,
 }
 
@@ -215,8 +216,10 @@ impl FileLowering<'_, '_, '_, '_> {
                         EnumMemberValue::PreviousPlusOne
                     }
                     Some(
+                        EnumMemberValue::Computed(_) | EnumMemberValue::PreviousPlusOneIfNumber,
+                    ) => EnumMemberValue::PreviousPlusOneIfNumber,
+                    Some(
                         EnumMemberValue::String(_)
-                        | EnumMemberValue::Computed(_)
                         | EnumMemberValue::ComputedString(_)
                         | EnumMemberValue::Missing,
                     ) => EnumMemberValue::Missing,

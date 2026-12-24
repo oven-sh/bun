@@ -35,7 +35,7 @@
     ]
   },
   "src/jsc/RuntimeTranspilerStore.rs": {
-    "WorkPool::schedule*": 1
+    "worker_pool.schedule(Batch)": 1
   },
   "src/jsc/WebAssembly.rs": {
     "unsafe impl Send": [

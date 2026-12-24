@@ -238,6 +238,46 @@ test("object destructuring of a macro result keeps every bound property regardle
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([
+  ["bun run", null],
+  ["bun build", []],
+  ["bun build --minify", ["--minify"]],
+])("destructuring of a macro result keeps what each pattern reads: %s", async (_, flags) => {
+  using dir = tempDir("macro-destructure-reads", {
+    "m.ts": `
+      const o = { p: 1, q: 2 }, a = [1, 2, 3];
+      export const twice = () => ({ o, o2: o, a, a2: a });
+      export const pair = () => [o, o];
+      export const keys = () => ({ a: 1, ab: 2, 0: 3 });
+    `,
+    "index.ts": `
+      import { twice, pair, keys } from "./m.ts" with { type: "macro" };
+      const { o: { p }, o2: { q }, a: [first], a2: [, , last] } = twice();
+      const { o: { p: p2 }, o2: whole } = twice();
+      const { o: { p: p3 }, o: { q: q3 } } = twice();
+      const [{ p: p4 }, { q: q4 }] = pair();
+      const { a, [String("ab")]: computed } = keys();
+      const { ["a" + "b"]: folded } = keys();
+      const { 0: numeric } = keys();
+      console.log(JSON.stringify([p, q, first, last, p2, whole, p3, q3, p4, q4, a, computed, folded, numeric]));
+    `,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // Debug builds print "[macro] call <name>" to stdout first.
+    return { lastLine: stdout.trim().split("\n").pop(), stderr, exitCode };
+  };
+  if (flags) {
+    expect(await run("build", "index.ts", "--outfile=out.js", ...flags)).toMatchObject({ stderr: "", exitCode: 0 });
+  }
+  expect(await run(flags ? "out.js" : "index.ts")).toEqual({
+    lastLine: `[1,2,1,3,1,{"p":1,"q":2},1,2,1,2,1,2,2,3]`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // A `const` initialized with a macro result is inlined at each use, so every use shares one AST object.
 test("spreading a macro result into JSX doesn't change the other uses of its const", async () => {
   using dir = tempDir("macro-jsx-spread-run", {
@@ -604,6 +644,99 @@ describe.concurrent("the thread that runs macros", () => {
       "index.ts": `const a = import("./a.ts");\nconsole.log(require("./b.ts").result, (await a).result);`,
     });
     expect({ lines, stderr, exitCode }).toEqual({ lines: ["both both"], stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["import()", `(await import(path)).result`],
+    ["transform()", `(await new Bun.Transpiler().transform(page)).split('"')[1]`],
+    ["Bun.build()", `(await (await build).outputs[i].text()).split('"')[1]`],
+  ])(
+    "finishes the file reads of macros while every thread that parses waits for one, with %s",
+    async (name, result) => {
+      const paths = ["./a.ts", "./b.ts", "./c.ts", "./d.ts"];
+      const { lines, stderr, exitCode } = await run(
+        {
+          // The read starts once both threads of the pool are in a call.
+          "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            const transformed = await new Bun.Transpiler().transform("read");
+            return (await Bun.file(import.meta.dir + "/text.txt").text()) + transformed.length;
+          }`,
+          "text.txt": "text",
+          ...Object.fromEntries(paths.map(path => [path, page])),
+          "index.ts": `
+          const page = ${JSON.stringify(page)};
+          const paths = ${JSON.stringify(paths)};
+          const build = ${name === "Bun.build()"} && Bun.build({ entrypoints: paths });
+          console.log((await Promise.all(paths.map(async (path, i) => ${result}))).join());`,
+        },
+        { UV_THREADPOOL_SIZE: "2" },
+      );
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["text6,text6,text6,text6"], stderr: "", exitCode: 0 });
+    },
+  );
+
+  test.each([
+    ["imports a file", `import text from "./text.ts";\npostMessage(text);`],
+    [
+      "calls transform()",
+      `postMessage((await new Bun.Transpiler().transform("export default 'text'")).split('"')[1]);`,
+    ],
+    ["starts a Worker", `new Worker(import.meta.dir + "/inner.ts").onmessage = event => postMessage(event.data);`],
+  ])("finishes a Worker of a macro that %s while every thread that parses waits for the macro", async (_, worker) => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        // The Workers start once both threads of the pool are in a call.
+        "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            const worker = new Worker(import.meta.dir + "/worker.ts");
+            return await new Promise((resolve, reject) => {
+              worker.onmessage = event => resolve(event.data);
+              worker.onerror = reject;
+            });
+          }`,
+        "worker.ts": worker,
+        "inner.ts": `import text from "./text.ts";\npostMessage(text);`,
+        "text.ts": `export default "text";`,
+        "a.ts": page,
+        "b.ts": page,
+        "index.ts": `console.log((await Promise.all([import("./a.ts"), import("./b.ts")])).map(it => it.result).join());`,
+      },
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["text,text"], stderr: "", exitCode: 0 });
+  });
+
+  test("finishes the file reads of macros while every transform() of another macro waits for one", async () => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        // The reads start once both calls of transform() are in a call.
+        "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            return await Bun.file(import.meta.dir + "/text.txt").text();
+          }
+          export async function outer(page) {
+            const transformed = await Promise.all([page, page].map(it => new Bun.Transpiler().transform(it)));
+            return transformed.map(it => it.split('"')[1]).join();
+          }`,
+        "text.txt": "text",
+        "index.ts": `import { outer } from "./m.ts" with { type: "macro" };\nconsole.log(outer(${JSON.stringify(page)}));`,
+      },
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["text,text"], stderr: "", exitCode: 0 });
   });
 
   test("does not keep the process alive", async () => {

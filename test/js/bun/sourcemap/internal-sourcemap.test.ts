@@ -228,3 +228,20 @@ describe("InternalSourceMap", () => {
     expect(exited).toBe(0);
   });
 });
+
+describe.concurrent("a byte that is not UTF-8 does not hide what follows it", () => {
+  const cases: [string, string, string][] = [
+    ["two-byte lead before LF", '// \xc9\nthrow new Error("x");\n', "2:11"],
+    ["three-byte lead before LF", '// caf\xe9\nconst a = 1;\n// \xe9\nthrow new Error("x");\n', "4:11"],
+    ["three-byte lead before CRLF", '// caf\xe9\r\nthrow new Error("x");\r\n', "2:11"],
+    ["four-byte lead", 'const t = "\xf0";\n\nthrow new Error(t);\n', "3:11"],
+    ["on the same line", '/* \xe9 */ throw new Error("x");\n', "1:19"],
+  ];
+  test.each(cases)("%s", async (_, source, position) => {
+    using dir = tempDir("sourcemap-latin1", { "index.ts": Buffer.from(source, "latin1") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.ts"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr.match(/index\.ts:(\d+:\d+)/)?.[1]).toBe(position);
+    expect(exitCode).toBe(1);
+  });
+});

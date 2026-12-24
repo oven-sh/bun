@@ -200,7 +200,7 @@ pub(crate) fn create_header(
     Function {
         name: None,
         module: file.module_id(),
-        position: file.hir.written_position(position),
+        position: file.hir.shown_position(position),
         source_range: SourceRange::default(),
         kind,
         role: file.source.function_role(),
@@ -253,7 +253,7 @@ pub(in crate::lower) fn create_header_of_missing_function(
     Function {
         name,
         module: file.module_id(),
-        position: file.hir.written_position(file.hir[function].start),
+        position: file.hir.shown_position(file.hir[function].start),
         kind: FunctionKind::Plain,
         role: file.source.function_role(),
         flags,

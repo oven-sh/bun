@@ -1222,7 +1222,7 @@ impl JSBundleCompletionTask {
         let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 
-        let worker_pool = Some(WorkPool::get());
+        let worker_pool = Some(WorkPool::for_parsers());
         let plugins = self.plugins.map(JsPtr::as_non_null);
         let completion = dispatch::CompletionHandle {
             cancelled: &seat.cancelled,

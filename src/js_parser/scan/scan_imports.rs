@@ -1,7 +1,7 @@
 #![warn(unused_must_use)]
 use crate::lower::lower_esm_exports_hmr::ConvertESMExportsForHmr;
 use crate::p::P;
-use crate::parser::{ImportItemForNamespaceMap, Ref};
+use crate::parser::{ImportItemForNamespaceMap, Ref, StmtList};
 use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol, import_record};
 use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
@@ -28,43 +28,23 @@ fn name_and_root_of_alias(decl: &G::Decl) -> Option<(Ref, Ref)> {
     Some((name.r#ref, decl.value?.root_of_dot_chain()?))
 }
 
+fn as_import_equals(stmt: &Stmt) -> Option<js_ast::StoreRef<S::Local>> {
+    match stmt.data {
+        js_ast::StmtData::SLocal(s) if s.origin.is_ts_import_equals() && !s.is_export => Some(s),
+        _ => None,
+    }
+}
+
 impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     /// Removes unused import-equals statements, since those likely correspond to types instead of values.
     /// Unlike in esbuild this goes before the imports are scanned, so a name that only they read is not imported.
     pub(crate) fn scan_for_unused_ts_import_equals(&mut self, parts: &mut [js_ast::Part]) {
-        let as_import_equals = |stmt: &Stmt| match stmt.data {
-            js_ast::StmtData::SLocal(s) if s.origin.is_ts_import_equals() && !s.is_export => {
-                Some(s)
-            }
-            _ => None,
-        };
         let stmts = parts.iter().flat_map(|part| part.stmts.iter());
         let mut locals: Vec<_> = stmts.filter_map(as_import_equals).collect();
         if locals.is_empty() {
             return;
         }
-
-        // They can come in any order, and removing one can leave another unused.
-        let (mut used, mut released) = (HashMap::<Ref, Ref>::default(), Vec::new());
-        let decls = locals.iter().flat_map(|local| local.decls.iter());
-        for (name, root) in decls.filter_map(name_and_root_of_alias) {
-            if self.is_unused_alias(name) {
-                released.push(root);
-            } else {
-                used.insert(name, root);
-            }
-        }
-        while let Some(root) = released.pop() {
-            self.ignore_usage(root);
-            if self.is_unused_alias(root) {
-                released.extend(used.remove(&root));
-            }
-        }
-        for local in &mut locals {
-            local.decls.retain(|decl| {
-                name_and_root_of_alias(decl).is_none_or(|(name, _)| !self.is_unused_alias(name))
-            });
-        }
+        self.remove_unused_aliases(&mut locals);
 
         for part in parts {
             let stmts = part.stmts.slice_mut();
@@ -81,6 +61,46 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         // The linker can merge the rest with other declarations.
         for mut local in locals {
             local.origin = S::LocalOrigin::Normal;
+        }
+    }
+
+    /// The same for the visited body of a namespace, which has every use of its aliases.
+    pub(crate) fn scan_namespace_for_unused_ts_import_equals(&mut self, stmts: &mut StmtList<'_>) {
+        let mut locals: Vec<_> = stmts.iter().filter_map(as_import_equals).collect();
+        if locals.is_empty() {
+            return;
+        }
+        self.remove_unused_aliases(&mut locals);
+        stmts.retain(|stmt| as_import_equals(stmt).is_none_or(|local| !local.decls.is_empty()));
+    }
+
+    fn remove_unused_aliases(&mut self, locals: &mut [js_ast::StoreRef<S::Local>]) {
+        // They can come in any order, and removing one can leave another unused.
+        let (mut used, mut released) = (HashMap::<Ref, Ref>::default(), Vec::new());
+        let decls = locals.iter().flat_map(|local| local.decls.iter());
+        for (name, root) in decls.filter_map(name_and_root_of_alias) {
+            if self.is_unused_alias(name) {
+                released.push(root);
+            } else {
+                used.insert(name, root);
+            }
+        }
+        while let Some(root) = released.pop() {
+            // Its count is compared with `namespace_tracked_uses`, which can have this use.
+            if self.dynamic_import_namespace_locals.contains_key(&root) {
+                continue;
+            }
+            // Not `ignore_usage`: the part can have this use among its property uses, and would lose another one.
+            let uses = &mut self.symbols[root.inner_index() as usize].use_count_estimate;
+            *uses = uses.saturating_sub(1);
+            if self.is_unused_alias(root) {
+                released.extend(used.remove(&root));
+            }
+        }
+        for local in locals {
+            local.decls.retain(|decl| {
+                name_and_root_of_alias(decl).is_none_or(|(name, _)| !self.is_unused_alias(name))
+            });
         }
     }
 

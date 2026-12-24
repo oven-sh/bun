@@ -1768,6 +1768,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.is_control_flow_dead = old_is_control_flow_dead;
         }
 
+        // No use is counted in dead code.
+        if TYPESCRIPT
+            && kind == StmtsKind::FnBody
+            && p.current_scope.ts_namespace.is_some()
+            && !p.is_control_flow_dead
+        {
+            p.scan_namespace_for_unused_ts_import_equals(stmts);
+        }
+
         // Lower using declarations
         if kind != StmtsKind::SwitchStmt && p.should_lower_using_declarations(stmts.as_slice()) {
             let mut ctx = LowerUsingDeclarationsContext::init(p);

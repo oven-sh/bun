@@ -857,6 +857,54 @@ describe("bundler", () => {
     minifySyntax: true,
     run: [{ stdout: "3 true" }, { file: "/entry.ts", stdout: "3 true" }],
   });
+  for (const minifySyntax of [false, true]) {
+    itBundled("ts/ImportEqualsUnusedInNamespace" + (minifySyntax ? "Minified" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { Types, Color, Size } from './import.ts'
+          namespace Local { export type T = number }
+          import Top = Local
+          namespace A {
+            export const later = () => Green
+            import Deep = Inner.Deep
+            import T = Top.T
+            import Inner = Types.Inner
+            import Red = Color.Red
+            import Green = Color.Green
+            import Small = Size.Small
+            export const deep: Deep & T = 1, size = Size
+            export namespace B {
+              import Again = Inner.Deep
+              export const red: Red | Small | Again = 2
+            }
+          }
+          console.log(A.deep, A.B.red, A.later(), A.size[0])
+        `,
+        "/import.ts": /* ts */ `
+          export namespace Types.Inner { export type Deep = number }
+          export enum Color { Red, Green }
+          export enum Size { Small }
+        `,
+      },
+      minifySyntax,
+      run: [{ stdout: "1 2 1 Small" }, { file: "/entry.ts", stdout: "1 2 1 Small" }],
+    });
+  }
+  itBundled("ts/ImportEqualsUnusedInNamespaceKeepsExports", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import m = require('./import.ts')
+        const { a } = m
+        namespace A {
+          import unused = m.a
+          export const all = m
+        }
+        console.log(Object.keys(A.all).join())
+      `,
+      "/import.ts": `export const a = 1, b = 2`,
+    },
+    run: { stdout: "a,b" },
+  });
   itBundled("ts/MinifiedBundleES6", {
     files: {
       "/entry.ts": /* ts */ `

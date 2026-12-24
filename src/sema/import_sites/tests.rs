@@ -722,7 +722,8 @@ fn evaluated_alias_of_global_is_used() {
     let cases = [
         (Flags::EXPORT, None, 0),
         (Flags::empty(), None, 1),
-        (Flags::empty(), Some(true), 0),
+        (Flags::EXPORT, Some(true), 0),
+        (Flags::empty(), Some(true), 1),
         (Flags::empty(), Some(false), 1),
     ];
     for (flags, namespace_has_value, unused_count) in cases {

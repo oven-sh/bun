@@ -442,8 +442,9 @@ const HARMLESS_STUBS = stubsLike(
 );
 /** The most steps of all stretches of one function, and without a profile for each of its instructions. */
 const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
-/** How many runs leave a stretch out once it has failed. */
-const PAUSE = 63;
+/** A stretch that has failed is left out for 63 runs. They are counted in the upper half of a variable, in steps that make it a number. */
+const TICK = BOX / 2 ** 32;
+const PAUSE = 63 * TICK;
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
@@ -906,6 +907,9 @@ export class PartEmitter {
     );
     for (let n = first; !isRoot && n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
+  #pollsAt(head: Block) {
+    return this.around.polls && (this.around.stops || !head.isCounted);
+  }
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
     if (b.isRemoved) return this.#trap();
@@ -914,8 +918,7 @@ export class PartEmitter {
     const { storage } = this.#body;
     // The test below may throw.
     if (storage?.opens.has(b)) this.#noteTop(WHOLE);
-    if (this.around.polls && isLoopHead(b) && (this.around.stops || !b.isCounted))
-      ((this.#instr = b.instrs[0]), this.#poll());
+    if (this.#pollsAt(b) && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
     if (storage?.loops.has(b)) this.#putBack(b.id);
     const bargains =
       !this.#body.call && this.around.hasBargains?.[b.id]
@@ -1049,7 +1052,8 @@ export class PartEmitter {
   get #mayHaveStretches() {
     const { records, without, profile } = this.around;
     const { resume, lowering } = this.flow;
-    if (this.#body.call || resume || lowering.part.isSystem || records || DOUBTS || CENSUS) return false;
+    if (this.#body.call || resume || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS)
+      return false;
     return !without.includes("stretches") && (!!profile || this.#isInLoop || this.#isBusy(this.#block));
   }
   #tryStretch(position: number) {
@@ -1089,10 +1093,14 @@ export class PartEmitter {
     const ownerOf = (classes: number[], key: string) =>
       classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
-      otherFunction,
+      otherFunction(id, maxSize) {
+        const flow = otherFunction(id, maxSize);
+        // All of a stretch has the frames of its start, so the library would read as the program does.
+        return flow?.lowering.reader ? undefined : flow;
+      },
       sourceOf,
       factsOf,
-      mayLoop: !this.around.stops,
+      mayLoop: head => !this.#pollsAt(head),
       allows: (i, isOuter) =>
         !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
       hasValue: r =>
@@ -1147,7 +1155,7 @@ export class PartEmitter {
   /** A read that misses its cache takes longer than in the usual code, so each one lengthens the pause. */
   #countMiss() {
     const [{ counter }, place] = [this.#stretch!, this.#places.ofKey("%pause")];
-    const pause = this.#op("Add", this.#placed(place, this.#load(counter, 4, "w")), this.#word(1));
+    const pause = this.#op("Add", this.#placed(place, this.#load(counter, 4, "w")), this.#word(TICK));
     this.#store(pause, counter, 4, CONTENTS, place);
     this.#assume(this.#op("Below", pause, this.#word(PAUSE)));
   }
@@ -1165,7 +1173,6 @@ export class PartEmitter {
     const values = new Map<Term, Value>();
     const valueOf = (v: Term): Value =>
       v instanceof Constant ? { type: v.type, rep: "V", constant: v.x } : values.get(v)!;
-    // That is the upper half of a variable, which so is a number or undefined.
     const counter = this.#address(`g%pause ${this.flow.code.id} ${(this.#instr as IrInstr).index}`);
     const place = this.#places.ofKey("%pause");
     const pause = this.#placed(place, this.#load(counter, 4, "w"));
@@ -1228,7 +1235,7 @@ export class PartEmitter {
       this.#line(`Block ${label}`);
       // The usual code has to stay as fast as it is without a stretch.
       if (label === failure) this.#weigh(0);
-      const left = label === failure ? this.#word(PAUSE) : this.#op("Sub", pause, this.#word(1));
+      const left = label === failure ? this.#word(PAUSE) : this.#op("Sub", pause, this.#word(TICK));
       this.#store(left, counter, 4, CONTENTS, place);
       this.#line(`Jump ${usual}`);
     }
@@ -1331,18 +1338,18 @@ export class PartEmitter {
       }
       case "getter": {
         const site = this.#siteOfStep(1, x);
-        const quickly = (need: Need) => this.#load(this.#field(this.#bySite(a, site, 4, need), 8), 0);
+        const quickly = (need: Need) => this.#load(this.#pointer("Data", this.#bySite(a, site, 4, need), 8), 0);
         return found(this.#either("i", quickly, () => (this.#countMiss(), this.#stub("getter_at", a, site))));
       }
       case "prototype": {
-        const line = this.#op("ZShr", this.#loadFixed(this.#as(a, "V"), 4, "i"), this.#word(32));
-        return (need(this.#op("Trunc", line)), found(line));
+        const line = this.#fixedPointer("Cell", this.#as(a, "V"), 8);
+        return (this.claims?.halves.add(line), need(this.#not(this.#is(line, 0))), found(line));
       }
       case "record":
         return (this.#needReference(a, need, TAGS["%record"]), { ...a, type });
       case "addable": {
         const site = this.#siteOfStep(2, x);
-        const isKnown = this.#op("Equal", this.#loadFixed(site, 4), this.#op("Trunc", this.#as(a, "V")));
+        const isKnown = this.#op("Equal", this.#fixedPointer("Cell", site, 4), this.#as(a, "V"));
         return void this.#either(
           "v",
           need => need(isKnown),

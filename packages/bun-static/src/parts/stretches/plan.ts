@@ -197,7 +197,7 @@ class Attempt {
       varying[n] |= v.type | leaves[n].type;
       this.isOutdated = this.#hasNewVariable = true;
     });
-    const gains = this.advisor.mayLoop && (state.made > round.made || state.picked > round.picked);
+    const gains = this.advisor.mayLoop(state.frame.block) && (state.made > round.made || state.picked > round.picked);
     this.#gains.set(key, this.#gains.get(key) || gains);
     if (state.made > round.made && !this.lessons.made.has(key))
       (this.lessons.made.set(key, state.made - round.made), (this.isOutdated = true));

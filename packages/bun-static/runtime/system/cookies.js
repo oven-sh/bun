@@ -148,10 +148,12 @@ function eachStretch(text, visit) {
 }
 const SHORTEST_ATTRIBUTE = "path=/".length;
 function readMany(state, text) {
-  for (let from = 0, at = 0, { length } = text; at <= length; at++) {
-    if (at < length && text.charCodeAt(at) !== 59) continue;
-    if (at - from >= SHORTEST_ATTRIBUTE) state.readAttribute(pairOf(text.slice(from, at)));
-    from = at + 1;
+  for (let from = 0, { length } = text; from < length; from++) {
+    if (text.charCodeAt(from) === 59) continue;
+    const found = text.indexOf(";", from);
+    const end = found < 0 ? length : found;
+    if (end - from >= SHORTEST_ATTRIBUTE) state.readAttribute(pairOf(text.slice(from, end)));
+    from = end;
   }
 }
 function parse(text) {

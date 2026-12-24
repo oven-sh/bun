@@ -23,20 +23,22 @@ const isIterable = x => $isObject(x) && typeof x[Symbol.iterator] === "function"
 function readSequence(given) {
   if (!$isObject(given)) throw codedTypeError("ERR_INVALID_ARG_TYPE", "Value is not a sequence");
   if (!isIterable(given)) throw typeError();
-  const list = [];
-  for (const item of given)
-    if ($isObject(item)) list.push(item);
-    else throw typeError();
+  const list = $itemsForCaller(given, item => !$isObject(item));
+  if (list.length && !$isObject(list.at(-1))) throw typeError();
   return list;
+}
+
+function memberForCaller(x, key) {
+  return $isObject(x) && x[key];
 }
 
 function readIterable(given, name, errorForPrimitive) {
   function need(isFine) {
     if (!isFine) throw codedTypeError("ERR_INVALID_ARG_TYPE", `Optional ${name} argument must be an iterable`);
   }
-  const method = $isObject(given) && given[Symbol.iterator];
+  const method = memberForCaller(given, Symbol.iterator);
   const iterator = typeof method === "function" && method.call(given);
-  const next = $isObject(iterator) && iterator.next;
+  const next = memberForCaller(iterator, "next");
   need(typeof next === "function");
   for (const list = []; ;) {
     const result = next.call(iterator);
@@ -151,6 +153,7 @@ class ThreadCopier extends Copier {
   }
 
   unknown(x) {
+    if (types.isArrayBuffer(x) && !isDetached(x)) return new Uint8Array(new Uint8Array(x)).buffer;
     const isTagged = Symbol.toStringTag in x && !BUILT_IN_TAG.test(Object.prototype.toString.call(x));
     return isTagged && Object.keys(x).length ? this.copyProperties(x, {}) : new Serialized(x);
   }

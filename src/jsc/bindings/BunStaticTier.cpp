@@ -940,7 +940,7 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
 // Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
-    if (embedded.hasWorkers && hasOwnImage() && !getenv(names.beBun))
+    if (embedded.hasWorkers && hasOwnImage() && !isToBeBun(environ))
         REMOVABLE(Natives::Threads::startZygote)();
     // The main thread has read all that.
     if (Natives::Threads::pidOfProgram)

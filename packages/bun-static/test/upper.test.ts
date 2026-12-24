@@ -344,6 +344,21 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "frees its first large cell",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          let list = new Array(3e6 * process.argv.length).fill(0.5);
+          setTimeout(() => (list = [list.at(-1)]), 1);
+          setTimeout(() => (Bun.gc(true), console.log(list[0], process.memoryUsage().heapUsed < 2e7)), 2);`,
+      });
+      await build(cwd, "main.js", "inference", { BUN_STATIC_LOWER_HEAP: "8" });
+      expect(await run(cwd, ["./main"])).toBe("0.5 true");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "keeps a symbol whose address lies across two pages",
     async () => {
       using cwd = tempDir("bun-static-upper", {

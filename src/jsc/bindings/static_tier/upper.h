@@ -40,9 +40,11 @@ static B may_map_heap_to(u64 end) {
 }
 // The shapes lie between the two heaps. To the collector they are a cell without references that never dies.
 // It reaches 4 GB, so no other lies on both sides of that, nor where small negative numbers point. The empty entries of caches are among those.
+// It goes on for a little, or any small integer in front of a 1 would keep the first large cell for good.
+constexpr u64 FIRST_UPPER = UPPER + (32 << 20);
 static void enclose_shapes(void) {
   if (UPPER_END <= UPPER || page_top > LOWER_PAGES) return;
-  page_top = UPPER / PAGE, state.used_pages += enclosed_pages = page_top - LOWER_PAGES;
+  page_top = FIRST_UPPER / PAGE, state.used_pages += enclosed_pages = page_top - LOWER_PAGES;
   for (u64 n = LOWER_PAGES; n < page_top; n++) page_state[n] = USED, state.pages[n] = Page { .head = LOWER_PAGES };
   Page& head = state.pages[LOWER_PAGES];
   head.count = enclosed_pages, head.used = FOREVER, head.has_only_numbers = head.is_bytes = true;
@@ -78,7 +80,7 @@ static B extend_heap_to(u64 least) {
 // Returns whether so many bytes fit behind all that is in use. It does not collect.
 RARE B extend_heap(u64 bytes) {
   u64 end = (page_top + 2) * PAGE + bytes;
-  return !is_collecting && bytes < UPPER_END && extend_heap_to(upper_size || end <= HEAP_END ? end : std::max(end, UPPER + 2 * PAGE + bytes));
+  return !is_collecting && bytes < UPPER_END && extend_heap_to(upper_size || end <= HEAP_END ? end : std::max(end, FIRST_UPPER + 2 * PAGE + bytes));
 }
 // Large cells that were asked for since a collection had to make room for one.
 NO_ROOT i64 large_since_shortage;
@@ -92,7 +94,7 @@ RARE B extends_instead(u64 bytes) {
 RARE B could_extend_heap(u64 bytes) {
   if (upper_size || was_heap_refused || !may_extend_heap()) return extend_heap(bytes);
   SetForScope keeps(errno, +errno);
-  return may_map_heap_to(UPPER + bytes);
+  return may_map_heap_to(FIRST_UPPER + bytes);
 }
 // At the end of a collection: the bytes that are left. Garbage is no reason to start an upper heap, unless collections would take most of the time.
 static i64 plan_room(Marker& m) {

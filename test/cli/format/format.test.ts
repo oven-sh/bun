@@ -7663,6 +7663,50 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  // In Sass `(a,)` is a list with one item, and `(a)` is `a`.
+  describe("the comma that makes a list of one item in SCSS", () => {
+    const same = (text: string) => [text, text, text];
+    // The input, then the output without and with an oxfmt config.
+    test.each([
+      same("$a: 1,;\n"),
+      same("$a: b c d,;\n"),
+      same("$a: (b,);\n"),
+      same("$a: (b c,);\n"),
+      same("$a: ((small 100px),);\n"),
+      same("$a: (b);\n"),
+      same('$a: (\n  k: ("b",),\n);\n'),
+      same(".x {\n  b: f((a,));\n  @include m((a,));\n}\n"),
+      same("@each $a, $b in ((x, y),) {\n  a {\n    b: c;\n  }\n}\n"),
+      ["$a: (k: ($b * 2));\n", "$a: (\n  k: (\n    $b * 2\n  ),\n);\n", "$a: (\n  k: ($b * 2),\n);\n"],
+      ["$a: (k: (b c));\n", "$a: (\n  k: (\n    b c\n  ),\n);\n", "$a: (\n  k: (b c),\n);\n"],
+      ["$a: (k: (b c,));\n", "$a: (\n  k: (\n    b c,\n  ),\n);\n", "$a: (\n  k: (b c,),\n);\n"],
+      ["@include m($k: ($b + 1));\n", "@include m(\n  $k: (\n    $b + 1\n  )\n);\n", "@include m($k: ($b + 1));\n"],
+      same('$a: "b", !default;\n'),
+      ['$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n'],
+      // A comma in a comment isn't one.
+      ['$a: (\n  "b"\n  // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n'],
+      ["$a: 1px // b,\n;\n", "$a: 1px; // b,\n", "$a: 1px; // b,\n"],
+      ["$a: (\n  // b\n  k: v,\n);\n", "$a: (\n  // b\n  k: v\n);\n", "$a: (\n  // b\n  k: v,\n);\n"],
+      // It means nothing after several items, after a pair, after an argument or in a property.
+      ['$a: ("b", "c", );\n', '$a: ("b", "c");\n', '$a: ("b", "c");\n'],
+      ["$a: b, c,;\n", "$a: b, c;\n", "$a: b, c;\n"],
+      ["$a: (k: v);\n", "$a: (\n  k: v,\n);\n", "$a: (\n  k: v,\n);\n"],
+      ["$a: f(b,);\n", "$a: f(b);\n", "$a: f(b);\n"],
+      [
+        ".x { a: 1,; @include n(a,); }\n",
+        ".x {\n  a: 1;\n  @include n(a);\n}\n",
+        ".x {\n  a: 1;\n  @include n(a);\n}\n",
+      ],
+    ])("is neither removed nor added: %j", async (text, ...expected) => {
+      const results = await Promise.all(
+        [{}, { ".oxfmtrc.json": "{}" }].flatMap((config, index) =>
+          [text, expected[index]].map(it => format({ ...config, "a.scss": it }, [], { reads: ["a.scss"] })),
+        ),
+      );
+      expect(results.map(it => it.files["a.scss"])).toEqual(expected.flatMap(it => [it, it]));
+    });
+  });
+
   test("a 10,000-line CSS value doesn't take quadratic time", async () => {
     const result = await format({ "a.css": `a {\n  b:${Buffer.alloc(60_000, "\n    c").toString()};\n}\n` }, [], {
       reads: ["a.css"],

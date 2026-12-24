@@ -839,11 +839,11 @@ impl<'a> Printer<'a, '_> {
                     if is_without_lines {
                         printer.sink.end_without_lines();
                     }
-                    // `$a: 1,` is a one-item list in SCSS, and oxfmt keeps the comma.
-                    if printer.flavor == Flavor::Oxfmt
+                    // `$a: 1,` is a one-item list in SCSS.
+                    if (printer.flavor == Flavor::Oxfmt || printer.syntax() == Syntax::Scss)
                         && node.prop.starts_with(b"$")
-                        && bun_core::strings::trim_js_whitespace_end(printer.context.of(raw.value))
-                            .ends_with(b",")
+                        && (statement.values.node(statement.values.node(*value).group))
+                            .ends_with_comma
                         && top_level_group(statement.values, *value).is_none_or(|group| {
                             let it = statement.values.node(group);
                             it.kind != ValueKind::ParenGroup

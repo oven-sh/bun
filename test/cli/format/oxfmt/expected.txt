@@ -79,6 +79,8 @@ FAIL oxfmt css/format/scss/line-comment-continuation-indent.scss { printWidth: 8
 FAIL oxfmt css/format/scss/line-comment-continuation-indent.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/map-comment-only.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/map-comment-only.scss { printWidth: 100 }
+FAIL prettier css/format/scss/map-item-parens.scss { printWidth: 80 }
+FAIL prettier css/format/scss/map-item-parens.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/module-config-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/module-config-comments.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/module-head-seams.scss { printWidth: 80 }
@@ -86,10 +88,14 @@ FAIL oxfmt css/format/scss/paren-tail-own-line-comment.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/paren-tail-own-line-comment.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/progid-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/progid-comments.scss { printWidth: 100 }
+FAIL prettier css/format/scss/single-item-list-trailing-comma.scss { printWidth: 80 }
+FAIL prettier css/format/scss/single-item-list-trailing-comma.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/single-item-list-trailing-comma.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/single-item-list-trailing-comma.scss { printWidth: 100 }
 FAIL oxfmt css/format/scss/supports-selector-inline-comments.scss { printWidth: 80 }
 FAIL oxfmt css/format/scss/supports-selector-inline-comments.scss { printWidth: 100 }
+FAIL prettier css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 80, trailingComma: "none" }
+FAIL prettier css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 100, trailingComma: "none" }
 FAIL oxfmt css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 80, trailingComma: "none" }
 FAIL oxfmt css/format/scss/trailing-comma-none/single-item-list.scss { printWidth: 100, trailingComma: "none" }
 FAIL oxfmt css/format/scss/value-glued-minus.scss { printWidth: 80 }
@@ -201,5 +207,5 @@ FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseW
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "always" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "never" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "never" }
-as Prettier prints them: 1524/1570
+as Prettier prints them: 1518/1570
 as oxfmt prints them, in its flavor: 1343/1498

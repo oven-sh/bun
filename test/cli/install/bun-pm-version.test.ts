@@ -474,6 +474,22 @@ describe.concurrent("bun pm version", () => {
       expect(logOutput).toContain("v1.0.1");
     });
 
+    it("commits and tags the same version with --allow-same-version", async () => {
+      const testDir = await setupGitTest();
+
+      // The second run finds the tag of the first.
+      for (const commits of ["2", "3"]) {
+        const { output, error, code } = await runCommand(
+          [bunExe(), "pm", "version", "1.0.0", "--allow-same-version"],
+          testDir,
+        );
+        expect({ output, error, code }).toEqual({ output: "v1.0.0\n", error: "", code: 0 });
+
+        const { output: count } = await runCommand(["git", "rev-list", "--count", "v1.0.0"], testDir);
+        expect(count.trim()).toBe(commits);
+      }
+    });
+
     it("creates git commits and tags inside a linked worktree", async () => {
       const mainDir = await setupGitTest();
       const worktreeDir = join(tempDirWithFiles(`version-${i++}`, { ".keep": "" }), "worktree");

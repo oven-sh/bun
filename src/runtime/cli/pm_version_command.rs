@@ -346,7 +346,12 @@ impl PmVersionCommand {
         run_script(b"version")?;
 
         if pm.options.git_tag_version {
-            Self::git_commit_and_tag(&new_version_str, pm.options.message, &package_json_dir);
+            Self::git_commit_and_tag(
+                &new_version_str,
+                pm.options.message,
+                pm.options.allow_same_version,
+                &package_json_dir,
+            );
         }
 
         run_script(b"postversion")?;
@@ -612,7 +617,12 @@ impl PmVersionCommand {
         }
     }
 
-    fn git_commit_and_tag(version: &[u8], custom_message: Option<&[u8]>, cwd: &[u8]) {
+    fn git_commit_and_tag(
+        version: &[u8],
+        custom_message: Option<&[u8]>,
+        allow_same_version: bool,
+        cwd: &[u8],
+    ) {
         let git_path: &[u8] = &Self::find_git(cwd, "--git-tag-version");
 
         let staged = Self::run_git("add", &[git_path, b"add", b"package.json"], cwd);
@@ -631,13 +641,19 @@ impl PmVersionCommand {
             None => tag_name.clone(),
         };
 
-        let commit: [&[u8]; 4] = [git_path, b"commit", b"-m", &commit_message];
+        let mut commit: Vec<&[u8]> = vec![git_path, b"commit", b"-m", &commit_message];
+        let mut tag: Vec<&[u8]> = vec![git_path, b"tag", b"-a", &tag_name, b"-m", &tag_name];
+        // As in npm: package.json may be unchanged, and the tag moves to the new commit.
+        if allow_same_version {
+            commit.push(b"--allow-empty");
+            tag.push(b"--force");
+        }
+
         if !Self::run_git("commit", &commit, cwd).is_ok() {
             Output::err_generic("Git commit failed", ());
             Global::exit(1);
         }
 
-        let tag: [&[u8]; 6] = [git_path, b"tag", b"-a", &tag_name, b"-m", &tag_name];
         if !Self::run_git("tag", &tag, cwd).is_ok() {
             Output::err_generic("Git tag failed", ());
             Global::exit(1);

@@ -331,6 +331,9 @@ std::string_view nameOf(unsigned number);
 void describe();
 
 namespace Input {
+// The bytes of the last "readInput", if it was given no room.
+Bytes untaken();
+void dropUntaken();
 // As "claimInput" and "lendInput" in runtime/open/system.js.
 JSC::JSValue claim(JSC::JSGlobalObject*);
 JSC::JSValue lend(JSC::JSGlobalObject*, JSC::JSValue getStream);

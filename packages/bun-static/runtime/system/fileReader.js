@@ -13,9 +13,7 @@ const [NOT_STARTED, FLOWING, PAUSED] = [0, 1, 2];
 const [S_IFIFO, S_IFDIR, S_IFSOCK] = [1, 4, 12];
 /** What a read gives instead of bytes. */
 const [END, EPERM, EAGAIN, EISDIR] = [0, -1, -11, -21];
-const [HIGH_WATER_MARK, USUAL_PIPE, SCRATCH, SHORT_READ] = [2 ** 14, 2 ** 16, 2 ** 18, 2 ** 12];
-/** For reads that are short, or whose size is not known. */
-let scratch;
+const [HIGH_WATER_MARK, USUAL_PIPE, LONGEST_READ, SHORT_READ] = [2 ** 14, 2 ** 16, 2 ** 18, 2 ** 12];
 /** Since one has let the loop have a turn. */
 let pullsOfFiles = 0;
 /** The readers of stdin that wait for an event. Bun.file(0) makes more than one. */
@@ -119,7 +117,7 @@ class FileReader {
   #limit = Infinity;
   #toSkip = 0;
   /** A file that Bun gives in one chunk comes in one. A larger one comes in smaller chunks, which takes far less memory. */
-  #chunkSize = SCRATCH;
+  #chunkSize = LONGEST_READ;
   #flow = NOT_STARTED;
   /** By the flow, or because it has buffered enough. */
   #isPaused = false;
@@ -171,7 +169,7 @@ class FileReader {
     else if (kind === S_IFIFO || this.#isTerminal || (isNonblocking && this.#canBePolled()))
       this.#type = isNonblocking ? NONBLOCKING_PIPE : PIPE;
     this.#size = size;
-    if (this.#type === FILE && (!size || size > SCRATCH)) this.#chunkSize = USUAL_PIPE;
+    if (this.#type === FILE && (!size || size > LONGEST_READ)) this.#chunkSize = USUAL_PIPE;
     [this.#at, this.#toSkip, this.#limit] = this.#feed.extent(this.#type === FILE);
     this.#flow = FLOWING;
     if (this.#limit) this.#arm();
@@ -358,17 +356,17 @@ class FileReader {
     let wanted = queued < 0 ? most : queued;
     if (!isFile && wanted && (wanted = this.#budget.share(wanted)) <= 0) return EAGAIN;
     // The count of a terminal lacks the ^D that may end a line.
-    wanted = Math.min(!wanted ? most : this.#isTerminal ? wanted + 1 : wanted, most, this.#limit, SCRATCH);
-    const room = (queued >= SHORT_READ && $sys.roomFor(wanted)) || (scratch ??= new Uint8Array(SCRATCH));
+    wanted = Math.min(!wanted ? most : this.#isTerminal ? wanted + 1 : wanted, most, this.#limit, LONGEST_READ);
+    const room = queued >= SHORT_READ ? $sys.roomFor(wanted) : undefined;
     const count = $sys.readInput(fd, room, wanted, isFile ? this.#at : -1, this.#type === SOCKET);
     if (count <= 0) return ((this.#hasFailed = count !== END && count !== EAGAIN), count);
     this.#limit -= count;
     this.#lastCount = count;
     if (isFile) [this.#at, this.#chunkSize] = [this.#at + count, USUAL_PIPE];
     else (this.#budget.charge(count), this.#grace.charge(count));
-    if (room !== scratch && count === wanted) return room;
-    const copy = wantsBuffer ? $sys.copyAsBuffer(room, 0, count) : $sys.copyOfBytes(room, 0, count);
-    const bytes = copy ?? room.slice(0, count);
+    if (!room) return $sys.takeInput(wantsBuffer);
+    if (count === wanted) return room;
+    const bytes = $sys.copyOfBytes(room, 0, count) ?? room.slice(0, count);
     if (count > USUAL_PIPE) $sys.discardBytes(room, 0, count);
     return bytes;
   }
@@ -414,7 +412,7 @@ class FileReader {
   #readChunks(events, isInEvent) {
     const isPipe = this.#type === PIPE;
     for (let isReady = events > 0; ;) {
-      const most = this.#type === FILE ? this.#chunkSize : SCRATCH;
+      const most = this.#type === FILE ? this.#chunkSize : LONGEST_READ;
       // It goes straight to process.stdin, which would have to make a Buffer of it.
       const wantsBuffer = isInEvent && this.#isAwaited && !!this.#pending && !!this.hasListeners;
       let bytes, reason;
@@ -428,7 +426,7 @@ class FileReader {
       if (reason === END) this.#close();
       bytes &&= this.#withoutSkipped(bytes);
       const hasHungUp = events & (HUNG_UP | FAILED);
-      const isAllOfPipe = isPipe && !this.#isTerminal && !hasHungUp && bytes?.length < SCRATCH;
+      const isAllOfPipe = isPipe && !this.#isTerminal && !hasHungUp && bytes?.length < LONGEST_READ;
       this.#isDrained = reason === EAGAIN || isAllOfPipe;
       const goesOn = !bytes || this.#deliver(bytes, isInEvent);
       this.#isDrained = false;

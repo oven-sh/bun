@@ -111,6 +111,12 @@ const steps = {
       (process.stdin.on("data", next), next());
     }),
   ignore: () => process.stdin.removeAllListeners("data"),
+  async weighChunk() {
+    const weigh = () => (Bun.gc(true), process.memoryUsage().heapUsed);
+    const before = (weigh(), weigh());
+    await (steps.feed(), steps.first());
+    log(Math.max(weigh() - before, 0) >> 10, "KB");
+  },
   count() {
     let length = 0;
     process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));

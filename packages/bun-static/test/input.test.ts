@@ -176,6 +176,12 @@ describe.skipIf(!hasTier)("stdin", () => {
   test.concurrent("process.stdin is made in the asynchronous context of its first use", () =>
     compare(["pipe", "socket", "terminal"], "listenInContext wait feed wait end"),
   );
+  test.concurrent("a short read leaves no large buffer in the heap", async () => {
+    for (const kind of STREAMS) {
+      const result = await resultOf([programOf("steps"), "resume", "wait", "weighChunk", "pause"], kind);
+      expect({ kind, ...result }).toMatchObject({ kind, stdout: expect.stringMatching(/^\d\d? KB\n$/), exitCode: 0 });
+    }
+  });
   test.concurrent("unref() leaves the rest to others if nothing listens", async () => {
     await compare(
       ["pipe", "socket"],

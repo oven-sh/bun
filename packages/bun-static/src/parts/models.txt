@@ -265,7 +265,7 @@ runtime:
   context()                        varies; r = unknown
   set_context object_of_fields(_)  keep a; r = unknown
   copy_of_bytes(=, =, =)           r = unknown
-  copy_as_buffer(=, =, =)          r = unknown
+  take_input(_)                    varies; r = unknown
   join_bytes(array)                text a[]; r = unknown
   quick_hash(_, _, _, _)           text b; r = primitive
   file_link file_real_path(_, _)   varies; r = primitive

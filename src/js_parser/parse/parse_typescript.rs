@@ -557,6 +557,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let ref_ = p.declare_symbol(SymbolKind::Constant, default_name_loc, default_name);
+        if p.current_scope.ts_namespace.is_some() {
+            p.is_alias_in_namespace.insert(ref_);
+        }
         let binding = p.b(B::Identifier { r#ref: ref_ }, default_name_loc);
         let decls = G::DeclList::init_one(G::Decl {
             binding,

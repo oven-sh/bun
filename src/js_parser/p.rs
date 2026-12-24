@@ -244,6 +244,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     /// What the types that `emitDecoratorMetadata` reads were bound to in the parse pass.
     pub(crate) is_named_by_metadata_type: SymbolSet,
+    /// What an `import a = b.c` declares in the body of a namespace.
+    pub(crate) is_alias_in_namespace: SymbolSet,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -6958,6 +6960,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// `namespace a { function f() { class C { @d e: B } } import B = g.B }`: the parse pass had not seen `B` yet.
+    fn use_alias_declared_below(&mut self, ref_: Ref) -> Option<Ref> {
+        let name = self.load_name_from_ref(ref_);
+        let alias = (self.open_scopes())
+            .find_map(|scope| scope.members.get(name))?
+            .ref_;
+        if alias == ref_ || !self.is_alias_in_namespace.contains(alias) {
+            return None;
+        }
+        self.record_usage(alias);
+        self.note_metadata_use(alias);
+        Some(alias)
+    }
+
     /// `namespace a { export class B {} } namespace a { class C { @d e: B } }` reads `a.B`.
     fn read_export_of_namespace(&mut self, ref_: Ref) -> Option<Expr> {
         let name = self.load_name_from_ref(ref_);
@@ -7047,6 +7063,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(export) = self.read_export_of_namespace(ref_) {
                     return self.maybe_defined_helper(export);
                 }
+                if let Some(alias) = self.use_alias_declared_below(ref_) {
+                    let alias = Expr::init_identifier(alias, bun_ast::Loc::EMPTY);
+                    return self.maybe_defined_helper(alias);
+                }
                 self.count_use_of_name_declared_below(ref_);
                 self.record_usage(ref_);
                 self.note_metadata_use(ref_);
@@ -7074,6 +7094,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut value = Expr::init_identifier(root, loc);
                 if let Some(export) = self.read_export_of_namespace(root) {
                     value = export;
+                } else if let Some(alias) = self.use_alias_declared_below(root) {
+                    value = Expr::init_identifier(alias, loc);
                 } else if self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
@@ -8782,6 +8804,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),
             is_named_by_metadata_type: Default::default(),
+            is_alias_in_namespace: Default::default(),
             exports_ref: Ref::NONE,
             require_ref: Ref::NONE,
             leaves_out_var_require: false,

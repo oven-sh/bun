@@ -108,7 +108,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     /// An alias that `emitDecoratorMetadata` reads may name a type, which has no value:
-    /// "import a = b.c.d" => "const a = typeof b === 'undefined' ? undefined : b.c?.d"
+    /// "import a = b.c.d" => "var a = typeof b === 'undefined' ? undefined : b.c?.d"
     #[cold]
     fn guard_aliases_of_possible_types(
         &mut self,
@@ -130,6 +130,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
 
         for local in locals {
+            let mut aliases = local.decls.iter().filter_map(name_and_root_of_alias);
+            if aliases.any(|(name, _)| self.metadata_use_counts.contains(&name)) {
+                // A class above it reads it first.
+                local.kind = S::Kind::KVar;
+            }
             for decl in local.decls.slice_mut() {
                 let (Some((name, root)), Some(no)) = (name_and_root_of_alias(decl), decl.value)
                 else {

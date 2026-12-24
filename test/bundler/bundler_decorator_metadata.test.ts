@@ -1483,6 +1483,29 @@ describe("bundler", () => {
       });
     }
 
+    for (const minify of [false, true]) {
+      const stdout = "Object,Object,Object\nUsers,Users,Object";
+      itBundled(`decorator_metadata/ImportEqualsBelowClass${minify ? "Minified" : ""}`, {
+        files: entry(`
+          namespace Values { export class Users {} }
+          namespace N {
+            class A { @dec method(a: Below, b: All.Users, c: Timeout) {} }
+            export function later() {
+              class B { @dec method(a: Below, b: All.Users, c: Timeout) {} }
+            }
+            import Below = Values.Users;
+            import All = Values;
+            import Timeout = NodeJS.Timeout;
+          }
+          N.later();
+        `),
+        minifySyntax: minify,
+        minifyIdentifiers: minify,
+        keepNames: minify,
+        run: [{ stdout }, { file: "/entry.ts", setCwd: true, stdout }],
+      });
+    }
+
     itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
       files: {
         ...entry(`

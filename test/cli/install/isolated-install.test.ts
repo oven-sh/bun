@@ -520,6 +520,93 @@ test.concurrent.each([
   if (!isWindows) expect(readlinkSync(join(storeEntry("early"), ".bin", "both"))).toBe("../early/cli.js");
 });
 
+test.concurrent.each<[string, Record<string, object>]>([
+  ["on its own cycle", { early: { peerDependencies: { late: "1" } }, late: { peerDependencies: { early: "1" } } }],
+  [
+    "on a cycle below it",
+    {
+      early: { dependencies: { middle: "1" } },
+      middle: { dependencies: { late: "1" } },
+      late: { peerDependencies: { middle: "1" } },
+    },
+  ],
+  [
+    "below its own cycle",
+    {
+      early: { dependencies: { middle: "1" } },
+      middle: { dependencies: { late: "1" }, peerDependencies: { early: "1" } },
+      late: {},
+    },
+  ],
+])("a lifecycle script waits for a package %s", async (_, packages) => {
+  const inStore = (name: string) => {
+    const store = join(String(dir), "node_modules", ".bun");
+    const entry = existsSync(store) && readdirSync(store).find(entry => entry.startsWith(`${name}@`));
+    return !!entry && existsSync(join(store, entry, "node_modules", name, "package.json"));
+  };
+  // One script runs at a time. That of `signal` is queued once the others are in place, and lets `late` through.
+  const signalled = Promise.withResolvers<void>();
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      if (pathname === "/-/signal") {
+        signalled.resolve();
+        return new Response();
+      }
+      const name = pathname.slice(1).replace(/-1\.0\.0\.tgz$/, "");
+      const scripts = name === "middle" ? {} : { postinstall: `${bunExe()} postinstall.js` };
+      const manifest = { name, version: "1.0.0", scripts, ...packages[name] };
+      if (!pathname.endsWith(".tgz")) {
+        const dist = { tarball: `${origin}/${name}-1.0.0.tgz` };
+        const versions = { "1.0.0": { ...manifest, hasInstallScript: name !== "middle", dist } };
+        return Response.json({ name, "dist-tags": { latest: "1.0.0" }, versions });
+      }
+      if (name === "late") await signalled.promise;
+      while (
+        name === "signal" &&
+        !req.signal.aborted &&
+        !(inStore("early") && (!packages.middle || inStore("middle")))
+      ) {
+        await Bun.sleep(1);
+      }
+      const files = {
+        "package/package.json": JSON.stringify(manifest),
+        "package/index.js": name === "middle" ? `module.exports = require("late");` : `module.exports = "${name}";`,
+        "package/postinstall.js":
+          {
+            signal: `await fetch("${origin}/-/signal");`,
+            early: `require("fs").writeFileSync("got.txt", require("${packages.middle ? "middle" : "late"}"));`,
+          }[name] ?? "",
+      };
+      return new Response(await new Bun.Archive(files, { compress: "gzip" }).bytes());
+    },
+  });
+  using dir = tempDir("isolated-cycle-scripts", {
+    "package.json": JSON.stringify({
+      name: "app",
+      dependencies: { early: "1", signal: "1" },
+      trustedDependencies: ["early", "late", "signal"],
+    }),
+    "bunfig.toml": `[install]\nlinker = "isolated"\ncache = "./.bun-cache"\nregistry = "${server.url.href}"\n`,
+  });
+  const install = async (flag: string) => {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", flag, "--concurrent-scripts=1"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: undefined },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { errors: stderr.split("\n").filter(line => line.startsWith("error:")), exitCode };
+  };
+
+  expect(await install("--lockfile-only")).toEqual({ errors: [], exitCode: 0 });
+  expect(await install("--frozen-lockfile")).toEqual({ errors: [], exitCode: 0 });
+  expect(await file(join(String(dir), "node_modules", "early", "got.txt")).text()).toBe("late");
+});
+
 test.concurrent("early dedupe keeps declarer-specific resolutions of an unprovided peer", async () => {
   // `dedupe-divergent-peers` pulls in two declarers of the peer name
   // `no-deps` with divergent ranges: `dedupe-cycle-peer` wants 1.0.0 and

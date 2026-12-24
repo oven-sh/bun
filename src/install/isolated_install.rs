@@ -167,6 +167,7 @@ impl<'a, 'b> Wait<'a, 'b> {
             self.err = Some(err);
             return true;
         }
+        self.installer.resume_entries_waiting_for_files();
         self.installer.release_members();
 
         let pkg_manager = self.installer.manager_mut();
@@ -2057,6 +2058,7 @@ pub(crate) fn install_isolated_packages(
             held_members: Some(Vec::new()),
             left_out_entries: Vec::new(),
             pending_lifecycle_scripts: Default::default(),
+            waiting_for_files: Vec::new(),
         };
         // From here on, no `&mut PackageManager` is held across a call on `installer`, because it
         // would alias.

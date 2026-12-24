@@ -95,6 +95,16 @@ pub struct Installer<'a> {
 
     /// Main-thread only: entries that returned `Result::RunScripts`, in that order.
     pub(crate) pending_lifecycle_scripts: VecDeque<StoreEntryId>,
+
+    /// Main-thread only: blocked entries, each with the entry of its `ScriptsNeed::Files`.
+    pub(crate) waiting_for_files: Vec<(StoreEntryId, StoreEntryId)>,
+}
+
+/// What the scripts of an entry still wait for.
+enum ScriptsNeed {
+    /// See `Installer::has_files`.
+    Files(StoreEntryId),
+    Done(StoreEntryId),
 }
 
 /// The intrusive lists of blocked entries. An entry is on at most one.
@@ -533,16 +543,113 @@ impl<'a> Installer<'a> {
             return;
         }
 
-        match self.is_task_blocked(entry_id, &mut ArrayHashMap::default()) {
+        self.set_step(entry_id, Step::Blocked);
+        self.resume_unless_blocked(entry_id, &mut ArrayHashMap::default());
+    }
+
+    /// Main thread only: `entry_id` is `Step::Blocked` and in no list of waiters.
+    fn resume_unless_blocked(
+        &mut self,
+        entry_id: StoreEntryId,
+        parent_dedupe: &mut ArrayHashMap<StoreEntryId, ()>,
+    ) {
+        let need = match self.is_task_blocked(entry_id, parent_dedupe) {
+            Some(dependency) => Some(ScriptsNeed::Done(dependency)),
+            None if self.may_run_scripts(entry_id) => self.scripts_need(entry_id, parent_dedupe),
+            None => None,
+        };
+        match need {
+            Some(ScriptsNeed::Done(dependency)) => self.push_waiter(dependency, entry_id),
+            Some(ScriptsNeed::Files(dependency)) => {
+                self.waiting_for_files.push((entry_id, dependency));
+            }
             None => {
                 self.set_step(entry_id, Step::SymlinkDependencyBinaries);
                 self.start_task(entry_id);
             }
-            Some(blocked_on) => {
-                self.set_step(entry_id, Step::Blocked);
-                self.push_waiter(blocked_on, entry_id);
+        }
+    }
+
+    /// Called on the main thread, after the results of the tasks were handled.
+    pub(crate) fn resume_entries_waiting_for_files(&mut self) {
+        for (entry_id, dependency) in core::mem::take(&mut self.waiting_for_files) {
+            if self.has_files(dependency) {
+                self.resume_unless_blocked(entry_id, &mut ArrayHashMap::default());
+            } else {
+                self.waiting_for_files.push((entry_id, dependency));
             }
         }
+    }
+
+    /// Looks at all that `entry_id` depends on, directly or not. `is_task_blocked` does not cover a
+    /// cycle, a workspace, or what is behind a dependency that was already installed.
+    fn scripts_need(
+        &self,
+        entry_id: StoreEntryId,
+        parent_dedupe: &mut ArrayHashMap<StoreEntryId, ()>,
+    ) -> Option<ScriptsNeed> {
+        let entry_deps = self.store.entries.items_dependencies();
+        let mut seen = bun_core::handle_oom(IdSet::init_empty(entry_deps.len()));
+        seen.set(entry_id);
+        let mut queue = vec![entry_id];
+        let mut needs_every_entry = false;
+        while let Some(dependent) = queue.pop() {
+            for dep in entry_deps[dependent].slice() {
+                if seen.is_set(dep.entry_id) {
+                    continue;
+                }
+                seen.set(dep.entry_id);
+                if matches!(
+                    self.resolution(dep.entry_id).tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace | ResolutionTag::Symlink
+                ) {
+                    // Its entry may not list what it loads.
+                    needs_every_entry = true;
+                    continue;
+                }
+                if !self.has_files(dep.entry_id) {
+                    return Some(ScriptsNeed::Files(dep.entry_id));
+                }
+                // Two entries of a cycle can't both wait for the scripts of the other.
+                if self.step(dep.entry_id) != Step::Done {
+                    parent_dedupe.clear_retaining_capacity();
+                    if !self.store.is_cycle(entry_id, dep.entry_id, parent_dedupe) {
+                        return Some(ScriptsNeed::Done(dep.entry_id));
+                    }
+                }
+                queue.push(dep.entry_id);
+            }
+        }
+        if !needs_every_entry {
+            return None;
+        }
+        (entry_deps.ids())
+            .find(|&any| !self.has_files(any))
+            .map(ScriptsNeed::Files)
+    }
+
+    /// True once the entry and the links to its dependencies are in place, or it has failed. Waiting
+    /// for this can't deadlock: no entry needs a script to get there, because an entry in the global
+    /// store only depends on others without scripts.
+    fn has_files(&self, entry_id: StoreEntryId) -> bool {
+        match self.step(entry_id) {
+            Step::LinkPackage | Step::SymlinkDependencies => false,
+            Step::Done => true,
+            // `Step::Binaries` moves it into the global store.
+            _ => !self.entry_uses_global_store(entry_id),
+        }
+    }
+
+    fn step(&self, entry_id: StoreEntryId) -> Step {
+        Step::from_u32(self.store.entries.items_step()[entry_id].load(Ordering::Acquire))
+    }
+
+    /// Main thread, while the entry's task isn't running.
+    fn may_run_scripts(&self, entry_id: StoreEntryId) -> bool {
+        let task = &self.tasks[entry_id.index()];
+        self.manager().options.do_.contains(Do::RUN_SCRIPTS)
+            && (task.relink == Relink::Off || task.newly_trusted)
+            && self.is_trusted(entry_id)
     }
 
     /// Called on the main thread. Resumes the workspaces once they're the only tasks left, so that
@@ -888,13 +995,7 @@ impl<'a> Installer<'a> {
                 assert!(entry_steps[entry_id].load(Ordering::Relaxed) == Step::Blocked as u32);
             }
 
-            if let Some(blocked_on) = self.is_task_blocked(entry_id, &mut parent_dedupe) {
-                self.push_waiter(blocked_on, entry_id);
-                continue;
-            }
-
-            self.set_step(entry_id, Step::SymlinkDependencyBinaries);
-            self.start_task(entry_id);
+            self.resume_unless_blocked(entry_id, &mut parent_dedupe);
         }
     }
 }
@@ -1147,12 +1248,13 @@ impl Task {
                     // preinstall scripts need to run before binaries can be linked. Block here if any dependencies
                     // of this entry are not finished. Do not count cycles towards blocking.
 
-                    // The main thread holds back a workspace that may have scripts. See
-                    // `release_members`.
+                    // The main thread holds back an entry that may have scripts. See
+                    // `release_members` and `scripts_need`.
                     let scripts = &pkgs.items_scripts()[pkg_id];
-                    let is_held = pkg_res.tag == ResolutionTag::Workspace
-                        && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
-                        && (scripts.has_any() || !scripts.filled);
+                    let is_held = installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
+                        && ((pkg_res.tag == ResolutionTag::Workspace
+                            && (scripts.has_any() || !scripts.filled))
+                            || installer.is_trusted(entry_id));
 
                     if is_held
                         || installer

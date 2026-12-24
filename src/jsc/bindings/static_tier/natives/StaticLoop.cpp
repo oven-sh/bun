@@ -348,11 +348,11 @@ static uint32_t admitted(int fd, uint32_t events)
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
-void reviewAdmission()
+static void reviewAdmission(bool hasEnded)
 {
     // The engine's calls get here too, in the middle of its turn.
     if (static uint32_t reviewed; Admission::isServer && std::exchange(reviewed, turns) != turns && !Admission::pausedAt)
-        Admission::reviewTurn();
+        Admission::reviewTurn(hasEnded);
     Admission::beforeWait();
 }
 
@@ -404,6 +404,7 @@ static void watchMemory(us_loop_t* loop)
     if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
+void reviewAdmission() { reviewAdmission(!loopOfEngine); }
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
@@ -411,7 +412,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop), isNewTurn = true;
+            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop);

@@ -102,7 +102,8 @@ static bool isServer, hasHadEvent;
 // Its buffer must not be in a frame that collects: old words would show through it.
 NEVER_INLINE static bool hasBeenLarge() { return Memory::Report("/proc/self/status").number("\nVmHWM:\t") << 10 > Memory::limit.bytes / 2; }
 // One call of a parser may take most of the memory, and nothing is collected meanwhile. So what such a turn has left must be gone before the next.
-static void reviewTurn()
+// If timers have yet to run in this turn, it is too soon to try again.
+static void reviewTurn(bool hasEnded)
 {
     static uint64_t endedAt, relievedAt, retries, looks;
     static int64_t usedBefore, lowest, goal, retryAbove;
@@ -117,7 +118,7 @@ static void reviewTurn()
     lowest = std::min(lowest, used());
     if (used() < goal)
         retries = looks = 0;
-    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && now >= relievedAt + 8)) [[likely]]
+    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && hasEnded && now >= relievedAt + 8)) [[likely]]
         return;
     Memory::runtime->relieve();
     endedAt = relievedAt = us_internal_coarse_ms();

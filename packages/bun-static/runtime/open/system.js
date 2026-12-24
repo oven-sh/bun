@@ -192,8 +192,11 @@ function tellOfMembers(o, pair) {
     if (isListed ? isOfProgram(d.value ?? d.get ?? d.set) : isChangeOfProgram(pair, key, d))
       tellOfMember(pair, key, d, true);
   }
-  const methods = listed.split("\n").filter(line => line.endsWith(" function"));
-  for (const key of pair.path ? methods.map(line => line.split(" ")[0]) : Object.keys(pair.first))
+  // The library's classes lack some of the other members.
+  const common = listed
+    .split("\n")
+    .filter(line => line.endsWith(" function") || (line && pair.name === "node:process"));
+  for (const key of pair.path ? common.map(line => line.split(" ")[0]) : Object.keys(pair.first))
     if (!(key in o) && engine("isInPair", pair.id, key)) tellOfMember(pair, key, undefined, true);
 }
 function isOfProgram(f) {
@@ -260,6 +263,8 @@ function changePaired(o, key, given) {
   if (!pair.told[key]) {
     // The library may add to a class while another file loads.
     if (making && !isTaken && pair.path) return;
+    // Its getters make the prototypes anew if it is frozen.
+    if (key === "prototype" && pair.name === "node:tty") return;
     const replacesValue = pair.path && hasValue(old) && !(hasValue(d) && sameValueZero(d.value, old.value));
     if (!isTaken && !replacesValue && !isChangeOfProgram(pair, key, d)) {
       if (old?.get?.$$makesMember && hasValue(d)) ($c_dyn_put(o, key, d.value, 0), resumePairs(key));

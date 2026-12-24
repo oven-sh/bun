@@ -31,6 +31,10 @@ console.log(require("node:https").createServer() instanceof require("node:tls").
 require("node:http").ServerResponse = 1;
 console.log(require("node:http").ServerResponse);
 
+Object.freeze(require("node:tty"));
+run("require('tty').ReadStream.prototype, 0");
+console.log(typeof require("node:tty").ReadStream.prototype.setRawMode);
+
 // A new member is back once the function is.
 const { statSync } = fs;
 fs.added = 1;

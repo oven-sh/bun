@@ -1717,7 +1717,7 @@ function bridge(roots, units, open) {
     );
   function isHeldBack([name, path], key) {
     const [{ lacked, added }, member] = [patchOf(name, path), `${name} ${path} ${String(key)}`];
-    return lacked.has(member) || (lacked.size > 0 && added.has(member));
+    return lacked.has("new " + member) || (lacked.size > 0 && added.has(member));
   }
   function putMember(o, key, d) {
     try {
@@ -1772,7 +1772,7 @@ function bridge(roots, units, open) {
       // Such a function takes the library's instances only.
       const isLacked = !!given && kind !== Member.CHANGED && path.endsWith(".prototype");
       if (isLacked || !given) patch.added.delete(member);
-      lackChange(patch, member, isLacked, isEarlier);
+      lackChange(patch, "new " + member, isLacked, isEarlier);
       if (isLacked) return missChange(o, key, given, owner);
       const it = { o, key, given, owner, textCount: isEarlier ? -1 : textCount };
       if (given && keyOf(key) === key && (!d || patch.added.has(member))) {

@@ -88,6 +88,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_map_case: native("st", OPTIONAL_STRING),
   str_is_well_formed: native("s", T.make(T.BOOL)),
   str_well_formed: native("s", STRING),
+  str_apart: native("s", OPTIONAL_STRING),
   str_utf8_size: native("s", T.int(0, 3 * 2 ** 31)),
   str_utf8_into: native("st", VOID),
   text_is_much: native("sii", T.make(T.BOOL)),

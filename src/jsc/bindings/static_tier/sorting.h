@@ -100,8 +100,6 @@ OUTLINE V sorted_copy(V array, V compare, V) {
   Sorter { list, compare, count }.sort();
   return LEN(list) = count, list;
 }
-// So that it does not wait for a collection.
-INLINE void discard_list(V list) { array_free(V_P(list)), LEN(list) = EXTRA(list) = 0, set_data(V_P(list), V_P(list) + 16); }
 OUTLINE V sorted_in_place(V array, V compare, V) {
   V list = sorted_copy(array, compare, 0);
   if (LIKELY(!*throwing && is_changeable(array) && LEN(array) >= LEN(list))) store_all(DATA(array), DATA(list), LEN(list));
@@ -118,8 +116,14 @@ INLINE B is_dense_for_sorting(V array) {
   for (u32 n = 0; n < LEN(array); n++) if (!(ELEMENT(array, n) & ~(V)HOLE)) return false;
   return LEN(array) <= MAX_LENGTH / 4;
 }
+OUTLINE V sort_long_list(SIX) {
+  // The prelude asks for each of its copies.
+  NEED(has_room(24ul * LEN(self) + 2 * PAGE));
+  TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
+}
 OUTLINE V sort_by_function(SIX) {
   NEED(is_changeable(self) && can_call(a) && is_dense_for_sorting(self));
+  if (UNLIKELY(LEN(self) >> 15)) TAIL sort_long_list(f, self, a, b, c, d);
   TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
 }
 SHORTCUT(to_sorted) {

@@ -19,7 +19,9 @@ for (const name of readdirSync(programs))
         expect(built.code && built.stderr).toBe(0);
         if (mode === "default") expect(kindOf(built)).toBe("closed");
         const limited = ["sh", "-c", "ulimit -t 40 && ulimit -n 256 && exec ./program"];
-        expect(await run(limited, cwd)).toMatchObject({ stdout: "done\n", stderr: "", code: 0 });
+        // Otherwise a sanitized program hashes without a secret.
+        const env = process.env.BUN_STATIC_TARGET ? { BUN_STATIC_LAYOUT: "2" } : {};
+        expect(await run(limited, cwd, env)).toMatchObject({ stdout: "done\n", stderr: "", code: 0 });
       },
       300e3,
     );

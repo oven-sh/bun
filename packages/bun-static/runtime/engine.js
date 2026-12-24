@@ -995,7 +995,7 @@ function bridge(roots, units, open) {
     if (!C || Reflect.getPrototypeOf(o) !== C.prototype || Reflect.ownKeys(o).length) return;
     const list = request(Op.CONTENTS, o);
     const items = list && copyAtOnce(list, Copy.TREE)?.[0];
-    return items && new C(items);
+    return (binding.release(list), items && new C(items));
   }
   const [copyIds, originals, functionMakers] = [new WeakMap(), new WeakMap(), new Map()];
   const standFor = (o, copy) => (copyIds.set(copy, idOf(o)), originals.set(copy, o), copy);
@@ -1283,6 +1283,12 @@ function bridge(roots, units, open) {
   /** For these, a copy of plain data does as well. Each has a function that returns the arguments to use. */
   const READERS = new Map();
   const addReader = (f, prepare) => typeof f === "function" && !isProxy(f) && (READERS.set(f, prepare), SPECIAL.add(f));
+  /** For arguments that come straight from the program. Their wrappers would keep all of the data until the next collection. */
+  function callReader(f, self, given) {
+    const args = READERS.get(f)([...given]);
+    for (let n = args.length; n--;) if (args[n] !== given[n]) binding.release(given[n]);
+    return Reflect.apply(f, self, args);
+  }
   const allPrinted = args =>
     args.length > 1 && args.some(x => typeof x === "string" && x.includes("%"))
       ? args
@@ -1766,10 +1772,13 @@ function bridge(roots, units, open) {
   const OPERATIONS = {
     call(f, self, ...args) {
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
+      if (READERS.has(f) && !extenders?.has(self)) return callReader(f, self, args);
       if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
       return knowsStatements && BINDERS.has(f) ? Reflect.apply(f, self, args) : call(f, self, ...args);
     },
-    read: open ? callWithCopies : callWithShown,
+    read: open
+      ? (f, self, ...args) => (READERS.has(f) ? callReader(f, self, args) : callWithCopies(f, self, ...args))
+      : callWithShown,
     indentConsole(_, __, depth) {
       for (; consoleIndent < depth; consoleIndent++) group();
       for (; consoleIndent > depth; consoleIndent--) groupEnd();

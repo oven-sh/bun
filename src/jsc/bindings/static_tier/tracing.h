@@ -326,7 +326,7 @@ struct Marker {
   // Whether it takes pains to guess less. A small heap has not leaked much yet.
   B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages > (4 << 20) / PAGE); }
   B keeps_marks(void) { return !(reason & (FULLY | AGAIN)); }
-  B has_survived(R cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
+  ALWAYS_INLINE B has_survived(R cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
   B is_inside(V v) { return v - low < size; }
   B is_dead(V v) { return is_inside(v) && !has_bit(live_bits, v); }
   // The cell with this address in it stays where it is.
@@ -601,8 +601,9 @@ struct Marker {
     }
   }
   // That has this address and may be in use, or else 0. It may be garbage, but nothing that it holds has been used again.
-  R cell_at(R p) {
+  ALWAYS_INLINE R cell_at(R p) {
     if (!is_inside(p) || page_state[p >> PAGE_BITS] != USED) return 0;
+    if (UNLIKELY(is_span(*PAGE_OF(p)))) return cell_in_span(p);
     R cell = start_of_cell(p);
     return !PAGE_OF(p)->size || cell % PAGE < SWEPT(*PAGE_OF(p)) || (cell % PAGE < PAGE_OF(p)->carved && has_survived(cell)) ? cell : 0;
   }
@@ -613,7 +614,7 @@ struct Marker {
   }
   ALWAYS_INLINE void guess(R word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
-  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
+  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) __attribute__((always_inline)) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
   void guess_and_drain(P from, P to) {
     for (; to - from > (i64)PAGE; from += PAGE) guess_all(from, from + PAGE), drain();
     guess_all(from, to);
@@ -983,8 +984,47 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
   }
   return state.pages[n].has_young = cells.young, cells;
 }
+// All of the page counts as live, as in a large cell.
+static void sweep_remnant(Marker& m, u64 n, Usage& usage) {
+  if (u64 size = state.pages[n].size; !m.is_young() || state.pages[n].has_young) {
+    Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage { count_bits(live_bits, n) };
+    usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+    if (R leading = cells.live ? 0 : cell_in_span(n * PAGE); !cells.live && !(leading && has_bit(live_bits, leading))) return free_pages(n, 1);
+  }
+  remnant_pages++, usage.live += PAGE, usage.used += PAGE;
+}
+// For one that has just been swept. Returns the number of pages that it has freed.
+static u32 break_span(u64 first, Usage& usage) {
+  u32 size = state.pages[first].size, count = span_pages(size), alive = live_cells_of_span(first), live = std::popcount(alive) * size, kept = 0;
+  if (2 * live > count * PAGE) return 0;
+  for (u32 at = 0; at < count * PAGE; at += size)
+    if (has_bit(live_bits, first * PAGE + at)) kept |= (2 << (at + size - 1) / PAGE) - (1 << at / PAGE);
+  u32 left = std::popcount(kept);
+  if (3 * left > 2 * count) return 0;
+  for (u32 n = 0; n < count; n++) kept >> n & 1 ? (void)(state.pages[first + n].next += REMNANT_SHIFT * size) : free_pages(first + n, 1);
+  usage.live += left * PAGE - live, usage.used += std::popcount(purged_cells_of_span(first) & ~alive) * size - (count - left) * PAGE;
+  live_cells_of_span(first) = 0, sparse_spans.free_pages -= count - live / PAGE, remnant_pages += left;
+  return count - left;
+}
+// Purging gives no addresses back, and hardly any memory if the pages of the system are large.
+OUTLINE void break_spans(Usage& usage) {
+  i64 growth = std::exchange(sparse_spans.growth, 0), holes = sparse_spans.free_pages;
+  // That is well before shedding.h would refuse anything.
+  i64 lacking = std::max(first_own_page, FIRST_PAGE) + state.used_pages + (PAGE_LIMIT - FIRST_PAGE) / 3 - PAGE_LIMIT, freed = 0;
+  if (STRESSING && stress.seed && !stress.below(4)) lacking = i64_max(lacking, holes / 2);
+  i64 useful = getpagesize() > 4096 && holes > (i64)((4 << 20) / PAGE + state.used_pages / 8) ? is_pressed ? holes : 8 * growth : 0;
+  for (B are_wanted : { false, true })
+    for (i64 goal = are_wanted ? lacking : i64_max(lacking, useful); Spans& s : spans_by_size) {
+      if (s.are_wanted != are_wanted || freed >= goal || !holes) continue;
+      for (u32 first : std::span(s.partial.items, std::exchange(s.partial.length, 0)))
+        if (u32 pages = freed < goal ? break_span(first, usage) : 0) freed += pages;
+        else s.partial.items[s.partial.length++] = first;
+    }
+  for (Spans& s : spans_by_size) s.are_wanted = false;
+}
 // Takes its last page, and returns its first.
 OUTLINE u64 sweep_span(Marker& m, u64 last, Usage& usage) {
+  if (UNLIKELY(is_remnant(state.pages[last]))) return sweep_remnant(m, last, usage), last;
   u64 size = state.pages[last].size, count = span_pages(size), first = last + 1 - count;
   u32& alive = live_cells_of_span(first);
   if (!alive || !m.is_young() || (HAS_PARTS && std::any_of(state.pages + first, state.pages + last + 1, [](Page& page) { return page.has_young; }))) {
@@ -1047,6 +1087,7 @@ static Usage sweep_pages(Marker& m) {
     if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }
   if (HAS_PARTS && zones) zones->after_sweep();
+  if (!doubts && UNLIKELY(uses_spans)) break_spans(of_spans);
   if (!doubts) after_sweeping_spans();
   return { usage.live + of_spans.live, usage.used + of_spans.used, usage.newcomers + of_spans.newcomers, usage.young + of_spans.young };
 }

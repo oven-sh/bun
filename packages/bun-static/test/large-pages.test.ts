@@ -40,6 +40,12 @@ describe.concurrent.skipIf(!canPreload).each(Object.entries(MODES))(
       expect(await run(cwd, ["./main"], withLargePages(cwd))).toBe(await run(cwd, [bunExe(), "main.js"]));
     });
 
+    test("uses what a few survivors leave of their spans", async () => {
+      using cwd = await prepare(`import ${JSON.stringify(join(import.meta.dir, "scarcity/spans.mjs"))};`);
+      await run(cwd, build);
+      expect(parseInt(await run(cwd, ["./main", "waves"], withLargePages(cwd)))).toBeLessThan(330);
+    });
+
     test.if(existsSync("/sys/kernel/mm/transparent_hugepage"))(
       "gets no huge ones, and neither does its build",
       async () => {

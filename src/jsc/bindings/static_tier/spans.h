@@ -15,6 +15,8 @@ static struct Spans {
   // A bit for each cell that is left of it, and whether those are all zeros.
   u32 free;
   B is_blank;
+  // Whether one has been needed since the last sweep.
+  B are_wanted;
   // The first pages of those with free cells.
   Vector partial;
 } spans_by_size[32];
@@ -33,16 +35,33 @@ static struct {
   u32 done;
   // Of all their free cells, and of those that have been purged ahead.
   i32 free_pages, credit;
+  // The pages that the heap has grown by although some were left.
+  i32 growth;
 } sparse_spans;
+
+// A span that is broken up only keeps the pages of its survivors. Those get no new cells, and their "next" is greater by this many cells.
+constexpr u32 REMNANT_SHIFT = 64;
+INLINE B is_remnant(const Page& page) { return page.next >= REMNANT_SHIFT * page.size; }
+static u32 remnant_pages;
+// For any address in a span. It is 0 if a page of that cell has been freed. No later span can look the same, since it would have had this page too.
+OUTLINE R cell_in_span(R p) {
+  Page& page = *PAGE_OF(p);
+  R cell = start_of_cell(p);
+  for (u64 n = cell / PAGE; is_remnant(page) && n * PAGE < cell + page.size; n++)
+    if (Page& other = state.pages[n]; page_state[n] != USED || !is_span(other) || other.size != page.size || n * PAGE - other.next != (p & -PAGE) - page.next) return 0;
+  return cell;
+}
 
 // A few survivors would keep the memory from cells of any other size. So for each page that the heap grows by, one of theirs is given back.
 RARE void purge_spans(u64 pages) {
   auto& s = sparse_spans;
   if (is_collecting || s.done == s.firsts.length) return;
   int error = errno;
+  if (pages < PAGE_LIMIT) s.growth += pages;
   for (s.credit -= pages; s.credit < 0 && s.done < s.firsts.length;) {
-    u64 first = s.firsts.items[s.done++], size = state.pages[first].size, step = getpagesize(), end = (first + span_pages(size)) * PAGE;
+    u64 first = s.firsts.items[s.done++];
     if (!live_cells_of_span(first)) continue;
+    u64 size = state.pages[first].size, step = getpagesize(), end = (first + span_pages(size)) * PAGE;
     u32 free = all_cells_of_span(size) & ~live_cells_of_span(first);
     s.credit += std::popcount(free & ~std::exchange(purged_cells_of_span(first), free)) * size / PAGE;
     for (u64 at = first * PAGE, from; (from = (at + step - 1) & -step) < end; at += size) {
@@ -55,12 +74,15 @@ RARE void purge_spans(u64 pages) {
   errno = error;
 }
 
+INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, FIRST_PAGE) + state.used_pages + state.used_pages / 16; }
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
   if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
   // Purging gives no addresses back.
   if (sparse_spans.free_pages > (i64)PAGE_LIMIT / 8) return 0;
+  // Ordinary cells fit between the remnants, and their survivors keep less.
+  if (remnant_pages && !STRESSING && (remnant_pages > state.used_pages / 16 || (has_many_free_pages() && find_pages(count) + count > page_top))) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, zeroed);
@@ -80,7 +102,7 @@ OUTLINE P take_from_span(u64 bytes, B zeroed) {
   for (;;) {
     if (!s.free) {
       // Most of a long buffer may stay untouched.
-      s.is_blank = zeroed && size > MAX_SMALL && !s.partial.length;
+      s.is_blank = zeroed && size > MAX_SMALL && !s.partial.length, s.are_wanted = true;
       if (!(s.start = s.partial.length ? PAGE_START(s.partial.items[--s.partial.length]) : new_span(size, s.is_blank))) return 0;
       s.free = all_cells_of_span(size) & ~std::exchange(live_cells_of_span(P_R(s.start) / PAGE), 0);
       if (u32 purged = std::exchange(purged_cells_of_span(P_R(s.start) / PAGE), 0); purged && (fresh_bytes += std::popcount(purged) * size) > FIRST_CHECK) check_memory(0);
@@ -100,6 +122,7 @@ OUTLINE P alloc_in_span(u64 bytes) {
   return take_from_span(bytes);
 }
 static void drop_in_span(P cell, B was_marked) {
+  if (is_remnant(*PAGE_OF(cell))) return;
   if (was_marked) live_cells_of_span((P_R(cell) - PAGE_OF(cell)->next) / PAGE) = 0;
   else HEADER(cell) = 0, UNTYPED(P, cell + 8) = std::exchange(spans_for(PAGE_OF(cell)->size).dropped, cell);
 }
@@ -108,7 +131,7 @@ static void drop_in_span(P cell, B was_marked) {
 static void close_spans(void) {
   if (medium_pages = 0; !uses_spans) return;
   for (Spans& s : spans_by_size) s.start = s.dropped = 0, s.free = s.partial.length = 0;
-  sparse_spans.firsts.length = sparse_spans.done = sparse_spans.free_pages = sparse_spans.credit = 0;
+  sparse_spans.firsts.length = sparse_spans.done = sparse_spans.free_pages = sparse_spans.credit = remnant_pages = 0;
 }
 // Each size keeps some room, so they have to be a good part of the heap. The tools know no spans.
 static void after_sweeping_spans(void) {

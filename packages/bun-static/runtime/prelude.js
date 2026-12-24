@@ -325,6 +325,8 @@ function pushText(list, text) {
   needRoomForNext(list.length);
   $push(list, text);
 }
+/** A long sum of strings is only copied when it is read. */
+const needRoomToRead = s => void (s.length > HUGE && !$c_str_can_be_flat(s) && throwTooLong());
 function repeatFar(s, length) {
   "use shared";
   "use rare";
@@ -826,6 +828,12 @@ function insertAt(list, at, items) {
   append(list, items);
   $rotate(list, at, length);
 }
+function reserveOrThrow(list, count) {
+  "use inline";
+  $c_allow_refusal(1);
+  $reserve(list, count);
+  if (!$c_allow_refusal(0)) throwTooLong();
+}
 const isLess = order => (typeof order === "boolean" ? !order : +order < 0);
 /** The list only changes once all comparisons are done, since one may throw or look at it. */
 function sortList(list, compare) {
@@ -834,8 +842,7 @@ function sortList(list, compare) {
   if (length < 2) return list;
   const from = [];
   const isSparse = $isSparse(list);
-  if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);
-  if (!isSparse) $reserve(from, length);
+  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -872,9 +879,10 @@ function sortList(list, compare) {
 function orderOfTexts(list) {
   if (list.length > HUGE / 8) needRoom(4 * list.length);
   const order = $typed("Int32Array", list.length);
+  // What comes last needs more than the list of texts.
+  if (list.length > HUGE / 16) needRoom($min(16 * list.length, 2 ** 32 - 1));
   if ($holdsStrings(list)) return ($c_text_order(order, list), order);
   const texts = [];
-  if (list.length > HUGE / 8) needRoom(8 * list.length);
   $reserve(texts, list.length);
   for (let i = 0; i < list.length; i++) pushText(texts, `${$at(list, i)}`);
   if (texts.length > HUGE / 8) needRoomToGrow(32 * texts.length);
@@ -882,6 +890,8 @@ function orderOfTexts(list) {
 }
 function orderOfNumbers(list, direction) {
   "use rare";
+  // Merging needs less.
+  if (list.length > HUGE / 32 && !$c_has_room($min(36 * list.length + HUGE, 2 ** 32 - 1) >>> 0)) return;
   const [order, keys] = [$typed("Int32Array", list.length), $typed("Float64Array", list.length)];
   for (let i = 0; i < list.length; i++) {
     const item = $at(list, i);
@@ -901,6 +911,7 @@ function mergeSort(list, compare, gallops) {
   for (let start = 0, end = 0; start < count;) {
     const next = end < count ? sortRun(list, compare, end, count) : count;
     if (!end && next === count) return;
+    if (!end && count > HUGE / 16) reserveOrThrow(list, 2 * count);
     // The left run of a merge trades places with these, so nothing gets a second owner.
     if (!end) for (let i = 0; i < count; i++) $push(list, $at(list, 0));
     const power =
@@ -2624,6 +2635,7 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
+    needRoomToRead(text);
     nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
     const value = ($c_re_set(0, 0), readJSON(text, 0));
     if (lastOfJSON() >= 0) refuseJSON(text);

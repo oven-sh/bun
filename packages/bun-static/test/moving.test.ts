@@ -85,10 +85,33 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         expect(await run(cwd, ["./main", name]), name).toEndWith("done\n");
     });
 
+  for (const without of ["parts", "closed,parts", "inference"])
+    test.skipIf(isASAN)("throws if a long sum of strings fits into no gap, without " + without, async () => {
+      using cwd = tempDir("bun-static-moving", {});
+      await build(cwd, "unread.mjs", "--without", without);
+      for (const name of ["parse", "revive", "matches", "escape", "fitting"])
+        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+    });
+
+  for (const without of ["parts", "closed,parts", "inference"])
+    test.skipIf(isASAN)("sorts or throws, whatever room is left, without " + without, async () => {
+      using cwd = tempDir("bun-static-moving", {});
+      await build(cwd, "sorts.mjs", "--without", without);
+      for (const name of ["default", "texts", "difference", "function", "typed", "typed-function"])
+        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+    });
+
   test.skipIf(isASAN)("looks for dead handles less often if that takes long", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "handles.mjs", "--without", "parts");
     expect(await run(cwd, ["./main"])).toBe("done\n");
+  });
+
+  test.skipIf(isASAN)("does not depend on the stack to free what has been outgrown", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "outgrown.mjs", "--without", "inference");
+    for (const name of (await run(cwd, ["./main"])).trim().split(","))
+      expect(await run(cwd, ["./main", name]), name).toBe("done\n");
   });
 
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {

@@ -146,7 +146,8 @@ template<Home home = IN_HEAP> INLINE V empty_table(u32 kind, u64 values) {
   if (kind >= WEAK_MAP_TABLE && home == IN_HEAP) vector_push(weak_tables_made, t);
   return LAYOUT(t + 16) = kind >= WEAK_MAP_TABLE ? parts.weak_table_shape : REALM->empty_shape, t;
 }
-OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
+// Stray words often hit the storage of a long table, and the gaps that it leaves are too short for the next. So it grows in place or is freed at once.
+template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
   u64 width = width_of(kind), room = std::bit_ceil(std::max(wanted, 4ul));
   if (room > MAX_LENGTH / 8) die("out of memory: too many entries");
   V old = FIELD(o, 0);
@@ -161,6 +162,9 @@ OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   }
   V t = empty_table(kind, room <= MAX_UNINDEXED ? room << width : 0);
   if (room > MAX_UNINDEXED) {
+    // It may be long until the entries reach the old index.
+    if (is_long && room > room_in(old, width) && (reuses = grow_in_place(DATA(old), (8 * room << width) + 8 * room)))
+      advise((u64)index_in(old), (u64)index_in(old) + 8ul * room_in(old, width), MADV_DONTNEED);
     ((Sequence*)t)->data = P_R(reuses ? DATA(old) : alloc((8 * room << width) + 8 * room));
     EXTRA(t) = room << width << 2 | OWNS_DATA, TABLE_WIDTH(t) = width;
     memset(index_in(t), 0, 8 * room);
@@ -168,8 +172,15 @@ OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   if (serials) SERIALS(t) = serials;
   for (u32 n = 0; old && n < LEN(old); n += 1 + width)
     if (V key = ELEMENT(old, n), value = ELEMENT(old, n + width); key != HOLE) ELEMENT(old, n) = ELEMENT(old, n + width) = 0, width ? append_entry(t, key, value, 1) : append_entry(t, key, 0, 0);
-  if (reuses) LEN(old) = EXTRA(old) = 0, ((Sequence*)old)->data = old + 40;
+  if (is_long && !reuses) array_free(V_P(old));
+  if (reuses || is_long) LEN(old) = EXTRA(old) = 0, ((Sequence*)old)->data = old + 40;
   return set_field(o, 0, t), t;
+}
+OUTLINE V rebuild_long_table(V o, u32 kind, u64 wanted) { return replace_table<true>(o, kind, wanted); }
+OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
+  V old = FIELD(o, 0);
+  if (old && UNLIKELY(room_in(old, width_of(kind)) >= (STRESSING ? 1 << 10 : 1 << 20)) && old >= HEAP + program.heap_size && kind < WEAK_MAP_TABLE && !is_prebuilding) TAIL rebuild_long_table(o, kind, wanted);
+  return replace_table<false>(o, kind, wanted);
 }
 INLINE B is_weak_table(P p) { return TAG(p) == ARRAY_TAG && HAS_PARTS && ((Body*)(p + 16))->shape == parts.weak_table_shape; }
 // If it `refuses`, this returns 0 for a new key of a table that cannot grow.

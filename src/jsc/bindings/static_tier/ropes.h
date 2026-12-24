@@ -75,6 +75,8 @@ static u64 repeated_length(P s, Growth sum) {
   copy_range(rest.mutableSpan().data(), sum.wide, s, sum.before + sum.middle, same);
   return memcmp(rest.span().data(), DATA(sum.main) + (sum.middle << sum.wide), rest.size()) ? 0 : same;
 }
+// A rope that gets no room to grow, and that stays one unless a copy fits or it needs none.
+static struct { P rope; B fits; } cramped;
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   if (is_compressed(s)) return expand(s);
   u64 length = LEN(s), wide = IS_WIDE(s);
@@ -86,6 +88,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   Growth sum { flat, main.from, main.length, length, wide };
   if (u64 end = main.from + main.length; sum.claims_room()) copy_range(sum.data, wide, s, 0, main.from), copy_range(sum.data + (end << wide), wide, s, end, length - end);
   else {
+    if (UNLIKELY(s == cramped.rope) && (sum.growing = false, !cramped.fits)) return;
     sum.outgrows(), sum.move(HAS_PARTS ? string_apart : long_string), (is_draft(s) ? copy_draft : copy_range)(sum.data, wide, s, 0, length);
     copying_credit = i64_min(copying_credit + 32 * length, 16 << 20), last_flattened = length << wide;
   }
@@ -101,6 +104,13 @@ static void collect_before_rope(u64 bytes) {
   static u64 pages_then;
   bytes = std::max(bytes, std::exchange(last_flattened, 0));
   if (state.used_pages > (pages_then = std::min(pages_then, state.used_pages)) + bytes / 2 / PAGE) collect_before(bytes), pages_then = state.used_pages;
+}
+// For what is about to read all of a string, and can throw. It may collect.
+OUTLINE B str_can_be_flat(P s) {
+  u64 bytes = 16 + ((u64)LEN(s) << IS_WIDE(s));
+  if (!is_rope(s) || !lacks_pages_for(2 * bytes + ROOM_FOR_ERROR)) return true;
+  if (B fits = has_room(bytes); is_rope(s) && (fits || !is_compressed(s))) cramped = { s, fits }, flatten_rope(s), cramped = {};
+  return !is_rope(s);
 }
 static P str_flatten(P s) { return CHARS(s); }
 // A few characters go to "DESK.window", and the rope stays one.

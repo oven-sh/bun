@@ -9000,6 +9000,31 @@ try {
       });
     });
 
+    test("prettier-plugin-organize-imports: removes no import when a tsconfig.json does not parse", async () => {
+      const jsx = `import React from "react";\nexport const a = <div />;\n`;
+      const broken = `{ "compilerOptions": { "jsx": "react" "strict": true } }`;
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "base.json": broken,
+          "nearest/a.tsx": jsx,
+          "nearest/tsconfig.json": broken,
+          "extended/a.tsx": jsx,
+          "extended/tsconfig.json": `{ "extends": "../base.json" }`,
+          "empty/a.tsx": jsx,
+          "empty/tsconfig.json": "",
+        },
+        ["nearest/a.tsx", "extended/a.tsx", "empty/a.tsx"],
+        { reads: ["nearest/a.tsx", "extended/a.tsx", "empty/a.tsx"] },
+      );
+      expect(files).toEqual({
+        "nearest/a.tsx": jsx,
+        "extended/a.tsx": jsx,
+        "empty/a.tsx": "export const a = <div />;\n",
+      });
+      expect(exitCode).toBe(0);
+    });
+
     test("prettier-plugin-organize-imports: a Flow function type whose parameter has no name", async () => {
       const { files, exitCode } = await format(
         {

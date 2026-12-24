@@ -1003,6 +1003,7 @@ impl Frontend {
 }
 
 /// Adds the JSX settings from the `tsconfig.json` at `path`, after those of the files it extends.
+/// If one of them can't be read or parsed, no import is removed.
 fn read_tsconfig(path: &[u8], settings: &mut Settings) {
     struct Open {
         path: Vec<u8>,
@@ -1010,11 +1011,16 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
         /// The number of extended files processed so far.
         extended: usize,
     }
+    let has_unread_file = std::cell::Cell::new(false);
     let open = |path: Vec<u8>| {
-        let json = bun_lint::json::parse(&fs::read(&path).ok()?)?;
+        let text = fs::read(&path).ok();
+        let json = text.as_deref().and_then(bun_lint::json::parse);
+        if json.is_none() && text.is_none_or(|it| !it.trim_ascii().is_empty()) {
+            has_unread_file.set(true);
+        }
         Some(Open {
             path,
-            json,
+            json: json?,
             extended: 0,
         })
     };
@@ -1071,6 +1077,11 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
         // Skip a file that's already in the chain, to avoid a cycle.
         let found = found.filter(|found| chain.iter().all(|it| it.path != *found));
         chain.extend(found.and_then(open));
+    }
+    // That file may name an import that JSX needs.
+    if has_unread_file.get() {
+        let name = b"organizeImportsSkipDestructiveCodeActions";
+        settings.push((name.to_vec(), b"true".to_vec()));
     }
 }
 

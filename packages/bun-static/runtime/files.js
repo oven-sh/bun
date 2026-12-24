@@ -607,7 +607,7 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
   const readLarge = size => {
     if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
-    let blank = takeText && size < 2 ** 29 ? $c_sys_blank_text(size | 0) : undefined;
+    let blank = takeText && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
     if (takeText && blank !== undefined)
       return onThread("fill", path, textOnly(blank), 0, 0, fail, () => {
         const filled = textOnly(blank);

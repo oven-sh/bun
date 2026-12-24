@@ -35,9 +35,13 @@ function tidyBlocksOfTexts() {
   return blocksOfTexts;
 }
 
-const plainCopy = (bytes, sent) => [[$copyOfRange(bytes, Math.min(sent, bytes.length), bytes.length)], 0];
-/** Returns the pieces that have all bytes from "sent" on, and the offset of those in the first. */
-function copiesOf(bytes, sent) {
+function plainCopy(bytes, sent, most) {
+  const pieces = [];
+  for (; most && bytes.length - sent > most; sent += most) pieces.push($copyOfRange(bytes, sent, sent + most));
+  return (pieces.push($copyOfRange(bytes, Math.min(sent, bytes.length), bytes.length)), [pieces, 0]);
+}
+/** Returns the pieces that have all bytes from "sent" on, and the offset of those in the first. "most" may limit those that are not shared. */
+function copiesOf(bytes, sent, most) {
   const { length } = bytes;
   if (length - sent <= MAX_UNSHARED) return plainCopy(bytes, sent);
   const origin = origins.get(bytes);
@@ -45,7 +49,7 @@ function copiesOf(bytes, sent) {
   const [buffer, start] = isText ? [null, origin] : origin ? [origin, 0] : $prelude.placeOfBytes(bytes);
   const blocks = isText ? tidyBlocksOfTexts() : blocksOf.get(buffer);
   // Most buffers are only sent once, and one large copy is quicker.
-  if (!blocks) return (blocksOf.set(buffer, new Map()), plainCopy(bytes, sent));
+  if (!blocks) return (blocksOf.set(buffer, new Map()), plainCopy(bytes, sent, most));
   const pieces = [];
   const first = Math.max(sent - ((start + sent) % BLOCK), 0);
   for (let from = first, n = Math.floor((start + from) / BLOCK); from < length; n++) {

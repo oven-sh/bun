@@ -101,6 +101,8 @@ class H2FrameParser {
   #handle;
   #hasHandleClosed = false;
   #isFull = false;
+  /** Whether data has been queued since the socket was last found to be full. */
+  #hasUntried = false;
   /** Output that the transport has refused. */
   #refused = [];
   #refusedSize = 0;
@@ -201,7 +203,7 @@ class H2FrameParser {
   }
   onDrain(errno) {
     if (errno) return this.#reject();
-    this.#isFull = false;
+    this.#isFull = this.#hasUntried = false;
     this.#fromSocket(() => this.#flushAll());
   }
   onClose() {
@@ -242,8 +244,21 @@ class H2FrameParser {
   #afterJobs() {
     this.#willFlush = false;
     if (this.#hasCompressionError) (this.#fail(COMPRESSION_ERROR), (this.#hasCompressionError = false));
+    if (this.#hasUntried) this.#catchUp();
     // The jobs of each callback run there, and its frames still go out together.
     if (!this.#isSendingQueues || !this.#isDirect) this.#flushAll();
+  }
+  /** One read may bring many requests. Their answers would pile up until the next turn, however fast the peer is. */
+  #catchUp() {
+    this.#hasUntried = false;
+    if (!this.#isDirect || this.#isWriting || this.#handle.isWriting) return;
+    // So onDrain only takes note.
+    this.#isWriting = true;
+    try {
+      if (require("./channels").has(this.#handle.channel, "catchUp")) this.#handle.channel.catchUp();
+    } finally {
+      this.#isWriting = false;
+    }
   }
   #flushAll() {
     if (this.flush()) this.#send();
@@ -351,10 +366,12 @@ class H2FrameParser {
     let frame = queue.at(-1);
     if (!frame && from === bytes.length) this.#needNoWindow.add(stream);
     this.#queuedSize += bytes.length - from;
+    if (this.#isFull && this.#isDirect) ((this.#hasUntried = true), this.#flushSoon());
     const { Backlog, isCrowded } = require("./backlogs");
     const isOutside = from < bytes.length && isCrowded(bytes);
     if (isOutside) (stream.backlog ??= new Backlog()).add(bytes, from);
-    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from);
+    // A single copy would stay whole until its last frame has gone.
+    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from, 4 * MAX_DATA);
     for (const piece of pieces) {
       do {
         if (!frame || (frame.size === MAX_DATA && at < piece.length))

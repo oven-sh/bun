@@ -199,6 +199,10 @@ class Channel {
     if (status)
       (this.#update(), $prelude.soon(() => this.fd < 0 || this.unsent || this.owner.onDrain(Math.min(status, 0))));
   }
+  /** The same, but it calls onDrain at once. */
+  catchUp() {
+    if (!this.isConnecting) this.#onEvents(WRITABLE);
+  }
   end() {
     if (this.wantsEnd || this.fd < 0) return;
     this.wantsEnd = true;
@@ -458,6 +462,9 @@ class SecureChannel {
   }
   pause(isPaused) {
     this.below.pause(isPaused);
+  }
+  catchUp() {
+    if (has(this.below, "catchUp")) this.below.catchUp();
   }
   readAfterReset() {
     return this.below.readAfterReset();

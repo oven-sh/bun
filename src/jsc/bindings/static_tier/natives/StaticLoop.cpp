@@ -40,6 +40,7 @@
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
+extern "C" void mi_option_set(int option, long value) noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
 extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));

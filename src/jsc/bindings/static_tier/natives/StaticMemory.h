@@ -190,6 +190,15 @@ static void trustFor(Seconds time)
 {
     goodUntil = MonotonicTime::now() + time, surelyGoodUntil = us_internal_coarse_ms() + time.millisecondsAs<uint64_t>() - 10;
 }
+// A buffer grows in place until something is allocated behind it, as by a collection. Then there may be no room for a copy beside it.
+static void adviseMalloc()
+{
+    constexpr int purgeMovedMinSize = 63;
+    static long last;
+    long kilobytes = level.room() > -level.reserve && level.room() < 8ll << 30 ? std::max<int64_t>(level.room() / 3, 8 << 20) >> 10 : 0;
+    if (std::exchange(last, kilobytes) != kilobytes)
+        mi_option_set(purgeMovedMinSize, kilobytes);
+}
 
 NEVER_INLINE Level measure(int64_t coming)
 {
@@ -214,6 +223,7 @@ NEVER_INLINE Level measure(int64_t coming)
     level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, queued, own };
     level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
+    adviseMalloc();
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));
     return level;

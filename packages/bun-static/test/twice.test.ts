@@ -76,6 +76,16 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     expect(await server.ask("/peak")).toBeLessThan(450);
   }, 60_000);
 
+  test("needs no room for a copy if its buffer cannot grow in place", async () => {
+    await build(here("scarcity/uploads.mjs"), "uploads", "--without=parts");
+    const body = Buffer.alloc(290e6, "0123456789abc");
+    for (let n = 0; n < 4; n++) {
+      using server = await serve(450, ["./uploads"]);
+      for (const _ of [1, 2, 3]) expect(await server.ask("/", body)).toBe(Bun.hash.crc32(body));
+      expect(await server.ask("/")).toBeLessThan(450);
+    }
+  }, 600_000);
+
   test("does not meet the texts that the first has given to the engine", async () => {
     using server = await serve(1000);
     await server.ask("/lend/2e7");

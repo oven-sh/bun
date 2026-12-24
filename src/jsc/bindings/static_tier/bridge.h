@@ -1572,7 +1572,11 @@ BINDING(releaseBytes) {
   auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o);
   auto* wrapper = view && view->hasArrayBuffer() ? view->possiblySharedBuffer()->m_wrapper.get() : dynamicDowncast<JSC::JSArrayBuffer>(o);
   auto* buffer = wrapper ? wrapper->impl() : nullptr;
-  if (!buffer || !buffer->isDetachable() || buffer->isWasmMemory() || (view ? view->byteLength() : buffer->byteLength()) < (STRESSING ? 1 : 16 << 10)) return JSC::jsUndefined();
+  if (!buffer || !buffer->isDetachable() || buffer->isWasmMemory() || buffer->byteLength() < (STRESSING ? 1 : 16 << 10)) return JSC::jsUndefined();
+  // The program is likely to keep bytes that it sends in small parts, or for the second time. A new wrapper for each would only cost time.
+  NO_ROOT u16 recent[64];
+  u32 hash = WTF::intHash((u64)buffer->data() ^ (u64)collections << 48);
+  if ((view && view->byteLength() < buffer->byteLength() / 2) || std::exchange(recent[hash % 64], hash >> 16) == hash >> 16) return JSC::jsUndefined();
   u64 outer = key_if_new(o), inner = key_if_new(wrapper);
   if (outer && inner && take_for_collected(outer) && (!view || take_for_collected(inner))) buffer->detach(realm->vm());
   return JSC::jsUndefined();

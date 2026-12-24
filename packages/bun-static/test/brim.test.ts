@@ -95,7 +95,11 @@ describe.skipIf(!hasTier || isASAN)("brim, the wrappers of bodies", () => {
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
-  test.each([["do not pile up", [40000, 1000, 17000], 3000]])(
+  test.each([
+    ["do not pile up", [40000, 1000, 17000], 3000],
+    ["stay for one that is cached", [30, 1, 17000], 8],
+    ["stay for slices", [40, 10, 40000], 15],
+  ])(
     "%s",
     async (_, counts, limit) => {
       expect(await run(["./bodies", ...counts], { BUN_STATIC_MEMORY_MB: "1000" })).toBeLessThan(limit);

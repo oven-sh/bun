@@ -593,12 +593,20 @@ impl<'a> Printer<'a, '_> {
         let indent = self
             .node(item.first_child)
             .map_or(0, |first| self.column(first.start)) as usize;
+        // So is the `>` of each quote around it.
+        let quotes = std::iter::successors(self.node(item.parent), |it| self.node(it.parent))
+            .filter(|it| it.kind == Kind::Blockquote)
+            .count();
         let mut from = 0;
         while let Some(at) = bun_core::strings::index_of_char_usize(&source[from..], b'\n') {
             from += at + 1;
+            let mut markers = 0;
             let whitespace_len = source[from..]
                 .iter()
-                .take_while(|it| matches!(it, b' ' | b'\t'))
+                .take_while(|it| {
+                    markers += usize::from(**it == b'>');
+                    matches!(it, b' ' | b'\t' | b'>') && markers <= quotes
+                })
                 .count();
             if whitespace_len <= indent && source.get(from + whitespace_len) == Some(&b'\n') {
                 return true;

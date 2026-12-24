@@ -2316,6 +2316,18 @@ describe.concurrent("bun fmt", () => {
       });
     });
 
+    test.each([
+      "> - a\n>\n>   b\n",
+      "> - a\n>\n>   b\n>\n> - c\n",
+      "> > - a\n> >\n> >   <A />\n",
+      "> - a\n>   - b\n>\n>     c\n>\n> - d\n",
+      "> - > a\n>   >\n>   > b\n> - c\n",
+      "- > a\n  >\n  > b\n- c\n",
+    ])("an item of a list in a quote keeps its empty lines in MDX %j", async text => {
+      const result = await format({ "a.mdx": text }, [], { reads: ["a.mdx"] });
+      expect(result.files).toEqual({ "a.mdx": text });
+    });
+
     describe("an underlined MDX heading with several lines of text", () => {
       // `## text` ends at the first line break, so the heading keeps its underline as long as its text has one.
       // Prettier 3.9.9 reads all of these as a paragraph. It puts an empty line above `---`, which makes that a rule, and

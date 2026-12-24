@@ -1313,18 +1313,18 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     const CONTENT: &str = concat!(
         "#!/bin/sh\n",
         "if [ \"x$npm_config_node_gyp\" = \"x\" ]; then\n",
-        "  bun x --silent node-gyp $@\n",
+        "  bun x --silent node-gyp \"$@\"\n",
         "else\n",
-        "  \"$npm_config_node_gyp\" $@\n",
+        "  \"$npm_config_node_gyp\" \"$@\"\n",
         "fi\n"
     );
     #[cfg(target_os = "android")]
     const CONTENT: &str = concat!(
         "#!/system/bin/sh\n",
         "if [ \"x$npm_config_node_gyp\" = \"x\" ]; then\n",
-        "  bun x --silent node-gyp $@\n",
+        "  bun x --silent node-gyp \"$@\"\n",
         "else\n",
-        "  \"$npm_config_node_gyp\" $@\n",
+        "  \"$npm_config_node_gyp\" \"$@\"\n",
         "fi\n"
     );
 

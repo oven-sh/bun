@@ -687,6 +687,30 @@ test.concurrent.skipIf(!canForceExdevTmpdir)(
   },
 );
 
+test.concurrent.skipIf(isWindows)("node-gyp shim passes its arguments on as they are", async () => {
+  using ctx = await setupTest();
+  const { packageDir, packageJson, env } = ctx;
+
+  const fakeNodeGyp = join(packageDir, "fake-node-gyp.sh");
+  await Promise.all([
+    write(packageJson, JSON.stringify({ name: "root", scripts: { postinstall: `node-gyp "a b" "*" "" > ran.txt` } })),
+    write(fakeNodeGyp, `#!/bin/sh\nprintf '[%s]' "$@"\n`),
+  ]);
+  chmodSync(fakeNodeGyp, 0o755);
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "install"],
+    cwd: packageDir,
+    env: { ...env, PATH: "/usr/bin:/bin", npm_config_node_gyp: fakeNodeGyp },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(err).not.toContain("error:");
+  expect(await file(join(packageDir, "ran.txt")).text()).toBe("[a b][*][]");
+  expect(exitCode).toBe(0);
+});
+
 // The system follows `link` before it goes up, to `real/tmp`.
 test.concurrent.skipIf(isWindows).each(["tmp", "link/../tmp"])(
   "node-gyp shim is reachable from a workspace with the relative tempdir %s",

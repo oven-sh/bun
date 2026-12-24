@@ -76,7 +76,9 @@ INLINE B is_shunned(u64 n) {
 RARE P skip_shunned_pages(P start) {
   // These are after wrong guesses.
   if (STRESSING || program.inspects || FINDS_DANGLING || is_prebuilding) return start;
-  for (; is_shunned(P_R(start) / PAGE) && !lacks_pages_for(PAGE); start = take_pages(PAGE, false))
+  // They count as room, and in the end they are all that is left of it.
+  auto can_spare = [] { return !lacks_pages_for(PAGE) && room_in_heap() > (i64)(state.used_pages * PAGE / 24); };
+  for (; is_shunned(P_R(start) / PAGE) && can_spare(); start = take_pages(PAGE, false))
     PAGE_OF(start)->is_bytes = PAGE_OF(start)->has_only_numbers = true, until_collection += PAGE;
   return start;
 }

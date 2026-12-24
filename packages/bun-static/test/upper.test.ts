@@ -262,6 +262,36 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 60 * 2 ** 30)(
+    "does not end a server that fills it with small objects",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const kept = [];
+          function fetch({ url }) {
+            if (url.endsWith("/count")) return new Response(String(kept.length > 9000));
+            const rows = [];
+            for (let id = 0; id < 4000; id++) {
+              const row = [];
+              for (let n = 0; n < 60; n++) row.push(id + n + 0.5);
+              rows.push({ row, id });
+            }
+            return kept.push(rows), new Response("kept");
+          }
+          console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
+      });
+      await build(cwd, "main.js", "parts");
+      await using server = Bun.spawn(["./main"], { cwd: `${cwd}`, env: bunEnv, stderr: "ignore" });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      // A GET would be sent again after a reset.
+      const ask = (path: string) =>
+        fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
+      for (let n = 0; n < 15000 && (await ask("")) === "kept";) n++;
+      expect(await ask("count")).toBe("true");
+    },
+    900_000,
+  );
+
   test.concurrent(
     "has the elements of an array that was sparse",
     async () => {

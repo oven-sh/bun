@@ -4,6 +4,7 @@ const { Socket } = require("node:net");
 const o = {
   flat: Array.prototype,
   toJSON: Date.prototype,
+  valueOf: Boolean.prototype,
   hypot: Math,
   extra: Object.prototype,
   sort: URLSearchParams.prototype,

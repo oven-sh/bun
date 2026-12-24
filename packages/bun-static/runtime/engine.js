@@ -1774,21 +1774,31 @@ function bridge(roots, units, open) {
   const absentWords = new Set();
   let [hasText, hasUnknownText, hasNewMisses] = [false, false, false];
   function missChange(o, key, given, owner) {
-    entryOf(missed, o, new Map()).set(key, { given, owner, isSearched: false });
+    entryOf(missed, o, new Map()).set(key, { given, owner, isSearched: false, signs: undefined });
     if (((hasNewMisses = true), overwritten)) binding.pollAfter(2);
   }
   /** The language looks these up by itself, as it does symbols. */
-  const IMPLICIT_KEYS = "__proto__ constructor exec join next return then toString valueOf".split(" ");
-  function isNamed(key, text) {
-    if (hasUnknownText || typeof key === "symbol" || !key || keyOf(key) !== key || IMPLICIT_KEYS.includes(key))
-      return true;
-    const words = key === "toJSON" || key === "toISOString" ? [key, "toJSON", "stringify", "json"] : [key];
+  const IMPLICIT_KEYS = "__proto__ exec join next return then toString valueOf".split(" ");
+  /** Code that has none of these leads to no such lookup. */
+  const IMPLICIT_SIGNS = ". [ + ` await of new instanceof String Number".split(" ");
+  /** Returns words or operators of which code needs one to get to a member. */
+  function signsOf(o, key, { given }) {
+    // A "for...in" finds such a member on every object.
+    const signs = o === Object.prototype && given?.enumerable ? ["in"] : [];
+    if (key === "toJSON" || key === "toISOString") return [...signs, key, "toJSON", "stringify", "json"];
+    if (key === "__proto__" && !nameOfHolder(o).endsWith(".prototype"))
+      return Object.hasOwn(globalThis, nameOfHolder(o)) ? [nameOfHolder(o)] : [];
+    // The program's own arrays inherit such an element here too.
+    if (o === Array.prototype && keyOf(key) !== key) return ["Array", "[]", "[,"];
+    const isImplicit = typeof key === "symbol" || !key || keyOf(key) !== key || IMPLICIT_KEYS.includes(key);
+    return isImplicit ? [...signs, ...IMPLICIT_SIGNS] : [...signs, key];
+  }
+  function hasSign(words, text) {
+    if (hasUnknownText) return words.length > 0;
     if (text !== undefined) return words.some(word => binding.hasWord(word, text));
     if (absentWords.size > 256) absentWords.clear();
     return words.some(word => !absentWords.has(word) && (binding.hasWord(word, undefined) || !absentWords.add(word)));
   }
-  /** A "for...in" finds such a member on every object. */
-  const isListed = (o, { given }) => o === Object.prototype && !!given?.enumerable;
   /** Those of core-js do what the engine's do. */
   function isPolyfill(key, given) {
     if (!Object.hasOwn(globalThis, "__core-js_shared__")) return false;
@@ -1801,7 +1811,8 @@ function bridge(roots, units, open) {
     if (o === globalThis) return "globalThis";
     const C = ownValue(o, "constructor") ?? firstValues.get(o)?.get("constructor");
     if (typeof C === "function" && ownValue(C, "prototype") === o) return `${ownValue(C, "name")}.prototype`;
-    return ownValue(o, typeof o === "function" ? "name" : Symbol.toStringTag) || "a built-in";
+    const name = ownValue(o, typeof o === "function" ? "name" : Symbol.toStringTag);
+    return (typeof name === "string" && name) || "a built-in";
   }
   let switchesToWait = 1;
   /** Takes a text that is about to run, or null for what other code has evaluated. Nothing tells of that, so it is searched ever more rarely. */
@@ -1813,8 +1824,9 @@ function bridge(roots, units, open) {
       for (const [key, it] of members) {
         const isNew = !it.isSearched;
         it.isSearched = true;
+        const signs = (it.signs ??= signsOf(o, key, it));
         if (isNew && isPolyfill(key, it.given)) members.delete(key);
-        else if ((text !== undefined && isNamed(key, text)) || (isNew && isNamed(key, undefined)) || isListed(o, it))
+        else if ((text !== undefined && hasSign(signs, text)) || (isNew && hasSign(signs, undefined)))
           (members.delete(key), warnOfMissed(key, it.owner ?? nameOfHolder(o)));
       }
       if (!members.size) missed.delete(o);

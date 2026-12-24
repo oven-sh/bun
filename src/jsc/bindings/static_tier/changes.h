@@ -267,7 +267,8 @@ static JSValue note_module(JSValue module, const String& name) {
 }
 static B has_word(StringView text, StringView word) {
   auto is_letter = [&](u64 at) { return at < text.length() && (isASCIIAlphanumeric(text[at]) || text[at] == '_' || text[at] == '$'); };
-  for (u64 at = 0; (at = text.find(word, at)) != notFound; at++) if (!is_letter(at - 1) && !is_letter(at + word.length())) return true;
+  auto is_inside = [&](u64 at) { return is_letter(at - 1) && is_letter(at); };
+  for (u64 at = 0; (at = text.find(word, at)) != notFound; at++) if (!is_inside(at) && !is_inside(at + word.length())) return true;
   return false;
 }
 // Whether it is in a text that may still run, other than Bun's own.

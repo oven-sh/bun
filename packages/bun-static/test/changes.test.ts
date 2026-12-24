@@ -173,6 +173,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         ["Array.prototype", "flat", "[].flat()"],
         ["Date.prototype", "toJSON", "JSON.stringify(new Date())"],
         ["Math", "hypot", "Math.hypot()"],
+        ["Boolean.prototype", "valueOf", "+new Boolean()"],
         ["Object.prototype", "extra", "({}).extra"],
         ["URLSearchParams.prototype", "sort", "new URLSearchParams().sort()"],
         ["globalThis", "WeakSet", "new WeakSet()"],
@@ -191,7 +192,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         await Bun.write(`${cwd}/plugin.cjs`, `exports.a = () => ${use};`);
         for (const form of ["early", "late", "between", "restored", "unused"]) {
           const files = [form === "unused" ? "empty" : "plugin", "empty"].map(name => `${cwd}/${name}.cjs`);
-          const stderr = /restored|unused/.test(form) ? "" : unseen(owner, key);
+          // Nearly any code may look up "valueOf".
+          const stderr = form === "restored" || (form === "unused" && key !== "valueOf") ? "" : unseen(owner, key);
           const result = await run(`${cwd}`, "./main", key, form, ...files);
           expect(result, `${key} ${form}`).toEqual({ stdout: "", stderr, exitCode: 0 });
         }

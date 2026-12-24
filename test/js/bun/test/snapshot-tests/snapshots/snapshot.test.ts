@@ -1675,10 +1675,22 @@ describe.concurrent("the first line of a snapshot file says whose format it has"
       });
       symlinkSync(join(String(dir), "missing", "a.snap"), join(String(dir), "__snapshots__", "a.test.js.snap"));
       const { stderr, exitCode, pass, fail } = await runTests(String(dir), { CI: "false" }, ...args);
-      expect(stderr).toContain("Failed to open snapshot file");
+      expect(stderr).toMatch(/Failed to open snapshot file for test file: .*a\.test\.js: ENOENT$/m);
       expect({ pass, fail, exitCode }).toEqual({ pass: 1, fail: 1, exitCode: 1 });
     },
   );
+
+  test.skipIf(isWindows)("says why __snapshots__ can't be made", async () => {
+    using dir = tempDir("snapshot-no-directory", {
+      "gone/a.test.js": `test("a", () => {
+        require("fs").rmSync(__dirname, { recursive: true });
+        expect(1).toMatchSnapshot();
+      });`,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), { CI: "false" });
+    expect(stderr).toMatch(/Failed to make snapshot directory for test file: .*a\.test\.js: ENOENT$/m);
+    expect(exitCode).toBe(1);
+  });
 
   test("Vitest does not mind the white space around a snapshot, Jest does", async () => {
     const files = (format: "jest" | "vitest") => ({
@@ -3033,7 +3045,7 @@ test.skipIf(isWindows)("snapshot file path longer than PATH_MAX fails the test i
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain("Failed to open snapshot file for test file: ");
-  expect(stderr).toContain("snapx.test.ts");
+  expect(stderr).toContain("snapx.test.ts: ENAMETOOLONG");
   expect(stdout + stderr).toContain("1 fail");
   expect(exitCode).toBe(1);
 });

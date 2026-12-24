@@ -3,9 +3,9 @@ pub enum Error {
     #[error("SnapshotFailed")]
     SnapshotFailed,
     #[error("FailedToMakeSnapshotDirectory")]
-    FailedToMakeSnapshotDirectory,
+    FailedToMakeSnapshotDirectory(bun_errno::SystemErrno),
     #[error("FailedToOpenSnapshotFile")]
-    FailedToOpenSnapshotFile,
+    FailedToOpenSnapshotFile(bun_errno::SystemErrno),
     #[error("SnapshotCreationNotAllowedInCI")]
     SnapshotCreationNotAllowedInCI,
     #[error("WriteError")]
@@ -286,8 +286,8 @@ impl Error {
     pub fn name(&self) -> &'static str {
         match self {
             Self::SnapshotFailed => "SnapshotFailed",
-            Self::FailedToMakeSnapshotDirectory => "FailedToMakeSnapshotDirectory",
-            Self::FailedToOpenSnapshotFile => "FailedToOpenSnapshotFile",
+            Self::FailedToMakeSnapshotDirectory(_) => "FailedToMakeSnapshotDirectory",
+            Self::FailedToOpenSnapshotFile(_) => "FailedToOpenSnapshotFile",
             Self::SnapshotCreationNotAllowedInCI => "SnapshotCreationNotAllowedInCI",
             Self::WriteError => "WriteError",
             Self::ParseError => "ParseError",

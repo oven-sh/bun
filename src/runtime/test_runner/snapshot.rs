@@ -2,6 +2,7 @@ use core::ffi::c_ulong;
 
 use crate::Error;
 use bun_collections::{StringArrayHashMap, StringHashMap};
+use bun_core::fmt::quote;
 use bun_core::output as bun_output;
 use bun_core::printer as js_printer;
 use bun_core::{ZStr, strings};
@@ -111,7 +112,7 @@ pub(crate) struct Snapshots {
     inline_snapshots_to_write: IndexMap<FileId, InlineSnapshotsOfFile>,
     pub(crate) last_error_snapshot_name: Option<Box<[u8]>>,
     /// Files that a failed write left damaged. The reporter has yet to say so.
-    pub(crate) failed_undos: Vec<bun_sys::Error>,
+    pub(crate) failed_undos: Vec<SaveError>,
 }
 
 // Re-export the TSV-mandated container name so the field type matches verbatim.
@@ -211,6 +212,14 @@ pub(crate) struct File {
     may_hold_entries_of_bun: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SaveError {
+    #[error("Failed to write snapshots to {}: {}", quote(&.0.path), bstr::BStr::new(.0.name()))]
+    Write(bun_sys::Error),
+    #[error("Failed to undo the partial write to {}: {}", quote(&.0.path), bstr::BStr::new(.0.name()))]
+    Undo(bun_sys::Error),
+}
+
 /// Puts `old` back if that fails. A file that is cut short no longer parses.
 #[optimize(size)]
 fn replace_contents(
@@ -218,7 +227,7 @@ fn replace_contents(
     path: &[u8],
     old: &[u8],
     new: &[u8],
-    failed_undos: &mut Vec<bun_sys::Error>,
+    failed_undos: &mut Vec<SaveError>,
 ) -> bun_sys::Result<()> {
     if old == new {
         return Ok(());
@@ -234,13 +243,13 @@ fn replace_contents(
         if let Err(err) = cut.and(put_back)
             && !file.seek_to(0).and_then(|()| file.read_to_end()).is_ok_and(|now| now == old)
         {
-            failed_undos.push(err.with_path(path));
+            failed_undos.push(SaveError::Undo(err.with_path(path)));
         }
     })
 }
 
 #[optimize(size)]
-fn replace_file(path: &[u8], new: &[u8], failed_undos: &mut Vec<bun_sys::Error>) -> bun_sys::Result<()> {
+fn replace_file(path: &[u8], new: &[u8], failed_undos: &mut Vec<SaveError>) -> bun_sys::Result<()> {
     let flags = bun_sys::O::RDWR | bun_sys::O::CREAT;
     if let Ok(file) = bun_sys::File::make_open(path, flags | bun_sys::O::EXCL, 0o644) {
         // The next run would take what is left for the snapshot.
@@ -248,7 +257,7 @@ fn replace_file(path: &[u8], new: &[u8], failed_undos: &mut Vec<bun_sys::Error>)
             if let Err(err) = bun_sys::unlink(&Path::from(path))
                 && err.get_errno() != bun_sys::Errno::ENOENT
             {
-                failed_undos.push(err.with_path(path));
+                failed_undos.push(SaveError::Undo(err.with_path(path)));
             }
         });
     }
@@ -361,7 +370,7 @@ impl Snapshots {
         let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
             Ok(contents) => contents,
             Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => Vec::new(),
-            Err(_) => return Err(Error::FailedToOpenSnapshotFile),
+            Err(err) => return Err(Error::FailedToOpenSnapshotFile(err.into())),
         };
         let format = if !contents.is_empty() {
             Format::of_file(&contents)
@@ -687,7 +696,7 @@ impl Snapshots {
 
     /// When a test file ends.
     #[optimize(size)]
-    pub(crate) fn write_snapshot_file(&mut self) -> bun_sys::Result<()> {
+    pub(crate) fn write_snapshot_file(&mut self) -> Result<(), SaveError> {
         let Some(file) = self._current_file.take() else { return Ok(()) };
         let path: &[u8] = &snapshot_file_path(file.test_file);
         let result = match &file.file {
@@ -699,7 +708,7 @@ impl Snapshots {
         self.file_buf = Vec::new();
         self.values.clear();
         self.counts.clear();
-        result.map_err(|err| err.with_path(path))
+        result.map_err(|err| SaveError::Write(err.with_path(path)))
     }
 
     /// jest-snapshot's `saveSnapshotFile`.
@@ -1115,9 +1124,9 @@ impl Snapshots {
             // `bun_sys::Tag` is a newtype-struct with assoc consts (lowercase),
             // not an enum — match arms require structural-eq; use if-chain instead.
             if err.syscall == bun_sys::Tag::mkdir {
-                Error::FailedToMakeSnapshotDirectory
+                Error::FailedToMakeSnapshotDirectory(err.into())
             } else if err.syscall == bun_sys::Tag::open {
-                Error::FailedToOpenSnapshotFile
+                Error::FailedToOpenSnapshotFile(err.into())
             } else {
                 Error::SnapshotFailed
             }

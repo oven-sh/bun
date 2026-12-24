@@ -785,7 +785,7 @@ impl Expect {
                 Ok(_) => {}
                 Err(crate::Error::NoTest | crate::Error::SnapshotInConcurrentGroup | crate::Error::TestNotActive) => {}
                 // Inline snapshots don't need the snapshot file, so leave these errors to a matcher that does.
-                Err(crate::Error::FailedToOpenSnapshotFile | crate::Error::ParseError) => {}
+                Err(crate::Error::FailedToOpenSnapshotFile(_) | crate::Error::ParseError) => {}
                 Err(err) => return Err(this.throw_snapshot_error(global_this, &err, b"")),
             }
         }
@@ -973,11 +973,11 @@ impl Expect {
         };
         let test_file_path = bstr::BStr::new(buntest.file.path);
         match err {
-            crate::Error::FailedToOpenSnapshotFile => {
-                global_this.throw(format_args!("Failed to open snapshot file for test file: {test_file_path}"))
+            crate::Error::FailedToOpenSnapshotFile(errno) => {
+                global_this.throw(format_args!("Failed to open snapshot file for test file: {test_file_path}: {errno}"))
             }
-            crate::Error::FailedToMakeSnapshotDirectory => {
-                global_this.throw(format_args!("Failed to make snapshot directory for test file: {test_file_path}"))
+            crate::Error::FailedToMakeSnapshotDirectory(errno) => {
+                global_this.throw(format_args!("Failed to make snapshot directory for test file: {test_file_path}: {errno}"))
             }
             crate::Error::SyntaxError | crate::Error::ParseError => {
                 global_this.throw(format_args!("Failed to parse snapshot file for: {test_file_path}"))

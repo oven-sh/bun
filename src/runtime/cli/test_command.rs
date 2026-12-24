@@ -716,7 +716,7 @@ if (name === \"\\0never\") (globalThis as any)[name] = require(name);
 // 2k-line body rewrite.
 use crate::test_runner::environment::Environment;
 use crate::test_runner::jest::{self, Summary, TestRunner};
-use crate::test_runner::snapshot::Snapshots;
+use crate::test_runner::snapshot::{SaveError, Snapshots};
 use bun_collections::index_sort;
 
 mod bun_test {
@@ -2241,22 +2241,14 @@ impl CommandLineReporter {
 
     #[optimize(size)]
     fn write_snapshot_file(&self, test_file: &[u8]) {
-        let failed_write = (self.jest.with_snapshots(Snapshots::write_snapshot_file))
-            .err()
-            .map(|err| {
-                format!(
-                    "Failed to write snapshots to {}: {}",
-                    bun_fmt::quote(&err.path),
-                    bstr::BStr::new(err.name())
-                )
-            });
-        for message in failed_write.into_iter().chain(self.take_failed_undos()) {
+        let written = self.jest.with_snapshots(Snapshots::write_snapshot_file);
+        for err in written.err().into_iter().chain(self.take_failed_undos()) {
             self.jest.bun_test_root.on_before_print();
-            Output::err_generic("{}", (&message,));
+            Output::err_generic("{}", (&err,));
             (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
             if self.jest.reports_to_junit {
                 let failure = TestFailure {
-                    message: message.into_bytes(),
+                    message: err.to_string().into_bytes(),
                     ..Default::default()
                 };
                 self.record_unhandled_error(test_file, failure);
@@ -2264,18 +2256,8 @@ impl CommandLineReporter {
         }
     }
 
-    #[optimize(size)]
-    fn take_failed_undos(&self) -> impl Iterator<Item = String> {
-        (self.jest)
-            .with_snapshots(|snapshots| core::mem::take(&mut snapshots.failed_undos))
-            .into_iter()
-            .map(|err| {
-                format!(
-                    "Failed to undo the partial write to {}: {}",
-                    bun_fmt::quote(&err.path),
-                    bstr::BStr::new(err.name())
-                )
-            })
+    fn take_failed_undos(&self) -> Vec<SaveError> {
+        (self.jest).with_snapshots(|snapshots| core::mem::take(&mut snapshots.failed_undos))
     }
 
     #[optimize(size)]
@@ -2292,8 +2274,8 @@ impl CommandLineReporter {
         if !is_written {
             self.failed_to_write.set(true);
         }
-        for message in self.take_failed_undos() {
-            Output::err_generic("{}", (&message,));
+        for err in self.take_failed_undos() {
+            Output::err_generic("{}", (&err,));
         }
     }
 

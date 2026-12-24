@@ -3757,6 +3757,33 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("failed script of an 
     await expectOutcome(ctx, [...args, "--frozen-lockfile"], required);
   });
 
+  test.skipIf(isWindows).each(shapes)("$title (ended by a signal)", async ({ manifest, args, required }) => {
+    using ctx = await setupScriptPackages(linker, { ...packages, baz: { scripts: { postinstall: "kill -9 $$" } } });
+    await writeFile(ctx.packageJson, JSON.stringify({ name: "foo", ...manifest }));
+    const { err, exitCode } = await ctx.bun("install", ...args);
+    expect({
+      errors: splitErrLines(err).filter(line => line.startsWith("error:")),
+      exitCode,
+    }).toEqual(
+      required
+        ? { errors: [expect.stringContaining('postinstall script from "baz" terminated by SIGKILL')], exitCode: 137 }
+        : { errors: [], exitCode: 0 },
+    );
+    if (!required) expect(existsSync(ctx.installed("baz"))).toBeFalse();
+  });
+
+  test.skipIf(isWindows).each([
+    ["HUP", 129],
+    ["INT", 130],
+    ["TERM", 143],
+  ])("SIG%s still ends the install", async (signal, code) => {
+    using ctx = await setupScriptPackages(linker, { baz: { scripts: { postinstall: "kill -" + signal + " $$" } } });
+    await writeFile(ctx.packageJson, JSON.stringify({ name: "foo", ...optional }));
+    const { err, exitCode } = await ctx.bun("install");
+    expect(err).toContain('postinstall script from "baz" terminated by SIG' + signal);
+    expect(exitCode).toBe(code);
+  });
+
   // The package is installed and blocked. The second install trusts it and runs its script. `--production` is excluded,
   // because it's a frozen install, which doesn't look for newly trusted names.
   const unfrozen = shapes.filter(({ args }) => !args.includes("--production"));

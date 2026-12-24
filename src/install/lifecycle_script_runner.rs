@@ -863,8 +863,18 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 self.forget_unfinished_scripts();
             }
             Status::Signaled(signal) => {
-                self.print_output();
+                use bun_core::SignalCode::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
                 let signal_code = bun_sys::SignalCode(signal);
+                // These stop the whole install. Under nohup or as PID 1, only the script dies of them.
+                let is_stop_request = matches!(
+                    signal_code.named(),
+                    Some(SIGHUP | SIGINT | SIGQUIT | SIGTERM)
+                );
+                if self.optional && !is_stop_request {
+                    self.discard_failed_optional_package();
+                    return;
+                }
+                self.print_output();
 
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> <b>{}<r> script from \"<b>{}<r>\" terminated by {}<r>",

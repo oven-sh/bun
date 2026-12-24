@@ -76,6 +76,21 @@ async function values() {
   (url.searchParams.set("b", "c"), controller.abort());
   console.log(await Promise.all(results));
 }
+/** The value of each promise has the next one in it, and that of the last has the first. */
+async function rings() {
+  const follow = runInThisContext("promise => promise.then(() => 1, () => 2)");
+  const ways = [(one, detail) => one.reject(detail), (one, detail) => one.resolve(new CustomEvent("a", { detail }))];
+  for (const length of [1, 2, 20000])
+    for (const settle of ways)
+      for (const isEarly of [false, true]) {
+        const all = Array.from({ length }, () => Promise.withResolvers());
+        const results = all.map(one => follow(one.promise));
+        all.forEach((one, n) => settle(one, all[(n + 1) % length].promise));
+        if (isEarly) results.push(follow(all[0].promise));
+        console.log((await Promise.all(results)).reduce((a, b) => a + b));
+      }
+}
 if (process.argv[2] === "values") await values();
+else if (process.argv[2] === "rings") await rings();
 else if (process.argv[2]) for (let seed = 1; seed <= +process.argv[2]; seed++) await play(seed);
-else console.log("1000,values");
+else console.log("1000,values,rings");

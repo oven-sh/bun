@@ -21,7 +21,8 @@ function standardStream(name, fd) {
   const [kind, context] = [Math.max($sys.streamKind(fd), FILE), $sys.context()];
   let stream;
   $prelude.noteStream();
-  $sys.setContext(undefined);
+  // The first read of stdin follows from its construction, and passes that context on to the listeners.
+  if (fd) $sys.setContext(undefined);
   try {
     const made = (fd ? getStdioWriteStream : getStdinStream)(
       process,

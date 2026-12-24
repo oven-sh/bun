@@ -1,4 +1,5 @@
 // Each argument is a step. Descriptor 3 is the other end of stdin, so that input comes at a known moment.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
@@ -63,6 +64,10 @@ const steps = {
   locked: () => log(stream().locked),
   listen: () => process.stdin.on("data", chunk => log("data", shown(chunk))).on("end", () => log("end")),
   listenKinds: () => process.stdin.on("data", describe),
+  listenInContext() {
+    const storage = new AsyncLocalStorage();
+    storage.run("store", () => process.stdin.on("readable", () => (log(storage.getStore()), onReadable())));
+  },
   errors: () => process.stdin.on("error", report("error")),
   first: () => new Promise(resolve => process.stdin.once("data", resolve)),
   async ask() {

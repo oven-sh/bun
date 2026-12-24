@@ -172,6 +172,9 @@ describe.skipIf(!hasTier)("stdin", () => {
       "listenKinds wait feed wait feed pause wait readKind wait end",
     ),
   );
+  test.concurrent("process.stdin is made in the asynchronous context of its first use", () =>
+    compare(["pipe", "socket", "terminal"], "listenInContext wait feed wait end"),
+  );
   test.concurrent("unref() leaves the rest to others if nothing listens", async () => {
     await compare(
       ["pipe", "socket"],

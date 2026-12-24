@@ -296,13 +296,24 @@ export class OpenEmitter extends Emitter {
     const { block } = this.instr;
     const needed = new Set(block.handler ? ownership.liveOnEdge(block, block.handler) : []);
     const outer = this.#isCompact;
+    // See `RESUMES`.
+    const isApart =
+      this.#mayResume(this.instr) && (this.#repeated.has(this.instance) || this.#loops.some(body => body.has(block)));
+    const shared = (code: Code) => (isApart ? code : this.#exit(code));
     this.#isCompact = true;
     this.held = held.intersection(needed);
-    let exit = this.#exit(super.unwind());
+    let exit = shared(super.unwind());
     this.held = held;
-    for (const v of held) if (!needed.has(v)) exit = this.#exit([this.drop(v), exit]);
+    for (const v of held) if (!needed.has(v)) exit = shared([this.drop(v), exit]);
     this.#isCompact = outer;
     return exit;
+  }
+  /** For each depth of calls. */
+  #resuming = [0, 1, 2].map(() => new Map<Instance, boolean>());
+  #mayResume(i: Instr, depth = 0): boolean {
+    const resumes = (f: Instance) =>
+      this.#resuming[depth]?.getOrInsertComputed(f, () => f.instrs().some(inner => this.#mayResume(inner, depth + 1)));
+    return !i.block.handler && (this.ownership.mayLackRoom(i) || targets(i).some(resumes));
   }
   /** Calls a procedure that is made on first use. */
   #outlined(name: string, kind: Kind, args: (Node | number)[], body: (...params: Node[]) => Code): Node {
@@ -912,7 +923,7 @@ export class OpenEmitter extends Emitter {
         [
           args.map((v, n) => store(place("V", list, 8 * n, "arguments"), v)),
           call(nameOf(this.inference.entries.get(c)!), [f, receiver, int(args.length), list, int(0)], FOUND),
-          when(unlikely(threw(load(this.throwing))), this.unwind()),
+          when(unlikely(threw(load(this.throwing), !!this.instr.block.handler)), this.unwind()),
           this.made(FOUND, "V"),
         ],
         rest,

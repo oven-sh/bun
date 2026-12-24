@@ -187,8 +187,13 @@ export const atFrame = (frame: number, runs: boolean, isTail = false) =>
   node("at", "v", [], 4 * frame + 2 * +isTail + +runs);
 export const goto = (name: string) => node("goto", "v", [], name);
 export const ret = (value?: Node, throws = false) => node("return", "v", value ? wordsOf(value) : [], +throws);
-/** Whether the call right in front of it has thrown. If that is inlined, its returns tell, and `flag` is not evaluated. */
-export const threw = (flag: Node) => node("threw", "w", [flag]);
+/** Whether the call right in front of it has thrown. If that is inlined, its returns mostly tell, without `flag`. */
+export const threw = (flag: Node, isHandled: boolean) => node("threw", "w", [flag], +isHandled);
+/**
+ * Starts a throw from a rare path that otherwise goes on. If it met another throw before it is back on a common path, the
+ * back end would take all that for one rare region, and spill on the common path what the calls in there clobber.
+ */
+export const RESUMES = node("resumes", "v");
 export const OOPS = node("oops", "v");
 /** `result` is a variable, or a tuple of them. */
 export const call = (name: string, args: Node[], result = tuple([])) =>

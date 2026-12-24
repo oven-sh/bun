@@ -10,7 +10,9 @@ export type Line = (string | number | bigint | Line)[];
 interface Frame {
   numbers: Map<Node | string, number>;
   bound: Map<Node, Line>;
-  exit?: { block: number; results: number[]; threw: number };
+  exit?: { block: number; results: number[]; threw: number; throws: number; resumes?: boolean };
+  /** Of its next throw. See `RESUMES`. */
+  throwsApart?: boolean;
   outer?: Frame;
   hasTurns?: boolean;
   /** The operand of the last `atFrame`. */
@@ -206,7 +208,7 @@ export function linearize(
       ) {
         const outer = frame;
         const start = lines.length;
-        const exit = { block: blocks++, results: results.map(numberOf), threw: variables++ };
+        const exit = { block: blocks++, results: results.map(numberOf), threw: variables++, throws: 0 };
         frame = { numbers: new Map(), bound: new Map(callee.params.map((p, at) => [p, args[at]])), exit, outer };
         frame.at = -4 + (outer.at! & 1);
         frame.hasTurns = outer.hasTurns || callee.hasTurns;
@@ -293,14 +295,24 @@ export function linearize(
         case "goto":
           return end("Jump", numberOf(x));
         case "threw":
-          return lastExit ? emit("Get", "w", lastExit.threw) : value(args[0]);
+          if (!lastExit || (lastExit.resumes && (x || lastExit.throws > 1))) return value(args[0]);
+          if (frame.exit) frame.exit.resumes ||= lastExit.resumes;
+          frame.throwsApart = lastExit.resumes;
+          return emit("Get", "w", lastExit.threw);
+        case "resumes":
+          if (frame.exit) frame.exit.resumes = true;
+          return ((frame.throwsApart = true), []);
         case "oops":
           return end("Oops");
         case "return": {
           const words = args.map(value);
+          // Nothing reads that word, but the back end merges blocks that are the same.
+          if (x && frame.throwsApart) emit("Store", value(int(blocks)), value(int(scratch)), 0, 0);
+          frame.throwsApart = false;
           if (frame.exit) {
             frame.exit.results.forEach((result, at) => emit("Set", words[at], result));
             emit("Set", value(x ? YES : NO), frame.exit.threw);
+            frame.exit.throws += x;
             return end("Jump", frame.exit.block);
           }
           words.forEach((word, at) => at && emit("Store", word, value(int(scratch)), 8 * at, 0));

@@ -57,6 +57,7 @@ import {
   OOPS,
   or,
   parameter,
+  RESUMES,
   ret,
   sar,
   select,
@@ -1173,16 +1174,22 @@ export class Emitter {
     ];
   }
   #reserve(array: Value, c: Class, count: Node) {
-    return when(unlikely(below(shr(load(EXTRA(array.code)), 2), count)), this.#grow(array, c, count));
+    return this.#grow(array, c, count, below(shr(load(EXTRA(array.code)), 2), count));
   }
   #unlessFull(fits: Node) {
-    return when(unlikely(not(fits)), this.#throw(call("too_long", [])));
+    return when(unlikely(not(fits)), this.#throw([call("too_long", []), RESUMES]));
   }
-  #grow(array: Value, c: Class, count: Node) {
+  #grow(array: Value, c: Class, count: Node, isFull: Node) {
     const operands = [array.code, count, this.#elementSize(c)];
-    return this.ownership.mayLackRoom(this.instr)
-      ? this.#unlessFull(native("array_grows", ...operands))
-      : native("array_grow", ...operands);
+    if (!this.ownership.mayLackRoom(this.instr)) return when(unlikely(isFull), native("array_grow", ...operands));
+    const grows = native("array_grows", ...operands);
+    // See `RESUMES`.
+    return this.instr.block.handler
+      ? seq([
+          when(unlikely(isFull), when(not(grows), call("too_long", []))),
+          when(unlikely(load(this.throwing)), this.#throw(NOTHING)),
+        ])
+      : when(unlikely(isFull), this.#unlessFull(grows));
   }
   #storeFar(array: Value, c: Class, index: Node, v: Value) {
     return this.ownership.mayLackRoom(this.instr)
@@ -1201,7 +1208,7 @@ export class Emitter {
   }
   #push(array: Value, c: Class, v: Value) {
     return once(lengthOf(array.code), end => [
-      when(unlikely(not(hasRoom(array, end))), this.#grow(array, c, add(end, 1))),
+      this.#grow(array, c, add(end, 1), not(hasRoom(array, end))),
       this.#putElement(array, c, end, v),
       store(LENGTH(array.code), add(end, 1)),
     ]);
@@ -1365,7 +1372,7 @@ export class Emitter {
       after.push(native("arena_leave"));
     }
     let [invoke, result] = this.#invoke(f, args);
-    let failed = threw(load(this.throwing));
+    let failed = threw(load(this.throwing), !!i.block.handler);
     if (ownership.tails.rings.has(i) && this.plan.recursions.has(i) && !ownership.lends.has(f) && !f.constructs) {
       const { name } = this.#loops.getOrInsertComputed(f, () => this.#loopOf(f));
       invoke = when(unlikely(below(slot("top", 4), DEEP)), node("call", "v", invoke.args, name), invoke);
@@ -2592,7 +2599,7 @@ export class Emitter {
       if (!c.dynamic) outlines.set(this.#outline(c), 4 * plan.tags.get(c)!);
     }
     const flags = this.#questions.keys().filter(name => this.#questions.get(name)!.some(c => this.unique.has(c)));
-    const results_size = 8 * Math.max(0, ...[...STRUCTS.values()].map(words => words.length));
+    const results_size = 8 * Math.max(1, ...[...STRUCTS.values()].map(words => words.length));
     const scratch = image.reserve(results_size);
     return {
       realm: this.finishProgram(procedures),

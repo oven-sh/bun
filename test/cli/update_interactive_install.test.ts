@@ -121,6 +121,47 @@ describe.concurrent("bun update --interactive actually installs packages", () =>
     });
   });
 
+  test.each(["1.0.0", "catalog:"])("keeps what was saved while the list was open (%s)", async range => {
+    const root = { name: "root", workspaces: ["a"], catalog: { "no-deps": "1.0.0" } };
+    const a = { name: "a", dependencies: { "no-deps": range } };
+    using dir = tempDir("update-interactive-edited", {
+      "bunfig.toml": `[install]\ncache = false\nregistry = "${registry.registryUrl()}"\n`,
+      "package.json": JSON.stringify(root),
+      "a/package.json": JSON.stringify(a),
+    });
+    const files = [Bun.file(join(String(dir), "package.json")), Bun.file(join(String(dir), "a", "package.json"))];
+
+    await using install = Bun.spawn({ cmd: [bunExe(), "install"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    expect({ stderr: await install.stderr.text(), exitCode: await install.exited }).toMatchObject({ exitCode: 0 });
+
+    await using update = Bun.spawn({
+      cmd: [bunExe(), "update", "--interactive"],
+      cwd: join(String(dir), "a"),
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stderr = update.stderr.text();
+    let stdout = "";
+    let listed = false;
+    for await (const chunk of update.stdout) {
+      stdout += Buffer.from(chunk).toString();
+      if (listed || !stdout.includes("no-deps")) continue;
+      listed = true;
+      await Bun.write(files[0], JSON.stringify({ ...root, description: "saved" }));
+      await Bun.write(files[1], JSON.stringify({ ...a, description: "saved" }));
+      update.stdin.write("l\r");
+      update.stdin.end();
+    }
+    expect(await stderr).not.toContain("error:");
+    expect(await Promise.all(files.map(file => file.json()))).toEqual([
+      { ...root, description: "saved", catalog: { "no-deps": range === "catalog:" ? "2.0.0" : "1.0.0" } },
+      { ...a, description: "saved", dependencies: { "no-deps": range === "catalog:" ? range : "2.0.0" } },
+    ]);
+    expect(await update.exited).toBe(0);
+  });
+
   test("refuses to prompt when stdin is not a TTY", async () => {
     using dir = tempDir("update-interactive-no-tty", {
       "package.json": JSON.stringify({

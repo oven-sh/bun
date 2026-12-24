@@ -77,6 +77,14 @@ pub(crate) fn record_migrated(
     }
 }
 
+/// After a prompt, because any package.json can have been saved in the meantime. The edits of a
+/// migration are only in the cache, so it stays then.
+pub fn forget_what_was_read(manager: &mut PackageManager) {
+    if manager.migrated_package_json_moves.is_empty() {
+        manager.workspace_package_json_cache.map.clear();
+    }
+}
+
 /// Just before the migrated lockfile that depends on them is saved.
 pub fn write_migrated(manager: &mut PackageManager) {
     if manager.migrated_package_json_moves.is_empty() {

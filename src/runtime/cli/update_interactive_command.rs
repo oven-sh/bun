@@ -22,6 +22,7 @@ use bun_install::package_manager_real::command_line_arguments::UpdateGroups;
 use bun_install::package_manager_real::package_json_editor::{
     catalog_object_of, updated_version_literal,
 };
+use bun_install::package_manager_real::package_json_write_back;
 use bun_install::update_scope::selects;
 use bun_install::{
     CommandLineArguments, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
@@ -536,6 +537,7 @@ impl UpdateInteractiveCommand {
         bun_core::prettyln!("\n<r><cyan>Installing updates...<r>");
         Output::flush();
 
+        package_json_write_back::forget_what_was_read(manager);
         if !catalog_updates.is_empty() {
             Self::update_catalog_definitions(manager, &catalog_updates)?;
         }

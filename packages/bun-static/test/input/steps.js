@@ -97,6 +97,18 @@ const steps = {
     process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));
   },
   unrefAtChunk: () => process.stdin.once("data", () => process.stdin.unref()),
+  awaitEnd: () => process.stdin.on("end", () => log("end")),
+  leaveAtChunk: () => process.stdin.once("data", () => process.stdin.unref().removeAllListeners("data")),
+  leaveAfterChunk() {
+    const leave = () => (process.stdin.removeAllListeners("data"), steps.feed());
+    process.stdin.once("data", () => setImmediate(leave).unref());
+  },
+  /** It has no listener between two chunks. */
+  countOneByOne() {
+    let length = 0;
+    const next = () => once(process.stdin, "data").then(([chunk]) => ((length += chunk.length), next()));
+    (next(), process.stdin.on("end", () => log(length)));
+  },
   unrefAtEachChunk: () => process.stdin.on("data", () => process.stdin.ref().unref()),
   timeout: () => Bun.sleep(20),
   async drop() {

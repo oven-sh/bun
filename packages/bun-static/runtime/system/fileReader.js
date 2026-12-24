@@ -4,7 +4,7 @@
 const { Watch, READABLE, FAILED, HUNG_UP, polling } = require("./loop");
 const { TERMINAL, guardOf } = require("./pipes");
 const { joinOwned } = require("./interfaces");
-const { Deferred } = require("./readable");
+const { DONE, react, Deferred } = require("./readable");
 
 /** As "FileType". A file is what cannot be waited for. */
 const [FILE, PIPE, NONBLOCKING_PIPE, SOCKET] = [0, 1, 2, 3];
@@ -43,21 +43,32 @@ class TurnBudget {
 const [GRACE_PERIOD, GRACE_BYTES, BYTES_PER_PERIOD, BULK] = [20, 2 ** 21, 2 ** 17, USUAL_PIPE / 2];
 /**
  * A reader empties a pipe faster than its writer wakes up to fill it again. After unref(), that alone must not cut the input short.
- * So this keeps the process alive while input comes in bulk. Its budget is never renewed, since the writer may never stop.
+ * So this keeps the process alive while input that is wanted comes in bulk. Its budget is never renewed, since the writer may never stop.
  */
 class Grace {
   #budget = GRACE_BYTES;
   #hasInput;
+  #isWanted;
   #isInBulk = false;
   /** The bytes of this period. */
   #count = 0;
   #timer;
-  constructor(hasInput) {
-    this.#hasInput = hasInput;
+  constructor(hasInput, isWanted) {
+    [this.#hasInput, this.#isWanted] = [hasInput, isWanted];
+  }
+  get isPossible() {
+    return this.#isInBulk;
   }
   /** The first period does not end it, so the writer has a whole one after this turn. */
-  begin() {
-    if (this.#isInBulk && !this.#timer) ((this.#count = BULK), this.#wait());
+  update() {
+    if (!this.#isInBulk) return;
+    if (!this.#isWanted()) this.#timer?.unref();
+    else if (this.#timer) this.#timer.ref();
+    else ((this.#count = BULK), this.#wait());
+  }
+  /** Nothing tells it when a listener is removed. Returns whether it has only now let go of the process for that. */
+  letsGo() {
+    return !!this.#timer?.hasRef() && !this.#isWanted() && (this.#timer.unref(), true);
   }
   #wait() {
     if (this.#budget < BYTES_PER_PERIOD) return;
@@ -65,7 +76,7 @@ class Grace {
     this.#timer = setTimeout(() => {
       this.#isInBulk = this.#count >= BULK || this.#hasInput();
       [this.#timer, this.#count] = [undefined, 0];
-      if (this.#isInBulk) this.#wait();
+      if (this.#isInBulk && this.#isWanted()) this.#wait();
     }, GRACE_PERIOD);
   }
   charge(count) {
@@ -88,7 +99,12 @@ class FileReader {
   #guard;
   #watch;
   #budget = new TurnBudget();
-  #grace = new Grace(() => $sys.inputEvents(this.#fd) > 0);
+  #grace = new Grace(
+    () => $sys.inputEvents(this.#fd) > 0,
+    () => this.hasListeners?.() ?? true,
+  );
+  /** A function, while process.stdin has the lock. That one reads even if nothing listens. */
+  hasListeners;
   /** The position in a file, and the size that it had. */
   #at = 0;
   #size = 0;
@@ -205,13 +221,15 @@ class FileReader {
   updateRef(isHeld) {
     this.#isReleased = false;
     this.#hold(isHeld);
+    // The caller may be about to add or remove a listener.
+    if (!isHeld && this.#grace.isPossible) react(DONE, () => this.#linger());
   }
   get isReleased() {
     return this.#isReleased;
   }
   noteRelease() {
     this.#isReleased ||= this.#isHeld;
-    this.#isAwaited = false;
+    [this.#isAwaited, this.hasListeners] = [false, undefined];
     this.#hold(false);
   }
   /** After a release, the process only stays while a read waits. */
@@ -225,7 +243,8 @@ class FileReader {
     this.#linger();
   }
   #linger() {
-    if (!this.#isHeld && this.#isArmed && !this.#isTerminal && this.#isAsked()) this.#grace.begin();
+    if (this.#isHeld || this.#isTerminal) return;
+    this.#isArmed && this.#isAsked() ? this.#grace.update() : this.#grace.letsGo();
   }
   setFlowing(flows) {
     if (this.#successor) return this.#successor.setFlowing(flows);
@@ -363,6 +382,7 @@ class FileReader {
     reason === END ? this.#end() : reason === EAGAIN ? this.isDone || this.#arm() : this.#fail(reason);
   }
   #onEvent(events) {
+    if (!this.#isHeld && this.#grace.letsGo()) return $prelude.awaitNextPoll();
     // Input that has missed the poll of this turn is for the next. The program may pause before that.
     // A read that has been waiting all along gets it at once, unless an immediate is next.
     const { round, count, hasImmediates } = polling;

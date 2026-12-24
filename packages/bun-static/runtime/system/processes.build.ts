@@ -15,6 +15,7 @@ export const patches: Area["patches"] = {
     [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
     ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
     ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
+    ["native.getReader()", `require("./standardInput").lockInputFor(stream)`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
     [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, "$$prelude.basename"],
   ],

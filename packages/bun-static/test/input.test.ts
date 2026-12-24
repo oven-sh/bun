@@ -162,7 +162,20 @@ describe.skipIf(!hasTier)("stdin", () => {
   });
   test.concurrent("unref() does not cut short input that comes in bulk", async () => {
     for (const kind of ["pipe", "socket"] as const)
-      await expectOutput(kind, "feedBulk count unrefAtChunk feedAfterChunk", /^50007\n$/);
+      for (const count of ["count", "countOneByOne"])
+        await expectOutput(kind, `feedBulk ${count} unrefAtChunk feedAfterChunk`, /^50007\n$/);
+  });
+  test.concurrent("unref() leaves the rest to others if nothing listens", async () => {
+    await compare(
+      ["pipe", "socket"],
+      "feedBulk awaitEnd feedAfterChunk unrefAtChunk",
+      "feedBulk count feedAfterChunk leaveAtChunk",
+    );
+    for (const engine of [[], ["engine"]]) {
+      const steps = [...engine, "feedBulk", "count", "unrefAtChunk", "leaveAfterChunk"];
+      const result = await resultOf([programOf("steps"), ...steps], "pipe");
+      expect({ steps, ...result }).toEqual({ steps, stdout: "", stderr: "", exitCode: 0, rest: "line 1\n" });
+    }
   });
   test.concurrent("unref() lets the process end although the writer goes on", async () => {
     for (const unref of ["unrefAtChunk", "unrefAtEachChunk"]) {

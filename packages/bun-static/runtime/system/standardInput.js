@@ -19,5 +19,13 @@ function handleOfInput() {
   // A native sink only locks it.
   if (!source.isConsumed || feed.isForSink) return source.fileStream.reader;
 }
+/** Gets a reader for process.stdin. */
+function lockInputFor(stdin) {
+  const reader = stream.getReader();
+  const source = $readableStateOf?.(stream);
+  if (source)
+    source.fileStream.reader.hasListeners = () => stdin.listenerCount("data") + stdin.listenerCount("readable") > 0;
+  return reader;
+}
 
-module.exports = { blob, streamOfInput, handleOfInput };
+module.exports = { blob, streamOfInput, handleOfInput, lockInputFor };

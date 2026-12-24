@@ -1626,11 +1626,15 @@ describe("bundler", () => {
           export namespace Fn { export class K { static label = "N.Fn.K" } }
           export enum Enum { A }
           export namespace Inner { export const Schema = {}; export type Schema = {} }
+          export namespace Inner { export const Brand = () => {}; export type Brand = {} }
+          export namespace Inner { export function Fn() {} export interface Fn {} }
           export import AliasOfSchema = Inner.Schema;
+          export import AliasOfBrand = Inner.Brand;
           class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema) {} }
         }
         namespace N {
           class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema, d: Fn, e: Enum, f: Enum.A, g: Inner.Schema) {} }
+          class NoClassEither { @dec method(a: Inner.Brand, b: Inner.Fn, c: AliasOfBrand) {} }
           class InFunction { @dec method(a: Fn.K) {} }
           export import Alias = X.Y;
           class A { @dec method(a: Event, b: Inner.K, c: Alias, d: Type) {} }
@@ -1651,6 +1655,7 @@ describe("bundler", () => {
     const stdout = [
       "Object,Object,Object",
       "Object,Object,Object,Object,Object,Object,Object",
+      "Object,Object,Object",
       "N.Fn.K",
       "N.Event,N.Inner.K,X.Y,Object",
       "local",

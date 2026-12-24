@@ -6992,30 +6992,41 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })??;
         let loc = bun_ast::Loc::EMPTY;
         let no = Expr::init_identifier(self.find_symbol(loc, b"Object").r#ref, loc);
+        let (mut data, mut unknown_members) = (data, members);
+        while let (Data::Namespace(map), [member, rest @ ..]) = (data, unknown_members)
+            && let Some(member) = (*map).get(self.load_name_from_ref(*member))
+        {
+            (data, unknown_members) = (member.data, rest);
+        }
         match data {
             Data::Class | Data::Alias | Data::Namespace(_) => {}
             // It's merged with a namespace.
-            Data::Function if !members.is_empty() => {}
+            Data::Function if !unknown_members.is_empty() => {}
             // A type can have the name of a variable or a function.
             _ => return Some(no),
         }
         self.rename_namespace_arg_if_shadowed(arg_ref);
         self.record_usage(arg_ref);
 
-        // `typeof a.B?.C === "function" ? a.B?.C : Object`
-        let (mut yes, mut optional_chain) = (Expr::init_identifier(arg_ref, loc), None);
-        for &member in std::iter::once(&root).chain(members) {
-            let dot = E::Dot {
-                target: yes,
-                name: self.load_name_from_ref(member).into(),
-                name_loc: loc,
-                optional_chain,
-                ..Default::default()
-            };
-            yes = self.new_expr(dot, loc);
-            optional_chain = Some(js_ast::OptionalChain::Start);
+        // `typeof a.B?.C === "function" && a.B?.C?.prototype ? a.B?.C : Object`
+        let dot = |target, name: &[u8], optional_chain| E::Dot {
+            target,
+            name: name.into(),
+            name_loc: loc,
+            optional_chain,
+            ..Default::default()
+        };
+        let optional = Some(js_ast::OptionalChain::Start);
+        let mut yes = self.new_expr(dot(Expr::init_identifier(arg_ref, loc), name, None), loc);
+        for &member in members {
+            yes = self.new_expr(dot(yes, self.load_name_from_ref(member), optional), loc);
         }
-        let test = self.check_type_of_helper(yes, b"function");
+        let test = E::Binary {
+            op: js_ast::OpCode::BinLogicalAnd,
+            left: self.check_type_of_helper(yes, b"function"),
+            right: self.new_expr(dot(yes, b"prototype", optional), loc),
+        };
+        let test = self.new_expr(test, loc);
         Some(self.new_expr(E::If { test, yes, no }, loc))
     }
 

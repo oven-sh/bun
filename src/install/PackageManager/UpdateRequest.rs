@@ -171,10 +171,24 @@ impl UpdateRequest {
         subcommand: Subcommand,
     ) -> (UpdateRequest, &'static [u8]) {
         let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
+        // `\\server\share` keeps both.
+        if cfg!(windows)
+            && let Some(at) = strings::index_of(&input, b"\\\\")
+            && input.get(at + 2) != Some(&b'\\')
+            && (matches!(input[..at], [] | [.., b'@']) || input[..at].ends_with(b"file:"))
+        {
+            input[at..at + 2].fill(b'/');
+        }
         if cfg!(windows) || !input.starts_with(b"/") {
             input = strings::replace_owned(&input, b"\\\\", b"/");
         }
         bun_paths::to_portable_in_place(&mut input);
+        // As in the lockfile, where a request without a name is found by this text.
+        if cfg!(windows)
+            && let [drive, b':', b'/', ..] = &mut input[..]
+        {
+            drive.make_ascii_uppercase();
+        }
         match subcommand {
             Subcommand::Link | Subcommand::Unlink => {
                 if !input.starts_with(b"link:") {

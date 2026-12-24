@@ -2896,6 +2896,33 @@ describe("a relative local path typed from a directory below package.json", () =
     return cwd;
   }
 
+  it.skipIf(!isWindows).each([
+    ["a drive letter in lower case", (dir: string) => dir[0].toLowerCase() + dir.slice(1), (dir: string) => posix(dir)],
+    [
+      "a share",
+      (dir: string) => `\\\\localhost\\${dir[0]}$${dir.slice(2)}`,
+      (dir: string) => `//localhost/${dir[0]}$${posix(dir.slice(2))}`,
+    ],
+  ])("an absolute path with %s is written under the name of the package", async (_, typed, written) => {
+    const cwd = await makeNestedCwd();
+
+    const { stderr, exitCode } = await run(cwd, "add", typed(add_dir));
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "package.json")).json()).dependencies).toEqual({ lib: written(add_dir) });
+    expect(exitCode).toBe(0);
+  });
+
+  it("the file: URL of a tarball", async () => {
+    const cwd = await makeNestedCwd();
+    const tarball = join(add_dir, "baz-0.0.3.tgz");
+    await copyFile(join(import.meta.dir, "baz-0.0.3.tgz"), tarball);
+
+    const { stderr, exitCode } = await run(cwd, "add", pathToFileURL(tarball).href);
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "node_modules", "baz", "package.json")).json()).version).toBe("0.0.3");
+    expect(exitCode).toBe(0);
+  });
+
   // `file:/`, `file://` and `file:///` before a `..` path are spellings of `file:`.
   it.each([
     ["add", "", "lib", ""],

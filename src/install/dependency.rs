@@ -1324,6 +1324,8 @@ pub(crate) fn parse_with_tag(
                     }),
                 });
             } else if let Some(rest) = dependency.strip_prefix(b"file://") {
+                #[cfg(windows)]
+                let rest = is_windows_abs_path_with_leading_slashes(rest).unwrap_or(rest);
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {

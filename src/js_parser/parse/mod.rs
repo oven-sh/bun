@@ -679,7 +679,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut is_arrow_fn = p.lexer.token == T::TEqualsGreaterThan;
         if is_arrow_fn
             || opts.force_arrow_fn
-            || (Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon)
+            || (Self::IS_TYPESCRIPT_ENABLED
+                && p.lexer.token == T::TColon
+                && !level.gt(Level::Assign))
         {
             // Arrow functions are not allowed inside certain expressions
             if level.gt(Level::Assign) {
@@ -695,15 +697,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             // First, try converting the expressions to bindings
-            for i in 0..items.len() {
-                let mut is_spread = false;
-                if let js_ast::expr::Data::ESpread(v) = &items[i].data {
-                    is_spread = true;
-                    let inner = v.value;
-                    items[i] = inner;
-                }
+            for &item in items.iter() {
+                let (mut item, is_spread) = match item.data {
+                    js_ast::expr::Data::ESpread(spread) => (spread.value, true),
+                    _ => (item, false),
+                };
 
-                let mut item = items[i];
                 let tuple = p.convert_expr_to_binding_and_initializer(
                     &mut item,
                     &mut invalid_log,
@@ -816,7 +815,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Is this a chain of expressions and comma operators?
-        if items.len() > 0 {
+        if let Some(mut value) = Expr::join_all_with_comma(items) {
             p.log_expr_errors(&mut errors);
             if spread_range.len > 0 {
                 p.log()
@@ -824,7 +823,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             }
 
-            let mut value = Expr::join_all_with_comma(items);
             p.mark_expr_as_parenthesized(&mut value);
             return Ok(value);
         }

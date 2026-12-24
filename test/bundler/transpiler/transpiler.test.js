@@ -410,6 +410,11 @@ describe("Bun.Transpiler", () => {
       exp("x = a ? async (b) : c => d : e", "x = a ? async (b) => d : e;\n");
       exp("x = a ? async (b) : c => await d : e", "x = a ? async (b) => await d : e;\n");
       exp("x = a ? async (b) : c => d ? e : f", "x = a ? async(b) : (c) => d ? e : f;\n");
+      exp("x = a ? async(...b) : c", "x = a ? async(...b) : c;\n");
+      exp("x = a ? async(b, ...c, ...d) : e", "x = a ? async(b, ...c, ...d) : e;\n");
+      exp("x = a ? 1 + async(b) : c", "x = a ? 1 + async(b) : c;\n");
+      exp("x = a ? !async(...b) : c", "x = a ? !async(...b) : c;\n");
+      exp("x = a ? async (...b): c => d : e", "x = a ? async (...b) => d : e;\n");
 
       // https://github.com/evanw/esbuild/issues/4241
       exp("x = a ? (b = c) : d", "x = a ? b = c : d;\n");

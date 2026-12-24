@@ -440,6 +440,8 @@ function bridge(roots, units, open) {
   const keptByJobs = new Map();
   /** The indices that static code has in its Array.prototype. */
   const inheritedElements = new Set();
+  /** The range of the holes that have been found in static arrays. A copy has them too, and AOT has locked its prototype. */
+  let [firstHole, lastHole] = [Infinity, -1];
   let keptLimit = 1024;
   /** Leaves them to the next `reclaim`, and forgets the copies that have gone. */
   function findLateChanges() {
@@ -936,7 +938,12 @@ function bridge(roots, units, open) {
       if (key === "stack" && Error.isError(this.proxy)) return true;
       if (this.flags(key) >= 0) return true;
       const prototype = this.parent();
-      return prototype !== null && (key in prototype || (prototype === Array.prototype && inheritedElements.has(key)));
+      if (prototype !== Array.prototype) return prototype !== null && key in prototype;
+      if (key in prototype || inheritedElements.has(key)) return true;
+      const index = keyOf(key);
+      if (index !== key && index < firstHole) firstHole = index;
+      if (index !== key && index > lastHole) lastHole = index;
+      return false;
     }
     get(target, key, receiver) {
       if (this.isImplicit(key)) return target[key];
@@ -2924,7 +2931,11 @@ function bridge(roots, units, open) {
           firstValues.getOrInsert(process, new Map()).getOrInsertComputed(key, () => process[key]);
         const isOriginal = () => (key in o && !additions.get(o)?.has(key)) || keyOf(key) !== key;
         const isSetting = SETTINGS.get(o)?.includes(key);
-        if (o === Array.prototype && keyOf(key) !== key) inheritedElements[given ? "add" : "delete"](key);
+        if (o === Array.prototype && keyOf(key) !== key) {
+          inheritedElements[given ? "add" : "delete"](key);
+          if (given && +key >= firstHole && +key <= lastHole)
+            warnOnce("an API that has already copied a sparse array does not see a new element of Array.prototype");
+        }
         if (o === Object.prototype || (!isSetting && kept.has(o === globalThis ? (old ?? 0) : isOriginal() && o)))
           return;
         if (!isOriginal()) additions.getOrInsert(o, new Set()).add(key);

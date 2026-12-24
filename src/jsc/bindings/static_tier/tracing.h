@@ -1714,7 +1714,7 @@ static void end_tracing(void) {
   std::ranges::fill(card_ages, 0);
   each_object(HEAP, [](P p, B is_live) { if (is_live) HEADER(p) |= IMMORTAL; });
   // The bytes of a buffer may lie among the strings, and spell the header of one.
-  each_object(HEAP, [](P p, B is_live) { if (is_live && is_tagged(P_V(p), I8_TAG, BYTES_TAG)) unmark(Marker::bytes_kept_by(p)); });
+  each_object(HEAP, [](P p, B is_live) { if (is_live && is_dynamic(p) && is_typed(p)) unmark(Marker::bytes_kept_by(p)); });
   for (u64 n = FIRST_PAGE; n < page_top && !FENCING; n++) {
     Page& page = state.pages[n];
     // A purge leaves those that share a page of the system with one in use.

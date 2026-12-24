@@ -871,6 +871,11 @@ RARE u64 affordable_storage(P a, u64 least, u64 most, u64 size) {
   if (u64 bytes = array_stretch(a, least, most)) return EXTRA(a) = i64_min(bytes / size, MAX_LENGTH) << 2 | OWNS_DATA, 0;
   return usable_size(least + affordable_room(least, most - least));
 }
+// The first elements of a local array lie beside it, where the collector would go on finding them.
+INLINE void wipe_first_storage(P a, P data, u32 size) {
+  if (LIKELY(LEN(a) * size < 64) || (u64)a < STACK_BOTTOM) return;
+  if (HAS_PARTS ? data == a + 32 : (u64)a < HEAP && u64(data - a) < 160) memset(data, 0, LEN(a) * size);
+}
 template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
@@ -888,7 +893,7 @@ template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
     if (UNLIKELY(bytes > MAX_SMALL) && !LEN(a) && !(EXTRA(a) & 3) && u64(DATA(a) - a) < 64) memset(DATA(a), 0, (EXTRA(a) >> 2) * size);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
-    array_free(a);
+    EXTRA(a) & OWNS_DATA ? array_free(a) : wipe_first_storage(a, DATA(a), size);
     set_data(a, data);
   }
   return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
@@ -902,6 +907,7 @@ INLINE void grow_short(P a, u64 count, u32 size) {
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);
+  else wipe_first_storage(a, old, size);
 }
 OUTLINE void array_grow(P a, u64 count, u32 size) { stays_short(a, count, size) ? grow_short(a, count, size) : array_move(a, count, size); }
 // For what can throw. An array that finds no room stays as it is.

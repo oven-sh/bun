@@ -92,6 +92,30 @@ const AT_THE_END = `
     }
   }
   console.log(main(process.argv[2], process.argv[3], process.argv.length * 7e5));`;
+const WITH_ROPES = `
+  function main(name, state, size) {
+    const text = "x".repeat(size), rope = text + size + "y", ballast = [], kept = [];
+    for (const megabytes of [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    if (state === "garbage") ballast.fill(null);
+    function read(n) {
+      switch (name) {
+        case "find": return rope.indexOf("x" + size) === size - 1 && rope.lastIndexOf("xx") === size - 2;
+        case "same": return rope === text + (size + "y") && rope !== text + (size + "z");
+        case "code": return rope.charCodeAt(n) === 120;
+        case "slice": return rope.slice(size - 999 + n).endsWith(size + "y");
+        case "pattern": return /^x/.test(rope);
+        case "split": return rope.split("y").length === 2;
+        case "unread": return kept.push(text + n + text, rope + n) > 0;
+      }
+    }
+    let isRight = true;
+    for (let n = 0; n < 60; n++) isRight &&= read(n);
+    return isRight && ballast.length > 0 && kept.every(s => s.length > text.length);
+  }
+  console.log(main(process.argv[2], process.argv[3], process.argv.length * 1e7));`;
 const SERVER = `
   import { promisify } from "node:util";
   import { gunzip, gzip } from "node:zlib";
@@ -223,6 +247,17 @@ test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", 
       0,
     ]);
   }
+});
+
+describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a rope in a full heap that is %s", (_, flag) => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(WITH_ROPES, flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  test.concurrent.each([
+    ...["find", "same", "code", "slice", "pattern", "split"].map(name => name + " garbage"),
+    ...["find", "same", "code", "slice", "unread"].map(name => name + " live"),
+  ])("%s", async steps => expect(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
 });
 
 test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {

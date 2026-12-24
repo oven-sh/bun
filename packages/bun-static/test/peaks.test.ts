@@ -36,7 +36,7 @@ function main(name, size) {
   const text = "x".repeat(size), jobs = [];
   for (let n = 0; n < 400; n++) jobs.push(n + text + n);
   let count = 0;
-  while (jobs.length) count += !(name === "pop" ? jobs.pop() : jobs.shift()).includes("yz");
+  while (jobs.length) count += !/^y/.test(name === "pop" ? jobs.pop() : jobs.shift());
   return count;
 }
 console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
@@ -58,6 +58,26 @@ console.log(made.length, list.length, made[1] + list[text.length], peak() < 700)
       });
       await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
       expect(await run(cwd, "./main")).toBe("540000000 540000001 2 true\n");
+    },
+    300_000,
+  );
+
+  test.each(["--sealed", "--without=inference", "--without=parts", "--without=closed,parts"])(
+    "ropes that are read one after another are freed, %s",
+    async flag => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, size) {
+  const text = "x".repeat(size), jobs = [];
+  for (let n = 0; n < 60; n++) jobs.push(n + text + n);
+  let count = 0;
+  for (let n = 0; n < 60; jobs[n++] = "") count += name === "search" ? !jobs[n].includes("yz") : !/^y/.test(jobs[n]);
+  return count;
+}
+console.log(main(process.argv[2], process.argv.length * 1e7), peak() < 700);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", flag);
+      for (const name of ["search", "pattern"]) expect(await run(cwd, "./main", name), name).toBe("60 true\n");
     },
     300_000,
   );

@@ -1131,6 +1131,8 @@ SHORTCUT(collate) {
   return i64_V(order);
 }
 template<B wants_index> OUTLINE V find_far(V s, V part, i64 from) {
+  // Such a search flattens it.
+  if (UNLIKELY(is_rope(s)) && is_draft(V_P(s)) && !is_compressed(V_P(s)) && LEN(part) && from < LEN(s) / 2) flatten_first(s);
   i64 at = str_find_any(V_P(s), V_P(part), from);
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }
@@ -1249,7 +1251,7 @@ template<B upper> OUTLINE V change_letters(SIX) {
 }
 template<B upper, Home home, Home> static V change_case(SIX) {
   NEED(is_text(self));
-  flatten(self);
+  flatten_first(self);
   Chunk odd {};
 #pragma nounroll
   for (u64 n = 0; n < LEN(self) && !hits_of(odd > 127); n += 16) odd |= ((Chunk)(CHUNK(DATA(self) + n) - (u8)(upper ? 'a' : 'A') < 26) | (CHUNK(DATA(self) + n) & 128)) & first_bytes(i64_min(LEN(self) - n, 16));
@@ -1309,7 +1311,7 @@ OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   return LEN(list) += length, list;
 }
 template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a, V b) {
-  flatten(self);
+  flatten_first(self);
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;

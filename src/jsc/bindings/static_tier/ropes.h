@@ -3,6 +3,7 @@
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
 // - Flattening makes it a view, at least until the job ends. That does not collect, and leaves the runs alone, so it can happen wherever a string is read.
+//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat".
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
 
@@ -105,14 +106,45 @@ static void collect_before_rope(u64 bytes) {
   bytes = std::max(bytes, std::exchange(last_flattened, 0));
   if (state.used_pages > (pages_then = std::min(pages_then, state.used_pages)) + bytes / 2 / PAGE) collect_before(bytes), pages_then = state.used_pages;
 }
-// For what is about to read all of a string, and can throw. It may collect.
-OUTLINE B str_can_be_flat(P s) {
-  u64 bytes = 16 + ((u64)LEN(s) << IS_WIDE(s));
-  if (!is_rope(s) || !lacks_pages_for(2 * bytes + ROOM_FOR_ERROR)) return true;
-  if (B fits = has_room(bytes); is_rope(s) && (fits || !is_compressed(s))) cramped = { s, fits }, flatten_rope(s), cramped = {};
+INLINE u64 size_when_flat(P s) { return 16 + ((u64)LEN(s) << IS_WIDE(s)); }
+static B is_shallow(P s, u32 depth) { return !is_rope(s) || (depth && is_sum(s) && is_shallow(R_P(ROPE(s)->left), depth - 1) && is_shallow(R_P(ROPE(s)->right), depth - 1)); }
+// In the room of its buffer.
+static B flattens_in_place(P rope) {
+  if (!is_draft(rope)) cramped = { rope, false }, flatten_rope(rope), cramped = {};
+  return !is_rope(rope);
+}
+// A loop may read and drop one rope after another, and allocate nothing else.
+INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
+// Before a copy of so many bytes.
+static B is_collection_urgent(u64 bytes) {
+  if (!is_collection_overdue() && fresh_bytes + (i64)bytes > FIRST_CHECK) check_memory(bytes);
+  return is_collection_overdue();
+}
+// As "has_room", for what has a slower way. That does not pay for a collection each time.
+RARE B finds_room(u64 bytes) {
+  NO_ROOT u64 refused_pages, refused_after;
+  if (refused_after == collections + 1 && bytes / PAGE >= refused_pages) return false;
+  return has_pages_for(bytes) || (refused_pages = bytes / PAGE, refused_after = collections + 1, false);
+}
+// False if the rope finds no room. Otherwise it is flat, or may be flattened. It may collect.
+OUTLINE B makes_room_to_read(P s, B asks(u64)) {
+  u64 bytes = size_when_flat(s);
+  if (STRESSING && stress.seed && (provoke(), until_collection < 0)) collect(AMID_OBJECT);
+  if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
+  auto is_cramped = [&] { return lacks_pages_for(2 * bytes + ROOM_FOR_ERROR); };
+  if (!is_collection_overdue() && fresh_bytes + (i64)bytes <= FIRST_CHECK && !is_cramped()) return true;
+  if (flattens_in_place(s)) return true;
+  if (!is_shelved(s) && is_collection_urgent(bytes)) collect(AMID_OBJECT | FULLY);
+  if (!is_cramped()) return true;
+  if (asks(bytes) && is_rope(s)) cramped = { s, true }, flatten_rope(s), cramped = {};
   return !is_rope(s);
 }
-static P str_flatten(P s) { return CHARS(s); }
+// For what is about to read all of a string, and can throw.
+OUTLINE B str_can_be_flat(P s) { return !is_rope(s) || makes_room_to_read(s, has_pages_for); }
+// For what can do without. A shelved text mostly has its room.
+static B gets_flat(P rope) { return (is_shelved(rope) || makes_room_to_read(rope, finds_room)) && (flatten(rope), true); }
+RARE __attribute__((preserve_most)) void flatten_rope_first(P s) { is_shelved(s) || str_can_be_flat(s), flatten(s); }
+static P str_flatten(P s) { return flatten_first(s), DATA(s); }
 // A few characters go to "DESK.window", and the rope stays one.
 OUTLINE B fills_window(P s, u64 from, u64 count) {
   static_assert(sizeof DESK.window >= 2 * MAX_COPIED + 16);
@@ -122,12 +154,19 @@ OUTLINE B fills_window(P s, u64 from, u64 count) {
     for (u32 steps = 0; is_sum(piece) && steps < 40; third = ++steps == 2 ? piece : third)
       piece = R_P(at < ROPE(piece)->split ? ROPE(piece)->left : (at -= ROPE(piece)->split, ROPE(piece)->right));
     // The next sum probably has that piece too. A huge one must not be copied twice, with no collection in between.
-    if (is_sum(piece)) flatten(LEN(s) > 4 * HUGE_TEXT ? s : third);
+    if (is_sum(piece) && !cannot_get_pages_for(size_when_flat(s) + ROOM_FOR_ERROR)) flatten(LEN(s) > 4 * HUGE_TEXT ? s : third);
   }
   return copy_range(DESK.window, IS_WIDE(s), s, from, count), true;
 }
-RARE i64 str_rope_code(P s, u64 n) { return n >= LEN(s) || !fills_window(s, n, 1) ? str_code(s, n) : IS_WIDE(s) ? UNTYPED(u16, DESK.window) : (u8)*DESK.window; }
-// For a character that may well be the only one to be read.
+RARE i64 str_rope_code(P s, u64 n) {
+  if (n >= LEN(s)) return str_code(s, n);
+  if (!fills_window(s, n, 1)) {
+    if (gets_flat(s)) return str_code(s, n);
+    copy_range(DESK.window, IS_WIDE(s), s, n, 1);
+  }
+  return IS_WIDE(s) ? UNTYPED(u16, DESK.window) : (u8)*DESK.window;
+}
+// For a character that may well be the only one to be read. It may collect.
 INLINE i64 str_lone_code(P s, u64 n) { return UNLIKELY(is_rope(s)) ? str_rope_code(s, n) : str_code(s, n); }
 
 INLINE B suits_rope(u64 length) { return length > (STRESSING && stress.seed > 1 && !stress.below(4) ? MAX_COPIED : MAX_SMALL) && program.has_ropes && !is_prebuilding; }
@@ -216,6 +255,16 @@ OUTLINE P rope_of(u64 count, P* parts, u64 longest) {
   if (P back = ++longest < count ? piece_of(count - longest, parts + longest) : EMPTY; LEN(back)) sum = join(sum, back);
   // The result is new in any case.
   return sum != main ? sum : is_rope(main) ? join(main, EMPTY) : start_of_flat(main, LEN(main));
+}
+// Or null, and then it is flat.
+OUTLINE P slice_for_lack_of_room(P s, u64 from, u64 length) {
+  if (gets_flat(s)) return 0;
+  while (is_sum(s) && (from >= ROPE(s)->split || from + length <= ROPE(s)->split))
+    s = R_P(from < ROPE(s)->split ? ROPE(s)->left : (from -= ROPE(s)->split, ROPE(s)->right));
+  if (length <= MAX_COPIED) return copy_range(DESK.window, IS_WIDE(s), s, from, length), IS_WIDE(s) ? str_narrowed(DESK.window, length) : str_latin1(DESK.window, length);
+  if (!is_rope(s)) return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, DATA(s) + (from << IS_WIDE(s)), length);
+  P copy = str_new(length, IS_WIDE(s));
+  return copy_range(DATA(copy), IS_WIDE(s), s, from, length), copy;
 }
 // Or null, if it has to be flattened.
 OUTLINE P slice_of_rope(P s, u64 from, u64 length) {

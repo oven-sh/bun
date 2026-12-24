@@ -15,6 +15,12 @@ INLINE void flatten(auto s) {
   if (UNLIKELY(is_rope(s))) flatten_rope((P)s);
   if (is_rope(s)) __builtin_unreachable();
 }
+// The same at the start of an operation, where nothing is half done. It may collect.
+RARE __attribute__((preserve_most)) void flatten_rope_first(P);
+INLINE void flatten_first(auto s) {
+  if (UNLIKELY(is_rope(s))) flatten_rope_first((P)s);
+  if (is_rope(s)) __builtin_unreachable();
+}
 #define CHARS(s) (flatten(s), DATA(s))
 
 INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }
@@ -172,7 +178,7 @@ struct Growth {
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < TOO_LONG) room = lasting_room(length, wide, room);
-    if (UNLIKELY(room > 1 << 20) && lean.is_on) room = affordable_room(length << wide, room << wide) >> wide;
+    if (UNLIKELY(room > MAX_SMALL) && is_near_end((length + room) << wide)) room = affordable_room(length << wide, room << wide) >> wide;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);
   }
@@ -196,7 +202,7 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   i64 length = i64_min(to, LEN(s)) - from;
   if (length <= 1) return length == 1 ? str_unit(str_lone_code(s, from)) : EMPTY;
   if (length == LEN(s)) return unowned(s);
-  if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) : 0) return slice;
+  if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) ?: slice_for_lack_of_room(s, from, length) : 0) return slice;
   P data = CHARS(s) + (from << IS_WIDE(s));
   if (length <= 16 && !IS_WIDE(s)) return length < least_fresh_slice() ? shared_short_text(data, length) : str_short(CHUNK(data), length);
   if (length > 24) {
@@ -330,7 +336,7 @@ OUTLINE P concat(u64 count, P* parts) {
     return out;
   }
   u64 after = length - before - LEN(main);
-  if (is_rope(main) && (grows_in_pieces(main, length) || !is_ripe(main))) return rope_of(count, parts, longest);
+  if (is_rope(main) && (grows_in_pieces(main, length) || !is_ripe(main) || !gets_flat(main))) return rope_of(count, parts, longest);
   flatten(main);
   // A small piece is copied all the same, or it would keep the whole buffer.
   if (Growth sum { main, before, LEN(main), length, wide }; !longest && EXTRA(sum.buffer) & BUFFER && !sum.growing && after < LEN(main) / 4 && LEN(main) >= LEN(sum.buffer) / 2)
@@ -340,6 +346,8 @@ OUTLINE P concat(u64 count, P* parts) {
   // A huge string that grows by half at once gains nothing from a buffer.
   if (!fits && (!sum.outgrows() || (length > (STRESSING ? 4 * MAX_SMALL : 2 * HUGE_TEXT) && 2 * length >= 3ul * LEN(main)) || grows_in_pieces(main, length)))
     if ((suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
+  // It may never be read.
+  if (!fits && UNLIKELY(length > HUGE_TEXT) && suits_rope(length) && !finds_room((length + length / 32) << wide)) return rope_of(count, parts, longest);
   if (!fits) sum.move(str_new);
   at = (sum.data - DATA(sum.buffer)) >> wide;
   for (u64 n = 0; n < count; at += LEN(parts[n++]))
@@ -467,6 +475,19 @@ static P str_extend(P a, P b, P own) {
   return LIKELY(!IS_WIDE(b) && !is_rope(b) && grows_own(a, right)) ? (copy_chunks(DATA(a) + left, DATA(b), right), a) : str_extend_any(a, b, own);
 }
 
+[[clang::preserve_most]] RARE B lacks_room_to_compare(P s, P part) {
+  auto is_plain = [](P s) { return !is_rope(s) || is_sum(s); };
+  auto stays = [](P s) { return is_rope(s) && !flattens_in_place(s); };
+  return is_plain(s) && is_plain(part) && cannot_get_pages_for(is_rope(s) * size_when_flat(s) + is_rope(part) * size_when_flat(part) + ROOM_FOR_ERROR) && (stays(s) || stays(part));
+}
+RARE B matches_in_pieces(P s, P part, u64 at) {
+  constexpr u64 STEP = 1024;
+  alignas(16) char ours[2 * STEP + 32], theirs[2 * STEP + 32];
+  u32 wide = IS_WIDE(s) | IS_WIDE(part);
+  for (u64 n = 0, count; (count = std::min(STEP, LEN(part) - n)); n += count)
+    if (copy_range(ours, wide, s, at + n, count), copy_range(theirs, wide, part, n, count); memcmp(ours, theirs, count << wide)) return false;
+  return true;
+}
 OUTLINE B str_matches_any(P s, P part, i64 at) {
   // Compressed strings have their hashes.
   if (UNLIKELY(is_rope(part)) && LEN(s) == LEN(part) && EXTRA(s) >> 3 && EXTRA(part) >> 3 && (EXTRA(s) ^ EXTRA(part)) >> 3) return false;
@@ -474,6 +495,7 @@ OUTLINE B str_matches_any(P s, P part, i64 at) {
   Sequence window { {}, LEN(part), P_R(DESK.window), IS_WIDE(s) };
   if (UNLIKELY(is_rope(s)) && fills_window(s, at, LEN(part))) s = (P)&window, at = 0;
   if (UNLIKELY(stays_shelved(s) || stays_shelved(part))) return matches_on_shelf(s, part, at);
+  if (UNLIKELY(is_rope(s) || is_rope(part)) && (lacks_room_to_compare(s, part) || (STRESSING && stress.seed && is_sum(s) && !is_rope(part) && !stress.below(4)))) return matches_in_pieces(s, part, at);
   flatten(s), flatten(part);
   if (IS_WIDE(s) == IS_WIDE(part)) return same_bytes(DATA(s) + (at << IS_WIDE(s)), DATA(part), LEN(part) << IS_WIDE(s));
   for (u64 n = 0; n < LEN(part); n += 8)
@@ -554,6 +576,35 @@ RARE i64 str_find_between(P s, P part, u64 from, u64 to, B is_last) {
     : is_last ? highway_memrmem((u8*)start, to - from, bytes, LEN(part)) : hit ? hit - start : -1;
   return found < 0 ? -1 : from + found;
 }
+// A search cannot collect. So it leaves a sum as it is if a copy would have to wait for that, or if it is huge and may not be read again.
+[[clang::preserve_most]] RARE B is_searched_in_pieces(P s, P part) {
+  u64 bytes = size_when_flat(s);
+  if (!is_sum(s) || LEN(part) - 1u >= MAX_COPIED / 2) return false;
+  if (STRESSING && stress.seed && !stress.below(4)) return true;
+  if (!is_shallow(s, 5)) return cannot_get_pages_for(bytes + ROOM_FOR_ERROR) && !flattens_in_place(s);
+  if (flattens_in_place(s)) return false;
+  return (LEN(s) > HUGE_TEXT && is_seldom_read(s, LEN(s))) || lacks_pages_for(bytes + ROOM_FOR_ERROR) || is_collection_urgent(bytes);
+}
+// Of a match that lies between these two positions.
+RARE i64 find_in_pieces(P s, P part, i64 from, i64 to, B is_last) {
+  // A seam has the matches that cross from the left piece into the right one.
+  struct Stretch { P piece; i64 start, from, to; B is_seam; };
+  WTF::Vector<Stretch, 12> rest;
+  auto add = [&](Stretch s) { if (s.to - s.from >= LEN(part)) rest.append(s); };
+  for (add({ s, 0, from, to }); rest.size();) {
+    auto [piece, start, from, to, is_seam] = rest.takeLast();
+    if (is_sum(piece) && !is_seam) {
+      i64 split = start + ROPE(piece)->split, reach = LEN(part) - 1;
+      Stretch sides[] = { { R_P(ROPE(piece)->left), start, from, i64_min(to, split) }, { R_P(ROPE(piece)->right), split, i64_max(from, split), to } };
+      add(sides[!is_last]), add({ piece, start, i64_max(from, split - reach), i64_min(to, split + reach), true }), add(sides[is_last]);
+      continue;
+    }
+    Sequence seam { {}, to - from, P_R(DESK.window), IS_WIDE(piece) };
+    if (is_seam) copy_range(DESK.window, IS_WIDE(piece), piece, from - start, to - from), piece = (P)&seam, start = from;
+    if (i64 at = (flatten(piece), str_find_between(piece, part, from - start, to - start, is_last)); at >= 0) return start + at;
+  }
+  return -1;
+}
 OUTLINE i64 str_find_any(P s, P part, i64 from) {
   from = i64_min(i64_max(from, 0), LEN(s));
   if (!LEN(part)) return from;
@@ -567,6 +618,7 @@ OUTLINE i64 str_find_any(P s, P part, i64 from) {
     if (i64 at = str_find_any(left, part, from); at >= 0 && at + LEN(part) <= ROPE(s)->split) return at;
     else from = i64_max(from, (i64)ROPE(s)->split - LEN(part));
   }
+  if (UNLIKELY(is_rope(s)) && is_searched_in_pieces(s, part)) return find_in_pieces(s, part, from, LEN(s), false);
   flatten(s), flatten(part);
   if (!IS_WIDE(s) && !IS_WIDE(part)) {
     for (u64 last = LEN(part) - 1, misses = 0, far = is_bulk(LEN(s) - from - 64) ? from + 64 : UINT32_MAX; last && misses < 64 && from < far;) {
@@ -610,6 +662,7 @@ INLINE i64 str_find(P s, P part, i64 from) {
   return LIKELY(from >= LEN(s)) ? -1 : str_find_any(s, part, from);
 }
 OUTLINE i64 str_find_last_any(P s, P part, i64 at) {
+  if (UNLIKELY(is_rope(s)) && is_searched_in_pieces(s, part)) return find_in_pieces(s, part, 0, i64_min(at, (i64)LEN(s) - LEN(part)) + LEN(part), true);
   flatten(s), flatten(part);
   at = i64_min(at, (i64)LEN(s) - LEN(part));
   for (i64 far = at - 256, patience = patience_for(part); at >= 0 && LEN(part);) {
@@ -806,7 +859,7 @@ OUTLINE P str_wide_case(P s, u16 first) {
   return all > 127 ? fill((u16*)(out + 16)) : fill(out + 16), out;
 }
 OUTLINE P str_case_any(P s, B upper) {
-  flatten(s);
+  flatten_first(s);
   u8 first = upper ? 'a' : 'A';
   if (UNLIKELY(IS_WIDE(s))) return str_wide_case(s, first);
   u64 length = LEN(s);
@@ -1876,7 +1929,7 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
 // A program is its number of groups, a set with the characters a match can start with, the instructions,
 // and the address of its compiled form or 0. In front of that may be the source in UTF-16, its length, and a bit for each letter among the flags.
 OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
-  flatten(s);
+  flatten_first(s);
   if (UNLIKELY(((i32*)BYTES_OF(pattern))[1] == YARR_MARK)) return yarr_search(pattern, s, from, sticky);
   note_search(pattern, s);
   const i32 *code = (i32*)BYTES_OF(pattern), *first = code + 1, *start = first + first[1];

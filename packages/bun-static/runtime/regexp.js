@@ -1129,6 +1129,7 @@ implement(String.prototype, {
       if (__catches && s.length >= 2 ** 29 && !(limit <= 2 ** 29)) needPieces(s, text);
       if (s.length > 7 && limit === undefined) {
         if (__inParts && s.length > HUGE / 8 && !text) needRoom(8 * s.length);
+        needRoomToRead(s);
         $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
         from = $c_str_split(out, s, text);
       }

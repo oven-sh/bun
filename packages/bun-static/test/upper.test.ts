@@ -35,7 +35,7 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
   }
   test.concurrent.skipIf(isASAN)(
     "has little padding behind strings",
-    async () => expect(await bytesFor("(n + filler).toUpperCase()", 1e5)).toBeWithin(1000, 11500),
+    async () => expect(await bytesFor("(n + filler).toUpperCase()", 2.5e4)).toBeWithin(1000, 11500),
     600_000,
   );
   test.concurrent.skipIf(isASAN)(

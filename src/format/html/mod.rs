@@ -96,16 +96,29 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         .map(|(_, parser)| *parser)
 }
 
-/// True if `text` starts with a `<`, or has only tags of a template language before it.
+/// True if `text` starts with a `<`, or has only front matter and tags of a template language before it.
 pub fn starts_with_tag(text: &[u8]) -> bool {
-    let mut rest = strings::without_utf8_bom(text).trim_ascii_start();
+    let text = strings::without_utf8_bom(text);
+    let front_matter_end = front_matter::parse(text).map_or(0, |it| it.end);
+    let mut rest = text[front_matter_end..].trim_ascii_start();
     while !rest.starts_with(b"<") {
-        let tag = (printer::Words::TAGS.iter()).find(|it| rest.starts_with(it.0));
-        let Some((_, after)) = tag.and_then(|it| strings::split_once(rest, it.1)) else {
+        let Some((_, closing)) = (printer::Words::TAGS.iter()).find(|it| rest.starts_with(it.0))
+        else {
             return false;
         };
+        // `{{!-- {{a}} --}}` ends behind its dashes.
+        let needs_dashes = rest.starts_with(b"{{!--") || rest.starts_with(b"{{~!--");
+        loop {
+            let Some((before, after)) = strings::split_once(rest, closing) else {
+                return false;
+            };
+            rest = after;
+            if !needs_dashes || before.ends_with(b"--") || before.ends_with(b"--~") {
+                break;
+            }
+        }
         // `{{{ a }}}`
-        rest = after.strip_prefix(b"}").unwrap_or(after).trim_ascii_start();
+        rest = rest.strip_prefix(b"}").unwrap_or(rest).trim_ascii_start();
     }
     true
 }

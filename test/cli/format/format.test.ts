@@ -7963,6 +7963,9 @@ try {
       "e.cs.hbs": `<p>${text}</p>`,
       "f.de.hbs": `{{#if a}}\n  <p>${text}</p>\n{{/if}}`,
       "g.partial.hbs": `{{{a}}}\n<p>${text}</p>`,
+      "h.partial.hbs": `{{!-- {{> a}} --}}\n<p>${text}</p>`,
+      "i.partial.hbs": `{{~!-- {{{a}}} --~}}\n<p>${text}</p>`,
+      "j.de.hbs": `---\na: b\n---\n\n<p>${text}</p>`,
     });
     const files = { ...kept, ...html("a   b") };
     const result = await format(files, [], { reads: Object.keys(files) });

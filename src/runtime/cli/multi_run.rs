@@ -828,12 +828,20 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             }
         }
 
+        let is_missing = |pattern: &[u8]| {
+            let mut scripts = matched_packages.iter().flat_map(|pkg| pkg.scripts.keys());
+            !scripts.any(|script| matches_glob(pattern, script))
+        };
+        let missing: Vec<&[u8]> = (script_names.iter().map(|n| &**n))
+            .filter(|&name| is_missing(name))
+            .collect();
+        // Behind a script name, where npm takes it, the flag is among the names.
+        let if_present = ctx.if_present || missing.contains(&&b"--if-present"[..]);
+        if !missing.is_empty() && !if_present {
+            selected.error_script_not_found(ctx, &workspace_selection::quote_patterns(&missing));
+        }
         if configs.is_empty() {
-            if ctx.if_present {
-                Global::exit(0);
-            }
-            let names: Vec<&[u8]> = script_names.iter().map(|n| &**n).collect();
-            selected.error_script_not_found(ctx, &workspace_selection::quote_patterns(&names));
+            Global::exit(0);
         }
     } else {
         // Single-package mode: use the root package.json

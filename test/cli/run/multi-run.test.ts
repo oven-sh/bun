@@ -2090,6 +2090,46 @@ describe("workspace integration", () => {
     expect(r.exitCode).toBe(0);
   });
 
+  test.each([
+    { flags: ["--parallel", "--filter", "*"], names: ["build", "tset"], missing: '"tset"' },
+    { flags: ["--sequential", "--filter", "*"], names: ["tset", "build"], missing: '"tset"' },
+    { flags: ["--parallel", "--filter", "*"], names: ["build", "tset:*", "lint"], missing: '"tset:*"' },
+    { flags: ["--parallel", "--filter", "*"], names: ["build", "--fix"], missing: '"--fix"' },
+    { flags: ["--parallel", "--workspaces"], names: ["b*", "tset:*"], missing: '"tset:*"' },
+  ])("$flags $names fails on the name that no package has", async ({ flags, names, missing }) => {
+    using dir = makeWorkspace("mr-ws-one-missing", {
+      "pkg-a": { build: `echo a-built` },
+      "pkg-b": { lint: `echo b-linted` },
+    });
+    const [strict, ifPresent] = await Promise.all([
+      runMulti(["run", ...flags, ...names], String(dir)),
+      runMulti(["run", "--if-present", ...flags, ...names], String(dir)),
+    ]);
+    expect(strict.stderr).toStartWith(`error: Script ${missing} not found in 2 `);
+    expect(strict.stdout).toBe("");
+    expect(strict.exitCode).toBe(1);
+    expectPrefixed(ifPresent.stdout, "pkg-a:build", "a-built");
+    expect(ifPresent.exitCode).toBe(0);
+  });
+
+  test("--filter takes --if-present behind the names", async () => {
+    using dir = makeWorkspace("mr-ws-if-present-last", { "pkg-a": { build: `echo a-built` } });
+    const r = await runMulti(["run", "--parallel", "--filter", "*", "build", "lint", "--if-present"], String(dir));
+    expectPrefixed(r.stdout, "pkg-a:build", "a-built");
+    expect(r.exitCode).toBe(0);
+  });
+
+  test("--filter runs names that different packages have", async () => {
+    using dir = makeWorkspace("mr-ws-split", {
+      "pkg-a": { build: `echo a-built` },
+      "pkg-b": { lint: `echo b-linted` },
+    });
+    const r = await runMulti(["run", "--parallel", "--filter", "*", "build", "lint"], String(dir));
+    expectPrefixed(r.stdout, "pkg-a:build", "a-built");
+    expectPrefixed(r.stdout, "pkg-b:lint", "b-linted");
+    expect(r.exitCode).toBe(0);
+  });
+
   test("--workspaces errors when a package is missing the script", async () => {
     using dir = makeWorkspace("mr-ws-missing-err", {
       "pkg-a": { build: `echo a-ok` },

@@ -203,6 +203,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   has_room_for_bytes: native("i", T.make(T.BOOL)),
   has_room: native("i", T.make(T.BOOL)),
   has_free_kilobytes: native("i", T.make(T.BOOL)),
+  should_leave_heap: native("i", T.make(T.BOOL)),
+  count_copy: native("i", VOID),
   dyn_trace_tables: native("i", T.INT32),
   dyn_name_loose: native("i", T.INT32),
   dyn_dead_handle: native("", T.INT32),

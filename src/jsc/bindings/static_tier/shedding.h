@@ -33,6 +33,14 @@ RARE void review_room(void) {
   conceded_room = WANTED_ROOM - usual, reviewed_pages = state.used_pages, review_step = 128 + room / 16 / PAGE;
 }
 static B has_free_kilobytes(u64 count) { return !is_short_of(count << 10) || could_extend_heap(count << 10); }
+INLINE B lacks_room_beside_heap(u64 bytes);
+// Whether output that waits had better be copied out. Others may share the original, and it stays until a collection. So the heap must be what would end first.
+static B should_leave_heap(u64 bytes) {
+  constexpr u64 room = HEAP_END - HEAP - (1 << 30);
+  return state.used_pages * PAGE > 1 << 30 && !has_free_kilobytes(room >> 10) && !lacks_room_beside_heap(room + bytes) && has_memory_for(room + bytes);
+}
+// After such a copy. Many in a row allocate nothing here, so nothing else would free their originals. It may collect.
+static void count_copy(u64 bytes) { if ((fresh_bytes += bytes) > FIRST_CHECK) expect_memory(0); }
 // Before the program takes on more work. It may collect. Returns how often it has found the heap too full.
 static i64 shed_load(void) {
   if (UNLIKELY(page_top * PAGE + WANTED_ROOM > std::max(heap_end(), HEAP_END)) && std::abs((i64)state.used_pages - reviewed_pages) >= review_step && !STRESSING) review_room();

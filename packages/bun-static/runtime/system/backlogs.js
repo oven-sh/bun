@@ -16,6 +16,7 @@ class Backlog {
     if (!this.#id) this.#token = $prelude.whenUnused(releaser((this.#id = $sys.backlogOpen())), true);
     // Equal bytes then fall into equal pieces, whatever part of a buffer or a text they are, and whatever head is before them.
     $sys.backlogAdd(this.#id, bytes, from, require("./copies").sizeBehind(bytes));
+    $prelude.countCopy(bytes.length - from);
     return ((this.length += bytes.length - from), this);
   }
   // As writeSome and tlsWrite. What they take is removed.

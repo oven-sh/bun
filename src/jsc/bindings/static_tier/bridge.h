@@ -550,12 +550,15 @@ OUTLINE void note_kept_buffer(i32 id) {
   if (BRIDGE.kept_by_jobs.size() > 2 * BRIDGE.wrappers.size()) BRIDGE.kept_by_jobs.removeIf([](u64 key) { return !BRIDGE.wrappers.contains(key); });
   BRIDGE.kept_by_jobs.add(table_key(id));
 }
-// Whether it is a copy whose properties a script may have changed.
+// JSWrapperObject has no ClassInfo of its own, so `inherits` would take any object for one.
+extern "C" bool JSC__JSWrapperObject__isInstance(JSC::EncodedJSValue);
+// Whether it is a copy whose properties a script may have changed. A twin and a likeness have an id too, but the engine has made their members.
 static B may_have_properties(JSObject* o) {
   if (!o->structure()->didTransition()) return false;
   auto type = o->type();
-  B is_copied = JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSPromiseType || o->inherits<JSC::JSWrapperObject>();
-  JSValue id = is_copied || uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o) ? static_id(o) : JSC::jsUndefined();
+  B is_copied = JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSPromiseType || type == JSC::JSDateType || type == JSC::RegExpObjectType
+    || type > JSC::LastJSCObjectType || o->inherits<Bun::Bindgen::Generated::JSTextEncoder>() || JSC__JSWrapperObject__isInstance(JSValue::encode(o));
+  JSValue id = is_copied ? uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->get(o) : JSC::jsUndefined();
   return id.isNumber() && id.asNumber() > 0;
 }
 // Static code gets what has changed in the copies since those marks.

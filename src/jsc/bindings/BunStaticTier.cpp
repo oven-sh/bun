@@ -15,6 +15,7 @@
 #include "ErrorStackTrace.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedEventTarget.h"
+#include "GeneratedTextEncoder.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"

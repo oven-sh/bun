@@ -34,6 +34,7 @@ const MODES = {
   records: ["--no-bundle", "--sealed", "--without", "inference", "--with", "records"],
   parts: ["--without", "inference"],
   open: ["--without", "closed"],
+  inferred: ["--without", "closed,parts"],
   dynamic: ["--without", "closed,layouts"],
   closed: [],
 };
@@ -53,6 +54,11 @@ const storesWith = (hasEngine: boolean) => (below: Below, mode: string) => ({
   training: [0, 100000, 20, below(2) * below(6)],
   argumentsFor: (scale: number) => [below(1e9), 10000 * scale, (2 << below(4)) * scale],
 });
+const stepsOf = (file: string, steps: number) => (below: Below) => ({
+  source: readFileSync(join(import.meta.dir, file), "utf8"),
+  training: [below(1e6), steps],
+  argumentsFor: (scale: number) => [below(1e6), steps * scale],
+});
 const GENERATORS: Record<string, (below: Below, mode: string) => Program> = {
   stores: storesWith(false),
   engine: storesWith(true),
@@ -71,6 +77,8 @@ const GENERATORS: Record<string, (below: Below, mode: string) => Program> = {
     training: [below(1e6), 30 << below(8)],
     argumentsFor: scale => [below(1e6), 300 * scale],
   }),
+  shortage: stepsOf("gc/shortage.mjs", 10000),
+  trays: stepsOf("gc/trays.mjs", 30000),
   graphs: (below, mode) => ({
     source: graphs.generate(below(1e9), mode !== "closed"),
     training: [0, 1000],
@@ -83,13 +91,13 @@ function padding() {
   const [texts, functions] = [list(170, n => `"${String(n).padEnd(1e5, "x")}"`), list(4300, n => `x => x + ${n}`)];
   return `if (${functions}.some(f => f(1) < 0)) console.log(${texts});\n`;
 }
-const PLANS =
-  `stores profiled, stores closed, waits profiled, stores profiled, stores sealed, stores open, engine profiled, lifetimes profiled, stores large,
+const PLANS = `shortage inferred, trays closed, shortage sealed,
+  stores profiled, stores closed, waits profiled, stores profiled, stores sealed, stores open, engine profiled, lifetimes profiled, stores large,
   stores closed, stores parts, stores profiled, graphs profiled, stores dynamic, lifetimes closed, stores profiled, engine sealed, stores records,
   stores closed, stores profiled, graphs closed, engine open, lifetimes sealed, stores profiled, lifetimes open, texts profiled, texts parts,
-  waits profiled, waits open, waits large, waits sealed, waits parts, waits records, waits guarded`
-    .split(/,\s+/)
-    .filter(plan => RegExp(process.env.PLANS ?? "").test(plan));
+  waits profiled, waits open, waits large, waits sealed, waits parts, waits records, waits guarded, shortage profiled`
+  .split(/,\s+/)
+  .filter(plan => RegExp(process.env.PLANS ?? "").test(plan));
 
 /** As "Count" in inspector.h. */
 const COUNTS = [
@@ -205,5 +213,4 @@ await inParallel(async n => {
   const end = left() - Math.max(start - left(), 10);
   while (again && left() > (end < 45 ? 0 : end) && (await again()));
 });
-// These programs seldom or never get to the last ones. Those of ../fuzzers/memory/mixes.ts are made for that.
-finish(...(process.env.PLANS || process.env.SUBJECTS ? [] : COUNTS.slice(0, COUNTS.indexOf("trays"))));
+finish(...(process.env.PLANS || process.env.SUBJECTS ? [] : COUNTS));

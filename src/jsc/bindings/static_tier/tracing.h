@@ -1403,7 +1403,8 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   // Each collection reads all of the stack.
   until_collection = allowance = i64_max(allowance, (2 << HAS_PARTS) * (state.stack_top - (u64)__builtin_frame_address(0)));
 }
-OUTLINE void mark_and_sweep(u32 reason) {
+// The stack is searched from "frame" on. ARM64 saves registers above the frame pointer, and the sizes that "collect" has left in those pass for addresses.
+OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   Survivors &once = survived_once, &twice = survived_twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
@@ -1433,8 +1434,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
-  hide_weak_lists(m), mark_roots(m, (P)__builtin_frame_address(0));
-  if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, (P)__builtin_frame_address(0));
+  hide_weak_lists(m), mark_roots(m, frame);
+  if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();

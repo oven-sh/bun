@@ -6,7 +6,7 @@
 //
 // The invariant: a page that is asleep has not changed since a rest, so it only has old cells, and those only hold old ones.
 // A full collection takes the cells of dormant pages for alive, and what they hold for roots. It may read such a page, but never has to.
-// A review is a full collection that is told nothing of this. It wakes what it reads, so the pages that it frees are never expanded.
+// A review is a full collection that is told nothing of this. It wakes what it reads and the neighbors, so most pages that it frees are never expanded.
 //
 // Someone at a terminal would wait for each page that the next key wakes. So there, the warmest stay awake: those that the latest work or earlier keys have used.
 //
@@ -20,6 +20,7 @@ class Dormancy {
 
   // Out of 16 pages, how many may stay awake for their warmth.
   static constexpr u64 WARM_SHARE = 6;
+  static constexpr u64 MOST_REVIEWED_FOR_KEYS = (24 << 20) / PAGE;
   // What a page gets for each recent cell, for each other cell that such a one holds, and at most for both. Then what it has once a key has woken it.
   static constexpr u8 RECENT_WARMTH = 4, HELD_WARMTH = 1, MOST_GUESSED = 127, KEY_WARMTH = 255;
 
@@ -62,6 +63,7 @@ class Dormancy {
   B may_have_garbage = false, is_doubtful = false;
   // Whether this rest has woken pages only to look at them. They have been drowsy for long enough before.
   B has_reviewed = false;
+  B owes_review = false;
   // The last key before the last rest, at which warmth has faded.
   MonotonicTime faded_at;
   i64 stress_credit = 4000;
@@ -191,6 +193,7 @@ class Dormancy {
 
   // Warmth. It is only a guess, and nothing but time depends on it.
 
+  static B is_answering(void) { return typed_at && MonotonicTime::now() < typed_at + 50_ms; }
   void warm_up(u64 n, u8 more) { warmth[n] = std::max<u32>(warmth[n], std::min<u32>(warmth[n] + more, MOST_GUESSED)); }
   void spread_warmth(void) {
     // It lasts through any wait.
@@ -255,7 +258,7 @@ class Dormancy {
   void compress(u64 from, u64 to) {
     if (!protect(from, to, PROT_READ | has_guards * PROT_WRITE)) return wake(from, to);
     alignas(16) char contents[PAGE];
-    if (!dormant) dormant_since = earned(), may_have_garbage = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
+    if (!dormant) dormant_since = earned(), may_have_garbage = owes_review = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
     for (u64 n = from; n < to; n++) {
       memcpy(contents, PAGE_START(n), PAGE);
       if (Page& page = state.pages[n]; page.size) {
@@ -298,7 +301,13 @@ class Dormancy {
     if (reason & (COMPLETELY | SHELVING) || (reason & (FOR_OWNERS | ON_REQUEST) && !is_resting) || question || symbol_search || is_pressed || is_crowded()) return true;
     if (STRESSING) return !stress.below(16);
     // The program has been at work among them, so the others may well have died. Taking those for alive would let the heap grow by as much again.
-    if (most_dormant - dormant > most_dormant / (is_resting ? 2 : 4) || (!is_resting && typed_at != faded_at)) return true;
+    if (most_dormant - dormant > most_dormant / (is_resting ? 2 : 4)) return true;
+    // Work among warm pages wakes few others. Unless a review adds little to this pause, and no key waits for it, it is left to the next rest.
+    if (!is_resting && typed_at != faded_at) {
+      if (dormant < std::min<u64>(pages_in_use() / 2, MOST_REVIEWED_FOR_KEYS) && !is_answering()) return true;
+      owes_review = true;
+    }
+    if (is_resting && owes_review && paid_at + dormant * (PAGE_COST + FAULT_COST) <= earned()) return true;
     if (was_doubtful && !is_held_stale()) return doubted_pages = pages_in_use(), true;
     // The new ones may have replaced the others.
     if (is_resting && dormant > first_sleepers * 3 / 2 + LEAST_PAGES) return true;
@@ -327,7 +336,7 @@ public:
     if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;
     u64 from = address / PAGE, to = from + 1;
-    if (typed_at && !is_collecting && !is_resting && MonotonicTime::now() < typed_at + 50_ms) warmth[from] = KEY_WARMTH;
+    if (!is_collecting && !is_resting && is_answering()) warmth[from] = KEY_WARMTH;
     // A review is likely to read the neighbors too, and a fault takes longer than to expand a page.
     if (constexpr u64 GROUP = 16; page_sleep != stages) {
       while (from % GROUP && stages[from - 1]) from--;
@@ -355,6 +364,7 @@ public:
   }
   // Right after a collection that has made all cells old.
   void doze(void) {
+    f64 delay = std::exchange(has_reviewed, false) ? 0 : 1100;
     sigset_t blocked;
     if (pthread_sigmask(SIG_BLOCK, nullptr, &blocked) || sigismember(&blocked, SIGSEGV)) return;
     find_exposed();
@@ -375,7 +385,7 @@ public:
       std::fill(join_delays + from / PER_HUGE_PAGE, join_delays + (n - 1) / PER_HUGE_PAGE + 1, 16);
       if (!is_protected) return wake_drowsy();
     }
-    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + (std::exchange(has_reviewed, false) ? 0 : 1100);
+    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + delay;
     if (STRESSING) stress_credit -= 16 + 3 * count, compress(stress.below(4) ? count : stress.below(count + 1));
   }
   // While the loop has nothing else to do. Returns the milliseconds until it should ask again.

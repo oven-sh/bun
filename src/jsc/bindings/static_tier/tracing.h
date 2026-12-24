@@ -1145,6 +1145,7 @@ static void mark_roots(Marker& m, P frame) {
   HAS_PARTS ? m.guess(UNTYPED(V, R_P(parts.thrown))) : mark_regions(m);
   if (m.is_young()) for (Address p : recent_prototypes) m.mark(p);
   mark_variables(m);
+  if (has_lent_rooms) for (drop_unused_rooms(); auto& room : *lent_rooms) m.guess(is_outside(room.cell) ? outside->keeper_at(room.cell) : P_R(room.cell));
   if (the_bridge) mark_bridge(m);
   if (HAS_WASM) mark_running_wasm(m);
   if (prebuild && !has_finished) mark_prebuild(m);

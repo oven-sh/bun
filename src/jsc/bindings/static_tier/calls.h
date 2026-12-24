@@ -73,17 +73,19 @@ static V part_encode_piece(V text, V start, V bytes) {
   return part_push(both, i64_V(at)), part_push(both, i64_V(size)), both;
 }
 // It uses up the bytes.
-static V buffer_with(std::span<const u8> given, B is_plain = false) {
-  V bytes = is_plain ? new_bytes(U8_TAG, parts.bytes_prototype, given.size()) : new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
+static void copy_result(P to, std::span<const u8> given) {
   // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
   NO_ROOT MonotonicTime last_huge;
   B drops = given.size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(given.size() / 250e6) < MonotonicTime::now();
   drops = drops || (given.size() >= 64 * MB && is_much(given.size()));
   for (u64 at = 0, step = 8 * MB; at < given.size(); at += step) {
     const u8* from = given.data() + at;
-    if (memcpy(BYTES_OF(bytes) + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
+    if (memcpy(to + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
   }
-  return bytes;
+}
+static V buffer_with(std::span<const u8> given, B is_plain = false) {
+  V bytes = is_plain ? new_bytes(U8_TAG, parts.bytes_prototype, given.size()) : new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
+  return copy_result(BYTES_OF(bytes), given), bytes;
 }
 // What "readInput" has read without being given room, as a Buffer or a Uint8Array.
 static V part_take_input(V wants_buffer) {
@@ -119,11 +121,17 @@ OUTLINE V list_of_items(std::span<const u64> words) {
   }
   return list;
 }
+OUTLINE V value_of_room(const Natives::Block& room) {
+  if (room.kind != Natives::Block::Room) return P_V(take_room(room));
+  V bytes = buffer_with((P)room.start.get(), room.size);
+  return take_room(room), bytes;
+}
 // It uses up the bytes.
 static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<double>(&value.held)) return f64_V(purify(*x));
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
   if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
+  if (auto* x = room_in(value)) return value_of_room(*x);
   if (auto x = value.bytes()) return buffer_with(*x);
   if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());
   auto* items = std::get_if<Natives::List>(&value.held);
@@ -155,7 +163,7 @@ static V part_quick_hash(V kind, V input, V seed, V is_short) {
 static u64 room_for(const Natives::Value& value) {
   auto cell = [](u64 size) { return 32 + size + std::min(size, PAGE); };
   if (auto* x = std::get_if<String>(&value.held)) return x->length() < TOO_LONG ? cell(x->sizeInBytes()) : UPPER_END;
-  if (auto x = value.bytes()) return cell(goes_outside(x->size()) && makes_room_outside(x->size()) ? 0 : x->size());
+  if (auto x = value.bytes()) return cell(room_in(value) || (goes_outside(x->size()) && makes_room_outside(x->size())) ? 0 : x->size());
   auto* items = std::get_if<Natives::List>(&value.held);
   u64 size = items ? cell(8 * items->size()) : 0;
   if (items) for (auto& item : *items) size += room_for(item);

@@ -461,7 +461,9 @@ function isAmongManyCalls() {
 function answerLater(f) {
   const isFirst = !answeredCalls;
   answeredCalls = (answeredCalls + 1) | 0;
-  soon(isFirst ? () => void ((answeredCalls = 0), f()) : f);
+  // Threads may be waiting for rooms while the program deals with the earlier files.
+  const task = lateFileJobs ? () => void (callNative(Native.grantWishes), f()) : f;
+  soon(isFirst ? () => void ((answeredCalls = 0), task()) : task);
 }
 /** By the id of a job: who gets its reply, and what its thread is reading. */
 const fileJobs = new Map();
@@ -567,9 +569,10 @@ function bytesOfReply(count) {
   "use shared";
   const size = $c_native_take_number(0);
   if (size >= 0) {
-    if (size > HUGE) needRoomForBytes(size);
-    const bytes = $typed("Buffer", size >>> 0);
-    return ($c_native_take_bytes(0, bytes), bytes);
+    const isInHeap = $c_native_has_room();
+    if (size > HUGE && !isInHeap) needRoomForBytes(size);
+    const bytes = $typed("Buffer", isInHeap ? 0 : size >>> 0);
+    return (isInHeap ? $c_native_take_room(bytes) : $c_native_take_bytes(0, bytes), bytes);
   }
   if (count < 3) return;
   // What a pipe had comes as a copy in memory, if it is that much.
@@ -581,8 +584,8 @@ function bytesOfReply(count) {
   }
 }
 /**
- * "takeText", if any, may get the file as UTF-8. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
- * A thread reads a large file right into the heap, so that takes a second job unless the caches have its size.
+ * "takeText", if any, may get the file as UTF-8, or with "isBlob" if it is ASCII. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
+ * A huge file is never outside the heap, so that takes a second job unless the caches have its size.
  */
 function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const isAlone = !isAmongManyCalls();
@@ -593,7 +596,7 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
   const knownSize = hasSize ? $c_sys_status_field(SIZE_FIELD) : 0;
   if (fd === ENOENT) throwFileError(ENOENT, "open", path);
-  if (fd >= 0 && takeText && $c_sys_status_field(SIZE_FIELD) >= 16) {
+  if (fd >= 0 && takeText && !isBlob && $c_sys_status_field(SIZE_FIELD) >= 16) {
     const text = $c_sys_cached_text(fd, $c_sys_status_field(SIZE_FIELD) | 0);
     if (text !== undefined) return void takeText(text);
   } else if (fd >= 0) {
@@ -607,7 +610,7 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
   const readLarge = size => {
     if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
-    let blank = takeText && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
+    let blank = takeText && !isBlob && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
     if (takeText && blank !== undefined)
       return onThread("fill", path, textOnly(blank), 0, 0, fail, () => {
         const filled = textOnly(blank);
@@ -619,11 +622,12 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     const bytes = $typed("Buffer", size >>> 0);
     onThread("fill", path, bytes, 0, 0, fail, () => void ($c_native_take_number(0) ? takeBytes(bytes) : readAgain()));
   };
-  if (knownSize > 2 ** 18) return readLarge(knownSize);
-  onThread("readSmall", path, takeText ? "utf8" : "buffer", +isBlob, 0, fail, count => {
-    const text = takeText && $c_native_take_text(0);
+  if (knownSize > (answeredCalls + fileJobs.size ? 2 ** 28 : 2 ** 18)) return readLarge(knownSize);
+  onThread("readSmall", path, !takeText ? "buffer" : isBlob ? "text" : "utf8", +isBlob, 0, fail, count => {
+    const text = takeText && $c_native_take_content();
     if (takeText && text !== undefined) return void takeText(text);
     const size = $c_native_take_number(0);
+    if (size < 0) return readAgain();
     if (count < 3 || !(size >= 0)) return takeAll(count);
     readLarge(size);
   });

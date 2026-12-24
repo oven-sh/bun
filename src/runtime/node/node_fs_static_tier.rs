@@ -319,7 +319,7 @@ fn read_file(
     takes_ascii: bool,
     reply: &Reply,
 ) -> Maybe<()> {
-    const MAX_SIZE: i64 = 16 << 20;
+    const MAX_SIZE: i64 = 256 << 20;
     let takes_utf8 = args.encoding == Encoding::Utf8;
     if Bun__StaticFiles__worksForServer()
         && (takes_utf8 || args.encoding == Encoding::Buffer)

@@ -53,8 +53,16 @@ inline bool has(Arguments given, Bytes bytes)
 
 // Bytes from another allocator, which would take long to copy. Nothing else has them.
 struct Block {
+    // Or a room in the heap, which can become that as it is. See rooms.h.
+    enum Kind : size_t {
+        Foreign,
+        Room,
+        ASCII,
+        UTF8,
+    };
     std::shared_ptr<uint8_t> start;
-    size_t size;
+    size_t size : 62;
+    Kind kind : 2 = Foreign;
 };
 
 // An array of many small items in one block, for programs in parts. Each is its kind, a number, and that many bytes if it has any.
@@ -224,6 +232,7 @@ inline const struct Runtime {
     Level (*levelOfHeap)();
     void (*check)();
     void (*relieve)();
+    std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
 }* runtime;
 }
 namespace Loop {
@@ -240,6 +249,8 @@ bool hasServer();
 inline unsigned pacedJobs;
 // While there are any, this comes before a synchronous call. It takes the arguments of fileJob.
 void finishReadsBefore(Arguments call);
+// For a job that is about to read a large file. Null unless the loop answers soon.
+std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);

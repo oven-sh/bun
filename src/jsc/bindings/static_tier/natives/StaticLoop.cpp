@@ -419,6 +419,7 @@ struct Job : std::vector<Argument> {
     Arguments call() const { return Arguments(*this).subspan(2); }
 };
 static thread_local Job* jobOfThread;
+static thread_local bool isInPool;
 extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
@@ -549,12 +550,24 @@ struct Pace {
     } inbox;
 };
 
+// See askForRoom. The thread has it on its stack.
+struct Wish {
+    size_t size;
+    bool isForText;
+    std::shared_ptr<uint8_t> room {};
+    std::atomic<uint32_t> isAnswered = 0;
+};
+
 struct Pool {
     // It spins briefly. A loop that sleeps for the lock loses the time of many small jobs.
     Pool() { *lock.native_handle() = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP; }
     static constexpr unsigned maxThreads = 16;
     bool isWaking = false;
     Pace pace;
+    std::vector<Wish*> wishes;
+    // Whether the loop has to look at those. And whether it has missed one since it last did.
+    std::atomic<bool> hasWishes = false;
+    bool isLoopAway = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
@@ -842,6 +855,7 @@ static void* runJobs(void* formerHelper)
 {
     // It may be notified after this thread has ended.
     auto& hasWork = *new std::condition_variable;
+    isInPool = true;
     std::unique_lock locker(pool().lock);
     for (pool().starting -= !formerHelper;; runNextJob(locker)) {
         pool().idle++;
@@ -942,6 +956,17 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
     findThread(locker);
 }
 
+static void grantWishes()
+{
+    if (!pool().hasWishes)
+        return;
+    std::unique_lock locker(pool().lock);
+    auto wishes = std::exchange(pool().wishes, {});
+    pool().hasWishes = pool().isLoopAway = false, locker.unlock();
+    for (auto* wish : wishes)
+        wish->room = Memory::runtime->lendRoom(wish->size, wish->isForText), wish->isAnswered = 1, wake(wish->isAnswered);
+}
+
 // Most calls on files come one at a time, and take less than it does to wake another core, and then the loop.
 // So a helper makes them on the loop's own core, while the loop waits a moment. To spin would cost more, and to yield loses a whole slice on a busy machine.
 struct Helper {
@@ -949,6 +974,8 @@ struct Helper {
         Idle,
         Busy,
         Awaited,
+        // It has a wish.
+        Asking,
         // The loop has gone on, and the job ends like one of the pool.
         Late,
         // It goes on as a thread of the pool.
@@ -960,6 +987,7 @@ struct Helper {
     Value result;
     // With the lock of the pool.
     State afterLate = Idle;
+    static inline thread_local Helper* current;
     // These are the loop's.
     static inline Helper* all[4];
     int core = -1;
@@ -967,7 +995,7 @@ struct Helper {
 
     static void* run(void* given)
     {
-        auto& self = *static_cast<Helper*>(given);
+        auto& self = *(current = static_cast<Helper*>(given));
         pid_t id = syscall(SYS_gettid);
         // It is only moved after its first job, since the thread that the allocator starts then would stay on that core.
         for (Files::sharesCore = true;; self.work(), self.thread = id) {
@@ -982,19 +1010,21 @@ struct Helper {
                 return Files::sharesCore = false, runJobs(&self);
         }
     }
+    // Returns false if the loop no longer waits.
+    bool report(State news)
+    {
+        for (uint32_t before = state; before != Late;) {
+            if (state.compare_exchange_weak(before, news))
+                return before == Awaited ? wake(state) : void(), true;
+        }
+        return false;
+    }
     void work()
     {
         result = makeCall(*job);
         job->hasBegun = job->suspended;
-        for (uint32_t before = state; before != Late;) {
-            if (state.compare_exchange_weak(before, Idle))
-                return before == Awaited ? wake(state) : void();
-        }
-        // This reply of filePlainJob is only the size, which was meant for a loop that waits.
-        if (auto* reply = std::get_if<List>(&result.held); (*job)[2].text == "readSmall"_s && !job->suspended && reply->size() == 3 && std::holds_alternative<double>(reply->front().held)) {
-            SetForScope scope(Files::sharesCore, false);
-            result = makeCall(*job), job->hasBegun = job->suspended;
-        }
+        if (report(Idle))
+            return;
         std::unique_lock locker(pool().lock);
         Job& late = *job;
         noteResult(late, std::exchange(result, {})), state = afterLate;
@@ -1022,19 +1052,18 @@ struct Helper {
         if (mayMove)
             moveTo(sched_getcpu());
         job = &added.front(), state = Busy, wake(state);
-        uint32_t before = Busy;
-        if (!state.compare_exchange_strong(before, Awaited))
-            return true;
-        while (state == Awaited && waitWhile(state, Awaited, end - MonotonicTime::now())) {
+        for (uint32_t seen; (seen = state) != Idle;) {
+            if (seen != Awaited) {
+                if (state.compare_exchange_strong(seen, Awaited) && seen == Asking)
+                    grantWishes();
+            } else if (!waitWhile(state, Awaited, end - MonotonicTime::now()) && state == Awaited) {
+                moveTo(-1), lateSince = end;
+                std::unique_lock locker(pool().lock);
+                if (state.compare_exchange_strong(seen, Late))
+                    return job->place = added.begin(), pool().running.splice(pool().running.end(), added), false;
+            }
         }
-        if (state == Idle)
-            return true;
-        moveTo(-1), lateSince = end;
-        std::unique_lock locker(pool().lock);
-        if (!state.compare_exchange_strong(before = Awaited, Late))
-            return true;
-        job->place = added.begin();
-        return pool().running.splice(pool().running.end(), added), false;
+        return true;
     }
     // Another only starts in the place of those that seem to hang.
     static Helper* find(MonotonicTime now)
@@ -1051,6 +1080,33 @@ struct Helper {
     }
 };
 
+// To copy large files would take the loop longer than it takes the threads to read them. But they must not wait for a loop that is busy.
+std::shared_ptr<uint8_t> askForRoom(size_t size, bool isForText)
+{
+    if (!jobOfThread || !(Files::sharesCore || (isInPool && jobOfThread->isPaced)))
+        return nullptr;
+    Wish wish { size, isForText };
+    std::unique_lock locker(pool().lock);
+    if (pool().isLoopAway)
+        return nullptr;
+    pool().wishes.push_back(&wish), pool().hasWishes = true, locker.unlock();
+    if (!(Files::sharesCore && Helper::current->report(Helper::Asking))) {
+        if (jobOfThread->isPlain)
+            pool().hasPlain = 1;
+        tellLoop(jobOfThread->isPlain);
+    }
+    auto end = MonotonicTime::now() + std::min(4_ms + 1_us * size / 2000, 20_ms);
+    while (!wish.isAnswered) {
+        if (waitWhile(wish.isAnswered, 0, end - MonotonicTime::now()))
+            continue;
+        if (locker.lock(); std::erase(pool().wishes, &wish))
+            return pool().isLoopAway = true, nullptr;
+        // The loop is at it.
+        locker.unlock(), end = MonotonicTime::infinity();
+    }
+    return std::move(wish.room);
+}
+
 static bool isOnLoop() { return syscall(SYS_gettid) == getpid(); }
 // With the lock, if no more threads can start.
 static void enlistHelpers()
@@ -1058,7 +1114,9 @@ static void enlistHelpers()
     if (!isOnLoop())
         return;
     for (auto*& place : Helper::all) {
-        if (auto* helper = std::exchange(place, nullptr)) {
+        // The loop may be making a room for one.
+        if (place && (place->state == Helper::Idle || place->state == Helper::Late)) {
+            auto* helper = std::exchange(place, nullptr);
             helper->moveTo(-1), helper->afterLate = Helper::Enlisted, pool().threads++;
             if (helper->state == Helper::Idle)
                 helper->state = Helper::Enlisted, wake(helper->state);
@@ -1144,6 +1202,7 @@ static Value awaitOrAdd(std::list<Job> added, int place)
     static bool wasServing;
     if (static unsigned calls; !Files::areInline && (place >= 0 || !(calls++ % 16)))
         wasServing = isServing();
+    grantWishes();
     // Clients would wait too, and their calls would not overlap.
     if (Files::areInline || wasServing)
         return addJob(std::move(added));
@@ -1206,7 +1265,7 @@ static Value takePlainJob(double timeout)
         std::unique_lock locker(pool().lock);
         taken.splice(taken.end(), pool().finishedPlain), pool().hasPlain = 0;
     }
-    if (taken.empty())
+    if (grantWishes(); taken.empty())
         return {};
     if (taken.front().finished.sizeOfFile)
         noteCopy(taken.front().finished);
@@ -1269,6 +1328,7 @@ static Value takeJob(bool clearsSignal)
         resumeWatched();
     if (eventfd_t count; clearsSignal)
         eventfd_read(pool().signal, &count);
+    grantWishes();
     auto& taken = pool().taken;
     if (taken.empty()) {
         std::unique_lock locker(pool().lock);
@@ -1288,6 +1348,7 @@ static Value takeJob(bool clearsSignal)
 }
 static Value takeFile(uint64_t number)
 {
+    grantWishes();
     auto* kept = Handles<Finished>::get(number);
     RELEASE_ASSERT(kept);
     Finished job = std::move(*kept);
@@ -1415,7 +1476,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes) };
     return natives;
 }
 

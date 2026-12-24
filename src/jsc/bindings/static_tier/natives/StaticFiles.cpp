@@ -163,14 +163,24 @@ static String textOf(Bytes bytes, StringView encoding)
     return std::get<String>(std::get<List>(fileJob("decode", { 0, encoding, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0].held);
 }
 
+// Whether the loop can decode a room, which saves a copy of the text.
+static thread_local bool leavesDecoding;
 // Replies with all of a regular file, if it has just that size. That is its text if ASCII or UTF-8 will do, and otherwise its bytes.
 extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, bool takesASCII, bool takesUTF8)
 {
     std::span<Latin1Character> characters;
+    bool isForText = takesASCII, leavesUTF8 = takesUTF8 && leavesDecoding && (sharesCore || size > 4 << 20);
+    // Any other text would be copied all the same.
+    static std::atomic<bool> wasASCII = true;
+    bool isLarge = size > 256 << 10;
     // With room to find out that there is more.
-    RefPtr storage = StringImpl::tryCreateUninitialized(size + 1, characters);
-    if (!storage)
+    auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > 16 << 20) ? Loop::askForRoom(size + 1, isForText) : nullptr;
+    RefPtr<StringImpl> storage;
+    if (lent)
+        characters = { byteCast<Latin1Character>(lent.get()), size + 1 };
+    else if (size > 16 << 20 || !(storage = StringImpl::tryCreateUninitialized(size + 1, characters)))
         return false;
+    takesUTF8 &= !(lent && leavesUTF8);
     Detour detour(characters.size());
     Bytes bytes = byteCast<uint8_t>(characters), piece = detour.room;
     for (bool isShort = false; bytes.size() > 1 || !isShort;) {
@@ -188,7 +198,13 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     }
     detour.finish(size);
     bytes = byteCast<uint8_t>(characters).first(size);
-    if (takesASCII)
+    if (isLarge && isForText)
+        wasASCII = takesASCII;
+    if (lent && (takesASCII || leavesUTF8))
+        reply->emplace_back(Block { std::move(lent), size, takesASCII ? Block::ASCII : Block::UTF8 });
+    else if (lent && !takesUTF8)
+        reply->emplace_back(Block { std::move(lent), size, isForText ? Block::Foreign : Block::Room });
+    else if (takesASCII)
         reply->emplace_back(String(StringImpl::createSubstringSharingImpl(*storage, 0, size)));
     else if (!takesUTF8)
         reply->emplace_back(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
@@ -510,7 +526,7 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
 static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encoding, size_t size)
 {
     bool isText = encoding == "utf8"_s || encoding == "utf-8"_s;
-    if (file.text.isNull() || !(isText || encoding == "buffer"_s))
+    if (file.text.isNull() || !(isText || encoding == "buffer"_s || encoding == "text"_s))
         return {};
     std::string path = file.utf8();
     int fd = path.contains('\0') || path.starts_with("/$") ? -1 : syscall(SYS_openat, AT_FDCWD, path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
@@ -518,7 +534,7 @@ static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encodin
         return {};
     List reply;
     reply.reserve(2);
-    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, size, isText, isText);
+    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, size, encoding != "buffer"_s, isText);
     if (syscall(SYS_close, fd); !isRead)
         return {};
     return reply.emplace_back(0), std::move(reply);
@@ -671,12 +687,12 @@ static Value filePlainJob(std::string name, Argument file, Argument other, doubl
         return isRegular ? fileJob("writeFile", file, other, O_WRONLY | O_CREAT | O_TRUNC, 0666, 0, 0) : failure("open"_s, path, -EINVAL);
     if (name != "readSmall")
         return error ? failure(StringView::fromLatin1(name.c_str()), path, error) : success(Buffer(asByteSpan(s)));
-    // In place of the content, it replies with three items for a large file, which are its size, and for an unusual one if "a" says so.
+    // In place of the content, it replies with three items for a huge file, which are its size, and for an unusual one if "a" says so.
     if (error == -ENOENT)
         return failure("open"_s, path, error);
-    // Unless the loop is waiting, the second job might start much later.
-    if (isRegular ? s.stx_size > (sharesCore ? 256 << 10 : 4 << 20) : a)
+    if (isRegular ? s.stx_size > maxLength / 2 : a)
         return List { isRegular ? s.stx_size : 0, 0, 0 };
+    SetForScope scope(leavesDecoding, true);
     Value reply = isRegular && s.stx_blocks && s.stx_size ? knownContent(file, other.text, s.stx_size) : Value();
     return reply.held.index() ? std::move(reply) : fileJob("readFile", file, { 0, "buffer"_s, {} }, 0, 0, 0, 0);
 }

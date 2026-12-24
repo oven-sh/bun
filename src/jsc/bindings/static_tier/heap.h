@@ -329,6 +329,8 @@ constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
 NO_ROOT B uses_spans;
 INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
 RARE void purge_spans(u64 pages = PAGE_LIMIT);
+// See rooms.h. Those are about to be filled.
+NO_ROOT B has_lent_rooms;
 // Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
 RARE UNSANITIZED B has_blank_buffers(void) {
   constexpr u64 samples = 32, step = HUGE_PAGE / samples - 1576;
@@ -386,7 +388,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; last >= page_top * PAGE)
-    if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
+    if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && !has_lent_rooms && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
   for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
   // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.

@@ -49,6 +49,19 @@ static f64 native_take_number(u64 n) {
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
+// These take the first result, which may be a room. The text is null if it is bytes, or if there is no memory to decode it.
+static B native_has_room(void) { return native_result<Natives::Block>(0) && native_result<Natives::Block>(0)->kind == Natives::Block::Room; }
+static void native_take_room(P to) {
+  RELEASE_ASSERT(native_has_room() && !LEN(to));
+  auto& room = *native_result<Natives::Block>(0);
+  bytes_free(to), set_bytes(to, room.size, take_room(room), OWNS_BYTES), native_state().results[0] = {};
+}
+static P native_take_content(void) {
+  auto* room = native_result<Natives::Block>(0);
+  if (!room || room->kind < Natives::Block::ASCII) return native_take_text(0);
+  P s = room->kind == Natives::Block::ASCII ? take_room(*room) : sys_filled_text(take_room(*room), true);
+  return native_state().results[0] = -1, s;
+}
 // For sys_status_field.
 static void native_take_status(void) {
   struct statx s {};
@@ -56,7 +69,7 @@ static void native_take_status(void) {
   keep_status(s);
 }
 static void native_take_bytes(u64 n, P to) {
-  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
+  if (auto x = native_result_bytes(n)) LEN(to) >= 64 * MB && LEN(to) >= x->size() ? copy_result(BYTES_OF(to), *x) : (void)std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
 }
 
 // As Buffer.prototype.write, with a BufferEncodingType.

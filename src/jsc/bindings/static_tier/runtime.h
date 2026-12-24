@@ -137,6 +137,7 @@ INLINE i64 hash_value(V v) {
 static B sys_is_terminal(u64 fd);
 PROCESS_VARIABLES
 #include "system.h"
+#include "rooms.h"
 KEPT_VARIABLES
 #include "patterns.h"
 #include "json_tokens.h"

@@ -66,9 +66,9 @@ const reader = (convert, convertText) =>
     const promise = newPromise();
     const narrow = x => convert(ownBytes(x, !!convertText));
     const inEngine = () => followInEngine(promise, hostOnly(onBytes(readBytes, this)), narrow, false);
-    const settleWith = read => {
+    const settleWith = make => {
       try {
-        fulfill(promise, convert(read()));
+        fulfill(promise, make());
       } catch (error) {
         if (__open) noteNativeRejection(promise, error);
         rejectPromise(promise, error);
@@ -77,7 +77,8 @@ const reader = (convert, convertText) =>
     if (!inlinesFiles() && typeof file === "string" && isPlainPath(file) && !(engineLeads && $c_host_has_server())) {
       const fail = rejecterOf(promise);
       try {
-        readWhole(file, true, fail, inEngine, bytes => answerLater(() => settleWith(() => bytes)), undefined);
+        const takeText = convertText && (text => answerLater(() => settleWith(() => convertText(text))));
+        readWhole(file, true, fail, inEngine, bytes => answerLater(() => settleWith(() => convert(bytes))), takeText);
       } catch (error) {
         fail(error);
       }
@@ -101,7 +102,7 @@ const reader = (convert, convertText) =>
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0))
         return void inEngine();
-      settleWith(() => bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput()));
+      settleWith(() => convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())));
     };
     return (soon(finish), promise);
   };

@@ -35,3 +35,5 @@ element dyn_spread: only a declared object complains, and a literal with a sprea
 quiet member: nor is one with an accessor, or a class before all of its methods are there.
 argument apply_native: it only runs code to throw, and reads no argument after that.
 element object: of messages.h. partsToPost runs none of the program's code.
+element remove_own: own_element has just compared the index with the length, unless it returns a hole.
+element dyn_delete: the same.

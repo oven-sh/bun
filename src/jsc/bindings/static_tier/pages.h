@@ -135,6 +135,7 @@ RARE void review_reads(MonotonicTime now) {
   if (auto last = std::exchange(lost_at, now); !last || now > last + 60_s) return;
   ranges.appendList({ std::pair<u64, u64>(IMAGE, program.data_size), std::pair<u64, u64>(CODE, program.code_size), std::pair<u64, u64>(HEAP, program.heap_size) });
   for (auto [start, size] : ranges) advise_pages(start, start + size, MADV_NORMAL);
+  advise_pages(SHAPES, end_of_mapped_shapes(), MADV_NORMAL);
   paging.review_at = MonotonicTime::infinity();
 }
 INLINE void review_reads_if_due(void) {

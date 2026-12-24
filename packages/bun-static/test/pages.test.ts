@@ -181,16 +181,16 @@ console.log(readFileSync("/proc/self/smaps", "latin1"), rows[process.argv.length
     const { stdout, ...rest } = await run(cwd, "./main");
     expect({ end: stdout.slice(-5), ...rest }).toEqual({ end: "row2\n", stderr: "", exitCode: 0 });
 
-    const { IMAGE, CODE, HEAP } = (await import("../src/runtime")).RUNTIME;
+    const { IMAGE, CODE, HEAP, SHAPES } = (await import("../src/runtime")).RUNTIME;
     const mappings = Array.from(
       stdout.matchAll(/^(\w+)-\w+ \S+ (\w+) .*\/main$[^]*?^VmFlags:(.*)/gm),
       ([, from, offset, flags]) => ({ from: parseInt(from, 16), offset: parseInt(offset, 16), flags }),
     ).sort((a, b) => a.offset - b.offset);
     // What the system has loaded of it is not used.
     const ofImage = mappings.slice(mappings.findIndex(({ from }) => from === IMAGE)).filter(m => m.from >= IMAGE);
-    const notes = expect.any(Number);
+    const [notes, builtShapes] = [expect.any(Number), expect.any(Number)];
     expect(ofImage.map(({ from, flags }) => [from, flags.includes(" uw")])).toEqual(
-      [IMAGE, CODE, notes, HEAP].map(from => [from, canWatchWrites()]),
+      [IMAGE, SHAPES, CODE, notes, HEAP, builtShapes].map(from => [from, canWatchWrites()]),
     );
   });
 

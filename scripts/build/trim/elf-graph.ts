@@ -4,7 +4,7 @@ import { fail, readAt, stringAt } from "./binary-reader.ts";
 import type { ElfFile } from "./elf-file.ts";
 import { openElf } from "./elf-file.ts";
 import type { ElfObjectReferences } from "./elf-objects.ts";
-import { foldedSections, ignoredOutputs, isOrdinary, readElfObject } from "./elf-objects.ts";
+import { foldedSections, ignoredOutputs, isOrdinary, readElfObject, sitesOutput } from "./elf-objects.ts";
 import type { GraphFailure, GraphReading, PlacedNodes, RecordSection, ResolvedReference } from "./graph.ts";
 import { createSectionGraph, nodeAt } from "./graph.ts";
 
@@ -65,7 +65,11 @@ function parseMap(mapPath: string): LinkMap {
     if (match === null) continue;
     if (match[4]!.length === 0) {
       output = match[5]!.trim();
-      isLoaded = parseInt(match[1]!, 16) !== 0;
+      const [address, size] = [parseInt(match[1]!, 16), parseInt(match[2]!, 16)];
+      isLoaded = address !== 0;
+      if (output === sitesOutput && size > 0) {
+        entries.push({ address, size, alignment: Number(match[3]), output, object: "<internal>", section: output });
+      }
     } else if (match[4]!.length === 8 && isLoaded && !ignoredOutputs.test(output)) {
       const input = /^(.*):\(([^()]*)\)\s*$/.exec(match[5]!);
       const size = parseInt(match[2]!, 16);
@@ -258,6 +262,7 @@ function findRoots(
 ): { roots: Set<number>; exported: Set<number> } {
   const roots = new Set(symbolNodes);
   entries.forEach(({ output, object }, node) => {
+    if (output === sitesOutput) return;
     if (!isOrdinary(output) || objects.get(object) === undefined) roots.add(node);
   });
   const entry = nodeAt(placedNodes, Number(readAt(elf.fd, 0x18, 8).readBigUInt64LE(0)));

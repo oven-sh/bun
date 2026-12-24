@@ -19,11 +19,12 @@
 
 // See inspector.h. Once that has started, "inspects" of the program has a flag for each kind of call that is to go there first.
 enum { INSPECTS_RUNS = 1, INSPECTS_PAUSES = 2, INSPECTS_THE_REST = 4, INSPECTS_THE_BUILD = 8 };
-enum Whim { TO_REST, TO_MOVE, TO_EVICT };
+enum Whim { TO_REST, TO_MOVE, TO_EVICT, TO_SAVE, TO_SHARE, TO_USE_SPANS, TO_BREAK_SPANS, TO_GO_OUTSIDE };
 #define INSPECTS(what) (!CHECKING && UNLIKELY(program.inspects & INSPECTS_##what))
 #define INSPECTOR_WANTS(whim) (INSPECTS(THE_REST) && Fast::inspector_wants(whim))
 namespace Fast {
 OUTLINE void start_inspector(u32 seed), inspect_run(u32 bin, u32 reason), inspect_large_cell(B may_collect), inspect_collection(u32 reason), inspect_pause(u32 reason), inspect_eviction(P), inspect_end(void);
+OUTLINE void inspect_span_cell(P, B is_blank), inspect_block(P, u64 size, B zeroed);
 OUTLINE B inspect_freeing(P), inspector_wants(Whim);
 }
 

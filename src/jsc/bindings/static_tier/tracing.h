@@ -1294,7 +1294,7 @@ OUTLINE void break_spans(Usage& usage) {
   // That is well before shedding.h would refuse anything.
   u64 limit = upper_size ? last_page_limit() : last_heap_end() / PAGE;
   i64 lacking = std::max(first_own_page, FIRST_PAGE) + state.used_pages + (limit - FIRST_PAGE) / 3 - limit, freed = 0;
-  if (STRESSING && stress.seed && !stress.below(4)) lacking = i64_max(lacking, holes / 2);
+  if ((STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_BREAK_SPANS)) lacking = i64_max(lacking, holes / 2);
   i64 useful = getpagesize() > 4096 && holes > (i64)((4 << 20) / PAGE + state.used_pages / 8) ? is_pressed ? holes : 8 * growth : 0;
   for (B are_wanted : { false, true })
     for (i64 goal = are_wanted ? lacking : i64_max(lacking, useful); Spans& s : spans_by_size) {
@@ -1426,7 +1426,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   // It only pays for what stays. A full collection may hide the growth, and an early one says nothing.
   NO_ROOT u8 frugal_rounds;
   frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - (frugal_rounds && allocated > usage.live / 16);
-  is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes);
+  is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes || INSPECTOR_WANTS(TO_SAVE));
   (program.realm ? fits_objects : makes_trays) = is_frugal && (STRESSING || usage.live > 512 << 20 || is_much_memory(usage.live));
   if (last_fitting) memset(fittings, 0, sizeof fittings), last_fitting = nullptr, last_fitted = nullptr;
   if (!makes_trays && tray_steps) tray_steps = nullptr;

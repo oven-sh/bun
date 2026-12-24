@@ -153,7 +153,7 @@ struct Outside {
     if (int error = errno; madvise(base + from, to - from, advice)) errno = error;
   }
   [[gnu::noinline]] void release(Keeper& block) {
-    if (STRESSING) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
+    if (STRESSING || program.inspects) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
     advise(block, MADV_NOHUGEPAGE), enter(block, 0);
     u64 from = block.start, to = from + block.size();
     if (to == run.from && run.to - from <= RUN) run.from = from, is_run_clean = false;
@@ -170,7 +170,7 @@ INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty_bytes() /
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
 // The variable is for tests, which fill the heap with bytes that they never touch.
 OUTLINE B may_go_outside(void) {
-  if (is_prebuilding || program.inspects || (census && program.acts_large)) return false;
+  if (is_prebuilding || (census && program.acts_large) || (program.inspects && !INSPECTOR_WANTS(TO_GO_OUTSIDE))) return false;
   NO_ROOT u8 answer;
   return (answer = answer ?: getenv("BUN_STATIC_BYTES_INSIDE") ? 1 : 2) == 2;
 }
@@ -193,6 +193,7 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   state.outside_bytes += size, pages_since_rest += size / PAGE;
   if ((until_collection -= size) < 0) end_runs();
   if (HAS_PARTS) limit_peak();
+  if (INSPECTS(THE_REST)) Fast::inspect_block(outside->base + start, size, zeroed);
   return outside->base + start;
 }
 static B is_marked_cell(Address);

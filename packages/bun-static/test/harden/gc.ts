@@ -103,6 +103,12 @@ const COUNTS = [
   "evicted texts",
   "complete collections",
   "siftings",
+  "cells of spans",
+  "remnants",
+  "blocks",
+  "trays",
+  "twins",
+  "parked handles",
 ];
 function takeCounts(log: string) {
   const bytes = existsSync(log) ? readFileSync(log) : Buffer.alloc(0);

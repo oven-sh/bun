@@ -21,6 +21,10 @@ public:
   // With fewer collections, no store goes unseen.
   B always_looks = !below(3);
   u32 clears = one_of({ 0, 1, 1, 2 }), locks = one_of({ 0, 0, 0, 16 });
+  // From 100 on, a seed also brings on what takes a large heap or little memory. Memory turns short and plentiful again.
+  u32 for_large(std::initializer_list<u32> choices) { return seed < 100 ? 0 : one_of(choices); }
+  u32 spans = for_large({ 0, 1, 1, 64 }), breaks = for_large({ 0, 4, 64 }), blocks = for_large({ 0, 1, 2, 2 }), shortages = for_large({ 0, 8, 64, 64 });
+  B is_short = shortages && below(2);
   // For collections amid a job, for those between two, and for looking at all objects around either. An allocation earns "effort", in about nanoseconds.
   i64 effort, credit = 2000 * effort, moving_credit = 5000 * effort, looking_credit = 20000 * effort, looking_cost = 0;
   u16 visits[1 << 16];
@@ -34,6 +38,8 @@ public:
   u64 *used = new_bits(), *kept = new_bits(), *skipped = new_bits(), *poisoned = new_bits();
   // What the stack points at, the storage whose object has been seen, and what a complete collection has found dead in the build.
   u64 *pinned = new_bits(), *claimed = new_bits(), *gone = new_bits();
+  // Of symbols. Those on the heap are roots, so they need no cards.
+  u64* unused = new_bits();
   // All memory as the last collection has left it, if "has_shadow".
   P shadow = map_room(1ul << 32);
   B has_shadow = false;
@@ -54,7 +60,7 @@ public:
   Stack<Edge> roots;
   Run latest_runs[ALL_BINS] {};
   // The log begins with these, for all processes. The reports follow.
-  enum Count { COLLECTIONS, LOOKS, STORES_SEEN, YOUNG_EDGES, MOVES, CELLS_MOVED, TEXTS_COMPRESSED, TEXTS_EVICTED, COMPLETE_ONES, SIFTINGS, COUNTS };
+  enum Count { COLLECTIONS, LOOKS, STORES_SEEN, YOUNG_EDGES, MOVES, CELLS_MOVED, TEXTS_COMPRESSED, TEXTS_EVICTED, COMPLETE_ONES, SIFTINGS, SPAN_CELLS, REMNANTS, BLOCKS, TRAYS, TWINS, PARKED, COUNTS };
   u64 own_counts[COUNTS] {}, *counts = own_counts;
   char log_path[PATH_MAX] {};
   void count(Count what, u64 n = 1) { __atomic_fetch_add(counts + what, n, __ATOMIC_RELAXED); }
@@ -155,6 +161,9 @@ public:
   B frees(u32 p) {
     need(is_in_pages(p) && !has_objects(*PAGE_OF(p)) && (!PAGE_OF(p)->size || (start_of_cell(p) == p && has_bit(used, p))), "what is freed is no storage in use", p);
     u32 cell = start_of_cell(p);
+    if (is_span(*PAGE_OF(p))) return put_bit(used, cell, false), put_bit(kept, cell, false), fill(cell, poisons ? size_of_cell(cell) : 0), true;
+    // The engine's string must not be filled.
+    if (twins && !PAGE_OF(p)->size) end_twin(cell / PAGE);
     need(state.free[PAGE_OF(p)->bin] != p, "storage is freed twice", p);
     B was_marked = has_bit(live_bits, cell), goes_on = was_marked || !PAGE_OF(p)->size || chance(recycles);
     if (put_bit(kept, cell, false); !PAGE_OF(p)->size) put_bit(used, cell, false);
@@ -162,17 +171,66 @@ public:
     return fill(cell, poisons ? std::min<u64>(size_of_cell(cell), 32 * PAGE) : 0), goes_on;
   }
   static void each_bit(u64 n, auto word_at, auto visit) {
-    u32 size = state.pages[n].size ?: PAGE;
+    u32 size = is_span(state.pages[n]) ? GRANULE : state.pages[n].size ?: PAGE;
     for (u64 k = 0, words = WORDS_OF_PAGE; k < words; k++)
       for (u64 bits = word_at(n * words + k); bits; bits &= bits - 1) visit(n * PAGE + (u32)((64 * k + __builtin_ctzl(bits) + 1) * GRANULE - 1) / size * size);
   }
   static void each_page(auto visit) {
     for (u64 n = FIRST_PAGE; (n = past_gap(n)) < page_top; n++) if (page_state[n] == USED) visit(n, state.pages[n]);
   }
+  static B is_blank(P p, u64 size) { return std::all_of((u64*)p, (u64*)(p + size), [](u64 word) { return !word; }); }
+  void hand_out_in_span(u32 cell, B is_zeroed) {
+    need(is_in_pages(cell) && is_span(*PAGE_OF(cell)) && !is_remnant(*PAGE_OF(cell)) && start_of_cell(cell) == cell, "a new cell is in no span", cell);
+    need(!has_bit(used, cell) && !has_bit(live_bits, cell), "a cell in use is handed out", cell);
+    is_zeroed ? need(is_blank(R_P(cell), size_of_cell(cell)), "a clean page is not zeroed", cell) : fill(cell, poisons ? size_of_cell(cell) : 0);
+    put_bit(used, cell, true), count(SPAN_CELLS);
+  }
+  void check_span(u64 n, Page& page) {
+    u64 pages = span_pages(page.size), first = n - page.next % (REMNANT_SHIFT * page.size) / PAGE;
+    need(page.size == pages << span_shift(page.size) && !page.carved && !page.used && page.free >= PAGE && n < first + pages, "a page does not fit its span", n * PAGE);
+    for (u64 k : { first, std::min(n + 1, first + pages - 1) })
+      if (Page& other = state.pages[k]; !is_remnant(page)) need(page_state[k] == USED && is_span(other) && other.size == page.size && other.next == (k - first) * PAGE, "a span has lost a page", n * PAGE);
+    each_bit(n, [&](u64 at) { return phase == BEFORE ? used[at] : live_bits[at]; }, [&](u32 cell) { need(cell_in_span(cell) == cell, "a cell has lost a page", cell); });
+  }
+  // The blocks and the holes make up the space, and each block can be found from either end.
+  Stack<Outside::Range> ranges;
+  void check_blocks(void) {
+    Outside& o = *outside;
+    u64 bytes = 0, end = Outside::MARGIN;
+    for (R& cell : std::span(o.keepers.items, o.keepers.length)) {
+      Keeper& block = KEEPER(cell);
+      if (need(cell_with(cell) == cell && !has_objects(*PAGE_OF(+cell)), "a keeper is free", cell); !block.units) continue;
+      need(&cell >= o.keepers.items + o.old_keepers || age_of(cell) == OLD, "a young keeper is among the old", cell);
+      for (u64 at : { 0ul, block.size() - 1 }) need(o.keeper_at(o.base + block.start + at) == cell, "a block does not lead to its keeper", cell);
+      ranges.add({ block.start, block.start + block.size() }), bytes += block.size(), work += 200;
+    }
+    for (Holes* holes : { &o.dirty, &o.clean }) for (auto [start, size] : holes->sizes) ranges.add({ start, start + size });
+    for (auto range : { o.run, o.freed }) if (range.from < range.to) ranges.add(range);
+    std::ranges::sort(ranges, {}, &Outside::Range::from);
+    for (auto range : ranges) need(std::exchange(end, range.to) == range.from, "blocks overlap, or one is lost");
+    need(bytes == state.outside_bytes && (!o.extent || end + Outside::MARGIN == o.extent), "blocks are miscounted"), ranges.clear();
+  }
+  void check_twins(void) {
+    need(twins->all.size() == twins->addresses.size(), "twins are miscounted"), count(TWINS, twins->all.size());
+    for (auto& [theirs, twin] : twins->all) {
+      u32 cell = P_R(twin.cell), bytes = twin.text.sizeInBytes();
+      need(is_value(cell) && !PAGE_OF(cell)->size && twins->addresses.get(cell / PAGE) == theirs && twin.data + bytes <= twin.cell + size_of_cell(cell), "a twin has lost its cell", cell);
+      need(twin.theirs() == theirs && !memcmp(twin.data, theirs, bytes), "twins differ", cell), work += bytes / 16;
+    }
+  }
+  void check_hosts(void) {
+    Hosts& hosts = BRIDGE.hosts;
+    u64 parked = 0;
+    for (u32 id = 1; id < hosts.size(); parked += hosts[id++].is_parked(), work += 20)
+      if (i32 found = hosts[id].has_object() ? hosts.id_of(hosts[id].object) : -1; found >= 0) need(found == (i32)id, "an object of the engine does not lead to its id");
+    for (u32 id : BRIDGE.free_ids) need(!hosts[id], "an id in use is free");
+    count(PARKED, parked);
+  }
   void check_pages(void) {
     u64 pages = 0;
     each_page([&](u64 n, Page& page) {
-      if (pages++; page.size) return need(page.size == cell_size(page.bin) && page.carved == PAGE / page.size * page.size && SWEPT(page) <= page.carved, "a page has the wrong size", n * PAGE);
+      if (pages++; is_span(page)) return check_span(n, page);
+      if (page.size) return need(page.size == cell_size(page.bin) && page.carved == PAGE / page.size * page.size && SWEPT(page) <= page.carved, "a page has the wrong size", n * PAGE);
       need(page.head <= n && page_state[page.head] == USED && !state.pages[page.head].size && n < page.head + state.pages[page.head].count, "a page is not part of its cell", n * PAGE);
       for (u64 k = n; page.head == n && k < n + page.count; k++) need(page_state[k] == USED && !state.pages[k].size && state.pages[k].head == n, "large cells overlap", k * PAGE);
     });
@@ -187,7 +245,7 @@ public:
     for (u32 bin = 0; bin < ALL_BINS; bin++) settle_run(bin);
     each_page([&](u64 n, Page& page) {
       if (!page.size) return put_bit(used, page.head * PAGE, true);
-      if (page.bin < BINS && page.size > MAX_COPIED && SWEPT(page) && !count_bits(used, n) && !count_bits(skipped, n) && !count_bits(poisoned, n) && &page != state.current[page.bin])
+      if (page.bin < BINS && !is_span(page) && page.size > MAX_COPIED && SWEPT(page) && !count_bits(used, n) && !count_bits(skipped, n) && !count_bits(poisoned, n) && &page != state.current[page.bin])
         for (u32 at = 0; at < SWEPT(page); at += page.size) put_bit(used, n * PAGE + at, true);
     });
     for (u32 bin = 0; bin < ALL_BINS; bin++)
@@ -201,6 +259,13 @@ public:
   void close_books(void) {
     for (u64 n = first_own() / PAGE, words = WORDS_OF_PAGE; n < page_top; n++) {
       Page& page = state.pages[n];
+      // A stale word may mark a free cell there, and holes are purged.
+      if (is_span(page)) {
+        if (poisons && page_state[n] == USED) each_bit(n, [&](u64 at) { return used[at] & ~live_bits[at]; }, [&](u32 cell) { if (cell_in_span(cell)) fill(cell, page.size); });
+        if (poisons && page_state[n] == DIRTY && count_bits(used, n)) fill(n * PAGE, PAGE);
+        for (u64 at = n * words; at < (n + 1) * words; at++) kept[at] = used[at] &= live_bits[at];
+        continue;
+      }
       if (reason & MOVING)
         each_bit(n, [&](u64 at) { return live_bits[at] & ~used[at]; }, [&](u32 cell) {
           if (has_bit(skipped, cell) && has_bit(poisoned, cell) && is_untouched(cell)) return;
@@ -229,8 +294,8 @@ public:
   u32 age_of(u32 cell) { return cell < first_own() ? OLD : !has_bit(kept, cell) ? NEW : !HAS_PARTS || are_ages_forgotten ? OLD : has_bit(older_bits, cell) + 2 * has_bit(ripe_bits, cell); }
   // In use, with this address in it. Otherwise 0.
   u32 cell_with(u64 p) {
-    u32 cell = is_in_pages(p) ? start_of_cell(p) : 0;
-    return cell && has_bit(used, cell) && (!PAGE_OF(p)->size || cell % PAGE < PAGE_OF(p)->carved) ? cell : 0;
+    u32 cell = !is_in_pages(p) ? 0 : is_span(*PAGE_OF(p)) ? cell_in_span(p) : start_of_cell(p);
+    return cell && has_bit(used, cell) && (!PAGE_OF(p)->size || is_span(*PAGE_OF(p)) || cell % PAGE < PAGE_OF(p)->carved) ? cell : 0;
   }
   B is_value(u32 p) { return p >= HEAP && cell_with(p) == p && (has_objects(*PAGE_OF(p)) || (!has_storage(*PAGE_OF(p)) && (PAGE_OF(p)->size ? TAG(R_P(p)) == STRING_TAG : PAGE_OF(p)->is_string))); }
   B is_unfinished(u32 cell) { return reason & AMID_OBJECT && program.realm && has_bit(pinned, cell); }
@@ -239,6 +304,7 @@ public:
     auto values = [&](P at, u64 count) { for (u64 n = 0; n < count; n++, at += 8) on.value(at, UNTYPED(V, at)); };
     auto elements = [&](u64 size) {
       on.inside(o + 16);
+      if (is_typed(o) && is_outside(BYTES_OF(o))) return on.block(o, size * LEN(o)), false;
       if (is_typed(o)) return on.storage(o + 8, size * LEN(o), size * LEN(o), owns_bytes(o), false);
       return on.storage(o + 8, size * LEN(o), size * std::max(+LEN(o), EXTRA(o) >> 2), EXTRA(o) & OWNS_DATA, EXTRA(o) & SHIFTED);
     };
@@ -258,6 +324,7 @@ public:
           if (is_tray(t)) {
             if (!on.storage((P)&((Tray*)t)->keys, sizeof *t, sizeof *t, false) || !on.storage(o + offset, size_of_tray(keys_of(t)->length), size_of_tray(keys_of(t)->length), false)) continue;
             for (u32 n = 0; n < keys_of(t)->length; n++) on.value((P)t + size_of_tray(n), ((Tray*)t)->values[n]);
+            on.tray(o + offset, t);
             continue;
           }
           if (t->index) on.storage((P)&t->index, 4, 4 * (index_mask(t) + 1ul), t->index >= HEAP);
@@ -300,7 +367,7 @@ public:
   // What is wrong with the cards for a reference, or null.
   u64 stores_seen = 0, young_edges = 0;
   ALWAYS_INLINE const char* lack_of_card(u32 place, u32 to) {
-    if (phase != BEFORE || to < first_own()) return 0;
+    if (phase != BEFORE || to < first_own() || (far_symbols.length && is_new_symbol(to))) return 0;
     B is_stored = has_shadow && UNTYPED(u32, shadow + place) != UNTYPED(u32, R_P(place));
     u32 age = age_of(to);
     if (!is_stored && age == OLD && place >= first_own()) return 0;
@@ -320,8 +387,9 @@ public:
     if (work += 2; !V_is_ref(v)) return;
     if (v < HEAP) {
       need(is_in_image(v) || is_framed(v) || v - WIDE_UNITS < CODE - WIDE_UNITS || v - STATE < sizeof(State) || v < IMAGE, "a value has never been stored, or comes from a free cell", v, P_R(at));
-      return need(v < (u64)NEW_SYMBOLS || !has_bit(skipped, v), "a symbol in use is free", v, P_R(at));
+      return need(v < (u64)NEW_SYMBOLS || !has_bit(unused, v), "a symbol in use is free", v, P_R(at));
     }
+    need(!far_symbols.length || !has_bit(unused, v), "a symbol in use is free", v, P_R(at));
     if (work += 8; is_in_pages(v) && is_lost(v, P_R(at))) return;
     need(is_value(v), "a reference leads to no cell in use", v, P_R(at)), check_card(P_R(at), v);
     need(PAGE_OF(v)->size || PAGE_OF(v)->used != EVICTABLE || (TAG(holder) == STRING_TAG && is_shelved(holder)), "a string in use may be evicted", v, P_R(at));
@@ -345,6 +413,27 @@ public:
     if (has_shadow && UNTYPED(u32, shadow + P_R(at)) - cell <= size_of_cell(cell)) UNTYPED(u32, shadow + P_R(at)) = p;
     return put_bit(claimed, cell, true), check_card(P_R(at), cell), true;
   }
+  void block(P a, u64 bytes) {
+    B keeps = HEADER(a) & (OWNS_BYTES | KEEPS_BYTES);
+    if (!bytes && !keeps) return;
+    u32 cell = outside->keeper_at(BYTES_OF(a));
+    u64 at = BYTES_OF(a) - outside->base;
+    need(cell, "a block in use is free"), need(at + bytes <= KEEPER(cell).start + KEEPER(cell).size(), "bytes are outside of their block", cell);
+    if (owns_bytes(a)) need(at == KEEPER(cell).start && !has_bit(claimed, cell), "a block has two owners", cell), put_bit(claimed, cell, true);
+    if (work += 40; keeps) check_card(P_R(a + 8), cell);
+  }
+  void shared_keys(u32 cell) {
+    Table* keys = (Table*)R_P(cell);
+    need(cell_with(cell) == cell && keys->length - 1 < MAX_TRAY && keys->capacity == keys->length, "shared keys are free, or have changed", cell);
+    SetForScope outer(holder, (P)keys);
+    if (keys->index) storage((P)&keys->index, 4, 4 * (index_mask(keys) + 1ul), false), check_own_card((P)&keys->index, keys->index);
+    for (Entry& e : std::span(keys->entries, keys->length)) need(e.key && e.value == HOLE && (e.key & 1 || e.key < HEAP || is_value(e.key)), "a shared key is free, or has changed", cell), work += 4;
+  }
+  // For storage that no object stands for.
+  void check_own_card(P at, u32 to) {
+    need(phase != BEFORE || age_of(start_of_cell(P_R(at))) <= age_of(to) || is_noted((u8*)CARDS, P_R(at)), "no card leads to a cell that is younger than its holder", to, P_R(at));
+  }
+  void tray(P ref, Table* t) { check_card(P_R(ref), P_R((P)t)), check_card(P_R((P)&((Tray*)t)->keys), ((Tray*)t)->keys), shared_keys(((Tray*)t)->keys), count(TRAYS); }
   void keys(const Shape* s) {
     for (Property p : std::span(PROPERTIES(s), s->count)) {
       if (!key_on_heap(p.key)) continue;
@@ -393,8 +482,9 @@ public:
   // Garbage is held to the same rules, since a stale word may point at it.
   void check_objects(void) {
     each_page([&](u64 n, Page&) { std::fill_n(claimed + n * WORDS_OF_PAGE, WORDS_OF_PAGE, 0); });
-    memset((P)skipped + (u64)NEW_SYMBOLS / GRANULE / 8, 0, symbol_bytes / GRANULE / 8 + 1);
-    for (u32 n : std::span(unused_symbols.items, unused_symbols.length)) put_bit(skipped, P_R(NEW_SYMBOLS) + 16 * n, true);
+    memset((P)unused + (u64)NEW_SYMBOLS / GRANULE / 8, 0, symbol_bytes / GRANULE / 8 + 1);
+    for (u32 n : std::span(far_symbols.items, far_symbols.length)) put_bit(unused, P_R(numbered_symbol(n)), false);
+    for (u32 n : std::span(unused_symbols.items, unused_symbols.length)) put_bit(unused, P_R(numbered_symbol(n)), true);
     for (u32 o : image_objects) walk(holder = R_P(o), *this);
     each_page([&](u64 n, Page& page) {
       if (has_objects(page)) each_bit(n, [&](u64 at) { return used[at]; }, [&](u32 o) {
@@ -450,6 +540,11 @@ public:
     auto check_list = [&](auto* v) { for (u32 p : std::span(v->items, v->length)) check(p, "a list of the collector has a free cell"); };
     for (auto* v : { permanent_cells, weak_tables_made, weak_tables_made + 1, &weak_lists, &shapes_of_owned, &retired_shapes }) check_list(v);
     check_list(unique_bodies), check_list(&arena_chunks);
+    for (TrayStep step : std::span(tray_steps, tray_steps ? TRAY_STEPS : 0)) for (u32 keys : { step.from, step.to }) if (keys) shared_keys(keys);
+    for (u64 n : std::span(far_symbols.items, far_symbols.length)) check(P_R(numbered_symbol(n)), "a symbol on the heap is free");
+    if (outside) check_blocks();
+    if (twins) check_twins();
+    if (the_bridge) check_hosts();
     for (u32 p : dropped_boxes) need(!p, "a dropped box outlasts a collection", p);
     for (u32 p : state.free) need(!p, "a freed cell outlasts a collection", p);
     for (u32 pile = 0; pile < PILES * HAS_PARTS; pile++) for (u32 p : std::span(piles[pile], limit_of(pile) + 1)) need(!p, "a pile outlasts a collection", p);
@@ -464,6 +559,8 @@ public:
     pins.clear(), roots.clear();
     for (P at = frame; at < first_frame; at += 4, credit--)
       if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
+    for (P at = frame; outside && at + 8 <= first_frame; at += 4)
+      if (u32 cell = is_outside(UNTYPED(P, at)) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && HAS_PARTS && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
       if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))
@@ -541,6 +638,8 @@ public:
     void value(P at, V v) { is_idle(holder, at) ? (void)0 : !V_is_ref(v) || v < HEAP ? add(v) : TAG(v) == STRING_TAG && (!is_rope(v) || is_compressed(V_P(v))) ? characters(V_P(v)) : add(number_of(v)); }
     void inside(P) {}
     B storage(P at, u64 bytes, u64 room, B, B = false) { return add(bytes), add(room), !is_framed(UNTYPED(u32, at)); }
+    void block(P, u64 bytes) { add(bytes); }
+    void tray(P, Table*) {}
     B shape(Body* b) { return add(b->shape), true; }
     B list(P t) { return !is_weak_table(t) || (weak.add(P_R(t)), false); }
     void string(P s) { is_rope(s) && !is_compressed(s) ? (add(LEN(s)), add(ROPE(s)->split), value(0, ROPE(s)->left), value(0, ROPE(s)->right)) : characters(s); }
@@ -610,6 +709,8 @@ public:
     (reason & MOVING ? moving_credit : credit) -= 20000 + 200 * (page_top - first_own() / PAGE) + program.data_size / 1024 + (reason & FULLY ? full_work / 2 : 0) + (reason & MOVING ? 4 * marked_bytes : 0);
     count(COLLECTIONS), count(LOOKS, looks_after), count(MOVES, !!(reason & MOVING)), count(COMPLETE_ONES, !!(reason & COMPLETELY)), count(SIFTINGS, !!remains.length);
     count(STORES_SEEN, std::exchange(stores_seen, 0)), count(YOUNG_EDGES, std::exchange(young_edges, 0));
+    is_short ^= chance(shortages), count(REMNANTS, remnant_pages);
+    if (is_short && !(reason & ON_REQUEST) && credit > 0 && chance(16)) is_engine_pressed = is_connected(), give_back(0), credit -= 200 * effort;
     // The next new symbol starts a search for unused ones.
     if (symbol_bytes && chance(32)) symbol_bytes = (symbol_bytes + SEGMENT - 1) & -SEGMENT, unused_symbols.length = 0;
     if (always_looks) until_collection = allowance = i64_max(allowance, i64_min(looking_cost, 64 << 20));
@@ -637,7 +738,7 @@ public:
       if (HEADER(f) == (IMMORTAL | FUNCTION_TAG) && is_in_image((u64)INFO(f)) && !has_bit(used, P_R(f))) image_objects.add(P_R(f)), put_bit(used, P_R(f), true);
     // Few programs get to the addresses that have a sign, or that text spells.
     if (u32 base = ASAN_ENABLED || lean.is_on ? 0 : one_of({ 0, 0, 0, 0x7ffe0000, 0x7ffe0000, 0x74610000, 0xa0000000 }); base > page_top * PAGE) allocate_from(page_top = first_own_page = base / PAGE), pages_in_gap = 0;
-    is_move_overdue = HAS_PARTS;
+    is_move_overdue = HAS_PARTS, program.acts_large = blocks;
   }
 };
 static Inspector* inspector;
@@ -673,6 +774,11 @@ OUTLINE void inspect_run(u32 bin, u32 reason) {
 OUTLINE void inspect_large_cell(B may_collect) {
   if (inspector->wants_collection()) may_collect ? (wipe_stack<512>(), collect(AMID_OBJECT)) : (void)(until_collection = -1);
 }
+OUTLINE void inspect_span_cell(P cell, B is_blank) { inspector->hand_out_in_span(P_R(cell), is_blank), inspect_large_cell(false); }
+OUTLINE void inspect_block(P start, u64 size, B zeroed) {
+  size = std::min(size, HUGE_PAGE), inspector->count(Inspector::BLOCKS);
+  zeroed ? inspector->need(Inspector::is_blank(start, size), "a clean block is not zeroed") : (void)memset(start, 0xdb, size);
+}
 OUTLINE B inspect_freeing(P p) { return inspector->frees(P_R(p)); }
 OUTLINE void inspect_eviction(P cell) { inspector->frees(P_R(cell)), inspector->count(Inspector::TEXTS_EVICTED), shelf.has_been_full = inspector->below(2); }
 OUTLINE void inspect_collection(u32 reason) {
@@ -703,4 +809,15 @@ OUTLINE void inspect_pause(u32 reason) {
     wipe_stack<512>(), program.inspects ^= INSPECTS_PAUSES, collect_between_jobs(reason), program.inspects ^= INSPECTS_PAUSES;
   is_move_overdue = HAS_PARTS;
 }
-static B inspector_wants(Whim whim) { return whim == TO_EVICT ? shelf.length && inspector->phase == Inspector::RUNNING && inspector->chance(4) : whim == TO_REST ? inspector->moving_credit > 0 && inspector->chance(4) : inspector->moves_all && inspector->below(8); }
+static B inspector_wants(Whim whim) {
+  switch (Inspector& in = *inspector; whim) {
+  case TO_REST: return in.moving_credit > 0 && in.chance(4);
+  case TO_MOVE: return in.moves_all && in.below(8);
+  case TO_EVICT: return shelf.length && in.phase == Inspector::RUNNING && in.chance(4);
+  case TO_SAVE: return in.is_short;
+  case TO_SHARE: return in.is_short && in.below(8);
+  case TO_USE_SPANS: return in.chance(in.spans);
+  case TO_BREAK_SPANS: return in.chance(in.breaks);
+  case TO_GO_OUTSIDE: return in.chance(in.blocks);
+  }
+}

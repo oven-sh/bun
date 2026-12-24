@@ -57,6 +57,7 @@ RARE void consider_scavenger(void) {
 RARE B is_much_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;
   if (STRESSING && stress.seed) return stress.below(2);
+  if (INSPECTOR_WANTS(TO_SHARE)) return true;
   if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
   return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
 }
@@ -119,7 +120,7 @@ static void consider_parking(auto&& ids, u64 least, auto park) {
   park(count);
 }
 RARE void park_hosts(void) {
-  u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11);
+  u64 least = STRESSING || program.inspects ? 1 : std::max<u64>(1 << 14, engine_size() >> 11);
   consider_parking(std::views::iota(0ul, BRIDGE.hosts.size()), least, [](u64 count) { BRIDGE.hosts.park(count, i64_max(known_level.left / 2, 4 << 20)); });
 }
 // Otherwise the engine would mark them again and again, and their index would outgrow the caches.

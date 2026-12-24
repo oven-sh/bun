@@ -94,7 +94,7 @@ struct Twins {
 RARE void free_spent_texts(void) { std::exchange(twins->spent, {}); }
 // It does not collect. Null if the string is to be copied.
 RARE P twin_of(const String& text) {
-  if (ASAN_ENABLED || FENCING || program.inspects) return 0;
+  if (ASAN_ENABLED || FENCING) return 0;
   SetForScope error(errno, errno);
   if (twins && (u64)__builtin_frame_address(0) >= HEAP) free_spent_texts();
   return (twins = twins ?: new Twins)->add(text);

@@ -28,6 +28,7 @@
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
+#include <wtf/HashCountedSet.h>
 #include <wtf/MainThread.h>
 #include <wtf/NumberOfCores.h>
 #include <wtf/PageBlock.h>
@@ -409,23 +410,25 @@ struct Job : std::vector<Argument> {
     bool isPaced = false;
     // Of a call on a file, outside servers.
     bool isChange = false;
+    bool isInBacklog = false;
     MonotonicTime askedAt;
     // See startPlainJob.
     bool isPlain = false;
     String copies[2];
     Finished finished;
+    Arguments call() const { return Arguments(*this).subspan(2); }
 };
 static thread_local Job* jobOfThread;
 extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
-// These two take calls on files, whose third argument is their name.
-static bool isChange(const Job& job)
+// These two take calls on files.
+static bool isChange(Arguments call)
 {
-    auto name = job[2].text;
+    auto name = call[0].text;
     if (name == "open"_s)
-        return job[5].number;
+        return call.size() > 3 && call[3].as<int>() & (O_ACCMODE | O_CREAT | O_TRUNC);
     return !(name.startsWith("rea"_s) || name.contains("stat"_s) || name == "access"_s || name == "exists"_s || name == "awaitPart"_s || name == "fill"_s);
 }
 // Whether they name the same file, or one that is inside the other.
@@ -444,6 +447,65 @@ static bool areRelated(const Job& a, const Job& b)
     return false;
 }
 
+// The calls at the front of the queue that change nothing. They may wait for seconds, until the loop has room for their results.
+// In Bun they would be over by then. So a change goes ahead of them, or has them made at once if they would see it.
+struct Backlog {
+    unsigned size = 0;
+    std::list<Job>::iterator last;
+    // Of their files, until the calls have ended. A directory counts the names in it.
+    HashCountedSet<uint64_t> names;
+    // A synchronous change that waits for them.
+    Arguments wanted;
+    // The working one, when the first of them came.
+    std::string directory;
+
+    // Links are not followed.
+    std::string nameOf(const Argument& file) const
+    {
+        if (file.text.isNull() && file.bytes.empty())
+            return std::to_string(file.as<int>());
+        std::string path = file.utf8(), name = path.starts_with('/') ? "" : directory;
+        for (size_t from = 0, to; from < path.size(); from = to + 1) {
+            auto step = std::string_view(path).substr(from, (to = std::min(path.find('/', from), path.size())) - from);
+            if (step == "..")
+                name.resize(std::min(name.rfind('/'), name.size()));
+            else if (!step.empty() && step != ".")
+                (name += '/') += step;
+        }
+        return name;
+    }
+    static uint64_t keyOf(std::string_view name) { return std::hash<std::string_view>()(name) >> 1 | 1; }
+    void note(Job& job, bool isIn)
+    {
+        if (char path[PATH_MAX]; names.isEmpty())
+            directory = syscall(SYS_getcwd, path, sizeof(path)) > 2 ? path : "";
+        job.isInBacklog = isIn;
+        std::string whole = nameOf(job[3]);
+        for (std::string_view name = whole; isIn ? names.add(keyOf(name)).isNewEntry : names.remove(keyOf(name));) {
+            size_t slash = name.rfind('/');
+            if (slash == name.npos)
+                break;
+            name = name.substr(0, slash);
+        }
+    }
+    // Returns the job behind them.
+    std::list<Job>::iterator extend(std::list<Job>& queue)
+    {
+        auto next = size ? std::next(last) : queue.begin();
+        for (; next != queue.end() && next->isPaced && !next->isChange; last = next++)
+            size++, note(*next, true);
+        return next;
+    }
+    bool wouldSee(Arguments change) const
+    {
+        if (names.isEmpty() || change.size() < 3 || change[0].text == "mkdir"_s)
+            return false;
+        bool keepsFirst = change[0].text == "copyFile"_s || change[0].text == "cp"_s || change[0].text == "link"_s;
+        auto has = [&](const Argument& file) { return names.contains(keyOf(nameOf(file))); };
+        return (!keepsFirst && has(change[1])) || ((keepsFirst || change[0].text == "rename"_s) && has(change[2]));
+    }
+};
+
 // Outside servers, a few threads make quick calls on files as fast as the loop takes the results. More would only cost time and memory.
 // So the next one stands by, and looks from time to time. Meanwhile no other is woken.
 struct Pace {
@@ -456,8 +518,10 @@ struct Pace {
         bool isChange;
     };
     std::vector<Active> active;
-    void remove(const Job& job)
+    void remove(Job& job)
     {
+        if (job.isInBacklog)
+            backlog.note(job, false);
         std::erase_if(active, [&](auto& it) { return it.job == &job; });
     }
     // The others may hang, and then their threads are of no use for the next.
@@ -472,6 +536,7 @@ struct Pace {
             return (it.isChange || job.isChange) && now < it.start + std::clamp(job.askedAt - it.job->askedAt, 1_ms, 100_ms) && areRelated(*it.job, job);
         });
     }
+    Backlog backlog;
     Seconds usualTime;
     MonotonicTime lastEnd;
     // When the loop last added one or copied a file.
@@ -660,6 +725,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     auto& job = *place;
     auto& pace = pool().pace;
     bool isPaced = job.isPaced;
+    pace.backlog.size -= job.isInBacklog;
     if (isPaced)
         pace.active.push_back({ &job, MonotonicTime::now(), job.isChange });
     unlockAndWake(locker);
@@ -699,6 +765,36 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         pauseWhileLoopCopies(locker, size);
 }
 
+// Whether the first job cannot wait for the loop. It may put another there.
+static bool findsUrgentJob()
+{
+    auto& queue = pool().waiting;
+    auto& backlog = pool().pace.backlog;
+    if (queue.front().isChange)
+        return true;
+    auto next = backlog.extend(queue);
+    if (next == queue.end())
+        return backlog.wouldSee(backlog.wanted);
+    if (!((next->isPaced || isFileJob(*next)) && isChange(next->call()) && backlog.wouldSee(next->call())))
+        queue.splice(queue.begin(), queue, next);
+    return true;
+}
+void finishReadsBefore(Arguments call)
+{
+    if (!isChange(call))
+        return;
+    auto& pace = pool().pace;
+    std::unique_lock locker(pool().lock);
+    if (!pool().bytesAhead || (emptyInbox(), pace.backlog.extend(pool().waiting), !pace.backlog.wouldSee(call)))
+        return;
+    SetForScope scope(pace.backlog.wanted, call);
+    // Not for calls that hang. But on a busy machine, a thread may take long to get its turn.
+    auto start = MonotonicTime::now();
+    auto lastHope = [&] { return pace.backlog.size && pool().idle ? std::max(start, pace.lastEnd) : pace.lastEnd; };
+    while (pace.backlog.wouldSee(call) && MonotonicTime::now() < lastHope() + 2_s)
+        locker.unlock(), usleep(100), locker.lock();
+}
+
 // Whether the caller should take the next job, perhaps after it has stood by. Or else it may sleep.
 static bool findsJob(std::unique_lock<std::mutex>& locker)
 {
@@ -717,7 +813,9 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
         } else {
             // A loop that is busy with something else may be waiting for a later job, so the room grows meanwhile.
             double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
-            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms;
+            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms && !findsUrgentJob();
+            if (!pool().waiting.front().isPaced)
+                return true;
             bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
             if (!isAhead && !areEnough && !pace.wouldOvertake(pool().waiting.front(), now))
                 return true;
@@ -1054,7 +1152,7 @@ static Value awaitOrAdd(std::list<Job> added, int place)
     auto* job = &added.front();
     auto now = MonotonicTime::now();
     bool mayWait = place >= 0 && spent < patienceSoFar && !(lastUnawaited && now < overlapsUntil);
-    job->askedAt = now, job->isChange = isChange(*job);
+    job->askedAt = now, job->isChange = isChange(job->call());
     if (mayWait && pacedJobs) {
         std::unique_lock locker(pool().lock);
         mayWait = pool().waiting.empty() && pool().pace.inbox.jobs.empty() && !pool().pace.wouldOvertake(*job, now);

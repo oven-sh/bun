@@ -151,7 +151,12 @@ static List startupOptions()
 }
 static String invokedName() { return decode(program_invocation_name); }
 static String errnoDescription(int number) { return decode(strerror(number)); }
-static int changeDirectory(std::string path) { return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0); }
+static int changeDirectory(std::string path)
+{
+    if (Argument call[] = { { 0, "chdir"_s, {} }, { 0, "."_s, {} }, {} }; Loop::pacedJobs)
+        Loop::finishReadsBefore(call);
+    return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0);
+}
 static int swapUmask(int mask) { return umask(mask); }
 static int swapPriority(int pid, bool changes, int priority)
 {

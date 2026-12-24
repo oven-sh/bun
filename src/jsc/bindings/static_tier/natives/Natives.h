@@ -238,6 +238,8 @@ bool isServing();
 bool hasServer();
 // How many calls on files are on their way, outside servers.
 inline unsigned pacedJobs;
+// While there are any, this comes before a synchronous call. It takes the arguments of fileJob.
+void finishReadsBefore(Arguments call);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);

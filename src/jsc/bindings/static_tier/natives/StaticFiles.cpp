@@ -138,6 +138,8 @@ static Value fileCall(Arguments given)
 {
     if (given.size() > 1)
         prepare(given[1]);
+    if (Loop::pacedJobs && given.size() > 2)
+        Loop::finishReadsBefore(given);
     return callNative(fileJob, given);
 }
 

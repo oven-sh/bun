@@ -2169,6 +2169,27 @@ describe("bundler", () => {
     minifySyntax: false, // intentionally disabled. enum inlining always happens
     run: { file: "/test.js" },
   });
+  for (const bundling of [false, true]) {
+    itBundled("ts/SiblingNamespaceAssign" + (bundling ? "Bundle" : "NoBundle"), {
+      files: {
+        "/entry.ts": /* ts */ `
+          export namespace x { export let a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0 }
+          export namespace x {
+            a = 1;
+            b += 2;
+            [c] = [3];
+            ({ d } = { d: 4 });
+            for (e of [5]);
+            export function next() { return ++f }
+            export namespace y { g = 7 }
+          }
+          console.log(x.a, x.b, x.c, x.d, x.e, x.next(), x.f, x.g);
+        `,
+      },
+      bundling,
+      run: { stdout: "1 2 3 4 5 1 1 7" },
+    });
+  }
   itBundled("ts/SiblingEnum", {
     files: {
       "/number.ts": /* ts */ `

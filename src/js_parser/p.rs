@@ -2307,6 +2307,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.note_import_use(ref_, used_as);
                 return self.new_expr(E::ImportIdentifier::new(ident.ref_), loc);
             }
+        } else if TYPESCRIPT
+            && let symbol = &self.symbols[ref_.inner_index() as usize]
+            && symbol.kind != js_ast::symbol::Kind::Import
+            && let Some(alias) = &symbol.namespace_alias
+        {
+            // "namespace a { export let b } namespace a { b = 1 }"
+            let (ns_ref, name) = (alias.namespace_ref, symbol.original_name);
+            self.record_usage(ns_ref);
+            return self.new_expr(
+                E::Dot {
+                    target: Expr::init_identifier(ns_ref, loc),
+                    name: name.into(),
+                    name_loc: loc,
+                    ..Default::default()
+                },
+                loc,
+            );
         }
 
         // Substitute an EImportIdentifier now if this is an import item

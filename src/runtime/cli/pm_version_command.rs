@@ -150,7 +150,7 @@ impl Version {
             None => self.prerelease.push(b"0".to_vec()),
         }
         if !preid.is_empty() {
-            Self::identifiers(preid)?;
+            let mut name = Self::identifiers(preid)?;
             // `preid` is parsed strictly, so `01` is invalid. Only the current version is parsed
             // loosely, where `01` means 1.
             if strings::split(preid, b".")
@@ -158,14 +158,11 @@ impl Version {
             {
                 return None;
             }
-            let first = self.prerelease[0].as_slice();
-            let is_same_name = match (Self::number(first), Self::number(preid)) {
-                (Some(first), Some(preid)) => first == preid,
-                _ => first == preid,
-            };
-            let second = self.prerelease.get(1);
-            if !is_same_name || !second.is_some_and(|it| it.iter().all(u8::is_ascii_digit)) {
-                self.prerelease = vec![preid.to_vec(), b"0".to_vec()];
+            let is_same_name = self.prerelease.starts_with(&name);
+            let after_name = self.prerelease.get(name.len());
+            if !is_same_name || !after_name.is_some_and(|it| it.iter().all(u8::is_ascii_digit)) {
+                name.push(b"0".to_vec());
+                self.prerelease = name;
             }
         }
         Some(self)

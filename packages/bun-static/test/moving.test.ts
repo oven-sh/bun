@@ -40,8 +40,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
           const env = { ...WITHOUT_OTHERS, BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale, LD_BIND_NOW: "1" };
           expect(await run(cwd, ["./main", ...args], env)).toBe(expected);
         }
-        // A 1 of two bytes may have padding behind it, with the upper half of an old address.
-        const lines = new Set((await Bun.file(stale).text()).split("\n").filter(line => !/^malloc .*0001$/.test(line)));
+        const lines = new Set((await Bun.file(stale).text()).split("\n"));
         const places = Map.groupBy(lines, line => line.split(" = ")[0]);
         const varying = [...places.values()].filter(values => values.length > 1);
         expect(varying, varying.join("; ")).toEqual([]);

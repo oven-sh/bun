@@ -4,8 +4,8 @@
 // The engine reports no stores. Its watchpoints tell of most changes, and the few words that they do not cover are compared at each switch.
 
 struct Changes {
-  // It has no value until the engine has made that.
-  struct Member { JSC::Identifier key; JSC::Strong<JSC::Unknown> value; unsigned attributes { 0 }; B is_present { false }; };
+  // It has no value until the engine has made that. Leftovers in the padding would pass for stale words.
+  struct Member { JSC::Identifier key; JSC::Strong<JSC::Unknown> value; unsigned attributes { 0 }; B is_present { false }; u8 padding[3] {}; };
   // A dictionary gains and loses keys in place.
   struct Form {
     JSObject* object;

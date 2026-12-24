@@ -77,6 +77,13 @@ const SHORT_LIVED = {
   "the objects that a loop passes to its next round": `${VECTOR}
     function f(n) { let sum = new Vector(0, 0); for (let k = 0; k < n % 5; k++) sum = sum.plus(new Vector(k, n)); return sum.norm; }`,
 };
+/** Each declares "last", which a stretch cannot go through, and which makes nothing. */
+const ENDINGS = {
+  "an array that a callee is given, and would otherwise make": `const scratch = [0];
+    function fill(x, out) { out = out || []; out[0] = x; return out; }
+    const last = x => fill(x, scratch)[0];`,
+  "the conversion of a string": `const options = JSON.parse('{ "unit": "2" }'), last = x => x * Number(options.unit);`,
+};
 const looping = (source: string) => `${source}
 function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += f(n); return sum; }
 console.log(loop(process.argv[2] ? 1e4 : 3e6), loop(1));`;
@@ -127,6 +134,12 @@ describe.concurrent.skipIf(!hasTier).each([
     const without = (more: string) => collectionsOf(looping(source), isProfiled, flags, "inference,ownership" + more);
     expect(await without("")).toBeLessThan(5);
     expect(await without(",stretches")).toBeGreaterThan(50);
+  });
+  test.each(Object.entries(ENDINGS))("a stretch ends in front of %s", async (_, ending) => {
+    const source = `${VECTOR} ${ending}
+    function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += last(new Vector(n, 1).times(3).x); return sum; }
+    console.log(loop(process.argv[2] ? 1e4 : 3e6), loop(1));`;
+    expect(await collectionsOf(source, isProfiled, flags, "inference,ownership")).toBeLessThan(5);
   });
   test.each(Object.entries({ ...CHANGES, ...(!isProfiled && OF_BUILT_INS) }))(
     "the usual code takes over if %s",

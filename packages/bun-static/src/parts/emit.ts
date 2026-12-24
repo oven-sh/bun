@@ -1072,6 +1072,8 @@ export class PartEmitter {
     const { appends, fused, methods, unmade, scalars, generators, values } = body;
     const factsOf = (origin: Origin, key: string | typeof CALLEE) =>
       this.#at(origin, [], () => this.#factsOf(origin.i, key));
+    const ownerOf = (classes: number[], key: string) =>
+      classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
       otherFunction,
       sourceOf,
@@ -1104,9 +1106,10 @@ export class PartEmitter {
         return isOfReceiver && ofClass ? (named ?? usual) : (usual ?? named);
       },
       forwardedBy: origin => (profile ? factsOf(origin, FORWARDED) : forecast?.forwardedBy(origin.flow, origin.i)),
+      ownerOf,
       getterOf: (classes, key) => {
-        const link = classes.map(id => this.around.memberOf(keyInClass(id, `get ${key}`))?.[1]).find(Boolean);
-        const facts = this.#expecting(link ?? "");
+        const owner = ownerOf(classes, key);
+        const facts = this.#expecting((owner && this.around.memberOf(keyInClass(owner, `get ${key}`))?.[1]) || "");
         return facts && { ...facts, kinds: facts.kinds | RUNS_CODE };
       },
       builtinOf(origin, link, count) {

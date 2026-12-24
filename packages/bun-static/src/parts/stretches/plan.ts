@@ -36,6 +36,9 @@ const STEPS_PER_OBJECT = 48;
 const [STEPS_PER_OPERATOR, MAX_DISCOUNT] = [2, 6];
 /** How many rounds a loop is taken to have. */
 const USUAL_ROUNDS = 4;
+/** A way that does this is as likely as any, as where a function fills either a new object or the one that it is given. */
+const builds = ({ op, x }: RegInstr) =>
+  op === "set" || op === "new" || (op === "runtime" && (x === "spread" || x === "clone"));
 
 export interface Stretch {
   /** Each comes behind those that it takes values from. */
@@ -284,7 +287,7 @@ class Attempt {
         const isRare = this.#isRare(state);
         if (reason === FAILS || isRare.includes(true)) return;
         const mayBeRare = !isOuter && !isRare.includes(false) && !state.frames.slice(1).some(isInLoop);
-        return void (mayBeRare ? this.#stuck.push(state) : this.#retreat(state));
+        return void (mayBeRare && !builds(i) ? this.#stuck.push(state) : this.#retreat(state));
       }
       if (i.op === "ret" && state.frames.length === 1) this.#returned.add(evaluator.origin.i);
       if (i.op === "ret") return void this.#waiting.push(state);

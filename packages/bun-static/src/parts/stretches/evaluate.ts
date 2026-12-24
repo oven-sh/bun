@@ -40,6 +40,8 @@ export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"
   calleeOf(origin: Origin, classes?: number[], isOfReceiver?: boolean): Facts | undefined;
   /** The `f` of `f.call()` or `f.apply()`. */
   forwardedBy(origin: Origin): Facts | undefined;
+  /** The first of those classes whose prototype seems to have the key. */
+  ownerOf(classes: number[], key: string): number | undefined;
   /** The facts of a read that runs a getter of one of those classes. */
   getterOf(classes: number[], key: string): Facts | undefined;
   /** The built-in that a call is likely to have, if that has a fast path without effects. */
@@ -206,7 +208,7 @@ export class Evaluator {
       case "ge":
         return this.#arithmetic(i.op, args, BOOL);
       case "binary":
-        // That is how a transpiler converts the key of a field. Any other string may be owned, and then it has to be copied.
+        // That is how a transpiler converts the key of a field. Any other string may be owned until the addition disowns it.
         if (i.x === "+" && a instanceof Constant && a.type === STRING && b instanceof Constant && b.x === "") return a;
         return this.#arithmetic(i.x, args, BITWISE.has(i.x) ? INT : within(this.#type, INTEGER) ? this.#type : NUMBER);
       case "instanceof":
@@ -427,6 +429,9 @@ export class Evaluator {
     must(hasKeys(o) && key && !key.startsWith(HIDDEN));
     if (!o.fields.has(key) && !this.#lacks(o, key)) {
       must(!(key in Object.prototype) && key !== "length" && key !== "lastIndex");
+      // Where the key is spelled out, the test is likely to tell classes apart. A transpiler asks about any new field.
+      const isSpelled = this.origin.flow.constants[this.origin.i.args[1]];
+      must(o.kind === "literal" || !(isSpelled || this.advisor.ownerOf(o.classes, key)));
       this.#step("absent", [this.#prototypeOf(o)], 0, key, key);
     }
     return new Constant(o.fields.has(key));
@@ -526,7 +531,9 @@ export class Evaluator {
       if (linkIn(f) === "ppreparePrivate") return (must(x.x === false), UNDEFINED);
       return (must(this.#nameOf(x)), new Constant(o.fields.has(this.#nameOf(x)!)));
     }
-    if (linkIn(f) === "psloppyThis" && args[0] instanceof Computed) throw FAILS;
+    // A receiver is hardly ever a primitive, unless the profile says so.
+    if (linkIn(f) === "psloppyThis" && args[0] instanceof Computed)
+      throw this.advisor.isRare(this.origin.flow, this.origin.block) === false ? IS_BEYOND : FAILS;
     if (isArray(self) && linkIn(f) === "pArray.prototype.push")
       return (this.#needUndisturbed(), this.#push(self, args), new Constant(self.fields.size));
     if (isArray(self) && linkIn(f) === "pArray.prototype.slice") {
@@ -543,7 +550,11 @@ export class Evaluator {
         ? this.#is(args[0], "%array")
         : this.#step("builtin", [self, ...args], BOOL, builtin);
     }
-    if (builtin === "Number") return (this.#expect(real(f), linked("pNumber")), this.#number(args[0], 2));
+    if (builtin === "Number") {
+      // What nothing is known of is more likely a string.
+      must(within(args[0].type, NUMBER | BOOL) || this.advisor.kindsOf(this.origin, 2));
+      return (this.#expect(real(f), linked("pNumber")), this.#number(args[0], 2));
+    }
     if (builtin && args.every(v => v.type & NUMBER)) {
       this.#expect(real(f), linked("p" + builtin));
       const numbers = args.map(v => (within(v.type, NUMBER) ? v : this.#step("number", [v], NUMBER, undefined, "")));

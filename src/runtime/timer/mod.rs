@@ -515,6 +515,7 @@ impl All {
 
     /// A static program has a heap of its own. Fires those in it that come before the first of this one.
     /// Returns `None` if the other timers are to wait for the next turn, behind the program's tasks.
+    #[inline(always)]
     fn fire_static_timeouts(&self, drain: &mut Drain) -> Option<()> {
         while let Some(due) = Bun__StaticTier__firstTimeout() {
             let started = *drain.started.get_or_insert_with(|| {

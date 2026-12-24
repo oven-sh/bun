@@ -27,6 +27,7 @@ use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, SysErrorJsc
 #[cfg(unix)]
 use bun_ptr::CellExt as _;
 use bun_ptr::OptionCellExt as _;
+use bun_ptr::RefPtrCellExt as _;
 #[cfg(unix)]
 use bun_sys::Fd;
 use bun_sys::{self as sys, File};
@@ -41,9 +42,10 @@ pub(crate) use crate::generated_bindgen::terminal::js_Terminal as js;
 /// Reference counting for Terminal.
 /// Refs are held by:
 /// 1. The JS wrapper (released when it is collected)
-/// 2. Reader (released in `on_read_result`)
+/// 2. Reader (released in `finish_read`)
 /// 3. Writer (released in `on_close`)
 /// 4. A write in flight, on Windows
+/// 5. A queued resume, until it runs or the VM drops it
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct Terminal {
     ref_count: bun_ptr::RefCount<Terminal>,
@@ -84,6 +86,12 @@ pub(crate) struct Terminal {
     /// Held until the reader is done.
     reader_ref: Cell<Option<bun_ptr::RefPtr<Terminal>>>,
 
+    /// Pausing releases the poll's or IOCP source's hold on the loop.
+    paused_keep_alive: bun_io::JsKeepAlive,
+    /// POSIX can report EOF or EIO with the chunk that paused the reader.
+    #[cfg(unix)]
+    paused_exit: Cell<Option<i32>>,
+
     /// The JS wrapper, which roots the callbacks in its cached slots. Strong
     /// until no callback can fire, then weak (`maybe_downgrade_after_eof`).
     pub(crate) this_value: JsRef,
@@ -112,18 +120,23 @@ jsc::impl_abort_handle_owner!(Terminal, abort_handle, |this, _cause| {
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Default)]
-    pub struct Flags: u8 {
+    pub struct Flags: u16 {
         const CLOSED         = 1 << 0;
         const FINALIZED      = 1 << 1;
         const RAW_MODE       = 1 << 2;
         const READER_STARTED = 1 << 3;
+        const PAUSED         = 1 << 4;
+        const RESUME_PENDING = 1 << 5;
         /// Set once an inline-created terminal is attached to a spawn; blocks
         /// reuse. Windows: the ConDrv `\Reference` handle is released at spawn.
-        /// POSIX: slave_fd is held until first exit (`drain_and_close_slave_fd`).
+        /// POSIX: slave_fd is held until we drain the child's last writes.
         const INLINE_SPAWNED = 1 << 6;
         /// The `exit` callback has run (or was skipped). The wrapper stays
         /// strong until then; see `maybe_downgrade_after_eof`.
         const EXIT_DISPATCHED = 1 << 7;
+        const UNREFED = 1 << 8;
+        #[cfg(unix)]
+        const DRAIN_ON_RESUME = 1 << 9;
     }
 }
 
@@ -314,6 +327,9 @@ impl Terminal {
             #[cfg(windows)]
             inflight_write_ref: Cell::new(None),
             reader_ref: Cell::new(None),
+            paused_keep_alive: bun_io::JsKeepAlive::default(),
+            #[cfg(unix)]
+            paused_exit: Cell::new(None),
             this_value: JsRef::empty(),
             flags: Cell::new(Flags::empty()),
             writer_has_buffered: Cell::new(false),
@@ -522,11 +538,10 @@ impl Terminal {
 
     /// Drain buffered pty output, close our slave_fd, then drive the reader to
     /// EOF and unref both polls so the event loop can exit. BSD kernels flush
-    /// the output queue on last slave close; holding ours until
-    /// Subprocess::on_process_exit keeps a fast child's writes.
+    /// the output queue on last slave close, so keep ours until the reader can drain.
     #[cfg(unix)]
-    pub(crate) fn drain_and_close_slave_fd(self: &jsc::WrapperGuard<'_, Self>) {
-        // The guard keeps the wrapper's ref alive while the reader callbacks run script.
+    pub(crate) fn drain_and_close_slave_fd(&self) {
+        // The spawn's WrapperGuard or the resume task holds a ref across callbacks.
         let flags = self.flags.get();
         if flags.contains(Flags::CLOSED) {
             return;
@@ -534,6 +549,11 @@ impl Terminal {
         if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
             self.read(None);
             if self.flags.get().contains(Flags::CLOSED) {
+                return;
+            }
+            if self.output_paused() {
+                self.update_flags(|f| f.insert(Flags::DRAIN_ON_RESUME));
+                self.update_ref(false);
                 return;
             }
         }
@@ -1213,7 +1233,76 @@ fn get_termios(fd: Fd) -> Option<Termios> {
     sys::posix::tcgetattr(fd.native()).ok()
 }
 
+impl bun_event_loop::Taskable for Terminal {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::TerminalResume;
+    type Payload = bun_ptr::RefPtr<Self>;
+
+    fn release_unrun(_: Self::Payload) {}
+
+    // The terminal owns its callbacks and closes with its graph.
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
 impl Terminal {
+    fn output_paused(&self) -> bool {
+        self.flags
+            .get()
+            .intersects(Flags::PAUSED | Flags::RESUME_PENDING)
+    }
+
+    pub(crate) fn pause(&self) {
+        if self.is_closed() || self.is_reader_done() {
+            return;
+        }
+        self.update_flags(|f| f.insert(Flags::PAUSED));
+        self.reader.pause();
+        self.update_paused_keep_alive();
+    }
+
+    pub(crate) fn resume(&self) {
+        let flags = self.flags.get();
+        if self.is_closed() || !flags.contains(Flags::PAUSED) {
+            return;
+        }
+        self.update_flags(|f| f.remove(Flags::PAUSED));
+        if !flags.contains(Flags::RESUME_PENDING)
+            && let Some(this) = self.reader_ref.cloned()
+        {
+            // Stay paused through the current read, including a pause/resume pair inside data.
+            self.update_flags(|f| f.insert(Flags::RESUME_PENDING));
+            self.vm
+                .event_loop()
+                .enqueue_task_after_yield(bun_event_loop::Task::new::<Self>(this));
+        }
+    }
+
+    pub(crate) fn resume_reading(&self) {
+        if self.is_closed() {
+            return;
+        }
+        self.update_flags(|f| f.remove(Flags::RESUME_PENDING));
+        if self.flags.get().contains(Flags::PAUSED) || self.is_reader_done() {
+            return;
+        }
+        self.paused_keep_alive.unref(self.vm.loop_ctx());
+        #[cfg(unix)]
+        if let Some(code) = self.paused_exit.take() {
+            return self.finish_read(code);
+        }
+        match self.reader.unpause() {
+            ReadResult::Pending => {}
+            result => return self.on_read_result(result),
+        }
+        #[cfg(unix)]
+        if self.flags.get().contains(Flags::DRAIN_ON_RESUME) {
+            self.update_flags(|f| f.remove(Flags::DRAIN_ON_RESUME));
+            return self.drain_and_close_slave_fd();
+        }
+        self.on_read_result(self.reader.watch(self.vm.loop_ctx()));
+    }
+
     /// Reference the terminal to keep the event loop alive
     pub(crate) fn do_ref(&self) {
         self.update_ref(true);
@@ -1224,7 +1313,20 @@ impl Terminal {
         self.update_ref(false);
     }
 
+    fn update_paused_keep_alive(&self) {
+        if self.output_paused()
+            && !self.flags.get().intersects(Flags::CLOSED | Flags::UNREFED)
+            && !self.is_reader_done()
+        {
+            self.paused_keep_alive.ref_(self.vm.loop_ctx());
+        } else {
+            self.paused_keep_alive.unref(self.vm.loop_ctx());
+        }
+    }
+
     fn update_ref(&self, add: bool) {
+        self.update_flags(|f| f.set(Flags::UNREFED, !add));
+        self.update_paused_keep_alive();
         self.reader.update_ref(add);
         self.writer.update_ref(add);
     }
@@ -1245,10 +1347,16 @@ impl Terminal {
             return;
         }
         self.update_flags(|f| f.insert(Flags::CLOSED));
+        self.paused_keep_alive.unref(self.vm.loop_ctx());
         self.abort_handle.leave();
 
         // Close writer (closes its fd)
         self.writer.close(self);
+
+        #[cfg(unix)]
+        if let Some(code) = self.paused_exit.take() {
+            self.finish_read(code);
+        }
 
         #[cfg(windows)]
         {
@@ -1262,6 +1370,10 @@ impl Terminal {
             // Leave the reader open; `on_read_result` closes it on EOF.
             let flags = self.flags.get();
             if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
+                // ClosePseudoConsole still needs the output pipe to drain.
+                if self.output_paused() {
+                    self.on_read_result(self.reader.unpause());
+                }
                 return;
             }
         }
@@ -1303,14 +1415,16 @@ impl Terminal {
     pub(crate) fn read(&self, event: Option<IoEvent>) {
         let event_loop = self.vm.loop_ctx();
         let result = self.reader.read_chunks(event_loop, event, |chunk, _| {
+            // A paused ConPTY still drains during close, without delivering more data.
+            if cfg!(windows) && self.output_paused() {
+                return false;
+            }
             self.on_read_chunk(&chunk);
-            true
+            !self.output_paused()
         });
         self.on_read_result(result);
     }
 
-    /// Takes `reader_ref` before the exit callback so re-entry (`terminal.close()` from the
-    /// callback) finds it gone and no-ops.
     fn on_read_result(&self, result: ReadResult) {
         // 0 = EOF, 1 = PTY read error; not the subprocess's exit code.
         let exit_code = match result {
@@ -1321,6 +1435,16 @@ impl Terminal {
                 1
             }
         };
+        #[cfg(unix)]
+        if self.output_paused() && !self.is_closed() {
+            self.paused_exit.set(Some(exit_code));
+            return;
+        }
+        self.finish_read(exit_code);
+    }
+
+    /// Take the reader ref before `exit` so a reentrant close cannot dispatch twice.
+    fn finish_read(&self, exit_code: i32) {
         let Some(_reader_ref) = self.reader_ref.replace(None) else {
             return;
         };

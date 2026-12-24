@@ -908,7 +908,8 @@ impl<'a> ReadLoop<'a> {
             }
             return ControlFlow::Break(reader.register_poll(*self.ev));
         }
-        if !keep_going && !self.received_hup {
+        // A hangup normally drains the fd, but a paused consumer will re-arm it itself.
+        if !keep_going && (!self.received_hup || reader.has_flag(ReaderFlags::IS_PAUSED)) {
             return ControlFlow::Break(ReadResult::Pending);
         }
         if self.file_type != FileType::Pipe {

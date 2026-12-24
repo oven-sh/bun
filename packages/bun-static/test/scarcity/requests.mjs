@@ -21,6 +21,12 @@ const routes = {
     while (Date.now() < end);
     return (await Bun.sleep(100), (kept.length = 0));
   },
+  async "/slowFills"() {
+    // A little goes early, as an input would.
+    kept.push(new Uint8Array(2e7).fill(1));
+    const rest = routes["/slowFill"]();
+    return (await Bun.sleep(40), (kept[0] = null), rest);
+  },
   "/json": async request => typeof (await request.json()),
   "/bytes": async request => JSON.stringify(Buffer.from(await request.arrayBuffer())).length,
 };

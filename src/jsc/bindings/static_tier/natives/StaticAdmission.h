@@ -127,7 +127,7 @@ static void reviewTurn(bool hasEnded)
     if (isBurst)
         goal = lowest + (usedBefore - lowest) / 4, lowest = used(), retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
     else
-        retries--;
+        retries--, lowest = std::min(lowest, used());
     usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
 }
 

@@ -42,8 +42,8 @@ struct __attribute__((packed, may_alias)) Stored {
   [[gnu::always_inline]] V operator=(const Stored& other) { return *this = other.value; }
 };
 #define STORED(at) (*(Stored*)(at))
-// The collector sees the value until here.
-INLINE void keep(V v) { asm volatile("" : : "g"(v)); }
+// The collector sees the value until here. An operand in memory would stay in the frame, where the next call finds it.
+INLINE void keep(V v) { asm volatile("" : : "r"(v)); }
 #define STRING_TAG 8
 
 // For the short lengths that most strings and arrays have, these beat a call into libc.

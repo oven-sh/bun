@@ -183,7 +183,6 @@ what-an-emitter-reads-and-stores-while-it-is-made/an-heir-with-accessors-sees-ea
 a-generator-that-is-cut-short-is-still-running/the-generator-is-of-a-text.cjs
 declarations/labeled-and-conditional-function-source.cjs
 fields-whose-values-cannot-see-the-object/direct-evals.cjs
-globals/constructors-taken-off-functions.cjs
 language/args-text-evaluated-generators-async.cjs
 node-vm/script-stores-to-process-stdout-that-nobody-has-read.cjs
 strings-known-to-be-evaluated/functions-written-as-texts-for-builtins.cjs
@@ -243,14 +242,10 @@ what-a-scope-made-once-holds-is-let-go-when-nothing-keeps-its-closures/the-field
 
 # Not fixed: code from strings and some mocks do not reach linked modules or process.mainModule, and a hook gets no source text. Cause read from the linker, no minimal repro.
 closed-world/known-text-that-lays-a-hook-finds-the-exports/main.mjs
-closed-world/main-module-from-evaluated-text.cjs
 code-from-a-string-made-by-the-constructor-of-a-function/the-evaluator-is-written-once-and-it-finds-the-main-module/main.cjs
-code-from-a-string-made-by-the-constructor-of-a-function/the-program-only-tests-the-main-module-and-a-parent-is-what-the-list-holds/main.cjs
-code-from-a-string-made-by-the-constructor-of-a-function/the-program-only-tests-the-main-module-and-the-code-counts-its-children/main.cjs
 data-files-that-evaluated-text-finds/a-list-of-the-file-behind-a-store-by-a-text-that-node-vm-runs/main.mjs
 data-files-that-evaluated-text-finds/a-list-of-the-file-behind-a-store-by-evaluated-text/main.mjs
 files-asked-for-behind-their-throw/loaders-that-are-handed-on/main.cjs
-globals/evaluated-text-reads-main-exports.cjs
 module-loaders/a-loader-that-replaces-compile-is-refused-the-text-of-a-compiled-file/main.cjs
 modules/paths-with-spaces-and-letters-outside-ascii/main.js
 requires-that-a-file-makes-for-itself/a-mock-in-an-executable-beside-a-file-that-calls-another-in-place/main.mjs
@@ -357,8 +352,6 @@ modules/further-entry-points-by-path/main.mjs
 
 # Not fixed: other corners of module objects, hooks, import.meta, formats and resolution at run time. Causes not confirmed. Unlikely in an ordinary program.
 closed-world/calls-into-modules-loaded-by-computed-names.js
-commonjs/a-store-into-module-parent-in-front-of-the-first-read/main.cjs
-commonjs/the-parent-of-a-child-is-stored-by-the-file-that-required-it/main.cjs
 commonjs/what-a-file-is-taken-for/main.mjs
 errors/frames-require-stands-operands-dropped/main.mjs
 files-that-only-a-computed-name-finds/two-resolvers-are-asked-for-one-name/main.cjs
@@ -375,7 +368,6 @@ module-loaders/own-loader-of-an-extension-looks-at-a-file-that-still-runs-and-at
 module-loaders/own-resolve-filename-calls-an-export-by-name.cjs
 module-loaders/own-resolve-filename-is-asked-by-a-require-under-a-name-made-at-run-time.cjs
 module-loaders/own-resolve-filename-stored-under-a-key-where-the-module-object-is-out-of-sight-already-is-built-once.cjs
-modules/a-method-laid-over-require-reads-the-children/main.cjs
 modules/a-relative-name-made-at-run-time-is-never-looked-for-on-disk/main.cjs
 modules/a-require-made-for-a-file-url-without-a-host/main.cjs
 modules/builtin-module-written-native-code.mjs

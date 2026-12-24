@@ -53,6 +53,7 @@ import {
 } from "./modules/file";
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
+import { ModuleObjects } from "./modules/objects";
 import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
@@ -859,6 +860,7 @@ async function transpileAlone(entry: string, open: boolean) {
     HIDES_WORKERS.test(alone) ||
     declaresReserved(alone) ||
     /\b(require\.main|mainModule)\.require\b/.test(alone) ||
+    (mayBeScript && /\b(require\.main|process\.mainModule)\b/.test(alone)) ||
     /\bvar __(dir|file)name = "/.test(alone) ||
     ((open || mayBeScript || /^module\.exports\b/m.test(alone)) &&
       /(?<![.\w$])(module|exports|__dirname|__filename)\b(?! (?!in)[a-z])/.test(alone)) ||
@@ -897,11 +899,16 @@ function openDatabases(source: string) {
   return applyEdits(source, edits);
 }
 
+const filesIn = ({ metafile }: Bundle) =>
+  new Set(
+    Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
+  );
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
-function load(bundle: Bundle, entry: string, isScript = false) {
+function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons) {
   useNames(bundle.origins.names());
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
-  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones));
+  const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
@@ -920,6 +927,7 @@ function load(bundle: Bundle, entry: string, isScript = false) {
   return {
     ...bundle,
     source,
+    ...(objects?.unwrapped.length ? { unwrapped: objects.unwrapped } : {}),
     links: marked.filter((s, n) => /^(Import|Export)/.test(s.type) && s.start !== marked[n - 1]?.start),
   };
 }
@@ -964,6 +972,8 @@ async function link(
   const { origins, names } = await linkModules({
     entry,
     script: options.script,
+    hasAssets: lessons.assets.length > 0,
+    forwarding: lessons.forwarding,
     runsDisk: !!options.allowCodeFromDisk,
     readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
     reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
@@ -1069,10 +1079,16 @@ async function combine(entry: string, options: FlattenOptions) {
       } catch (error) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
-    return {
-      ...load(await withCyclesInOrder(await bundling, entry, options, lessons), entry),
-      warnings: warningsIf(false),
-    };
+    const finish = async (made: Bundle) =>
+      load(await withCyclesInOrder(made, entry, options, lessons), entry, false, lessons);
+    let loaded = await finish(await bundling);
+    for (const path of loaded.unwrapped ?? []) lessons.wrapped.add(path);
+    if (loaded.unwrapped) {
+      const again = await finish(await bundle(entry, options.assetNaming, lessons));
+      // A module object is no reason for another file to be in the executable.
+      if (filesIn(again).isSubsetOf(filesIn(loaded))) loaded = again;
+    }
+    return { ...loaded, warnings: warningsIf(false) };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
   // The bundler lets a bad pattern through.

@@ -3,7 +3,6 @@
 import { basename, dirname, join, relative } from "node:path";
 import {
   ASKS_IF_FROZEN,
-  asksForRelatives,
   COMMON_JS_ENTRY,
   isInModulePackage,
   metaOf,
@@ -15,6 +14,7 @@ import {
 } from "../loader";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
+import { mentions } from "../parse";
 import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
 import { declarationsOf } from "../sloppy";
 import { HAS_CONTEXTS, unitsIn, unitsReached } from "./awaits";
@@ -34,11 +34,12 @@ import {
 } from "./file";
 import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
+import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
 const GLOBALS =
-  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __value __loading __isGone __dirname __filename";
+  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __loadFor __parentFor __value __loading __isGone __dirname __filename";
 export const REFLECTS =
   /\b(getOwnPropertyDescriptors?|is(Sealed|Frozen|Extensible)|Reflect\.(set|de\w+Property)|__lookupGetter__)\(/;
 const HOOKS =
@@ -122,8 +123,9 @@ function featuresOf(graph: Graph) {
   const computes = handsOn || values.length > 0;
   const imports = own.flatMap(file => file.computedImports);
   return {
-    RELATIVES:
-      asks || computes || graph.files.some(file => file.format === "cjs" && !file.isOwn && asksForRelatives(file.text)),
+    RELATIVES: asks || computes,
+    LENDS: false,
+    FORWARDS: false,
     COMPUTES: computes,
     HOOKS: hooks,
     CACHE: hooks || (handsOn && graph.spells(/\.cache\b|"cache"|\bcache(:.*)? \} = /)),
@@ -155,6 +157,9 @@ class ModuleLinker {
   #entryPath: string;
   /** Whether the program may come by a path of the build, or look at one. Otherwise the executable has none. */
   #knowsRealPaths: boolean;
+  #relatives: Relatives;
+  /** Whether module objects have those paths. */
+  #hasRealNames: boolean;
   /** Whether a CommonJS file is both imported and required. */
   #shares = false;
   /** Whether an import() may meet a module that awaits, below the one that it asks for. */
@@ -219,16 +224,75 @@ class ModuleLinker {
     this.#shares ||= graph.nesting.length > 0;
     const knowsMain = graph.spells(/\bBun\.main\b|\bargv(\[1\]|;|\.at\(1|\.slice\(1)|\bmain\b.* from "bun"/);
     this.#entryPath = knowsMain ? host.script : virtualPath(entry.path, entry.path);
-    const { RELATIVES, CACHE } = this.#features;
-    const readsPaths = ({ isOwn, origins, text }: File) =>
-      origins && (isOwn || asksForRelatives(text)) && READS_PATHS.test(text);
+    const { needsRealPaths } = (this.#relatives = this.#findRelatives());
+    const { RELATIVES, CACHE, COMPUTES, computesImports } = this.#features;
     this.#knowsRealPaths =
       graph.spells(/\b__(dir|file)name\b|(?<!Promise)\.resolve\b/) ||
-      (RELATIVES && (CACHE || graph.spells(/\bcwd\(/) || files.some(readsPaths)));
+      (RELATIVES && (CACHE || graph.spells(/\bcwd\(/) || graph.spells(READS_PATHS) || needsRealPaths));
+    this.#hasRealNames = RELATIVES && this.#knowsRealPaths && (COMPUTES || computesImports || needsRealPaths);
+  }
+  #findRelatives() {
+    const [{ entry, host }, features] = [this.graph, this.#features];
+    const files = this.#files.filter(file => file.loader && (file.isOwn || !host.isDropped(file.path)));
+    const texts = new Map(files.flatMap(file => (file.origins ? [[file.path, file.text]] : [])));
+    const requestsOf = (file: File) =>
+      [...file.requests, ...(this.graph.guesses.get(file) ?? [])].map(({ name, target, kind }) => ({
+        name,
+        file: target.path,
+        isRequired: kind === "require",
+      }));
+    const relatives = new Relatives({
+      entry: entry.path,
+      hasMain: entry.format === "cjs",
+      hasAssets: host.hasAssets,
+      forwarding: host.forwarding,
+      requests: new Map(files.map(file => [file.path, requestsOf(file)])),
+      textOf: path => texts.get(path) ?? "",
+    });
+    for (const file of files.filter(file => file.origins)) {
+      const { path, text, body, isOwn, format, imports, variables } = file;
+      if (isOwn) relatives.noteStrings(path, text);
+      // The loader has everything for those.
+      if (isOwn && features.requiresAnything) continue;
+      const kindOf = (n: Node) => {
+        if (n.callee?.name === "__requireValue") return "require";
+        if (!n.isUse || n.v || imports.has(n.name)) return;
+        return n.name === "require" || (n.name === "module" && format === "cjs") ? n.name : undefined;
+      };
+      const mentionsOne = mentions(text, SOURCES);
+      const matters = (n: Node) => mentionsOne(n) && !isMainTest(n);
+      const isShared = (v: Var) => format === "esm" && variables.get(v.name) === v;
+      for (const edit of relatives.follow(path, text, body, matters, kindOf, isShared)) this.#out.edit(file, ...edit);
+    }
+    features.RELATIVES ||= relatives.isAsked;
+    features.LENDS = features.COMPUTES
+      ? relatives.loads && !features.HOOKS && !features.PLUGINS
+      : relatives.keys.has("require");
+    return relatives;
+  }
+  #filenameAt = (path: string) => this.#filenameOf({ path, loader: "code" } as File);
+  #lend() {
+    const { graph } = this;
+    const required = new Set(this.#files.flatMap(file => graph.targetsOf(file, "require")));
+    const byPath = Map.groupBy(this.#files, file => file.path);
+    const loadOf = (path: string) => {
+      const file = byPath
+        .get(path)
+        ?.find(file => file.isPlain && !file.query && (file.format === "cjs" || required.has(file)));
+      if (!file || (!file.isOwn && graph.host.isDropped(path))) return;
+      return this.#forms.has(file)
+        ? `__loadForm(${this.#numbers.get(file)}, parent)`
+        : `${this.#requirer(file)}(parent)`;
+    };
+    return this.#relatives.table(
+      this.#filenameAt,
+      loadOf,
+      this.#features.COMPUTES ? "__loadName(name, parent, options)" : "",
+    );
   }
   /** What its module object has. */
   #filenameOf(file: File) {
-    return this.#features.RELATIVES && this.#knowsRealPaths ? file.path : this.#pathOf(file);
+    return this.#hasRealNames ? file.path : this.#pathOf(file);
   }
   #pathOf({ path, loader }: File) {
     if (!loader) return path;
@@ -431,7 +495,7 @@ class ModuleLinker {
     if (name === "module" && isMainTest(p)) return this.#replace(file, p, `${isMain === (p.operator[0] === "=")}`);
     if (name === "require" && (p.isReplaced || p.parent?.isReplaced || isMainTest(p.parent))) return;
     if (this.#features.RELATIVES && /^(require\.main|process\.mainModule)$/.test(`${name}.${memberOf(n)}`))
-      return this.#replace(file, p, "__mainModule");
+      return this.#replace(file, p, name === "require" ? "__mainModule" : "__processMain");
     if (isWrapper && (file.seesWrapper || name === "exports" || name === "module")) return;
     const value = this.#given(file, name);
     if (value && isWrapper) this.#locals.getOrInsert(file, new Set()).add(`var ${name} = ${value};`);
@@ -622,10 +686,16 @@ class ModuleLinker {
         `__installHooks(${quote(Object.keys(require("node:module")).filter(key => key !== "prototype" && graph.spells(RegExp(`\\b${key}\\b`))))});`,
       );
     if (
-      graph.spells(/(?<!\bprocess\.)\bmainModule\b|\b(eval|Function|constructor)\(["'`][^]*\bmainModule\b/) &&
-      graph.entry.format === "cjs"
+      this.#relatives.showsMain ||
+      (graph.spells(/(?<!\bprocess\.)\bmainModule\b|\b(eval|Function|constructor)\(["'`][^]*\bmainModule\b/) &&
+        graph.entry.format === "cjs")
     )
-      lines.add(`Object.defineProperty(process, "mainModule", { get: () => __mainModule, configurable: true });`);
+      lines.add(SHOW_MAIN);
+    if (this.#relatives.listsMembers || (requiresAnything && graph.spells(LISTS_MEMBERS)))
+      lines.add("__showMembers();");
+    const forwarders = this.#relatives.forwarders(this.#filenameAt);
+    if ((this.#features.FORWARDS = !!forwarders)) lines.add(forwarders);
+    if (this.#features.LENDS) lines.add(this.#lend());
     for (const [kind, computes, isWide] of [
       ["require", COMPUTES, requiresAnything],
       ["import", computesImports, importsAnything],

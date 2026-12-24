@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Bundle } from "./bundle";
+import type { ModuleObjects } from "./modules/objects";
 import type { DeadZones } from "./modules/zones";
 import { mentions, statementsOf } from "./parse";
 import { awaits, boundNames, children, isClass, isFunction, type Node, type Var } from "./scope";
@@ -55,10 +56,6 @@ export const runsScripts = (source: string) => source.includes("runInThisContext
 /** In front of what may be an import or an export, so that those are found without another parse of everything. */
 export const LINK = `/*${crypto.randomUUID()}*/`;
 
-const ASKS_FOR_RELATIVES =
-  /\bmodule\d*\)?\??\.(parent|children|loaded|paths?|id|filename)\b|\brequire\.main\b|__require\.main\b|\.mainModule\b/;
-export const asksForRelatives = (source: string) =>
-  ASKS_FOR_RELATIVES.test(source) || (/\.[\w$]+ = module\d*;/.test(source) && /\.children\b/.test(source));
 /** Only for such a source do module objects have the paths of the build. */
 export const READS_PATHS =
   /\b__(dir|file)name\b|(?<!\bmeta)\.filename\b|(\bmodule\d*|\bparent|\bmain|mainModule)\)?\??\.(id|paths?|children)\b/;
@@ -67,18 +64,6 @@ const OF_COMPILER = /^__(module|later|require)$/;
 const PLAIN_HELPER = `(cb, mod) => () => {
   if (!mod) try { cb((mod = { exports: {} }).exports, mod); } catch (error) { mod = undefined; throw error; }
   return mod.exports;
-}`;
-const FULL_HELPER = `(cb, file, mod) => (parent = null) => {
-  const isNew = !mod;
-  if (isNew) mod = __newModule(file, parent);
-  if (parent && (isNew || !parent.children.includes(mod))) parent.children.push(mod);
-  if (isNew)
-    try { cb(mod.exports, mod, mod); }
-    catch (error) { if (parent) parent.children = parent.children.filter(child => child !== mod); mod = undefined; throw error; }
-  return mod.exports;
-}, __mainModule, __newModule = (filename, parent) => {
-  const path = filename.slice(0, filename.lastIndexOf("/"));
-  return { id: parent ? filename : ".", path, exports: {}, filename, loaded: true, parent, children: [], paths: [path + "/node_modules"] };
 }`;
 /** The prototype lets a printer show the values, as `__aboveNamespaces` of runtime/loader.js does. A prebuilt value may use a function of the entry, but no object. */
 const EXPORT_HELPER = `(target, all, isOpen) => {
@@ -175,6 +160,7 @@ export function emulateLoader(
   isScript: boolean,
   edits: Edit[] = [],
   zones?: DeadZones,
+  objects?: ModuleObjects,
 ) {
   const isBundled = !!metafile;
   const [undeclared, topLevel] = [new Map<string, boolean>(), new Set<string>()];
@@ -198,20 +184,19 @@ export function emulateLoader(
 
   const text = (n: Node) => source.slice(n.start, n.end);
   const replace = (n: Node, by: string) => edits.push([n.start, n.end, by]);
-  const hasRelatives = /^var __commonJS = /m.test(source) && asksForRelatives(source);
-  const readsPaths = hasRelatives && READS_PATHS.test(source);
-  const quotedPath = () => JSON.stringify(readsPaths ? file : virtualPath(file, entry));
   const main = /^export default (require_[\w$]+)\(\);$/m.exec(source.slice(-500))?.[1];
   const files = new Map<string, string>();
   const databases: string[] = [];
   const exported = new Map<string, string>();
   /** These wait until every file is known. */
-  const [imports, requires]: Node[][] = [[], []];
+  const imports: Node[] = [];
+  /** It gets the module object, if the entry needs a whole one. */
+  let startEntry: ((made?: string) => void) | undefined;
   const stars = new Map<Node, string>();
   const helpers = new Set<string>();
   let [file, end, isUnwrapped, isInFiles, exportsValue] = [entry, 0, false, false, false];
 
-  const matters = mentions(source, /__(toESM|reExport)\(|\bimport\.|require_|\.main/g);
+  const matters = mentions(source, /__(toESM|reExport)\(|\bimport\.|require_/g);
   /** By the names of their wrappers: the files that are required in a `try`, how often each may be, and where the bodies of those that throw start. */
   const [tried, requests, throwing] = [new Set<string>(), new Map<string, number>(), new Map<string, number>()];
   /** "repeats" counts the loops and functions around it. */
@@ -225,9 +210,8 @@ export function emulateLoader(
     if (callee?.name === "__toESM" && helpers.has(callee.name)) imports.push(Object.assign(n, { file }));
     if (callee?.name === "__reExport" && helpers.has(callee.name) && n.arguments[1]?.name)
       stars.set(n.arguments[1], file);
-    if (hasRelatives && isWrapped && callee?.name?.startsWith("require_") && !n.arguments.length) requires.push(n);
-    if (hasRelatives && main && /^(__require\.main|process\.mainModule)$/.test(`${object?.name}.${property?.name}`))
-      return void replace(n, "__mainModule");
+    if (callee?.name?.startsWith("require_") && !n.arguments.length)
+      objects?.addCall(n, file, isWrapped, imports.at(-1)?.arguments[0] === n);
     if (object?.meta?.name === "import" && file !== entry && !n.computed && !/^ = /.test(source.substr(n.end, 3))) {
       const known = metaOf(virtualPath(file, entry));
       if (Object.hasOwn(known, property.name)) replace(n, JSON.stringify(known[property.name as "url"]));
@@ -272,14 +256,14 @@ export function emulateLoader(
     const declared = new Set(wrapper.body.body.map((n: Node) => n.type === "FunctionDeclaration" && n.id.name));
     const patterns = variablesIn(wrapper.body).flatMap(n => n.declarations);
     if (patterns.some(d => boundNames(d.id).some(id => declared.has(id.name)))) return false;
-    const made = hasRelatives ? `__mainModule = __newModule(${quotedPath()}, null)` : "{ exports: {} }";
     // The text of a function shows the first, also for `this`.
     const names = [wrapper.params[0]?.name ?? "__entry0", "__entry1"];
-    const head = `var __thisModule = ${made}, ${names[0]} = __thisModule.exports, ${names[1]} = __thisModule;`;
-    edits.push(
-      [s.start, wrapper.body.start + 1, hasRelatives || wrapper.params.length ? head : ""],
-      [wrapper.end - 1, s.end, ""],
-    );
+    const head: Edit = [s.start, wrapper.body.start + 1, ""];
+    edits.push(head, [wrapper.end - 1, s.end, ""]);
+    startEntry = made => {
+      if (made || wrapper.params.length)
+        head[2] = `var __thisModule = ${made ?? "{ exports: {} }"}, ${names[0]} = __thisModule.exports, ${names[1]} = __thisModule;`;
+    };
     wrapper.params.forEach(({ v, name }: Node, n: number) => {
       for (const { node } of v.refs) replace(node, `${node.parent.shorthand ? `${name}: ` : ""}${names[n]}`);
     });
@@ -311,11 +295,7 @@ export function emulateLoader(
       if (makeSloppy(wrapper, missed).length || missed.size)
         throw new ToolFailure(`mayNeedSloppy is wrong about ${file}`);
     }
-    if ((name === main && (isUnwrapped = unwrap(s, wrapper))) || !hasRelatives) return;
-    const [exports = "__unused0", module = "__unused1"] = wrapper.params.map(text);
-    edits.push([wrapper.start, inside - 1, `function(${exports}, ${module}, __thisModule) `]);
-    edits.push([wrapper.end, wrapper.end, `, ${quotedPath()}`]);
-    if (name === main) edits.push([inside, inside, "__mainModule = __thisModule;"]);
+    if (name === main) isUnwrapped = unwrap(s, wrapper);
   }
 
   const modules = new Set(
@@ -325,7 +305,7 @@ export function emulateLoader(
   const extended = new Set(source.matchAll(/__reExport\(([\w$]+)/g).map(([, name]) => name));
   const marksNamespaces = SETS_MARK.test(source);
   const restricted = source.includes("isFrozen") && ASKS_IF_FROZEN.test(source) ? withoutFrost : String;
-  let [hasNamespaces, converter, importer]: [boolean, Node?, Node?] = [false];
+  let [hasNamespaces, converter, importer, requirer]: [boolean, Node?, Node?, Node?] = [false];
   /** Whether the exports of a CommonJS file may be the result of that converter. */
   let exportsNamespace = false;
 
@@ -348,9 +328,9 @@ export function emulateLoader(
       init?.callee?.name === "__commonJS" &&
       init.arguments[0].type === "FunctionExpression" &&
       init.arguments[0];
+    if (isInFiles) objects?.add(s, file, wrapper || undefined);
     const earlierImports = imports.length;
-    if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||"))
-      replace(init, hasRelatives ? FULL_HELPER : PLAIN_HELPER);
+    if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||")) requirer = init;
     else if (helper === "__export" && text(init).includes("get: all[name]"))
       hasNamespaces = !!replace(init, restricted(EXPORT_HELPER));
     else if (helper === "__toESM" && IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name)))
@@ -410,7 +390,10 @@ export function emulateLoader(
     ).length;
     if (names[nth]) replace(n, `__module(${JSON.stringify(names[nth])})`);
   }
-  for (const n of requires) if (files.has(n.callee.name)) edits.push([n.end - 1, n.end - 1, "__thisModule"]);
+  const described = objects?.finish(top, isUnwrapped);
+  if (requirer) replace(requirer, described?.helper ?? PLAIN_HELPER);
+  startEntry?.(described?.main);
+  edits = edits.concat(described?.edits ?? []);
   // Bun goes by the package of the file that is imported, and the bundler by the file that imports it.
   for (const {
     arguments: [call],

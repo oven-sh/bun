@@ -30,6 +30,9 @@ export interface Host {
   readsDisk: boolean;
   /** `--allow-code-from-disk` */
   runsDisk: boolean;
+  hasAssets: boolean;
+  /** The files that may do no more than export what they require, with those names. */
+  forwarding: Map<string, string[]>;
   /** Edits the paths of workers and data, and what a package computes. */
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */

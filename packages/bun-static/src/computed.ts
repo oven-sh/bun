@@ -13,7 +13,7 @@ import { boundNames, children, type Node } from "./scope";
 import { applyEdits, prune, resolveAlone, type Edit } from "./sloppy";
 
 export const COMPUTES =
-  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule\.(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']|import\((?<=\(\s*["'`](?:return )?import\()["']/;
+  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule(\.|\[["'])(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']|import\((?<=\(\s*["'`](?:return )?import\()["']/;
 /** Unlike a relative path, one that starts so does not depend on the working directory. */
 const BESIDE = "./.";
 const HIDDEN_IMPORT = /^(new )?Function\(\s*.(\w+).,\s*.return import\(\2\);?.,?\s*\)$/;
@@ -401,7 +401,13 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     if (first && !/^(Literal|Spread)/.test(first.type))
       use("worker", first, [first.start, first.start, "__workerOwn("], [first.end, first.end, ")"]);
     // The bundler would fill these in with the base name.
-    if (!isLinked && n.isUse && !n.v && n.name === "module" && /^(id|filename|path)$/.test(p.property?.name))
+    if (
+      !isLinked &&
+      n.isUse &&
+      !n.v &&
+      n.name === "module" &&
+      /^(id|filename|path)$/.test(p.property?.name ?? p.property?.value)
+    )
       edits.push([n.start, n.end, "Object(module)"]);
     // A package hides a name from bundlers with `mod.require(name)` in a helper.
     if (home && n.name === "module" && !n.v && p.arguments?.[0] === n && p.arguments.length === 2)

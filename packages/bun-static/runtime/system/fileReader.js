@@ -69,8 +69,8 @@ class Grace {
   letsGo() {
     return !!this.#timer?.hasRef() && !this.#isWanted() && (this.#timer.unref(), true);
   }
-  /** Whether input that is wanted is left. It blocks for up to a period, in case the writer has yet to wake up. */
-  leavesInput() {
+  /** Whether the input is wanted and ready. It blocks for up to a period, in case the writer has yet to wake up. */
+  awaitsInput() {
     if (!this.#isWanted()) return false;
     for (let n = 0; n < GRACE_PERIOD && !this.#hasInput(); n++) Bun.sleepSync(1);
     return this.#hasInput();
@@ -107,7 +107,11 @@ class FileReader {
   #grace = new Grace(
     () => $sys.inputEvents(this.#fd) > 0,
     () => this.hasListeners?.() ?? true,
-    () => process.once("beforeExit", () => this.#warnIfCutShort()),
+    // There is no "beforeExit" with process.exit(), and its listeners may keep the process going.
+    () =>
+      process.prependOnceListener("beforeExit", () =>
+        process.prependOnceListener("exit", () => this.#warnIfCutShort()),
+      ),
   );
   /** A function, while process.stdin has the lock. That one reads even if nothing listens. */
   hasListeners;
@@ -257,7 +261,8 @@ class FileReader {
   /** Bun may well have read all of it. */
   #warnIfCutShort() {
     if (this.#isHeld || !this.#isArmed || !this.#isAsked() || $prelude.hooks.isQuiet?.()) return;
-    if (this.#grace.leavesInput())
+    // At its end it is ready too.
+    if (this.#grace.awaitsInput() && $sys.queuedInput(this.#fd) > 0)
       $prelude.printError("warn: exiting before the end of stdin, because unref() was called on it\n");
   }
   setFlowing(flows) {

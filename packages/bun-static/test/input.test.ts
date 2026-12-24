@@ -209,14 +209,26 @@ describe.skipIf(!hasTier)("stdin", () => {
   });
   test.concurrent("it says so if it stops waiting after unref() although there is input", async () => {
     for (const kind of ["pipe", "socket"] as const) {
-      for (const engine of [[], ["engine"]]) {
-        const steps = [...engine, "feedBulk", "count", "feedAtEachChunk", "unrefAtChunk"];
-        const result = await resultOf([programOf("steps"), ...steps], kind);
-        expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr: CUT_SHORT, exitCode: 0 });
-      }
+      for (const line of [
+        "feedBulk count feedAtEachChunk unrefAtChunk",
+        "floodAfterBeforeExit count unrefAtChunk feedMuch",
+      ])
+        for (const engine of [[], ["engine"]]) {
+          const steps = [...engine, ...line.split(" ")];
+          const result = await resultOf([programOf("steps"), ...steps], kind);
+          expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr: CUT_SHORT, exitCode: 0 });
+        }
       for (const last of ["wait", "pause wait feedBulk", "ignore wait feedBulk", "feedBulk exit"])
         await expectOutput(kind, `count unrefAtChunk feedMuch ${last}`, /^$/);
       await expectOutput(kind, "count unrefAtChunk feedMuch end wait", /^5000000\n$/);
+    }
+  });
+  test.concurrent.each([
+    ["endBeforeExit", /^$/],
+    ["finishBeforeExit", /^5050000\n$/],
+  ])("it says nothing after unref() if no byte is left in the end: %s", async (step, stdout) => {
+    for (const kind of ["pipe", "socket"] as const) {
+      await expectOutput(kind, `${step} count unrefAtChunk feedMuch`, stdout);
     }
   });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>

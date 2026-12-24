@@ -117,6 +117,10 @@ const steps = {
     await (steps.feed(), steps.first());
     log(Math.max(weigh() - before, 0) >> 10, "KB");
   },
+  endBeforeExit: () => process.once("beforeExit", steps.end),
+  finishBeforeExit: () => process.once("beforeExit", () => (steps.feedBulk(), steps.end(), steps.wait())),
+  floodAfterBeforeExit: () =>
+    process.once("beforeExit", () => steps.wait().then(() => (steps.feedAtEachChunk(), steps.feedBulk()))),
   count() {
     let length = 0;
     process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));

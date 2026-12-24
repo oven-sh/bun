@@ -1344,7 +1344,7 @@ JSMockModule JSMockModule::create(JSC::JSGlobalObject* globalObject)
             Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(init.owner);
 
             auto* prototype = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype());
-            // `putDirectCustomAccessor` doesn't pass the `this` value as expected. unfortunatly we
+            // `putDirectCustomAccessor` doesn't pass the `this` value as expected. unfortunately we
             // need to use a JSFunction for the getter and assign it via `putDirectAccessor` instead.
             prototype->putDirectAccessor(
                 globalObject,

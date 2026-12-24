@@ -305,6 +305,40 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent.each(["parts", "inference"])(
+    "is not needed for a large cell where garbage has nearly filled the heap, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const ballast = [];
+          const lists = [];
+          function add(count) {
+            const list = [];
+            for (let n = 0; n < count; n++) list.push(new Array(100).fill(n + 0.5));
+            lists.push(list);
+          }
+          add(180000 * process.argv.length);
+          try {
+            for (;;) ballast.push(new Uint8Array(1e7));
+          } catch {}
+          ballast.length -= 6;
+          Bun.gc(true);
+          // These must not go to the pages that the first have shunned.
+          add(20000);
+          lists[0].length = 0;
+          Bun.gc(true);
+          ballast.push(new Uint8Array(1e8));
+          console.log(lists[1].length, ballast.at(-1).length);`,
+      });
+      await build(cwd, "main.js", without);
+      const env = { ...bunEnv, BUN_STATIC_BYTES_INSIDE: "1" };
+      await using proc = Bun.spawn(["./main"], { cwd: `${cwd}`, env, stderr: "pipe" });
+      const results = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(results).toEqual(["20000 100000000\n", "", 0]);
+    },
+    600_000,
+  );
+
   test.concurrent(
     "has the elements of an array that was sparse",
     async () => {

@@ -3,6 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "../../../test/harness";
+import { parse } from "../src/parse";
+import { children, type Node } from "../src/scope";
 import { hasTier, targetsASAN } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
@@ -25,6 +27,40 @@ async function build(name: string, flags: string[], ...variables: string[]) {
   const cwd = tempDir("bun-static-outside", {});
   return (await run(cwd, "env", ...variables, bunExe(), CLI, sourceOf(name), "-o", "main", ...flags), cwd);
 }
+
+// They may be longer than any view. Before you add a use, see "#hasShape" in src/open/emit.ts.
+test("the bytes of a buffer only go to native functions and to these places", async () => {
+  const cwd = join(import.meta.dir, "../runtime");
+  const uses: string[] = [];
+  for (const file of new Bun.Glob("**/*.js").scanSync({ cwd })) {
+    const text = await Bun.file(join(cwd, file)).text();
+    function visit(parent: Node) {
+      for (const n of children(parent)) {
+        visit(n);
+        if (n.type !== "MemberExpression" && parent.type !== "ObjectPattern") continue;
+        const key = n.property ?? n.key;
+        if ((key?.name ?? key?.value) !== "$$bytes") continue;
+        const isSet = parent.type === "ArrayPattern" || (parent.operator === "=" && parent.left === n);
+        const isMeasured = parent.property?.name === "length" || text.startsWith("{ length } =", parent.start);
+        if (isSet || isMeasured || parent.callee?.name?.startsWith("$c_")) continue;
+        uses.push(`${file}: ${text.slice(Math.max(parent.start, n.start - 30), parent.end).trim()}`);
+      }
+    }
+    if (text.includes("$$bytes")) visit(parse(text));
+  }
+  expect(uses.sort()).toMatchInlineSnapshot(`
+    [
+      "host.js: o instanceof ArrayBuffer && o.$$bytes",
+      "library.js: is instanceof ArrayBuffer) || this.$$bytes",
+      "node.js: x instanceof ArrayBuffer) && x.$$bytes",
+      "open/node.js: $$primitive ?? x.$$handled ?? x.$$bytes",
+      "open/system.js: all = bufferOf(bytes).$$bytes",
+      "open/utilities.js: cloneOfBytes(x.$$bytes)",
+      "open/webassembly.js: $hasOwn(source, "$$bytes") ? source.$$bytes : undefined",
+      "spelled/language.js: stanceof SharedArrayBuffer && this.$$bytes",
+    ]
+  `);
+});
 
 describe.concurrent.skipIf(!hasTier)("a small program that acts as a large one", () => {
   for (const [mode, flags] of Object.entries(MODES))
@@ -87,6 +123,17 @@ describe.skipIf(!hasTier || isASAN || targetsASAN || isDebug)("outside", () => {
     async () => {
       using cwd = await build("spelled", MODES.dynamic, "BUN_STATIC_ACT_LARGE=1");
       expect(await run(cwd, "./main", 0x30000000)).toBe("true 524288");
+    },
+    300_000,
+  );
+
+  test.concurrent.each(["--sealed", "--check"])(
+    "nothing as long as a shape is taken for a model, %s",
+    async flag => {
+      const { RUNTIME } = await import("../src/runtime");
+      using cwd = await build("models", [...MODES.parts, flag]);
+      const args = [RUNTIME.SHAPES, flag === "--check" ? 3 : 3000];
+      expect(await run(cwd, "./main", ...args)).toBe(await run(cwd, bunExe(), sourceOf("models"), ...args));
     },
     300_000,
   );

@@ -262,10 +262,15 @@ export class OpenEmitter extends Emitter {
   }
   /**
    * For a reference that seems to have the shape of a model. That may be the length of a long typed array.
-   * In parts only the "$$bytes" of a buffer are so long, and nothing asks those for a slot of a model.
+   * Only the "$$bytes" of a buffer can exceed "maxBytes", and nothing asks those for a slot of a model.
    */
   #hasShape(o: Node) {
     return this.inference.snapshot.maxBytes < RUNTIME.SHAPES ? YES : likely(below(this.#tagOf(o), TAG.array));
+  }
+  /** What `#hasShape` relies on, whether or not the length happens to be a shape. */
+  #checkLength(o: Node) {
+    const isLong = not(below(load(word(o, 4)), this.inference.snapshot.maxBytes + 1));
+    return when(and(eq(this.#tagOf(o), TAG.bytes), isLong), this.trap("the bytes of a buffer in place of an object"));
   }
   #tagOf(o: Node) {
     return node("Load16Z", "w", [o], low(load(HEADER(o))).x);
@@ -1145,6 +1150,7 @@ export class OpenEmitter extends Emitter {
     return likely(
       and(
         object.type.bits & ~T.STRING ? isReference(o) : YES,
+        this.checking ? seq(this.#checkLength(o), YES) : YES,
         eq(low(load(word(o, 4))), this.#shapeOf(model)),
         this.#hasShape(o),
       ),

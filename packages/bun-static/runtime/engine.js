@@ -2772,6 +2772,7 @@ function bridge(roots, units, open) {
       errorOfWritable: binding.errorOfWritable,
       claimInput: binding.claimInput,
       lendInput: binding.lendInput,
+      lendStream: (blob, getStream) => binding.lendStream(blob, getStream),
       handleOfStream: binding.handleOfStream,
       continueStream: binding.continueStream,
       /** Static options would need a wrapper, and a request for each of them. */

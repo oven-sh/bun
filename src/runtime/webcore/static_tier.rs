@@ -380,6 +380,25 @@ extern "C" fn Bun__StaticWeb__seenOfFile(value: JSValue, step: u8, argument: JSV
     file.seekable().map_or(0.0, |_| file.mode().into())
 }
 
+/// The stream that the Blob of a descriptor has made. If it has none, it will call `get_stream` for it, unless that is undefined.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__lendStream(
+    global: &JSGlobalObject,
+    blob: JSValue,
+    get_stream: JSValue,
+) -> JSValue {
+    use crate::generated_bindgen::blob::js_Blob;
+    if js_Blob::from_js(&blob).is_none() {
+        return JSValue::UNDEFINED;
+    }
+    match js_Blob::stream_get_cached(blob) {
+        Some(made) if !made.is_callable() => return made,
+        None if get_stream.is_callable() => js_Blob::stream_set_cached(blob, global, get_stream),
+        _ => {}
+    }
+    JSValue::UNDEFINED
+}
+
 struct Amendments<'a> {
     global: &'a JSGlobalObject,
     list: JSValue,

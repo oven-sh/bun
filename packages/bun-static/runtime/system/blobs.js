@@ -91,11 +91,14 @@ function realBlobOf(part, file) {
   return real;
 }
 const isInput = blob => storedPartOf(blob).range?.store.target === 0 && blob === require("./standardInput").blob;
+/** The stream only crosses if the engine asks that Blob for it. */
+const lendStream = (real, stream) => $prelude.engine("lendStream", real, () => stream);
 function makeRealBlob() {
   const part = storedPartOf(this);
   const isFirst = part.range && !part.range.store.real;
   const real = realBlobOf(part, isInput(this) ? $prelude.original("Bun.stdin") : undefined);
   if (isFirst) part.range.store.giveAway();
+  if (onlyStreamOf(this)) lendStream(real, onlyStreamOf(this));
   return withOwnProperties(real, this);
 }
 /** Once the engine has a Blob of a file, it alone remembers the size. */
@@ -137,7 +140,7 @@ function sliceOf(part, start, end, type) {
   return out;
 }
 
-let storedPartOf;
+let storedPartOf, onlyStreamOf;
 /** Undefined unless it is a static Blob. */
 function partOf(o) {
   const part = currentPartOf(o);
@@ -206,11 +209,15 @@ class Blob {
     if (chunkSize != null && typeof chunkSize !== "number") return IN_ENGINE;
     if (isInput(this)) return require("./standardInput").streamOfInput();
     const part = partOf(this);
+    const { range } = part;
+    const isDescriptor = typeof range?.store.target === "number";
+    const real = isDescriptor && $prelude.crossed(this);
+    if (real && (this.#stream = $prelude.engine("lendStream", real))) return this.#stream;
     const source = part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0);
     const stream = require("./readable").streamOf(source);
-    const { range } = part;
-    const isOnlyOne = typeof range?.store.target === "number" && (!range.isSlice || range.sizeOnDisk() === undefined);
-    return isOnlyOne ? (this.#stream = stream) : stream;
+    if (!isDescriptor || (range.isSlice && range.sizeOnDisk() !== undefined)) return stream;
+    if (real) lendStream(real, stream);
+    return (this.#stream = stream);
   }
   text() {
     return partOf(this).read("text");
@@ -229,6 +236,7 @@ class Blob {
   }
   static {
     storedPartOf = $hasBlobBrand = o => ($isObject(o) && #part in o ? o.#part : undefined);
+    onlyStreamOf = blob => blob.#stream;
     asInterface(this, storedPartOf);
     for (const [key, value] of Object.entries({ slice: 2, stream: 1, write: 2, writer: 1 }))
       Object.defineProperty(this.prototype[key], "length", { value });

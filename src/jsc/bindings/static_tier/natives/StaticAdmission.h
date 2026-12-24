@@ -165,6 +165,8 @@ struct Session {
     int64_t owed = 0;
     // Whether the end of its input waits for them.
     bool hasEnded = false;
+    // While requests are paced: how many streams it had at the last look, and how many places they have taken.
+    int streams = 0, places = 0;
 };
 static Vector<Session>* sessions;
 static bool hasSession(int fd) { return sessions && std::cmp_less(fd, sessions->size()); }
@@ -222,11 +224,34 @@ static unsigned countRequests(unsigned more)
         second += passed, last = std::exchange(current, 0) * (passed == 1);
     return std::max(current += more, last);
 }
+// A request that has been answered passes its place on, for as long as the requests have taken little memory. So they do not wait for the pace.
+static struct {
+    int64_t free, budget, lastLeft;
+} places;
+static void startPace(MonotonicTime now, int64_t left)
+{
+    pacedFrom = now, firstGap = 1_s / std::max(countRequests(0), 250u), places = { 0, 1 << 20, left };
+    for (int fd = 0; hasSession(fd); fd++)
+        sessionOf(fd).streams = sessionOf(fd).places = 0;
+}
+static bool passesPlaces() { return pacedFrom && places.budget > 0; }
+static void noteStreams(int fd, int streams, bool hasOpened)
+{
+    if (!passesPlaces())
+        return;
+    auto& session = sessionOf(fd);
+    int answered = std::clamp(std::exchange(session.streams, streams) + hasOpened - streams, 0, session.places += hasOpened);
+    session.places -= answered, places.free += answered;
+}
 NEVER_INLINE static bool isTooEarly(bool hasOpened)
 {
     auto now = MonotonicTime::now();
     if (!isPaced(now))
         return pacedFrom = {}, false;
+    if (int64_t left = tightest().left; passesPlaces())
+        places.budget += hasOpened * (64 << 10) - std::max<int64_t>(std::exchange(places.lastLeft, left) - left, 0);
+    if (passesPlaces() && places.free)
+        return !(places.free -= hasOpened) && now < nextRequestAt;
     double steps = (now - pacedFrom) / stepOfPace;
     if (int whole = steps; hasOpened)
         nextRequestAt = std::clamp(nextRequestAt, now - 1_ms, now) + firstGap / ((1 << whole) * (1 + steps - whole));
@@ -287,7 +312,7 @@ NEVER_INLINE static void reviewPause()
         narrowUntil = now + 1_s, leader.since = leader.heardAt = now;
     if (!isNew) {
         if (now > pausedAt + patience / 4)
-            pacedFrom = now, firstGap = 1_s / std::max(countRequests(0), 250u);
+            startPace(now, level.left);
         else if (isPaced(pausedAt))
             pacedFrom = std::min(now, pacedFrom + (now - pausedAt));
         crowd = std::max<int64_t>(lastPause.clients + lastPause.callers, 1);

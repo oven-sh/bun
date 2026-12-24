@@ -798,6 +798,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.h2.read(|h2| h2.as_deref().map(bun_ptr::BackRef::new))
     }
 
+    pub(super) fn open_streams(s: &SocketWithExt<SocketOwnerRef<Self, SSL>>) -> u32 {
+        let read = |this: &RefPtr<Self>| this.h2().map_or(0, |h2| h2.open_peer_streams());
+        // SAFETY: it runs no script and closes nothing.
+        unsafe { s.ext().with_owner(read) }.unwrap_or(0)
+    }
+
     pub(super) fn waiting_bytes(
         s: &SocketWithExt<SocketOwnerRef<Self, SSL>>,
         is_input: bool,

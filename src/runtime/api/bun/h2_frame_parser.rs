@@ -4057,6 +4057,10 @@ impl H2FrameParser {
         }
     }
 
+    pub(crate) fn open_peer_streams(&self) -> u32 {
+        self.engine.streams.open_peer()
+    }
+
     fn holds_frames(&self, has_opened: bool) -> bool {
         self.engine.role.get() == Role::Server
             && match self.native_socket.get_if_heard() {

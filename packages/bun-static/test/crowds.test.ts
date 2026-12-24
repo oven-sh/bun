@@ -181,6 +181,14 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await server.fill(370);
       expect(await server.ask(...Array(60).fill("/together"))).toBeLessThan(30);
     }, 60_000);
+    test("does not pace requests that are soon answered and take little", async () => {
+      using server = await start(kind);
+      await (await server.fill(360), server.ask("/"));
+      const before = performance.now();
+      for (let n = 0; n < 50; n++) await server.ask(...Array(30).fill("/"));
+      // At the pace, they take two seconds.
+      expect(performance.now() - before).toBeLessThan(1600);
+    }, 60_000);
     test("takes only as many requests of one read as there is room for", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);

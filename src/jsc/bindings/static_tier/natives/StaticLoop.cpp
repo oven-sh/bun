@@ -231,7 +231,8 @@ static void noteHeldFrames(us_socket_t* socket)
     Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
     engineHoldsFrames = Admission::hasHeldFrames = true;
 }
-static bool holds(us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true); }
+static bool isOpen(us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET; }
+static bool holds(us_socket_t* socket) { return isOpen(socket) && Network::waitingBytes(socket, true); }
 static void offerFrames(us_socket_t* socket)
 {
     char nothing = 0;
@@ -249,11 +250,15 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
 {
     Vector<std::pair<MonotonicTime, us_socket_t*>> holders;
     for (auto* group = loop->data.head; group; group = group->next)
-        for (auto* socket = group->head_sockets; socket; socket = socket->next)
+        for (auto* socket = group->head_sockets; socket; socket = socket->next) {
+            int fd = socket->p.state.fd;
+            if (Admission::passesPlaces() && isOpen(socket) && Admission::hasSession(fd) && Admission::sessionOf(fd).places)
+                Admission::noteStreams(fd, Network::openStreams(socket), false);
             if (holds(socket) && !us_socket_is_shut_down(socket)) {
-                auto& since = Admission::sessionOf(socket->p.state.fd).heldSince;
+                auto& since = Admission::sessionOf(fd).heldSince;
                 holders.append({ since ? since : since = MonotonicTime::now(), socket });
             }
+        }
     std::ranges::sort(holders, {}, [](auto& holder) { return holder.first.secondsSinceEpoch().value(); });
     int ends = 0;
     auto turn = turns;
@@ -289,6 +294,8 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         if (isBroken == LIBUS_INPUT_ENDS)
             return !engineHoldsFrames || !holds(socket) || us_socket_is_shut_down(socket) || (finishFrames(socket), false);
         bool mayWait = socket != finishing && type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
+        if (mayWait && Admission::passesPlaces())
+            Admission::noteStreams(poll->state.fd, Network::openStreams(socket), isBroken > LIBUS_ABOUT_FRAMES);
         return !mayWait || !Admission::framesWait(isBroken > LIBUS_ABOUT_FRAMES) || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
     }
     if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket)) [[unlikely]] {
@@ -308,10 +315,11 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
     return Admission::admitsWindow(poll->state.fd, share) || (putOffTimeout(socket), false);
 }
 using Admission::noteBehind;
+using Admission::noteStreams;
 // Whether a session of HTTP/2 is to hold back the requests and the data that it has read.
-static bool holdsFrames(int fd, bool hasOpened)
+static bool holdsFrames(int fd, int streams, bool hasOpened)
 {
-    return clients && clients->get(fd) && Admission::framesWait(hasOpened) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
+    return clients && clients->get(fd) && (noteStreams(fd, streams, hasOpened), Admission::framesWait(hasOpened)) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
 }
 static bool hasMuchMemory() { return Memory::level.left > 4l << 30; }
 // Returns those of the events that are to be served now.
@@ -1632,7 +1640,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(holdsFrames), STATIC_NATIVE(hasMuchMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(holdsFrames), STATIC_NATIVE(noteStreams), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }
 

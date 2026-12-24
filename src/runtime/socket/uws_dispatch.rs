@@ -290,6 +290,20 @@ unsafe extern "C" fn Bun__socket_waitingBytes(s: *const us_socket_t, is_input: b
 }
 
 /// # Safety
+/// The socket is open.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__socket_openStreams(s: *const us_socket_t) -> u32 {
+    // SAFETY: the kind tells the type of the ext, as it does for events.
+    unsafe {
+        match (*s).kind() {
+            SocketKind::BunSocketTcp => TCPSocket::open_streams(&*s.cast()),
+            SocketKind::BunSocketTls => TLSSocket::open_streams(&*s.cast()),
+            _ => 0,
+        }
+    }
+}
+
+/// # Safety
 /// `input` has `length` bytes, which nothing else uses meanwhile.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__h2_admitInPause(input: *mut u8, length: usize, last_id: u32) -> usize {

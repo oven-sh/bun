@@ -693,6 +693,11 @@ extern "C" bool uws_socket_is_h2(us_socket_t *socket)
   return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
 }
 
+extern "C" uint32_t uws_h2_open_streams(us_socket_t *socket)
+{
+  return (uint32_t) uWS::Http2Context::connection(socket)->streams.size();
+}
+
 extern "C" size_t uws_h2_waiting_bytes(us_socket_t *socket, bool isInput)
 {
   auto *connection = uWS::Http2Context::connection(socket);

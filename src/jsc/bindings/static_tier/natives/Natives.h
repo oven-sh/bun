@@ -280,6 +280,7 @@ inline us_loop_t* serving;
 inline us_loop_t* servingInEngine;
 bool isClient(us_socket_t*);
 size_t waitingBytes(us_socket_t*, bool isInput);
+int openStreams(us_socket_t*);
 // Before it is closed, or something else may use it.
 inline int disownClient(int fd)
 {

@@ -214,6 +214,7 @@ class H2FrameParser {
   }
   #noteBehind() {
     if (!this.#isServer) return;
+    if (postponing.size && this.#isDirect) $sys.noteStreams(this.#handle.channel.fd, this.#streams.size, false);
     const most = Math.min(this.#queuedSize >>> 6, MAX_POSTPONED);
     const share = this.#postponed >= MAX_POSTPONED ? -1 : this.#queuedFrames && Math.max(most - this.#postponed, 1);
     if (share !== this.#notedShare && this.#isDirect)
@@ -656,7 +657,7 @@ class H2FrameParser {
   #mustWait() {
     const hasOpened = this.#hasOpened;
     this.#hasOpened = false;
-    return this.#isServer && this.#isDirect && $sys.holdsFrames(this.#handle.channel.fd, hasOpened);
+    return this.#isServer && this.#isDirect && $sys.holdsFrames(this.#handle.channel.fd, this.#streams.size, hasOpened);
   }
   /** As resumeFrames in StaticLoop.cpp. */
   #resume() {

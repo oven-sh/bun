@@ -20,16 +20,20 @@ function answer(path) {
   if (name === "fill") while (size() < +value) kept.push(megabytes(1));
   if (name === "keep") kept.push(megabytes(+value));
   if (name === "count") return "<" + ++open + ">";
-  if (name === "together") return (setImmediate(() => open--), "<" + ++open + ">");
   if (name === "close") lastSocket?.destroy();
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);
   return "<" + (name === "peak" ? peak() : name === "open" ? open : sent) + ">";
 }
+/** Answers in the next turn, with the number of requests that were waiting for that when it began. */
+const together = (respond, count = ++open) => setImmediate(() => (open--, respond("<" + count + ">")));
 const listen = server => server.listen(0, hostname, () => console.log(server.address().port));
 
 if (kind === "serve") {
-  const respond = request => new Response(answer(new URL(request.url).pathname));
+  const respond = ({ url }) =>
+    url.endsWith("/together")
+      ? new Promise(resolve => together(text => resolve(new Response(text))))
+      : new Response(answer(new URL(url).pathname));
   const fetch = request => (request.method === "GET" ? respond(request) : request.text().then(() => respond(request)));
   console.log(Bun.serve({ port: 0, hostname, http2: true, tls: keys, idleTimeout: 100, fetch }).port);
 } else if (kind === "http3") {
@@ -66,6 +70,7 @@ if (kind === "serve") {
   session.on("ping", () => (large.write(megabytes(32)), setTimeout(() => setImmediate(goOn), 1)));
 } else if (kind === "http2") {
   function respond(stream, headers) {
+    if (headers[":path"] === "/together") return together(text => (stream.respond(), stream.end(text)));
     const body = answer(headers[":path"]);
     const count = body.length >> 20;
     stream.on("error", () => {}).respond();

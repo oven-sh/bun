@@ -918,21 +918,18 @@ struct Marker {
   // The cells that it points into, in order.
   List<Address> pinned;
   std::bitset<4096> may_be_pinned;
-  // Half of any number or foreign pointer is likely to hit a huge string. A true pointer far into one has 64 bits, unless a view of a string starts there.
+  // Half of any number or foreign pointer is likely to hit a huge cell. A true pointer far into one has 64 bits, unless a view of a string starts there.
   static B is_stray(Address cell, Address word, P at) {
-    if (LIKELY(word - cell < MAX_SYSTEM_PAGE) || size_of_cell(cell) < 8 * HUGE_TEXT || PAGE_OF(word)->starts_view) return false;
-    return UNTYPED(u64, at) != word && has_no_references(*PAGE_OF(cell));
-  }
-  // The same for a huge list, and the frames of a server, which are full of those. Only an array that has been shifted points far into one with 32 bits,
-  // and a function that waits for a call of the program reads that anew from the array. This may be in its frame.
-  static B is_stray_in_caller(Address cell, Address word, P at) {
-    if (LIKELY(word - cell < MAX_SYSTEM_PAGE) || !frames_of_callers || at < frames_of_callers || at >= first_frame || !HAS_PARTS) return false;
-    return size_of_cell(cell) >= 8 * HUGE_TEXT && !has_no_references(*PAGE_OF(cell)) && UNTYPED(u64, at) != word && !(UNTYPED(u8, at - 8) == ARRAY_TAG && UNTYPED(u32, at + 4) & SHIFTED);
+    if (LIKELY(word - cell < MAX_SYSTEM_PAGE) || size_of_cell(cell) < 8 * HUGE_TEXT || PAGE_OF(word)->starts_view || UNTYPED(u64, at) == word) return false;
+    if (has_no_references(*PAGE_OF(cell))) return true;
+    // For a list, this is left to the frames that wait for a callback, since those of a server are full of such words.
+    // A site loads all 64 bits of the data, so no compiler can keep less. That leaves an array in a frame that has been shifted, of whichever class.
+    return RUNTIME_HAS_SITES && HAS_PARTS && frames_of_callers && at >= frames_of_callers && at < first_frame && !(UNTYPED(u32, at + 4) & SHIFTED && is_indexed(at - 8));
   }
   // An owned array that "shift" has emptied may point at the end of its storage. The high half of an address may look like its flags.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
     each_word(from, to, [&](Address word, P at) {
-      if (Address cell = cell_at(word); cell && !is_stray(cell, word, at) && !is_stray_in_caller(cell, word, at)) visit(cell);
+      if (Address cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
       if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) && UNTYPED(u64, at) != word ? cell_at(word - 1) : 0) visit(cell);
     });
   }

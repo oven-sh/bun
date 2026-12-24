@@ -28,7 +28,7 @@ HOST.Buffer = Object.assign(
       return ($runtimeOnly(), $is(view, "typed")) &&
         isBytes(view) &&
         isOffset(at, MAX_BUFFER) &&
-        isOffset(count, MAX_BUFFER)
+        (length === undefined || isOffset(count, MAX_BUFFER))
         ? from($call(Uint8Array.prototype.subarray, view, numberOnly(at), numberOnly(at) + numberOnly(count)))
         : ownBytes(onBytes(copyBytesFrom, Buffer, view, offset, length));
     },

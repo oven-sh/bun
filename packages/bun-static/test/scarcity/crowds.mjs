@@ -11,7 +11,7 @@ const keys = process.env.KEYS ? JSON.parse(process.env.KEYS) : undefined;
 const kept = [];
 const megabytes = count => new Uint8Array(count << 20).fill(1);
 const size = () => parseInt(readFileSync("/proc/" + process.pid + "/status", "utf8").split("RssAnon:")[1]) >> 10;
-let [open, sent] = [0, 0];
+let [open, sent, jobs, overlaps] = [0, 0, 0, 0];
 let lastSocket;
 
 function answer(path) {
@@ -20,6 +20,8 @@ function answer(path) {
   if (name === "fill") while (size() < +value) kept.push(megabytes(1));
   if (name === "keep") kept.push(megabytes(+value));
   if (name === "count") return "<" + ++open + ">";
+  if (name === "job") ((overlaps += jobs++), queueMicrotask(() => jobs--));
+  if (name === "overlaps") return "<" + overlaps + ">";
   if (name === "close") lastSocket?.destroy();
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);

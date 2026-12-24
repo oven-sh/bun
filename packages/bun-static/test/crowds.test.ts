@@ -176,6 +176,12 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await once(server.socket.resetAndDestroy(), "close");
       expect(await Promise.race([server.ask("/").then(() => "answer"), server.proc.exited])).toBe("answer");
     }, 60_000);
+    test("runs the jobs of each before the next, also after a reset", async () => {
+      using server = await startBehind();
+      await (server.client.send("/job", "/job", "/job"), server.keepAsking());
+      await once(server.socket.resetAndDestroy(), "close");
+      expect(await server.ask("/overlaps")).toBe(0);
+    }, 60_000);
     test("does not begin all at once what has piled up in a pause", async () => {
       using server = await start(kind);
       await server.fill(370);

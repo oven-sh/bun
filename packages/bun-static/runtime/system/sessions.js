@@ -200,9 +200,9 @@ class H2FrameParser {
   get #isDirect() {
     return this.#handle?.channel?.fd >= 0;
   }
-  #fromSocket(f) {
+  #fromSocket(f, isOutermost = this.#isDirect) {
     const before = this.#isOutermost;
-    this.#isOutermost = this.#isDirect;
+    this.#isOutermost = isOutermost;
     try {
       f();
     } finally {
@@ -683,7 +683,9 @@ class H2FrameParser {
   }
   /** Before the end of the input. Returns whether any has waited. */
   readRest() {
-    return this.#postponed > 0 && !!this.#session && (this.#fromSocket(() => this.#receive(true)), true);
+    if (!this.#postponed || !this.#session) return false;
+    // After a reset the socket is gone, but the jobs of each frame still come before the next.
+    return (this.#fromSocket(() => this.#receive(true), !this.#reads), true);
   }
   #receive(takesAll) {
     (this.#prepare(), this.#run(BEGIN_READ, 0, +!!this.#unsent), this.#reads++);

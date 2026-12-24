@@ -193,7 +193,7 @@ OUTLINE V get_exotic_element(V v, V name, u64 n, V, V, V) {
   BigView view = big_view(v);
   if (!view.words) TAIL get_by_integer(v, name, n, 0, 0, 0);
   if (n >= LEN(view.words) / 2) return 0;
-  u64 word = UNTYPED(u64, DATA(view.words) + 8 * n);
+  u64 word = UNTYPED(u64, BYTES_OF(view.words) + 8 * n);
   return new_bigint(view.is_signed ? (i128)(i64)word : (i128)word);
 }
 static V big_view_member(P o, Key key) {
@@ -208,5 +208,5 @@ static V big_view_member(P o, Key key) {
 static B set_exotic_element(V v, u64 n, V value) {
   BigView view = big_view(v);
   if (!view.words || n >= LEN(view.words) / 2 || !is_bigint(value)) return false;
-  return UNTYPED(u64, DATA(view.words) + 8 * n) = big_word(words_in(value), 0), true;
+  return UNTYPED(u64, BYTES_OF(view.words) + 8 * n) = big_word(words_in(value), 0), true;
 }

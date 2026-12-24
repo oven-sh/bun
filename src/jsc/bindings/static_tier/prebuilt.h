@@ -238,6 +238,8 @@ static WTF::Vector<u32> find_cycles(void) {
 class StaleSteps {
   Prebuild& b = *prebuild;
   static constexpr u32 NEVER = -1, ANYONE = 1, CALLBACKS = 3, ANY_KEY = 1, RECEIVERS = 2, IF_RECORD = 3, ANY_ROW = 4, BELOW = 5, LOOSE = 6;
+  // Like BELOW, LOOSE and RECEIVERS, these are kinds of shared nodes.
+  static constexpr u32 HEIRS = 7, CLOSURES = 8;
   // The first statement that is left and leads there. Its module is NO_MODULE if those of several do.
   struct Cause { u32 module, time; B operator==(const Cause&) const = default; };
   HashMap<u32, Cause> causes;
@@ -249,8 +251,12 @@ class StaleSteps {
   // By their descriptions.
   HashMap<u32, WTF::Vector<u32>> closures;
   // How many more objects the paths may lead to by a key or from a root that stands for many.
-  // Loose paths have their own, or they would leave none for the stores that are known.
-  i64 allowance = 4 << 20, other_allowance = allowance;
+  // Beyond that and a little for each path, all that is below those objects is taken to change.
+  i64 allowance = (16 << 20) + 8 * b.edges.size();
+  // By object and kind. Their numbers are even, but are no addresses.
+  HashMap<u64, u32> shared_nodes;
+  // By frozen object, whether any data below it is not. Around a cycle that may be missed, but the edges to its holders still tell.
+  HashMap<u32, B> thawed;
   // By module: the time of the last step that is left here, whether one holds it up, and the time of the last one that is left at all.
   struct Progress { u32 dropped; B is_held_up; u32 left; };
   WTF::Vector<Progress> progress;
@@ -266,10 +272,51 @@ class StaleSteps {
 
   void sort_edges(void) { std::sort(b.edges.begin() + sorted, b.edges.end()), std::ranges::inplace_merge(b.edges, b.edges.begin() + sorted), sorted = b.edges.size(); }
   auto edges_from(u32 node) { return std::ranges::equal_range(b.edges.span().first(sorted), node, {}, &std::pair<u32, u32>::first); }
+  static B is_frozen_data(V o) { return is_object(o) && shape_of(V_P(o))->flags & READ_ONLY; }
+  static B is_heir(u32 o, u32 holder) { return is_object(o) && body_of(R_P(o))->proto == holder; }
+  static B is_receiver(u32 o) { return shape_find(shape_of(R_P(o)), REALM->constructor_key) < 0; }
+  static void each_below(V o, auto visit) {
+    V proto = !is_object(o) || is_list(V_P(o)) ? 0 : +body_of(V_P(o))->proto;
+    if (!is_tagged(o, I8_TAG, BYTES_TAG)) digest_with(o, [&](V inner) { return inner != proto && !is_function(inner) && (visit(inner), true); });
+  }
+  // Lets a path lead to all that is below an object, or below those that it stands for. All paths share the way there, so each object is visited once.
+  void lead_below(const Prebuild::Path& path, u32 first, u32 first_kind) {
+    WTF::Vector<std::array<u32, 3>> work;
+    WTF::Vector<std::pair<u32, u32>> edges;
+    auto lead = [&](u32 from, u32 o, u32 kind) {
+      auto entry = shared_nodes.add(o | (u64)kind << 32, 4 * shared_nodes.size() + 6);
+      if (edges.append({ from, entry.iterator->value }); entry.isNewEntry) work.append({ entry.iterator->value, o, kind });
+    };
+    for (lead(path.target, first, first_kind); work.size();) {
+      auto [node, o, kind] = work.takeLast();
+      if (kind == CLOSURES) {
+        for (u32 f : closures.find(o)->value) lead(node, f, BELOW), lead(node, f, RECEIVERS);
+      } else if (kind == RECEIVERS || kind == HEIRS) {
+        for (auto [_, holder] : edges_from(o)) if (kind == HEIRS ? is_heir(holder, o) : is_object(holder)) lead(node, holder, HEIRS);
+        if (kind == HEIRS && is_receiver(o) && has_contents(o)) lead(node, o, BELOW);
+      } else {
+        if (kind == BELOW || !is_frozen_data(o)) edges.append({ node, o });
+        each_below(o, [&](V inner) { if (kind == BELOW || is_data(inner)) lead(node, inner, kind); });
+      }
+    }
+    b.edges.appendVector(edges);
+  }
+  // Whether a path may go on to each of so many objects.
+  B affords(const Prebuild::Path& path, i64 count, u32 o, u32 kind) { return count <= allowance ? (allowance -= count, true) : (lead_below(path, o, kind), false); }
+  B can_change(V o) {
+    if (!is_data(o)) return false;
+    if (!is_frozen_data(o) || depth > 64) return true;
+    if (auto entry = thawed.add(o, false); !entry.isNewEntry) return entry.iterator->value;
+    SetForScope deeper(depth, depth + 1);
+    B can = false;
+    each_below(o, [&](V inner) { can = can || can_change(inner); });
+    return thawed.set(o, can), can;
+  }
   void resolve(const Prebuild::Path& path) {
     HashMap<u64, B> seen;
-    if (auto found = closures.find(path.at); found != closures.end())
-      for (u64 n = 0; n < found->value.size() && allowance-- > 0; n++) follow(path, found->value[n], 0, seen);
+    allowance += 256;
+    if (auto found = closures.find(path.at); found != closures.end() && affords(path, found->value.size(), path.at, CLOSURES))
+      for (u32 f : found->value) follow(path, f, 0, seen);
     auto [o, module, time, is_shared] = b.variables.get(path.at);
     if (!follow(path, o, 0, seen)) return;
     b.edges.append({ path.target, path.at });
@@ -277,29 +324,24 @@ class StaleSteps {
   }
   // Whether the keys from "n" on may lead to an object of the build. Only a doubtful path has to get to its end for that.
   B follow(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
-    if (path.keys.size() && path.keys.back() == LOOSE) {
-      std::swap(allowance, other_allowance);
-      B leads = follow_loose(path, o, n, seen);
-      return std::swap(allowance, other_allowance), leads;
-    }
+    if (path.keys.size() && path.keys.back() == LOOSE) return follow_loose(path, o, n, seen);
     if (!has_contents(o)) return o - IMAGE < program.data_size && is_object(o);
     if (auto entry = seen.add(o | n << 32, false); !entry.isNewEntry) return entry.iterator->value;
     B leads = n == path.keys.size() || (path.is_doubtful && path.keys[n] == BELOW);
     auto go_on = [&](V inner, u64 next) { return leads |= next <= path.keys.size() && follow(path, inner, next, seen); };
     SetForScope deeper(depth, depth + 1);
-    if (!leads && (depth > 64 || !look_into(o, path.keys[n], n, path.keys.size(), go_on) || (!path.is_doubtful && path.keys[n] != IF_RECORD))) leads = true;
+    if (!leads && (depth > 64 || !look_into(path, o, n, go_on) || (!path.is_doubtful && path.keys[n] != IF_RECORD))) leads = true;
     if (leads && (n == path.keys.size() || path.keys[n] != RECEIVERS)) b.edges.append({ path.target, o }), seen.set(o | n << 32, true);
     return leads;
   }
   // Nothing is known of what happens to the data at the end of this path, so all of it that can change is taken to.
   B follow_loose(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
     if (!has_contents(o) || n >= path.keys.size() || depth > 64 || !seen.add(o | n << 32, false).isNewEntry) return false;
-    B is_there = path.keys[n] == LOOSE, leads = false;
-    if (is_there && !is_data(o)) return false;
+    if (path.keys[n] == LOOSE) return is_data(o) && (lead_below(path, o, LOOSE), can_change(o));
+    B leads = false;
     SetForScope deeper(depth, depth + 1);
-    look_into(o, is_there ? Key(BELOW) : path.keys[n], n, path.keys.size(), [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
-    if (!is_there || (is_object(o) && shape_of(V_P(o))->flags & READ_ONLY)) return leads;
-    return b.edges.append({ path.target, o }), true;
+    if (path.keys[n] != BELOW) look_into(path, o, n, [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
+    return leads;
   }
   // The methods of an instance say what changes in it. An object that mostly has functions and getters is taken for a namespace.
   static B is_data(V o) {
@@ -312,24 +354,23 @@ class StaleSteps {
     return 2 * code <= count;
   }
   // Returns false if the key may lead elsewhere too.
-  B look_into(V o, Key key, u64 n, u64 end, auto go_on) {
+  B look_into(const Prebuild::Path& path, V o, u64 n, auto go_on) {
+    Key key = path.keys[n];
+    u64 end = path.keys.size();
     P p = V_P(o);
     if (key == IF_RECORD) return !is_object(o) && go_on(o, n + 1), true;
     if (key == RECEIVERS) {
       WTF::Vector<u32> all;
-      for (auto edge : edges_from(o)) if (allowance-- > 0 && is_object(edge.second)) all.append(edge.second);
+      if (affords(path, edges_from(o).size(), o, RECEIVERS)) for (auto edge : edges_from(o)) if (is_object(edge.second)) all.append(edge.second);
       while (all.size()) {
         u32 holder = all.takeLast();
-        for (auto [_, heir] : edges_from(holder)) if (allowance-- > 0 && is_object(heir) && body_of(R_P(heir))->proto == holder) all.append(heir);
-        if (shape_find(shape_of(R_P(holder)), REALM->constructor_key) < 0) go_on(holder, n + 1);
+        if (!affords(path, edges_from(holder).size(), holder, HEIRS)) continue;
+        for (auto [_, heir] : edges_from(holder)) if (is_heir(heir, holder)) all.append(heir);
+        if (is_receiver(holder)) go_on(holder, n + 1);
       }
       return true;
     }
-    if (key == BELOW) {
-      if (is_tagged(o, I8_TAG, BYTES_TAG) || (allowance -= 8 + (!is_object(o) || is_list(p) ? LEN(p) : shape_of(p)->count)) < 0) return false;
-      V proto = !is_object(o) || is_list(p) ? 0 : +body_of(p)->proto;
-      return digest_with(o, [&](V inner) { return inner != proto && !is_function(inner) && go_on(inner, n); }), false;
-    }
+    if (key == BELOW) return lead_below(path, o, BELOW), false;
     if (key > BELOW && key < MAX_SMALL) {
       if (key < (is_function(o) ? 24 + 8 * INFO(p)->captures : is_object(o) ? 0 : 8 + 8 * LEN(p))) go_on(UNTYPED(V, p + key), n + 1);
       return true;
@@ -343,7 +384,7 @@ class StaleSteps {
     V proto = is_list(p) ? 0 : +body_of(p)->proto;
     if (key == ANY_KEY || key == ANY_ROW) {
       if (is_tagged(o, I8_TAG, BYTES_TAG)) return true;
-      if ((allowance -= 8 + (is_list(p) ? LEN(p) : shape->count)) < 0) return false;
+      if (!affords(path, 8 + (is_list(p) ? LEN(p) : shape->count), o, BELOW)) return false;
       // The elements may be the fields of embedded records.
       if (key == ANY_ROW && is_list(p)) {
         while (n++ < end) digest_with(o, [&](V inner) { return go_on(inner, n); });
@@ -482,7 +523,7 @@ public:
     for (auto [time, module, at] : left) for (u32 guesses = 0; guesses <= !b.was_tried_in_full(at); guesses++) spread(at + guesses, { module, time });
     confirm(find_stale());
     dprintf(2, "precautions\n");
-    take_precaution("exposed", [&] { other_allowance = 4 << 20, allowance = 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
+    take_precaution("exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
     take_precaution("cycle", [&] { cycles = find_cycles(); });
   }
 };

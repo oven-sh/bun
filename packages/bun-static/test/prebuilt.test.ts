@@ -381,6 +381,47 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
   });
 
+  const repeated = (count: number, text: string, by = "\n") =>
+    Array.from({ length: count }, (_, n) => text.replaceAll("#", `${n}`)).join(by);
+  test.each([
+    [
+      "data that is let go of",
+      `const rows = Array.from({ length: 3000 }, (_, n) => ({ n })); ${repeated(200, "const table# = Array.of(rows);")}
+      export const api = { use(f) { f(${repeated(200, "table#", ",")}); } };`,
+      `const all = Array.of(inner);
+      export function load() { Reflect.apply(list => list[0].color = process.env.COLOR, null, [all]); }`,
+    ],
+    [
+      "stores to any row",
+      `const rows = Array.from({ length: 1e5 }, (_, n) => n);
+      export const api = { use(k) { if (!k) { ${repeated(400, "rows[k].p#.x = 1;")} } } };`,
+      `const all = Array.from({ length: 2e5 }, (_, n) => n || inner);
+      export function load() { all[process.argv.length - 2].color = process.env.COLOR; }`,
+    ],
+    [
+      "methods of many instances",
+      `class Row { ${repeated(300, "m#() { this.p#.x = 1; }")} }
+      const rows = Array.from({ length: 4e4 }, () => new Row()); export const api = { use: () => rows.length };`,
+      `class Box { constructor(o) { this.o = o; } paint() { this.o.color = process.env.COLOR; } }
+      const all = Array.from({ length: 5e4 }, (_, n) => new Box(n ? null : Reflect.apply(() => inner, null, [])));
+      export function load() { all[0].paint(); }`,
+    ],
+  ])("a change is found behind any amount of %s", async (_, tables, owner) => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        require("./tables.js").api.use(() => process.argv.length);
+        require("./owner.js").load();
+        console.log(require("./reader.js").value);`,
+      "tables.js": tables,
+      // Only the objects tell that both variables lead to the same.
+      "owner.js": `export const { seen, all } = make();
+        function make() { const inner = {}; ${owner.replace("export", "return { seen: inner, all }; } export")}`,
+      "reader.js": `import { seen } from "./owner.js"; export const value = seen.color;`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
   test("data that is only read, or cannot change, holds nothing up", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `require("./owner.js").use(x => x); console.log({ ...require("./reader.js") });`,

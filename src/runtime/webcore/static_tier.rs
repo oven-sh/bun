@@ -155,34 +155,53 @@ extern "C" fn Bun__StaticWeb__encodingOfLabel(label: &Lent, out: &Results) {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__decoderOpen(label: &Lent) -> Option<Box<encoding_rs::Decoder>> {
-    let encoding = EncodingLabel::which(label.bytes())?.encoding_rs();
-    Some(Box::new(encoding.new_decoder_without_bom_handling()))
+struct Decoder {
+    now: encoding_rs::Decoder,
+    /// As it was before the last step, for whose text there may be no room.
+    before: encoding_rs::Decoder,
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__decoderClose(decoder: Option<Box<encoding_rs::Decoder>>) {
+extern "C" fn Bun__StaticWeb__decoderOpen(label: &Lent) -> Option<Box<Decoder>> {
+    let encoding = EncodingLabel::which(label.bytes())?.encoding_rs();
+    Some(Box::new(Decoder {
+        now: encoding.new_decoder_without_bom_handling(),
+        before: encoding.new_decoder_without_bom_handling(),
+    }))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderClose(decoder: Option<Box<Decoder>>) {
     drop(decoder);
 }
 
-/// Gives nothing for invalid data.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderUndo(decoder: &mut Decoder) {
+    core::mem::swap(&mut decoder.now, &mut decoder.before);
+}
+
+/// Gives nothing for invalid data. False if there is no memory.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__decoderStep(
-    decoder: &mut encoding_rs::Decoder,
+    decoder: &mut Decoder,
     input: &Lent,
     is_fatal: bool,
     is_last: bool,
     out: &Results,
-) {
+) -> bool {
+    const { assert!(!core::mem::needs_drop::<encoding_rs::Decoder>()) };
+    // SAFETY: It is not `Clone`, but has only numbers and references to static tables.
+    decoder.before = unsafe { core::ptr::read(&raw const decoder.now) };
+    let decoder = &mut decoder.now;
     let units = if is_last {
         TextDecoder::decode_with_encoding_rs::<true>(is_fatal, decoder, input.bytes())
     } else {
         TextDecoder::decode_with_encoding_rs::<false>(is_fatal, decoder, input.bytes())
     };
-    if let Ok(units) = units {
+    if let Ok(units) = &units {
         (out.units)(out.list, units.as_ptr(), units.len());
     }
+    !matches!(units, Err(strings::ToUTF16Error::OutOfMemory))
 }
 
 /// Its type and its bytes, or nothing.

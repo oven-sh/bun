@@ -1,9 +1,10 @@
 // What a TextDecoder uses for an encoding that the prelude lacks.
 // Spelled: TextDecoder
 
-const { anyBytesIn, piecesOf, decodeText, isDictionary, codedTypeError } = require("./interfaces");
+const { anyBytesIn, piecesOf, decodeText, isDictionary, codedError, codedTypeError } = require("./interfaces");
 
 const closer = id => () => $sys.decoderClose(id);
+const lackOfMemory = () => codedError(RangeError, "ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory");
 class Decoder {
   #isFatal;
   #removesMark;
@@ -31,6 +32,12 @@ class Decoder {
     const id = (this.#id ||= $sys.decoderOpen(this.encoding));
     const result = $sys.decoderStep(id, bytes, this.#isFatal, isLast);
     const lacksRoom = typeof result === "number";
+    // The stream goes on as if it had not been given these bytes.
+    if (lacksRoom && !isLast) {
+      $sys.decoderUndo(id);
+      this.#token ??= $prelude.whenUnused(closer(id));
+      throw lackOfMemory();
+    }
     const [text] = lacksRoom ? [] : result;
     const hasMark = this.#removesMark && !this.#hasBegun && text?.charCodeAt(0) === 0xfeff;
     this.#hasBegun = !isLast && (this.#hasBegun || !!text);
@@ -40,7 +47,7 @@ class Decoder {
     } else this.#token ??= $prelude.whenUnused(closer(id));
     const isOdd = !isLast && this.#isOdd !== !!(bytes.length & 1);
     this.#isOdd = isOdd && text !== undefined;
-    if (lacksRoom) throw new RangeError("Out of memory");
+    if (lacksRoom) throw lackOfMemory();
     // An error does not lose the first half of the next unit.
     if (isOdd && text === undefined && this.encoding.startsWith("utf-16"))
       this.decode(bytes.subarray(-1), { stream: true });
@@ -57,11 +64,7 @@ function newDecoder(label, options) {
   const [encoding] = $sys.encodingOfLabel(label);
   if (encoding) return new Decoder(encoding, options);
   if ($sys.encodingOfLabel("utf-8").length)
-    throw require("./interfaces").codedError(
-      RangeError,
-      "ERR_ENCODING_NOT_SUPPORTED",
-      `Unsupported encoding label "${label.toWellFormed()}"`,
-    );
+    throw codedError(RangeError, "ERR_ENCODING_NOT_SUPPORTED", `Unsupported encoding label "${label.toWellFormed()}"`);
 }
 
 module.exports = {

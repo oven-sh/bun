@@ -314,3 +314,37 @@ test.skipIf(!hasTier || isASAN)("under a distant limit, the search for cycles is
   expect(parseInt(stdout.replace("true", ""))).toBeLessThan(512);
   expect(exitCode).toBe(0);
 });
+
+test.skipIf(!hasTier || isASAN)("without memory, decoders and forms throw, and a stream of text goes on", async () => {
+  using cwd = await build(
+    `const input = Buffer.alloc(2 ** 26, "a"), stream = { stream: true };
+    const body = Buffer.concat([Buffer.from('--b\\r\\nContent-Disposition: form-data; name="'), input, Buffer.from('"\\r\\n\\r\\nv\\r\\n--b--')]);
+    const response = new Response(body, { headers: { "content-type": "multipart/form-data; boundary=b" } });
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    console.log(await response.formData().catch(error => error.name));
+    const outcomes = new Set();
+    // As memory returns, a later allocation is the one that fails.
+    for (let round = 0; round < 32; round++, held.pop()?.transfer(0), Bun.gc(true))
+      for (const [encoding, first, second] of [["utf-16be", 0xac, 0], ["euc-kr", 0xb0, 0xa1]]) {
+        const decoder = new TextDecoder(encoding);
+        for (const options of [stream, undefined])
+          try {
+            decoder.decode(Uint8Array.of(first), stream);
+            decoder.decode(input, options);
+            decoder.decode();
+          } catch (error) {
+            outcomes.add(error.code + " " + decoder.decode(options ? Uint8Array.of(second) : Uint8Array.of(first, second)));
+          }
+      }
+    console.log(...outcomes);`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
+    stdout: "RangeError\nERR_MEMORY_ALLOCATION_FAILED \uac00\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

@@ -8,6 +8,7 @@ const { receivedResponse } = require("./bodies");
 
 function responseOfData({ href }) {
   const [type, bytes] = $sys.contentOfDataURL(href);
+  if (type && !bytes) throw new RangeError("Out of memory");
   if (!bytes) throw codedTypeError("ERR_INVALID_URL", "failed to fetch the data URL");
   const [fields, lower] = [new Fields(), type.toLowerCase()];
   fields.add("Content-Type", type, false);

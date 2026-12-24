@@ -5,8 +5,44 @@
 
 #include <wtf/UUID.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/unicode/UTF8Conversion.h>
 
 namespace Bun::StaticTier::Natives::Web {
+
+// These give undefined for a lack of memory.
+
+template<typename Character> static Value tryString(auto units)
+{
+    std::span<Character> copy;
+    String text = StringImpl::tryCreateUninitialized(units.size(), copy);
+    if (text.isNull())
+        return {};
+    if (!units.empty())
+        StringImpl::copyCharacters(copy, units);
+    return text;
+}
+static Value tryUnits(std::span<const char16_t> units)
+{
+    return WTF::charactersAreAllLatin1(units) ? tryString<Latin1Character>(units) : tryString<char16_t>(units);
+}
+static Value tryDecode(std::span<const char> utf8)
+{
+    if (auto bytes = byteCast<Latin1Character>(utf8); charactersAreAllASCII(bytes))
+        return tryString<Latin1Character>(bytes);
+    Vector<char16_t, 1024> room;
+    if (!room.tryGrow(utf8.size()))
+        return {};
+    return tryString<char16_t>(std::span<const char16_t>(WTF::Unicode::convertReplacingInvalidSequences(byteCast<char8_t>(utf8), room.mutableSpan()).buffer));
+}
+static Value tryBytes(std::span<const uint8_t> bytes)
+{
+    Buffer copy;
+    return copy.tryReserveInitialCapacity(bytes.size()) ? (copy.append(bytes), Value(std::move(copy))) : Value();
+}
+static Value ifComplete(List&& list)
+{
+    return std::ranges::any_of(list, [](auto& x) { return std::holds_alternative<std::monostate>(x.held); }) ? Value() : Value(std::move(list));
+}
 
 // As in src/runtime/webcore/static_tier.rs.
 
@@ -28,9 +64,14 @@ struct Results {
     List* list;
     void (*number)(List*, size_t) = [](List* list, size_t x) { list->emplace_back(x); };
     void (*text)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(decode({ data, length })); };
-    void (*bytes)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(Buffer(std::span(byteCast<uint8_t>(data), length))); };
-    void (*units)(List*, const char16_t*, size_t) = [](List* list, const char16_t* data, size_t length) { list->emplace_back(String(StringImpl::create8BitIfPossible(std::span(data, length)))); };
+    void (*bytes)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(tryBytes({ byteCast<uint8_t>(data), length })); };
+    void (*units)(List*, const char16_t*, size_t) = [](List* list, const char16_t* data, size_t length) { list->emplace_back(tryUnits({ data, length })); };
 };
+// A text in it may be as long as the body.
+static Results resultsOfForm(List& list)
+{
+    return { .list = &list, .text = [](List* list, const char* data, size_t length) { list->emplace_back(tryDecode({ data, length })); } };
+}
 extern "C" {
 void Bun__StaticWeb__typeOfText(const Lent&, bool isHeader, const Results&);
 void Bun__StaticWeb__typeOfPath(const Lent&, const Results&);
@@ -40,7 +81,8 @@ bool Bun__StaticWeb__formParts(const Lent&, const Lent& boundary, const Results&
 void Bun__StaticWeb__encodingOfLabel(const Lent&, const Results&);
 void* Bun__StaticWeb__decoderOpen(const Lent& label);
 void Bun__StaticWeb__decoderClose(void*);
-void Bun__StaticWeb__decoderStep(void*, const Lent& input, bool isFatal, bool isLast, const Results&);
+void Bun__StaticWeb__decoderUndo(void*);
+bool Bun__StaticWeb__decoderStep(void*, const Lent& input, bool isFatal, bool isLast, const Results&);
 void* Bun__StaticWeb__coderOpen(uint8_t format, bool decompresses, size_t highWaterMark, int level);
 void Bun__StaticWeb__coderClose(void*);
 bool Bun__StaticWeb__coderStep(void*, const Lent& input, bool isLast, const Results&);
@@ -73,14 +115,14 @@ static Value formPairs(Bytes input)
 {
     List list;
     list.reserve(usualForm);
-    return Bun__StaticWeb__formPairs(input, { &list }) ? Value(std::move(list)) : Value();
+    return Bun__StaticWeb__formPairs(input, resultsOfForm(list)) ? ifComplete(std::move(list)) : Value();
 }
-// A list, or what is wrong.
+// The same, or what is wrong.
 static Value formParts(Bytes input, std::string boundary)
 {
     List list;
     list.reserve(usualForm);
-    return Bun__StaticWeb__formParts(input, boundary, { &list }) ? Value(std::move(list)) : list.back();
+    return Bun__StaticWeb__formParts(input, boundary, resultsOfForm(list)) ? ifComplete(std::move(list)) : list.back();
 }
 // Its type and its bytes, or nothing.
 static List contentOfDataURL(std::string href)
@@ -107,14 +149,21 @@ static uint64_t decoderOpen(std::string encoding)
     return state ? Handles<Decoder>::add(std::make_unique<Decoder>(state)) : 0;
 }
 static void decoderClose(uint64_t id) { Handles<Decoder>::remove(id); }
-// The text, or nothing.
-// Not declared as a List, on which proofs would rely: "refuses_result" may put a number in its place.
+// The text, or nothing. A number in place of the list is a lack of memory, here or in "refuses_result".
 static Value decoderStep(uint64_t id, Bytes input, bool isFatal, bool isLast)
 {
     List list;
-    if (auto* decoder = Handles<Decoder>::get(id); decoder && input.size() < String::MaxLength / 2)
-        Bun__StaticWeb__decoderStep(decoder->state, input, isFatal, isLast, { &list });
+    if (auto* decoder = Handles<Decoder>::get(id); decoder && input.size() < String::MaxLength / 2) {
+        if (!Bun__StaticWeb__decoderStep(decoder->state, input, isFatal, isLast, { &list }) || (!list.empty() && !std::holds_alternative<String>(list[0].held)))
+            return -ENOMEM;
+    }
     return list;
+}
+// Takes back the last step.
+static void decoderUndo(uint64_t id)
+{
+    if (auto* decoder = Handles<Decoder>::get(id))
+        Bun__StaticWeb__decoderUndo(decoder->state);
 }
 
 // Of a compression stream. Any thread may use one, which leaves null in the table meanwhile.
@@ -161,7 +210,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(typeOfText), STATIC_NATIVE(typeOfPath), STATIC_NATIVE(formEncoding),
         STATIC_NATIVE(formPairs), STATIC_NATIVE(formParts), STATIC_NATIVE(formBoundary), STATIC_NATIVE(contentOfDataURL),
-        STATIC_NATIVE(encodingOfLabel), STATIC_NATIVE(decoderOpen), STATIC_NATIVE(decoderClose), STATIC_NATIVE(decoderStep),
+        STATIC_NATIVE(encodingOfLabel), STATIC_NATIVE(decoderOpen), STATIC_NATIVE(decoderClose), STATIC_NATIVE(decoderStep), STATIC_NATIVE(decoderUndo),
         STATIC_NATIVE(coderOpen), STATIC_NATIVE(coderClose), STATIC_NATIVE(coderStep) };
     return natives;
 }

@@ -293,7 +293,7 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
 
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch, turnTask] = [0];
-const withFile = callback => number => callback($sys.takeFile(number));
+const withFile = callback => number => callback($sys.takeFile(number)[1]);
 /** Returns whether any had finished. */
 function takeJobs(isOfPoll) {
   const [before, sheddings] = [jobs.size, $prelude.shedLoad()];

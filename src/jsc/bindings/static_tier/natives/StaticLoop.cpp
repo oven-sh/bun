@@ -1510,8 +1510,7 @@ static Value takePlainJob(double timeout)
     }
     if (grantWishes(); taken.empty())
         return {};
-    if (taken.front().finished.sizeOfFile)
-        noteCopy(taken.front().finished);
+    noteCopy(taken.front().finished);
     auto& result = taken.front().finished.result;
     List reply = std::get<List>(std::move(result[1].held));
     reply.push_back(result[0]), dropFirst(taken);
@@ -1555,11 +1554,20 @@ static void resumeWatched()
 }
 
 static void setJobSignal() { eventfd_write(pool().signal, 1); }
-// A file stays here until its callback is due, so the heap needs room for only one. Far less than "shed_load" keeps free, since that does not see them.
-constexpr size_t maxKeptBytes = 64 << 20;
+// A large result stays here until its callback is due. Otherwise all those of a burst would be in the heap at once, beside the memory that they came from.
 static size_t keptBytes;
+static size_t sizeToKeep(const Finished& job)
+{
+    auto* list = std::get_if<List>(&job.result[1].held);
+    size_t size = (list && !list->empty() ? list->front() : job.result[1]).bytes().value_or(Bytes()).size();
+    return job.sizeOfFile ?: (size >= 16 << 10 ? size : 0);
+}
+// The heap has to have room for all, since "shed_load" does not see them. That keeps far more than 64 MB free.
+static bool mayKeep(int64_t bytes) { return bytes <= 64 << 20 || bytes < Memory::runtime->levelOfHeap().left / 2; }
 static void noteCopy(const Finished& job)
 {
+    if (!job.sizeOfFile)
+        return;
     std::unique_lock locker(pool().lock);
     pool().bytesAhead -= job.sizeOfFile, pool().pace.lastUse = pool().waitsSince = MonotonicTime::now();
     unlockAndWake(locker);
@@ -1581,11 +1589,10 @@ static Value takeJob(bool clearsSignal)
     }
     Finished job = std::move(taken.front().finished);
     dropFirst(taken);
-    if (!job.sizeOfFile)
-        return std::move(job.result);
-    if (keptBytes + job.sizeOfFile > maxKeptBytes)
+    size_t size = sizeToKeep(job);
+    if (!size || !mayKeep(keptBytes + size))
         return noteCopy(job), std::move(job.result);
-    keptBytes += job.sizeOfFile;
+    keptBytes += size;
     // Only its id, and a number for takeFile.
     return List { job.result[0], Handles<Finished>::add(std::make_unique<Finished>(std::move(job))) };
 }
@@ -1596,8 +1603,8 @@ static Value takeFile(uint64_t number)
     RELEASE_ASSERT(kept);
     Finished job = std::move(*kept);
     Handles<Finished>::remove(number);
-    keptBytes -= job.sizeOfFile;
-    return noteCopy(job), std::move(job.result[1]);
+    keptBytes -= sizeToKeep(job);
+    return noteCopy(job), std::move(job.result);
 }
 
 // Sending is half the work of a small request. A program that makes many at once leaves it to a thread, as in Bun.

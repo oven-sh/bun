@@ -181,9 +181,9 @@ OUTLINE B refuses_result(u32 number, Natives::Value& value) {
   u64 size = room_for(value);
   if (LIKELY(has_room(size))) return false;
   auto name = Natives::nameOf(number);
-  if (auto* job = std::get_if<Natives::List>(&value.held); job && name == "takeJob") return refuses_result(std::get<double>((*job)[2].held), (*job)[1]), false;
+  if (auto* job = std::get_if<Natives::List>(&value.held); job && (name == "takeJob" || name == "takeFile")) return refuses_result(std::get<double>((*job)[2].held), (*job)[1]), false;
   // These may run as jobs, which cannot throw. A decoder has to be closed first.
-  if (name == "fileJob" || name == "takeFile" || name == "awaitJob" || name == "codecWhole" || name == "decoderStep") value = -ENOMEM;
+  if (name == "fileJob" || name == "awaitJob" || name == "codecWhole" || name == "decoderStep") value = -ENOMEM;
   if (name == "subtleUse") value = String("OperationError:Out of memory"_s);
   return std::ranges::find(throwers, name) != std::end(throwers);
 }

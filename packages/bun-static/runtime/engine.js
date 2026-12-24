@@ -2056,7 +2056,7 @@ function bridge(roots, units, open) {
   const OPERATIONS = {
     call(f, self, ...args) {
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
-      if (READERS.has(f) && !extenders?.has(self)) return callReader(f, self, args);
+      if (READERS.has(f)) return callReader(f, self, args);
       if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
       return knowsStatements && BINDERS.has(f) ? Reflect.apply(f, self, args) : call(f, self, ...args);
     },

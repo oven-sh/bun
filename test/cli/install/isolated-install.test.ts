@@ -4255,6 +4255,32 @@ describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
     }
   });
 
+  test
+    .skipIf(!otherDevice)
+    .concurrent("files of a folder on another device that got shorter are replaced", async () => {
+      const folder = mkdtempSync(join(otherDevice!, "bun-isolated-exdev-"));
+      try {
+        const names = ["a.js", "b.js", join("sub", "c.js")];
+        mkdirSync(join(folder, "sub"));
+        writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "dep", version: "1.0.0" }));
+        const { packageDir } = await registry.createTestDir({
+          bunfigOpts: { linker: "isolated" },
+          files: { "package.json": JSON.stringify({ name: "root", dependencies: { dep: "file:" + folder } }) },
+        });
+        for (const [text, savesLockfile] of [
+          ["a long first text", true],
+          ["short", false],
+        ] as const) {
+          for (const name of names) writeFileSync(join(folder, name), text);
+          await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile });
+          const installed = names.map(name => readFileSync(join(packageDir, "node_modules", "dep", name), "utf8"));
+          expect(installed).toEqual([text, text, text]);
+        }
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    });
+
   // Windows moves and deletes no folder while a program has a file in it open without sharing that.
   test.skipIf(!isWindows).concurrent.each([
     ["hoisted", "isolated"],

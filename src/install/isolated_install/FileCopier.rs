@@ -97,14 +97,26 @@ impl FileCopier {
                 let src = bun_sys::openat(entry.dir, entry.basename, bun_sys::O::RDONLY, 0)?;
                 let src = bun_sys::File::from_fd(src);
 
-                let dest = match dest_dir.create_file_z(entry.path, Default::default()) {
+                // What is there can be longer than `src`, or a hard link to it.
+                let create = || {
+                    use bun_sys::O;
+                    let flags = O::CREAT | O::EXCL | O::WRONLY | O::CLOEXEC;
+                    bun_sys::openat(&dest_dir, entry.path, flags, 0o666).map(bun_sys::File::from_fd)
+                };
+                let dest = match create() {
                     Ok(f) => f,
-                    Err(_) => {
-                        if let Some(entry_dirname) = bun_paths::dirname(entry.path) {
+                    Err(err) => {
+                        if err.get_errno() == E::EEXIST {
+                            dest_dir.delete_tree(entry.path)?;
+                        } else if let Some(entry_dirname) = bun_paths::dirname(entry.path) {
                             let _ = bun_sys::make_path::make_path(&dest_dir, entry_dirname);
                         }
 
-                        dest_dir.create_file_z(entry.path, Default::default())?
+                        match create() {
+                            // Another install has created it meanwhile.
+                            Err(err) if err.get_errno() == E::EEXIST => continue,
+                            dest => dest?,
+                        }
                     }
                 };
 

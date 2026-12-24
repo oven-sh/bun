@@ -3159,6 +3159,14 @@ function f(a, b, c, d) {}
     });
   });
 
+  test.each([
+    ["a:   |\n  k\n\n\n", "a:   |\n  k\n"],
+    ["a:   |+\n  k\n\n# c\n\n\n---\nb: 1\n", "a:   |+\n  k\n\n# c\n---\nb: 1\n"],
+  ])("removes the empty lines at the end of an ignored YAML document: %j", async (before, after) => {
+    const result = await format({ "a.yaml": `# prettier-ignore\n---\n${before}` }, [], { reads: ["a.yaml"] });
+    expect(result.files).toEqual({ "a.yaml": `# prettier-ignore\n---\n${after}` });
+  });
+
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.
@@ -5040,6 +5048,7 @@ function f(a, b, c, d) {}
       "b.html":
         '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %} id="a"\n/>\n',
       "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
+      "d.mjml": `<mj-text {% if a == b %}align="left"{% endif %}>\n  ${"c".repeat(70)}\n  {% if d %}\n</mj-text>\n`,
     };
     const result = await format(files, [], { reads: Object.keys(files) });
     expect(result.files).toEqual(files);

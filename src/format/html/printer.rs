@@ -289,7 +289,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         }
         // The first and last parts of the `fill` include the borrowed markers. A single part isn't a `fill`: `cleanDoc`
         // unwraps it in a JavaScript template, where the part can be more than a string.
-        let words = || Words::new(value, self.options.parser == Parser::Html);
+        let words = || Words::new(value, self.options.parser.has_template_tags());
         let is_fill = words().nth(1).is_some();
         if is_fill {
             self.out.start_fill();
@@ -721,7 +721,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             self.out.line();
         }
         let end_of_attributes = attributes.last().map_or(0, |it| it.span.end);
-        let can_have_tags = options.parser == Parser::Html && comments.is_empty();
+        let can_have_tags = options.parser.has_template_tags() && comments.is_empty();
         // In source order.
         let (mut attributes, mut comments) =
             (attributes.iter().peekable(), comments.iter().peekable());

@@ -38,6 +38,11 @@ impl Parser {
         !matches!(self, Parser::Lwc)
     }
 
+    /// `{% a %}` and the like. The frameworks have their own `{{ a }}`.
+    pub(super) fn has_template_tags(self) -> bool {
+        matches!(self, Parser::Html | Parser::Mjml)
+    }
+
     pub(super) fn allows_htm_component_closing_tags(self) -> bool {
         matches!(self, Parser::Html | Parser::Mjml)
     }

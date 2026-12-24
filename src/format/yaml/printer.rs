@@ -420,6 +420,9 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         if is_ignored {
             // `replaceEndOfLine`
             let (source, last) = (self.source(node), self.last_descendant(node));
+            // The body of a document goes on below its last value.
+            let len = (last.position.end.offset).saturating_sub(node.position.start.offset);
+            let (value, below) = source.split_at(source.len().min(len as usize));
             // Prettier also trims the end of a block scalar, which is in its value.
             let source = match last.kind {
                 _ if self.ends_file(last, is_last_descendant)
@@ -428,10 +431,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     source
                 }
                 Kind::BlockLiteral | Kind::BlockFolded
-                    if last.chomping == Chomping::Keep
-                        || !has_one_line(self.source(last).trim_ascii_end()) =>
+                    if below.trim_ascii().is_empty()
+                        && (last.chomping == Chomping::Keep
+                            || !has_one_line(self.source(last).trim_ascii_end())) =>
                 {
-                    source.strip_suffix(b"\n").unwrap_or(source)
+                    value.strip_suffix(b"\n").unwrap_or(value)
                 }
                 _ => strings::trim_js_whitespace_end(source),
             };

@@ -568,38 +568,53 @@ export function add(a, b) {}
     expect((await format({ "a.ts": file(before) }, ["--jsdoc", "."])).files["a.ts"]).toBe(file(after));
   });
 
-  test.each(["@param a", "@param a Text", "@returns {string}", "@returns Text", "@remarks", "@todo", "@custom Text"])(
-    "a fenced block below %s keeps its code",
-    async tag => {
-      const code = ["def f():", '    if __name__ == "__main__":', "", "        return *a*"];
-      const file = (indent: string) =>
-        [
-          "/**",
-          ` * ${tag}`,
-          ...["~~~py", ...code, "~~~"].map(it => ` * ${indent}${it}`.trimEnd()),
-          " */",
-          "f();",
-          "",
-        ].join("\n");
-      const { files } = await format({ "a.js": file(""), "b.js": file("    ") }, ["--jsdoc", "."]);
-      for (const text of Object.values(files)) {
-        const lines = text.split("\n");
-        const fence = lines.findIndex(it => /^ \* +(~~~|```)py$/.test(it));
-        const column = lines[fence].length - "~~~py".length;
-        expect(lines.slice(fence + 1, fence + 5).map(it => it.slice(column))).toEqual(code);
-      }
-      expect((await format(files, ["--jsdoc", "."])).files).toEqual(files);
-    },
-  );
+  test.each([
+    "@param a",
+    "@param [a=1] Text",
+    "@returns {string}",
+    "@returns Text",
+    "@remarks",
+    "@todo",
+    "@custom Text",
+  ])("a fenced block below %s keeps its code", async tag => {
+    const code = ["def f():", '    if __name__ == "__main__":', "", "        return *a*"];
+    const file = (indent: string) =>
+      [
+        "/**",
+        ` * ${tag}`,
+        ...["~~~py", ...code, "~~~"].map(it => ` * ${indent}${it}`.trimEnd()),
+        " */",
+        "f();",
+        "",
+      ].join("\n");
+    const { files } = await format({ "a.js": file(""), "b.js": file("    ") }, ["--jsdoc", "."]);
+    for (const text of Object.values(files)) {
+      const lines = text.split("\n");
+      const fence = lines.findIndex(it => /^ \* +(~~~|```)py$/.test(it));
+      const column = lines[fence].length - "~~~py".length;
+      expect(lines.slice(fence + 1, fence + 5).map(it => it.slice(column))).toEqual(code);
+      expect(lines[fence + 5]).toBe(lines[fence].slice(0, -"py".length));
+    }
+    expect((await format(files, ["--jsdoc", "."])).files).toEqual(files);
+  });
 
   test("only changes the markers of what is emphasis in the text of a tag", async () => {
     const file = (text: string) => `/** @param a {@link __proto__} [b](c/__init__.py) *_d_* ${text} */\nf();\n`;
     expect((await format({ "a.js": file("__e__ *f*") }, ["--jsdoc", "."])).files["a.js"]).toBe(file("**e** _f_"));
   });
 
-  test("keeps the ** at the start of the text of a tag", async () => {
-    const text = "/**\n * @param a **Default:** 1\n * @param b Text\n */\nf();\n";
-    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
+  test.each([
+    ["**Default:** 1", "**Default:** 1"],
+    ["**[A](b)** c", "**[A](b)** c"],
+    ["*(A)* b", "_(A)_ b"],
+  ])("keeps the emphasis at the start of the text of a tag: %s", async (before, after) => {
+    const file = (text: string) => `/**\n * @param a ${text}\n * @param b Text\n */\nf();\n`;
+    expect((await format({ "a.js": file(before) }, ["--jsdoc", "."])).files["a.js"]).toBe(file(after));
+  });
+
+  test("keeps the ** at the start of a line without a * in front of it", async () => {
+    const { files } = await format({ "a.js": "/**\nA\n\n**(B)** c\n*/\nf();\n" }, ["--jsdoc", "."]);
+    expect(files["a.js"]).toBe("/**\n * A\n *\n * **(B)** c\n */\nf();\n");
   });
 
   test("leaves a comment alone if indented code has no * in front of it", async () => {

@@ -226,11 +226,21 @@ impl<'a> JSDocTagTypeNamePart<'a> {
     }
 }
 
-/// Strips a comment line's leading `*`. `*word*` or `**word**` at the start of a line is emphasis, so that `*` stays.
-fn without_star(trimmed: &[u8]) -> Option<&[u8]> {
+/// Strips the leading `*` of the line at `index` of a description, unless it opens emphasis.
+fn without_star(index: usize, trimmed: &[u8]) -> Option<&[u8]> {
     let rest = trimmed.strip_prefix(b"*")?;
-    let first = bstr::decode_utf8(rest.strip_prefix(b"*").unwrap_or(rest)).0;
-    let is_emphasis = first.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let text = rest.trim_start_with(|c| c == '*');
+    let is_emphasis = match (
+        bstr::decode_utf8(text).0,
+        &trimmed[..trimmed.len() - text.len()],
+    ) {
+        (None, _) => false,
+        (Some(first), _) if first.is_whitespace() => false,
+        // It's behind the tag.
+        _ if index == 0 => true,
+        (Some(first), b"*") => first.is_alphanumeric() || first == '_',
+        (_, stars) => strings::contains(text, stars),
+    };
     (!is_emphasis).then_some(rest)
 }
 
@@ -251,9 +261,10 @@ impl<'a> JSDocCommentPart<'a> {
     /// The lines of `parsed()`.
     fn parsed_lines(self) -> impl Iterator<Item = &'a [u8]> + 'a {
         let is_multiline = strings::contains_char(self.raw, b'\n');
-        let lines = strings::split(self.raw, b"\n").map(move |line| {
+        let lines = strings::split(self.raw, b"\n").enumerate();
+        let lines = lines.map(move |(index, line)| {
             let trimmed = strings::trim_unicode_whitespace(line);
-            match without_star(trimmed).filter(|_| is_multiline) {
+            match without_star(index, trimmed).filter(|_| is_multiline) {
                 Some(rest) => strings::trim_unicode_whitespace_start(rest),
                 None => trimmed,
             }
@@ -278,7 +289,7 @@ impl<'a> JSDocCommentPart<'a> {
                 result.push(b'\n');
             }
             let trimmed = strings::trim_unicode_whitespace(line);
-            let content = match without_star(trimmed) {
+            let content = match without_star(index, trimmed) {
                 Some(rest) => rest.strip_prefix(b" ").unwrap_or(rest),
                 None => trimmed,
             };

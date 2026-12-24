@@ -371,9 +371,13 @@ impl JsdocFormatter<'_> {
             return;
         }
 
-        // The default of `@template [T=Value]` is syntax.
-        let default_value_for_desc = default_value
-            .filter(|_| self.options.add_default_to_description && normalized_kind != b"template");
+        let default_value_for_desc = default_value.filter(|_| {
+            self.options.add_default_to_description
+                // The default of `@template [T=Value]` is syntax.
+                && normalized_kind != b"template"
+                // It would be written behind the closing fence.
+                && !fenced_lines_at_any_indent(desc_raw).contains(&true)
+        });
         let desc_raw = match default_value_for_desc {
             Some(_) => strings::trim_unicode_whitespace(strip_default_is_suffix(desc_raw)),
             None => desc_raw,

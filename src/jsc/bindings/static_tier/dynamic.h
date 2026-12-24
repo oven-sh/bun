@@ -43,7 +43,7 @@ typedef struct Property { Key key; u32 flags; } Property;
 // `declared` is its struct, or for a prototype that of the instances. Not every object may have a shape with one. See structs.h.
 // Without `has_heap_keys`, no key is a string of the heap. That bit is low enough for its word not to look like an address.
 // A unique shape keeps two answers once they are known: that all of its properties are listed names without attributes, and that it is of no error, date, pattern or wrapper.
-// If it `ascends`, it is unique, and its keys are integers in ascending order.
+// If it `ascends`, it is unique, and its keys are integers in ascending order. If those are very many, a few others may follow.
 static_assert(1 << 30 <= HEAP);
 typedef struct Shape { u32 flags, count, capacity : 29, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
@@ -435,10 +435,12 @@ static u32 latest_ascending;
 KEPT_VARIABLES
 INLINE i64 search_ascending(const Shape* s, Key key) {
   const Property* p = PROPERTIES(s);
-  if (!(key & 1) || key < p->key || key > p[s->count - 1].key) return -1;
-  for (u32 n : { (key.word - p->key.word) / 2, latest_ascending, latest_ascending + 1, s->count - 1 })
-    if (n < s->count && p[n].key == key) return latest_ascending = n;
-  return s->count > MOST_INDEXED_IN_ORDER ? search_in_order(p, s->count, key) : NEEDS_INDEX;
+  u32 count = s->count;
+  while (UNLIKELY(!(p[count - 1].key & 1))) if (same_key(key, p[--count].key)) return count;
+  if (!(key & 1) || key < p->key || key > p[count - 1].key) return -1;
+  for (u32 n : { (key.word - p->key.word) / 2, latest_ascending, latest_ascending + 1, count - 1 })
+    if (n < count && p[n].key == key) return latest_ascending = n;
+  return count > MOST_INDEXED_IN_ORDER ? search_in_order(p, count, key) : NEEDS_INDEX;
 }
 // Makes the index if there is none, and goes as far as it takes.
 OUTLINE i64 search_shape_fully(Shape* s, Key key) {
@@ -494,7 +496,12 @@ INLINE void dealloc_unless_image(Address p) {
   if (p >= HEAP) dealloc(R_P(p));
 }
 // For storage that the image or a cache may point at. The collector does not know how much of it is in use.
-OUTLINE P alloc_blank(u64 size) { return (P)memset(alloc(size), 0, FENCING ? size : usable_size(size)); }
+OUTLINE P alloc_blank(u64 size) {
+  if (LIKELY(size < 16 << 20) || FENCING) return (P)memset(alloc(size), 0, FENCING ? size : usable_size(size));
+  // Fresh pages take no memory until they are written to.
+  P pages = alloc_pages(size, true);
+  return advise_size((u64)pages, size, MADV_HUGEPAGE), pages;
+}
 static R copy_properties(const Shape* s, u64 capacity) {
   return P_R((P)memcpy(alloc_blank(8 * capacity), PROPERTIES(s), 8ul * s->count));
 }
@@ -641,7 +648,10 @@ static Shape* transition(Shape* from, std::span<const Property> added) {
 }
 // The same properties, for any object.
 INLINE R undeclared(Shape* s) { return P_R((P)(s->declared && !(s->flags & UNIQUE) ? find_transition(s, 0, 0) : s)); }
-INLINE B goes_on_ascending(const Shape* s, u32 n, Key key) { return key & 1 && (!n || key > PROPERTIES(s)[n - 1].key); }
+INLINE B goes_on_ascending(const Shape* s, u32 n, Key key) {
+  const Property* p = PROPERTIES(s) + n;
+  return key & 1 ? !n || (p[-1].key & 1 && key > p[-1].key) : n >= MIN_BEFORE_NAMES && key && (p - MAX_LAST_NAMES)->key & 1;
+}
 OUTLINE Shape* make_unique(Body* b) {
   Shape* from = SHAPE(b);
   if (from->flags & UNIQUE) return from;

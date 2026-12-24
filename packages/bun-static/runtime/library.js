@@ -508,6 +508,22 @@ const copier = defines =>
   function copySlowly(to, from, ...except) {
     "use sparse";
     if (from == null) return;
+    // As unpackNames, but one at a time. A list of many indices as strings would be far larger than the copy.
+    if ($is(from, "remote")) {
+      const packed = engine("keys", from);
+      for (let i = 0, index = 0, made = 0, count = numberOnly(packed.length); i < count; i++) {
+        const item = packed[i];
+        for (let n = typeof item === "number" && item < 0 ? item : -1; n < 0; n++) {
+          const key = typeof item === "number" ? `${(index = item < 0 ? index + 1 : item)}` : `${item}`;
+          if ((needRoomForNext(made++), except.includes(key))) continue;
+          const value = $ownValue(from, key);
+          defines ? $define(to, key, value) : (to[key] = value);
+        }
+      }
+      for (const key of Object.getOwnPropertySymbols(from))
+        if (Object.prototype.propertyIsEnumerable.call(from, key)) to[key] = from[key];
+      return;
+    }
     const keys = namesOf(from, false);
     if ($is(from, "indexed") || typeof from === "string") needRoomToCopy(keys.length, $is(to, "indexed"));
     for (const key of keys) {
@@ -516,10 +532,7 @@ const copier = defines =>
       defines ? $define(to, key, value) : (to[key] = value);
     }
     const symbols = [];
-    if ($is(from, "remote")) {
-      for (const key of Object.getOwnPropertySymbols(from))
-        if (Object.prototype.propertyIsEnumerable.call(from, key)) to[key] = from[key];
-    } else if ($is(from, "object")) $keys(symbols, from, 4);
+    if ($is(from, "object")) $keys(symbols, from, 4);
     for (const key of symbols) if (!except.includes(key)) to[key] = from[key];
   };
 const [assignSlowly, spreadSlowly] = [copier(false), copier(true)];

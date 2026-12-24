@@ -75,10 +75,17 @@ struct GiftWriter {
     });
     return scope.clearExceptionExceptTermination(), is_plain;
   }
-  ALWAYS_INLINE B add_members(JSObject* o, u64& room) {
+  NEVER_INLINE B add_indexed_members(JSObject* o, u64& room) {
+    if (count_of_elements(o) >= GIFT_PORTION && is_much(engine_size())) return false;
+    // The engine would make an atom of each index.
+    if (as_compiled(o) || (JSC::hasAnyArrayStorage(o->indexingType()) && o->butterfly()->arrayStorage()->m_sparseMap)) return add_members_slowly(o, room);
+    for (u32 n = 0, end = std::min(o->getArrayLength(), o->getVectorLength()); n < end; n++)
+      if (JSValue x = o->tryGetIndexQuickly(n); x && !add_member(nullptr, x, n, room)) return false;
+    return add_named_members(o, room);
+  }
+  ALWAYS_INLINE B add_members(JSObject* o, u64& room) { return JSC::hasIndexedProperties(o->indexingType()) ? add_indexed_members(o, room) : add_named_members(o, room); }
+  ALWAYS_INLINE B add_named_members(JSObject* o, u64& room) {
     B is_plain = true;
-    // Each index becomes a string.
-    if (JSC::hasIndexedProperties(o->indexingType())) return (count_of_elements(o) < GIFT_PORTION || !is_much(engine_size())) && add_members_slowly(o, room);
     if (auto* compiled = as_compiled(o)) {
       auto add_field = [&](UniquedStringImpl& key, JSValue x) -> bool { return is_plain = add_member(&key, x, 0, room); };
       return !compiled->hasFlagsInOrderWord() && compiled->forEachFieldAsProperty(add_field, JSC::AOT::Object::SymbolKeys::Include) ? is_plain : add_members_slowly(o, room);

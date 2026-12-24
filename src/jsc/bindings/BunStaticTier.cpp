@@ -60,6 +60,7 @@
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
+#include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/SubspaceInlines.h>
@@ -229,7 +230,7 @@ static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 static bool (*isNamespace)(JSC::JSObject*);
 // Only an open program has this.
-static void (*noteSource)();
+static void (*noteSource)(const WTF::String&);
 static void (*noteDisposal)();
 static bool hasGraphs;
 static bool (*passTimer)(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*);
@@ -243,7 +244,7 @@ struct KeepLastMatch {
         realm->vm().writeBarrier(realm);
     }
 };
-static void (*noteModule)(JSC::JSValue, const WTF::String&);
+static JSC::JSValue (*noteModule)(JSC::JSValue, const WTF::String&);
 static void (*noteStore)(JSC::JSObject*, const JSC::PropertyName&);
 // The same goes for "observe" of engine.js.
 static JSC::JSObject* observer;
@@ -602,10 +603,10 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject* wrapper
     return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), true)) : 0;
 }
 
-extern "C" void Bun__StaticTier__noteSource()
+extern "C" void Bun__StaticTier__noteSource(const WTF::String& text)
 {
     if (likenessOf && noteSource)
-        noteSource();
+        noteSource(text);
 }
 
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject* object, const JSC::PropertyName& key)
@@ -692,9 +693,15 @@ extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue module, const WT
         noteModule(JSC::JSValue::decode(module), name);
 }
 
+extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module)
+{
+    JSC::JSObject* exports = likenessOf && noteModule ? noteModule(module, emptyString()).getObject() : nullptr;
+    return exports ? exports : module;
+}
+
 extern "C" void Bun__StaticTier__noteImport(const WTF::String& key)
 {
-    if (likenessOf && noteModule && key.startsWith("node:"_s))
+    if (likenessOf && noteModule && (key.startsWith("node:"_s) || key == "bun:sqlite"_s || key == "ws"_s))
         noteModule(JSC::jsNull(), key);
 }
 
@@ -982,7 +989,7 @@ extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
-extern "C" void Bun__StaticTier__noteSource() {}
+extern "C" void Bun__StaticTier__noteSource(const WTF::String&) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject*, const JSC::PropertyName&) {}
 extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String&, JSC::EncodedJSValue, bool) {}
@@ -1022,6 +1029,7 @@ extern "C" void Bun__StaticTier__noteDisposal() {}
 extern "C" void Bun__StaticTier__noteGraph() {}
 extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*) { return false; }
 extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue, const WTF::String&) {}
+extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module) { return module; }
 extern "C" void Bun__StaticTier__noteImport(const WTF::String&) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }
 extern "C" void Bun__StaticTier__runEmbedded(int, char**, bool) {}

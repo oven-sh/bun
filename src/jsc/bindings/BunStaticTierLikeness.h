@@ -33,13 +33,15 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::E
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);
 
 // Has to come before the text of a module runs.
-extern "C" void Bun__StaticTier__noteSource();
+extern "C" void Bun__StaticTier__noteSource(const WTF::String& text);
 
 // For a store to process.env, or to a member of a built-in whose value native code keeps. The static tier has these too.
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject*, const JSC::PropertyName&);
 
 // Has to come before code gets a built-in module, which it may change.
 extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue, const WTF::String& name);
+// The object to take the named exports of a built-in module from. Static code may have imported the module, and changed it since.
+extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module);
 // The same, for an import. That of a module which AOT has compiled does not pass through the registry.
 extern "C" void Bun__StaticTier__noteImport(const WTF::String& key);
 

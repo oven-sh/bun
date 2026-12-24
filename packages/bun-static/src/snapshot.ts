@@ -1408,6 +1408,8 @@ export class Snapshot {
       __mirror: mirror,
       __twinStandIns: Object.create(null),
       __namedModules: () => this.text.all(new RegExp(`\\("(?<=\\w..)(${MOSTLY_STATIC})"\\)`, "g")),
+      __statedModules: () =>
+        this.text.has(/syncBuiltinESMExports/) ? "" : this.text.all(/= ?__module\("(?:node:)?([^"]+)"/g).join(" "),
       __watch: watch,
       __spells: (pattern: RegExp) => this.text.has(pattern),
       __source: (f: unknown) =>

@@ -501,6 +501,7 @@ function serveObject(request, o, values) {
     case Op.OWN_VERSION:
       return ownVersionAt(textOnly(name), textOnly(value), values[3]);
     case Op.REPEAT: {
+      if (value === "syncBuiltinESMExports") return (exportsAge++, syncForOtherCode());
       const module = ownVersionAt(textOnly(name), "") ?? (isWatched(o) && o);
       return void (module && (values[3] ? module[value](...values.slice(4)) : (module[value] = values[4])));
     }
@@ -517,7 +518,17 @@ function serveObject(request, o, values) {
     case Op.ACCEPT:
       return acceptClasses(textOnly(name), textOnly(value));
     case Op.PAIR:
-      return pairModule(textOnly(name), textOnly(value), values[3], values[4]);
+      return name ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
+    case Op.IMPORTED:
+      return importedMembers(textOnly(name), value);
+    case Op.IS_POLYFILL:
+      return (
+        !!o["__core-js_shared__"]?.state?.has(name) ||
+        Object.getOwnPropertyNames(name).some(key => key.startsWith("Symbol(src)"))
+      );
+    case Op.RESTRICT:
+      if (name === undefined) return !!($state(o) & CLOSED);
+      return void restrict(o, value ? READ_ONLY | PERMANENT : name ? PERMANENT : 0);
     case Op.JSON:
       return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
@@ -784,6 +795,7 @@ function changeBuiltin(o, key, d, old) {
     ((hasAddedKeys = true), (hasAddedNames ||= typeof key === "string"));
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
+  keepExport(o, key, d, old);
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
   if (standIn && d && $hasOwn(d, "value")) $c_dyn_put(standIn, key, d.value, 0);
   if (standIn && !d) $c_dyn_remove(standIn, key);
@@ -842,13 +854,16 @@ function takeChange(o, key, how, old, given) {
   try {
     refuseIfSealed(o, key, d);
   } catch {
-    return (isGlobal || engine("warnOfSealed", key), Taken.NOT);
+    return (engine("warnOfSealed", key), Taken.NOT);
   }
   if (how & Change.IS_UNSEEN) return (engine("warnOfChange", key), Taken.NOT);
   if (isVariable) globalStores[key] = 0;
   try {
     ((takenHolder = o), (takenKey = key));
-    d ? defineOwn(o, key, objectOnly(d)) : deleteProperty(o, key);
+    // The program may have frozen its version.
+    if (d ? defineOwn(o, key, objectOnly(d)) && !isSameMember(d, heldMember(o, key), old) : !deleteProperty(o, key))
+      // Each copy of graceful-fs has a queue for its own version of node:fs.
+      key === Symbol.for("graceful-fs.queue") || engine("warnOfChange", key);
   } finally {
     takenHolder = takenKey = undefined;
   }
@@ -856,6 +871,9 @@ function takeChange(o, key, how, old, given) {
   engineStores[key] = numberOnly(engineStores[key] ?? 0) + 1;
   return numberOnly(engineStores[key]) < BUSY_STORES || !lendGlobal(o, textOnly(key)) ? Taken.AS_GIVEN : Taken.NOT;
 }
+/** Whether a change leaves a member as either tier had it, apart from its attributes. */
+const isSameMember = (d, held, old) =>
+  !!held && [held.value ?? held.get, old].some(x => sameValueZero(x, hasValue(d) ? d.value : d.get));
 /** Of the program. The engine's module does not have it, or it would have refused a store. */
 function hasOnlyGetter(o, key) {
   const pair = $c_dyn_flags(o, key) >= ACCESSOR && $c_dyn_own(o, key);
@@ -928,7 +946,33 @@ function reportLocked(key) {
 /** The built-in modules that are compiled with the program. */
 const OWN_MODULES = Object.create(null);
 const ownModule = name => OWN_MODULES[name];
-const pairModule = (name, path, real, primitives) => {};
+const pairModule = (name, path, id, standIn) => {};
+const pairVersions = () => {};
+const syncForOtherCode = () => {};
+/** Between spaces. They are unknown if the program may bring their exports up to date, since the engine does that. */
+const STATED_MODULES = __inParts ? "" : ` ${__statedModules()} `;
+const isImportedModule = id => STATED_MODULES.includes(` ${id} `);
+/** How often the exports of the built-in modules have been brought up to date. */
+let exportsAge = 0;
+/** Other code that imports a module after the program has must not get what has been stored since. */
+function keepExport(o, key, d, old) {
+  if (typeof key !== "string" || !(isBuiltin(o) ? textOnly(o.$$path).startsWith('["node:') : o.$$twinAt === "")) return;
+  if (!$hasOwn(o, "$$exportsAge") || o.$$exportsAge !== exportsAge)
+    [o.$$exportsAge, o.$$exported] = [exportsAge, $create(null)];
+  const exported = o.$$exported;
+  if (!(key in exported)) exported[key] = old;
+  else if (!d && exported[key] === undefined) delete exported[key];
+}
+const formerExports = module => {};
+/** What the members were that have changed. That is undefined for a new one, and may be for an original. */
+function importedMembers(name, standIn) {
+  "use shared";
+  "use rare";
+  if (!isImportedModule(name.replace("node:", ""))) return;
+  const o = ownVersionAt(name, "", standIn);
+  if (!$is(o, "object") || isExotic(o)) return;
+  return $hasOwn(o, "$$exportsAge") ? o.$$exportsAge === exportsAge && o.$$exported : formerExports(objectOnly(o));
+}
 const namesOfOwnModules = () => ["", "node:events", ...Object.keys(OWN_MODULES)].join(" ");
 function ownVersionAt(module, path, standIn) {
   let o = ownModule(module) ?? standIn;

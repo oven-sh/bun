@@ -80,6 +80,7 @@ flattenedSteps collections.js open/parts.js
 flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
 forgetContexts host.js open/system.js
+formerExports open/host.js open/system.js
 framesOf open/parts.js open/traces.js prelude.js
 functionOfText evaluator/entry.js open/host.js
 giveContext host.js open/system.js
@@ -111,6 +112,7 @@ isArray host.js open/library.js
 isBareNamespace open/node.js open/utilities.js
 isBeingMade open/host.js open/system.js
 isDescriptor files.js open/webassembly.js
+isImportedModule open/host.js open/system.js
 isInDisposedGraph open/events.js open/system.js
 isInput spelled/crypto.js spelled/keys.js
 isKeptArguments open/library.js open/parts.js
@@ -201,6 +203,7 @@ ownSymbols library.js open/objects.js
 ownValue open/objects.js prelude.js
 ownerOf host.js open/host.js
 pairModule open/host.js open/system.js
+pairVersions open/host.js open/system.js
 plainOwnValue open/objects.js process.js
 plainText open/patterns.js regexp.js
 positionIn library.js open/webassembly.js
@@ -221,6 +224,7 @@ rejectModule open/system.js prelude.js
 rejectionOf open/parts.js prelude.js
 removeAbortAlgorithm open/events.js open/signals.js
 removeTimeout loop.js open/system.js
+reparentVersion open/objects.js open/system.js
 replaceElements open/arrays.js prelude.js
 replayChanges host.js open/host.js
 replyAboutKey host.js open/host.js
@@ -267,6 +271,7 @@ stepsOf collections.js open/iterators.js
 storageOf node.js open/utilities.js
 storeLastIndex open/patterns.js regexp.js
 subscribe open/library.js prelude.js
+syncForOtherCode open/host.js open/system.js
 tagged open/webassembly.js prelude.js
 taggedTextOfObject open/library.js prelude.js
 takeContext host.js open/system.js

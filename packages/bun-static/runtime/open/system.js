@@ -60,6 +60,7 @@ function supply(path, key) {
   const [d, flags] = [SYSTEM_HOOKS.supply(path), $c_dyn_flags(o, key) & (UNLISTED | PERMANENT)];
   $hasOwn(d, "get") ? $c_dyn_put_accessor(o, key, d.get, d.set, flags) : $c_dyn_put(o, key, d.value, flags);
   if ($hasOwn(d, "value") && $is(d.value, "object")) $c_dyn_note_module(objectOnly(d.value));
+  if (hasOtherCode) (resumePairs(path), pairVersion(path));
   return o;
 }
 function settleMember(o, key) {
@@ -78,57 +79,121 @@ function knownModule(name) {
   keepExports(module);
   $c_dyn_note_module(module);
   [LOADED_MODULES[id], FIRST_EXPORTS[id]] = [module, module.$$imports];
-  if (lastPair) startPairs(true);
+  if (hasOtherCode) resumePairs(id);
   return module;
 }
 const ownModule = name => knownModule(name);
 const namesOfOwnModules = () =>
   [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
 const FIRST_EXPORTS = Object.create(null);
-/** The last of the objects of Op.PAIR. Each has the one before. */
-let lastPair;
-function pairModule(name, path, real, primitives) {
+let hasOtherCode = false;
+/**
+ * The pairs whose objects the library has yet to make, by what they wait for: the id of a module, the path of a member,
+ * or the key of a lazy member of a module. Each has the one before.
+ */
+const WAITING_PAIRS = Object.create(null);
+function pairModule(name, path, id, standIn) {
   "use shared";
   "use rare";
+  hasOtherCode = true;
   // These keep their state in their members.
-  if (["node:cluster", "node:domain", "node:module"].includes(name)) return;
-  if ((SYSTEM_MODULES[name] === undefined && path !== "versions") || SYSTEM_HOOKS.isQuiet?.()) return;
-  lastPair = $any({ __proto__: null, name, path, real, primitives, told: $create(null), earlier: lastPair });
-  startPairs(false);
+  if (["node:cluster", "node:domain"].includes(name) || (name === "node:module" && path !== "builtinModules")) return;
+  startPair($any({ __proto__: null, name, path, id, standIn, first: $create(null), told: $create(null) }), false);
 }
-/** A module that has just been loaded has no changes yet, and may be about to get one of the engine's. */
-function startPairs(isNew) {
+/** What has just been made has no changes yet, and may be about to get one of the engine's. */
+function resumePairs(id) {
   "use shared";
   "use rare";
-  const isLoaded = name => !!LOADED_MODULES[SYSTEM_MODULES[name]];
-  for (let pair = lastPair; pair; pair = pair.earlier) {
-    const [name, path] = [textOnly(pair.name), textOnly(pair.path)];
-    if (pair.first || !(path === "versions" || isLoaded(name) || isLoaded(name.split("/")[0]))) continue;
-    pair.first = $create(null);
-    try {
-      const o = ownVersionAt(name, path, process);
-      if (!$is(o, "object") || isExotic(o) || isBuiltin(o) || $hasOwn(o, "$$twinAt") || $hasOwn(o, "$$pair")) continue;
-      if (isOfProgram(o)) continue;
-      if (!path) pair.first = FIRST_EXPORTS[SYSTEM_MODULES[name]];
-      if (!isWatched(o)) ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
-      o.$$pair = pair;
-      if (!isNew) tellOfMembers(objectOnly(o), pair);
-    } catch {
-      // A getter has thrown, perhaps because its module is still loading.
-      pair.first = undefined;
+  let pair = WAITING_PAIRS[id];
+  if (pair) WAITING_PAIRS[id] = undefined;
+  for (let next; pair; pair = next) ((next = pair.earlier), startPair(pair, true));
+}
+/** The library's object for a pair. That is not made for it, unless it takes the getter of a module to tell. */
+function versionOfPair(pair) {
+  const [name, [key, inner]] = [textOnly(pair.name), textOnly(pair.path).split(".")];
+  const waitFor = id => void ((pair.earlier = WAITING_PAIRS[id]), (WAITING_PAIRS[id] = pair));
+  const [id, parent] = [SYSTEM_MODULES[name], SYSTEM_MODULES[name.split("/")[0]]];
+  const path = name === "globalThis" ? key : `${name.replace("node:process", "process")}.${key}`;
+  let o;
+  if (id !== undefined) {
+    if (!LOADED_MODULES[id] && !LOADED_MODULES[parent]) {
+      // The program may come to it through the other one.
+      if (parent !== undefined && parent !== id)
+        WAITING_PAIRS[parent] = { __proto__: null, ...pair, earlier: WAITING_PAIRS[parent] };
+      return waitFor(id);
     }
+    const module = objectOnly(knownModule(name));
+    if (!key) return ((pair.first = FIRST_EXPORTS[id]), module);
+    if ($c_dyn_flags(module, key) >= ACCESSOR && $c_dyn_own(module, key)[0]?.$$makesMember) return waitFor(key);
+    o = FIRST_EXPORTS[id][key] ?? module[key];
+  } else if (SUPPLIED[path]) {
+    if (suppliedPath(objectOnly(SUPPLIED[path]), key) !== undefined) return waitFor(path);
+    o = SYSTEM_HOOKS.supply(path).value;
+  } else if (path === "crypto.subtle" && SUPPLIED["Crypto.prototype.subtle"]) {
+    // The program has several ways to it, and it is small.
+    o = SYSTEM_HOOKS.supply("node:crypto.subtle").value;
+  } else if (key && $is(pair.standIn, "object") && !isExotic(pair.standIn))
+    o = heldMember(objectOnly(pair.standIn), key)?.value;
+  return !isOfLibrary(o) ? undefined : inner ? o[inner] : o;
+}
+const isOfLibrary = o => $is(o, "object") && !isExotic(o) && !isOfProgram(o);
+function startPair(pair, isNew) {
+  "use shared";
+  "use rare";
+  try {
+    const o = versionOfPair(pair);
+    if (!isOfLibrary(o) || isBuiltin(o) || isOnlySealed(o)) return;
+    if ($hasOwn(o, "$$twinAt") || $hasOwn(o, "$$pair") || $hasOwn(o, "$$interface")) return;
+    if (!isWatched(o)) ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
+    o.$$pair = pair;
+    if (!isNew) tellOfMembers(objectOnly(o), pair);
+  } catch {
+    // A getter has thrown, perhaps because its module is still loading.
+    [pair.earlier, WAITING_PAIRS[SYSTEM_MODULES[pair.name]]] = [WAITING_PAIRS[SYSTEM_MODULES[pair.name]], pair];
   }
 }
+/** Nothing tells when the engine makes a member of a global. So it makes those of which the library has a version. */
+function pairVersions() {
+  "use shared";
+  "use rare";
+  hasOtherCode = true;
+  for (const path in SUPPLIED) pairVersion(path);
+}
+function pairVersion(path) {
+  "use shared";
+  "use rare";
+  const steps = textOnly(path).split(".");
+  const [key, holder] = [textOnly(steps[steps.length - 1]), objectOnly(SUPPLIED[path])];
+  if (suppliedPath(holder, key) !== undefined || $c_dyn_flags(holder, key) < 0) return;
+  if (steps.length > 2 || path.includes(":")) return;
+  // The tiers have one of each of these, or it is no member until there is a parent.
+  if (/^_?(std\w+|env|argv|channel|moduleLoadList|preload_modules)$/.test(key)) return;
+  try {
+    const o = SYSTEM_HOOKS.supply(path).value;
+    if (
+      !isOfLibrary(o) ||
+      (typeof o === "function" && !isCapitalized(key) && !$c_dyn_keys(objectOnly(o), WITH_NAMES).length)
+    )
+      return;
+    const isInterface = typeof o === "function" && $is(o.prototype, "object") && $hasOwn(o.prototype, "$$interface");
+    engine("followVersion", steps.length > 1 ? steps[0] : "globalThis", holder, key, isInterface);
+  } catch {
+    // The stack is full.
+  }
+}
+/** Of what the program has done before there was a pair. */
 function tellOfMembers(o, pair) {
+  const listed = pair.path ? textOnly(engine("listOfMembers", pair.id)) : "";
   for (const key of $c_dyn_keys(o, WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS)) {
     const d = heldMember(o, key);
-    const type = typeof d?.value;
-    const isListed = typeof key === "string" && (type === "string" || type === "number");
-    if (isListed && textOnly(pair.primitives).includes(`\n${key} ${type} ${d.value}\n`)) continue;
-    if (isChangeOfProgram(pair, key, d)) tellOfMember(pair, key, d);
+    const isPlain = hasValue(d) && Object(d.value) !== d.value && typeof d.value !== "symbol";
+    const line = isPlain ? `${typeof d.value} ${d.value}\n` : "";
+    const isListed = typeof key === "string" && listed.includes(`\n${key} ${line}`);
+    if (isListed ? isOfProgram(d.value ?? d.get ?? d.set) : isChangeOfProgram(pair, key, d)) tellOfMember(pair, key, d);
   }
-  for (const key in pair.path === "versions" || pair.path === "STATUS_CODES" ? pair.real : pair.first)
-    if (!(key in o)) tellOfMember(pair, key, undefined);
+  const methods = listed.split("\n").filter(line => line.endsWith(" function"));
+  for (const key of pair.path ? methods.map(line => line.split(" ")[0]) : Object.keys(pair.first))
+    if (!(key in o) && engine("isInPair", pair.id, key)) tellOfMember(pair, key, undefined);
 }
 function isOfProgram(f) {
   if (typeof f !== "function" || $is(f, "host")) return false;
@@ -137,13 +202,14 @@ function isOfProgram(f) {
   // An evaluated function has a text without a place.
   return end ? typeof last === "function" && end > $c_dyn_source_end(last) : !!$c_dyn_source(f);
 }
-/** The library's getters put their results in their place too. */
-function isChangeOfProgram({ name, first, real }, key, d) {
+/** The library's getters put their results in their place too, and it has some members that the engine lacks. */
+function isChangeOfProgram({ name, first, id }, key, d) {
   "use shared";
   "use rare";
   if (!d || isOfProgram(d.value ?? d.get ?? d.set)) return true;
   if (key in first) return !hasValue(d) || !sameValueZero(d.value, first[key]);
-  if (!(key in real)) return key !== "$data";
+  if (typeof key === "symbol" && (Symbol.keyFor(key)?.startsWith("::bun") ?? true)) return false;
+  if (!engine("isInPair", id, key)) return key !== "$data" && key !== "prototype";
   if (key === "promises" && name === "node:fs" && $is(d.value, "object"))
     return isExotic(d.value) || !$hasOwn(d.value, "$$imports");
   return (
@@ -152,15 +218,21 @@ function isChangeOfProgram({ name, first, real }, key, d) {
     typeof d.value !== "symbol" &&
     key !== "name" &&
     key !== "length" &&
-    !sameValueZero(d.value, real[key])
+    !sameValueZero(d.value, engine("memberOfPair", id, key))
   );
 }
 function tellOfMember(pair, key, d) {
   "use shared";
   "use rare";
   const x = d && (d.value ?? d.get);
+  const [was, isOwn] = [pair.told[key]?.was, typeof x === "function" && isOfLibrary(x)];
+  // If the change has come before the pair, the original is not known.
   const isFirst =
-    key in pair.first ? hasValue(d) && x === pair.first[key] : x !== undefined && x === pair.told[key]?.was;
+    key in pair.first
+      ? hasValue(d) && x === pair.first[key]
+      : was !== undefined
+        ? x === was
+        : isOwn && key in pair.told;
   d || key in pair.first ? (pair.told[key] ??= $create(null)) : delete pair.told[key];
   // Merely loading graceful-fs wraps `close`, to serve its own queue. One that other code loads does so for itself.
   const isHarmless =
@@ -168,7 +240,13 @@ function tellOfMember(pair, key, d) {
     !isExotic(x) &&
     key in pair.first &&
     heldMember(objectOnly(x), Symbol.for("graceful-fs.previous"))?.value === pair.first[key];
-  engine("warnOfMember", pair.real, key, d && fromDescriptor(d), isHarmless || (isFirst && !isOfProgram(x)));
+  const isOriginal = isHarmless || (isFirst && !isOfProgram(x));
+  const kind = isOriginal ? Member.ORIGINAL : isOwn ? Member.OF_LIBRARY : Member.CHANGED;
+  engine("takeMember", pair.id, key, d && fromDescriptor(d), kind);
+}
+function reparentVersion(o, proto) {
+  "use rare";
+  if ($hasOwn(o, "$$pair") && !making) engine("missPrototype", o.$$pair.id);
 }
 /** It is about to be made, and may leave out fields. */
 function changePaired(o, key, given) {
@@ -179,7 +257,13 @@ function changePaired(o, key, given) {
   const d = heldMember(sample, key);
   const isTaken = o === takenHolder && key === takenKey;
   if (!pair.told[key]) {
-    if (!isTaken && !isChangeOfProgram(pair, key, d)) return;
+    // The library may add to a class while another file loads.
+    if (making && !isTaken && pair.path) return;
+    const replacesValue = pair.path && hasValue(old) && !(hasValue(d) && sameValueZero(d.value, old.value));
+    if (!isTaken && !replacesValue && !isChangeOfProgram(pair, key, d)) {
+      if (old?.get?.$$makesMember && hasValue(d)) ($c_dyn_put(o, key, d.value, 0), resumePairs(key));
+      return;
+    }
     pair.told[key] = { __proto__: null, was: old && (old.value ?? old.get) };
   }
   if (!isTaken) tellOfMember(pair, key, d);
@@ -229,6 +313,7 @@ function importModule(name, options) {
   if (!module) return engine("import", name, options);
   const id = textOnly(name).replace("node:", "");
   const isFirst = !IS_IMPORTED[id];
+  if (isFirst && $hasOwn(module, "$$exportsAge")) module.$$exportsAge = -1;
   if (isFirst)
     [IS_IMPORTED[id], module.$$imports] = [true, SYSTEM_MODULES[name] ? presentExports(objectOnly(module)) : undefined];
   return Promise.resolve(namespaceOf(name, isFirst));
@@ -281,7 +366,21 @@ function laterExports(module) {
     if (!(key in values)) values[key] = $hasOwn(module, key) ? module[key] : undefined;
   return values;
 }
+const isImportedModule = id => !!IS_IMPORTED[id];
+/** For "importedMembers". A module of the library is not watched until other code has the engine's. */
+function formerExports(module) {
+  if (!$hasOwn(module, "$$pair") || !module.$$imports) return;
+  const [imports, { first }, present] = [module.$$imports, module.$$pair, presentExports(module)];
+  let former;
+  for (const key in { __proto__: null, ...imports, ...present })
+    if (!sameValueZero(imports[key], present[key]))
+      (former ??= $create(null))[key] =
+        $is(first[key], "object") && imports[key] === first[key] ? undefined : imports[key];
+  return former;
+}
+const syncForOtherCode = () => syncExports();
 function syncExports() {
+  exportsAge++;
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
     if (!module) continue;
@@ -331,7 +430,9 @@ function changeMirrored(o, key, d) {
   if ($hasOwn(o, "$$pair") && (changePaired(o, key, d), !$hasOwn(o, "$$mirrored"))) return true;
   if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
   if ($hasOwn(o, "$$interface")) {
-    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
+    const f = d && ($hasOwn(d, "value") ? d.value : d.get);
+    const isOwn = typeof f === "function" && isOfLibrary(f);
+    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), isOwn, true);
     return true;
   }
   return $hasOwn(o, "$$mirrored") && (SYSTEM_HOOKS.changeMirrored(o.$$twinIn, key, d), true);
@@ -1520,6 +1621,8 @@ const SYSTEM = {
   engineHasDetached: buffer =>
     exposesObjects && exposedIds.has(buffer) && $c_host_has_detached(exposedIds.get(buffer) | 0),
   engineHas: o => $is(o, "host") || (exposesObjects && exposedIds.has(o)),
+  /** For a getter that makes a member of a module, and puts that in its place. */
+  makerOfMember: get => ((get.$$makesMember = true), get),
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
   /** For an object that has crossed. See OwnProperties in interfaces.js. */
   shareProperties: (o, properties) => void (o.$$ownProperties = properties),

@@ -15,7 +15,8 @@ function $lazyMembers(exports, keys, valueOf) {
       });
       return value;
     }
-    Object.defineProperty(exports, key, { __proto__: null, get: () => set.call(exports, valueOf(key)), set });
+    const get = $prelude.makerOfMember(() => set.call(exports, valueOf(key)));
+    Object.defineProperty(exports, key, { __proto__: null, get, set });
   }
 }
 /** Its servers are the engine's, which has the channel to the primary. */

@@ -42,7 +42,8 @@ struct Changes {
     Checks checks;
     WTF::Vector<JSC::Strong<JSC::JSCell>> held;
     WTF::Bag<JSC::ChainedWatchpoint> watchpoints;
-    B began_with_elements { false }, has_gained_elements { false };
+    JSC::Strong<JSC::Unknown> prototype {};
+    B began_with_elements { false }, has_gained_elements { false }, is_extensible { true };
   };
   struct Change { JSC::Strong<JSObject> object; Member was; B is_tried { false }; u32 failures { 0 }; };
   std::optional<JSC::InlineWatchpointSet> alarm { std::in_place, JSC::IsWatched };
@@ -56,6 +57,11 @@ struct Changes {
   double setting { 0 };
   // See count_switch.
   u64 switches { 0 }, patience { 1 << 12 };
+  // See "missed" in engine.js. At which switch from now it is looked at, and whether it has ever had an entry.
+  u32 switches_to_poll { 0 };
+  B wants_texts { false };
+  // See compare_elements.
+  u8 switches_with_elements { 0 };
   B is_telling { false };
 };
 #define CHANGES (*BRIDGE.changes)
@@ -150,6 +156,13 @@ static B compare_words(Changes::Followed& f) {
   }
   return true;
 }
+static void note_store(JSObject*, const JSC::PropertyName&);
+// No proxy is followed, so this runs no code.
+static B is_still_extensible(JSObject* o) {
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
+  B result = o->isExtensible(BRIDGE.realm);
+  return scope.clearExceptionExceptTermination(), result;
+}
 static void compare_members(Changes::Followed& f) {
   JSObject* o = f.object.get();
   auto before = std::exchange(f.members, o == BRIDGE.realm ? f.members.map([&](auto& member) { return present_member(o, member.key); }) : present_members(o));
@@ -159,6 +172,10 @@ static void compare_members(Changes::Followed& f) {
   for (auto& was : before)
     if (auto* now = added.take(was.key.impl()); !now || now->value.get() != was.value.get() || now->attributes != was.attributes || now->is_present != was.is_present) note(WTF::move(was));
   for (auto& member : f.members) if (added.contains(member.key.impl())) note({ member.key, {} });
+  // See "passState" in engine.js.
+  JSObject* shown = o == BRIDGE.realm ? BRIDGE.realm->globalThis() : o;
+  if (f.prototype.get() != o->getPrototypeDirect()) f.prototype.set(o->vm(), o->getPrototypeDirect()), note_store(shown, o->vm().propertyNames->underscoreProto);
+  if (f.is_extensible && !(f.is_extensible = is_still_extensible(o))) note_store(shown, o->vm().propertyNames->emptyIdentifier);
 }
 OUTLINE void find_changes(void) {
   B has_fired = CHANGES.alarm->hasBeenInvalidated();
@@ -172,6 +189,18 @@ OUTLINE void find_changes(void) {
     if (!is_same && (has_fired || !compare_words(f))) compare_members(f), guard_followed(f), has_new_guards = true;
   }
   if (has_new_guards) join_checks();
+}
+// Nothing tells of a store to an element of an object that has always had some, such as http.STATUS_CODES. It is found if new code makes it.
+OUTLINE void compare_elements(void) {
+  JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
+  CHANGES.switches_with_elements--;
+  u64 known = CHANGES.untold.size();
+  for (auto& f : CHANGES.followed) {
+    if (!f.began_with_elements) continue;
+    u64 before = CHANGES.untold.size();
+    if (compare_members(f); CHANGES.untold.size() > before) guard_followed(f);
+  }
+  if (CHANGES.untold.size() > known) join_checks();
 }
 // A watchpoint is used up by the first store, but a new structure has new ones. That discards optimized code, so it gets rarer each time.
 static void count_switch(void) {
@@ -193,9 +222,11 @@ static B is_worth_retrying(Changes::Change& change) {
 static void tell_changes(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception() || (count_switch(), find_changes(), CHANGES.is_telling)) return;
+  if (UNLIKELY(CHANGES.switches_with_elements)) compare_elements();
   JSValue setting = CHANGES.getter ? JSC::call(BRIDGE.realm, CHANGES.getter.get(), CHANGES.call, JSC::jsUndefined(), JSC::ArgList()) : JSValue();
   if (scope.exception()) return (void)scope.clearExceptionExceptTermination();
-  B polls = setting && setting.isNumber() && setting.asNumber() != CHANGES.setting;
+  B is_new = setting && setting.isNumber() && setting.asNumber() != CHANGES.setting;
+  B polls = (UNLIKELY(CHANGES.switches_to_poll) && !--CHANGES.switches_to_poll) || is_new;
   if (LIKELY(CHANGES.untold.isEmpty() && !polls)) return;
   KeepLastMatch kept { BRIDGE.realm };
   CHANGES.is_telling = true, BRIDGE.depth++;
@@ -214,7 +245,7 @@ static void tell_changes(void) {
   }
   while (!postponed.isEmpty()) CHANGES.untold.prepend(postponed.takeLast());
   if (polls && !scope.exception()) call_part(PART(PollSettings), {});
-  if (polls && !scope.exception()) CHANGES.setting = setting.asNumber();
+  if (is_new && !scope.exception()) CHANGES.setting = setting.asNumber();
   scope.clearExceptionExceptTermination();
   CHANGES.is_telling = false, BRIDGE.depth--, BRIDGE.gift = gift;
 }
@@ -225,10 +256,36 @@ static void note_store(JSObject* o, const JSC::PropertyName& key) {
   for (auto& change : CHANGES.untold) if (n++ >= CHANGES.is_telling && change.object.get() == o && key == change.was.key) return;
   CHANGES.untold.append({ { o->vm(), o }, { JSC::Identifier::fromUid(o->vm(), key.uid()), { o->vm(), PART(Inherited) }, 0, true } });
 }
-static void note_module(JSValue module, const String& name) {
+static JSValue note_module(JSValue module, const String& name) {
+  if (BRIDGE.realm->vm().hasExceptionsAfterHandlingTraps()) return JSC::jsUndefined();
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   KeepLastMatch kept { BRIDGE.realm };
-  if (!scope.exception()) call_part(PART(FollowModule), { module, JSC::jsString(BRIDGE.realm->vm(), name) }), scope.clearExceptionExceptTermination();
+  SetForScope own(CHANGES.switches_with_elements, 0);
+  JSValue result = call_part(PART(FollowModule), { module, JSC::jsString(BRIDGE.realm->vm(), name) });
+  if (scope.exception()) return scope.clearExceptionExceptTermination(), JSC::jsUndefined();
+  return result;
+}
+static B has_word(StringView text, StringView word) {
+  auto is_letter = [&](u64 at) { return at < text.length() && (isASCIIAlphanumeric(text[at]) || text[at] == '_' || text[at] == '$'); };
+  for (u64 at = 0; (at = text.find(word, at)) != notFound; at++) if (!is_letter(at - 1) && !is_letter(at + word.length())) return true;
+  return false;
+}
+// Whether it is in a text that may still run, other than Bun's own.
+static B is_word_of_code(StringView word, B skips_files) {
+  auto& heap = BRIDGE.realm->vm().heap;
+  HashSet<RefPtr<JSC::SourceProvider>> providers;
+  {
+    JSC::PreventCollectionScope whole(heap);
+    JSC::HeapIterationScope iteration(heap);
+    heap.forEachScriptExecutableSpace([&](auto& found) {
+      found.space.forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
+        auto* code = static_cast<JSC::ScriptExecutable*>(cell);
+        auto* function = dynamicDowncast<JSC::FunctionExecutable>(code);
+        if (code->source().provider() && !(function && function->isBuiltinFunction())) providers.add(code->source().provider());
+      });
+    });
+  }
+  return std::ranges::any_of(providers, [&](auto& provider) { return (!skips_files || provider->sourceURL().isEmpty() || provider->sourceURL().startsWith("evalmachine"_s)) && has_word(provider->source(), word); });
 }
 static void follow_object(JSObject* o) {
   if (!BRIDGE.changes) BRIDGE.changes = new Changes;
@@ -240,6 +297,7 @@ static void follow_object(JSObject* o) {
   CHANGES.followed.append({ { o->vm(), o }, present_members(o), {}, {}, {} });
   auto& f = CHANGES.followed.last();
   f.began_with_elements = std::ranges::any_of(f.members, has_index);
+  f.prototype.set(o->vm(), o->getPrototypeDirect()), f.is_extensible = is_still_extensible(o);
   guard_followed(f), CHANGES.checks.add(f.checks);
 }
 // The global object is the first to be followed. Returns how many of its members are.

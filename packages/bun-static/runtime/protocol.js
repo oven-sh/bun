@@ -115,14 +115,22 @@ const Op = {
   PASS_TIMER: 86,
   /** A function of a module has been replaced, and will return objects of the engine's classes. */
   ACCEPT: 87,
-  /** Other code has the engine's version of a module, and is to be warned of what the program does to its own. */
+  /** Other code has the engine's version of a module or a class, and is to hear of what the program does to its own. */
   PAIR: 88,
+  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. */
+  IMPORTED: 89,
+  /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
+  RESTRICT: 90,
+  /** Whether core-js has made a function pass for a built-in. */
+  IS_POLYFILL: 91,
 };
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
 /** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
  * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
 const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
+/** What the program has put into its version of an object of Op.PAIR. The last is another function of the system library. */
+const Member = { CHANGED: 0, ORIGINAL: 1, OF_LIBRARY: 2 };
 /** What static code has made of it. After the last, each tier has its own value again. */
 const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
 const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";

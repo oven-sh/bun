@@ -19,7 +19,7 @@ async function run(cwd: string, ...cmd: string[]) {
 }
 
 const unseen = (name: string, key: string) =>
-  `warn: code that is not statically compiled does not see what the program has done to "${key}" of node:${name}\n`;
+  `warn: code that is not statically compiled does not see what the program has done to "${key}" of ${name}\n`;
 
 describe.concurrent.skipIf(!hasTier)("changes", () => {
   test.each([
@@ -38,6 +38,17 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["reach.cjs", `${DISK} ${PARTS}`],
     ["reach.cjs", `${DISK} ${PARTS} --without system`],
     ["reach.cjs", `${DISK} ${OPEN}`],
+    ["given.cjs", `${DISK} ${PARTS}`],
+    ["given.cjs", `${DISK} ${PARTS} --without system`],
+    ["given.cjs", `${DISK} ${OPEN}`],
+    ["taken.cjs", `${DISK} ${PARTS}`],
+    ["taken.cjs", `${DISK} ${PARTS} --without system`],
+    ["taken.cjs", `${DISK} ${OPEN}`],
+    ["named.mjs", `${DISK} ${PARTS}`],
+    ["named.mjs", `${DISK} ${PARTS} --without system`],
+    ["named.mjs", `${DISK} ${OPEN}`],
+    ["untouched.cjs", `${DISK} ${PARTS}`],
+    ["agent.cjs", `${DISK} ${OPEN}`],
     ["polyfills.cjs", PARTS],
     ["polyfills.cjs", OPEN],
     ["restored.cjs", PARTS],
@@ -80,9 +91,9 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       const expected = await run(`${cwd}`, bunExe(), entry, plugin);
       expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
       expect(expected.stdout).not.toBe("");
-      // It changes a member that other code has added to a module of the system library, and replaces a class.
+      // It replaces a class of the system library.
       if (name === "wrappers.cjs" && flags === `${DISK} ${PARTS}`)
-        expected.stderr = unseen("fs", "mark") + unseen("readline", "Interface");
+        expected.stderr = unseen("node:readline", "Interface");
       for (const more of [["--check"], []]) {
         const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags.split(" "), ...more];
         expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
@@ -119,7 +130,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ]) {
       const expected = await run(`${cwd}`, bunExe(), entry, plugin, name, key, form);
       expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
-      const stderr = key === "WriteStream" || /graceful|restored|uncalled/.test(form) ? "" : unseen(name, key);
+      const stderr =
+        key === "WriteStream" || /graceful|restored|uncalled/.test(form) ? "" : unseen("node:" + name, key);
       expect(await run(`${cwd}`, `${cwd}/main`, plugin, name, key, form)).toEqual({ ...expected, stderr });
     }
   }, 600_000);
@@ -127,23 +139,81 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
   test("those to values that code from the disk does not see", async () => {
     using cwd = tempDir("bun-static-changes", {
       "main.cjs": `process.versions.node = "1.0.0";
-        process.versions.electron = "1.0.0";
-        require("node:http").STATUS_CODES[200] = "Fine";
+        require("node:http").STATUS_CODES = {};
         // Nothing calls it, and its own members are not those of the module.
         require("node:fs").realpath = Object.assign(function () {}, { added: 1 });
         require(process.argv[2]);
-        process.versions.later = "1.0.0";
-        console.log(process.versions.later);`,
+        process.versions.uv = ["1.0.0"];
+        console.log(process.versions.uv[0]);`,
     });
     await Bun.write(`${cwd}/other/plugin.cjs`, `require("node:http"), require("node:fs");`);
     const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, ...PARTS.split(" ")];
     expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
-    const early = unseen("process", "node") + unseen("process", "electron") + unseen("http", "200");
+    const early = unseen("node:process.versions", "node") + unseen("node:http", "STATUS_CODES");
     const commands = ['"$@"', '"$@" 2>/dev/full', 'NODE_NO_WARNINGS=1 "$@"'];
     const results = commands.map(text => run(`${cwd}`, "sh", "-c", text, "sh", "./main", `${cwd}/other/plugin.cjs`));
     expect(await Promise.all(results)).toEqual(
-      [early + unseen("process", "later"), "", ""].map(stderr => ({ stdout: "1.0.0\n", stderr, exitCode: 0 })),
+      [early + unseen("node:process.versions", "uv"), "", ""].map(stderr => ({
+        stdout: "1.0.0\n",
+        stderr,
+        exitCode: 0,
+      })),
     );
+  }, 600_000);
+
+  test.each([PARTS, `${PARTS} --without system`, OPEN])(
+    "those to classes that code from the disk does not see, %s",
+    async flags => {
+      using cwd = tempDir("bun-static-changes", { "empty.cjs": "exports.a = () => {};" });
+      const entry = join(import.meta.dir, "changes/missed.cjs");
+      const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", DISK, ...flags.split(" ")];
+      expect(await run(`${cwd}`, ...build, "--check")).toMatchObject({ exitCode: 0 });
+      const cases = [
+        ["Array.prototype", "flat", "[].flat()"],
+        ["Date.prototype", "toJSON", "JSON.stringify(new Date())"],
+        ["Math", "hypot", "Math.hypot()"],
+        ["Object.prototype", "extra", "({}).extra"],
+        ["URLSearchParams.prototype", "sort", "new URLSearchParams().sort()"],
+        ["globalThis", "WeakSet", "new WeakSet()"],
+        ["Math", "hypot", "(exports.b = eval(['() => Math.hy', 'pot()'].join('')))()"],
+      ];
+      if (flags === PARTS)
+        cases.push(
+          ["Headers.prototype", "append", "new Headers().append('a', 'b')"],
+          ["Response", "redirect", "Response.redirect('/')"],
+          ["Bun.Glob.prototype", "match", "new Bun.Glob('*').match('')"],
+          ["node:net.Socket.prototype", "address", "new (require('net').Socket)().address()"],
+          ["node:net.Socket.prototype", "cork", "new (require('net').Socket)().cork()"],
+          ["bun:sqlite.Database.prototype", "run", "new (require('bun:sqlite').Database)().run('select 1')"],
+        );
+      for (const [owner, key, use] of cases) {
+        await Bun.write(`${cwd}/plugin.cjs`, `exports.a = () => ${use};`);
+        for (const form of ["early", "late", "between", "restored", "unused"]) {
+          const files = [form === "unused" ? "empty" : "plugin", "empty"].map(name => `${cwd}/${name}.cjs`);
+          const stderr = /restored|unused/.test(form) ? "" : unseen(owner, key);
+          const result = await run(`${cwd}`, "./main", key, form, ...files);
+          expect(result, `${key} ${form}`).toEqual({ stdout: "", stderr, exitCode: 0 });
+        }
+      }
+    },
+    600_000,
+  );
+
+  test("those of code from the disk that a sealed program does not see", async () => {
+    using cwd = tempDir("bun-static-changes", { "main.cjs": "require(process.argv[2]);" });
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, "--sealed"];
+    expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+    for (const text of [
+      "Array.prototype.added = 1",
+      "(o => (o.parse = () => {}))(JSON)",
+      "globalThis.Promise = class extends Promise {}",
+      "Object.freeze(Object.prototype)",
+    ]) {
+      await Bun.write(`${cwd}/other/plugin.cjs`, text);
+      const stderr = expect.stringMatching(/^warn: statically compiled code does not see .*\n$/);
+      const result = await run(`${cwd}`, "./main", `${cwd}/other/plugin.cjs`);
+      expect(result, text).toEqual({ stdout: "", stderr, exitCode: 0 });
+    }
   }, 600_000);
 
   test.each([PARTS, OPEN, "--sealed"])(

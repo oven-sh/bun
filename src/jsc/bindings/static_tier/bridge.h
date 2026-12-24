@@ -1615,14 +1615,29 @@ BINDING(addedKeys) {
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
 OUTLINE void expect_ties(void) { if (!std::exchange(BRIDGE.may_tie, true) && !BRIDGE.keeps_wrappers) hold_all(); }
-static void note_source(void) {
+static void expect_elements(void) { if (BRIDGE.changes) CHANGES.switches_with_elements = 8; }
+static void note_source(const String& text) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   KeepLastMatch kept { BRIDGE.realm };
-  if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty()) && !scope.exception()) call_part(PART(ExpectChanges), {}), scope.clearExceptionExceptTermination();
+  if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty() || CHANGES.wants_texts || text.contains("ze(Object.prototype)"_s)) && !scope.exception())
+    call_part(PART(ExpectChanges), { JSC::jsString(BRIDGE.realm->vm(), text) }), scope.clearExceptionExceptTermination();
+  expect_elements();
 }
+BINDING(expectElements) { return expect_elements(), JSC::jsUndefined(); }
 // See changes.h. A key is a string or a symbol.
 BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(followGetter) { return CHANGES.getter.set(realm->vm(), JSC::asObject(ARGUMENT(0))), CHANGES.call = JSC::getCallData(ARGUMENT(0)), JSC::jsUndefined(); }
+BINDING(pollAfter) { return CHANGES.wants_texts = true, CHANGES.switches_to_poll = ARGUMENT(0).asNumber(), JSC::jsUndefined(); }
+// Takes a word that is not empty, and a text. Or undefined for all code, or null for what has been evaluated.
+BINDING(hasWord) {
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  String word = ARGUMENT(0).toWTFString(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  if (ARGUMENT(1).isUndefinedOrNull()) return JSC::jsBoolean(is_word_of_code(word, ARGUMENT(1).isNull()));
+  String text = ARGUMENT(1).toWTFString(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  return JSC::jsBoolean(has_word(text, word));
+}
 // As in loop.js.
 constexpr int FIRST_ENGINE_TIMER = 1 << 30;
 // Each tier has its own timers. From now on their numbers differ, and each tier can clear the other's.
@@ -1833,7 +1848,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
+  X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)

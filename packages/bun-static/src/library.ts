@@ -176,6 +176,12 @@ export const TWINS: Record<string, string[]> = {
     "Writable.WritableState",
   ],
 };
+/** These are twins only so that other code sees what the program changes. */
+const TWINS_FOR_OTHER_CODE: Record<string, string[]> = {
+  "node/querystring": [""],
+  "node/stream.promises": [""],
+  "node/url": ["", "Url", "Url.prototype"],
+};
 export const SUPPORT = ownFile("../runtime/modules.cjs");
 const errorNames = ERROR_CODES.flatMap(([code, , , ...others]) => [
   code,
@@ -243,8 +249,12 @@ export function withCompiledModules(source: string, readsDisk = false) {
   // Other code may change the engine's versions.
   if (readsDisk || NAMES_VM.test(source) || /(?<![\w$])(eval\b|Function\((?!"return this"))/.test(source))
     for (const name of all)
-      if (name.startsWith("node/"))
-        code += `__annotations.own("${name.replace("/", ":").replace(".", "/")}", ${load(name)});\n`;
+      if (name.startsWith("node/")) {
+        const id = name.replace("/", ":").replace(".", "/");
+        code += `__annotations.own("${id}", ${load(name)});\n`;
+        for (const path of TWINS_FOR_OTHER_CODE[name] ?? [])
+          code += `__annotations.twin(${load(name)}${path && "."}${path}, "${id}", "${path}");\n`;
+      }
   // The program's top level may have variables with these names.
   const globals = [...new Set(code.match(/(?<![\w.$"])\w+/g))].filter(
     name => Object.hasOwn(globalThis, name) && !/^(undefined|NaN|Infinity|self|on\w+)$/.test(name),

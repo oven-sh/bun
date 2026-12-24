@@ -1,0 +1,2 @@
+[bun_lint]
+"parallel_vecs:src/lint/js_plugin/ast.rs" = 1

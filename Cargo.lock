@@ -1164,6 +1164,7 @@ dependencies = [
  "bun_core",
  "bun_glob",
  "bun_hash",
+ "bun_md",
  "bun_node_path",
  "bun_parsers",
  "bun_paths",
@@ -1207,6 +1208,7 @@ dependencies = [
  "bun_lint_markdown",
  "bun_lint_plugins",
  "bun_lint_react",
+ "bun_lint_svelte",
  "bun_lint_typescript",
  "bun_lint_unicorn",
  "bun_md",
@@ -1276,6 +1278,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_lint_lanes"
+version = "0.0.0"
+
+[[package]]
 name = "bun_lint_markdown"
 version = "0.0.0"
 dependencies = [
@@ -1342,6 +1348,19 @@ dependencies = [
  "bun_sema_parser",
  "bun_sema_standalone",
  "bun_sort",
+]
+
+[[package]]
+name = "bun_lint_svelte"
+version = "0.0.0"
+dependencies = [
+ "bun_core",
+ "bun_format",
+ "bun_lint",
+ "bun_lint_eslint",
+ "bun_semver",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]
@@ -1707,6 +1726,7 @@ dependencies = [
  "bun_jsc",
  "bun_lint",
  "bun_lint_driver",
+ "bun_lint_lanes",
  "bun_lsquic_sys",
  "bun_md",
  "bun_node_path",

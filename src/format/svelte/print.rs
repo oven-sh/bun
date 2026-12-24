@@ -1754,7 +1754,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 // Svelte treats these as void too. The plugin prints `<keygen></keygen>`, which Svelte rejects.
                 || matches!(name, b"command" | b"keygen")
                 || is_doctype);
-        let this = element.this.filter(|_| {
+        let this = element.this.map(|it| it.expression).filter(|_| {
             matches!(
                 kind,
                 ElementKind::SvelteComponent | ElementKind::SvelteElement

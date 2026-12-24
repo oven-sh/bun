@@ -338,6 +338,8 @@ pub(crate) fn typed_files_for_build(
                 ..Default::default()
             },
             after_file: Some(&note),
+            after_commit: None,
+            needs_program: None,
             ..request(cwd, sources_tsconfig, &entries, options, 0, None)
         };
         let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));

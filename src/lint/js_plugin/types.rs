@@ -8,10 +8,10 @@
 //! from these objects is refused by name, for the file: see [`Host::refuse`](super::Host::refuse).
 
 use super::ast;
+use super::units::Units;
 use crate::ast::File;
 use crate::estree::TypeAtLocation;
 use crate::types::{Type, TypeFlags};
-use bun_core::strings::Utf16OffsetTable;
 use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
 
@@ -74,7 +74,7 @@ impl Types {
     /// `type.symbol.name` is, counted from 1, or 0 without a symbol. They're sorted. With `kinds`, which is sorted too,
     /// only for nodes of these kinds.
     pub(super) fn add_nodes<'a>(&mut self, file: &'a File<'a>, kinds: Option<&[NodeKind]>) {
-        let offsets = Utf16OffsetTable::without_bom(file.text());
+        let offsets = Units::of(file);
         let writer = ast::walk(file, &offsets, &[]);
         let tree = writer.view();
         let type_of = |at: u32| tree.types.get(at as usize).copied().unwrap_or_default();

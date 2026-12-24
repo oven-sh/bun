@@ -3,7 +3,7 @@
 use crate::linter::globals::{ConfigGlobals, Tables, environment};
 use crate::options::Json;
 use bun_sema::resolve::{Dialect, ParserFamily, ScriptKind, SummaryOptions};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, OnceLock};
 
 /// ESLint's `languageOptions.sourceType`.
@@ -89,14 +89,15 @@ impl InferGlobals {
 }
 
 /// The [`LanguageOptions`] fields computed from `$env` and `globals` in `languageOptions`. Most configs in a run share
-/// the same values, and `all` is long.
+/// the same values, and the lists of globals are long.
 #[derive(Clone, Debug)]
 pub(crate) struct GlobalsFromOptions {
     all: Arc<Vec<(Box<[u8]>, Global)>>,
-    enabled_own: Vec<Box<[u8]>>,
+    order: Arc<Vec<Box<[u8]>>>,
+    enabled_own: Arc<Vec<Box<[u8]>>>,
     shadowed_env_globals: Vec<(Box<[u8]>, Global)>,
     envs: Vec<Box<[u8]>>,
-    own: Vec<(Box<[u8]>, Global)>,
+    own: Arc<Vec<(Box<[u8]>, Global)>>,
 }
 
 impl GlobalsFromOptions {
@@ -136,6 +137,16 @@ impl GlobalsFromOptions {
                 }
             }
         }
+        let mut seen = FxHashSet::default();
+        let mut order: Vec<Box<[u8]>> = globals
+            .iter()
+            .filter(|it| seen.insert(&it.0[..]))
+            .map(|it| it.0.clone())
+            .collect();
+        // Object.keys keeps the first insertion of an overridden name, with array-index keys first.
+        crate::utils::sort::sort_by_cached_key(&mut order, |name| {
+            bun_core::fmt::js_array_index(name).unwrap_or(u32::MAX)
+        });
         crate::utils::sort::sort_unstable(&mut enabled_own_globals);
         crate::utils::sort::sort_unstable(&mut envs);
         crate::utils::sort::sort_by(&mut own_globals, |a, b| a.0.cmp(&b.0));
@@ -152,10 +163,11 @@ impl GlobalsFromOptions {
         });
         GlobalsFromOptions {
             all: Arc::new(globals),
-            enabled_own: enabled_own_globals,
+            order: Arc::new(order),
+            enabled_own: Arc::new(enabled_own_globals),
             shadowed_env_globals,
             envs,
-            own: own_globals,
+            own: Arc::new(own_globals),
         }
     }
 }
@@ -210,8 +222,10 @@ pub struct LanguageOptions {
     pub source_type: SourceType,
     /// `languageOptions.globals`, sorted by name. The globals that the ECMAScript version defines aren't listed.
     pub globals: Arc<Vec<(Box<[u8]>, Global)>>,
+    /// The same names in configuration property order. Overrides keep their first position; settings are in `globals`.
+    pub global_order: Arc<Vec<Box<[u8]>>>,
     /// The names that `globals` itself enables, not those from an `env`. Sorted.
-    pub enabled_own_globals: Vec<Box<[u8]>>,
+    pub enabled_own_globals: Arc<Vec<Box<[u8]>>>,
     /// With an oxlint config: the `env` setting of each variable that `globals` turns off. See
     /// [`File::global`](crate::ast::File::global).
     pub shadowed_env_globals: Vec<(Box<[u8]>, Global)>,
@@ -220,7 +234,7 @@ pub struct LanguageOptions {
     pub envs: Vec<Box<[u8]>>,
     /// The entries of `globals` itself, including the ones it turns off and excluding what an `env` defines. Sorted by
     /// name.
-    pub own_globals: Vec<(Box<[u8]>, Global)>,
+    pub own_globals: Arc<Vec<(Box<[u8]>, Global)>>,
     pub parser: Parser,
     /// The parser is `@babel/eslint-parser`, which does its own scope analysis. See
     /// [`LanguageOptions::has_function_scope_at_top_level`].
@@ -332,6 +346,14 @@ impl LanguageOptions {
     #[inline]
     pub fn has_no_foreign_config(&self) -> bool {
         self.flavor == ConfigFlavor::BuiltIn
+    }
+
+    /// The configured globals in property order, with their final settings from the sorted lookup table.
+    pub(crate) fn globals_in_order(&self) -> impl Iterator<Item = &(Box<[u8]>, Global)> {
+        self.global_order.iter().filter_map(|name| {
+            let at = self.globals.binary_search_by(|it| it.0.cmp(name)).ok()?;
+            self.globals.get(at)
+        })
     }
 
     /// The variables that oxlint's `addGlobals` defines for a plugin, in its order: for each enabled `env` the
@@ -504,6 +526,7 @@ impl LanguageOptions {
             },
             source_type,
             globals: globals.all,
+            global_order: globals.order,
             enabled_own_globals: globals.enabled_own,
             shadowed_env_globals: globals.shadowed_env_globals,
             envs: globals.envs,
@@ -579,7 +602,7 @@ impl LanguageOptions {
         })
     }
 
-    fn set_source_type(&mut self, source_type: SourceType) {
+    pub fn set_source_type(&mut self, source_type: SourceType) {
         self.source_type = source_type;
         // ESLint turns `globalReturn` off for espree in a module. Babel's parser ignores it there.
         self.global_return = wants_global_return(&self.parser_options)
@@ -716,10 +739,11 @@ impl Default for LanguageOptions {
             ecma_version: Self::LATEST_ECMA_VERSION,
             source_type: SourceType::Module,
             globals: Arc::default(),
-            enabled_own_globals: Vec::new(),
+            global_order: Arc::default(),
+            enabled_own_globals: Arc::default(),
             shadowed_env_globals: Vec::new(),
             envs: Vec::new(),
-            own_globals: Vec::new(),
+            own_globals: Arc::default(),
             parser: Parser::Espree,
             is_babel: false,
             global_return: false,

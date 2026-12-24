@@ -15,13 +15,15 @@ use bun_lint::context::Severity;
 use bun_lint::fix::SuggestionKind;
 use bun_lint::formats::{Formats, Reason};
 use bun_lint::js_plugin::{Host, ParseAgain, Route};
-use bun_lint::language::Parser;
+use bun_lint::language::{LanguageOptions, Parser};
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
-    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, ConfiguredJsRule, Ending, LintMessage, LintOptions, LintResult, LintStatus,
+    ResolvedConfig, RuleId, Suggestion, apply_fixes, is_parse_error, is_redeclaration,
+    may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
+use bun_lint::span::Span;
 use bun_lint_graph::Graph;
 use bun_sema::atom::Intern;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
@@ -29,6 +31,7 @@ use bun_sema::resolve::{ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_threading::Guarded;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// State shared by all files in a run.
@@ -90,6 +93,10 @@ pub(crate) struct Context<'c, 'm> {
     /// Holds a file's lists while it's linted. They're freed one by one when the file is done, because a separate heap
     /// per file would start with fresh pages every time.
     pub(crate) memory: &'c Session,
+    /// State shared by the natively linted Svelte components.
+    pub(crate) svelte: &'c crate::svelte::Shared,
+    /// For the typed programs of components, which are built as they're linted.
+    pub(crate) environment: &'c crate::run::Environment<'c>,
 }
 
 /// ESLint's `ruleFilter`.
@@ -109,7 +116,7 @@ pub(crate) enum Fixes {
 
 /// Selects the rules to run.
 #[derive(Copy, Clone, Default)]
-enum Which<'h> {
+pub(crate) enum Which<'h> {
     /// The config's rules.
     #[default]
     All,
@@ -131,7 +138,7 @@ pub(crate) struct EmbeddedScript<'h> {
 
 /// Overrides for linting a text differently from a plain file.
 #[derive(Copy, Clone, Default)]
-struct How<'h> {
+pub(crate) struct How<'h> {
     /// See [`LintOptions::again`].
     again: Option<Again<'h>>,
     fixes: Fixes,
@@ -145,6 +152,73 @@ struct How<'h> {
     is_fixed: bool,
     /// [`LintOptions::can_lint_with_types`]
     can_lint_with_types: bool,
+    /// Set if it's the program a Svelte component is lowered to.
+    component: Option<Component<'h>>,
+    /// See [`LintOptions::residual`], in positions of what's linted.
+    residual: Option<&'h [LintMessage]>,
+    /// Set if the rules run without a program to find out whether they need one:
+    /// [`Checker::standing_in`](bun_lint::types::Checker::standing_in).
+    pub(crate) is_asked: Option<&'h AtomicBool>,
+    /// Used instead of the config's language options.
+    language: Option<&'h LanguageOptions>,
+}
+
+/// What a file has from its project if it's linted without the project's program.
+pub(crate) struct InProject {
+    /// Set if they differ from the config's.
+    pub(crate) language: Option<Arc<LanguageOptions>>,
+}
+
+/// The program a Svelte component has been lowered to: see [`crate::svelte`]. Only native rules run on it.
+#[derive(Copy, Clone)]
+pub(crate) struct Component<'h> {
+    /// The language of its scripts.
+    pub(crate) kind: ScriptKind,
+    /// See [`LintOptions::is_synthetic`].
+    pub(crate) is_synthetic: &'h (dyn Fn(Span) -> bool + Sync),
+    /// The part of it that rules see: [`File::view`].
+    pub(crate) view: &'h bun_lint::ast::view::View,
+    /// The component, and the component nodes that the program's scopes stand for: [`File::svelte`].
+    pub(crate) svelte: (
+        &'h bun_lint::ast::svelte::Component,
+        &'h bun_lint::ast::svelte::Lowered,
+    ),
+    /// [`File::svelte_shared`], if eslint-plugin-svelte's processor is configured. It needs every message's position.
+    pub(crate) shared: Option<&'h bun_lint::ast::svelte::shared::Shared>,
+    /// [`File::svelte_compiler`]
+    pub(crate) compiler: Option<&'h bun_lint::svelte_compiler::Compiler<'h>>,
+    /// [`File::has_types_elsewhere`]
+    pub(crate) has_types_elsewhere: bool,
+}
+
+impl<'h> How<'h> {
+    /// For a component's program. For `again`, see [`LintOptions::again`]. For `residual`, see
+    /// [`LintOptions::residual`], in program positions.
+    pub(crate) fn component(
+        component: Component<'h>,
+        again: Option<Again<'h>>,
+        residual: Option<&'h [LintMessage]>,
+    ) -> How<'h> {
+        How {
+            again,
+            component: Some(component),
+            residual,
+            ..How::default()
+        }
+    }
+
+    /// For a text in the language `kind` that's only parsed.
+    pub(crate) fn parsed_as(kind: ScriptKind) -> How<'h> {
+        How {
+            script: Some(EmbeddedScript {
+                kind,
+                filter: &no_rule,
+                is_later: false,
+            }),
+            rules: Which::None,
+            ..How::default()
+        }
+    }
 }
 
 fn only_errors(_: &RuleId, severity: Severity) -> bool {
@@ -402,19 +476,20 @@ impl Context<'_, '_> {
     }
 
     /// Like [`Self::verify`], for a block that a processor found in a file. The file's path is the first
-    /// `physical_path_len` bytes of `path`. `None` if the block [may be misread](may_be_misread), in which case no rule
-    /// ran.
+    /// `physical_path_len` bytes of `path`. For `residual`, see [`LintOptions::residual`]. `None` if the block [may be
+    /// misread](may_be_misread), in which case no rule ran.
     pub(crate) fn verify_block_if_read(
         &self,
         path: &[u8],
         physical_path_len: usize,
         text: &[u8],
         config: &ResolvedConfig,
-        fixes: Fixes,
+        (fixes, residual): (Fixes, Option<&[LintMessage]>),
     ) -> Option<LintResult> {
         let how = How {
             fixes,
             physical_path_len: Some(physical_path_len),
+            residual,
             ..How::default()
         };
         Some(self.verify_as(path, text, config, &how))
@@ -507,6 +582,7 @@ impl Context<'_, '_> {
             messages,
             suppressed: std::mem::take(&mut result.suppressed),
             run_keys: std::mem::take(&mut before.run_keys),
+            processed: std::mem::take(&mut before.processed),
             ..LintResult::default()
         };
         let again = Again {
@@ -518,9 +594,19 @@ impl Context<'_, '_> {
             ..How::default()
         };
         let framework = Framework::of(&path).filter(|_| config.language.is_oxlint());
+        let is_component = crate::svelte::is_native(&path, &config);
+        let loaded = before.loaded.clone();
+        // If ESLint linted the component the first time, it lints it again.
         let mut linted = match framework {
             // Its scripts are linted one by one, so all the rules run again.
             Some(framework) => self.verify_scripts(framework, &path, &text, &config),
+            None if is_component => match &loaded {
+                Some(loaded) => {
+                    self.verify_component_with(loaded, &path, &text, &config, None, Some(again))
+                }
+                None => (self.verify_component(&path, &text, &config, Some(again), None, None))
+                    .unwrap_or_default(),
+            },
             None => self.verify_as(&path, &text, &config, &how),
         };
         if !type_errors.is_empty() {
@@ -537,6 +623,21 @@ impl Context<'_, '_> {
             true => {
                 let mut verify = |text: &[u8], is_fixed: bool| match framework {
                     Some(framework) => self.verify_scripts(framework, &path, text, &config),
+                    None if is_component => match &loaded {
+                        Some(loaded) => {
+                            let residual = self.component_residual(&config, text, &path);
+                            self.verify_component_with(
+                                loaded,
+                                &path,
+                                text,
+                                &config,
+                                residual.as_deref(),
+                                None,
+                            )
+                        }
+                        None => (self.verify_component(&path, text, &config, None, None, None))
+                            .unwrap_or_default(),
+                    },
                     None => self.verify_pass(&path, text, &config, is_fixed),
                 };
                 let text = (text, was_fixed);
@@ -552,7 +653,7 @@ impl Context<'_, '_> {
 
     /// Parses `text` as the file at `path` on the calling thread, and calls `then` with the file. `then` gets `None` if the
     /// code is nested too deeply.
-    fn parse(
+    pub(crate) fn parse(
         &self,
         path: &[u8],
         text: &[u8],
@@ -566,7 +667,12 @@ impl Context<'_, '_> {
         let how = config.language.parse_options(path);
         let (script_kind, text) = match as_what.in_language {
             Some(_) => (Some(ScriptKind::Js), &b""[..]),
-            None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
+            None => (
+                (as_what.script.map(|it| it.kind))
+                    .or_else(|| as_what.component.map(|it| it.kind))
+                    .or(how.script_kind),
+                text,
+            ),
         };
         bun_sema_parser::with_summary(
             SummaryOptions { script_kind, ..how },
@@ -590,20 +696,36 @@ impl Context<'_, '_> {
                 if hir.ran_out_of_stack || bound.ran_out_of_stack {
                     return then(None);
                 }
-                let file = File::new(path, &hir, bound, atoms, &config.language, None);
+                let mut nothing = bun_lint::types::NoTypes;
+                let types = (as_what.is_asked)
+                    .map(|it| bun_lint::types::Checker::standing_in(&mut nothing, it));
+                let language = as_what.language.unwrap_or(&config.language);
+                let file = File::new(path, &hir, bound, atoms, language, types);
                 let file = match as_what.in_language {
                     Some((text, parsed, breaks)) => file.in_language(text, parsed, breaks),
                     None => file,
                 };
                 file.set_modules(self.modules);
-                // Given the component's file name, the formatter would print one of its scripts as a component.
-                if as_what.script.is_none() {
+                // Given the component's file name, the formatter would print one of its scripts as a component, and a
+                // component's program isn't the source text.
+                if as_what.script.is_none() && as_what.component.is_none() {
                     file.set_formatter(self.formatter, as_what.physical_path_len);
                 }
                 if let Some(inferred) = self.inferred {
                     file.set_inferred_globals(inferred);
                 }
                 file.set_later_script(as_what.script.is_some_and(|it| it.is_later));
+                if let Some(component) = as_what.component {
+                    file.set_view(component.view);
+                    file.set_svelte(component.svelte.0, component.svelte.1);
+                    file.set_types_elsewhere(component.has_types_elsewhere);
+                    if let Some(shared) = component.shared {
+                        file.set_svelte_shared(shared);
+                    }
+                    if let Some(compiler) = component.compiler {
+                        file.set_svelte_compiler(compiler);
+                    }
+                }
                 then(Some(&file));
             },
         );
@@ -620,7 +742,7 @@ impl Context<'_, '_> {
         self.parse_again_as(path, text, config, &How::default(), then);
     }
 
-    fn parse_again_as(
+    pub(crate) fn parse_again_as(
         &self,
         path: &[u8],
         text: &[u8],
@@ -658,7 +780,7 @@ impl Context<'_, '_> {
         result
     }
 
-    fn verify_parsed<'f>(
+    pub(crate) fn verify_parsed<'f>(
         &self,
         file: &'f File<'f>,
         config: &ResolvedConfig,
@@ -675,7 +797,9 @@ impl Context<'_, '_> {
         }
         let options = self.lint_options();
         // Help on demand lints the text a second time. That only works for a file that's linted in one piece.
-        let is_whole = as_what.script.is_none() && as_what.physical_path_len.is_none();
+        let is_whole = as_what.script.is_none()
+            && as_what.physical_path_len.is_none()
+            && as_what.component.is_none();
         let is_for_help = matches!(as_what.rules, Which::WithHelp(_));
         let defers_help = self.help_on_demand && is_whole && !is_for_help;
         let options = LintOptions {
@@ -690,9 +814,16 @@ impl Context<'_, '_> {
             wants_fix_texts: options.wants_fix_texts || as_what.physical_path_len.is_some(),
             wants_help: options.wants_help && !defers_help,
             wants_messages: options.wants_messages || as_what.physical_path_len.is_some(),
-            wants_positions: options.wants_positions || as_what.physical_path_len.is_some(),
-            // JavaScript rules have no help, so there's no reason to run them again.
-            js_plugins: options.js_plugins.filter(|_| !is_for_help),
+            wants_positions: options.wants_positions
+                || as_what.physical_path_len.is_some()
+                || as_what.component.is_some_and(|it| it.shared.is_some()),
+            // JavaScript rules have no help, so there's no reason to run them again. They also don't run on a
+            // component's program, which isn't the input they expect.
+            js_plugins: (options.js_plugins).filter(|_| {
+                !is_for_help && as_what.component.is_none() && as_what.residual.is_none()
+            }),
+            is_synthetic: as_what.component.map(|it| it.is_synthetic),
+            residual: as_what.residual,
             parse_again: Some(parse_again),
             physical_path_len: as_what.physical_path_len,
             can_lint_with_types: as_what.can_lint_with_types,
@@ -704,7 +835,7 @@ impl Context<'_, '_> {
             },
             ..options
         };
-        let mut result = self.linter.lint(file, config, &options);
+        let mut result = self.lint_parsed(file, config, &options);
         if config.language.is_oxlint() {
             unused_directives_as_oxlint(&mut result, as_what.script.is_some());
         }
@@ -740,16 +871,18 @@ impl Context<'_, '_> {
     }
 
     /// Like [`Self::verify_text`], but `None` if a JavaScript rule asks for types. The caller then lints the file with
-    /// types.
+    /// types. With `project`, the same goes for any other rule, and the result is the one the file has with types.
     pub(crate) fn verify_text_without_types(
         &self,
         path: Vec<u8>,
         path_to_verify: &[u8],
         text: Vec<u8>,
         config: &Arc<ResolvedConfig>,
+        project: Option<&InProject>,
         on_circular_fixes: &dyn Fn(&[u8]),
     ) -> Option<FileResult> {
         let mut needs_types = false;
+        let is_asked = AtomicBool::new(false);
         let result = self.verify_text_by(
             path,
             path_to_verify,
@@ -760,14 +893,17 @@ impl Context<'_, '_> {
                 let how = How {
                     is_fixed,
                     can_lint_with_types: true,
+                    is_asked: project.map(|_| &is_asked),
+                    language: project.and_then(|it| it.language.as_deref()),
                     ..How::default()
                 };
                 let result = self.verify_as(path_to_verify, text, config, &how);
-                needs_types |= result.status == LintStatus::NeedsTypes;
+                needs_types |= result.status == LintStatus::NeedsTypes
+                    || project.is_some() && result.messages.iter().any(|it| it.is_fatal);
                 result
             },
         );
-        (!needs_types).then_some(result)
+        (!needs_types && !is_asked.load(Ordering::Relaxed)).then_some(result)
     }
 
     /// Like [`Self::verify_text`], but the caller supplies `verify`, which lints a text and is told whether the fixes
@@ -875,6 +1011,8 @@ impl Context<'_, '_> {
                 config: Arc::clone(config),
                 has_source: !is_fixed && counts.errors + counts.warnings > 0,
                 run_keys: result.run_keys,
+                processed: result.processed,
+                loaded: None,
             }),
             deprecated: None,
         }
@@ -886,6 +1024,7 @@ impl Context<'_, '_> {
     pub(crate) fn lint_file(
         &self,
         target: &Target,
+        project: Option<&InProject>,
         on_circular_fixes: &dyn Fn(&[u8]),
         waiting: Option<&Guarded<Vec<Vec<u8>>>>,
     ) -> Result<Option<FileResult>, Fatal> {
@@ -895,6 +1034,15 @@ impl Context<'_, '_> {
             let flavor = target.loaded.flavor;
             return Ok(warns.then(|| self.ignored(&target.path, &target.status, flavor)));
         };
+        let asks_for_types = |it: &ConfiguredJsRule| {
+            it.severity != Severity::Off && self.js_plugins.has_asked_for_types(&it.configured.rule)
+        };
+        if let (Some(_), Some(waiting)) = (project, waiting)
+            && config.js_rules.iter().any(asks_for_types)
+        {
+            waiting.lock().push(target.path.clone());
+            return Ok(None);
+        }
         let started = self.timing.now();
         let text = match git::read(self.only, &target.path) {
             Ok(text) => text,
@@ -937,16 +1085,31 @@ impl Context<'_, '_> {
                 &mut |text, _| self.verify_scripts(framework, &target.path, text, config),
             )));
         }
-        // With another parser, whether the file can be parsed here is only known once it's read.
-        if target.route() != Route::Native || config.language.parser == Parser::Other {
-            return Ok(self.verify_processed_text(
-                &target.loaded,
-                display_path,
-                &target.path,
-                text,
-                config,
-                on_circular_fixes,
-            ));
+        if project.is_none() {
+            // ESLint lints a component whose blocks aren't read the same way here.
+            if crate::svelte::route(&target.path, config) == Some(true)
+                && crate::svelte::is_reproduced(&text)
+            {
+                let file = (display_path, &target.path[..]);
+                let loaded = &target.loaded;
+                return Ok(self.lint_component(loaded, file, text, config, on_circular_fixes));
+            }
+            if let Some(config) = self.svelte.config_for_script(&target.path, config) {
+                let file = (display_path, &target.path[..]);
+                let loaded = &target.loaded;
+                return Ok(self.lint_script(loaded, file, text, &config, on_circular_fixes));
+            }
+            // With another parser, whether the file can be parsed here is only known once it's read.
+            if target.route() != Route::Native || config.language.parser == Parser::Other {
+                return Ok(self.verify_processed_text(
+                    &target.loaded,
+                    display_path,
+                    &target.path,
+                    text,
+                    config,
+                    on_circular_fixes,
+                ));
+            }
         }
         let Some(waiting) = waiting else {
             return Ok(Some(self.verify_text(
@@ -962,6 +1125,7 @@ impl Context<'_, '_> {
             &target.path,
             text,
             config,
+            project,
             on_circular_fixes,
         );
         if result.is_none() {
@@ -971,7 +1135,7 @@ impl Context<'_, '_> {
     }
 }
 
-fn too_deep() -> LintMessage {
+pub(crate) fn too_deep() -> LintMessage {
     LintMessage {
         rule_id: None,
         severity: Severity::Error,

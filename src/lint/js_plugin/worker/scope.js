@@ -82,9 +82,10 @@ const eslintScopeLayout = once(() => {
 
   class Definition {}
   class ParameterDefinition extends Definition {}
-  // By the `DeclarationKind`.
+  // Indexed by `DeclarationKind`, then svelte-eslint-parser's `ComputedVariable`, which is a plain object.
   const definitionClasses = new Array(11).fill(Definition);
   definitionClasses[1] = ParameterDefinition;
+  definitionClasses.push(Object);
 
   class Reference {
     isStatic() {
@@ -172,8 +173,9 @@ const eslintScopeLayout = once(() => {
 
 // ------------- `@typescript-eslint/scope-manager` -------------
 
-// The `set` of the global scope. The libraries of TypeScript can define thousands of variables, and most files ask for a few names.
-// So it is empty until something goes through it or writes to it, and then it has all of them: src/jsc/bindings/LintScopes.cpp.
+// The `set` of the global scope. The libraries of TypeScript and the configuration can define thousands of variables, and most files ask
+// for a few names. So it is empty until something goes through it or writes to it, and then it has all of them:
+// src/jsc/bindings/LintScopes.cpp.
 class GlobalSet extends Map {
   get(name) {
     const found = super.get(name);
@@ -183,35 +185,35 @@ class GlobalSet extends Map {
     return super.has(name) || native.globalVariable(name, this) !== undefined;
   }
   set(name, value) {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.set(name, value);
   }
   delete(name) {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.delete(name);
   }
   clear() {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     super.clear();
   }
   get size() {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.size;
   }
   keys() {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.keys();
   }
   values() {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.values();
   }
   entries() {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.entries();
   }
   forEach(callback, thisArg) {
-    native.addLibVariables(this);
+    native.addGlobalVariables(this);
     return super.forEach(callback, thisArg);
   }
   [Symbol.iterator]() {
@@ -273,6 +275,8 @@ const typescriptLayout = once(() => {
     class TSModuleNameDefinition extends DefinitionBase {},
     class TypeDefinition extends DefinitionBase {},
     class ImplicitGlobalVariableDefinition extends DefinitionBase {},
+    // svelte-eslint-parser's `ComputedVariable`, which is a plain object.
+    Object,
   ];
 
   // The flags of a reference, which the real one has in private fields, are in the message.

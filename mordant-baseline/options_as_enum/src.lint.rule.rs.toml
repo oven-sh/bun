@@ -1,0 +1,2 @@
+[bun_lint]
+"options_as_enum:src/lint/rule.rs" = 1

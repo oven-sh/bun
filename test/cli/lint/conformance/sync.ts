@@ -7,6 +7,8 @@
 //   bun test/cli/lint/conformance/sync.ts --oxlint <directory>        # replaces `oxlint/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --plugin <name> <fixtures>  # replaces `<name>/` with `<fixtures>/<name>/<rule>.json`
 //   bun test/cli/lint/conformance/sync.ts --file <path in the bundle> <file>   # replaces that one file with `<file>`
+//   bun test/cli/lint/conformance/sync.ts --svelte <directory>        # the rules in `<directory>/svelte/`, from `extract-svelte.ts`,
+//                                                                     # with ESLINT_PLUGIN_SVELTE_DIR=<its checkout>
 //   bun test/cli/lint/conformance/sync.ts --extract <part of a path, or ""> <directory>
 //
 // Each of the first five leaves the rest of the bundle untouched.
@@ -43,7 +45,17 @@ const PACKAGES = [
 ] as const;
 
 /** The suites that are added to the bundle rule by rule, and the projects their cases are linted in. */
-const RECORDED = ["import/", "import-project/", "react/", "prettier/", "prettier-project/", "json/", "markdown/"];
+const RECORDED = [
+  "import/",
+  "import-project/",
+  "react/",
+  "prettier/",
+  "prettier-project/",
+  "json/",
+  "markdown/",
+  "svelte/",
+  "svelte-project/",
+];
 
 function directoryOf(variable: string): string {
   const directory = process.env[variable];
@@ -111,6 +123,28 @@ if (first === "--extract" && rest.length === 2) {
     files.set(path.startsWith("import-project/") ? `oxlint-${path}` : `oxlint/${path}`, bytes);
   writeBundle(bundle, files);
   console.log(`oxlint: ${summary(found)}. In all: ${summary(files)}`);
+} else if (first === "--svelte" && rest.length === 1) {
+  const [directory] = rest;
+  const checkout = directoryOf("ESLINT_PLUGIN_SVELTE_DIR");
+  const found = new Map<string, Uint8Array>();
+  collect(directory, "svelte", found, () => false);
+  if (existsSync(join(directory, "svelte-project"))) collect(directory, "svelte-project", found, () => false);
+  clean(found, [directory, checkout]);
+  // A rule's fixture replaces the bundle's entry for it, and the others stay.
+  const files = kept(path => !found.has(path));
+  for (const [path, bytes] of found) files.set(path, bytes);
+  writeBundle(bundle, files);
+  const version = JSON.parse(readFileSync(join(here, "version.json"), "utf8"));
+  writeFileSync(join(here, "licenses", "eslint-plugin-svelte.txt"), readFileSync(join(checkout, "LICENSE")));
+  version["eslint-plugin-svelte"] = {
+    version: JSON.parse(readFileSync(join(checkout, "packages/eslint-plugin-svelte/package.json"), "utf8")).version,
+    // A checkout from a tag archive has no `.git`, so `ESLINT_PLUGIN_SVELTE_COMMIT` names its commit.
+    commit: existsSync(join(checkout, ".git"))
+      ? (await $`git rev-parse HEAD`.cwd(checkout).text()).trim()
+      : directoryOf("ESLINT_PLUGIN_SVELTE_COMMIT"),
+  };
+  writeFileSync(join(here, "version.json"), JSON.stringify(version, null, 2) + "\n");
+  console.log(`svelte: ${summary(found)}. In all: ${summary(files)}`);
 } else if (first === "--plugin" && rest.length === 2 && RECORDED.includes(`${rest[0]}/`)) {
   const [name, fixtures] = rest;
   const files = kept(path => !path.startsWith(`${name}/`));
@@ -131,7 +165,7 @@ if (first === "--extract" && rest.length === 2) {
   console.log(`${path}: ${summary(found)}. In all: ${summary(files)}`);
 } else if (first?.startsWith("--")) {
   console.error(
-    "usage: bun sync.ts [<fixtures>] | --more <name> <directory> | --oxlint <directory> | --plugin <name> <fixtures> | --file <path in the bundle> <file> | --extract <part of a path> <directory>",
+    "usage: bun sync.ts [<fixtures>] | --more <name> <directory> | --oxlint <directory> | --plugin <name> <fixtures> | --file <path in the bundle> <file> | --svelte <directory> | --extract <part of a path> <directory>",
   );
   process.exit(1);
 } else {

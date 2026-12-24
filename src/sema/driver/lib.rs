@@ -361,8 +361,14 @@ struct SharesState {
     /// waiting.
     served: usize,
     programs: usize,
-    /// The thread that runs a program, and the number of helper threads that program has.
-    helpers: Vec<(ThreadId, usize)>,
+    running: Vec<RunningProgram>,
+}
+
+struct RunningProgram {
+    thread: ThreadId,
+    /// How many other threads it has.
+    helpers: usize,
+    is_loaded: bool,
 }
 
 impl Shares {
@@ -372,7 +378,7 @@ impl Shares {
                 free: threads,
                 served: 0,
                 programs,
-                helpers: Vec::new(),
+                running: Vec::new(),
             }),
             has_changed: bun_threading::Condvar::new(),
             spare: AtomicIsize::new(0),
@@ -429,8 +435,23 @@ impl Shares {
     fn helpers_of_this_thread(&self) -> usize {
         let thread = std::thread::current().id();
         let state = self.state.lock();
-        let found = state.helpers.iter().find(|it| it.0 == thread);
-        found.map_or(0, |it| it.1)
+        let found = state.running.iter().find(|it| it.thread == thread);
+        found.map_or(0, |it| it.helpers)
+    }
+
+    /// The program that the calling thread runs is loaded.
+    pub(crate) fn did_load(&self) {
+        let thread = std::thread::current().id();
+        let mut state = self.state.lock();
+        if let Some(own) = state.running.iter_mut().find(|it| it.thread == thread) {
+            own.is_loaded = true;
+        }
+    }
+
+    /// False once the threads have no more files to load.
+    pub(crate) fn has_more_to_load(&self) -> bool {
+        let state = self.state.lock();
+        state.served < state.programs || state.running.iter().any(|it| !it.is_loaded)
     }
 }
 
@@ -440,7 +461,11 @@ struct RunsHere<'a>(&'a Shares);
 impl<'a> RunsHere<'a> {
     fn new(shares: &'a Shares, helpers: usize) -> RunsHere<'a> {
         let thread = std::thread::current().id();
-        shares.state.lock().helpers.push((thread, helpers));
+        shares.state.lock().running.push(RunningProgram {
+            thread,
+            helpers,
+            is_loaded: false,
+        });
         RunsHere(shares)
     }
 }
@@ -448,7 +473,8 @@ impl<'a> RunsHere<'a> {
 impl Drop for RunsHere<'_> {
     fn drop(&mut self) {
         let thread = std::thread::current().id();
-        self.0.state.lock().helpers.retain(|it| it.0 != thread);
+        let mut state = self.0.state.lock();
+        state.running.retain(|it| it.thread != thread);
     }
 }
 
@@ -493,6 +519,27 @@ fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize]
         true => &LAST_ROUND_STACK_SIZES[1..],
         false => &LAST_ROUND_STACK_SIZES,
     }
+}
+
+#[test]
+fn threads_have_more_to_load_until_each_program_is_loaded_or_has_ended() {
+    let shares = Shares::new(3, 3);
+    shares.take(0, 1);
+    let _first = RunsHere::new(&shares, 0);
+    shares.did_load();
+    let run_next = |turn: usize, loads: bool| {
+        shares.take(turn, 1);
+        let runs_here = RunsHere::new(&shares, 0);
+        assert!(shares.has_more_to_load(), "program {turn} isn't loaded");
+        if loads {
+            shares.did_load();
+        }
+        drop(runs_here);
+    };
+    std::thread::scope(|scope| scope.spawn(|| run_next(1, true)).join()).unwrap();
+    assert!(shares.has_more_to_load(), "program 2 hasn't begun");
+    std::thread::scope(|scope| scope.spawn(|| run_next(2, false)).join()).unwrap();
+    assert!(!shares.has_more_to_load());
 }
 
 #[test]
@@ -1455,6 +1502,20 @@ pub enum TaskSize {
     Unlimited,
 }
 
+/// `PlanOptions::rejects_broken_configurations`
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rejects {
+    /// A program is created anyway, as `tsc` does. Only a file that can't be read gets none.
+    #[default]
+    Nothing,
+    /// typescript-eslint's `getWatchProgramsForProjects`: also one with its own error
+    /// (`GetConfigFileParsingDiagnostics`), except 18003, which says there are no files.
+    Unparsed,
+    /// tsgolint's `CreateProgram`: also one that the program reports an error about, in its options or files
+    /// (`GetProgramDiagnostics`).
+    Everything,
+}
+
 /// How a request is run.
 #[derive(Clone, Copy, Default)]
 pub struct PlanOptions {
@@ -1470,6 +1531,9 @@ pub struct PlanOptions {
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
+    /// Checks on one thread, however many load the program. Threads that check at the same time evaluate many of the same
+    /// types, so this takes less work, and it pays if the other threads have something else to do.
+    pub checks_on_one_thread: bool,
     /// `--no-follow-imports`: like `checks_only_requested_paths`, and each file gets the errors that a check of its whole
     /// project reports in it. So every root file is loaded, a page leads nowhere, and a file that the project doesn't have
     /// isn't added to it but is an error, like a directory.
@@ -1507,16 +1571,21 @@ pub struct PlanOptions {
     /// configuration file or one that it references, or else the same for the configuration files further up
     /// (`findOrCreateDefaultConfiguredProjectWorker`). A file that no project includes isn't checked.
     pub requires_including_project: bool,
+    /// With `Request::listed_projects`, a file in `Request::paths` that none of them has among its root files isn't
+    /// checked, because typescript-eslint throws for it.
+    pub only_in_listed_projects: bool,
+    /// True if the files that `Request::script_kinds` and `Request::script_kinds_by_extension` assign a language aren't
+    /// modules an import can resolve by name (`Host::imports_script_kinds_by_name`).
+    pub script_kinds_only_set_languages: bool,
     /// With `requires_including_project`: `Request::project` isn't the project of every file. It's the project of
     /// the files that no project includes, which are checked after all. It's never rejected, and shares no parsed file
     /// with the others. Only applies if the request has more programs than threads. Otherwise those files stay
     /// unchecked, because a separate request after this one has all the threads for them, and this request's memory is
     /// free by then.
     pub project_is_fallback: bool,
-    /// `CreateProgram` of tsgolint: there's no program for a configuration file that has an error, either in itself or
-    /// in what the program reports about its options and files (`GetProgramDiagnostics`). No file is checked in it. See
+    /// The config files with an error that get no program. No file is checked in one. See
     /// `Report::rejected_programs`.
-    pub rejects_broken_configurations: bool,
+    pub rejects_broken_configurations: Rejects,
     /// A program's `lib.*.d.ts` files come from the `typescript` installed for it: the first `node_modules/typescript`
     /// from the configuration file's directory upwards, if it has the files that `lib` and `target` require. Otherwise
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
@@ -1848,7 +1917,9 @@ fn overriding_options(request: &Request, is_build: bool) -> Vec<(Vec<u8>, Json)>
         // A caller that rejects broken configurations wants what `tsc -p` reports about them, including output paths
         // (5011, 5055).
         .chain(
-            (!is_build && !request.build && !request.plan_options.rejects_broken_configurations)
+            (!is_build
+                && !request.build
+                && request.plan_options.rejects_broken_configurations != Rejects::Everything)
                 .then(|| (b"noEmit".to_vec(), Json::Bool(true))),
         )
         .collect()
@@ -1957,6 +2028,11 @@ pub struct Request<'a> {
     /// still alive. This is how to read the type of every expression. A discarded task's files are rechecked, so this
     /// can be called more than once for a file, and the last call counts.
     pub after_file: Option<&'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, FileId) + Sync)>,
+    /// Called once a file's visit is committed: from then on [`Request::after_file`] isn't called for it again.
+    pub after_commit: Option<&'a (dyn Fn(&Files<'_>, FileId) + Sync)>,
+    /// Called for each file of `paths` that belongs to a project whose configuration has no errors, with its path and the
+    /// project's options. If it returns false, the file isn't checked, and a project without any other file isn't loaded.
+    pub needs_program: Option<&'a (dyn Fn(&[u8], &Options, CaseSensitivity) -> bool + Sync)>,
     /// Called with the loaded program, before any of it is checked.
     #[cfg(test)]
     pub loaded: Option<&'a (dyn Fn(&Program) + Sync)>,
@@ -2654,6 +2730,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.script_kinds = script_kinds.collect();
     disk.script_kinds_by_extension = request.script_kinds_by_extension.to_vec();
     disk.parses_as_before_typescript_7_1 = request.plan_options.parses_as_before_typescript_7_1;
+    disk.script_kinds_only_set_languages = request.plan_options.script_kinds_only_set_languages;
     // Work outside a parallel region runs on this thread.
     let lent = disk.caches.lend();
     let report = check_request(&disk, request);
@@ -3278,6 +3355,9 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
                 add(first, Extent::Project, path.clone());
                 continue;
             }
+            if request.plan_options.only_in_listed_projects && !listed.is_empty() {
+                continue;
+            }
             let nearest = config_in(parent_directory(path));
             match projects.owner_of(disk, request, nearest.clone(), path) {
                 // A solution has no files of its own.
@@ -3360,6 +3440,16 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             files.retain(|it| !in_directories.contains(&*to_path(it, case_sensitivity)));
         }
     }
+    if let Some(needs_program) = request.needs_program {
+        for (owner, extent, files) in &mut by_project {
+            let project = (owner.as_ref()).and_then(|it| projects.load(disk, request, it));
+            if let Some(project) = project.filter(|it| it.errors.is_empty())
+                && *extent == Extent::Project
+            {
+                files.retain(|it| needs_program(it, &project.options, case_sensitivity));
+            }
+        }
+    }
     let runs_concurrently = request.plan_options.memory != 0 && disk.threads() > 1;
     if !(runs_concurrently && by_project.len() > disk.threads()) {
         by_project.retain(|it| fallback_project.is_none() || it.0 != fallback_project);
@@ -3368,7 +3458,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     by_project.retain(|it| !it.2.is_empty() && !(only_globals && it.0.is_none()));
     let is_rejected =
         request.plan_options.reports_only_requested_paths && !report.diagnostics.is_empty();
-    if by_project.is_empty() && (only_globals || is_rejected) {
+    if by_project.is_empty() && (only_globals || is_rejected || request.needs_program.is_some()) {
         return report;
     }
     if by_project.is_empty() {
@@ -3449,6 +3539,9 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             let (so_far, began) = (Report::default(), Instant::now());
             let checked = check_project_of(disk, request, &projects, target, so_far, began);
             *reports[index].lock() = Some(checked);
+            if shares.as_ref().is_some_and(|it| !it.has_more_to_load()) {
+                disk.caches.drop_parser_caches();
+            }
         }
     };
     // A thread that loads and checks a program needs a worker's stack. The calling thread only has the stack it was
@@ -3705,7 +3798,7 @@ fn check_project_of(
                 let diagnostics: Vec<Diagnostic> = (errors.iter())
                     .map(|it| diagnostic_from_config_error(disk, config, it, &mut last))
                     .collect();
-                if !request.plan_options.rejects_broken_configurations {
+                if request.plan_options.rejects_broken_configurations == Rejects::Nothing {
                     match request.build {
                         true => report
                             .diagnostics
@@ -3866,8 +3959,9 @@ impl Graph<'_> {
             };
             references.map(name).collect()
         };
-        let is_only_checked =
-            !self.request.build && !self.request.plan_options.rejects_broken_configurations;
+        // As for `noEmit` in `overriding_options`: only a caller that rejects every broken configuration wants output paths.
+        let is_only_checked = !self.request.build
+            && self.request.plan_options.rejects_broken_configurations != Rejects::Everything;
         let load = |config: &[u8]| -> Option<config::Project> {
             let over = |_: bool| {
                 let mut options = self.overrides.clone();
@@ -4219,6 +4313,9 @@ impl Host for WithOutputs<'_> {
     }
     fn extra_file_extensions(&self) -> &[(Vec<u8>, ScriptKind)] {
         self.disk.extra_file_extensions()
+    }
+    fn imports_script_kinds_by_name(&self) -> bool {
+        self.disk.imports_script_kinds_by_name()
     }
     fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>> {
         self.disk.scripts_of_page(page)
@@ -5438,13 +5535,22 @@ fn check_named_files(
             let it = host::from_argument(&host::from_native(request.cwd), it);
             is_same_path(&it, &config_path, host.case_sensitivity())
         });
-    let rejects_broken = request.plan_options.rejects_broken_configurations && !is_fallback_project;
+    let rejects = match request.plan_options.rejects_broken_configurations {
+        _ if is_fallback_project => Rejects::Nothing,
+        it => it,
+    };
     let rejected_program = |diagnostics: Vec<Diagnostic>| RejectedProgram {
         config_path: config_path.clone(),
         diagnostics,
         files: named.unwrap_or_default().to_vec(),
     };
-    if rejects_broken && always_reported > first_own_diagnostic {
+    let is_rejected = match rejects {
+        Rejects::Nothing => false,
+        Rejects::Unparsed => (project.errors.iter())
+            .any(|it| it.kind != ConfigErrorKind::Options && it.code != 18003),
+        Rejects::Everything => always_reported > first_own_diagnostic,
+    };
+    if is_rejected {
         let diagnostics = report.diagnostics.split_off(first_own_diagnostic);
         report.rejected_programs.push(rejected_program(diagnostics));
         return report;
@@ -5579,7 +5685,7 @@ fn check_named_files(
         report.globals.extend(files.global_names().map(files_of));
         return report;
     }
-    if rejects_broken {
+    if rejects == Rejects::Everything {
         let problems = files.program_problems();
         let problems = ConfigError::from_problems(host, session, &config_path, problems.iter());
         about_options.extend(problems.iter().map(config_diagnostic));
@@ -6404,6 +6510,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let workers = match round {
             Round::Last => 1,
+            Round::Parallel if request.plan_options.checks_on_one_thread => 1,
             Round::Parallel => threads.min(files.len()).max(1),
         };
         let to_infer = (to_infer.zip(visited_ahead))
@@ -6928,6 +7035,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                 }
                 let done = files_done.fetch_add(1, Ordering::Release) + 1;
+                if let Some(after_commit) = request.after_commit {
+                    after_commit(program.files, file);
+                }
                 if let Some(note) = note_cycles_entered {
                     note(file, checker.take_cycles_entered());
                 }

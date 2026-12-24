@@ -1653,6 +1653,41 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
   );
 
   test(
+    "doesn't run the config file again for a plugin that it makes of other plugins' rules",
+    async () => {
+      const { stdout, stderr, exitCode } = await lint(
+        {
+          "eslint.config.mjs": `
+          import demo from "./plugin.mjs";
+          import other from "./other.cjs";
+          console.error("The configuration file runs.");
+          export default [{
+            plugins: { local: { rules: { ...demo.rules, ...other.rules } } },
+            rules: { "local/no-foo": "error", "local/no-bar": "error" },
+          }];`,
+          "plugin.mjs": noFoo,
+          "other.cjs": `
+          const create = context => ({ "Identifier[name='bar']"(node) { context.report({ node, message: "No bar." }); } });
+          module.exports = { rules: { "no-bar": { create } } };`,
+          "a.js": "foo;\nbar;\n",
+        },
+        ["-f", "unix", "--timing", "a.js"],
+      );
+      expect(stdout).toMatchInlineSnapshot(`
+        "<dir>/a.js:1:1: No foo in a ExpressionStatement. [Error/local/no-foo]
+        <dir>/a.js:2:1: No bar. [Error/local/no-bar]
+
+        2 problems"
+      `);
+      // Output from the process that evaluates the config file isn't shown.
+      expect(stderr).not.toContain("The configuration file runs.");
+      expect(stderr).toContain("JavaScript: 1 engines loaded 2 modules, ");
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
     "an engine runs the config file for files that need a plugin defined only in that file",
     async () => {
       const files: Record<string, string> = {
@@ -3000,6 +3035,49 @@ export default {
         ["b", undefined],
         ["c x", { it: "x" }],
       ]);
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "configs that only differ in their rules share their settings, and others don't",
+    async () => {
+      const { raw, stderr, exitCode } = await lint(
+        {
+          "eslint.config.mjs": `
+          import own from "./own.mjs";
+          export default [
+            { files: ["*.js"], plugins: { own }, settings: { mine: 1 }, rules: { "own/says": "error" } },
+            { files: ["b.js"], rules: { "no-var": "error" } },
+            { files: ["c.js"], settings: { mine: 2 } },
+            { files: ["d.js"], languageOptions: { globals: { extra: "readonly" } } },
+          ];`,
+          "own.mjs": `
+          const seen = [];
+          const says = { create: ({ report, settings, sourceCode }) => ({ Program(node) {
+            if (!seen.includes(settings)) seen.push(settings);
+            const names = sourceCode.scopeManager.globalScope.set;
+            report({ node, message: JSON.stringify([seen.indexOf(settings), settings.mine, names.has("extra")]) });
+          } }) };
+          export default { rules: { says } };`,
+          "a.js": "1;\n",
+          "b.js": "1;\n",
+          "c.js": "1;\n",
+          "d.js": "1;\n",
+        },
+        ["-f", "json", "--threads", "1", "a.js", "b.js", "c.js", "d.js"],
+      );
+      expect(stderr).not.toContain("error:");
+      const [a, b, c, d] = JSON.parse(raw).map((it: any) => JSON.parse(it.messages[0].message));
+      expect([a.slice(1), b.slice(1), c.slice(1), d.slice(1)]).toEqual([
+        [1, false],
+        [1, false],
+        [2, false],
+        [1, true],
+      ]);
+      expect(b[0]).toBe(a[0]);
+      expect(new Set([a[0], c[0], d[0]]).size).toBe(3);
       expect(exitCode).toBe(1);
     },
     timeout,

@@ -73,14 +73,23 @@ function scan() {
         if (!exportedBy.get(value).includes(module)) exportedBy.get(value).push(module);
       }
     };
+    // A configuration can make a plugin of rules that a module's plugin has.
+    const noteRules = (plugin, path) => {
+      const rules = plugin !== null && typeof plugin === "object" ? ifLoaded(plugin, "rules") : null;
+      if (typeof rules !== "object" || untouched.has(rules)) return;
+      for (const [name, rule] of entriesOf(rules)) note(rule, [...path, "rules", name]);
+    };
     try {
       note(exports, []);
       // Until ESLint 8 a rule can be a function.
       if (typeof exports === "function" && !located.has(exports)) located.set(exports, { module, export: [] });
+      noteRules(exports, []);
       for (const [name, value] of entriesOf(exports)) {
         note(value, [name]);
-        if (name === "default" && !untouched.has(value))
+        if (name === "default" && !untouched.has(value)) {
           for (const [inner, it] of entriesOf(value)) note(it, [name, inner]);
+          noteRules(value, [name]);
+        }
       }
     } catch {}
   }

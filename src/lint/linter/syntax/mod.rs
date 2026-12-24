@@ -22,6 +22,7 @@ use crate::language::{Parser, SourceType};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
 use bun_sema::hir::{Diagnostic, DiagnosticKind, StmtKind, rare};
+pub use espree::acorn_stops_at_typescript;
 use oxc::OxcTool;
 use std::borrow::Cow;
 

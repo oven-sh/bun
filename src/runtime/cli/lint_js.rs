@@ -6,7 +6,8 @@
 //! A thread that has a VM is a lint thread ([`Crew`]). It reads, parses and lints whole files, and the program's
 //! queries about a file are plain function calls. Files that need JavaScript are handed to these threads
 //! ([`Engine::work_off`]). A thread without a VM that turns out to need one posts a job and waits
-//! ([`Engine::with_vm`]).
+//! ([`Engine::with_vm`]). The typed files, for which ESLint's parser creates TypeScript programs that take gigabytes,
+//! only go to a few VMs, the lanes ([`Start::expect`]).
 //!
 //! The rule that keeps this free of deadlocks: **a thread with a VM never waits for something that can itself wait for
 //! a VM. Other threads may wait for it.** So it never joins a parallel region of the pool
@@ -24,9 +25,10 @@ use core::ptr::NonNull;
 use bun_collections::HashMap;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, Strong, virtual_machine::VirtualMachine};
 use bun_lint_driver::js_plugin::{
-    Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
+    Demand, Engine, HEAVY, Lanes, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
     has_long_answer, is_last_call, is_same_for_all_files, program, rules_in_message,
 };
+use bun_lint_lanes::{Left, RunsOn, Seat, TYPED_LANE};
 use bun_options_types::schema::api::TransformOptions;
 use bun_removable_features::call_removable;
 use bun_threading::{Condition, Guarded};
@@ -399,12 +401,19 @@ struct Start {
     is_short: AtomicBool,
     memory: std::sync::OnceLock<usize>,
     cli_args: std::sync::OnceLock<Arc<TransformOptions>>,
+    /// The [`Lanes`], and the maximum number of VMs. Set by `expect`.
+    lanes: Guarded<Lanes>,
+    most: AtomicUsize,
 }
 
 impl Start {
     /// [`memory_for_engines`]
     fn memory(&self) -> usize {
         *self.memory.get_or_init(memory_for_engines)
+    }
+
+    fn lanes(&self) -> Lanes {
+        *self.lanes.lock()
     }
 
     /// As [`start_vm`].
@@ -431,16 +440,23 @@ impl Start {
         })
     }
 
-    /// [`Engine::expect`]
-    fn expect(&self, demand: &Demand, files: usize, size: u64, most: usize) {
+    /// [`Engine::expect`]. The lanes are decided here, once, before the first VM sets JSC's options for good.
+    fn expect(&self, demand: &Demand, files: usize, size: u64, typed: usize, most: usize) {
         let most = most.min(files.max(1));
         demand.expect(size, most);
         // How many VMs the files are worth.
         let is_enough = |&vms: &usize| !demand.is_worth_another(vms, 0);
         let vms = (1..most).find(is_enough).unwrap_or(most);
-        // With few VMs, cores are left for JSC's compiler threads.
+        let untyped = if size > 0 { vms * NOT_LOADED_YET } else { 0 };
+        let admitted = bun_lint_lanes::lanes_for(self.memory(), untyped, TYPED_LANE, typed, most);
+        let lanes = Lanes { admitted };
+        *self.lanes.lock() = lanes;
+        self.most.store(most, Ordering::Relaxed);
+        // With few VMs, cores are left for JSC's compiler threads. The first VM is one of the lanes, so without typed files
+        // this is the number of VMs.
         // More than three keep waiting for each other: a VM that collects garbage stops these threads.
-        let is_for_few = vms <= (usize::from(bun_core::get_thread_count()) / 2).min(3);
+        let is_for_few =
+            vms + lanes.admitted - 1 <= (usize::from(bun_core::get_thread_count()) / 2).min(3);
         self.is_for_few.store(is_for_few, Ordering::Relaxed);
         let is_short = size / (vms.max(1) as u64) < 1 << 20;
         self.is_short.store(is_short, Ordering::Relaxed);
@@ -566,7 +582,17 @@ struct Job<'j>(&'j mut (dyn FnMut(&mut dyn Vm) + Send));
 struct Posted {
     job: NonNull<Job<'static>>,
     size: usize,
+    runs_on: RunsOn,
     ticket: Arc<Ticket>,
+}
+
+impl Posted {
+    fn kind(&self) -> bun_lint_lanes::Job {
+        bun_lint_lanes::Job {
+            is_heavy: self.size >= HEAVY,
+            runs_on: self.runs_on,
+        }
+    }
 }
 
 // SAFETY: it holds no VM or JS state. The closure is `Send`, and the thread that owns it only waits for the ticket
@@ -768,6 +794,8 @@ struct Member {
     lent_to: Option<Helper>,
     /// What the program asked for the last file, by [`rules_in_message`].
     requests: HashMap<Vec<u8>, Vec<Request>>,
+    /// Its lane index, if it's a lane. The first member is lane 0.
+    lane: Option<usize>,
 }
 
 impl Member {
@@ -778,6 +806,14 @@ impl Member {
     /// True if it was started and hasn't asked for work yet.
     fn is_starting(&self) -> bool {
         self.thread.is_none()
+    }
+
+    fn seat(&self) -> Seat {
+        Seat {
+            is_freed: self.is_freed,
+            is_gone: self.activity == Activity::Gone,
+            is_lane: self.lane.is_some(),
+        }
     }
 }
 
@@ -794,6 +830,10 @@ struct CrewState {
     is_done_with_heavy: bool,
     /// How many of its helpers have one.
     helpers_with_heavy: usize,
+    /// True if no typed file is left in `shared`.
+    is_done_with_typed: bool,
+    /// How many members became lanes. None stops being one, so there are never more than were admitted, freed or not.
+    lanes: usize,
     /// The member that should run its `exit` handlers now.
     ends: Option<usize>,
     memory: Memory,
@@ -807,10 +847,27 @@ impl CrewState {
         }
     }
 
-    /// How many VMs are busy with heavy files. They don't count towards how many VMs the other files are worth.
+    /// How many VMs are busy with heavy or typed files. They don't count towards how many VMs the other files are
+    /// worth.
     fn heavy_vms(&self) -> usize {
-        let has_heavy = !self.is_done_with_heavy || self.helpers_with_heavy > 0;
-        usize::from(self.shared.is_some() && has_heavy)
+        bun_lint_lanes::reserved(self.seats(), self.left())
+    }
+
+    /// [`bun_lint_lanes::may_free`]
+    fn may_free(&self, at: usize, too_much: bool) -> bool {
+        bun_lint_lanes::may_free(self.seats(), self.left(), at, too_much)
+    }
+
+    fn seats(&self) -> impl Iterator<Item = Seat> + Clone {
+        self.all.iter().map(Member::seat)
+    }
+
+    fn left(&self) -> Option<Left> {
+        self.shared.map(|_| Left {
+            has_heavy: !self.is_done_with_heavy || self.helpers_with_heavy > 0,
+            is_done_with_heavy: self.is_done_with_heavy,
+            is_done_with_typed: self.is_done_with_typed,
+        })
     }
 }
 
@@ -820,6 +877,7 @@ enum Next {
     Remote(RemoteCall),
     StartHelpers(Shared),
     Heavy(Shared),
+    Typed(Shared),
     Light(Shared),
     End { frees: bool },
 }
@@ -868,12 +926,20 @@ impl Crew {
     }
 
     /// Starts members while there's work that no member is going to take soon, and another VM is worth it and fits.
-    /// `Err` if a thread couldn't be started.
+    /// `Err` if a thread couldn't be started. A lane is started while typed files are left and fewer lanes were created
+    /// than admitted: its memory was reserved when they were admitted.
     fn start_more(crew: &Arc<Crew>, state: &mut CrewState) -> Result<(), Vec<u8>> {
         loop {
+            // SAFETY: read from `shared` under the lock.
+            let most = (state.shared).map_or(usize::MAX, |it| unsafe { it.work() }.most_realms());
+            if !state.all.is_empty() && state.pending >= most {
+                return Ok(());
+            }
             let free =
                 |it: &&Member| !it.is_freed && (it.activity == Activity::Idle || it.is_starting());
-            let light = state.posted.iter().filter(|it| it.size < HEAVY).count();
+            // The lanes that exist run the jobs for a lane.
+            let is_light = |it: &&Posted| it.size < HEAVY && it.runs_on == RunsOn::AnyVm;
+            let light = state.posted.iter().filter(is_light).count();
             // SAFETY: read from `shared` under the lock.
             let has_files = (state.shared).is_some_and(|it| unsafe { it.work() }.needs_realms());
             let is_needed = match state.all.is_empty() {
@@ -881,10 +947,17 @@ impl Crew {
                 false => has_files || light > state.all.iter().filter(free).count(),
             };
             let vms = state.vms();
+            // SAFETY: read from `shared` under the lock.
+            let has_typed = !state.is_done_with_typed
+                && (state.shared).is_some_and(|it| unsafe { it.work() }.has_typed());
+            let wants_a_lane = has_typed
+                && state.lanes < crew.start.lanes().admitted
+                && vms.count < crew.start.most.load(Ordering::Relaxed);
             let planned = crew.start.memory();
-            if !is_needed
-                || !(state.memory).has_room_for_another(planned, crew.demand.left(), vms)
-                || !crew.demand.is_worth_another(vms.count, state.heavy_vms())
+            if !wants_a_lane
+                && (!is_needed
+                    || !(state.memory).has_room_for_another(planned, crew.demand.left(), vms)
+                    || !crew.demand.is_worth_another(vms.count, state.heavy_vms()))
             {
                 return Ok(());
             }
@@ -901,7 +974,12 @@ impl Crew {
             if state.all.is_empty() {
                 state.memory.begin(crew.demand.left());
             }
-            state.all.push(Member::default());
+            let lane = (state.all.is_empty() || wants_a_lane).then_some(state.lanes);
+            state.lanes += usize::from(lane.is_some());
+            state.all.push(Member {
+                lane,
+                ..Member::default()
+            });
             if state.shared.is_some() {
                 state.pending += 1;
                 crew.busy.store(state.pending, Ordering::Relaxed);
@@ -933,23 +1011,21 @@ impl Crew {
             let lent_to = member.lent_to;
             let is_allowed = |it: &RemoteCall| lent_to.is_none_or(|helper| helper == it.by);
             let allowed = member.remote_calls.iter().position(is_allowed);
-            // What another thread waits for comes first.
-            let has_posted = lent_to.is_none() && !state.posted.is_empty();
-            let member = &mut state.all[at];
             if (member.is_freed && member.helpers == 0) || state.ends == Some(at) {
                 let frees = state.all[at].is_freed;
                 self.finish_shared_work(&mut state, at);
                 return Next::End { frees };
             }
-            // Heavy jobs go to the first member. It leaves the other jobs alone as long as another member is free.
+            // What another thread waits for comes first.
             let others_are_free =
                 (state.all.iter().skip(1)).any(|it| it.activity == Activity::Idle && !it.is_freed);
-            let found = match at {
-                0 => (state.posted.iter().position(|it| it.size >= HEAVY))
-                    .or_else(|| state.posted.front().filter(|_| !others_are_free).map(|_| 0)),
-                _ => state.posted.iter().position(|it| it.size < HEAVY),
+            let found = match lent_to {
+                None => {
+                    let jobs = state.posted.iter().map(Posted::kind);
+                    bun_lint_lanes::select(&jobs, at, state.all[at].seat(), others_are_free)
+                }
+                Some(_) => None,
             };
-            let found = found.filter(|_| has_posted && !state.all[at].is_freed);
             if let Some(posted) = found.and_then(|found| state.posted.remove(found)) {
                 return Next::Posted(posted);
             }
@@ -958,23 +1034,46 @@ impl Crew {
                 member.lent_to = Some(call.by);
                 return Next::Remote(call);
             }
+            let shared = (state.shared).filter(|it| state.all[at].done_with != it.number);
+            // A member started before the typed files were known becomes a lane, while fewer were created than
+            // admitted.
+            if let Some(shared) = shared
+                && state.all[at].lane.is_none()
+                && state.lanes < self.start.lanes().admitted
+                && !state.is_done_with_typed
+                // SAFETY: read from `shared` under the lock.
+                && unsafe { shared.work() }.has_typed()
+            {
+                state.all[at].lane = Some(state.lanes);
+                state.lanes += 1;
+            }
             // SAFETY: read from `shared` under the lock.
             let can_have_helpers = |it: Shared| unsafe { it.work() }.can_have_helpers(at);
-            match state
-                .shared
-                .filter(|it| state.all[at].done_with != it.number)
-            {
-                Some(_) if state.all[at].helpers > 0 => {}
-                Some(shared)
+            // SAFETY: read from `shared` under the lock.
+            let holds_typed = shared.is_some_and(|it| unsafe { it.work() }.holds_typed());
+            let has_others = |it: Shared| {
+                // SAFETY: read from `shared` under the lock.
+                let work = unsafe { it.work() };
+                work.needs_realms() || work.has_plain()
+            };
+            // The lanes take the typed files before the others. The other members do the reverse, in `Work::light`.
+            let lane = (state.all[at].lane).filter(|_| !state.is_done_with_typed && !holds_typed);
+            match (shared, lane) {
+                (Some(_), _) if state.all[at].helpers > 0 => {}
+                (Some(shared), _)
                     if state.all[at].helped_with != shared.number && can_have_helpers(shared) =>
                 {
                     state.all[at].helped_with = shared.number;
                     state.all[at].helpers = HELPERS;
                     return Next::StartHelpers(shared);
                 }
-                Some(shared) if at == 0 && !state.is_done_with_heavy => return Next::Heavy(shared),
-                Some(shared) => return Next::Light(shared),
-                None => {}
+                (Some(shared), _) if at == 0 && !state.is_done_with_heavy => {
+                    return Next::Heavy(shared);
+                }
+                (Some(shared), Some(_)) => return Next::Typed(shared),
+                (Some(shared), None) if holds_typed && !has_others(shared) => {}
+                (Some(shared), None) => return Next::Light(shared),
+                (None, _) => {}
             }
             if state.all[at].helpers == 0 {
                 state.all[at].activity = Activity::Idle;
@@ -1022,6 +1121,13 @@ impl Crew {
                     let work = unsafe { shared.work() };
                     if !work.heavy() {
                         crew.state.lock().is_done_with_heavy = true;
+                    }
+                }
+                Next::Typed(shared) => {
+                    // SAFETY: this member is counted in `pending` until `finish_shared_work`.
+                    let work = unsafe { shared.work() };
+                    if !work.typed() {
+                        crew.state.lock().is_done_with_typed = true;
                     }
                 }
                 Next::Light(shared) => {
@@ -1205,15 +1311,7 @@ impl Crew {
     fn note_file(crew: &Arc<Crew>, state: &mut CrewState, at: usize, size: usize) {
         let (planned, vms) = (crew.start.memory(), state.vms());
         (state.memory).note_file(planned, &crew.demand, vms.loaded);
-        // Never the first member, which has the heavy files, and never the last one besides it.
-        if at != 0
-            && state.memory.is_too_much(planned)
-            && vms.count - state.heavy_vms() > 1
-            && !state
-                .all
-                .iter()
-                .any(|it| it.is_freed && it.activity != Activity::Gone)
-        {
+        if state.may_free(at, state.memory.is_too_much(planned)) {
             state.memory.freed_at = state.memory.files_done;
             state.all[at].is_freed = true;
         }
@@ -1224,10 +1322,11 @@ impl Crew {
         let _ = Crew::start_more(crew, state);
     }
 
-    /// [`Engine::with_vm`] on a thread that isn't a member.
+    /// [`Engine::with_vm`] on a thread that isn't a member, or [`Engine::with_lane`] on one that isn't a lane.
     fn post(
         crew: &Arc<Crew>,
         size: usize,
+        runs_on: RunsOn,
         then: &mut (dyn FnMut(&mut dyn Vm) + Send),
     ) -> Result<(), Vec<u8>> {
         let mut job = Job(then);
@@ -1236,6 +1335,7 @@ impl Crew {
         state.posted.push_back(Posted {
             job: NonNull::from(&mut job).cast(),
             size,
+            runs_on,
             ticket: Arc::clone(&ticket),
         });
         let started = Crew::start_more(crew, &mut state);
@@ -1263,6 +1363,7 @@ impl Crew {
             number: state.calls,
         });
         state.is_done_with_heavy = !work.has_heavy();
+        state.is_done_with_typed = !work.has_typed();
         // A member that's about to free its VM doesn't take part.
         let number = state.calls;
         for member in state.all.iter_mut().filter(|it| it.is_freed) {
@@ -1284,6 +1385,17 @@ impl Crew {
             true => started,
             false => Ok(()),
         }
+    }
+
+    /// [`Engine::wake`]. Without a member it starts none: `work_off` has already failed to.
+    fn wake(crew: &Arc<Crew>) {
+        let mut state = crew.state.lock();
+        if !state.all.is_empty() {
+            // If another can't be started, the existing members do the work.
+            let _ = Crew::start_more(crew, &mut state);
+        }
+        drop(state);
+        crew.is_posted.notify_all();
     }
 
     /// Makes every member run its `exit` handlers, one after the other. Nothing is being linted anymore.
@@ -1343,13 +1455,34 @@ impl Engine for Engines {
         }
         match self.0.here() {
             Some(at) => Crew::with_vm_of(&self.0, at, size, then),
-            None => return Crew::post(&self.0, size, then),
+            None => return Crew::post(&self.0, size, RunsOn::AnyVm, then),
+        }
+        Ok(())
+    }
+
+    fn with_lane(
+        &self,
+        size: usize,
+        then: &mut (dyn FnMut(&mut dyn Vm) + Send),
+    ) -> Result<(), Vec<u8>> {
+        // Helpers only lint files that ESLint's `Linter` doesn't.
+        if HELPER.get().is_some() {
+            return self.with_vm(size, then);
+        }
+        let is_lane = |&at: &usize| self.0.state.lock().all[at].lane.is_some();
+        match self.0.here().filter(is_lane) {
+            Some(at) => Crew::with_vm_of(&self.0, at, size, then),
+            None => return Crew::post(&self.0, size, RunsOn::Lane, then),
         }
         Ok(())
     }
 
     fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), Vec<u8>> {
         Crew::work_off(&self.0, work, meanwhile)
+    }
+
+    fn wake(&self) {
+        Crew::wake(&self.0);
     }
 
     fn busy(&self) -> usize {
@@ -1391,7 +1524,9 @@ impl Engine for Engines {
         crate::read_ahead::expect(paths.iter().map(|it| &it[..]));
     }
 
-    fn expect(&self, files: usize, size: u64, most: usize) {
-        self.0.start.expect(&self.0.demand, files, size, most);
+    fn expect(&self, files: usize, size: u64, typed: usize, most: usize) {
+        self.0
+            .start
+            .expect(&self.0.demand, files, size, typed, most);
     }
 }

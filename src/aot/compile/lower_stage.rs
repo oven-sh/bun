@@ -900,6 +900,8 @@ impl Build<'_> {
             stops_like_tsc: false,
             uses_typescript_wording: false,
             after_file: None,
+            after_commit: None,
+            needs_program: None,
         };
         // Which error a mistake gets depends on the types in sight (a suggestion, the number of overloads), and the two views
         // differ in those. That a name is not found says nothing of another error at its place.

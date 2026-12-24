@@ -12,16 +12,18 @@
 mod field;
 mod parent;
 mod schema;
+mod svelte;
 mod value;
 mod views;
 mod vnode;
 
 pub(crate) use field::Field;
 pub(crate) use schema::{FieldEntry, NodeType, Role};
+pub(crate) use svelte::{is_svelte_type, svelte_text_tokens};
 pub(crate) use value::Sink;
 pub(crate) use value::{Nodes, Object, Value};
 pub(crate) use views::is_typescript_estree;
-pub(crate) use vnode::{TypeAtLocation, VNode};
+pub(crate) use vnode::{PackedVNode, TypeAtLocation, VNode};
 
 use crate::ast::File;
 

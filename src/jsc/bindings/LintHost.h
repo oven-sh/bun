@@ -80,6 +80,8 @@ public:
     bool isBeforeESLint10() const { return m_flags & 1024; }
     // Every node, token and comment has `start` and `end`: `has_start_end` in src/lint/estree/mod.rs.
     bool hasStartEnd() const { return m_flags & 2048; }
+    // The file is a component of Svelte, as svelte-eslint-parser presents it.
+    bool isSvelte() const { return m_flags & 4096; }
 
     // The index where each line starts. The first is 0.
     const WTF::Vector<uint32_t>& lineStarts()

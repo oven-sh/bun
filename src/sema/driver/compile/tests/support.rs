@@ -461,6 +461,8 @@ fn check_request() -> Request<'static> {
         uses_typescript_wording: false,
         loaded: None,
         after_file: None,
+        after_commit: None,
+        needs_program: None,
     }
 }
 
@@ -497,6 +499,8 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     };
     let request = Request {
         after_file: Some(&after_file),
+        after_commit: None,
+        needs_program: None,
         ..check_request()
     };
     let report = check_alone(&disk, project, &request);
@@ -524,6 +528,8 @@ pub(super) fn visits_of_bun_check(
             ..PlanOptions::default()
         },
         after_file: Some(&after_file),
+        after_commit: None,
+        needs_program: None,
         ..check_request()
     };
     check_alone(&disk, project, &request);

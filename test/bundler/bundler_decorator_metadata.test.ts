@@ -1572,4 +1572,53 @@ describe("bundler", () => {
       stdout: "true\n",
     },
   });
+
+  describe("exports of a namespace", () => {
+    const files = {
+      "/entry.ts": /* ts */ `
+        Reflect.metadata = (key, types) => () => {
+          if (key === "design:paramtypes") console.log(types.map(type => type.label ?? type.name).join());
+        };
+        function dec() {}
+        namespace X { export class Y { static label = "X.Y" } }
+        namespace N {
+          export class Event { static label = "N.Event" }
+          export namespace Inner { export class K { static label = "N.Inner.K" } }
+          export interface Type {}
+        }
+        namespace N {
+          export import Alias = X.Y;
+          class A { @dec method(a: Event, b: Inner.K, c: Alias, d: Type) {} }
+          export function later(N) {
+            class B { @dec method(a: Event, b: Inner.K, c: Alias, d: Below) {} }
+          }
+          function shadows() {
+            class Event { static label = "local" }
+            class C { @dec method(a: Event) {} }
+          }
+          shadows();
+        }
+        namespace N { export class Below { static label = "N.Below" } }
+        N.later(1);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    };
+    const stdout = "N.Event,N.Inner.K,X.Y,Object\nlocal\nN.Event,N.Inner.K,X.Y,N.Below\n";
+
+    itBundled("decorator_metadata/ReadsExportOfNamespace", { files, run: { stdout } });
+    itBundled("decorator_metadata/ReadsExportOfNamespaceMinified", {
+      files,
+      minifyIdentifiers: true,
+      minifySyntax: true,
+      keepNames: true,
+      run: { stdout },
+    });
+
+    test("bun run", async () => {
+      using dir = tempDir("exports-of-a-namespace", files);
+      await using proc = Bun.spawn({ cmd: [bunExe(), "entry.ts"], cwd: String(dir), env: bunEnv });
+      expect(await proc.stdout.text()).toBe(stdout);
+      expect(await proc.exited).toBe(0);
+    });
+  });
 });

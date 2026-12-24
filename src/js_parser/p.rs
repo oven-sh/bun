@@ -6958,6 +6958,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// `namespace a { export class B {} } namespace a { class C { @d e: B } }` reads `a.B`.
+    fn read_export_of_namespace(&mut self, ref_: Ref) -> Option<Expr> {
+        let name = self.load_name_from_ref(ref_);
+        let hash = Scope::get_member_hash(name);
+        let arg_ref = self.open_scopes().find_map(|scope| {
+            if let Some(member) = scope.get_member_with_hash(name, hash) {
+                return Some(self.is_exported_inside_namespace.get(&member.ref_).copied());
+            }
+            let ts = scope.ts_namespace.as_ref()?;
+            let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
+            let member = exported.get(name)?;
+            (member.data.is_enum() == ts.is_enum_scope).then_some(Some(ts.arg_ref))
+        })??;
+        self.rename_namespace_arg_if_shadowed(arg_ref);
+        self.record_usage(arg_ref);
+        let loc = bun_ast::Loc::EMPTY;
+        let dot = E::Dot {
+            target: Expr::init_identifier(arg_ref, loc),
+            name: name.into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        Some(self.new_expr(dot, loc))
+    }
+
     /// Unlike `find_symbol`, this has no side effects.
     pub(crate) fn symbol_in_scope(&self, name: &[u8]) -> Option<&Symbol<'a>> {
         let member = (self.open_scopes()).find_map(|scope| scope.members.get(name))?;
@@ -7019,6 +7044,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
+                if let Some(export) = self.read_export_of_namespace(ref_) {
+                    return self.maybe_defined_helper(export);
+                }
                 self.count_use_of_name_declared_below(ref_);
                 self.record_usage(ref_);
                 self.note_metadata_use(ref_);
@@ -7044,7 +7072,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
                 self.count_use_of_name_declared_below(root);
                 let mut value = Expr::init_identifier(root, loc);
-                if self.is_import_item.contains(root) {
+                if let Some(export) = self.read_export_of_namespace(root) {
+                    value = export;
+                } else if self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
                     value = self.new_expr(E::ImportIdentifier::new(root), loc);

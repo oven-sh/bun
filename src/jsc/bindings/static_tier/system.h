@@ -219,6 +219,28 @@ static P bytes_utf16(P bytes, u64 from, u64 to) {
 }
 static P num_radix(f64 x, i64 radix) { return str_of(JSC::toStringWithRadix(x, std::clamp<i64>(radix, 2, 36))); }
 // The rest return null, or 2 for an order, where the engine has to be asked.
+// A long result is measured, and then written in its place. Even to measure, ICU would make all of it in a buffer of its own.
+RARE P normalize_in_pieces(const UNormalizer2* normalizer, u64 form, P s) {
+  UErrorCode error = U_ZERO_ERROR;
+  // Its boundaries are those of the decomposing form too.
+  auto* composer = (form & 2 ? unorm2_getNFKCInstance : unorm2_getNFCInstance)(&error);
+  auto can_start = [&](StringView rest) { return !U16_IS_TRAIL(rest[0]) && unorm2_hasBoundaryBefore(composer, *rest.codePoints().begin()); };
+  struct Stretch { u32 from, count, length; };
+  auto write = [&](Stretch x, char16_t* out) { return unorm2_normalize(normalizer, view_of(s).substring(x.from, x.count).upconvertedCharacters().get(), x.count, out, x.length, &(error = U_ZERO_ERROR)); };
+  WTF::Vector<Stretch> stretches;
+  u64 length = 0;
+  for (u32 from = 0, to; from < LEN(s); from = to) {
+    for (to = std::min<u32>(from + (1 << 14), LEN(s)); to < LEN(s) && !can_start(view_of(s).substring(to));) to++;
+    Stretch next { from, to - from, 0 };
+    length += next.length = write(next, nullptr), stretches.append(next);
+    if (error != U_BUFFER_OVERFLOW_ERROR || length > INT32_MAX) return 0;
+  }
+  if (!str_fits(length, WIDE)) return EMPTY;
+  P whole = str_new(length, WIDE);
+  for (auto* out = (char16_t*)DATA(whole); Stretch next : stretches)
+    if (out += write(next, out); U_FAILURE(error)) return 0;
+  return keep(P_V(s)), whole;
+}
 static P str_normalize(P s, u64 form) {
   // ASCII, dashes, quotes and boxes are the same in every form.
   u16 others = !IS_WIDE(s);
@@ -227,16 +249,7 @@ static P str_normalize(P s, u64 form) {
   if (LEN(s) > MAX_LENGTH) return 0;
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
-  // A long result is measured, and then written in its place.
-  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) {
-    auto units = view_of(s).upconvertedCharacters();
-    i32 length = unorm2_normalize(normalizer, units.get(), LEN(s), nullptr, 0, &error);
-    if (std::exchange(error, U_ZERO_ERROR) != U_BUFFER_OVERFLOW_ERROR) return 0;
-    if (!str_fits(length, WIDE)) return EMPTY;
-    P whole = str_new(length, WIDE);
-    unorm2_normalize(normalizer, units.get(), LEN(s), (char16_t*)DATA(whole), length, &error);
-    return keep(P_V(s)), U_FAILURE(error) ? 0 : whole;
-  }
+  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) return normalize_in_pieces(normalizer, form, s);
   WTF::Vector<char16_t, 64> out;
   // Without enough room, it does the work twice.
   out.reserveCapacity(std::min<u64>(LEN(s) + LEN(s) / 2, HUGE_TEXT));

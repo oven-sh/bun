@@ -220,6 +220,12 @@ struct Level {
     bool isFatal;
     // Of what is used: the part that is not this process's, and the part of that in the buffers of sockets.
     int64_t others { 0 }, queued { 0 };
+    // How much more it gets once nothing is left, but slowly, as from swap.
+    int64_t beyond { 0 };
+    // What is left until the next limit. It is negative beyond all that are known.
+    int64_t room() const { return left < 0 ? left + beyond : left; }
+    // To the nearest limit, on either side.
+    int64_t distance() const { return std::min(std::abs(left), std::abs(room())); }
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);

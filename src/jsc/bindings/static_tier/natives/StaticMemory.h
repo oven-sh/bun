@@ -44,7 +44,6 @@ struct Report {
         const char* at = after(label);
         return take(at, otherwise);
     }
-    int64_t limit() const { return number("", plenty); }
 };
 
 // WTF::ramSize() will not do: it takes a mere reservation for the limit, and does not say which group shares that.
@@ -55,15 +54,69 @@ static struct {
     bool isUnified, hasSwap;
     // The folder of the control group that has it, or else empty. The first call of malloc would cost a megabyte.
     char group[512];
+    // With swap, and past a limit that only slows it down.
+    int64_t utmost;
+    // The machine or a wider group may be full first. The least that one of them leaves to this process, with swap, and what the others use there.
+    std::pair<int64_t, int64_t> around;
 } limit;
 
-static void findLimit()
+// Without the pages of files, which the kernel can drop. It is 0 if unknown.
+static int64_t ownBytes()
+{
+    Report pages("/proc/self/statm");
+    const char* at = pages.after(" ");
+    int64_t resident = Report::take(at);
+    return (resident - Report::take(at)) * pageSize() + sharedBytes;
+}
+NEVER_INLINE static int64_t kernelBytes(const char* group) { return Report(group, "/memory.kmem.usage_in_bytes").number(); }
+// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
+NEVER_INLINE static std::pair<int64_t, int64_t> otherBytes(const char* group, int64_t own)
+{
+    if (!*group)
+        return {};
+    Report use(group, "/memory.stat");
+    // Each has pages that the kernel takes back when it needs them: the first the unmapped rest of huge pages, the second what has been given up with MADV_FREE.
+    int64_t listed = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ");
+    // "anon" comes before the other names that end so.
+    int64_t mapped = limit.isUnified ? use.number("anon ", listed) + use.number("\nshmem ", listed) : use.number("\ntotal_rss ", listed) + use.number("\ntotal_shmem ", listed);
+    int64_t queued = use.number("\nsock ");
+    // Only the sum, of Linux 5.18, has what waits in pipes and Unix sockets.
+    int64_t kernel = std::max(use.number("\nslab_unreclaimable "), use.number("\nkernel ") - use.number("\nslab_reclaimable ") - use.number("\npagetables "));
+    int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + kernel + queued : use.number("\ntotal_unevictable "));
+    // What the kernel has for each connection is listed along with caches that it could drop.
+    int64_t sockets = 0;
+    if (int64_t count = Loop::connectionCount(); count > 256)
+        sockets = limit.isUnified ? std::min(use.number("\nslab_reclaimable "), 1024 * count) : std::min(kernelBytes(group), 1600 * count);
+    // The tables of pages are not listed everywhere.
+    return { std::max<int64_t>(all - own, 0) + sockets + all / 400, queued };
+}
+// Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
+NEVER_INLINE static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").number("\nVmSwap:\t") << 10 : 0; }
+
+// Returns the size of its swap.
+NEVER_INLINE static int64_t findMachine(int64_t own)
+{
+    struct sysinfo machine {};
+    int64_t total = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, swap = machine.totalswap * machine.mem_unit;
+    int64_t keptFree = Report("/proc/sys/vm/min_free_kbytes").number() << 10;
+    Report use("/proc/meminfo");
+    auto size = [&](const char* label) { return use.number(label) << 10; };
+    limit.hasSwap = swap, limit.isFatal = !swap;
+    // Some containers show their limit here and nowhere else. The figures of the kernel are then still those of the host.
+    limit.bytes = size("MemTotal:") ?: total, limit.utmost = limit.bytes + swap;
+    // As for a group. MemAvailable lacks much that can be had: the cache of ZFS, a balloon, the free pages of each processor.
+    int64_t all = std::min(size("\nActive(anon):") + size("\nInactive(anon):"), size("\nAnonPages:") + size("\nShmem:"));
+    if (limit.bytes == total)
+        all += size("\nUnevictable:") + size("\nSUnreclaim:") + size("\nKernelStack:") + size("\nPageTables:") + size("\nHugetlb:") + keptFree + size("\nSwapTotal:") - size("\nSwapFree:") - size("\nSwapCached:");
+    int64_t others = std::max<int64_t>(all - own - swappedBytes(), 0);
+    return limit.around = { limit.utmost - others, others }, swap;
+}
+static void findLimit(int64_t own)
 {
     limit = {};
     if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
-        return void(limit.isFatal = true);
-    struct sysinfo machine {};
-    limit.bytes = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, limit.hasSwap = machine.totalswap, limit.isFatal = !limit.hasSwap;
+        return limit.around.first = plenty, void(limit.isFatal = true);
+    int64_t allSwap = findMachine(own), ownSwap = allSwap, machine = limit.bytes;
     Report groups("/proc/self/cgroup");
     const char* path = *groups.after(":memory:") ? groups.after(":memory:") : groups.after(",memory:");
     if ((limit.isUnified = !*path))
@@ -74,47 +127,25 @@ static void findLimit()
     if (size_t length = strcspn(path, "\n"); length > 1 && root + length < sizeof folder)
         memcpy(folder + root, path, length);
     for (; strlen(folder) >= root; *strrchr(folder, '/') = 0) {
-        auto setting = [&](const char* name) { return Report(folder, name).limit(); };
-        int64_t most = setting(limit.isUnified ? "/memory.max" : "/memory.limit_in_bytes");
+        auto setting = [&](const char* name, const char* label = "") { return Report(folder, name).number(label, plenty); };
+        // The older kind also tells the limits of the groups that a container cannot see. Only the host's root has that first file.
+        bool inherits = !limit.isUnified && !folder[root] && !*limit.group && setting("/cgroup.sane_behavior");
+        auto older = [&](const char* name, const char* label) { return std::min(setting(name), inherits ? setting("/memory.stat", label) : plenty); };
+        int64_t most = limit.isUnified ? setting("/memory.max") : older("/memory.limit_in_bytes", "\nhierarchical_memory_limit ");
         int64_t bytes = limit.isUnified ? std::min(most, setting("/memory.high")) : most;
-        if (bytes >= limit.bytes)
+        if (bytes >= machine)
             continue;
-        bool canSwap = machine.totalswap && (limit.isUnified ? setting("/memory.swap.max") > 0 : setting("/memory.memsw.limit_in_bytes") > most);
-        limit.bytes = bytes, limit.isFatal = bytes == most && !canSwap, memcpy(limit.group, folder, sizeof folder);
+        int64_t swap = allSwap ? std::min(allSwap, limit.isUnified ? setting("/memory.swap.max") : older("/memory.memsw.limit_in_bytes", "\nhierarchical_memsw_limit ") - most) : 0;
+        ownSwap = std::min(ownSwap, swap), limit.utmost = std::min(limit.utmost, most + ownSwap);
+        if (bytes < limit.bytes)
+            limit.bytes = bytes, limit.isFatal = bytes == most && swap <= 0, memcpy(limit.group, folder, sizeof folder);
+        else if (most < machine) {
+            int64_t others = otherBytes(folder, own).first;
+            limit.around = std::min(limit.around, { most + swap - others, others });
+        }
     }
     wipeBytes(folder, sizeof folder);
 }
-
-// Without the pages of files, which the kernel can drop. It is 0 if unknown.
-static int64_t ownBytes()
-{
-    Report pages("/proc/self/statm");
-    const char* at = pages.after(" ");
-    int64_t resident = Report::take(at);
-    return (resident - Report::take(at)) * pageSize() + sharedBytes;
-}
-NEVER_INLINE static int64_t kernelBytes() { return Report(limit.group, "/memory.kmem.usage_in_bytes").number(); }
-// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
-static std::pair<int64_t, int64_t> otherBytes(int64_t own)
-{
-    if (!*limit.group)
-        return {};
-    Report use(limit.group, "/memory.stat");
-    // Each has pages that the kernel takes back when it needs them: the first the unmapped rest of huge pages, the second what has been given up with MADV_FREE.
-    int64_t listed = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ");
-    // "anon" comes before the other names that end so.
-    int64_t mapped = limit.isUnified ? use.number("anon ", listed) + use.number("\nshmem ", listed) : use.number("\ntotal_rss ", listed) + use.number("\ntotal_shmem ", listed);
-    int64_t queued = use.number("\nsock ");
-    int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + use.number("\nslab_unreclaimable ") + queued : use.number("\ntotal_unevictable "));
-    // What the kernel has for each connection is listed along with caches that it could drop.
-    int64_t sockets = 0;
-    if (int64_t count = Loop::connectionCount(); count > 256)
-        sockets = limit.isUnified ? std::min(use.number("\nslab_reclaimable "), 1024 * count) : std::min(kernelBytes(), 1600 * count);
-    // The tables of pages are not listed everywhere.
-    return { std::max<int64_t>(all - own, 0) + sockets + all / 400, queued };
-}
-// Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
-static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").number("\nVmSwap:\t") << 10 : 0; }
 
 static Level level;
 // Until then, it cannot have fallen far. The first is of the coarse clock, and a little earlier.
@@ -129,7 +160,7 @@ NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
     static int64_t others, queued, swapped;
-    static uint64_t limitIsDue, othersAreDue;
+    static uint64_t limitFoundAt, othersAreDue;
     SetForScope error(errno, errno);
     int64_t own = ownBytes();
     // A short run of a small program does not look for the limit.
@@ -137,15 +168,17 @@ NEVER_INLINE Level measure(int64_t coming)
         return trustFor(own ? 4_ms : 50_ms), level = { 32 << 20, 0, false };
     uint64_t now = us_internal_coarse_ms();
     // A container may be resized.
-    if (now >= limitIsDue)
-        findLimit(), limitIsDue = now + (level.left < level.reserve ? 1000 : 30000);
+    if (!limit.bytes || now >= limitFoundAt + (level.left < 2 * level.reserve ? 100 : 1000))
+        findLimit(own), limitFoundAt = now;
     if (now >= othersAreDue)
-        std::tie(others, queued) = otherBytes(own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
+        std::tie(others, queued) = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
     own += swapped;
+    auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
     // A small process can do little about a group that others have filled.
-    level = { limit.bytes - own - others, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > others, others, queued };
+    level = { room - own, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > rivals, limit.bytes - room, queued };
+    level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
     constexpr double bytesPerSecond = 4e9;
-    trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, std::abs(level.left) / 8) / bytesPerSecond), 250_us, 2_s));
+    trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));
     return level;
 }
 bool isStale()

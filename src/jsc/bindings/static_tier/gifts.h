@@ -101,7 +101,7 @@ struct GiftWriter {
     auto& vm = o->vm();
     u64 count = 0, room = 0, bytes = 16ul * o->structure()->outOfLineSize();
     if (gifts_may_come_back || as_compiled(o) || JSC::hasIndexedProperties(o->indexingType()) || !is_much_memory(4 * bytes)) return false;
-    auto lacks_room = [&] { i64 left = Natives::Memory::measure(bytes).left; return left > 0 && left < (i64)bytes * 5 / 4; };
+    auto lacks_room = [&] { i64 left = Natives::Memory::measure(bytes).room(); return left > 0 && left < (i64)bytes * 5 / 4; };
     // The parser has just dropped its smaller tables.
     if ((STRESSING || lacks_room()) && !std::exchange(has_collected, true)) collect_engine();
     if (lacks_room()) return false;
@@ -254,7 +254,7 @@ static void host_take_more(u64 may_come_back) {
     if (UNLIKELY(has_new_keys) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
     if (UNLIKELY(is_engine_pressed) || (STRESSING && stress.seed > 1 && !stress.below(4 + (BRIDGE.turns + rest_of_gift->writer.sent) / 256))) {
       auto level = (collect_engine(), Natives::Memory::measure(0));
-      is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.left > 0 && level.left < level.reserve / 2;
+      is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.room() > 0 && level.room() < level.reserve / 2;
       if (has_new_keys) rest_of_gift->writer.unlist_keys();
     }
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();

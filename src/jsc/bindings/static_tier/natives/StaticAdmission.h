@@ -113,7 +113,7 @@ static void reviewTurn()
     auto& level = Memory::level;
     auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };
     int64_t grown = used() - std::exchange(usedBefore, used());
-    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.left > 0 && (grown > level.left / 3 || hasBeenLarge());
+    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.room() > 0 && (grown > level.room() / 3 || (level.left > 0 && hasBeenLarge()));
     lowest = std::min(lowest, used());
     if (used() < goal)
         retries = looks = 0;

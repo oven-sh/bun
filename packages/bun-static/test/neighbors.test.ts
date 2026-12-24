@@ -1,0 +1,117 @@
+// What a program makes of the memory that it finds around it. The files are as Linux 7.0 has them.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const [MB, PAUSE, GROUP] = [2 ** 20, 400, "sys/fs/cgroup/"];
+type Files = Record<string, string>;
+const bytes = (size: number) => size * MB + "\n";
+const lines = (sizes: object) =>
+  Object.entries({ first: 0, ...sizes }).reduce((text, [name, size]) => text + name + " " + bytes(size), "");
+const machine = (MemTotal: number, sizes = {}) => ({
+  "proc/meminfo": Object.entries({ MemTotal, ...sizes }).reduce(
+    (text, [name, size]) => text + name + ":   " + size * 1024 + " kB\n",
+    "",
+  ),
+});
+const limit = (size: number, folder = "outer/inner/") => ({ [GROUP + folder + "memory.max"]: bytes(size) });
+const use = (sizes: object, folder = "outer/inner/") => ({ [GROUP + folder + "memory.stat"]: lines(sizes) });
+const anonymous = (size: number) => ({ "Active(anon)": size, AnonPages: size });
+
+describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a program", () => {
+  let directory: ReturnType<typeof tempDir>;
+  const here = (path: string) => join(import.meta.dir, path);
+  async function run(cmd: string[], env = {}) {
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    return stdout.trim().split(" ");
+  }
+  const build = (name: string, without: string) =>
+    run([bunExe(), here("../cli.ts"), here("scarcity/" + name + ".mjs"), "-o", name, "--without", without]);
+  beforeAll(async () => {
+    directory = tempDir("bun-static-neighbors", {});
+    await run(["cc", "-shared", "-fPIC", here("scarcity/group.c"), "-o", "group.so"]);
+    await Promise.all([build("waiting", "inference"), build("margins", "parts")]);
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  const rootWith = (files: Files) =>
+    tempDir("bun-static-group", {
+      "proc/self/cgroup": "0::/outer/inner\n",
+      "proc/sys/vm/min_free_kbytes": "0\n",
+      ...machine(2000),
+      ...files,
+    });
+  const within = (root: object, swap: number) => ({
+    LD_PRELOAD: "./group.so",
+    ROOT: String(root),
+    MACHINE_MB: "2000",
+    SWAP_MB: String(swap),
+  });
+
+  /** Whether a client has to wait by the time the server has 370 MB. The files change when it has 300. */
+  async function waits(files: Files, changes: Files = {}, swap = 0) {
+    using root = rootWith(files);
+    await using proc = Bun.spawn(["./waiting", "serve", "0"], {
+      cwd: String(directory),
+      env: { ...bunEnv, ...within(root, swap) },
+    });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    async function ask(path: string) {
+      const start = performance.now();
+      expect(await (await fetch("http://127.0.0.1:" + port + path)).text()).toBe("ok");
+      return performance.now() - start >= PAUSE;
+    }
+    for (const size of [100, 200, 300]) await ask("/fill/" + size);
+    for (const [name, text] of Object.entries(changes))
+      (writeFileSync(root + "/next", text), renameSync(root + "/next", root + "/" + name));
+    // The limits are read once a second.
+    await Bun.sleep(1100);
+    return (await ask("/")) || (await ask("/fill/370"), await ask("/"));
+  }
+  const older = {
+    "proc/self/cgroup": "4:memory:/of/the/host\n",
+    [GROUP + "memory/memory.limit_in_bytes"]: "9223372036854771712\n",
+    [GROUP + "memory/memory.stat"]: lines({ hierarchical_memory_limit: 400 }),
+  };
+  const nested = { ...limit(800), ...limit(1000, "outer/") };
+  // prettier-ignore
+  const CASES: [string, boolean, Files, Files?, number?][] = [
+    ["a limit that has been lowered", true, limit(1000), limit(400)],
+    ["a limit that has been raised", false, limit(400), limit(1000)],
+    ["the buffers of Unix sockets", true, limit(600), use({ anon: 300, active_anon: 300, kernel: 260 })],
+    ["the kernel's caches", false, limit(600), use({ anon: 300, active_anon: 300, kernel: 260, slab_reclaimable: 255 })],
+    ["a wider group that is full", true, nested, use({ anon: 940, active_anon: 940 }, "outer/")],
+    ["a wider group with cached files", false, nested, use({ anon: 300, active_anon: 300, file: 690 }, "outer/")],
+    ["a machine that is full", true, {}, machine(2000, anonymous(1900))],
+    ["a machine that is full before the group", true, limit(800), machine(2000, anonymous(1920))],
+    ["a machine that can swap the others out", false, {}, machine(2000, anonymous(1900)), 2000],
+    ["a machine whose swap is full too", true, {}, machine(2000, { ...anonymous(1900), SwapTotal: 2000, SwapFree: 0 }), 2000],
+    ["a machine with caches that it does not list", false, machine(2000, { MemAvailable: 30, ...anonymous(300) })],
+    ["a container that poses as a small machine", true, machine(400)],
+    ["what the kernel of its host uses", false, machine(600, { ...anonymous(370), PageTables: 200 })],
+    ["a group that an older kind of container cannot see", true, older],
+  ];
+  for (const [name, expected, ...rest] of CASES)
+    test("clients wait for " + name + ": " + expected, async () => expect(await waits(...rest)).toBe(expected), 60_000);
+
+  describe.each([
+    ["nested", 330],
+    ["chain", 260],
+  ])("%s fits", (name, size) => {
+    test.each([
+      ["with swap", { ...limit(size / 2), [GROUP + "outer/inner/memory.swap.max"]: bytes(size / 2) }, 2000],
+      ["past a soft limit", { ...limit(size), [GROUP + "outer/inner/memory.high"]: bytes(size / 2) }, 0],
+    ])(
+      "%s",
+      async (_, files, swap) => {
+        using root = rootWith(files);
+        expect(+(await run(["./margins", name, "1"], within(root, swap)))[1]).toBeLessThan(size);
+      },
+      120_000,
+    );
+  });
+});

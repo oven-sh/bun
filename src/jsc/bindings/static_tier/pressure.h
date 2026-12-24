@@ -9,7 +9,7 @@ NO_ROOT i64 ceiling_bytes;
 // Whether the pressure leaves no time to wait for anything.
 NO_ROOT B is_pressed_hard;
 // Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
-INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(std::abs(level.left) / 2, level.reserve / 16); }
+INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(level.distance() / 2, level.reserve / 16); }
 static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
 // Neither this heap nor malloc can use what the other has freed.
 static MemoryLevel give_back(i64 coming) {
@@ -28,7 +28,7 @@ RARE void check_memory(i64 coming) {
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
-  memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
+  memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
   if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
@@ -46,7 +46,7 @@ RARE void expect_memory(i64 coming) { if (check_memory(coming); is_pressed) coll
 RARE B has_memory_for(i64 bytes) {
   if (is_prebuilding || has_finished) return true;
   auto level = Natives::Memory::measure(bytes);
-  return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+  return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
 // Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
 RARE void consider_scavenger(void) {
@@ -59,12 +59,13 @@ RARE B is_much_memory(i64 bytes) {
   if (STRESSING && stress.seed) return stress.below(2);
   if (INSPECTOR_WANTS(TO_SHARE)) return true;
   if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
-  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+  auto is_near = [&](i64 left) { return left > -known_level.reserve && left < i64_max(16 * bytes, 2 * known_level.reserve); };
+  return known_level.reserve && (is_near(known_level.left) || is_near(known_level.room()));
 }
 // For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
-  u64 most = std::min<u64>(i64_max(known_level.left + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
+  u64 most = std::min<u64>(i64_max(known_level.left + i64_min(known_level.beyond, 16 * length << wide) + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
   if (length < MAX_LENGTH && lacks_pages_for(3 * (length + most) << wide)) most = std::min(most, MAX_LENGTH - 1 - length);
   return most > room && !lacks_pages_for(3 * (length + most) << wide) ? (has_lasting_room = true, most) : room;
 }

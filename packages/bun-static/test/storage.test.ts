@@ -107,6 +107,15 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ),
   );
 
+  test("the limits of node:sqlite do not depend on Object.prototype", () =>
+    expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      const { limits } = new DatabaseSync(":memory:");
+      Object.prototype.get = () => {};
+      console.log(Object.keys(limits).length, Object.hasOwn(limits, "other"));`,
+      "11 false\n",
+    ));
+
   test("a connection of node:sqlite outlasts a timeout of node:vm", () =>
     expectOutput(
       `import { DatabaseSync } from "node:sqlite";

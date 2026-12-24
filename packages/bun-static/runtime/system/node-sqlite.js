@@ -529,7 +529,10 @@ function limitsOf(database) {
   return new Proxy(target, {
     __proto__: null,
     get: (_, key, receiver) => (refresh(key), Reflect.get(target, key, receiver)),
-    getOwnPropertyDescriptor: (_, key) => (refresh(key), Reflect.getOwnPropertyDescriptor(target, key)),
+    getOwnPropertyDescriptor(_, key) {
+      const found = (refresh(key), Reflect.getOwnPropertyDescriptor(target, key));
+      return found && { __proto__: null, ...found };
+    },
     set(_, key, x, receiver) {
       const n = LIMITS.indexOf(key);
       if (n < 0) return Reflect.set(target, key, x, receiver);

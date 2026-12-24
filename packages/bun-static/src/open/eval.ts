@@ -220,7 +220,10 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const body = first.fn.parent ? first.fn.node.body : first.fn.node;
   for (let scope: Scope | null = first; scope; scope = scope.parent)
     for (const { name, kind, ready } of scope.vars.values())
-      if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored|topScope\w+))$/.test(name)) {
+      if (
+        kind !== "this" &&
+        !/^(%.*|arguments|eval|__(aboveExports|commonJS|esm|require|stored|topScope\w+))$/.test(name)
+      ) {
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
         if (call.end <= scope.node.discriminant?.end) continue;
         // A default value does not see the variables of the body.

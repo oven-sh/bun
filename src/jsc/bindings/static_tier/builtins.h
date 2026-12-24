@@ -701,7 +701,7 @@ static struct { R shape, list; } lent_keys[256];
 SHORTCUT(lend_keys) {
   if (UNLIKELY(!is_tagged(a, OBJECT_TAG, OBJECT_TAG))) [[clang::noinline]] TAIL part_keys(f, self, a, b, c, d);
   a = with_same_keys(a);
-  auto& known = lent_keys[BODY(a)->shape * 0x9e3779b1 >> 24];
+  auto& known = lent_keys[BODY(a)->shape * SHAPE_FACTOR >> 24];
   if (LIKELY(known.shape == BODY(a)->shape)) return known.list;
   if (is_prebuilding || SHAPE(BODY(a))->flags & UNIQUE || !is_in_order(a, 0)) [[clang::noinline]] TAIL part_keys(f, self, a, b, c, d);
   V list = part_keys(f, self, a, b, c, d);
@@ -736,7 +736,7 @@ PROCESS_VARIABLES
 static u64 owned_atoms[256];
 KEPT_VARIABLES
 INLINE u64 own_question(R shape, Key key) { return shape.word | (u64)key.word << 32; }
-INLINE u64& own_answer(u64 question) { return owned_atoms[question * 0x9e3779b97f4a7c15 >> 56]; }
+INLINE u64& own_answer(u64 question) { return owned_atoms[question * ((u64)SHAPE_FACTOR << 32 | 0x7f4a7c15) >> 56]; }
 INLINE B has_atom(V o, Key key) {
   if (SHAPE(BODY(o))->flags & UNIQUE) return has_key(o, key);
   u64 question = own_question(BODY(o)->shape, key), &answer = own_answer(question);
@@ -914,7 +914,7 @@ OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
 }
 alignas(64) static CopyPlan copy_plans[1024];
 INLINE CopyPlan* plan_of(R to, R from, R except) {
-  u32 at = (to.word + 7 * from.word + except.word) * 0x9e3779b1 >> 22;
+  u32 at = (to.word + 7 * from.word + except.word) * SHAPE_FACTOR >> 22;
   auto fits = [=](CopyPlan* plan) { return plan->to == to && plan->from == from && plan->except == except; };
   CopyPlan* plan = copy_plans + at;
   if (UNLIKELY(!fits(plan)) && (std::swap(*plan, copy_plans[at ^ 1]), !fits(plan))) plan_copy(plan, to, from, except);

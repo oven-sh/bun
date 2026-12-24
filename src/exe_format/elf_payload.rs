@@ -207,7 +207,7 @@ impl PayloadPlan {
 impl<'a> ElfFile<TemplateBytes<'a>> {
     pub fn over(mut data: TemplateBytes<'a>) -> Result<ElfFile<TemplateBytes<'a>>, ElfError> {
         validate_elf64_le(&data)?;
-        remove_static_segments(&mut data);
+        remove_static_segments(&mut data).map_err(|_| ElfError::InvalidElfFile)?;
         Ok(ElfFile { data })
     }
 

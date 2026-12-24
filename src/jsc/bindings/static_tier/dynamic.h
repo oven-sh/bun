@@ -324,8 +324,19 @@ INLINE void forget_builtins(Body* b) {
 INLINE u64 layout_of(R shape, R proto) { return shape.word | (u64)proto.word << 32; }
 INLINE void set_shape(Body* b, R shape) { *(volatile u64*)b = layout_of(shape, b->proto); }
 INLINE B applies(const Answer* a, const Body* b) { return LAYOUT(a) == LAYOUT(b); }
+// Shared shapes lie side by side. The golden ratio would send them to few places, since its product with their size is close to a simple fraction.
+// These two were searched for, to spread runs of shapes with any small step. The second is also in caches.ts.
+constexpr u32 SHAPE_FACTOR = 0x846518b7;
+constexpr u64 LAYOUT_FACTOR = 0xc3f7c84b7f4a7c15;
+consteval B spreads_shapes(u64 factor, u32 shift, u32 places) {
+  B is_taken[MEMOS] {};
+  for (u64 n = 0; n < places / 3; n++) if (std::exchange(is_taken[(n * sizeof(Shape) * factor >> shift) % places], true)) return false;
+  return true;
+}
+static_assert(spreads_shapes(SHAPE_FACTOR, 28, 16) && spreads_shapes(SHAPE_FACTOR, 27, 32) && spreads_shapes(SHAPE_FACTOR, 24, 256) && spreads_shapes(SHAPE_FACTOR, 22, 1024));
+static_assert(spreads_shapes(LAYOUT_FACTOR, 49, STORES_MASK / 16 + 1) && spreads_shapes(LAYOUT_FACTOR, 49, READS_MASK / 16 + 1) && spreads_shapes(LAYOUT_FACTOR, 49, MEMOS));
 // Keys that are used together are mostly close in the image, and so are their memos.
-INLINE Memo* first_memo(Access access, u64 layout, Key key) { return (Memo*)((P)(memos + access * MEMOS) + (((layout * 0x9e3779b97f4a7c15 >> 45) + key.word) & memo_masks[access])); }
+INLINE Memo* first_memo(Access access, u64 layout, Key key) { return (Memo*)((P)(memos + access * MEMOS) + (((layout * LAYOUT_FACTOR >> 45) + key.word) & memo_masks[access])); }
 INLINE B is_for(const Memo* m, u64 layout, Key key) { return LAYOUT(m) == layout && m->key == key; }
 INLINE Memo* beside(Memo* m, u64 n) { return (Memo*)((u64)m ^ 16 * n); }
 // Of either kind, or null.
@@ -1963,7 +1974,7 @@ enum { GIVES_VALUE = 8, GIVES_GET = 16 };
 INLINE B read_descriptor(Descriptor* d, V from, P fields) {
   Body* b = (Body*)(from + 4);
   if (!has_tag(from, OBJECT_TAG, OBJECT_TAG) || SHAPE(b)->flags & EXOTIC) return false;
-  DescriptorPlan* plan = &descriptor_plans[b->shape * 0x9e3779b1 >> 28];
+  DescriptorPlan* plan = &descriptor_plans[b->shape * SHAPE_FACTOR >> 28];
   if (UNLIKELY(LAYOUT(b) != layout_of(plan->shape, REALM->object)) && !plan_descriptor(plan, b, fields)) return false;
   auto field = [&](u32 n) { return plan->present >> n & 1 ? +SLOT(b, plan->at[n]) : 0; };
   V enumerable = field(0), writable = field(1), configurable = field(2);

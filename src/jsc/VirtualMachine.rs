@@ -291,8 +291,8 @@ pub struct VirtualMachine {
 
     pub(crate) had_errors: Cell<bool>,
 
-    /// Mirrors `transpiler.options.target`, which a macro call cannot read while a parse borrows `transpiler` mutably.
-    runs_macros: Cell<bool>,
+    /// `RunsMacros` mirrors `transpiler.options.target`, which a macro call cannot read while a parse borrows `transpiler` mutably.
+    macro_role: Cell<MacroRole>,
     pub macros: JsCell<MacroMap>,
     pub macro_entry_points:
         JsCell<bun_collections::ArrayHashMap<i32, Box<bun_bundler::entry_points::MacroEntryPoint>>>,
@@ -518,6 +518,14 @@ unsafe extern "C" {
 bun_core::define_scoped_log!(teardown_log, Worker, hidden);
 
 pub use bun_options_types::context::HotReload;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum MacroRole {
+    None,
+    RunsMacros,
+    /// A Worker of a macro, or of such a Worker.
+    StartedByMacro,
+}
 
 /// The `bun build --compile` executable's embedded module graph, if this
 /// process is one: set when the first VM is created with it, the same for
@@ -1658,15 +1666,25 @@ impl VirtualMachine {
             t.options.target = bun_ast::Target::BunMacro;
             t.resolver.env_loader = NonNull::new(t.env);
         });
-        self.runs_macros.set(true);
+        self.set_macro_role(MacroRole::RunsMacros);
         self.has_loaded.set(true);
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        // The threads of the pool can all be waiting for a macro.
-        self.transpiler_store.enabled.set(false);
+    }
+
+    pub(crate) fn set_macro_role(&self, role: MacroRole) {
+        self.macro_role.set(role);
+        if role != MacroRole::None {
+            // The threads of the pool can all be waiting for a macro.
+            self.transpiler_store.enabled.set(false);
+        }
+    }
+
+    pub fn macro_role(&self) -> MacroRole {
+        self.macro_role.get()
     }
 
     pub fn runs_macros(&self) -> bool {
-        self.runs_macros.get()
+        self.macro_role() == MacroRole::RunsMacros
     }
 
     pub fn enqueue_task(&self, task: bun_event_loop::Task) {
@@ -2852,7 +2870,7 @@ impl VirtualMachine {
             has_loaded: Cell::new(false),
             entry_evaluation_started: Cell::new(false),
             had_errors: Cell::new(false),
-            runs_macros: Cell::new(false),
+            macro_role: Cell::new(MacroRole::None),
             macros: JsCell::default(),
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),

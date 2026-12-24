@@ -25,7 +25,7 @@ use bun_js_parser::parser::ScanPassResult;
 use bun_js_printer as JSPrinter;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{MacroRole, VirtualMachine};
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSPromise, JSPropertyIterator,
     JSPropertyIteratorOptions, JSValue, JsCell, JsResult, LogJsc, StringJsc,
@@ -611,9 +611,9 @@ impl jsc::JobContext for TransformTask {
     type OffThread = Self;
     type Js = TransformJs;
     fn pool() -> &'static bun_threading::ThreadPool {
-        match VirtualMachine::get().runs_macros() {
-            true => bun_threading::WorkPool::get(),
-            false => bun_threading::WorkPool::for_parsers(),
+        match VirtualMachine::get().macro_role() {
+            MacroRole::None => bun_threading::WorkPool::for_parsers(),
+            MacroRole::RunsMacros | MacroRole::StartedByMacro => bun_threading::WorkPool::get(),
         }
     }
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {

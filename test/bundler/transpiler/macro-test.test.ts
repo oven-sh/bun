@@ -680,6 +680,41 @@ describe.concurrent("the thread that runs macros", () => {
     },
   );
 
+  test.each([
+    ["imports a file", `import text from "./text.ts";\npostMessage(text);`],
+    [
+      "calls transform()",
+      `postMessage((await new Bun.Transpiler().transform("export default 'text'")).split('"')[1]);`,
+    ],
+    ["starts a Worker", `new Worker(import.meta.dir + "/inner.ts").onmessage = event => postMessage(event.data);`],
+  ])("finishes a Worker of a macro that %s while every thread that parses waits for the macro", async (_, worker) => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        // The Workers start once both threads of the pool are in a call.
+        "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            const worker = new Worker(import.meta.dir + "/worker.ts");
+            return await new Promise((resolve, reject) => {
+              worker.onmessage = event => resolve(event.data);
+              worker.onerror = reject;
+            });
+          }`,
+        "worker.ts": worker,
+        "inner.ts": `import text from "./text.ts";\npostMessage(text);`,
+        "text.ts": `export default "text";`,
+        "a.ts": page,
+        "b.ts": page,
+        "index.ts": `console.log((await Promise.all([import("./a.ts"), import("./b.ts")])).map(it => it.result).join());`,
+      },
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["text,text"], stderr: "", exitCode: 0 });
+  });
+
   test("does not keep the process alive", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": `export function m() {\n  setInterval(() => {}, 1);\n  return "macro";\n}\n`,

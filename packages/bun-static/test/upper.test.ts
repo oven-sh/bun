@@ -418,6 +418,21 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "makes no new peak by moving much, or more than there is memory for",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("evicts"), "inference", { BUN_STATIC_LOWER_HEAP: "6" });
+      const peaks = async (count: string, variables = {}) =>
+        (await run(cwd, ["./main", count], variables)).split(" ").map(Number);
+      const limit = (await peaks("1.5e6"))[0] + 80;
+      expect((await peaks("1.5e6", { BUN_STATIC_MEMORY_MB: String(limit) }))[1]).toBeLessThan(limit);
+      const [before, after] = await peaks("3e6");
+      expect(after).toBeLessThan(1.1 * before);
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "moves what is left of a burst",
     async () => {
       using cwd = tempDir("bun-static-upper", {});

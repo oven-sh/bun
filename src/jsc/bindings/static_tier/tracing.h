@@ -1578,10 +1578,15 @@ OUTLINE void collect(u32 reason) {
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
 }
+// All that is new may be alive too. If that is much, the next full collection asks again.
+static B can_afford_upper_move(void) {
+  i64 most = marked_inside() + i64_max(allowance - until_collection, 0) + i64_max(filled_holes, 0), needed = 2 * most + state.used_pages * PAGE / 64;
+  return most < 2 * MOST_MOVED_ABOVE && !lacks_room_beside_heap(needed) && has_memory_for(needed);
+}
 // Returns whether it has.
 RARE B move_in_upper_heap(u32 reason, B is_provoked) {
   if (!program.moves || page_top * PAGE <= UPPER || is_prebuilding || doubts || program.inspects) return false;
-  if (!is_provoked && !((is_move_overdue || reason & TIGHTLY) && is_upper_move_due() && !lacks_room_beside_heap(2 * marked_inside()))) return false;
+  if (!is_provoked && !((is_move_overdue || reason & TIGHTLY) && is_upper_move_due() && can_afford_upper_move())) return false;
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);
   forget_method_copies(), collect(reason | FULLY | MOVING), pages_after_upper_move = state.used_pages - enclosed_pages;
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);

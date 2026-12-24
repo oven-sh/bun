@@ -113,10 +113,12 @@ public:
   }
 };
 
-// Such a move reads all that is alive three times. So it waits until that is a small part of the pages, and those have doubled since the last one.
+// Such a move reads all that is alive three times, in one pause, and has it twice until it ends.
+// So it waits until that is little and a small part of the pages, and those have doubled since the last one.
+constexpr i64 MOST_MOVED_ABOVE = 192 << 20;
 static u64 pages_after_upper_move;
 static B is_upper_move_due(void) {
   i64 pages = state.used_pages - enclosed_pages, live = marked_bytes - i64_min(state.outside_bytes, marked_bytes);
   pages_after_upper_move = i64_min(pages_after_upper_move, pages);
-  return pages * (i64)PAGE > i64_max(3 * live, 2 * pages_after_upper_move * PAGE) + (64 << 20);
+  return live < MOST_MOVED_ABOVE && pages * (i64)PAGE > i64_max(3 * live, 2 * pages_after_upper_move * PAGE) + (64 << 20);
 }

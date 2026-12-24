@@ -8036,6 +8036,8 @@ try {
       // The number is the column that the text is indented to.
       "b.yaml": "a:\n- b: {{ toYaml .c | nindent 4 }}\n",
       "c.md": "---\na: {{ b }}\n---\n\n~~~yaml\nc: {{ d }}\n~~~\n".replaceAll("~", "\x60"),
+      "e.yaml": 'a: {{ include "b" . |\n  nindent 4 }}\n',
+      "f.css": "---\na:\n    b: {{ c |\n      d }}\n---\n\na {\n}\n",
     };
     const result = await format({ ...config, ...kept, "d.yaml": 'a: {b: {c}}\nd:   "{{ e }}"\n' }, [], {
       reads: [...Object.keys(kept), "d.yaml"],
@@ -8096,6 +8098,10 @@ try {
       ["$a: (k: (b c,));\n", "$a: (\n  k: (\n    b c,\n  ),\n);\n", "$a: (\n  k: (b c,),\n);\n"],
       ["@include m($k: ($b + 1));\n", "@include m(\n  $k: (\n    $b + 1\n  )\n);\n", "@include m($k: ($b + 1));\n"],
       same('$a: "b", !default;\n'),
+      same("lib.$a: 1px,;\n"),
+      same("@function f() {\n  @return 1px,;\n}\n"),
+      same("@each $a in $b, {\n  a {\n    b: c;\n  }\n}\n"),
+      same("@each $a, $b in (x, y), {\n  a {\n    b: c;\n  }\n}\n"),
       ['$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n'],
       // A comma in a comment isn't one.
       ['$a: (\n  "b"\n  // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n'],
@@ -8104,6 +8110,7 @@ try {
       // It means nothing after several items, after a pair, after an argument or in a property.
       ['$a: ("b", "c", );\n', '$a: ("b", "c");\n', '$a: ("b", "c");\n'],
       ["$a: b, c,;\n", "$a: b, c;\n", "$a: b, c;\n"],
+      ["@each $a in b, c, {\n}\n", "@each $a in b, c {\n}\n", "@each $a in b, c {\n}\n"],
       ["$a: (k: v);\n", "$a: (\n  k: v,\n);\n", "$a: (\n  k: v,\n);\n"],
       ["$a: f(b,);\n", "$a: f(b);\n", "$a: f(b);\n"],
       [

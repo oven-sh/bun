@@ -79,7 +79,10 @@ struct GiftWriter {
     if (count_of_elements(o) >= GIFT_PORTION && is_much(engine_size())) return false;
     // The engine would make an atom of each index.
     if (as_compiled(o) || (JSC::hasAnyArrayStorage(o->indexingType()) && o->butterfly()->arrayStorage()->m_sparseMap)) return add_members_slowly(o, room);
-    for (u32 n = 0, end = std::min(o->getArrayLength(), o->getVectorLength()); n < end; n++)
+    // Most may be holes.
+    auto* words = JSC::hasAnyArrayStorage(o->indexingType()) ? (const u64*)o->butterfly()->arrayStorage()->m_vector : (const u64*)o->butterfly();
+    u64 hole = JSC::hasDouble(o->indexingType()) ? std::bit_cast<u64>(JSC::PNaN) : 0;
+    for (u32 n = 0, end = std::min(o->getArrayLength(), o->getVectorLength()); (n = std::find_if(words + n, words + end, [=](u64 word) { return word != hole; }) - words) < end; n++)
       if (JSValue x = o->tryGetIndexQuickly(n); x && !add_member(nullptr, x, n, room)) return false;
     return add_named_members(o, room);
   }

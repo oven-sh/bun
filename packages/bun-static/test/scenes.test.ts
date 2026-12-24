@@ -77,7 +77,7 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
       socket.on("error", () => {});
       socket.once("data", request => {
         const head = `HTTP/1.1 200 OK\r\nContent-Length: `;
-        if (request.includes("GET /whole")) return socket.write(`${head}0\r\n\r\n`), socket.once("data", cut);
+        if (request.includes("GET /whole")) return (socket.write(`${head}0\r\n\r\n`), socket.once("data", cut));
         if (request.includes("GET")) return cut();
         socket.write(`${head}3000001\r\n\r\n${Buffer.alloc(3e6, "a")}`);
         (socket.pause(), setTimeout(() => socket.resume(), 1200));

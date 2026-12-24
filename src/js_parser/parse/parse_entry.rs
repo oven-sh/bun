@@ -1194,7 +1194,6 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         let mut before = BumpVec::<js_ast::Part>::new_in(p.arena);
-        let mut after = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut parts = BumpVec::<js_ast::Part>::with_capacity_in(stmts.len() + 2, p.arena);
         let mut hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut imports_after_hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
@@ -1306,6 +1305,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 p.current_scope.next_child = 0;
             }
 
+            let mut after = BumpVec::<js_ast::Part>::new_in(arena);
+
             // When tree shaking is enabled, each top-level statement is potentially a separate part.
             for (i, stmt) in stmts.iter().enumerate() {
                 let moved_parts = match mock_hoist_order.map(|order| order[i]) {
@@ -1413,12 +1414,18 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                         p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc) + 1;
                     }
+                    // tsc prints "module.exports = value" at the end of the file
+                    js_ast::StmtData::SExportEquals(_) => {
+                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        p.append_part(&mut after, sliced)?;
+                    }
                     _ => {
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
                         p.append_part(&mut parts, sliced)?;
                     }
                 }
             }
+            parts.append(&mut after);
         }
 
         debug_assert!(p.has_visited_child_scopes());
@@ -2833,12 +2840,8 @@ impl<'a, 'log> Parser<'a, 'log> {
             exports_kind,
         );
 
-        if !before.is_empty() || !after.is_empty() {
-            // Single up-front reserve; the inner
-            // reserve() calls in prepend_from / append become no-ops.
-            parts.reserve(before.len() + after.len());
+        if !before.is_empty() {
             parts.prepend_from(&mut before);
-            parts.append(&mut after);
         }
 
         // Pop the module scope to apply the "ContainsDirectEval" rules

@@ -378,6 +378,21 @@ describe("bundler", () => {
       stdout: `[123,null]`,
     },
   });
+  itBundled("ts/ExportEqualsAboveDeclaration", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const all = [require("./class.ts"), require("./const.ts"), require("./let.ts"), require("./enum.ts"), require("./namespace.ts"), require("./call.ts")];
+        console.log(all.map(it => it.value).join());
+      `,
+      "/class.ts": `export = A; class Base {} class A extends Base { static value = 1 }`,
+      "/const.ts": `export = a; const a = { value: 2 }`,
+      "/let.ts": `export = a; let a = { value: 0 }; a = { value: 3 }`,
+      "/enum.ts": `export = A; enum A { value = 4 }`,
+      "/namespace.ts": `export = A; namespace A { export const value = 5 }`,
+      "/call.ts": `export = { value: get() }; const a = [6]; function get() { return a[0] }`,
+    },
+    run: [{ stdout: "1,2,3,4,5,6" }, { file: "/entry.cjs", stdout: "1,2,3,4,5,6" }],
+  });
   itBundled("ts/ExportNamespace", {
     files: {
       "/a.ts": /* ts */ `

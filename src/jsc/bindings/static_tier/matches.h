@@ -97,6 +97,7 @@ SHORTCUT(match_all) {
   NEED(is_text(self));
   NEED_PATTERN(a, IS_STICKY | HAS_INDICES);
   NEED(flags & IS_GLOBAL && FIELD(a, LAST_INDEX) == f64_V(0));
+  if (UNLIKELY(is_rope(self)) && !str_can_be_flat(V_P(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
   return new_object(shapes.matches, 4, with((V)FIELD(a, PATTERN), self, f64_V(0), a), parts.matches_prototype);
 }
 INLINE B are_plain_matches(V v) { return has_shape(v, shapes.matches) && look(v, parts.iterator_symbol) == parts.own_iterator && look(v, parts.next_key) == parts.matches_next; }

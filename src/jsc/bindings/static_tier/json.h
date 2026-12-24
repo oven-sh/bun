@@ -619,7 +619,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   return keep(a), result;
 }
 SHORTCUT(parse) {
-  NEED(is_text(a) && !b);
+  NEED(is_text(a) && !b && (LIKELY(!is_rope(a)) || str_can_be_flat(V_P(a))));
   flatten(a);
   if (UNLIKELY(LEN(a) > JSONReader<u8>::LONG_SOURCE)) TAIL parse_long_json(f, self, a, b, c, d);
   V stack = new_list(28), result = IS_WIDE(a) ? JSONReader<u16> { a, stack }.whole() : JSONReader<u8> { a, stack }.whole();

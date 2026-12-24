@@ -34,6 +34,7 @@ implement(RegExp, {
   escape(text) {
     "use shared";
     if (typeof text !== "string") return throwTypeError("RegExp.escape requires a string");
+    needRoomToRead(text);
     let out = "";
     let count = 0;
     for (const c of text) {

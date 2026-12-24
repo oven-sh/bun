@@ -1061,6 +1061,7 @@ implement(String.prototype, {
     if (!re.$$pattern.global)
       throwTypeError("String.prototype.matchAll argument must not be a non-global regular expression");
     const from = $max(indexOf(re.$$lastIndex), 0);
+    needRoomToRead(s);
     return new MatchSteps(re.$$pattern, s, from && re.$$pattern.unicode && splitsPair(s, from) ? from - 1 : from);
   },
   search(target) {

@@ -325,6 +325,8 @@ function pushText(list, text) {
   needRoomForNext(list.length);
   $push(list, text);
 }
+/** A long sum of strings is only copied when it is read. */
+const needRoomToRead = s => void (s.length > HUGE && !$c_str_can_be_flat(s) && throwTooLong());
 function repeatFar(s, length) {
   "use shared";
   "use rare";
@@ -2621,6 +2623,7 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
+    needRoomToRead(text);
     nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
     const value = ($c_re_set(0, 0), readJSON(text, 0));
     if (lastOfJSON() >= 0) refuseJSON(text);

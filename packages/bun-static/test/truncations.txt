@@ -12,7 +12,7 @@ tracing.h drain_as list_storage mark_at
 boxes.h part_frame
 census.h *
 prebuilt.h *
-tracing.h search_run
+tracing.h search_any_run
 zones.h *
 
 # They test the address, or whether there is an upper heap.

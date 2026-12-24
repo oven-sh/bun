@@ -786,6 +786,7 @@ function changeBuiltin(o, key, d, old) {
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
   if (standIn && d && $hasOwn(d, "value")) $c_dyn_put(standIn, key, d.value, 0);
+  if (standIn && !d) $c_dyn_remove(standIn, key);
   if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
   if (isLocked(o, key)) throwLocked();
   refuseIfSealed(o, key, d);

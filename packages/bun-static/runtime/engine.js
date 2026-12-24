@@ -424,6 +424,7 @@ function bridge(roots, units, open) {
   }
   function lend(kind, known, id, a, b, c, d) {
     const o = copy(kind, known, id, a, b, c, d);
+    if (kind === "timer" && overwritten) (timerCopies.add(o), undecorated.add(o), binding.followLater());
     if (kind !== "date" && kind !== "pattern" && kind !== "url" && kind !== "query") return o;
     // The last place is used over and over.
     const at = binding.lend();
@@ -486,6 +487,8 @@ function bridge(roots, units, open) {
   function noteProperties(o) {
     const all = new Map();
     for (const key of binding.addedKeys(o)) all.set(key, Reflect.getOwnPropertyDescriptor(o, key));
+    // The flags are for "lastIndex", which is not among the keys.
+    if (!Object.isExtensible(o)) all.closure = types.isRegExp(o) && Object.isFrozen(o) ? 6 : 0;
     return (agreed.set(o, all), all);
   }
   /** The methods that give the copies of timers their numbers. No script has added those. */
@@ -503,6 +506,7 @@ function bridge(roots, units, open) {
       if (!old) decorations.getOrInsert(o, []).push(key);
       request(Op.DEFINE, o, key, ...Object.entries(d).flat());
     }
+    if (now.closure !== undefined && now.closure !== before?.closure) request(Op.FREEZE, o, now.closure);
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
@@ -812,16 +816,20 @@ function bridge(roots, units, open) {
   }
   /** The keys that a copy has been given. */
   const decorations = new WeakMap();
+  /** These are the engine's own timers, and keep their members. */
+  const timerCopies = new WeakSet();
   /** Gives a copy the prototype and the properties of its static object. */
   function decorate(o) {
     const mayDiffer = binding.hasOtherCode();
     if (mayDiffer) giveProperties(o);
     const [known, items, keys] = [decorations.get(o), request(Op.DECORATIONS, o), []];
-    reparentCopy(o, items[0]);
+    const isTimer = mayDiffer && timerCopies.has(o);
+    if (!isTimer) reparentCopy(o, items[0]);
     for (let at = 1; at < items.length;) {
       const [key, flags, x] = [items[at++], items[at++], items[at++]];
       const y = flags & 8 ? items[at++] : !(flags & 2);
       const [enumerable, configurable] = [!(flags & 1), !(flags & 4)];
+      if (isTimer && key in Object(Reflect.getPrototypeOf(o))) continue;
       keys.push(key);
       Reflect.defineProperty(
         o,

@@ -984,7 +984,7 @@ async function link(
     workers: hasWorkers ? () => [...lessons.entries, ...revealer.workers] : undefined,
     namesOfWorker: path =>
       [
-        ...revealer.workers.flatMap((other, n) => (other === path ? workerName(n) : [])),
+        ...(revealer.workers.includes(path) ? [workerName(path, entry)] : []),
         ...options.workerEntries!.keys().filter(name => options.workerEntries!.get(name) === path),
         ...[relative("", path), relative(dirname(entry), path)]
           .filter(name => !name.startsWith("../"))

@@ -119,6 +119,25 @@ describe("fake node cli", () => {
     expect(fakeNodeRun(temp, ["-e", "console.log('pass')"]).stdout).toBe("pass");
   });
 
+  test.each([".", "index", "tool", "tool/main", "esm"])("node %s runs the main module", script => {
+    const cjs = "console.log(require.main === module, process.argv[1])";
+    using temp = tempDir("fake-node", {
+      "index.js": cjs,
+      "tool/package.json": JSON.stringify({ main: "main.js" }),
+      "tool/main.js": cjs,
+      "esm.mjs": "console.log(import.meta.main, process.argv[1])",
+    });
+    expect(fakeNodeRun(temp, script).stdout).toBe("true " + join(temp, script));
+  });
+
+  test("a preload can write the main module", () => {
+    using temp = tempDir("fake-node", {
+      "build.js": `Bun.main; require("fs").writeFileSync("dist/index.js", "console.log(require.main === module)");`,
+      "dist/other.txt": "",
+    });
+    expect(fakeNodeRun(temp, ["-r", "./build.js", "dist"]).stdout).toBe("true");
+  });
+
   test("process args work", () => {
     using temp = tempDir("fake-node", {
       "index.js": "console.log(JSON.stringify(process.argv.slice(1)))",

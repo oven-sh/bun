@@ -989,7 +989,8 @@ struct Marker {
       return hits_of(all != 0);
     };
     for (u64 first = from / PAGE; first * PAGE < to; first += 8, work += 24)
-      if (UNTYPED(u64, card_ages + first) & ages * (~0ul / 255) || has_any(first, 8))
+      if (from >= first_own() && are_unused(first)) continue;
+      else if (UNTYPED(u64, card_ages + first) & ages * (~0ul / 255) || has_any(first, 8))
         for (u64 n = first; n < first + 8 && n * PAGE < to; n++) if (card_ages[n] & ages || has_any(n, 1)) work += 32, visit(n);
   }
   // Nothing else tells a full collection where the image and the build point at the heap.
@@ -1223,7 +1224,8 @@ static void sweep_build(void) {
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
 static void review_survivors(B again) {
   for (u64 n = first_own() / PAGE; n < page_top; n++)
-    for (u64 at = n * Marker::CARD_WORDS, end = at + Marker::CARD_WORDS * state.pages[n].has_young; at < end; at++)
+    if (are_unused(n)) n += 7;
+    else for (u64 at = n * Marker::CARD_WORDS, end = at + Marker::CARD_WORDS * state.pages[n].has_young; at < end; at++)
       again ? live_bits[at] = older_bits[at] & ripe_bits[at] : older_bits[at] = ripe_bits[at] = live_bits[at];
 }
 // At rest, all survivors are taken for old. Until the next collection, the marks then say all that there is to know.
@@ -1328,7 +1330,10 @@ static Usage sweep_pages(Marker& m) {
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
-    if (page_state[n] != USED) continue;
+    if (page_state[n] != USED) {
+      for (u64 least = first_own() / PAGE + 8; n >= least && are_unused(n - 8);) n -= 8;
+      continue;
+    }
     if (!page.size) {
       Page& head = state.pages[n = page.head];
       if (n == LOWER_PAGES) continue;

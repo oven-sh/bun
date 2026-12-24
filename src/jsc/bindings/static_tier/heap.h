@@ -144,6 +144,8 @@ INLINE void leave_gap(void) {
   // See "start_of_trial".
   if (UNLIKELY(page_top > LOWER_PAGES) && !extend_heap(0)) die("out of memory");
 }
+// Of eight pages. After a burst, most of those below the top are free.
+INLINE B are_unused(u64 first) { return !(UNTYPED(u64, page_state + first) & USED * (~0ul / 255)); }
 // For a loop over all pages.
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }
 // A heap that takes half of the addresses is not hard to find, and may need the room.

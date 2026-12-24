@@ -2406,7 +2406,7 @@ function bridge(roots, units, open) {
         const it = mirroredAt(path);
         return it && inherits(self, it.o) ? it.first.get(key) : undefined;
       },
-      nameServers: () => (binding.hasOtherCode() ? OPERATIONS.original("Bun.dns.getServers")().join() : undefined),
+      nameServers: () => (binding.hasResolver() ? OPERATIONS.original("Bun.dns.getServers")().join() : undefined),
       plain: () => ({}),
       blankBeside: binding.blankBeside,
       /** That of objects, in the realm that the object leads to. */

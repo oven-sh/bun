@@ -858,7 +858,7 @@ extern "C" bool Bun__StaticTier__hasNewTasks() { return false; }
 extern "C" bool Bun__StaticTier__postTasks() { return false; }
 extern "C" void Bun__StaticTier__afterPoll() {}
 extern "C" void Bun__StaticTier__afterTimers() {}
-extern "C" void Bun__StaticTier__awaitReport(JSC::JSGlobalObject*) {}
+extern "C" void Bun__StaticTier__awaitReport(JSC::JSGlobalObject*, bool) {}
 extern "C" void Bun__StaticTier__takeRejections(JSC::JSGlobalObject*) {}
 extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; }
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }

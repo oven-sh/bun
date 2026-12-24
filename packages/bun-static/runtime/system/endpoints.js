@@ -243,6 +243,8 @@ class TCPSocket {
     };
     failToConnect = (socket, { promise, reject }, error) => {
       const { connectError } = socket.#config.handlers;
+      // As in Bun, the socket holds the loop for one more turn.
+      $prelude.soon(nothing);
       const stack = connectError && Object.getOwnPropertyDescriptor(error, "stack");
       try {
         const result = connectError ? socket.#invoke(connectError, [socket, $withoutStack(error)]) : error;

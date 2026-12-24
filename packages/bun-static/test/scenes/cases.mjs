@@ -95,6 +95,21 @@ const cases = {
     }
     await Promise.all([0, 1, 2, 3, 4, 5].map(repeat));
   },
+  "beforeExit comes before a last rejection that nothing listens to"() {
+    process.on("beforeExit", () => log("beforeExit"));
+    setTimeout(() => setImmediate(() => void Promise.reject("fatal")), 5);
+  },
+  "but not before that of a connection which is refused"() {
+    process.on("beforeExit", () => log("beforeExit"));
+    setTimeout(() => void Bun.connect({ hostname: "127.0.0.1", port: 1, socket: { data() {} } }), 5);
+  },
+  "nor before that of a fetch which is aborted"() {
+    process.on("beforeExit", () => log("beforeExit"));
+    const controller = new AbortController();
+    const server = createServer(socket => (socket.unref(), setTimeout(() => controller.abort(), 20))).unref();
+    server.listen(0, "127.0.0.1", () => void fetch(`http://127.0.0.1:${server.address().port}`, controller));
+    setTimeout(() => {}, 10);
+  },
   async "an entry that fails in the result of a thread"() {
     await new Promise(resolve => pbkdf2("a", "b", 20000, 8, "sha1", resolve));
     throw (setImmediate(log, "too late"), "top");

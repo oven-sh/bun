@@ -934,6 +934,30 @@ describe.concurrent("sortImports sources", () => {
     }
   });
 
+  test("prettier-plugin-organize-imports keeps what JSX compiles to", async () => {
+    // The plugin keeps the names of a factory only if `jsx` is `react`, and never that of a directive.
+    const files = {
+      "comment.jsx": '/** @jsx h */\n/** @jsxFrag F */\nimport { F, h } from "a";\nexport const b = <></>;\n',
+      "runtime.jsx": '/**\n * @jsxRuntime classic\n * @jsx h\n */\nimport { h } from "a";\nexport const b = <c />;\n',
+      "later.jsx": 'import { h } from "a";\n/** @jsx h */\nexport const b = <c />;\n',
+      "line.jsx": '// @jsx h\nimport { h } from "a";\nexport const b = <c />;\n',
+      "client.jsx": '"use client";\n/** @jsx h */\nimport { h } from "a";\nexport const b = <c />;\n',
+      "classic.jsx": '/** @jsxRuntime classic */\nimport React from "react";\nexport const b = <c />;\n',
+      "directive.tsx": 'import { a } from "a";\nexport const b = <c use:a />;\n',
+      "setting/a.tsx": 'import { h } from "a";\nexport const b = <c />;\n',
+      "setting/tsconfig.json": '{ "compilerOptions": { "jsx": "preserve", "jsxFactory": "h" } }\n',
+    };
+    const result = await format({
+      ".prettierrc": '{ "plugins": ["prettier-plugin-organize-imports"] }\n',
+      ...files,
+      "unused.tsx": 'import { a } from "a";\nimport React from "react";\nexport const b = <c use:ab />;\n',
+    });
+    expect(result).toMatchObject({
+      files: { ...files, "unused.tsx": "export const b = <c use:ab />;\n" },
+      exitCode: 0,
+    });
+  });
+
   test("an import with a phase is never merged with another import of the module", async () => {
     const source = `import source a from "./m.wasm";`;
     const deferred = `import defer * as a from "./m";`;

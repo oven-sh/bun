@@ -39,7 +39,10 @@ for (const [tool, config] of Object.entries(tools)) {
   const recorded: Case[] = JSON.parse(readFileSync(join(import.meta.dir, `${tool}.json`), "utf8"));
   // Where @trivago's plugin puts a module whose name is a hexadecimal number depends on its original position, and a
   // second run moves it again. `bun fmt` always puts it in the same position.
-  const cases = recorded.filter(it => tool !== "trivago" || !/from (["']) *0x[0-9a-f]+ *\1/i.test(it.input));
+  // prettier-plugin-organize-imports removes the import of what `@jsx` names. `bun fmt` keeps it.
+  const cases = recorded.filter(
+    it => (tool !== "trivago" || !/from (["']) *0x[0-9a-f]+ *\1/i.test(it.input)) && !it.input.includes("@jsx h"),
+  );
   // One run for all the cases with the same options.
   const groups = Map.groupBy(cases, it => JSON.stringify(it.options));
 

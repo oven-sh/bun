@@ -626,6 +626,15 @@ impl<'a> Organizer<'a, '_> {
                 .references()
                 .any(|it| !it.is_jsx_pragma() && !is_in_namespaced_tag(it.node()))
             || self.is_referenced_in_jsdoc(name.bytes())
+            || self.is_directive(name.bytes())
+    }
+
+    /// Solid calls the `a` of `<b use:a />`. The plugin removes its import.
+    fn is_directive(&self, name: &[u8]) -> bool {
+        self.file.has_exprs([ExprTag::Jsx])
+            && strings::split(self.file.text(), &[b"use:", name].concat())
+                .skip(1)
+                .any(|rest| !rest.first().is_some_and(|&it| is_part_of_name(it)))
     }
 
     /// `removeUnusedImports`
@@ -1469,6 +1478,10 @@ fn stable_sort_by_clone<T: Clone>(items: &mut Vec<T>, compare: impl Fn(&T, &T) -
         .collect();
 }
 
+fn is_part_of_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
 /// The text that the plugin hands to Prettier in place of `file`. Returns `None` if it's the same text, or one that
 /// formats the same.
 pub(super) fn preprocess<'a>(
@@ -1541,35 +1554,38 @@ pub(super) fn preprocess<'a>(
         .or_else(|| detected.and_then(|it| it.1))
         .unwrap_or(TypeOrder::Last);
 
-    if options.jsx_needs_import && file.has_exprs([ExprTag::Jsx]) {
+    if file.has_exprs([ExprTag::Jsx]) {
         // `/** @jsx h */`
-        let pragma = |name: &[u8]| {
+        let pragma_in = |name: &[u8], is_any_comment: bool| {
             let first_token = file.program_span().start;
             organizer
                 .comments
                 .iter()
-                .take_while(|it| it.0.end <= first_token)
-                .filter(|it| it.1 == CommentKind::Block)
+                .take_while(|it| is_any_comment || it.0.end <= first_token)
+                .filter(|it| is_any_comment || it.1 == CommentKind::Block)
                 .find_map(|it| {
                     let text = file.slice(it.0);
-                    let rest = text[strings::index_of(text, name)? + name.len()..]
-                        .strip_prefix(b" ")?
-                        .trim_ascii_start();
+                    let rest =
+                        text[strings::index_of(text, name)? + name.len()..].trim_ascii_start();
                     Some(
-                        rest[..rest
-                            .iter()
-                            .take_while(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
-                            })
-                            .count()]
-                            .to_vec(),
+                        rest[..rest.iter().take_while(|&&it| is_part_of_name(it)).count()].to_vec(),
                     )
                 })
         };
-        let namespace = pragma(b"@jsx").unwrap_or_else(|| options.jsx_namespace.to_vec());
-        let fragment_factory = pragma(b"@jsxFrag")
+        // The plugin only keeps them if TypeScript compiles the JSX. Whatever does needs the names that are written down.
+        let is_needed = options.jsx_needs_import
+            || *options.jsx_namespace != *b"React"
+            || pragma_in(b"@jsxRuntime ", true).is_some_and(|it| it == b"classic");
+        let pragma = |name: &[u8]| pragma_in(name, false);
+        let namespace =
+            pragma(b"@jsx ").or_else(|| is_needed.then(|| options.jsx_namespace.to_vec()));
+        let fragment_factory = pragma(b"@jsxFrag ")
             .or_else(|| options.jsx_fragment_factory.as_deref().map(<[u8]>::to_vec));
-        organizer.jsx_names = std::iter::once(namespace).chain(fragment_factory).collect();
+        // TypeScript reads block comments at the top of the file. Bun, esbuild and Babel read every comment.
+        let elsewhere = [pragma_in(b"@jsx ", true), pragma_in(b"@jsxFrag ", true)];
+        organizer.jsx_names = ([namespace, fragment_factory].into_iter().chain(elsewhere))
+            .flatten()
+            .collect();
     }
 
     for group in &groups {

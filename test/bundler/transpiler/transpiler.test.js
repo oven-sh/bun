@@ -111,6 +111,16 @@ describe("Bun.Transpiler", () => {
     ts.expectPrinted_("console.log(`\r\n\r\n\r\n`)", "console.log(`\n\n\n`);\n");
   });
 
+  it.each(["js", "ts"])("a line break after a postfix operator ends the statement (%s)", loader => {
+    const print = code => new Bun.Transpiler({ loader }).transformSync(code).trim();
+    expect(print("a++\n(b)()")).toBe("a++;\nb();");
+    expect(print("a--\n[b, c] = [c, b]")).toBe("a--;\n[b, c] = [c, b];");
+    expect(print("x = y + a++\n[b].c()")).toBe("x = y + a++;\n[b].c();");
+    expect(print("a++\n`${b}`.c()")).toBe("a++;\n`${b}`.c();");
+    expect(print("x = a++\n+ b")).toBe("x = a++ + b;");
+    expect(print("x = (a++)\n[b]")).toBe("x = (a++)[b];");
+  });
+
   it("doesn't hang indefinitely #2746", () => {
     // this test passes by not hanging
     expect(() => {

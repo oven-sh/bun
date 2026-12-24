@@ -407,7 +407,9 @@ export class Graph {
     const order = inOrder([entry]).filter(file => file.format === "esm");
     const deferred = files.flatMap(file => file.requests.flatMap(r => (r.isDeferred ? r.target : [])));
     if (deferred.length && order.some(file => file !== entry && (file.awaits || file.disposes))) return new Set<File>();
-    const required = withDependencies([...deferred, ...files.flatMap(file => this.targetsOf(file, "require"))]).union(this.#ofWorkers());
+    const required = withDependencies([...deferred, ...files.flatMap(file => this.targetsOf(file, "require"))]).union(
+      this.#ofWorkers(),
+    );
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));

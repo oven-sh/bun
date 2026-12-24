@@ -75,7 +75,9 @@ if (values.rehearse && positionals.length) {
 if (
   !positionals.length ||
   !values.outfile ||
-  extras.some(name => !["tours", "workers", "dormancy"].includes(name) && (!/^(records|caution)$/.test(name) || !values.sealed)) ||
+  extras.some(
+    name => !["tours", "workers", "dormancy"].includes(name) && (!/^(records|caution)$/.test(name) || !values.sealed),
+  ) ||
   without.some(
     name =>
       !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi)$/.test(

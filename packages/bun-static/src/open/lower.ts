@@ -247,9 +247,7 @@ export class OpenLowering extends Lowering {
     if (expected !== "%typed" || !this.snapshot.parts || !given) return;
     const native = this.code.root.native as Function;
     this.if(this.helper("hasWords", this.emit("any", [receiver])), () =>
-      this.end("ret", [
-        this.helperWith("callOnWords", [this.const(native), this.const(native.name), receiver], given),
-      ]),
+      this.end("ret", [this.helperWith("callOnWords", [this.const(native), this.const(native.name), receiver], given)]),
     );
   }
   get #detaches(): boolean {

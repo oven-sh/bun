@@ -408,7 +408,8 @@ export async function compileProgram(entry: string, signatures: string, options:
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
   const { noFunctionNames, record, profile, foresee, sealed, withWorkers } = options;
-  const wantsParts = noFunctionNames || record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
+  const wantsParts =
+    noFunctionNames || record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
   if (withWorkers && refusesSystem(options)) throw new Error("--with workers needs the system library");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");

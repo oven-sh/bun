@@ -757,7 +757,13 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare, ...zones } = this.#join(inferred.code, inferred.live, inferred.sites, gathered, traces);
+    const { code, notes, symbols, rare, ...zones } = this.#join(
+      inferred.code,
+      inferred.live,
+      inferred.sites,
+      gathered,
+      traces,
+    );
     const coldReads = this.#coldReads;
     this.#readCodeSparingly(inferred, zones);
     this.#readDataSparingly(matchers, fields.atoms);

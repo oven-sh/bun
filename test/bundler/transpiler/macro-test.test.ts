@@ -606,6 +606,40 @@ describe.concurrent("the thread that runs macros", () => {
     expect({ lines, stderr, exitCode }).toEqual({ lines: ["both both"], stderr: "", exitCode: 0 });
   });
 
+  test.each([
+    ["import()", `(await import(path)).result`],
+    ["transform()", `(await new Bun.Transpiler().transform(page)).split('"')[1]`],
+    ["Bun.build()", `(await (await build).outputs[i].text()).split('"')[1]`],
+  ])(
+    "finishes the file reads of macros while every thread that parses waits for one, with %s",
+    async (name, result) => {
+      const paths = ["./a.ts", "./b.ts", "./c.ts", "./d.ts"];
+      const { lines, stderr, exitCode } = await run(
+        {
+          // The read starts once both threads of the pool are in a call.
+          "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            const transformed = await new Bun.Transpiler().transform("read");
+            return (await Bun.file(import.meta.dir + "/text.txt").text()) + transformed.length;
+          }`,
+          "text.txt": "text",
+          ...Object.fromEntries(paths.map(path => [path, page])),
+          "index.ts": `
+          const page = ${JSON.stringify(page)};
+          const paths = ${JSON.stringify(paths)};
+          const build = ${name === "Bun.build()"} && Bun.build({ entrypoints: paths });
+          console.log((await Promise.all(paths.map(async (path, i) => ${result}))).join());`,
+        },
+        { UV_THREADPOOL_SIZE: "2" },
+      );
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["text6,text6,text6,text6"], stderr: "", exitCode: 0 });
+    },
+  );
+
   test("does not keep the process alive", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": `export function m() {\n  setInterval(() => {}, 1);\n  return "macro";\n}\n`,

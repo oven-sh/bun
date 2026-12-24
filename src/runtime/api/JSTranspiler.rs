@@ -610,6 +610,12 @@ pub(crate) struct TransformJs {
 impl jsc::JobContext for TransformTask {
     type OffThread = Self;
     type Js = TransformJs;
+    fn pool() -> &'static bun_threading::ThreadPool {
+        match VirtualMachine::get().runs_macros() {
+            true => bun_threading::WorkPool::get(),
+            false => bun_threading::WorkPool::for_parsers(),
+        }
+    }
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         TransformTask::run(this, done.ticket());
         Some(done)

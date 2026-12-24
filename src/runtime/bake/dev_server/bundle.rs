@@ -345,7 +345,7 @@ impl DevServer {
             }),
             heap_ref,
             event_loop,
-            Some(bun_threading::work_pool::WorkPool::get()),
+            Some(bun_threading::work_pool::WorkPool::for_parsers()),
             heap_ref,
         );
         bv2.bun_watcher = Some(Arc::clone(&self.bun_watcher));

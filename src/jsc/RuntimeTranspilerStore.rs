@@ -25,7 +25,7 @@ use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
 use bun_resolver::package_json::PackageJSON;
 use bun_sys::{self, Dir, Fd, File, OpenDirOptions};
-use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
 use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
@@ -691,7 +691,8 @@ impl TranspilerJob {
     fn schedule(mut self: Unique<Self>, vm: &VirtualMachine) {
         self.ticket = Some(vm.ticket());
         // SAFETY: a field of the job that `run_from_worker_thread` takes back.
-        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).work_task) };
+        WorkPool::for_parsers()
+            .schedule(unsafe { Batch::from(&raw mut (*self.into_raw()).work_task) });
     }
 
     unsafe fn run_from_worker_thread(work_task: *mut WorkPoolTask) {

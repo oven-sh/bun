@@ -810,9 +810,16 @@ COUNTED(length, V v) {
   i64 count = has_tag(v, HOST_TAG, HOST_TAG) ? host_byte_count(id_of_handle(v)) : -1;
   return count > MAX_LENGTH ? f64_V(count) : get_named(v, REALM->length_key, 0);
 }
+// See proxies.h.
+static V big_view_length(V);
+OUTLINE V exotic_length(V v) {
+  if (V length = big_view_length(v); length != HOLE) return length;
+  TAIL counted<length_counted>(v);
+}
 static V part_length(V v) {
   if (is_tagged(v, ARRAY_TAG, BYTES_TAG) ? !(SHAPE((Body*)(v + 16))->flags & IRREGULAR) : is_text(v)) return f64_V(LEN(v));
   if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG)) IF_REMEMBERED(v, parts.length_key, found) return found;
+  if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && SHAPE((Body*)(v + 4))->flags & EXOTIC) TAIL exotic_length(v);
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
@@ -895,8 +902,12 @@ OUTLINE V get_by_integer(V v, V name, u64 integer, V, V, V) {
   if (V found = get_unremembered(start_of(v), 2 * integer + 1); LIKELY(found != HOLE)) return keep(v), found;
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
+// See proxies.h.
+OUTLINE V get_exotic_element(V v, V name, u64 index, V, V, V);
+static B set_exotic_element(V v, u64 index, V value);
 OUTLINE V search_numbered(V v, V name, u64 index, V, V, V) {
   Shape* s = shape_of(V_P(v));
+  if (s->flags & EXOTIC) TAIL get_exotic_element(v, name, index, 0, 0, 0);
   i64 at = s->has_heap_keys && !(s->flags & UNIQUE) && !(known_summary(s) & WATCHED) ? -1 : shape_find(s, 2 * index + 1);
   // The collector would take two larger positions for an address.
   if (at >= 0 && s->count <= std::size(index_positions)) last_position(s, index) = at;
@@ -1053,7 +1064,7 @@ template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
   TAIL counted<otherwise>(v, name, value);
 }
 template<auto otherwise> OUTLINE V set_by_integer(V v, V name, V value) {
-  if (append_index((Body*)(v + 4), V_i64(name), value) || LIKELY(set_unremembered((Body*)(v + 4), 2 * V_i64(name) + 1, value, false))) return keep(v), 0;
+  if (append_index((Body*)(v + 4), V_i64(name), value) || LIKELY(set_unremembered((Body*)(v + 4), 2 * V_i64(name) + 1, value, false)) || set_exotic_element(v, V_i64(name), value)) return keep(v), 0;
   TAIL counted<otherwise>(v, name, value);
 }
 // After an assignment. If that has added a lasting key to a shared shape, it gets a memo.

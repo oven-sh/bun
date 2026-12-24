@@ -154,12 +154,11 @@ for (const [kind, test] of Object.entries({
   External: () => false,
   CryptoKey: x => hasBrand(x, "CryptoKey"),
   KeyObject: x => hasBrand(x, "KeyObject"),
-  Float16Array: () => false,
   TypedArray: x => $is(x, "typed") || $hasOwn(x, "$$words"),
   ...Object.fromEntries([
-    ...["BigInt64Array", "BigUint64Array"].map(name => [
+    ...["BigInt64Array", "BigUint64Array", "Float16Array"].map(name => [
       name,
-      x => $hasOwn(x, "$$words") && x[Symbol.toStringTag] === name,
+      x => $hasOwn(x, "$$words") && x.$$handler.name === name,
     ]),
     ..."Int8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64"
       .split(" ")
@@ -250,7 +249,18 @@ Object.assign(SYSTEM, {
   /** The typed array behind a DataView. */
   viewedBy: o => ($is(o, "object") && $hasOwn(o, "$$view") ? o.$$view : undefined),
   isDetached: o => !!($is(o, "typed") ? o.$$buffer : o)?.$$detached,
-  setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
+  /** Without `isSigned`, its handler reads and writes the elements. */
+  newView(target, handler, words, isSigned, makeReal) {
+    const slots = $any([target, handler, words, isSigned, makeReal]);
+    const view = $c_dyn_big_view(objectOnly(slots));
+    if (view !== slots) return view;
+    // There is no room for another shared shape.
+    const proxy = newProxy(target, handler);
+    return ((proxy.$$words = $any(words)), (proxy.$$isSigned = isSigned), makeSlot(proxy, makeReal));
+  },
+  slotsOfView: o => [o.$$target, o.$$handler],
+  addHiddenSlot: o => void (objectOnly(o).$$isUnusual = true),
+  sortWords: (words, isSigned) => $c_typed_sort_words(viewOnly(words), isSigned ? 1 : 0),
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
   localBytes: x => localBytes(x, true),

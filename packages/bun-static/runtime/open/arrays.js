@@ -483,6 +483,10 @@ const checkAttached = view =>
 const NO_VIEW = "Receiver should be a typed array view";
 const NO_VIEW_AT_ALL = `${NO_VIEW} but was not an object`;
 const viewOnly = x => ($is(x, "typed") ? x : throwTypeError($is(x, "object") ? NO_VIEW : NO_VIEW_AT_ALL));
+/** Whether it is one of the proxies of system/views.js. */
+const hasWords = x => __inParts && $is(x, "object") && $hasOwn(x, "$$words");
+const hasBigInts = x => hasWords(x) && x.$$handler.name !== "Float16Array";
+const callOnWords = (f, name, view, ...args) => view.$$handler.callMember(f, name, view, args);
 const attachedView = x => (checkAttached(viewOnly(x)), viewOnly(x));
 const copyOfView = view => new VIEWS[view.$$kindOfArray](view);
 function binarySpecies(o, otherwise) {
@@ -495,7 +499,7 @@ function binarySpecies(o, otherwise) {
 }
 function checkedView(made, length, name = "prototype.slice") {
   "use shared";
-  if (!$is(made, "typed") && !($is(made, "host") && ArrayBuffer.isView(made)))
+  if (!$is(made, "typed") && !hasWords(made) && !($is(made, "host") && ArrayBuffer.isView(made)))
     throwTypeError(
       name === "from"
         ? "Receiver should be a typed array view"
@@ -514,6 +518,7 @@ const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
 const ANY_VIEW = {
   slice(x, args) {
+    if (hasWords(x)) return callOnWords(TypedArray.prototype.slice, "slice", x, ...args);
     const view = attachedView(x);
     const { length } = view;
     const from = relative(nth(args, 0), length, 0);
@@ -530,6 +535,7 @@ const ANY_VIEW = {
     return out;
   },
   subarray(x, args) {
+    if (hasWords(x)) return callOnWords(TypedArray.prototype.subarray, "subarray", x, ...args);
     const view = viewOnly(x);
     const [{ length }, buffer] = [view, bufferOf(view)];
     const from = relative(nth(args, 0), length, 0);
@@ -539,12 +545,14 @@ const ANY_VIEW = {
     return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
   },
   map(x, args) {
+    if (hasWords(x)) return callOnWords(TypedArray.prototype.map, "map", x, ...args);
     const [{ length }, f] = [attachedView(x), viewCallback(nth(args, 0), "map")];
     const out = viewOfSpecies(viewOnly(x), length);
     for (let i = 0; i < length; i++) out[i] = $call(f, nth(args, 1), x[i], i, x);
     return out;
   },
   filter(x, args) {
+    if (hasWords(x)) return callOnWords(TypedArray.prototype.filter, "filter", x, ...args);
     const [{ length }, f, items] = [attachedView(x), viewCallback(nth(args, 0), "filter"), []];
     for (let i = 0, item; i < length; i++) if ($call(f, nth(args, 1), (item = x[i]), i, x)) $push(items, item);
     const out = viewOfSpecies(viewOnly(x), items.length);
@@ -618,6 +626,7 @@ implement(TypedArray.prototype, {
       : lengthOfList(source ?? toObject(source));
     if (length > room) throw new RangeError("Range consisting of offset and length are out of bounds");
     if ($is(source, "typed")) return $c_typed_convert(this, this.$$format, at, source, source.$$format);
+    if (hasBigInts(source)) throwTypeError("Content types of source and destination typed arrays are different");
     const done = isDynamicArray(source) && $isRegular(source) ? $c_dyn_copy_numbers(this, at, source) : 0;
     for (let i = done; i < length; i++) this[at + i] = +source[i];
   },

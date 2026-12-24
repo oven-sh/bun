@@ -1415,6 +1415,8 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoom(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
+    if (__open && !$is(source, "indexed") && hasBigInts(source))
+      throwTypeError("Content types of source and new typed array are different");
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");

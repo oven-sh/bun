@@ -56,6 +56,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   hypot3: native("ddd", DOUBLE),
   typed_move: native("titiii", VOID),
   typed_sort: native("ti", VOID),
+  typed_sort_words: native("ti", VOID),
   typed_find: native("tidii", POSITION),
   typed_convert: native("tiiti", VOID),
   typed_reverse: native("ti", VOID),

@@ -101,6 +101,13 @@ static void typed_sort(P view, u64 format) {
     else sort_in(items, [=] { sort_many(items, count); });
   });
 }
+// Of an Int32Array whose pairs are BigInts.
+static void typed_sort_words(P view, u64 is_signed) {
+  if (TAG(view) != I32_TAG) return;
+  std::span items((u64*)DATA(view), LEN(view) / 2);
+  auto flip = [&] { for (u64& x : items) x ^= is_signed << 63; };
+  flip(), sort_many(items.data(), items.size()), flip();
+}
 // Fills an Int32Array with the positions of as many strings, in their order.
 static void text_order(P order, P list) {
   struct Item { u64 start; R text; u32 position; } few[32];

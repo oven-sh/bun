@@ -1276,6 +1276,7 @@ INLINE P plain_target(P o) {
 }
 // See proxies.h. They give a hole for what is left to the prelude.
 static V get_in_proxy(P, Key, V receiver), has_in_proxy(P, Key), set_in_proxy(P, Key, V value, V receiver, B may_refuse);
+static V big_view_member(P, Key);
 OUTLINE V get_slowly(P start, Key key, V receiver) {
   if (P target = plain_target(start); target && is_atom(key) && !is_hidden(key)) {
     // That one never changes, so the target is as good as a prototype.
@@ -1292,6 +1293,7 @@ OUTLINE V get_slowly(P start, Key key, V receiver) {
   i64 n = -1;
   for (; o; o = next_holder(o, key)) {
     if (UNLIKELY(shape_of(o)->flags & EXOTIC) && !is_hidden(key)) {
+      if (V member = HAS_PARTS && P_V(o) == receiver ? big_view_member(o, key) : HOLE; member != HOLE) return member;
       V found = HAS_PARTS ? get_in_proxy(o, key, receiver) : HOLE;
       return found != HOLE ? found : hook(ON_GET, P_V(o), key_value(key), receiver);
     }

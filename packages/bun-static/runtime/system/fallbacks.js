@@ -153,9 +153,10 @@ function construct(C, a, b, c) {
     const length = Math.trunc(a) || 0;
     if (length >= 0 && length <= 2 ** 29) return $optional("./threads").sharedBuffers().newSharedBuffer(length);
   }
-  if (C === SharedArrayBuffer && isCount(a) && a < 2 ** 28 && b === undefined && !$prelude.engineLeads())
+  if (C === SharedArrayBuffer && isCount((a ??= 0)) && a < 2 ** 28 && b === undefined && !$prelude.engineLeads())
     return $prelude.newSharedBuffer(a);
-  if (C === BigInt64Array || C === BigUint64Array) return require("./memory").newBigView(C, a, b, c);
+  if (C === BigInt64Array || C === BigUint64Array) return $optional("./views")?.newBigView(C, a, b, c);
+  if (C === Float16Array && a === undefined) return $optional("./views")?.emptyFloat16Array();
 }
 
 /** The prelude only reads digits that are regular, and names of encodings in lower case. */

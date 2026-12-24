@@ -183,7 +183,7 @@ pub(crate) fn has_label<'a>(e: Expr<'a>, labels: &[Label], f: &Formatter<'a>) ->
         Some(_) => Label::Embed,
         None => Label::EmbedWithoutHug,
     };
-    let parse = || super::can_be_parsed(&text, parser);
+    let parse = || !has_slash_to_keep(&text, parser) && super::can_be_parsed(&text, parser);
     labels.contains(&label) && (f.context()).template_parses(quasi, TemplateLanguage::Html, parse)
 }
 
@@ -332,7 +332,10 @@ fn keeps_substitution_count(
 
 /// True if a value without quotes ends at a `/>`. `htm` closes `<a b=c/>` there, and an HTML parser takes the `/` for a part of
 /// the value.
-fn has_slash_to_keep(text: &[u8]) -> bool {
+fn has_slash_to_keep(text: &[u8], parser: Parser) -> bool {
+    if parser != Parser::Html {
+        return false;
+    }
     let before_last = strings::last_index_of(text, b"/>").map(|at| &text[..at]);
     (before_last
         .into_iter()
@@ -362,7 +365,7 @@ pub(crate) fn write_template<'a>(
     }
     let counter = f.options().html_template_depth;
     let text = text_with_placeholders(template, counter);
-    if parser == Parser::Html && has_slash_to_keep(&text) {
+    if has_slash_to_keep(&text, parser) {
         return false;
     }
     let text = match f.options().tailwind.as_deref() {

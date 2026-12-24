@@ -3571,6 +3571,13 @@ function f(a, b, c, d) {}
       expect(result.exitCode).toBe(0);
     });
 
+    test("the code around such a template is laid out as around any other template", async () => {
+      const files = { "a.js": "a(html`<br class=c/>\n<p></p>`);\nb = () => html`<br class=c/>\n<p></p>`;\n" };
+      const result = await formatChecked(files, [], { reads: ["a.js"] });
+      expect(result.files).toEqual(files);
+      expect(result.exitCode).toBe(0);
+    });
+
     test("a tag without blanks before /> has no such value", async () => {
       const result = await formatChecked({ "a.js": 'a = html`<i f="g"><br/></i>`;\n' }, [], { reads: ["a.js"] });
       expect(result.files).toEqual({ "a.js": 'a = html`<i f="g"><br /></i>`;\n' });

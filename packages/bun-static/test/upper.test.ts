@@ -102,6 +102,22 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
+    "refuses to grow a map, whether or not a limit lets it begin, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const ballast = Array.from({ length: +process.argv[2] }, () => new Array(1e6).fill(0.5));
+          const map = new Map();
+          try { for (let n = 0; ; n++) map.set(n, n); } catch (error) { console.log(error.name, ballast.length, map.size > 1e5); }`,
+      });
+      await build(cwd, "main.js", without);
+      for (const [limit, count] of [[34e5, 300], [45e5, 440]])
+        expect(await run(cwd, ["sh", "-c", `ulimit -d ${limit}; ./main ${count}`])).toBe(`RangeError ${count} true`);
+    },
+    600_000,
+  );
+
   test.skipIf(totalmem() < 15 * 2 ** 30)(
     "refuses a body whose number does not fit at its end",
     async () => {

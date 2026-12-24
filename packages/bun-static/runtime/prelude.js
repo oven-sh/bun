@@ -365,7 +365,7 @@ function padFar(s, length, filler, atEnd) {
   const unit = filler === undefined ? " " : `${filler}`;
   return unit ? ($c_str_pad(s, unit, $min(length, 2 ** 31) >>> 0, atEnd) ?? throwTooLong()) : s;
 }
-/** For a list that is about to be made, with elements as large as the engine's. Without a limit on the process, it is just tried. */
+/** For a list that is about to be made, with elements as large as the engine's. While the heap can grow, it is just tried. */
 function needRoomForList(count) {
   "use shared";
   "use rare";
@@ -1691,6 +1691,11 @@ const tableMethods = {
     const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size >= (this.$$buckets ? 1 : FEW_KEYS) ? 15 : 3)));
     const old = this.$$table;
     const before = bucketsOf(old);
+    // The lists will soon double too, where nothing can be refused. To do that here raises the peak, so only if room is short.
+    if (buckets > 2 ** 17 && buckets > before && $c_exceeds_limit((4 * buckets) >>> 0)) {
+      (needRoomForList(buckets), $reserve(keys, buckets));
+      if (this.$$values) (needRoomForList(buckets), $reserve(this.$$values, buckets));
+    }
     const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
     const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
     if (buckets === before) for (let i = 0; i < buckets; i++) table[i] = 0;

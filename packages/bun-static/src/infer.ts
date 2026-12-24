@@ -1657,7 +1657,8 @@ export class Inference {
     if (c.name === "a method of Object.prototype" && c.inherited)
       c = this.classOf(this.snapshot.prelude(i.op === "new" ? "constructInherited" : "callInherited"));
     // Leaving every such call to the engine would expose the arguments of any function that comes out of a table.
-    else if (c.inherited && !this.#callsComputed(i)) c = this.classOf(this.snapshot.prelude("throwLeftOut"));
+    else if (c.inherited && !this.#callsComputed(i))
+      c = this.classOf(this.snapshot.prelude(i.op === "call" ? "callLeftOut" : "throwLeftOut"));
     else if (i.op === "new" && !this.snapshot.open && this.snapshot.prelude("WRAPPERS").has(c.singleton))
       c = this.classOf(this.snapshot.prelude("WRAPPERS").get(c.singleton));
     else if (i.x?.super && !this.snapshot.open && c.singleton === this.snapshot.realm.Object)

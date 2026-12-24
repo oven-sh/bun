@@ -1603,6 +1603,83 @@ const callInherited = function callee(x) {
   }
   if (this == null || callee.name.startsWith("__define")) throwTypeError("invalid getter usage");
 };
+/**
+ * A call of "a built-in method" other than right where it was found. These only read, and see no argument but primitives.
+ * To store an argument or to call one would widen the types of every program that calls what comes out of a table.
+ */
+const callLeftOut = function callee(a, b) {
+  "use rare";
+  if (typeof this === "string") return callOnString(nameIn("String", callee), this, simpleOnly(a), simpleOnly(b));
+  if (typeof this === "number") return callOnNumber(nameIn("Number", callee), this, simpleOnly(a));
+  if ($is(this, "object") && !$is(this, "remote") && $hasOwn(this, "$$time"))
+    return callOnDate(nameIn("Date", callee), +this.$$time);
+  if (!$is(this, "array")) return throwLeftOut();
+  // prettier-ignore
+  switch (nameIn("Array", callee)) {
+    case "at": return $call(Array.prototype.at, this, simpleOnly(a));
+    case "includes": return $call(Array.prototype.includes, this, simpleOnly(a), simpleOnly(b));
+    case "indexOf": return $call(Array.prototype.indexOf, this, simpleOnly(a), simpleOnly(b));
+    case "slice": return $call(Array.prototype.slice, this, simpleOnly(a), simpleOnly(b));
+    case "join": return $call(Array.prototype.map, this, simpleOnly).join(simpleOnly(a));
+  }
+  return throwLeftOut();
+};
+const nameIn = (type, method) => (method.$$path.startsWith(`["${type}",["value","prototype"]`) ? method.name : "");
+const simpleOnly = x => ($is(x, "object") || typeof x === "symbol" || typeof x === "bigint" ? throwLeftOut() : x);
+function callOnString(name, s, a, b) {
+  "use rare";
+  "use shared";
+  // prettier-ignore
+  switch (name) {
+    case "toString": case "valueOf": return s;
+    case "toUpperCase": return s.toUpperCase();
+    case "toLowerCase": return s.toLowerCase();
+    case "trim": return s.trim();
+    case "trimStart": return s.trimStart();
+    case "trimEnd": return s.trimEnd();
+    case "at": return s.at(a);
+    case "charAt": return s.charAt(a);
+    case "charCodeAt": return s.charCodeAt(a);
+    case "codePointAt": return s.codePointAt(a);
+    case "repeat": return s.repeat(a);
+    case "slice": return s.slice(a, b);
+    case "substring": return s.substring(a, b);
+    case "substr": return s.substr(a, b);
+    case "indexOf": return s.indexOf(a, b);
+    case "lastIndexOf": return s.lastIndexOf(a, b);
+    case "includes": return s.includes(a, b);
+    case "startsWith": return s.startsWith(a, b);
+    case "endsWith": return s.endsWith(a, b);
+    case "padStart": return s.padStart(a, b);
+    case "padEnd": return s.padEnd(a, b);
+    case "split": return s.split(a, b);
+    case "replace": return s.replace(a, b);
+    case "replaceAll": return s.replaceAll(a, b);
+  }
+  return throwLeftOut();
+}
+/** Local time would bring the engine into the executable. */
+function callOnDate(name, time) {
+  "use rare";
+  "use shared";
+  if (name === "getTime" || name === "valueOf") return time;
+  if (name === "toISOString" || name === "toUTCString") return textOfDate(time, name === "toISOString");
+  if (!name.startsWith("getUTC")) return throwLeftOut();
+  return time === time ? dateField(time, DATE_FIELDS.indexOf(name.slice(6))) : NaN;
+}
+function callOnNumber(name, x, a) {
+  "use rare";
+  "use shared";
+  // prettier-ignore
+  switch (name) {
+    case "valueOf": return x;
+    case "toString": return x.toString(a);
+    case "toFixed": return x.toFixed(a);
+    case "toPrecision": return x.toPrecision(a);
+    case "toExponential": return x.toExponential(a);
+  }
+  return throwLeftOut();
+}
 const constructInherited = function callee(x) {
   return callee.name === "Object" ? Object(x) : throwNoConstructor();
 };

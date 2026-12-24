@@ -1262,6 +1262,12 @@ impl Values {
         &self.nodes[id as usize]
     }
 
+    /// True if the last node of the value `root` is a comma, which belongs to no group.
+    pub(crate) fn ends_with_comma(&self, root: ValueId) -> bool {
+        let value = self.node(self.node(root).group);
+        self.node(value.last_child).kind == ValueKind::Comma
+    }
+
     pub(crate) fn text(&self, (start, end): Span) -> &[u8] {
         self.text
             .get(start as usize..end as usize)

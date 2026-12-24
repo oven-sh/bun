@@ -4460,7 +4460,14 @@ describe.concurrent("bun fmt", () => {
         ],
         ["#FFF   RED", "#FFF RED", "#FFF RED", "#fff RED"],
         ["#FFF,\n     #EEE", "#FFF, #EEE", "#FFF, #EEE", "#fff, #eee"],
+        ["0 0 1px red,", "0 0 1px red,", "0 0 1px red,", "0 0 1px red"],
+        ["a,  b ,", "a, b,", "a, b,", "a, b"],
+        [",", ",", ",", ""],
+        ["a\\,", "a\\,", "a\\,", "a\\"],
+        ["a,   !important", "a, !important", "a, !important", "a !important"],
         // Prettier is right about these.
+        ["a\\'b,", "a\\'b,", "a\\'b,", null],
+        ["{ /* a */ b },", "{ /* a */ b },", "{ /* a */ b },", null],
         ["a  b", "a b", "a b", null],
         ["a /* c */  b", "a /* c */ b", "a /* c */ b", null],
         ["1px   2px", "1px 2px", "1px 2px", null],
@@ -4508,6 +4515,13 @@ describe.concurrent("bun fmt", () => {
           Object.fromEntries(names.map(name => [name, `a {\n  --x: ${afterAsOxfmt};\n}\n`])),
         );
         expect(asOxfmt.exitCode).toBe(0);
+      });
+
+      test("a comma at the end of a line comment isn't part of it", async () => {
+        const [before, after] = ["a {\n  --x: b // c,\n}\n", "a {\n  --x: b; // c,\n}\n"];
+        const result = await format({ "a.less": before, "a.scss": before }, [], { reads: ["a.less", "a.scss"] });
+        expect(result.files).toEqual({ "a.less": after, "a.scss": after });
+        expect(result.exitCode).toBe(0);
       });
 
       // In a value that doesn't fit on the line, no line ends after a comma that has no space after it. Each row is the

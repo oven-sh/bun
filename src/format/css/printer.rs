@@ -836,6 +836,10 @@ impl<'a> Printer<'a, '_> {
                         printer.sink.start_without_lines();
                     }
                     printer.print_value(statement, *value, None);
+                    // `var(--a) b` needs the comma of `--a: c,`. Prettier and oxfmt drop it.
+                    if statement.is_custom_property() && statement.values.ends_with_comma(*value) {
+                        printer.sink.token(",");
+                    }
                     if is_without_lines {
                         printer.sink.end_without_lines();
                     }

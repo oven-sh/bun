@@ -570,11 +570,13 @@ private:
              * own write calls. */
             if constexpr (!IsNodeHttp) {
                 ((AsyncSocket<SSL> *) s)->cork();
-                httpContextData->noteRequest((us_socket_t *) s, httpRequest);
             }
 
             /* Route the method and URL */
             httpContextData->router.getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
+            if constexpr (!IsNodeHttp) {
+                httpContextData->routing = {(HttpResponse<SSL> *) s, httpRequest};
+            }
             std::string_view path = httpRequest->getUrlForRouting();
             if constexpr (IsNodeHttp) {
                 /* `CONNECT ?x`. The answer below would not wait for the responses ahead of it. */
@@ -589,7 +591,7 @@ private:
             }
 
             if constexpr (!IsNodeHttp) {
-                httpContextData->noteRequest((us_socket_t *) s, nullptr);
+                httpContextData->routing.httpResponse = nullptr;
             }
 
             /* We differ between closed and upgraded below */
@@ -650,7 +652,6 @@ private:
             }
 
             if constexpr (!IsNodeHttp) {
-                httpContextData->noteBody((us_socket_t *) user, data, fin);
                 if (fin && data.length && (httpResponseData->state & HttpResponseData<SSL>::HTTP_ONLY_REQUEST) && data.data + data.length == httpContextData->parsing->endOfRead) [[unlikely]] {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
                 }
@@ -683,6 +684,10 @@ private:
                         ((HttpResponse<SSL> *) user)->resetTimeout();
                         httpResponseData->received_bytes_per_timeout = 0;
                     }
+                }
+
+                if constexpr (!IsNodeHttp) {
+                    httpContextData->noteBody((us_socket_t *) user, data, fin);
                 }
 
                 /* We might respond in the handler, so do not change timeout after this */

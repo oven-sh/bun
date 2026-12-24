@@ -81,7 +81,7 @@ private:
     struct Parse {
         struct us_socket_t *socket;
         const char *endOfRead;
-        /* Bun.serve: where the latest piece of a body ends, or else the start of the read. */
+        /* Bun.serve: where the latest piece that a body handler got ends, or else the start of the read. */
         const char *position;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
@@ -89,11 +89,10 @@ private:
         bool upgradeBodyEnded = false;
         /* Bun.serve: that piece completes a Content-Length. */
         bool isAtEndOfBody = false;
-        /* Bun.serve: the request whose handler runs. */
-        HttpRequest *request = nullptr;
 
-        /* npos if the latest request doesn't seem to end in this read. Chunks aren't parsed for this, so it frames nothing. */
-        size_t bytesBehindRequest() const {
+        /* npos if the latest request doesn't seem to end in this read. Chunks aren't parsed for this, so it frames nothing.
+         * `request` is nullptr once its handler has returned. */
+        size_t bytesBehindRequest(HttpRequest *request) const {
             constexpr size_t npos = std::string_view::npos;
             const std::string_view rest = request ? request->getBytesAfterHead() : std::string_view(position, endOfRead);
             if (!request && isAtEndOfBody) {
@@ -113,6 +112,8 @@ private:
     };
     /* nullptr outside a parse. */
     Parse *parsing = nullptr;
+    /* Bun.serve: has no response unless a request's handler runs. The router forgets its own in a reload. */
+    RouterData routing = {};
 
     HttpRouter<RouterData> router;
     /* Set by enableNodeHttpCompat(). A socket only has socketData in such a context. */
@@ -154,17 +155,13 @@ public:
     }
 
     /* A handler that runs the event loop can leave no parse behind. */
-    void noteRequest(struct us_socket_t *s, HttpRequest *request) {
-        if (isParsing(s)) {
-            parsing->request = request;
-            parsing->isAtEndOfBody = false;
-        }
-    }
-
     void noteBody(struct us_socket_t *s, std::string_view piece, bool fin) {
-        if (!piece.empty() && isParsing(s)) {
+        if (!isParsing(s)) {
+            return;
+        }
+        parsing->isAtEndOfBody = fin && !piece.empty();
+        if (!piece.empty()) {
             parsing->position = piece.data() + piece.size();
-            parsing->isAtEndOfBody = fin;
         }
     }
 

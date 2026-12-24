@@ -409,7 +409,8 @@ public:
         HttpResponseData<SSL> *data = getHttpResponseData();
         auto *context = HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this);
         if (context->isParsing((us_socket_t *) this)) {
-            const size_t rest = context->parsing->bytesBehindRequest();
+            const auto [response, request] = context->routing;
+            const size_t rest = context->parsing->bytesBehindRequest(response == this ? request : nullptr);
             if (rest) {
                 return rest != std::string_view::npos;
             }

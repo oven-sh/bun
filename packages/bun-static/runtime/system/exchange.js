@@ -810,6 +810,7 @@ class Exchange {
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => this.hold(false);
     this.source.onWaitForEnd = () => {
+      if (this.failure) this.endSoon();
       if (this.link?.dozer) this.wake();
       if (this.link?.user === this) this.hold(true);
     };
@@ -1060,7 +1061,7 @@ class Exchange {
     if (this.link && this.plan.signal?.aborted) $prelude.soon(() => {});
     this.finish(false, error);
     if (!this.source) return this.result.reject(error);
-    if (!isUrgent && !this.source.feed) return this.deliver();
+    if (!isUrgent && (!this.source.feed || this.source.hasMoved)) return this.deliver();
     this.unreadSize = this.unread.length = 0;
     this.decoder = this.firstPiece = this.decoder?.close();
     if (!this.source.accepts()) return;

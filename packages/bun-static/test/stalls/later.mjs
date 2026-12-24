@@ -62,7 +62,7 @@ async function main(name) {
     const reads = readMany();
     spin(500);
     if (name === "unlinked") unlinkSync("all/large");
-    else if (name === "removed") rmSync("all/", { recursive: true });
+    else if (name === "removed") rmSync(process.cwd() + "/./all/", { recursive: true });
     else await rename("all", "other");
     return "" + (await reads);
   }

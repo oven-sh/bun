@@ -164,3 +164,11 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([output, "threads"])).toEqual(printed("1000 false false"));
   });
 });
+
+test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(
+  "a busy server leaves its files to threads",
+  async () => {
+    const output = await build("busy.mjs", "--without inference --file-calls threads");
+    for (const size of ["small", "large"]) expect([size, await run([output, size])]).toEqual([size, printed("true")]);
+  },
+);

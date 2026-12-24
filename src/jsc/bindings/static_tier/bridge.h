@@ -472,13 +472,18 @@ static u64 bytes_behind(JSObject* o) {
 constexpr u8 CRUMB = 255;
 INLINE B is_crumb(u64 id) { return BRIDGE.accesses[id] == CRUMB; }
 INLINE u64 host_weight(u64 id) { return (is_crumb(id) ? 0 : WRAPPER_BYTES / 4) + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
+INLINE void note_crumb(u32 id) {
+  BRIDGE.accesses[id] = CRUMB;
+  if (++BRIDGE.crumbs > (STRESSING ? 16 : 1 << 17) && --BRIDGE.hosts.skipped < 0) BRIDGE.hosts.newcomers.append(id);
+}
+RARE void park_newcomers(void);
 static i32 host_id(JSObject* o) {
   if (i32 known = BRIDGE.hosts.id_of(o)) return known;
   if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.add_slot(), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
   i32 id = BRIDGE.free_ids.takeLast();
   BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
   u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
-  if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) BRIDGE.accesses[id] = CRUMB, BRIDGE.crumbs++;
+  if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) note_crumb(id);
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
   return id;
 }
@@ -898,6 +903,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   }
   if (BRIDGE.turns % 16 == 0) watch_memory();
   if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
+  if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
   B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;

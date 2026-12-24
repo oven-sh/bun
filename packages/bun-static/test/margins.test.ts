@@ -64,6 +64,24 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
     );
   });
 
+  describe.if(without !== "inference" && !isASAN)("with handles", () => {
+    test("a large heap that only grows is not marked again and again", async () => {
+      await build("growing", "growing");
+      const [isWhole, ratio] = await run(["./growing"], { BUN_STATIC_MEMORY_MB: "1000" });
+      expect(isWhole).toBe("true");
+      expect(+ratio).toBeLessThan(1.7);
+    }, 300_000);
+    test("the search for cycles takes no memory for each object of a tree", async () => {
+      await build("held", "held");
+      const [isWhole, peak] = await run(["./held"], { BUN_STATIC_MEMORY_MB: "1000" });
+      expect(isWhole).toBe("true");
+      expect(+peak).toBeLessThan(1000);
+    }, 300_000);
+    test("small chunks that pile up are parked before memory is short", async () => {
+      expect(+(await run(["./chunks", "chunks", "1"], { BUN_STATIC_MEMORY_MB: "8000" }))[1]).toBeLessThan(300);
+    }, 120_000);
+  });
+
   for (const [program, limits] of Object.entries(LIMITS))
     describe.each(Object.entries(limits))("%s", (name, usual) => {
       const limit = OWN_LIMITS[without][name] ?? usual;

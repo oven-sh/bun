@@ -111,12 +111,28 @@ static void consider_parking(auto&& ids, u64 least, auto park) {
   if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
   if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
-  for (auto slot : hosts.slots)
-    if (u64 form = slot.has_object() ? hosts.form_of(slot.object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
+  for (u32 id : ids)
+    if (u64 form = hosts[id].has_object() ? hosts.form_of(hosts[id].object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
   // The identity of a weak key matters.
   JSC::MarkedArgumentBuffer keys;
   if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;
-  hosts.park(count, i64_max(known_level.left / 2, 4 << 20));
+  park(count);
+}
+RARE void park_hosts(void) {
+  u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11);
+  consider_parking(std::views::iota(0ul, BRIDGE.hosts.size()), least, [](u64 count) { BRIDGE.hosts.park(count, i64_max(known_level.left / 2, 4 << 20)); });
+}
+// Otherwise the engine would mark them again and again, and their index would outgrow the caches.
+RARE void park_newcomers(void) {
+  Hosts& hosts = BRIDGE.hosts;
+  auto start = MonotonicTime::now();
+  u64 count = hosts.newcomers.size(), parked = 0;
+  consider_parking(hosts.newcomers, count / 4, [&](u64) { parked = hosts.park_newcomers(); });
+  // A single collection may have been a full one, or have come too late.
+  hosts.failures = STRESSING || (MonotonicTime::now() - start).microseconds() < parked ? 0 : i64_min(hosts.failures + 1, 10);
+  hosts.skipped = count * ((1 << hosts.failures) / 8), hosts.newcomers.shrink(0);
+  // Those that came first or were missed take a full collection.
+  if ((hosts.parked_young += parked) > hosts.size() / 2 + engine_size() / 64 && hosts.indexed > 1 << 15) hosts.parked_young = 0, park_hosts();
 }
 // On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
 RARE void relieve_both(void) {

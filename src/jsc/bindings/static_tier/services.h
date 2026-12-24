@@ -215,11 +215,15 @@ INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {
   auto* view = o && o->type() == JSC::Uint8ArrayType ? uncheckedDowncast<JSC::JSArrayBufferView>(o) : nullptr;
   return view && !view->isResizableOrGrowableShared() && view->lengthRaw() < INT32_MAX ? view : nullptr;
 }
-static i64 host_byte_count(u64 id) { return plain_bytes(id) ? plain_bytes(id)->lengthRaw() : -1l; }
-static i64 host_byte(u64 id, u64 n) { return plain_bytes(id) && n < plain_bytes(id)->lengthRaw() ? ((u8*)plain_bytes(id)->vector())[n] : -1; }
+static i64 host_byte_count(u64 id) { return BRIDGE.hosts[id].is_parked() ? BRIDGE.hosts[id].length() : plain_bytes(id) ? plain_bytes(id)->lengthRaw() : -1l; }
+static i64 host_byte(u64 id, u64 n) {
+  if (auto& slot = BRIDGE.hosts[id]; slot.is_parked()) return n < slot.length() ? ((u8*)slot.bytes())[n] : -1;
+  return plain_bytes(id) && n < plain_bytes(id)->lengthRaw() ? ((u8*)plain_bytes(id)->vector())[n] : -1;
+}
 
 // Of such bytes or of an array, or -1.
 static i64 host_length(u64 id) {
+  if (BRIDGE.hosts[id].is_parked()) return BRIDGE.hosts[id].length();
   JSObject* o = BRIDGE.hosts[id].get();
   u64 length = o && JSC::isJSArray(o) ? uncheckedDowncast<JSC::JSArray>(o)->length() : host_byte_count(id);
   return length <= MAX_LENGTH ? length : -1l;

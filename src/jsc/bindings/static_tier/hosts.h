@@ -3,7 +3,7 @@
 
 // The engine's collector reads it while this thread is stopped.
 struct Hosts final : JSC::HeapObserver {
-  // If memory is short, a small Buffer or Uint8Array that only its handle leads to is parked: the object goes, and its bytes stay here.
+  // If memory is short or they pile up, a small Buffer or Uint8Array that only its handle leads to is parked: the object goes, and its bytes stay here.
   static constexpr u64 MAX_PARKED = 511, MAX_IN_SLOT = 6;
   // A parked one has a set bit, whether it is a Buffer, its length, and from the third byte on its bytes or their address.
   struct Slot {
@@ -26,9 +26,16 @@ struct Hosts final : JSC::HeapObserver {
   // These are parked for a trial, and no collection has taken their objects yet.
   struct [[gnu::packed]] Trial { JSObject* object; u32 id; };
   WTF::Vector<Trial> trials;
+  // The ids of those that may be parked while they are young. If that has not paid, so many are left alone first.
+  WTF::Vector<u32> newcomers;
+  i64 skipped = 0, failures = 0;
+  // How many have been parked that way since the older ones were tried.
+  u64 parked_young = 0;
   // Which runs of slots have been set since the latest collection. The objects of the others are old.
   static constexpr u64 RUN = 256;
   WTF::Vector<u8> young;
+  // Which of them may have an object.
+  WTF::Vector<u8> occupied;
   // By id. There is no object 0.
   WTF::Vector<Slot> slots;
   // These stay for good.
@@ -61,9 +68,18 @@ struct Hosts final : JSC::HeapObserver {
     i32 entry = index[place_of(o)];
     return entry < 0 ? ~builtins[~entry].position : entry;
   }
+  // Calls the function with the id of each object in these runs.
+  void each_object(const WTF::Vector<u8>& runs, auto use) {
+    for (u64 run = 0; const u8* found = run < runs.size() ? (const u8*)memchr(&runs[run], true, runs.size() - run) : nullptr; run++) {
+      B has_any = false;
+      for (u64 id = (run = found - runs.begin()) * RUN, end = std::min(id + RUN, size()); id < end; id++)
+        if (slots[id].has_object()) has_any = true, use(id);
+      occupied[run] = has_any;
+    }
+  }
   // The old one goes first.
-  NEVER_INLINE void grow_index(void) {
-    index.clear(), index.fill(0, std::max<u64>(256, indexed * (indexed < 1 << 16 ? 8 : 3)));
+  NEVER_INLINE void grow_index(u64 coming = 0) {
+    index.clear(), index.fill(0, std::max<u64>(256, (indexed + coming) * (indexed < 1 << 16 ? 8 : 3)));
     most_indexed = 5 * index.size() / (indexed < 1 << 15 ? 16 : 8);
     auto enter = [&](i32 entry) {
       u64 at = home_of(object_of(entry));
@@ -71,12 +87,12 @@ struct Hosts final : JSC::HeapObserver {
       if (!index[at]) index[at] = entry;
     };
     for (u32 n = 0; n < builtins.size(); n++) enter(~n);
-    for (u32 id = 0; id < size(); id++) if (slots[id].has_object()) enter(id);
+    each_object(occupied, enter);
   }
   void note_entry(void) { if (UNLIKELY(++indexed > most_indexed)) grow_index(); }
-  void add_slot(void) { if (slots.append(Slot()); size() % RUN == 1) young.append(false); }
+  void add_slot(void) { if (slots.append(Slot()); size() % RUN == 1) young.append(false), occupied.append(false); }
   void set(u32 id, JSObject* o) {
-    slots[id].object = o, young[id / RUN] = true;
+    slots[id].object = o, young[id / RUN] = occupied[id / RUN] = true;
     if (i32& entry = index[place_of(o)]; !entry) entry = id, note_entry();
   }
   // An id that it has stays valid.
@@ -117,6 +133,24 @@ struct Hosts final : JSC::HeapObserver {
     if (realm->vm().heap.blockBytesAllocated() > 32 << 20) fresh_bytes = i64_max(fresh_bytes, FIRST_CHECK);
     young.fill(false), trials.removeAllMatching([&](Trial trial) { return !realm->vm().heap.isMarked(trial.object); });
   }
+  void start_trial(u32 id, JSObject* o, u64 form) {
+    u64 length = form >> 1;
+    // The engine allocates whole words.
+    void* bytes = static_cast<JSC::JSUint8Array*>(o)->vector();
+    slots[id].object = (JSObject*)(1 | form << 1 | (length > MAX_IN_SLOT ? (u64)memcpy(fastMalloc(length), bytes, length) : WTF::unalignedLoad<u64>(bytes)) << 16);
+    trials.constructAndAppend(o, id);
+  }
+  // Returns how many of them have been parked. It takes no time for the others.
+  u64 park_newcomers(void) {
+    B are_most = 2 * newcomers.size() > indexed;
+    for (u32 id : newcomers | std::views::reverse)
+      if (JSObject* o = slots[id].object; u64 form = slots[id].has_object() ? form_of(o) : 0) are_most ? (void)indexed-- : clear(id), start_trial(id, o, form);
+    u64 count = trials.size();
+    if (are_most) grow_index(count);
+    realm->vm().heap.collectSync();
+    for (Trial trial : std::exchange(trials, {})) clear(trial.id), set(trial.id, trial.object), count--;
+    return count;
+  }
   // Takes how many there are, and how many bytes may be there twice. No code runs meanwhile.
   void park(u64 count, i64 room) {
     index.clear(), trials.reserveCapacity(count);
@@ -124,12 +158,10 @@ struct Hosts final : JSC::HeapObserver {
       Slot& slot = slots[id];
       u64 form = slot.has_object() ? form_of(slot.object) : 0, length = form >> 1;
       if (!form || (length > MAX_IN_SLOT && (room -= length) < 0)) continue;
-      auto* view = static_cast<JSC::JSUint8Array*>(slot.object);
-      slot.object = (JSObject*)(1 | form << 1 | (length > MAX_IN_SLOT ? (u64)fastMalloc(length) << 16 : 0));
-      memcpy(slot.bytes(), view->vector(), length), trials.append(Trial { view, id }), indexed--;
+      start_trial(id, slot.object, form), indexed--;
     }
     realm->vm().heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
-    for (Trial trial : trials) clear(trial.id), slots[trial.id].object = trial.object, young[trial.id / RUN] = true, indexed++;
+    for (Trial trial : trials) clear(trial.id), slots[trial.id].object = trial.object, young[trial.id / RUN] = occupied[trial.id / RUN] = true, indexed++;
     trials.clear(), grow_index();
   }
   void connect(JSC::JSGlobalObject* global) {
@@ -138,9 +170,7 @@ struct Hosts final : JSC::HeapObserver {
     vm.heap.addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Sth"_s, "Static tier's handles"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) {
       JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
       B skips_old = std::same_as<decltype(visitor), JSC::SlotVisitor&> && realm->vm().heap.collectionScope() == JSC::CollectionScope::Eden;
-      for (u64 run = 0; run < young.size(); run++)
-        for (u64 id = run * RUN, end = skips_old && !young[run] ? 0 : std::min(id + RUN, size()); id < end; id++)
-          if (Slot slot = slots[id]; slot.has_object()) visitor.appendUnbarriered(slot.object);
+      each_object(skips_old ? young : occupied, [&](u64 id) { visitor.appendUnbarriered(slots[id].object); });
     })), JSC::ConstraintVolatility::GreyedByExecution));
   }
 };

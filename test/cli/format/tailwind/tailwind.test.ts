@@ -6,7 +6,7 @@
 // The order comes from the project's `tailwindcss` package. Here that's a stub that knows the classes in order.json.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../../children";
 import cases from "./cases.json";
@@ -183,6 +183,82 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
     const files = { ...version4, ".oxfmtrc.json": config, "css/app.css": "/* reversed */\n", "src/a.jsx": sorted };
     const result = await format(files, ["src/a.jsx"]);
     expect(result).toMatchObject({ stderr: "", files: [reversed], exitCode: 0 });
+  });
+
+  describe("an `@import` of a package in the style sheet", () => {
+    const project = {
+      ...version4,
+      // This stub follows imports.
+      "node_modules/tailwindcss/index.js": `const order = ${JSON.stringify(order)};
+exports.__unstable__loadDesignSystem = async (css, { base, loadStylesheet }) => {
+  const withImports = async (css, base) => {
+    for (const [, id] of css.matchAll(/@import "(.*?)"/g)) {
+      const imported = await loadStylesheet(id, base);
+      css += await withImports(imported.content, imported.base);
+    }
+    return css;
+  };
+  const sign = (await withImports(css, base)).includes("reversed") ? -1 : 1;
+  return { getClassOrder: ${getClassOrder} };
+};
+`,
+      ".oxfmtrc.json": JSON.stringify({ sortTailwindcss: { stylesheet: "./app.css" } }),
+      "a.jsx": sorted,
+      "node_modules/pkg/index.css": '@import "#theme/a.css";\n',
+      "node_modules/pkg/a.css": "/* reversed */\n",
+      "node_modules/pkg/deep/a.css": "",
+      "node_modules/other/package.json": '{ "exports": { "./*": "./*" } }',
+      "node_modules/other/a.css": "/* reversed */\n",
+    };
+
+    test.each([
+      ["the longer end of a pattern", "pkg/a.css", { exports: { "./*": "./*.css", "./*.css": "./*.css" } }],
+      ["the longer start of a pattern", "pkg/deep/a.css", { exports: { "./*": "./*", "./deep/*": "./*" } }],
+      ["a key before a pattern", "pkg/deep/a.css", { exports: { "./*": "./*", "./deep/a.css": "./a.css" } }],
+      ["a key of `imports`", "pkg", { imports: { "#theme/a.css": "./a.css" } }],
+      ["a pattern of `imports`", "pkg", { imports: { "#*": "./deep/a.css", "#theme/*": { style: "./*" } } }],
+      ["another package in `imports`", "pkg", { imports: { "#theme/*": "other/*" } }],
+    ])("takes %s", async (_, id, description) => {
+      const files = { "app.css": `@import "${id}";\n`, "node_modules/pkg/package.json": JSON.stringify(description) };
+      const result = await format({ ...project, ...files }, ["a.jsx"]);
+      expect(result).toMatchObject({ stderr: "", files: [reversed], exitCode: 0 });
+    });
+
+    test("takes `imports` of the project", async () => {
+      const files = {
+        "app.css": '@import "#theme";\n',
+        "package.json": '{ "imports": { "#theme": "./css/theme.css" } }',
+        "css/theme.css": "/* reversed */\n",
+      };
+      const result = await format({ ...project, ...files }, ["a.jsx"]);
+      expect(result).toMatchObject({ stderr: "", files: [reversed], exitCode: 0 });
+    });
+
+    test.each([
+      ["pkg/deep/a.css", "pkg/deep/a.css", { exports: { "./*": "./*", "./deep/*": null } }],
+      ["pkg", "#theme/a.css", { imports: { "#other": "./a.css" } }],
+      ["pkg", "#theme/a.css", { imports: { "#theme/*": "#theme/*" } }],
+    ])("of %s is an error if nothing is found for %s", async (id, missing, description) => {
+      const files = { "app.css": `@import "${id}";\n`, "node_modules/pkg/package.json": JSON.stringify(description) };
+      const result = await format({ ...project, ...files }, ["a.jsx"]);
+      expect(result.stderr).toContain(`Can't resolve '${missing}'`);
+      expect(result).toMatchObject({ files: [sorted], exitCode: 2 });
+    });
+
+    test("finds the dependencies of a linked package next to its real directory", async () => {
+      using dir = tempDir("bun-format-tailwind", {
+        ...project,
+        "app.css": '@import "linked";\n',
+        "node_modules/.pnpm/linked/node_modules/linked/package.json": "{}",
+        "node_modules/.pnpm/linked/node_modules/linked/index.css": '@import "dependency";\n',
+        "node_modules/.pnpm/linked/node_modules/dependency/package.json": "{}",
+        "node_modules/.pnpm/linked/node_modules/dependency/index.css": "/* reversed */\n",
+      });
+      const modules = join(String(dir), "node_modules");
+      symlinkSync(join(modules, ".pnpm/linked/node_modules/linked"), join(modules, "linked"), "junction");
+      const result = await formatIn(String(dir), ["a.jsx"], ["a.jsx"]);
+      expect(result).toMatchObject({ stderr: "", files: [reversed], exitCode: 0 });
+    });
   });
 
   test("loads Tailwind CSS 3 with `config`, or with the nearest tailwind.config.*", async () => {

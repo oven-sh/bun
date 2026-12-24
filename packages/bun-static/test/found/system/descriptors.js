@@ -26,6 +26,10 @@ const CASES = {
     await new Promise(done => new net.Socket({ fd, readable: false, writable: true }).write("text", done));
     console.log(fs.readSync(fd, Buffer.alloc(99)));
   },
+  async ofHandle() {
+    const handle = net.connect({ fd: newDescriptor(true) })._handle;
+    (handle.attach?.(1), handle.shutdown());
+  },
   twice() {
     const fd = newDescriptor(true);
     return (net.connect({ fd }), failureOf(fd, () => {}));

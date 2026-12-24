@@ -7,6 +7,11 @@ const channels = () => require("./channels");
 const bytesOf = (x, encoding) =>
   typeof x === "string" ? Buffer.from(x, encoding === "buffer" ? "utf8" : encoding) : require("./contexts").ownBytes(x);
 const fdOf = handle => handle.channel?.fd ?? -1;
+/** Gives a handle a descriptor. A connection that is under way keeps the process alive in any case. */
+function attach(handle, fd, isConnecting) {
+  const channel = (handle.channel = new (channels().Channel)(fd, handle, isConnecting));
+  return ((channel.watchesInPause = channel.drainsOnReset = true), channel);
+}
 
 class Handle {
   channel = undefined;
@@ -58,11 +63,6 @@ class Handle {
   #cancelWrite() {
     const { handlers } = this;
     if (this.isWriting) ((this.isWriting = false), $prelude.post(() => handlers.writeComplete(this, ECANCELED)));
-  }
-  /** Gives it a descriptor. A connection that is under way keeps the process alive in any case. */
-  attach(fd, isConnecting) {
-    const channel = (this.channel = new (channels().Channel)(fd, this, isConnecting));
-    return ((channel.watchesInPause = channel.drainsOnReset = true), channel);
   }
   /** Closes its connection without an event, so that it can make another. Returns false if the connection is not its own. */
   abandon() {
@@ -278,7 +278,7 @@ $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
       ? options.fd
       : adopt(options.fd);
   if (fd < 0) return (handle.onClose(fd === ENAMETOOLONG ? EINVAL : fd), STARTED);
-  const channel = handle.attach(fd, isNew);
+  const channel = attach(handle, fd, isNew);
   if (options.fdIsWriteOnly) ((handle.isWriteOnly = true), (channel.watchesInPause = channel.drainsOnReset = false));
   // A pipe then fails with ENOTSOCK.
   else channel.isSocket = true;
@@ -298,7 +298,7 @@ class Listener extends Acceptor {
     const { tls } = this;
     const handle = tls ? new (require("./tls").SecureHandle)() : new Handle();
     [handle.data, handle.handlers, handle.listener] = [this.data, this.#handlers, this];
-    const channel = handle.attach(fd, false);
+    const channel = attach(handle, fd, false);
     tls ? handle.wrap(channel, tls) : channel.pause(this.#pauses);
     this.prepare(handle);
     if (tls) handle.accept();

@@ -149,7 +149,7 @@ __native(symbolOfModule, (module, description) => symbolFor(`%${module} ${descri
 const registry = new Map();
 function newSymbol(description, key) {
   "use shared";
-  if (description !== undefined) description = $c_str_apart(description) ?? description;
+  if (description !== undefined && description.length > 24) description = $c_str_apart(description) ?? description;
   const symbol = $c_symbol_new(Symbol.iterator, description ?? "");
   $store(symbol, "description", description);
   $store(symbol, "key", key);

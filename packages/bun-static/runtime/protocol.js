@@ -106,7 +106,7 @@ const Op = {
   REPEAT: 84,
   /** The engine has made a standard stream. */
   STREAM: 85,
-  /** Static code has called the replacement of a function for timers, which calls the original. */
+  /** Static code has called the replacement of a function for timers, which calls the original. With a number, whether that names a static timer, or with true behind it, that it has been read. */
   PASS_TIMER: 86,
   /** A function of a module has been replaced, and will return objects of the engine's classes. */
   ACCEPT: 87,

@@ -45,6 +45,10 @@ clearTimeout(stale);
 run("+setTimeout(console.log, 1, 'kept')");
 clearTimeout(stale);
 clearTimeout(run("+setTimeout(console.log, 1, 'of the engine')"));
+const [shown, numberOf] = [setInterval(() => process.exit(1), 1), run("timer => +timer")];
+const number = numberOf(shown);
+clearInterval(number);
+console.log(number === +shown);
 run("number => clearTimeout(number)")(+setTimeout(console.log, 1, "static"));
 run(`{
   const [start, clear] = [setInterval, clearTimeout];

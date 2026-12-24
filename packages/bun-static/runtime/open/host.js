@@ -448,6 +448,7 @@ function serveObject(request, o, values) {
     case Op.STREAM:
       return takeStream(textOnly(name), value);
     case Op.PASS_TIMER:
+      if (typeof name === "number" && value) return +timersInEngine.get(name);
       if (typeof name === "number") return !!(numberedTimers.get(name) ?? idleTimer(name));
       return callTimerFunction(textOnly(name), ...argumentsAmong(values));
     case Op.ACCEPT:

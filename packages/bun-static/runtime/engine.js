@@ -393,7 +393,15 @@ function bridge(roots, units, open) {
     if (kind === "twin") return addTwin(memberAt(a, b));
     if (kind === "promise") return unsubscribed[unsubscribed.push(newResolvers()) - 1].promise;
     if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...JSON.parse(b)), c && (timers.get(a)._idleStart -= c));
-    if (kind === "timer") return timers.get(a) ?? setTimeout(() => {}).close();
+    if (kind === "timer") {
+      const timer = timers.get(a) ?? setTimeout(() => {}).close();
+      // It has one number in both tiers.
+      const value = () => (request(Op.PASS_TIMER, globalThis, a, true), a);
+      return (
+        overwritten && Reflect.defineProperty(timer, Symbol.toPrimitive, { value, writable: true, configurable: true }),
+        timer
+      );
+    }
     o = newWrapper(Object.defineProperties(newTarget(true), { name: { value: a }, length: { value: b } }), id);
     return ((handlerOf(o).isClosure = true), o);
   }

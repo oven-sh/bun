@@ -89,7 +89,8 @@ export class Image {
     if ("bytes" in from) {
       this.#buffer.set(from.bytes, this.reserve(from.bytes.length) - IMAGE);
       this.#kinds.set(from.kinds);
-      this.addShape(from.sharedShapes);
+      this.#shapes.set(from.sharedShapes);
+      this.#shapeWords = from.sharedShapes.length;
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
       const { snapshot } = (this.plan = from).inference;
@@ -126,7 +127,8 @@ export class Image {
     return IMAGE + at;
   }
   addShape(words: ArrayLike<number>): number {
-    const at = this.#shapeWords;
+    // ARM64 has other instructions for an address as round as the first, and parts/relocations.ts could not change those.
+    const at = (this.#shapeWords ||= WORDS_OF_SHAPE);
     if ((this.#shapeWords += words.length) > this.#shapes.length) throw new NeedsRunTime("this much data");
     return (this.#shapes.set(words, at), SHAPES + 4 * at);
   }

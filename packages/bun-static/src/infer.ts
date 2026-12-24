@@ -300,7 +300,10 @@ function isCounter(position: Instr) {
       v.op === "const" ? typeof v.x !== "number" || !(Math.abs(v.x) <= 256) : v.op !== "get" || v.args[1].x !== "length"
     )
       return false;
-  return true;
+  // A text may be longer than a dense array. A loop that starts from its length would fill the gap.
+  return (
+    [...sources].some(v => v.op === "phi") || ![...sources].some(v => v.op === "get" && v.args[0].type.bits & T.STR)
+  );
 }
 export const mayStray = (c: Class, key: Type) =>
   !!(c.kind === "typed"
@@ -1370,8 +1373,10 @@ export class Inference {
     const isOfText = x !== "&" && T.seemsPosition(t.hi, T.MAX_TEXT);
     const isLikely =
       t.bits & (T.DOUBLE | T.STR) ||
-      (!isOfText &&
-        ((t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t))));
+      isOfText ||
+      (t.hi >= 2 ** 31 - 1 && !isOfViews) ||
+      (t.hi > 2 ** 16 && isReduced) ||
+      (t.lo < 0 && mayBeFar(t));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);

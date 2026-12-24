@@ -47,6 +47,21 @@ console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
     300_000,
   );
 
+  test.each(["parts", "closed,parts"])(
+    "a list as long as a huge text has no elements, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+const text = "x".repeat(process.argv.length * 27e7), made = new Array(text.length), list = [];
+made[1] = list[text.length] = 1;
+console.log(made.length, list.length, made[1] + list[text.length], peak() < 700);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      expect(await run(cwd, "./main")).toBe("540000000 540000001 2 true\n");
+    },
+    300_000,
+  );
+
   test("the copies of a small dictionary share a shape", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}

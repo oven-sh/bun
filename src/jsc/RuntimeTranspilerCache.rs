@@ -113,7 +113,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
 /// Version 73: Decorator metadata keeps only the imports that it names.
 /// Version 74: Folds keep the order of evaluation, and what a `with` statement can shadow.
-const EXPECTED_VERSION: u32 = 74;
+/// Version 75: The imports that the React Compiler adds to a CommonJS file are `require()` calls.
+const EXPECTED_VERSION: u32 = 75;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

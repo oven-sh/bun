@@ -2726,6 +2726,30 @@ impl<'a, 'log> Parser<'a, 'log> {
                     format_args!("React Compiler: {error}"),
                 );
             }
+            if wrap_mode == WrapMode::BunCommonjs {
+                for stmt in core::mem::take(&mut rc_stmts) {
+                    let js_ast::StmtData::SImport(import) = &stmt.data else {
+                        rc_stmts.push(stmt);
+                        continue;
+                    };
+                    let record =
+                        &mut p.import_records.items_mut()[import.import_record_index as usize];
+                    record.flags.insert(bun_ast::ImportRecordFlags::IS_UNUSED);
+                    let path: &'a [u8] = record.path.text;
+                    let imports: Vec<(&'static [u8], js_ast::Ref)> = (import.items.iter())
+                        .map(|item| (item.alias.slice(), item.name.ref_))
+                        .collect();
+                    p.generate_import_stmt(
+                        path,
+                        &imports,
+                        &mut before,
+                        import_kind,
+                        b"",
+                        js_ast::PartTag::ReactCompiler,
+                    )
+                    .expect("unreachable");
+                }
+            }
             if !rc_stmts.is_empty() {
                 let mut declared_symbols = bun_ast::DeclaredSymbolList::default();
                 let mut import_record_indices: js_ast::PartImportRecordIndices =

@@ -6,8 +6,8 @@ import {
   mkdirSync,
   openSync,
   readFile as readLater,
-  writeFile as writeLater,
   writeFileSync,
+  writeFile as writeLater,
 } from "node:fs";
 import {
   access,

@@ -1,6 +1,6 @@
 // Calls that Bun has long made when the program goes on.
 
-import { existsSync, mkdirSync, openSync, closeSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { copyFile, readFile, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 
 function times(count, call) {

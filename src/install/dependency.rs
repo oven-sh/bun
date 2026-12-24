@@ -1368,7 +1368,7 @@ pub(crate) fn parse_with_tag(
                     let folder: &[u8] = 'folder: {
                         // from npm:
                         //
-                        // turn file://../foo into file:../foo
+                        // turn file://../foo into file:../foo, and file://./foo into file:./foo
                         // https://github.com/npm/cli/blob/fc6e291e9c2154c2e76636cb7ebf0a17be307585/node_modules/npm-package-arg/lib/npa.js#L269
                         //
                         // something like this won't behave the same
@@ -1390,7 +1390,7 @@ pub(crate) fn parse_with_tag(
                             break 'folder &dependency[protocol + 1..];
                         };
 
-                        if matches!(maybe_dot_dot, [b'.', b'.', ..]) {
+                        if matches!(maybe_dot_dot, [b'.', b'.' | b'/', ..]) {
                             return Some(Version {
                                 literal: sliced.value(),
                                 value: Value::Folder(sliced.sub(maybe_dot_dot).value()),

@@ -7383,6 +7383,15 @@ describe.concurrent("bun-install", () => {
     expect(await readlink(join(String(dir), "node_modules", ".bin", "hb"))).toBe(join("..", "dep", "bin", "hb.js"));
   });
 
+  test.each(["file:/./dep", "file://./dep", "file:///./dep"])("%s is a folder in the project", async dep => {
+    using dir = tempDir("file-url-dot", {
+      "package.json": JSON.stringify({ name: "foo", dependencies: { dep } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    });
+    await runBunInstall(env, String(dir));
+    expect(await file(join(String(dir), "node_modules", "dep", "package.json")).json()).toMatchObject({ name: "dep" });
+  });
+
   test('an absolute path in the "bin" of a dependency is not linked', async () => {
     using dir = tempDir("manifest-bin-absolute", {
       "package.json": JSON.stringify({ name: "foo", dependencies: { dep: "file:dep", dirs: "file:dirs" } }),

@@ -1211,7 +1211,8 @@ impl Expr {
                 }
             }
             Data::ENumber(num) => num.to_string(bump).map(|s| s.slice()),
-            Data::ERegExp(regexp) => Some(regexp.value.slice()),
+            // "/a/ig" turns into "/a/gi"
+            Data::ERegExp(regexp) if regexp.flags().is_sorted() => Some(regexp.value.slice()),
             Data::EDot(dot) => 'brk: {
                 // This is dumb but some JavaScript obfuscators use this to generate string literals
                 if dot.name == b"constructor" {

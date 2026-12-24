@@ -5030,6 +5030,11 @@ console.log(foo, array);
       expectPrinted("'a' + 1", '"a1"');
       expectPrinted("x * 'a' + 'b'", 'x * "a" + "b"');
 
+      // the flags of a regular expression are sorted
+      expectPrinted("/a/gi + ''", '"/a/gi"');
+      expectPrinted("/a/ig + ''", '/a/ig + ""');
+      expectPrinted("'' + /a/yg", '"" + /a/yg');
+
       // rope string push another rope string
       expectPrinted("'a' + ('b' + 'c') + 'd'", '"abcd"');
       expectPrinted("('a' + 'b') + 'c'", '"abc"');

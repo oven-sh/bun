@@ -181,6 +181,8 @@ FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth:
 FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 80, proseWrap: "preserve" }
 FAIL prettier markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 100, proseWrap: "preserve" }
 FAIL oxfmt markdown/markdown/prose-wrap/wrapped-block-starts.md { printWidth: 80, proseWrap: "always" }
+FAIL prettier markdown/markdown/tab-width-4/list-html-block-alignment.md { printWidth: 80, tabWidth: 4 }
+FAIL prettier markdown/markdown/tab-width-4/list-html-block-alignment.md { printWidth: 100, tabWidth: 4 }
 FAIL prettier ts/comments/yield.ts { printWidth: 80 }
 FAIL prettier ts/comments/yield.ts { printWidth: 100 }
 FAIL prettier ts/import-phases/issue-22691.ts { printWidth: 80 }

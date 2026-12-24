@@ -2091,6 +2091,37 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  // Each row is the text, what Bun and oxfmt 0.81 print, and what Prettier 3.10.2 prints.
+  test.each([
+    ["* [ ] a\n  <!-- b -->\n* [ ] c\n", "- [ ] a\n  <!-- b -->\n- [ ] c\n", "- [ ] a\n<!-- b -->\n- [ ] c\n"],
+    ["> * [x] a\n>   <!-- b -->\n", "> - [x] a\n>   <!-- b -->\n", "> - [x] a\n> <!-- b -->\n"],
+    [
+      "1) [x] a\n\n   <pre>\n   b\n   </pre>\n\n2) [ ] c\n",
+      "1. [x] a\n\n   <pre>\n   b\n   </pre>\n\n2. [ ] c\n",
+      "1. [x] a\n\n<pre>\n    b\n    </pre>\n\n2. [ ] c\n",
+    ],
+    [
+      "* [ ] a\n\n  <!-- b\n  c -->\n\n  d\n",
+      "- [ ] a\n\n  <!-- b\n  c -->\n\n  d\n",
+      "- [ ] a\n\n  <!-- b\n      c -->\n\n  d\n",
+    ],
+    ["* [x] a\n<br>\n  - b\n* [ ] c\n", "- [x] a\n<br>\n  - b\n- [ ] c\n", "- [x] a\n<br>\n    - b\n- [ ] c\n"],
+    ["1) [x] a\n<br>\n   b\n", "1. [x] a\n<br>\n   b\n", "1. [x] a\n<br>\n    b\n"],
+    ["-\ta\n\t<!-- b -->\n-\tc\n", "- a\n  <!-- b -->\n- c\n", "- a\n<!-- b -->\n- c\n"],
+    ["1. a\n\t<!-- b -->\n2. c\n", "1. a\n    <!-- b -->\n2. c\n", "1. a\n <!-- b -->\n2. c\n"],
+  ])("HTML in an item of a Markdown list stays in it: %j", async (before, after, byPrettier) => {
+    expect(after).not.toBe(byPrettier);
+    const files = { "a.md": before, "b.md": after };
+    const results = await Promise.all([
+      format(files, [], { reads: ["a.md", "b.md"] }),
+      format({ ...files, ".oxfmtrc.json": "{}" }, [], { reads: ["a.md", "b.md"] }),
+    ]);
+    for (const result of results) {
+      expect(result.files).toEqual({ "a.md": after, "b.md": after });
+      expect(result.exitCode).toBe(0);
+    }
+  });
+
   describe("Markdown whose meaning Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier gives two adjacent emphases the same
     // marker, which merges them into one or into none.

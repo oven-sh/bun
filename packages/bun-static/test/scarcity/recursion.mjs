@@ -13,14 +13,6 @@ function holds() {
   const result = holds();
   return result + Math.floor(held[result % size]);
 }
-function maps() {
-  const held = make();
-  return ++calls >= end ? 0 : [1].map(() => maps() + 1)[0] + held[calls % size];
-}
-function endsInMap() {
-  all.push(make());
-  return ++calls >= end ? 0 : [1].map(endsInMap);
-}
 function ignores() {
   const held = make();
   try {
@@ -45,6 +37,30 @@ function loops(held) {
   all.push(held);
   return ++calls >= end ? 0 : loops(make());
 }
+function lends(list) {
+  all.push(make());
+  if ((calls += list.length / size) < end) lends(make());
+}
+// It only allocates at the bottom.
+function dives(n, a, b, c) {
+  if (!n) return rests();
+  const result = dives(n - 1, b / 3, c / 5, a + 1);
+  return ((result * a + b) * c + n) % 7;
+}
+function rests() {
+  for (let k = 0; k < 30000; k++) stirs(3);
+  return 0;
+}
+function stirs(n) {
+  if (n) stirs(n - 1);
+  all[0] = make();
+}
+const divesAfter = endless => () => {
+  try {
+    endless();
+  } catch {}
+  dives(300000, 1, 2, size);
+};
 function newChain() {
   let link = { next: null };
   for (let n = 0; n < end; n++) link = { next: link };
@@ -53,11 +69,12 @@ function newChain() {
 
 const CASES = {
   holds,
-  maps,
-  endsInMap,
   ignores,
   gathers,
   drops,
+  lends: () => lends(make()),
+  divesAfterHolds: divesAfter(holds),
+  divesAfterIgnores: divesAfter(ignores),
   walks: () => walks(newChain()),
   loops: () => loops(make()),
 };

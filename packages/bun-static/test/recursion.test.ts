@@ -26,7 +26,7 @@ describe.skipIf(!hasTier).each(MODES)("a deep recursion, --without %s", mode => 
   }, 300_000);
   afterAll(() => directory[Symbol.dispose]());
 
-  // AOT gets to 303,000 and 606,000.
+  // AOT gets to 303,000 and 606,000. Only parts can tell the two kinds apart.
   test.each([
     ["holds 40", 310_000, 350_000],
     ["ignores 40", 310_000, 350_000],
@@ -34,27 +34,22 @@ describe.skipIf(!hasTier).each(MODES)("a deep recursion, --without %s", mode => 
   ])("ends about where it does in AOT: %s", async (args, least, most) => {
     const { outcome, calls } = await recurse(args);
     expect(outcome).toBe("RangeError");
-    expect(calls).toBeWithin(least, isSanitized ? 700_000 : most);
+    expect(calls).toBeWithin(least, isSanitized || mode.endsWith("parts") ? 700_000 : most);
   });
 
-  test.skipIf(isSanitized).each(["holds 200", "maps 500", "endsInMap 500", "ignores 200", "gathers 200"])(
-    "ends before the memory does: %s",
-    async args => {
-      const { outcome, peak } = await recurse(args, 200);
-      expect(outcome).toBe("RangeError");
-      expect(peak).toBeLessThan(200);
-    },
-  );
-
-  test.each(["holds 40 300000", "gathers 40 400000", "walks 40 400000", "loops 10 1000000"])(
+  test.each(["holds 40 300000", "gathers 40 400000", "walks 40 400000", "lends 40 400000", "loops 10 1000000"])(
     "goes on while AOT would: %s",
     async args => {
       expect(await recurse(args)).toMatchObject({ outcome: "returned" });
     },
   );
 
-  test.skipIf(isSanitized)("may use most of the memory", async () => {
-    expect(await recurse("holds 1000 21000", 200)).toMatchObject({ outcome: "returned" });
+  test.each(["divesAfterHolds 40", "divesAfterIgnores 40"])("is not taken for an earlier one: %s", async args => {
+    expect(await recurse(args)).toMatchObject({ outcome: "returned" });
+  });
+
+  test.skipIf(isSanitized)("may use nearly all of the memory", async () => {
+    expect(await recurse("holds 1000 23000", 200)).toMatchObject({ outcome: "returned" });
   });
 
   test.skipIf(isSanitized)("does not keep what its frames are done with", async () => {

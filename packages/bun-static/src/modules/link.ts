@@ -877,13 +877,23 @@ class ModuleLinker {
     const targets = this.#files.flatMap(file => file.requests.map(request => request.target));
     return [...new Set(targets.filter(other => other.format === "host" && hostName(other) === hostName(host)))];
   }
-  /** It has the same copies as the named imports. Its other members are only read on demand, which may start the engine. */
+  /**
+   * It has the same copies as the named imports. Its other members are only read on demand, which may start the engine.
+   * If the program adds members, this returns the statement that makes it at the first import.
+   */
   #makePatchedNamespace([host, ...others]: File[], keys: Set<string>) {
     const [names, module] = [this.#names, `__module(${quote(host.path)})`];
-    const getters = [...new Set([...namesOf(host), "default"])].sort().map(key => {
+    const members = [...new Set([...namesOf(host), "default"])].sort().map(key => {
       const copy = keys.has(key) && names.resolve(host, key).candidates[0].name;
-      return `\n  get ${keyOf(key)}() { return ${copy || (key === "default" ? module : `${module}.${key}`)}; }`;
+      return [keyOf(key), copy || (key === "default" ? module : `${module}.${key}`)];
     });
+    if (keys.values().some(key => !(key in require(host.path)))) {
+      const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
+      for (const file of [host, ...others]) names.namespaces.delete(file);
+      const readers = members.map(([key, value]) => `${key}: [true, () => ${value}]`);
+      return `${targets.join(" = ")} = __grownNamespace({ __proto__: null, ${readers} }, ${module});`;
+    }
+    const getters = members.map(([key, value]) => `\n  get ${key}() { return ${value}; }`);
     const name = this.#declare(names.namespace(host).name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
     for (const other of others) this.#declare(names.namespace(other).name, name);
     for (const file of [host, ...others]) names.namespaces.delete(file);
@@ -892,11 +902,12 @@ class ModuleLinker {
   #copyReplaced(hosts: File[]) {
     const [[host], copies] = [hosts, [] as string[]];
     const patched = this.#patched.get(hostName(host));
-    if (patched) this.#makePatchedNamespace(hosts, patched);
+    const making = patched && this.#makePatchedNamespace(hosts, patched);
     for (const members of hosts.flatMap(file => this.#names.members.get(file) ?? []))
       for (const [key, { name }] of members)
         if (this.#isReplaced(host, key) && members.delete(key))
           copies.push(`${this.#declare(name)} = __module(${quote(host.path)}).${key};`);
+    if (making) copies.push(making);
     if (!copies.length && !patched) return;
     const isCopied = this.#declare(this.#names.nameFor(host, "copied"));
     const copy = `if (!${isCopied}) { ${isCopied} = true; ${copies.join(" ")} }`;

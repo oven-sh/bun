@@ -57,6 +57,24 @@ agrees(
   },
   [INFERRED, PARTS],
 );
+for (const patch of ["", `os.hostname = () => "patched";`])
+  agrees(
+    `an import() has the members that were added before it${patch && ", beside a patch"}`,
+    {
+      "main.mjs": `const os = require("node:os");
+        let reads = 0;
+        Object.defineProperty(os, "counted", { enumerable: true, get: () => ++reads });
+        os.added = 1; ${patch}
+        const names = await import("node:os");
+        console.log(reads);
+        os.added = os.late = 2;
+        console.log(names.counted, names.added, "late" in names, reads, Object.keys(names).join());
+        console.log(names.hostname() === "patched", names.default === os, names === (await import("os")));
+        console.log(names === (await import("./user.mjs")).names);`,
+      "user.mjs": `export * as names from "os";`,
+    },
+    [LINKED, ["--without=bundler,inference", "--check"], ["--without=bundler,parts", "--check"]],
+  );
 agrees(
   "an import() keeps what is patched later",
   {

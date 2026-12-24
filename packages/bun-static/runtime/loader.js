@@ -727,6 +727,12 @@ function __namespace(members) {
     return Object.seal(Object.defineProperty(members, Symbol.toStringTag, { value: "Module", writable: true }));
   return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
 }
+/** For a built-in module that may have more members than the build knows of. */
+function __grownNamespace(known, module) {
+  const added = Object.create(null);
+  for (const name of Object.keys(module)) if (!(name in known)) added[name] = module[name];
+  return __mergedNamespace(known, [added]);
+}
 /** A name that two of the `copies` have is ambiguous. Each of `known` says whether it is there, and reads it. */
 function __mergedNamespace(known, copies) {
   const [members, names] = [Object.create(__aboveNamespaces), new Set(Object.keys(known))];

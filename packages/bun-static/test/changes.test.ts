@@ -50,6 +50,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["worker-getters.mjs", PARTS],
     ["exports.mjs", DISK],
     ["added.mjs", PARTS],
+    ["marks.mjs", PARTS],
+    ["marks.mjs", OPEN],
     ["disposal.mjs", PARTS],
   ])(
     "%s %s",

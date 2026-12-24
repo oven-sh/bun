@@ -1038,7 +1038,11 @@ class ModuleLinker {
     if (isWrapped(entry) && eager.some(file => file.awaits)) out.add("await __completion(0);\n");
 
     const spells = (pattern: RegExp) => live.values().some(file => pattern.test(file.text));
-    const setsMarks = spells(SETS_MARK) || (this.#requiresModules && spells(/\.__esModule = |\b__esModule: /));
+    const setsMarks =
+      spells(SETS_MARK) ||
+      // As a key for Reflect.set or a computed store. Transpilers only define it, and compare keys with it.
+      spells(/"__esModule"(?<![=!]= .{12})(?!, \{| [=!]=| in )/) ||
+      (this.#requiresModules && spells(/\.__esModule = |\b__esModule: /));
     const origins = out.add(ending).finish({
       ...STATES,
       ABSENT,

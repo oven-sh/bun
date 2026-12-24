@@ -796,6 +796,9 @@ struct Pool {
     size_t bytesAhead = 0;
     MonotonicTime waitsSince;
     bool isFarAhead() const { return bytesAhead > 8 << 20; }
+    // When the loop last added a job.
+    size_t memoryLeft = SIZE_MAX;
+    bool fillsMemory() const { return isFarAhead() && bytesAhead > memoryLeft / 2; }
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
     unsigned threads = 0, starting = 0, idle = 0, paused = 0;
@@ -889,6 +892,15 @@ static size_t sizeOfFile(const Job& job, const Value& result)
     size_t size = text ? text->length() : reply->front().bytes().value_or(Bytes()).size();
     return (job.isPaced ? size >= 1024 : size >= 16 << 10 && isFileJob(job)) ? size : 0;
 }
+// Returns whether the time is over.
+static bool pauseFor(std::unique_lock<std::mutex>& locker, Seconds time)
+{
+    auto end = std::chrono::system_clock::now() + std::chrono::microseconds(time.microsecondsAs<int64_t>());
+    pool().idle++, pool().paused++;
+    bool isLate = pool().hasCaughtUp.wait_until(locker, end) == std::cv_status::timeout;
+    pool().idle--, pool().paused--, pool().isWaking = false;
+    return isLate;
+}
 // Threads read faster than the loop copies, so a file for each client would pile up.
 // But a loop that is busy with something else takes them all in one turn, or may be waiting for a later job. It only gets one short pause.
 static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t size)
@@ -899,14 +911,17 @@ static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t si
     if (rest() > 0_s)
         pool().waitsSince = MonotonicTime::now();
     while (left > 0_s && pool().isFarAhead()) {
-        auto end = std::chrono::system_clock::now() + std::chrono::microseconds(left.microsecondsAs<int64_t>());
-        pool().idle++, pool().paused++;
-        bool isLate = pool().hasCaughtUp.wait_until(locker, end) == std::cv_status::timeout;
-        pool().idle--, pool().paused--, pool().isWaking = false;
+        bool isLate = pauseFor(locker, left);
         left = isLate && !pool().waiting.empty() && isFileJob(pool().waiting.front()) ? rest() : 0_s;
     }
 }
 
+// It is too late to let clients wait once their reads are in the queue. A loop that copies nothing for a second may be waiting for a later job.
+static void pauseWhileMemoryIsShort(std::unique_lock<std::mutex>& locker)
+{
+    while (pool().fillsMemory() && MonotonicTime::now() < pool().waitsSince + 1_s && !pool().mustShrink && (pool().waiting.empty() || isFileJob(pool().waiting.front())))
+        pauseFor(locker, 4_ms);
+}
 static Value makeCall(Job& job)
 {
     SetForScope current(jobOfThread, &job);
@@ -985,6 +1000,8 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     // With smaller ones, the pauses cost a third more CPU time.
     if (size >= 384 << 10 && pool().threads && !isPaced)
         pauseWhileLoopCopies(locker, size);
+    if (size && pool().threads && !isPaced)
+        pauseWhileMemoryIsShort(locker);
 }
 
 // Whether the first job cannot wait for the loop. It may put another there.
@@ -1151,6 +1168,8 @@ static Value addJob(std::list<Job> added)
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
     if (job.isPaced)
         pool().pace.lastUse = MonotonicTime::now();
+    else
+        pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
     pool().waiting.splice(place, added);
     findThread(locker);
     return {};

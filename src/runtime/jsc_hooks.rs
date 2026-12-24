@@ -859,6 +859,11 @@ fn poll_and_drain_timers(
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__hasResolver() -> bool {
+    dns_resolver().get().is_some()
+}
+
 #[inline(always)]
 fn runs_static_program() -> bool {
     let is_running = bun_jsc::event_loop::Bun__StaticTier__isRunning();

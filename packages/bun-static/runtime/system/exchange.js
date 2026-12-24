@@ -1056,6 +1056,8 @@ class Exchange {
   /** Unless it is urgent, the stream stays open until it is read. One that has had a reader first gives what has arrived. */
   fail(error, isUrgent) {
     this.failure = { error };
+    // In Bun, the thread that has the connection answers an abort with a task.
+    if (this.link && this.plan.signal?.aborted) $prelude.soon(() => {});
     this.finish(false, error);
     if (!this.source) return this.result.reject(error);
     if (!isUrgent && !this.source.feed) return this.deliver();

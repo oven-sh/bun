@@ -7,6 +7,7 @@ if (engineAt === "first") show();
 if (kind === "idle connection") console.log(await (await fetch(url)).text());
 if (kind === "unread body") console.log((await fetch(url)).status);
 if (kind === "early connection") fetch.preconnect(url);
+if (kind === "lookup") await Bun.dns.lookup("localhost");
 if (kind === "monitor") monitorEventLoopDelay().enable();
 if (kind === "garbage") for (let n = 0; n < 4; n++) (Buffer.alloc(3e7, 1), await Bun.sleep(1));
 if (kind === "timeout") setTimeout(console.log, 50, "fired").unref();

@@ -110,7 +110,16 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
 
   test("a top level that waits for nothing", async () => {
     using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Response("text") });
-    const kinds = ["idle connection", "unread body", "early connection", "monitor", "garbage", "timeout", "settled"];
+    const kinds = [
+      "idle connection",
+      "unread body",
+      "early connection",
+      "lookup",
+      "monitor",
+      "garbage",
+      "timeout",
+      "settled",
+    ];
     await compare("unsettled.mjs", PARTS, product(kinds, ["never", "first", "last"], [server.url]));
   });
 

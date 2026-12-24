@@ -399,6 +399,7 @@ function bridge(roots, units, open) {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
       // It has one number in both tiers.
       const value = () => (request(Op.PASS_TIMER, globalThis, a, true), a);
+      if (overwritten) numberers.add(value);
       return (
         overwritten && Reflect.defineProperty(timer, Symbol.toPrimitive, { value, writable: true, configurable: true }),
         timer
@@ -483,6 +484,8 @@ function bridge(roots, units, open) {
     for (const key of binding.addedKeys(o)) all.set(key, Reflect.getOwnPropertyDescriptor(o, key));
     return (agreed.set(o, all), all);
   }
+  /** The methods that give the copies of timers their numbers. No script has added those. */
+  const numberers = new WeakSet();
   const FIELDS = ["value", "writable", "get", "set", "enumerable", "configurable"];
   /** Static code gets those that a script has changed. */
   function giveProperties(o) {
@@ -490,7 +493,7 @@ function bridge(roots, units, open) {
     for (const key of before?.keys() ?? []) if (!now.has(key)) request(Op.DELETE, o, key);
     for (const [key, d] of now) {
       const old = before?.get(key);
-      if (old && FIELDS.every(name => Object.is(old[name], d[name]))) continue;
+      if (numberers.has(d.value) || (old && FIELDS.every(name => Object.is(old[name], d[name])))) continue;
       // One from before the first script may be out of date.
       if (!before && decorations.get(o)?.includes(key) && request(Op.FLAGS, o, key) >= 0) continue;
       if (!old) decorations.getOrInsert(o, []).push(key);

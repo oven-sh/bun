@@ -56,7 +56,7 @@ import {
   textsBeside,
   wronglyRemoved,
 } from "./profile";
-import { ColdReads } from "./reads";
+import { ColdReads, LARGE_CODE } from "./reads";
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
@@ -768,6 +768,7 @@ export class Linker {
     this.#readCodeSparingly(inferred, zones);
     this.#readDataSparingly(matchers, fields.atoms);
     coldReads.atOnce(fields.atoms, fields.pieces);
+    if (!this.#profile && code.length >= LARGE_CODE) coldReads.dropSmallReads();
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());

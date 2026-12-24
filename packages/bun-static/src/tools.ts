@@ -115,6 +115,12 @@ export const fieldOf = ([head]: ImageBytes, name: string) =>
   head.readUInt32LE(RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.indexOf(name));
 export const hasColdReads = ([head]: ImageBytes) =>
   !!head.readBigUInt64LE(RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.length);
+/** Whether any of those is not read at once. See `ColdRead` in static_tier/reads.h. */
+export function hasSmallReads([head]: ImageBytes) {
+  for (let at = RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.length; head.readUInt32LE(at); at += 12)
+    if (head.readUInt32LE(at + 8)) return true;
+  return false;
+}
 export function writeSymbols(directory: string, symbols: (readonly [number, string])[], size: number) {
   const lines = symbols.map(
     ([at, name], n) =>

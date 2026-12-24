@@ -834,6 +834,7 @@ static void assemble(bool links)
     u64 offset, hasPayload, hasSystem, plansReads, rehearsal;
     // How far behind this the system has loaded the image, if it has. See src/segments.ts.
     u64 distance, size;
+    // The second is 1 if a start from the disk only reads ahead, and 2 if it also reads small pieces.
     u64 hasWorkers, readsSparingly;
     // Only ld.so reads this. See "keepVersions" there.
     char versions[64];
@@ -876,7 +877,7 @@ static void planPages()
     // A rehearsal goes by offsets in the file, and maps all of that once more.
     bool isRehearsed = embedded.rehearsal && offsetOfImage() == embedded.offset && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal);
     if (embedded.readsSparingly && !isRehearsed)
-        begin_sparing(names.self, offsetOfImage(), !!embedded.plansReads);
+        begin_sparing(names.self, offsetOfImage(), !!embedded.plansReads, embedded.readsSparingly == 2);
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, isRehearsed);
     if (isRehearsed)

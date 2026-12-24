@@ -73,6 +73,7 @@ import {
   assembleUnlinked,
   fieldOf,
   hasColdReads,
+  hasSmallReads,
   HUGE_PAGE,
   imageOf,
   OUT_OF_TIME,
@@ -630,7 +631,8 @@ function embed(
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  fields[64] = +(hasColdReads(image) || !!(fieldOf(image, "reads") && fieldOf(image, "has_system")));
+  const readsInPieces = hasSmallReads(image) || (fieldOf(image, "reads") && fieldOf(image, "has_system"));
+  fields[64] = readsInPieces ? 2 : +hasColdReads(image);
   function write(plansReads: number, isComplete = false) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;

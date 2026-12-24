@@ -3,6 +3,8 @@
 const [AT_ONCE, BY_PAGE, IN_PIECES, MAX_READS] = [0, 1, 2, 32];
 /** A program with so much source uses most of what the training has. Small reads would only keep it waiting. */
 const LARGE_SOURCE = 8 << 20;
+/** With so much code and no profile, a start mostly reads that. Small reads of the rest would cost more time than reading ahead saves. */
+export const LARGE_CODE = +(process.env.BUN_STATIC_LARGE_CODE ?? 40 << 20);
 const MAX_GUESSED = 2 << 20;
 
 /** Most applications have something of each program in bench/training/usual, so each of those counts as this many runs. */
@@ -34,5 +36,9 @@ export class ColdReads {
   /** For code. */
   inPieces(from: number, to: number) {
     this.#add(from, to, IN_PIECES);
+  }
+  /** Bun is then not read in small pieces either. */
+  dropSmallReads() {
+    this.words = this.words.filter((_, n, all) => all[n - (n % 3) + 2] === AT_ONCE);
   }
 }

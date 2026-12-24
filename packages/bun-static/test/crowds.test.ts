@@ -1,11 +1,13 @@
 // Servers with little memory, and many streams or connections.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const hasDescriptors = hasTier && !(+Bun.spawnSync(["sh", "-c", "ulimit -Hn"]).stdout.toString() < 20000);
 const times = <T>(count: number, make: () => T) => Promise.all(Array.from({ length: count }, make));
 const [MB, PAUSE] = [2 ** 20, 400];
 async function waits(work: () => Promise<unknown>) {
@@ -13,7 +15,7 @@ async function waits(work: () => Promise<unknown>) {
   return (await work(), performance.now() - start >= PAUSE);
 }
 
-const [DATA, HEADERS, SETTINGS, WINDOW_UPDATE] = [0, 1, 4, 8];
+const [DATA, HEADERS, SETTINGS, PING, WINDOW_UPDATE] = [0, 1, 4, 6, 8];
 const word = (n: number) => [24, 16, 8, 0].map(shift => (n >> shift) & 255);
 const frame = (type: number, flags: number, id: number, payload: number[]) =>
   Buffer.from([...word((payload.length << 8) | type), flags, ...word(id), ...payload]);
@@ -38,7 +40,8 @@ function sessionOn(socket: net.Socket, window: number) {
   });
   function head(path: string) {
     streams[(lastId += 2)] = { size: 0, tail: input };
-    return frame(HEADERS, 5, lastId, [0x82, 0x86, 1, 1, 97, 4, path.length, ...Buffer.from(path)]);
+    const [flags, method] = path.endsWith("/post") ? [4, 0x83] : [5, 0x82];
+    return frame(HEADERS, flags, lastId, [method, 0x86, 1, 1, 97, 4, path.length, ...Buffer.from(path)]);
   }
   /** Returns the number of the last stream. */
   const send = (...paths: string[]) => (socket.write(Buffer.concat(paths.map(head))), lastId);
@@ -72,11 +75,16 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       socket.write("GET " + path + " HTTP/1.1\r\nHost: a\r\n\r\n");
       return parseInt(String(await once(socket, "data")).split("<")[1]);
     }
-    const ask = kind === "http" ? askOn.bind(null, connect()) : sessionOn(connect(), MB).ask;
+    async function askByQuic(path: string, more?: RequestInit) {
+      const options = { ...more, protocol: "http3", tls: { ca: tls.cert } } as const;
+      return parseInt((await (await fetch("https://127.0.0.1:" + port + path, options)).text()).slice(1));
+    }
+    const ask =
+      kind === "http3" ? askByQuic : kind === "http" ? askOn.bind(null, connect()) : sessionOn(connect(), MB).ask;
     async function fill(size: number) {
       for (const step of [100, 200, 280, 335, size]) await ask("/fill/" + step);
     }
-    return { proc, connect, ask, fill, [Symbol.dispose]: () => proc.kill(9) };
+    return { proc, connect, ask, askByQuic, fill, [Symbol.dispose]: () => proc.kill(9) };
   }
 
   describe.each(["http2", "serve"])("HTTP/2 of %s", kind => {
@@ -100,6 +108,26 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       }
       expect(await waits(askForMore)).toBe(true);
     }, 60_000);
+    test("takes a message on an open stream for a further request", async () => {
+      using server = await start(kind);
+      const socket = server.connect();
+      const client = sessionOn(socket, 1000);
+      const id = client.send("/bytes/1/post");
+      await client.until(id, 1000);
+      await server.fill(370);
+      async function talk() {
+        for (let size = 2000; size < 6000; size += 1000)
+          await (socket.write(frame(DATA, 0, id, [1])), client.allow(id, 1000), client.until(id, size));
+      }
+      expect(await waits(talk)).toBe(true);
+    }, 60_000);
+    test("does not let each of many clients ask for more", async () => {
+      using server = await start(kind);
+      const clients = await times(8, () => sessionOn(server.connect(), 1000));
+      for (const client of clients) await client.until(client.send("/bytes/1"), 1000);
+      await server.fill(370);
+      expect(await waits(() => Promise.all(clients.map(client => client.ask("/keep/2"))))).toBe(true);
+    }, 60_000);
   });
   test("node:http2 frees what it has sent of an answer", async () => {
     using server = await start("http2", { BUN_STATIC_MEMORY_MB: "200" });
@@ -116,6 +144,64 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     const client = sessionOn(server.connect(), 64 * MB);
     expect(await client.ask("/bytes/32", ...Array(80).fill("/work/20"))).toBe(32);
   }, 60_000);
+  test.each(["TCP", "a Unix socket"])(
+    "node:http2 hears why the rest of an upload is refused, over %s",
+    async kind => {
+      const path = kind === "TCP" ? undefined : join(String(directory), "s");
+      await using peer = net.createServer({ pauseOnConnect: true, noDelay: true });
+      await once(peer.listen(path ? { path } : { port: 0, host: "127.0.0.1" }), "listening");
+      const address = JSON.stringify(path ?? { port: (peer.address() as net.AddressInfo).port, host: "127.0.0.1" });
+      await using proc = Bun.spawn(["./server", "upload", address], {
+        cwd: String(directory),
+        env: bunEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const [socket] = await once(peer, "connection");
+      const windows = [frame(SETTINGS, 0, 0, [0, 4, ...word(2 ** 30)]), frame(WINDOW_UPDATE, 0, 0, word(2 ** 30))];
+      socket.write(Buffer.concat([...windows, frame(PING, 0, 0, Array(8).fill(0))]));
+      await proc.stderr.getReader().read();
+      await new Promise(resolve => socket.write(frame(HEADERS, 5, 1, [0x8c]), resolve));
+      await once(path ? socket.destroy() : socket.resetAndDestroy(), "close");
+      await proc.stdin.end();
+      expect(await proc.stdout.text()).toBe("400\n");
+    },
+    60_000,
+  );
+
+  test("garbage makes room for uploads over HTTP/3", async () => {
+    using server = await start("http3", { BUN_STATIC_MEMORY_MB: "400", KEYS: JSON.stringify(tls) });
+    const [mayBegin, mayEnd] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let unfinished = 40;
+    async function* body() {
+      yield Buffer.alloc(1);
+      await mayBegin.promise;
+      for (let n = 0; n < 64; n++) yield Buffer.alloc(MB / 16);
+      await (--unfinished ? mayEnd.promise : mayEnd.resolve());
+    }
+    const sizes = times(40, () => server.askByQuic("/", { method: "POST", body: new Response(body()).body }));
+    while ((await server.ask("/open")) < 40);
+    for (const path of ["/fill/320", "/drop"]) await server.ask(path);
+    mayBegin.resolve();
+    expect(await sizes).toEqual(Array(40).fill(4 * MB + 1));
+    expect(await server.ask("/peak")).toBeLessThanOrEqual(400);
+  }, 60_000);
+  test("and for a download", async () => {
+    await using peer = net.createServer().listen(0, "127.0.0.1");
+    await once(peer, "listening");
+    const url = "http://127.0.0.1:" + (peer.address() as net.AddressInfo).port;
+    const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: "400" };
+    await using proc = Bun.spawn(["./server", "download", url], { cwd: String(directory), env, stderr: "pipe" });
+    const [socket] = await once(peer, "connection");
+    await once(
+      socket.on("error", () => {}),
+      "data",
+    );
+    socket.write("HTTP/1.1 200 OK\r\nContent-Length: " + 120 * MB + "\r\n\r\n");
+    await proc.stderr.getReader().read();
+    // The thread that reads it does not wait for a collection.
+    for (let n = 0; n < 120; n++) await (socket.write(Buffer.alloc(MB)), Bun.sleep(20));
+    expect(await proc.stdout.text()).toBe("120 true\n");
+  }, 60_000);
 
   test("uploads that break together are not in memory together", async () => {
     using server = await start("http");
@@ -130,6 +216,33 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     while (await server.ask("/open"));
     expect(await server.ask("/peak")).toBeLessThanOrEqual(400);
   }, 60_000);
+  test.skipIf(!hasDescriptors)(
+    "thousands of those cost little more than with enough memory",
+    async () => {
+      async function cost(limit: string) {
+        using server = await start("http", { BUN_STATIC_MEMORY_MB: limit });
+        const sockets: net.Socket[] = [];
+        while (sockets.length < 4000) {
+          for (const socket of await times(200, server.connect))
+            (sockets.push(socket), socket.write("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n"));
+          while ((await server.ask("/open")) < sockets.length);
+        }
+        await server.fill(380);
+        server.proc.kill("SIGSTOP");
+        const bytes = Buffer.alloc(5e4);
+        for (const socket of sockets) await new Promise(resolve => socket.write(bytes, resolve));
+        await Promise.all(sockets.map(socket => once(socket.resetAndDestroy(), "close")));
+        const fields = () => readFileSync("/proc/" + server.proc.pid + "/stat", "utf8").split(" ");
+        const ticks = ([user, system] = fields().slice(13)) => +user + +system;
+        const before = ticks();
+        server.proc.kill("SIGCONT");
+        while (await server.ask("/open"));
+        return ticks() - before;
+      }
+      expect(await cost("400")).toBeLessThan(5 * (await cost("4000")) + 50);
+    },
+    120_000,
+  );
 
   const limit = 480 * MB + "\n";
   const groups = {
@@ -145,7 +258,6 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       "sys/fs/cgroup/memory/memory.kmem.usage_in_bytes": 40 * MB + "\n",
     },
   };
-  const hasDescriptors = !(+Bun.spawnSync(["sh", "-c", "ulimit -Hn"]).stdout.toString() < 20000);
   describe.skipIf(!Bun.which("cc") || !hasDescriptors).each(["newer", "older"])("in the %s kind of group", name => {
     test.each([
       [300, false],

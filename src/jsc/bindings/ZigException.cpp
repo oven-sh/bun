@@ -187,8 +187,8 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::O
     if (source_lines_count > 1 && source_lines != nullptr && sourceString.is8Bit() && !sourceString.isEmpty()) {
         unsigned int maxSearch = sourceString.length();
 
-        // Search for the beginning of the line. byte_position equals the source length when the expression ends at the end of the source.
-        unsigned int lineStart = std::min<unsigned int>(location.byte_position, maxSearch - 1);
+        // Search for the newline above. byte_position is the end of the line or of the source when the expression ends there.
+        unsigned int lineStart = std::max(location.byte_position, 1) - 1;
         while (lineStart > 0 && sourceString[lineStart] != '\n') {
             lineStart--;
         }
@@ -213,15 +213,6 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::O
             auto byte_offset_in_source_string = lineStart - 1;
             uint8_t source_line_i = 1;
             auto remaining_lines_to_grab = source_lines_count - 1;
-
-            {
-                // This should probably be code points instead of newlines
-                while (byte_offset_in_source_string > 0 && bytes[byte_offset_in_source_string] != '\n') {
-                    byte_offset_in_source_string--;
-                }
-
-                byte_offset_in_source_string -= byte_offset_in_source_string > 0;
-            }
 
             while (byte_offset_in_source_string > 0 && remaining_lines_to_grab > 0) {
                 unsigned int end_of_line_offset = byte_offset_in_source_string;

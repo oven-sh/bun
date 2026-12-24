@@ -117,10 +117,18 @@ impl Checker<'_, '_> {
         text[(start as usize).min(end)..end].to_vec()
     }
 
-    /// Computes `d`'s end if it isn't set yet.
+    /// Computes `d`'s end if it isn't set yet, and takes `d` out of `moved_exports`.
     pub(super) fn resolve_span_end(&self, d: &mut Reported) {
         d.was_bare = d.is_bare();
         d.end = super::spans::Spans::of(self.hir(d.file)).diagnostic_end(d.start, d.end);
+        let unmove = |d: &mut Reported| {
+            if self.files.is_compiled(d.file) {
+                let hir = self.hir(d.file);
+                (d.start, d.end) = (hir.unmoved_position(d.start), hir.unmoved_position(d.end));
+            }
+        };
+        d.related_information.iter_mut().for_each(unmove);
+        unmove(d);
     }
 }
 

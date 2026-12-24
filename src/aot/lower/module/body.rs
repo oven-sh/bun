@@ -337,9 +337,13 @@ impl FileLowering<'_, '_, '_, '_> {
         let hir = self.hir;
         let texts = hir.known_evaluations.iter().map(|it| AppendedText {
             start: it.start.min(hir[it.function].pos),
-            call_at: hir[hir[it.call].callee].pos,
+            call_at: hir.unmoved_position(hir[hir[it.call].callee].pos),
         });
-        texts.collect()
+        let moved = hir.moved_exports.iter().map(|it| AppendedText {
+            start: it.start,
+            call_at: it.written_start,
+        });
+        moved.chain(texts).collect()
     }
 
     pub(crate) fn finish_module(&mut self, roots: ModuleRoots) -> ModuleFragment {

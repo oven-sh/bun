@@ -1889,10 +1889,8 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
     }
 
     fn move_out_of_copies(&self, quoted: &mut [QuotedSource]) {
-        if !self.hir.copied_factories.is_empty() {
-            for quoted in quoted {
-                quoted.position = self.hir.written_position(quoted.position);
-            }
+        for quoted in quoted {
+            quoted.position = self.hir.shown_position(quoted.position);
         }
     }
 

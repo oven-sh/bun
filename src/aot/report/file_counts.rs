@@ -68,7 +68,7 @@ pub(crate) fn count_files(
         let statistic = statistic_of(origin, role, view.sources.is_data(file));
         statistics.count(statistic, 1);
         let hir = files.hir(file);
-        let text: &[u8] = &hir.text[..hir.written_text_end() as usize];
+        let text: &[u8] = &hir.text[..hir.written_text_end().min(hir.end_of_file()) as usize];
         counted_texts.push((text, 0, sizes_of(statistic, origin)));
     }
     for_each_mut(&mut counted_texts, in_parallel, &|(text, lines, _)| {

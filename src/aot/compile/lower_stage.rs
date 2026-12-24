@@ -213,7 +213,9 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             && self.loaded.loaded.origin(file) == FileOrigin::ProgramSource
         {
             let unchecked = checker.never_checked_ranges().iter();
-            let unchecked = unchecked.map(|&(start, end)| (file, start, end));
+            let hir = self.loaded.loaded.files().hir(file);
+            let unmoved = |position| hir.unmoved_position(position);
+            let unchecked = unchecked.map(|&(start, end)| (file, unmoved(start), unmoved(end)));
             ranges.lock().extend(unchecked);
         }
         let path = self.loaded.loaded.files().module(file).file_name();
@@ -371,6 +373,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
         }
         let at_offset = |sentence: Vec<u8>, offset: u32| {
             let locator = TextLocator::new(files.module(file).file_name(), &hir.text[..]);
+            let offset = hir.unmoved_position(offset);
             with_position(sentence, locator.line_and_column(offset))
         };
         let is_no_javascript =
@@ -760,6 +763,7 @@ impl Build<'_> {
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
                 || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
+                || file.is_some_and(|file| !files.hir(file).moved_exports.is_empty())
         });
         let graph = &bound.projects.get(project).graph;
         let is_named = |file| !graph.is_found_by_computed_names_alone(file);

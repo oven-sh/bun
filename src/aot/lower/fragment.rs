@@ -44,7 +44,7 @@ pub struct ModuleFragment {
     pub files_named_without_load: Vec<FileId>,
 }
 
-/// An evaluated string, which the loader has put behind the text of a file.
+/// An evaluated string or a moved export, which the loader has put behind the text of a file.
 #[derive(Copy, Clone)]
 pub struct AppendedText {
     pub start: u32,

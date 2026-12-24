@@ -26,6 +26,7 @@ use self::names_bound_again::find_name_bound_elsewhere;
 use self::writer::{TreeWriter, UnsupportedNode};
 use crate::diagnostics::LoadMessages;
 use crate::load::is_in_node_modules;
+use crate::load::moved_exports::text_to_parse;
 use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
 use crate::options::PathFilter;
@@ -150,7 +151,7 @@ impl<'a> ReactCompiler<'a> {
         let file = ComponentFile {
             module,
             resolve_dir: None,
-            contents: &tree.text,
+            contents: &text_to_parse(&tree.text, &tree.moved_exports),
             loader,
             mode: self.mode,
             settings: request.settings,

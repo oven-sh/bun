@@ -158,7 +158,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
 
     #[inline]
     pub(crate) fn set_position(&mut self, position: u32) {
-        let position = self.file.hir.written_position(position);
+        let position = self.file.hir.shown_position(position);
         self.position = position;
         self.builder.set_position(Some(position));
     }

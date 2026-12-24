@@ -133,6 +133,27 @@ load(answer).then(ok => console.log(ok));
     errors: [],
     stdout: "true\n",
   },
+  "an `export =` runs behind the code below it, which tsc does not narrow by": {
+    files: {
+      "main.ts": `let value: string | number = "text";
+export = console.log(value.length, /main.ts:\\d+:\\d+/.exec(new Error().stack!)![0]);
+value = 1;
+`,
+    },
+    errors: [],
+    stdout: "undefined main.ts:2:63\n",
+  },
+  "a mistake in an `export =` above other code": {
+    files: {
+      "main.ts": `// @ts-expect-error
+export = (ignored: Missing) => {
+  const text: string = below;
+};
+const below = 1;
+`,
+    },
+    errors: ["TS2322"],
+  },
   "a member of import.meta that the program declares as Bun does, with another modifier": {
     files: {
       "main.ts": `declare global {

@@ -89,7 +89,7 @@ impl CountedPlaces {
             suspensions: Vec::new(),
             getters_that_only_hold_keys: FxHashMap::default(),
         };
-        let file_body = finder.add(b'b', 0, hir.source_len, None);
+        let file_body = finder.add(b'b', 0, hir.end_of_file(), None);
         debug_assert_eq!(file_body, FILE_BODY);
         finder.find_functions(bound);
         finder.find_suspensions();
@@ -107,6 +107,10 @@ impl CountedPlaces {
 impl Finder<'_, '_> {
     fn add(&mut self, kind: u8, start: u32, end: u32, parent: Option<u32>) -> u32 {
         use std::io::Write;
+        let (start, end) = (
+            self.hir.unmoved_position(start),
+            self.hir.unmoved_position(end),
+        );
         let description = &mut self.places.description;
         description.push(kind);
         let _ = write!(description, " {start} {end}");
@@ -122,6 +126,7 @@ impl Finder<'_, '_> {
         use std::io::Write;
         let counter = self.add(kind, range.0, range.1, Some(maker));
         self.places.description.pop();
+        let end_of_head = self.hir.unmoved_position(end_of_head);
         let _ = writeln!(self.places.description, " {end_of_head}");
         counter
     }
@@ -353,7 +358,7 @@ impl Finder<'_, '_> {
                 _ => {}
             }
         }
-        self.find_statements_behind_exits(hir.body, hir.source_len);
+        self.find_statements_behind_exits(hir.body, hir.end_of_file());
         for index in 0..hir.stmts.len() {
             let statement = hir.stmts[index];
             if let StmtKind::Block(statements) = statement.kind {

@@ -1346,7 +1346,7 @@ pub(in crate::lower) fn define_class_layout(
             .shows_own_class_name(class)
             .then(|| file.intern_class_name(class)),
         module: Some(file.module_id()),
-        position: class_position(&node),
+        position: file.hir.unmoved_position(class_position(&node)),
         base,
         constructor,
         fields,
@@ -1360,7 +1360,7 @@ pub(in crate::lower) fn define_class_layout(
         let definition = Layout {
             kind: LayoutKind::Instance,
             module: Some(file.module_id()),
-            position: class_position(&node),
+            position: file.hir.unmoved_position(class_position(&node)),
             fields: super::own_fields(file, layout).as_slice().to_vec(),
             ..Layout::default()
         };

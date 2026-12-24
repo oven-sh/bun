@@ -672,6 +672,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(self.file.construct_position(expression));
         self.quote_if_next_fails(expression);
         if let Some(start) = self.file.construction_start(expression) {
+            let start = self.file.hir.unmoved_position(start);
             self.builder.set_construction_start(start);
         }
         let value = self.emit_construct(callee.function, arguments, callee.name);

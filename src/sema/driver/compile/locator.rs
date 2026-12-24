@@ -29,6 +29,8 @@ impl<'t, 's> Locator<'t, 's> {
     pub fn locate(&self, start: u32, end: u32, reported: Diagnostic) -> Diagnostic {
         let path = self.files.module(self.file).file_name();
         let (text, starts) = (self.text, &self.starts);
+        let hir = self.files.hir(self.file);
+        let (start, end) = (hir.unmoved_position(start), hir.unmoved_position(end));
         Diagnostic {
             file: Some(self.file),
             ..located_after(&self.counted, path, text, starts, start, end, reported)

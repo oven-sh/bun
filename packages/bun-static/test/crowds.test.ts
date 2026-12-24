@@ -148,6 +148,12 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       },
       60_000,
     );
+    test("lets one of them close a connection that has been reset", async () => {
+      using server = await startBehind();
+      await (server.client.send("/close"), server.keepAsking());
+      await once(server.socket.resetAndDestroy(), "close");
+      expect(await Promise.race([server.ask("/").then(() => "answer"), server.proc.exited])).toBe("answer");
+    }, 60_000);
     test("does not begin all at once what has piled up in a pause", async () => {
       using server = await start(kind);
       await server.fill(370);

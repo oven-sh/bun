@@ -11,6 +11,7 @@ const kept = [];
 const megabytes = count => new Uint8Array(count << 20).fill(1);
 const size = () => parseInt(readFileSync("/proc/" + process.pid + "/status", "utf8").split("RssAnon:")[1]) >> 10;
 let [open, sent] = [0, 0];
+let lastSocket;
 
 function answer(path) {
   const [, name, value] = path.split("/");
@@ -19,6 +20,7 @@ function answer(path) {
   if (name === "keep") kept.push(megabytes(+value));
   if (name === "count") return "<" + ++open + ">";
   if (name === "together") return (setImmediate(() => open--), "<" + ++open + ">");
+  if (name === "close") lastSocket?.destroy();
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);
   return "<" + (name === "peak" ? peak() : name === "open" ? open : sent) + ">";
@@ -70,7 +72,8 @@ if (kind === "serve") {
   }
   const receive = (stream, headers) =>
     headers[":method"] === "GET" ? respond(stream, headers) : stream.resume().on("end", () => respond(stream, headers));
-  listen(http2.createServer({ maxSessionMemory: 1000 }).on("stream", receive));
+  const server = http2.createServer({ maxSessionMemory: 1000 });
+  listen(server.on("connection", socket => (lastSocket = socket)).on("stream", receive));
 } else {
   function respond(request, response) {
     if (request.method === "GET") return response.end(answer(request.url));

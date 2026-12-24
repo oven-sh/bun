@@ -18,6 +18,8 @@
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
  * - urgeArrivals() tells that a timeout is due. It returns whether events wait for their tasks, and no other descriptor needs a poll.
+ * - hasDatagrams is true once there is a UDP socket. As with a server, anyone can keep that busy.
+ * - hasLeftOutAfter(time) tells whether an event has been left for later, since it came after timeouts were due by that time.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
@@ -907,8 +909,11 @@ function runBatches(hasBegun, refills = 0) {
  */
 let beforeTask = -1;
 const olderRejections = () => $max(beforeTask, 0);
+/** Since the poll of this turn has begun. */
+let hasBegunTask = false;
 /** If mail is waiting, the task counts as part of that batch. */
 function beginTask() {
+  hasBegunTask = true;
   if (openTaskBegan < 0) openTaskBegan = timerCount;
   if (beforeTask < 0 && !hasMail) beforeTask = rejections.length;
 }
@@ -979,12 +984,15 @@ function finishEvent() {
   ((hasKeys = false), runImmediates(), SYSTEM_HOOKS.beforePoll?.());
 }
 let pollRound = 0;
+/** While timeouts wait for what has arrived: a time by which they were due. Otherwise zero. */
+let dueBy = 0;
 /** Returns what the hook does. */
 function pollOnce(timeout, round, onlyOfBatch) {
   "use shared";
   const isForEngine = engineLeads;
   let result = $any(true);
-  runReporting(() => (result = SYSTEM_HOOKS.poll?.(timeout, round, immediates.length > 0, onlyOfBatch)));
+  if (onlyOfBatch && isEnding()) dueBy = 0;
+  runReporting(() => (result = SYSTEM_HOOKS.poll?.(timeout, round, immediates.length > 0, onlyOfBatch, dueBy)));
   if (isForEngine) finishEngineTurn();
   else if (result !== undefined) finishEvent();
   return !!result;
@@ -1033,11 +1041,13 @@ function takeArrivals(isForEngine) {
 }
 function catchUp(isForEngine) {
   "use shared";
+  dueBy = isForEngine || hasDueTimeout() ? dueUntil : 0;
   for (let steps = STEPS_BEFORE_TIMEOUTS; steps > 0 && takeArrivals(isForEngine); steps--) {
     const others = immediates.length;
     isForEngine ? runTasksForEngine(endOfTasks()) : runTasks();
-    if (immediates.length > others) return;
+    if (immediates.length > others) break;
   }
+  dueBy = 0;
 }
 /** One of the engine's tasks stands for all that static code has made between two switches. These are their ends, and the last of all. */
 const runsOfTasks = [];
@@ -1123,12 +1133,14 @@ function runTimers() {
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
+  ((hasBegunTask = false), (dueBy = 0), (startOfPoll = now));
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil || isLast || rejections.length) {
     quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
     while (!quietUntil && needsWholeBatch() && pollOnce(0, 0, true));
   }
-  if (!engineLeads) dueUntil = $c_sys_clock(1);
+  // In Bun, the immediates and a poll come between a task and the timeouts that become due while it runs.
+  if (!engineLeads) dueUntil = hasBegunTask && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
   if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
   // A task begins another turn.
   if (engineLeads && openTaskBegan >= 0) (leaveTasks(), leaveRest(Rest.TASKS));
@@ -1233,11 +1245,14 @@ function drainJobs() {
 }
 /** Until when the last poll will do for a timeout, unless another one has been due since. Its callbacks may take long. */
 let freshUntil = 0;
+let startOfPoll = 0;
 /** Waking the engine is slow, so that serves all that one wait has found. */
-function pollForEngine() {
+function pollForEngine(timeoutsWait) {
   let hasEvent = false;
-  [hasPosted, freshUntil] = [tasks.length > 0, $c_sys_clock(1) + 10];
-  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
+  startOfPoll = $c_sys_clock(1);
+  [hasPosted, freshUntil] = [tasks.length > 0, startOfPoll + 10];
+  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0, 0, false, false, timeoutsWait ? dueBy : 0)));
+  dueBy = 0;
   while (hasEvent && (finishEngineTurn(), hasPosted || !tasks.length))
     runReporting(() => ((hasEvent = false), (hasEvent = !!SYSTEM_HOOKS.pollBatch())));
   if (!tasks.length) $c_sys_hurry(0);
@@ -1246,16 +1261,23 @@ function pollForEngine() {
 /** Of "catchUp", which the engine takes one by one, since the tasks are best run by its own loop. */
 let stepsLeft = 0;
 /** Returns whether the turn is to end. If that is known, the poll of the next one will do. */
-function putsArrivalsFirst(needsPoll) {
+function putsArrivalsFirst(time, needsPoll) {
+  dueBy = time;
   while (!needsPoll && freshUntil && pollOnce(0, 0, true));
   needsPoll ||= $c_sys_clock(1) > freshUntil;
   freshUntil = 0;
-  return (!needsPoll && !isEnding() && !!SYSTEM_HOOKS.urgeArrivals?.()) || takeArrivals(true);
+  const endsTurn = (!needsPoll && !isEnding() && !!SYSTEM_HOOKS.urgeArrivals?.()) || takeArrivals(true);
+  if (!endsTurn) dueBy = 0;
+  return endsTurn;
 }
+let dueInEngineBy = 0;
 /** Before a timeout of the engine's own. */
-function takeArrivalsForEngine(step) {
-  if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = 0;
-  else if (putsArrivalsFirst(step + 1 === STEPS_BEFORE_TIMEOUTS)) guestNews |= Guest.PUTS_TASKS_FIRST;
+function takeArrivalsForEngine(step, hasPolled, isForFetch) {
+  if (!isForFetch && SYSTEM_HOOKS.hasDatagrams) return;
+  // As in Bun, it need not wait for what has come during the poll.
+  if (!step) dueInEngineBy = hasPolled ? startOfPoll : $c_sys_clock(1);
+  if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = dueBy = 0;
+  else if (putsArrivalsFirst(dueInEngineBy, step + 1 === STEPS_BEFORE_TIMEOUTS)) guestNews |= Guest.PUTS_TASKS_FIRST;
 }
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
 function fireForEngine(spare) {
@@ -1265,12 +1287,13 @@ function fireForEngine(spare) {
   if (!hasDueTimeout()) stepsLeft = STEPS_BEFORE_TIMEOUTS;
   if (stepsLeft > 0) {
     // The last step may not poll, so what has become due since the one before gets steps of its own.
-    if (--stepsLeft > 0) dueUntil = $max($c_sys_clock(1), first);
-    putsArrivalsFirst(false) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
+    if (--stepsLeft > 0 && !(hasDueTimeout() && SYSTEM_HOOKS.hasLeftOutAfter?.(dueUntil)))
+      dueUntil = $max($c_sys_clock(1), first);
+    putsArrivalsFirst(dueUntil, false) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
     return restInEngine(false);
   }
   if (!mayFireTimeout()) return;
-  freshUntil = 0;
+  freshUntil = dueBy = 0;
   do $at(timeouts, 0).$$fire();
   while (goesOnAlone() && mayFireTimeout() && $at(timeouts, 0).$$due <= first + spare);
 }
@@ -1350,12 +1373,12 @@ function takeTurn(turn, detail) {
   $c_dyn_enter(undefined);
   (noteIdle(turn !== reason), (isUndisturbed = isAlone));
   if (openTaskBegan >= 0) noteEndOfTask();
-  if (reason === Turn.EVENTS) pollForEngine();
+  if (reason === Turn.EVENTS) pollForEngine(detail);
   else if (reason === Turn.MAIL) (runReporting(SYSTEM_HOOKS.mail.take(detail)), goesOnAlone());
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
-  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail);
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1, detail & 2);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);

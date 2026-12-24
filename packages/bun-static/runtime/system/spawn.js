@@ -244,7 +244,7 @@ class Subprocess {
       if (onExit) this.#exited ? $prelude.soon(report) : report();
     };
     // Some sandboxes have no descriptors for processes.
-    if (fd < 0 || (this.#waiter = new Watch(fd, check)).want(READABLE)) this.#waiter = setInterval(check, 10);
+    if (fd < 0 || (this.#waiter = new Watch(fd, check).noteNew()).want(READABLE)) this.#waiter = setInterval(check, 10);
   }
   static {
     outputOf = (child, n) => ($prelude.isHost(child) ? child[n === 1 ? "stdout" : "stderr"] : child.#ends[n]?.claim());

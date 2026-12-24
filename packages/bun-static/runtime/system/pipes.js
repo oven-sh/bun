@@ -17,7 +17,7 @@ class Source {
   #isHeld = true;
   constructor(fd) {
     this.fd = fd;
-    this.#watch = new Watch(fd, () => this.#read());
+    this.#watch = new Watch(fd, () => this.#read()).noteNew();
     if (fd) this.#guard = guardOf(fd);
   }
   /** Calls back once, with bytes, null at the end, or null and an error. */
@@ -30,7 +30,7 @@ class Source {
   #read(errno) {
     const callback = this.#callback;
     if (!callback) return this.#watch.want(0);
-    const result = errno ?? $sys.readSome(this.fd);
+    const result = errno ?? this.#watch.read(false);
     if (result === EAGAIN) return this.pull(callback);
     // The next pull mostly comes before the next event.
     this.#callback = void this.#watch.hold(false);
@@ -40,6 +40,10 @@ class Source {
   /** Whether there was something for a reader that waits. */
   readNow() {
     return !!this.#callback && this.fd >= 0 && !!$sys.inputEvents(this.fd) && (this.#read(), true);
+  }
+  #isEager = false;
+  noteEagerRead() {
+    if (!this.#isEager) ((this.#isEager = true), this.#watch.noteEagerRead());
   }
   hold(isHeld) {
     this.#watch.hold((this.#isHeld = isHeld) && !!this.#callback);
@@ -57,7 +61,7 @@ function readableOf(source) {
   const stream = new (require("node:stream").Readable)({});
   const take = (bytes, error) => (error ? stream.destroy(error) : stream.push(bytes));
   let holds = 0;
-  stream._read = () => source.pull(take);
+  stream._read = () => (source.noteEagerRead(), source.pull(take));
   stream._destroy = (error, callback) => {
     const state = (source.close(), stream._readableState);
     if (state.flowing && !state.ended && !state.sync) state.buffer.length = state.bufferIndex = state.length = 0;

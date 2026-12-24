@@ -540,8 +540,12 @@ impl All {
     /// Lets a static program take what has arrived for it before a timeout of this heap fires, as it does before its own.
     #[cold]
     #[inline(never)]
-    fn next_behind_static_arrivals(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
-        if Bun__StaticTier__takeArrivals() {
+    fn next_behind_static_arrivals(
+        &self,
+        drain: &mut Drain,
+        deadline: Timespec,
+    ) -> Option<*mut EventLoopTimer> {
+        if Bun__StaticTier__takeArrivals(deadline.ns(), drain.now.add_ms(1).ns()) {
             put_static_tasks_first()?;
         }
         self.next::<true>(drain)
@@ -578,13 +582,13 @@ impl All {
             return None;
         }
         if IS_STATIC
-            && Bun__StaticTier__hasArrivals()
+            && Bun__StaticTier__hasArrivals(deadline.ns())
             && matches!(
                 first.tag,
                 EventLoopTimerTag::TimeoutObject | EventLoopTimerTag::AbortSignalTimeout
             )
         {
-            return self.next_behind_static_arrivals(drain);
+            return self.next_behind_static_arrivals(drain, deadline);
         }
         if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {
             if self.is_delayed(first, &started) && !first.is_due_when_idle.get() {
@@ -741,8 +745,8 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
     safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64) -> bool;
-    safe fn Bun__StaticTier__hasArrivals() -> bool;
-    safe fn Bun__StaticTier__takeArrivals() -> bool;
+    safe fn Bun__StaticTier__hasArrivals(due_ns: u64) -> bool;
+    safe fn Bun__StaticTier__takeArrivals(due_ns: u64, until_ns: u64) -> bool;
     safe fn Bun__StaticTier__putTasksFirst(waiting: usize, has_failed: bool) -> bool;
     safe fn Bun__StaticTier__runImmediates(
         is_first: bool,

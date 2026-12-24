@@ -128,6 +128,8 @@ constexpr auto batch = std::span(roomForEvents).last(256);
 // The descriptors that the last wait found, and that have not had their turn.
 static std::span<epoll_event> unserved;
 static bool batchHasSent;
+static int eventsOfBatch;
+static int sizeOfBatch() { return eventsOfBatch; }
 
 // The sockets of Bun.serve are in the same poller, so that a request takes one wait. Their events have a pointer, and the others this mark.
 constexpr uint64_t ownMark = 1ull << 63;
@@ -397,6 +399,21 @@ static void watchMemory(us_loop_t* loop)
     if ((Memory::level.reserve > Memory::limit.bytes / 64 || loop->data.quic_head) && !Admission::pausedAt && Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
+// Whether the next poll of the engine may wait, when the present one has begun, and how long those have taken since the program has asked.
+static bool engineMayWait;
+static MonotonicTime startOfWait;
+static Seconds timeOfWaits;
+static void endWait()
+{
+    if (startOfWait)
+        timeOfWaits += MonotonicTime::now() - std::exchange(startOfWait, {});
+}
+static double takeTimeOfWaits() { return std::exchange(timeOfWaits, {}).milliseconds(); }
+static void beginWait()
+{
+    if (std::exchange(engineMayWait, false))
+        startOfWait = MonotonicTime::now();
+}
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
@@ -407,7 +424,7 @@ void followEngine()
             lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
-            beginTick(loop);
+            beginTick(loop), beginWait();
         });
 }
 
@@ -492,6 +509,7 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     // As in Bun, whatever mask the process has inherited.
     sigset_t noSignals {};
     int count = epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
+    eventsOfBatch = count;
     if (count <= 0)
         return -1;
     hasHadEvents = true;
@@ -503,6 +521,13 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         return lodger * 65536.0;
     uint32_t events = admitted(batch[0].data.fd, batch[0].events & 65535);
     return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
+}
+
+// Those that a wait would give for one descriptor now.
+static int admittedEvents(int fd, int events)
+{
+    pollfd now { fd, static_cast<short>(events), 0 };
+    return poll(&now, 1, 0) > 0 ? admitted(fd, now.revents) : 0;
 }
 
 static thread_local bool isStartingThread;
@@ -1635,6 +1660,8 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
+static bool isAccepted(int fd) { return clients && clients->get(fd); }
+static bool batchHasClients() { return turnHasTraffic; }
 static int closeDescriptor(int fd)
 {
     if (clients && fd >= 0)
@@ -1647,9 +1674,9 @@ static void expectPlainJob();
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
+    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(batchHasClients), STATIC_NATIVE(isAccepted), STATIC_NATIVE(admittedEvents), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(holdsFrames), STATIC_NATIVE(noteStreams), STATIC_NATIVE(hasMuchMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(takeTimeOfWaits), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(holdsFrames), STATIC_NATIVE(noteStreams), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }
 
@@ -1746,9 +1773,13 @@ static thread_local unsigned tasksOfPoll;
 static thread_local bool hasRunTasks;
 static bool putsTasksFirst;
 // In this turn.
-static thread_local bool hasArrivals, isCatchingUp;
+static thread_local bool hasArrivals, isCatchingUp, wasCatchingUp, hasPolled;
+// Until the end of the next poll.
+static thread_local bool timeoutsWait;
 // How often they have come before the timeout that is due.
 static thread_local unsigned stepsOfArrivals;
+// Those steps are for the timeouts that are due by this time, in nanoseconds.
+static thread_local uint64_t arrivalsUntil;
 // How many of the tasks in the engine's queue are these.
 static unsigned postedBatches;
 static JSC::EncodedJSValue taskCallback;
@@ -1800,12 +1831,17 @@ extern "C" bool Bun__StaticTier__postTasks()
     postTasks(newTasks);
     return !hasRunTasks && !realm->hasRejectedPromisesToReport();
 }
-extern "C" void Bun__StaticTier__afterPoll() { hasRunTasks = false, tasksOfPoll = newTasks; }
+extern "C" void Bun__StaticTier__afterPoll()
+{
+    hasRunTasks = timeoutsWait = false, tasksOfPoll = newTasks;
+    if (isHere)
+        Loop::endWait();
+}
 extern "C" void Bun__StaticTier__afterTimers()
 {
-    hasArrivals = false;
-    if (!std::exchange(isCatchingUp, false))
-        stepsOfArrivals = 0;
+    hasArrivals = hasPolled = false;
+    if (!(wasCatchingUp = std::exchange(isCatchingUp, false)))
+        arrivalsUntil = 0;
     if (tasksOfPoll) [[unlikely]]
         postTasks(tasksOfPoll);
 }
@@ -1887,7 +1923,8 @@ static void onReadable()
 {
     auto* loop = Loop::loopOfEngine;
     Loop::pollOfGuest = loop->ready_polls[loop->current_ready_poll].data.ptr;
-    give(Turn::Events);
+    hasPolled = true, Loop::endWait();
+    give(Turn::Events, timeoutsWait);
 }
 
 void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls)
@@ -1903,7 +1940,7 @@ void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTi
 extern "C" void Bun__StaticTier__expectTimeouts(bool hasUncaughtError)
 {
     if (isHere)
-        firesTimeouts = true, hasFailed = hasUncaughtError;
+        firesTimeouts = true, hasFailed = hasUncaughtError, Loop::engineMayWait = isWatched;
 }
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return isHere && !std::isinf(firstDue) ? static_cast<uint64_t>(firstDue * 1e6) : 0; }
 // Referenced or not, it may still settle a top-level await.
@@ -1927,14 +1964,22 @@ extern "C" bool Bun__StaticTier__fireTimeouts(uint64_t spare)
     give(Turn::Timeouts, spare / 1e6);
     return std::exchange(putsTasksFirst, false);
 }
-extern "C" bool Bun__StaticTier__hasArrivals() { return hasArrivals; }
-// The same before a timeout of the engine.
-extern "C" bool Bun__StaticTier__takeArrivals()
+extern "C" bool Bun__StaticTier__hasArrivals(uint64_t due)
 {
-    give(Turn::Arrivals, stepsOfArrivals++);
-    if (!(hasArrivals = std::exchange(putsTasksFirst, false)))
-        stepsOfArrivals = 0;
-    return isCatchingUp = hasArrivals;
+    if (!isHere || (!stepsOfArrivals && due <= arrivalsUntil))
+        return false;
+    // What is one event in Bun may be several here, or end in a task. But each step would give the clients of a server another turn.
+    return hasArrivals || ((wasCatchingUp || hasPolled || newTasks || postedBatches) && !Loop::hasServer());
+}
+// The same before a timeout of the engine.
+extern "C" bool Bun__StaticTier__takeArrivals(uint64_t due, uint64_t until)
+{
+    if (due > arrivalsUntil)
+        stepsOfArrivals = 0, arrivalsUntil = until;
+    give(Turn::Arrivals, 4 * stepsOfArrivals++ + 2 * hasArrivals + hasPolled);
+    if (!(isCatchingUp = std::exchange(putsTasksFirst, false)))
+        stepsOfArrivals = 0, hasArrivals = false;
+    return isCatchingUp;
 }
 // Returns whether the turn is to end for that. Otherwise they run now, so that nothing else overtakes the timeouts with them.
 extern "C" bool Bun__StaticTier__putTasksFirst(size_t waiting, bool hasUncaughtError)
@@ -1942,7 +1987,7 @@ extern "C" bool Bun__StaticTier__putTasksFirst(size_t waiting, bool hasUncaughtE
     if (waiting > postedBatches || hasUncaughtError || realm->hasRejectedPromisesToReport())
         return give(Turn::EarlyTasks, hasUncaughtError), false;
     tasksOfPoll = newTasks;
-    return true;
+    return timeoutsWait = true;
 }
 // The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine. Returns what is left of that.
 extern "C" RestOfTurn Bun__StaticTier__runEntry(Zig::GlobalObject* global)

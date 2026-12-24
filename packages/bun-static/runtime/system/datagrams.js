@@ -65,6 +65,7 @@ class UDPSocket {
   constructor(fd, config) {
     if (!config?.handlers) throw $ERR_ILLEGAL_CONSTRUCTOR();
     [this.#fd, this.#config, this.#handlers, this.#peerPort] = [fd, config, config.handlers, config.peer?.port];
+    $prelude.hooks.hasDatagrams = true;
     this.#watch = new Watch(fd, events => this.#onEvents(events));
     this.#watch.context = undefined;
     this.#watch.want(READABLE | WRITABLE);

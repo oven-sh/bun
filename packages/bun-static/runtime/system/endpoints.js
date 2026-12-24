@@ -189,7 +189,7 @@ class TCPSocket {
     }
     let isAtEnd = false;
     while (this.#fd >= 0 && !this.#hasEnded && (hasFailed || (events !== WRITABLE && !this.#isPaused))) {
-      const bytes = $sys.readSome(this.#fd);
+      const bytes = this.#watch.read(false);
       if (bytes === EAGAIN) break;
       if (typeof bytes === "number") return this.#finish(bytes);
       if ((isAtEnd = bytes.length === 0)) break;

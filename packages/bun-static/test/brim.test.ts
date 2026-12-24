@@ -53,4 +53,13 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     using server = await start("serve", 400, 320);
     for (let n = 1; n < 50; n++) expect(String(await server.ask("/reuse/" + n))).toBe("true");
   }, 120_000);
+
+  test.skipIf(!isInParts)(
+    "garbage leaves most of the rest",
+    async () => {
+      using server = await start("serve", 1000, 840);
+      expect(+(await server.ask("/churn"))).toBeLessThan(870);
+    },
+    120_000,
+  );
 });

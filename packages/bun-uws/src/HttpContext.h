@@ -450,7 +450,7 @@ private:
         ((AsyncSocket<SSL> *) s)->cork();
 
         /* Mark that we are inside the parser now */
-        typename HttpContextData<SSL>::Parse thisParse{s, data + length};
+        typename HttpContextData<SSL>::Parse thisParse{s, data + length, data};
         httpContextData->parsing = &thisParse;
         const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
@@ -570,6 +570,7 @@ private:
              * own write calls. */
             if constexpr (!IsNodeHttp) {
                 ((AsyncSocket<SSL> *) s)->cork();
+                httpContextData->noteRequest((us_socket_t *) s, httpRequest);
             }
 
             /* Route the method and URL */
@@ -585,6 +586,10 @@ private:
                 /* Same answers as HTTP/2 and HTTP/3. No handler reads this request's body, so the connection closes after the response. */
                 bool knownMethod = isKnownMethod(httpRequest->getCaseSensitiveMethod());
                 ((HttpResponse<SSL> *) s)->writeStatus(knownMethod ? "404 Not Found" : "501 Not Implemented")->end({}, true);
+            }
+
+            if constexpr (!IsNodeHttp) {
+                httpContextData->noteRequest((us_socket_t *) s, nullptr);
             }
 
             /* We differ between closed and upgraded below */
@@ -645,6 +650,7 @@ private:
             }
 
             if constexpr (!IsNodeHttp) {
+                httpContextData->noteBody((us_socket_t *) user, data, fin);
                 if (fin && data.length && (httpResponseData->state & HttpResponseData<SSL>::HTTP_ONLY_REQUEST) && data.data + data.length == httpContextData->parsing->endOfRead) [[unlikely]] {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
                 }

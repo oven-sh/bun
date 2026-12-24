@@ -224,6 +224,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         HTTP_ONLY_REQUEST = 1 << 29,
         /* The last read ended where that request ends. */
         HTTP_PEER_SENT_ALL = 1 << 30,
+        /* Bun.serve: the first response with no request behind it closes the connection. See HttpResponse::closeAfterPipeline(). */
+        HTTP_CLOSE_AFTER_PIPELINE = 1u << 31,
 
         /* Bits that describe the connection rather than the response in flight.
          * There is one HttpResponseData per socket, reused by every request on a
@@ -236,7 +238,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
             | HTTP_NODE_LEAVE_AFTER_BODY | HTTP_NODE_RECEIVED_FIN | HTTP_CLOSE_WHEN_IDLE
             | HTTP_NODE_CLOSE_AFTER_MESSAGE | HTTP_NODE_CLOSE_AFTER_DRAIN | HTTP_NODE_PEER_ENDED
             | HTTP_NODE_HALF_CLOSED | HTTP_NODE_RAW_READS | HTTP_NODE_SHUTDOWN_AFTER_DRAIN
-            | HTTP_NODE_NOTIFY_READ_PARSED,
+            | HTTP_NODE_NOTIFY_READ_PARSED | HTTP_CLOSE_AFTER_PIPELINE,
     };
 
     /* Why reads are paused. HttpResponse::pauseReads() and resumeReads() keep the socket paused while any reason is set. */

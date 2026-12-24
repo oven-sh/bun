@@ -19,6 +19,7 @@
 #define UWS_HTTPCONTEXTDATA_H
 
 #include "HttpRouter.h"
+#include "Utilities.h"
 
 #include <vector>
 #include "MoveOnlyFunction.h"
@@ -80,10 +81,35 @@ private:
     struct Parse {
         struct us_socket_t *socket;
         const char *endOfRead;
+        /* Bun.serve: where the latest piece of a body ends, or else the start of the read. */
+        const char *position;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
         /* node:http: the parser stopped behind the body of an accepted Upgrade request. */
         bool upgradeBodyEnded = false;
+        /* Bun.serve: that piece completes a Content-Length. */
+        bool isAtEndOfBody = false;
+        /* Bun.serve: the request whose handler runs. */
+        HttpRequest *request = nullptr;
+
+        /* npos if the latest request doesn't seem to end in this read. Chunks aren't parsed for this, so it frames nothing. */
+        size_t bytesBehindRequest() const {
+            constexpr size_t npos = std::string_view::npos;
+            const std::string_view rest = request ? request->getBytesAfterHead() : std::string_view(position, endOfRead);
+            if (!request && isAtEndOfBody) {
+                return rest.size();
+            }
+            if (request && request->getHeader("transfer-encoding").empty()) {
+                const uint64_t length = request->getContentLength();
+                return length == NO_CONTENT_LENGTH ? rest.size() : length <= rest.size() ? rest.size() - length : npos;
+            }
+            constexpr std::string_view end = "\r\n0\r\n\r\n", lastChunk = end.substr(2);
+            if (rest.starts_with(lastChunk)) {
+                return rest.size() - lastChunk.size();
+            }
+            const size_t at = rest.find(end);
+            return at == npos ? npos : rest.size() - at - end.size();
+        }
     };
     /* nullptr outside a parse. */
     Parse *parsing = nullptr;
@@ -125,6 +151,21 @@ public:
     /* Per socket: the response of another one can complete under a parse, in a microtask of the dispatch. */
     bool isParsing(struct us_socket_t *s) const {
         return parsing && parsing->socket == s;
+    }
+
+    /* A handler that runs the event loop can leave no parse behind. */
+    void noteRequest(struct us_socket_t *s, HttpRequest *request) {
+        if (isParsing(s)) {
+            parsing->request = request;
+            parsing->isAtEndOfBody = false;
+        }
+    }
+
+    void noteBody(struct us_socket_t *s, std::string_view piece, bool fin) {
+        if (!piece.empty() && isParsing(s)) {
+            parsing->position = piece.data() + piece.size();
+            parsing->isAtEndOfBody = fin;
+        }
     }
 
     void markRestOfReadTaken(struct us_socket_t *s) {

@@ -46,6 +46,36 @@ for (const start of [serve, options => Bun.serve({ unix: "socket", ...options })
   server.reload({ routes: unusual({ "/": new Response("new") }) });
   for (const keepalive of [true, false]) await get(keepalive);
 }
+// The requests that have arrived behind the one that reloads get their answers.
+const post = path => head(`POST ${path}`, "Content-Length: 1") + "a";
+const others = head("GET /bytes") + head("GET /file") + post("/new") + head("GET /last");
+for (const first of [head("GET /now"), post("/now"), post("/body"), head("GET /later"), head("GET /stream"), ""]) {
+  const fetch = ({ url }) => new Response(new URL(url).pathname);
+  const routes = { "/bytes": new Response("/bytes"), "/file": Bun.file("file") };
+  const reload = () => (server.reload({ fetch, routes: unusual(routes) }), new Response("/old"));
+  const server = serve({
+    idleTimeout: 0,
+    routes: {
+      "/": answer("ready"),
+      "/now": reload,
+      "/body": request => request.text().then(reload),
+      "/later": () => Bun.sleep(1).then(reload),
+      "/stream": () =>
+        new Response(async function* () {
+          yield "/old";
+          await Bun.sleep(1).then(reload);
+        }),
+    },
+  });
+  const client = open(server, head("GET /"));
+  await until(() => client.text.endsWith("ready"));
+  await new Promise(resolve => client.socket.write(first + others, resolve));
+  // The server has not read them yet.
+  if (!first) reload();
+  await until(() => client.socket.closed || client.text.endsWith("/last"));
+  show(client.text.match(/HTTP\/1.1 \d+|content(?!-)|^\/[a-z]+/gm));
+  await Promise.all([server.stop(), client.closed]);
+}
 {
   using server = serve({ routes: { "/": new Response(Buffer.alloc(2e7)) } });
   const { socket } = open(server, head("GET /"));

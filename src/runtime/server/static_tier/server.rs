@@ -261,7 +261,7 @@ pub(in crate::server) fn lent_socket(address: Address<'_>) -> Option<Address<'_>
 
 pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     let server = STATE.servers.named_by(call)?;
-    let (closes_all, path) = (call.flag(), call.utf8());
+    let (closes_all, has_successor, path) = (call.flag(), call.flag(), call.utf8());
     let was_listening = server.listener.take().is_some();
     if was_listening {
         STATE.stopping.borrow_mut().push(Rc::clone(&server));
@@ -271,7 +271,9 @@ pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     }
     if closes_all {
         with_app!(server, |app| app.close());
-    } else if was_listening {
+    } else if has_successor {
+        with_app!(server, |app| app.close_after_pipelines());
+    } else {
         with_app!(server, |app| app.close_idle_connections(true));
     }
     DONE

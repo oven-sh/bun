@@ -138,6 +138,11 @@ extern "C"
     return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
   }
 
+  void uws_app_close_after_pipelines(const uws_any_app_t *app)
+  {
+    withApp(app, [](auto *uwsApp) { uwsApp->closeIdle(true, true); });
+  }
+
   void uws_app_set_on_clienterror(const uws_any_app_t *app, void (*handler)(void *user_data, struct us_socket_t *rawSocket, uint8_t errorCode, const us_iovec_t *rawPacket), void *user_data)
   {
     withApp(app, [&](auto *uwsApp) {

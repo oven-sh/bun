@@ -157,6 +157,9 @@ public:
         if ((httpResponseData->state & Data::HTTP_BODY_MASK) == Data::HTTP_BODY_UNTIL_CLOSE) {
             httpResponseData->state |= Data::HTTP_CONNECTION_CLOSE;
         }
+        if ((httpResponseData->state & Data::HTTP_CLOSE_AFTER_PIPELINE) && !hasRequestBehind()) [[unlikely]] {
+            httpResponseData->state |= Data::HTTP_CONNECTION_CLOSE;
+        }
 
         writeMark();
         if (writeTransferEncoding) {
@@ -399,6 +402,35 @@ public:
         if (data->filteredOpen) {
             resetTimeout();
         }
+    }
+
+    /* Bun.serve: whether bytes seem to have arrived behind the latest request. */
+    NEVER_INLINE bool hasRequestBehind() {
+        HttpResponseData<SSL> *data = getHttpResponseData();
+        auto *context = HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this);
+        if (context->isParsing((us_socket_t *) this)) {
+            const size_t rest = context->parsing->bytesBehindRequest();
+            if (rest) {
+                return rest != std::string_view::npos;
+            }
+        } else if (!data->parkedRequestBytes.isEmpty() || data->hasBufferedPartialRequestHeaders()) {
+            return true;
+        } else if (data->hasIncompleteRequestBody()) {
+            return false;
+        }
+        return us_socket_queued_input((us_socket_t *) this) == LIBUS_QUEUED_INPUT_DATA;
+    }
+
+    /* Bun.serve, once another server has taken over the port: the connection gets answers to what has arrived, and the last one closes it.
+     * Returns false if no response is left that could say so. */
+    bool closeAfterPipeline() {
+        HttpResponseData<SSL> *data = getHttpResponseData();
+        const bool owesHead = data->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING ? isHeaderSectionOpen() : !data->isIdle;
+        if (!owesHead && !hasRequestBehind()) {
+            return false;
+        }
+        data->state |= HttpResponseData<SSL>::HTTP_CLOSE_AFTER_PIPELINE;
+        return true;
     }
 
     /* node:http: the connection of a parked request (NodeHTTPResponse::update_parked) doesn't read and has nothing left to send. Like a libuv handle in that state, it doesn't hold the event loop. The filter hears -3, and +3 when that ends. */

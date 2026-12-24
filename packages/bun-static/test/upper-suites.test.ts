@@ -3,9 +3,9 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN } from "../../../test/harness";
-import { hasTier } from "./tier";
+import { hasTier, targetsASAN } from "./tier";
 
-test.skipIf(!hasTier || isASAN).each([
+test.skipIf(!hasTier || isASAN || targetsASAN).each([
   ["arrays", "always"],
   ["integer-keys", "always"],
   ["appends", "always"],

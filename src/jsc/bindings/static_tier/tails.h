@@ -42,7 +42,8 @@ OUTLINE V loop_tail_call(u64* fp, V f, V self, V list) {
     std::copy_n(waiting_call.many ?: waiting_call.few, count, args);
     if (waiting_call.many) free(std::exchange(waiting_call.many, nullptr));
     f = std::exchange(waiting_call.f, 0), self = waiting_call.self;
-    V result = list ? call_on_list(f, self, list, 0) : call_on(f, self, count, args, 0);
+    // The frame of "call_on_many" would be in the way back.
+    V result = !list ? call_on(f, self, count, args, 0) : LEN(list) < 1024 ? call_on_list(f, self, list, 0) : call_with_many(f, self, list, 0);
     keep(list), keep((V)args);
     if (!waiting_call.f) return innermost_loop = outer, waiting_call = {}, result;
   }

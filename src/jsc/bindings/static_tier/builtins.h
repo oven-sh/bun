@@ -106,7 +106,7 @@ template<B is_method, B is_rare = false> static V apply_to(SIX) {
   V callee = is_method ? self : a, list = is_method ? b : c;
   NEED(is_rare ? can_call(callee) : is_callable(callee));
   B is_list = is_tagged(list, ARRAY_TAG, ARGUMENTS_TAG) && !list_flags(V_P(list));
-  if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
+  if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 || !lacks_room_for(LEN(list)) : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
     TAIL counted<tail_apply_counted>(callee, is_method ? a : b, list, 0ul, 0ul, 0ul);
   NEED(is_list);
   if (LEN(list) > 4) {

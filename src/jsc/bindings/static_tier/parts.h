@@ -1419,9 +1419,16 @@ BY_COUNT(call) BY_COUNT(new) BY_COUNT(invoke)
 constexpr auto part_need_class = part_new0;
 // Their caller has set state.call and state.arguments.
 constexpr auto part_call = call_with<5>, part_new = new_with<5>;
-OUTLINE V call_on_many(V f, V self, V list, V target) {
+INLINE V call_with_many(V f, V self, V list, V target) {
   ManyArguments many(LEN(list));
   return many.are_too_many() ? overflow_counted(0) : call_on(f, self, LEN(list), (V*)DATA(list), target);
+}
+// Only tail calls can have more arguments than the engine's stack holds. Further ones take room on this one until it is deep, where such calls keep no lists.
+OUTLINE V call_on_many(V f, V self, V list, V target) {
+  B takes_room = ManyArguments::in_use > 2 * MAX_ARGUMENTS && LEN(list) < MAX_ARGUMENTS / 2 && !is_stack_deep();
+  void* room = __builtin_alloca(takes_room ? 8 * LEN(list) : 0);
+  V result = call_with_many(f, self, list, target);
+  return keep((V)room), result;
 }
 INLINE V call_on_list(V f, V self, V list, V target) {
   return UNLIKELY(LEN(list) >= 1024) ? call_on_many(f, self, list, target) : call_on(f, self, LEN(list), (V*)DATA(list), target);

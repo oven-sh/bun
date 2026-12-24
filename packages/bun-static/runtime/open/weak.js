@@ -14,9 +14,8 @@ function watchOf(o) {
 }
 /** Nothing tells of the end of a symbol or of an object of the engine. */
 const isTraced = o => $is(o, "object") && !$is(o, "host");
-const hostTokens = new Map();
-let symbolTokens;
-const tokensLike = o => (typeof o === "symbol" ? (symbolTokens ??= new WeakMap()) : hostTokens);
+let hostTokens, symbolTokens;
+const tokensLike = o => (typeof o === "symbol" ? (symbolTokens ??= new WeakMap()) : (hostTokens ??= new WeakMap()));
 function watchTarget(target) {
   "use shared";
   if (watches.length > idleLimit) dropIdleWatches();
@@ -93,16 +92,36 @@ const LASTING = { entries: undefined, calls: undefined };
 const canBeWeak = x => $is(x, "object") || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
 const WEAKLY = "an object or a non-registered symbol";
 
+/** So many objects of the engine are simply kept, which takes no requests. */
+let lastingHosts = 256;
+/** The others keep theirs until the end of the turn in which they have asked for it. */
+let askers;
 class WeakRef {
   #watch;
   #kept;
+  #ask;
   constructor(target) {
     $runtimeOnly();
     if (!canBeWeak(target)) throwTypeError(`First argument to WeakRef should be ${WEAKLY}`);
-    this.#kept = isTraced(target) ? (this.#watch = watchTarget($any(target))).ticket : $any(target);
+    if ($is(target, "host") && lastingHosts-- <= 0) this.#ask = engine("weaken", target);
+    else this.#kept = isTraced(target) ? (this.#watch = watchTarget($any(target))).ticket : $any(target);
+  }
+  static #fetch(ref) {
+    const target = ref.#ask();
+    if (target === undefined) return void (ref.#watch = $any({ at: -1 }));
+    if (!askers) ((askers = []), setImmediate(WeakRef.#release));
+    return ($push(askers, ref), (ref.#kept = target));
+  }
+  static #release() {
+    for (const ref of askers) ref.#kept = undefined;
+    askers = undefined;
   }
   deref() {
-    return !this.#watch ? this.#kept : this.#watch.at < 0 ? undefined : weakTargets[this.#watch.at];
+    return !this.#watch
+      ? (this.#kept ?? WeakRef.#fetch(this))
+      : this.#watch.at < 0
+        ? undefined
+        : weakTargets[this.#watch.at];
   }
 }
 class FinalizationRegistry {

@@ -84,4 +84,17 @@ describe.concurrent
       }`;
     await expectLittleMemory(flag, setup, ["new Cache(n)"], 200);
   }, 600_000);
+
+  test("neither a WeakRef nor a token keeps an object of the engine", async () => {
+    const setup = `const refs = [], kept = [], registry = new FinalizationRegistry(() => {});
+      const far = (0, eval)("/* bun:jsc */ ({ kept: [], make(n) { const o = [new Uint8Array(63000).fill(n)]; n % 1000 || this.kept.push(o); return o; } })" + process.argv[2].slice(1));
+      const make = (n, o = far.make(n)) => (n % 1000 === 1 && kept.push(o), o);
+      const result = () => [far.kept, kept].map((all, k) => Array.from(all, (o, n) => [refs[1000 * n + k]?.deref() === o, registry.unregister(o)])).join();`;
+    await expectLittleMemory(
+      flag,
+      setup,
+      ["refs.push(new WeakRef(make(n)))", "(o => registry.register(o, n, o))(make(n))"],
+      450,
+    );
+  }, 600_000);
 });

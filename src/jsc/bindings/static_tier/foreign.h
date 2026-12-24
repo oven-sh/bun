@@ -66,7 +66,7 @@ INLINE B is_ready(V f) { return LIKELY(world) || start(CAPTURE(f, 0)); }
 // Values
 
 INLINE B is_view(V v) { return is_tagged(v, I8_TAG, BYTES_TAG); }
-INLINE u64 byte_length(V view) { return SHORT_TAG(view) == BYTES_TAG ? +LEN(view) : LEN(view) * element_size(view); }
+INLINE u64 byte_length(V view) { return SHORT_TAG(view) == BYTES_TAG ? +LEN(view) : (u64)LEN(view) * element_size(view); }
 
 // The typed array behind a usual DataView or, if that is wanted, a usual ArrayBuffer. Otherwise the value itself.
 INLINE V view_in(V v, B takes_buffer) {
@@ -77,7 +77,7 @@ INLINE V view_in(V v, B takes_buffer) {
 
 // Of a view or a buffer of the engine's.
 INLINE std::optional<std::span<const u8>> bytes_in_engine(V v, B takes_buffer) {
-  if (!is_tagged(v, HOST_TAG, HOST_TAG)) return {};
+  if (!is_tagged(v, HOST_TAG, HOST_TAG) || BRIDGE.hosts[id_of_handle(v)].is_parked()) return {};
   if (auto* view = view_at(id_of_handle(v))) return std::span((const u8*)view->vector(), view->byteLength());
   if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(BRIDGE.hosts[id_of_handle(v)].get()); buffer && takes_buffer) return buffer->impl()->span();
   return {};
@@ -124,7 +124,7 @@ INLINE u64 word_of_number(u8 type, V v) {
 OUTLINE u64 word_of_other(u8 type, V v, Texts* texts) {
   if (type == BOOL) return is_truthy(v);
   B is_float = type == F64 || type == F32, is_address = type == POINTER || type == CSTRING || type == FUNCTION;
-  auto word_of_view = [&](V view) { return type == BUFFER_LENGTH ? byte_length(view) : (u64)DATA(view); };
+  auto word_of_view = [&](V view) { return type == BUFFER_LENGTH ? byte_length(view) : (u64)BYTES_OF(view); };
   // An empty one may be detached.
   if (V view = is_address || type >= BUFFER ? view_in(v, is_address) : 0; is_view(view) && LEN(view)) return word_of_view(view);
   if (auto bytes = is_address || type >= BUFFER ? bytes_in_engine(v, is_address) : std::nullopt) return type == BUFFER_LENGTH ? bytes->size() : (u64)bytes->data();
@@ -277,8 +277,8 @@ static i64 open_entry(V record, V signature, B is_threadsafe) {
   u32 index = is_new ? world->entry_count++ : world->free_entries.takeFirst();
   Entry& entry = *(is_new ? world->entries[index] = new Entry() : world->entries[index]);
   std::lock_guard locker(world->lock);
-  entry.record = record, entry.is_open = true, entry.is_threadsafe = is_threadsafe, entry.count = LEN(signature) - 1, entry.result = *DATA(signature);
-  memcpy(entry.types, DATA(signature) + 1, entry.count);
+  entry.record = record, entry.is_open = true, entry.is_threadsafe = is_threadsafe, entry.count = LEN(signature) - 1, entry.result = *BYTES_OF(signature);
+  memcpy(entry.types, BYTES_OF(signature) + 1, entry.count);
   return Natives::Foreign::enter = enter_callback, index;
 }
 
@@ -333,7 +333,7 @@ INLINE V pointer_to(V f, V bytes, V offset) {
   if (UNLIKELY(!is_view(view)) && (view = ask_of(world->serve, BYTES_OF, bytes), *throwing)) return 0;
   auto distance = offset_in(offset);
   if (UNLIKELY(!is_view(view) || !LEN(view) || !distance || (u64)*distance > byte_length(view))) return leave_to_engine(f, bytes, offset);
-  return keep_view(view), f64_V((i64)DATA(view) + *distance);
+  return keep_view(view), f64_V((i64)BYTES_OF(view) + *distance);
 }
 
 INLINE V read_at(V f, V pointer, V offset) {
@@ -386,7 +386,7 @@ static V part_foreign(V step, V serve, V a, V b, V c) {
   u64 which = V_i64(step);
   RELEASE_ASSERT((which != NEW_FUNCTION && which != OPEN_ENTRY) || (is_bytes(b) && LEN(b) - 1 <= MAX_PARAMETERS));
   // A built-in that the program has replaced may have seen the array.
-  if (which == NEW_FUNCTION) b = P_V(str_latin1((const char*)DATA(b), LEN(b)));
+  if (which == NEW_FUNCTION) b = P_V(str_latin1((const char*)BYTES_OF(b), LEN(b)));
   if (which <= NEW_CSTRING) return closure_of(std::array { parts.foreign_function, parts.foreign_ptr, parts.foreign_reader, parts.foreign_cstring }[which], serve, a, b);
   if (!Foreign::world && !Foreign::start(serve)) return 0;
   auto& world = *Foreign::world;

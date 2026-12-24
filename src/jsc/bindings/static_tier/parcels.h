@@ -13,7 +13,7 @@ constexpr u32 MIN_LONG_TEXT = 128, RECENT_TEXTS = 64, MAX_INLINE_BYTES = 2048, M
 // As in parcels.js.
 constexpr u32 FIRST_LEAF = 8;
 
-INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : std::span((const u8*)DATA(x), LEN(x) * element_size(x)); }
+INLINE std::span<const u8> bytes_to_send(V x) { return is_text(x) ? std::span((const u8*)CHARS(V_P(x)), (u64)LEN(x) << IS_WIDE(x)) : bytes_in(x); }
 
 // It runs no getter, so it can start again once it knows what is mentioned twice.
 // But parcels.js calls built-ins, which the program may have replaced. So any object may change during "parts_of" and "build".
@@ -24,9 +24,9 @@ struct Writer {
   HashMap<V, u32>& repeated;
   B is_second_round = !repeated.isEmpty();
   Messages::Addresses seen {};
-  HashMap<R, u32> shapes_seen {};
-  struct { R shape; u32 number; } recent_shapes[8] {};
-  R recent_texts[RECENT_TEXTS] {};
+  HashMap<Address, u32> shapes_seen {};
+  struct { Address shape; u32 number; } recent_shapes[8] {};
+  Address recent_texts[RECENT_TEXTS] {};
   u32 kept = 0;
   u64 large_bytes = 0;
   // What has been made on the way. Its addresses must not come up again.
@@ -72,7 +72,7 @@ struct Writer {
   u64 shapes_seen_at = collections;
   B names(Shape* s, u32& number) {
     if (UNLIKELY(std::exchange(shapes_seen_at, collections) != collections)) shapes_seen.clear(), zeroBytes(recent_shapes), zeroBytes(recent_texts);
-    R shape = P_R((P)s);
+    Address shape = P_R((P)s);
     auto& recent = recent_shapes[shape / sizeof(Shape) % std::size(recent_shapes)];
     if (recent.shape == shape) return put(LikeRecord, number = recent.number);
     if (recent.shape) shapes_seen.add(recent.shape, recent.number + 1);
@@ -81,7 +81,7 @@ struct Writer {
     name_counts.append(std::ranges::count_if(std::span(PROPERTIES(s), s->count), is_sent)), put(Record, name_counts.last());
     for (u32 n = 0; n < s->count; n++)
       if (Property p = PROPERTIES(s)[n]; p.flags & LAZY) return false;
-      else if (is_sent(p) && !(p.key & 1 ? put(Integer, (i32)p.key >> 1) : text(p.key))) return false;
+      else if (is_sent(p) && !(p.key & 1 ? put(Integer, (i32)p.key.word >> 1) : text(p.key))) return false;
     return true;
   }
   B record(V o, u32 depth) {
@@ -208,9 +208,9 @@ struct Reader {
   }
   V elements(void) {
     u32 tag = get<u8>(), count = get<u32>(), size = format_size(tag - I8_TAG);
-    if (!has_room((u64)count * size)) return fail();
+    if (!has_room_for_bytes((u64)count * size)) return fail();
     P view = empty_view(tag, prototype_of_views(tag));
-    if (count) array_typed(view, count, size, false), contents(DATA(view), (u64)count * size);
+    if (count) array_typed(view, count, size, false), contents(BYTES_OF(view), (u64)count * size);
     return P_V(view);
   }
   V built(u32 kind, V parts, V o) {
@@ -257,10 +257,8 @@ struct Reader {
 };
 
 // Each is a cell of bytes with a block of the arena in its place.
-struct Window { R cell; u32 handle; };
-PROCESS_VARIABLES
-static WTF::Vector<Window>* windows;
-KEPT_VARIABLES
+struct Window { Address cell; u32 handle; };
+NO_ROOT WTF::Vector<Window>* windows;
 
 RARE void review_windows(Marker& m) {
   windows->removeAllMatching([&](Window window) {
@@ -300,10 +298,10 @@ static B parcel_open_window(P window, u32 handle) {
   if (block.empty() || block.size() > MAX_BYTES || !has_room(block.size())) return false;
   u64 count = block.size() / PAGE, start = find_pages(count);
   claim_pages(start, start, start + count, false), state.pages[start].is_bytes = true;
-  for (u64 n = start; n < start + count; n++) blank_pages[n] = true;
+  for (u64 n = start; n < std::min(start + count, LOWER_PAGES); n++) blank_pages[n] = true;
   if (!WebAssembly::alias((P)block.data(), PAGE_START(start), block.size())) return WebAssembly::end_alias(PAGE_START(start), block.size()), false;
-  (Parcels::windows = Parcels::windows ?: new WTF::Vector<Parcels::Window>)->append({ (R)(start * PAGE), handle });
-  return set_data(window, PAGE_START(start)), EXTRA(window) = OWNS_DATA, LEN(window) = block.size(), true;
+  (Parcels::windows = Parcels::windows ?: new WTF::Vector<Parcels::Window>)->append({ start * PAGE, handle });
+  return set_bytes(window, block.size(), PAGE_START(start), OWNS_BYTES), true;
 }
 
 static void parcel_view_window(P bytes, V window, u64 offset, u64 length) { bytes_view(bytes, V_P(window), offset, length, 1); }

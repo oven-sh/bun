@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
-import { hasTier } from "./tier";
+import { hasTier, targetsASAN } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
 const sourceOf = (name: string) => join(import.meta.dir, `upper/${name}.mjs`);
@@ -33,12 +33,12 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
     expect([await proc.stdout.text(), await proc.exited]).toEqual([`${count}\n`, 0]);
     return proc.resourceUsage()!.maxRSS / count;
   }
-  test.concurrent.skipIf(isASAN)(
+  test.concurrent.skipIf(isASAN || targetsASAN)(
     "has little padding behind strings",
     async () => expect(await bytesFor("(n + filler).toUpperCase()", 2.5e4)).toBeWithin(1000, 11500),
     600_000,
   );
-  test.concurrent.skipIf(isASAN)(
+  test.concurrent.skipIf(isASAN || targetsASAN)(
     "has no tables for small maps",
     async () => expect(await bytesFor('new Map().set("a", n).set("b", 2)', 5e6)).toBeWithin(50, 190),
     600_000,
@@ -51,7 +51,7 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
     async (name, args) => {
       using cwd = tempDir("bun-static-upper", {});
       const source = join(import.meta.dir, `upper/${name}.mjs`);
-      for (const variables of isASAN ? [{}] : [{}, { BUN_STATIC_LOWER_HEAP: "6" }]) {
+      for (const variables of isASAN || targetsASAN ? [{}] : [{}, { BUN_STATIC_LOWER_HEAP: "6" }]) {
         await build(cwd, source, without, { ...variables, BUN_STATIC_ACT_LARGE: "1" });
         expect(await run(cwd, ["./main", ...args])).toBe(await run(cwd, [bunExe(), source, ...args]));
       }
@@ -61,7 +61,7 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
 });
 
 // AddressSanitizer has its shadow there.
-describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
+describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
   test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
     "takes what does not fit below 4 GB, without %s",
     async without => {

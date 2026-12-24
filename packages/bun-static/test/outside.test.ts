@@ -3,8 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "../../../test/harness";
+import { hasTier, targetsASAN } from "./tier";
 
-const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const CLI = join(import.meta.dir, "../cli.ts");
 const MODES = {
   closed: ["--without=parts"],
@@ -44,7 +44,7 @@ describe.concurrent.skipIf(!hasTier)("a small program that acts as a large one",
     );
 });
 
-describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
+describe.skipIf(!hasTier || isASAN || targetsASAN || isDebug)("outside", () => {
   for (const [mode, flags] of Object.entries(MODES)) {
     test.concurrent.each([
       ["held", 6000],

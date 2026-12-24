@@ -1026,6 +1026,20 @@ fn build_store(
                             continue;
                         }
 
+                        // An entry of the root's `workspaces` gets no link, so the peer needs its own
+                        // unless another group has the name too.
+                        if curr_id == node_id
+                            && dep.behavior.is_workspace()
+                            && !is_omitted_peer(peer_dep)
+                            && !named.iter().any(|other| {
+                                let other = &dependencies[other.dep_id];
+                                other.name_hash == dep.name_hash && !other.behavior.is_workspace()
+                            })
+                        {
+                            visited_parent_node_ids.push(curr_id);
+                            break 'resolved_pkg_id (Some(ids.pkg_id), false);
+                        }
+
                         // It's private to the ancestor. A package's own folder still satisfies its
                         // own peer.
                         if curr_id != node_id && is_contained_folder(ids.dep_id) {

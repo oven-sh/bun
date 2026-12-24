@@ -4165,6 +4165,37 @@ test.concurrent("peer satisfied by a workspace package keeps the workspace acros
   });
 });
 
+test.concurrent.each(["workspace:*", "^1.0.0", "latest"])(
+  "the root's peer %s on a workspace is linked",
+  async range => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "isolated" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "root",
+          workspaces: ["packages/*"],
+          peerDependencies: { member: range },
+        }),
+        "packages/member/package.json": JSON.stringify({
+          name: "member",
+          version: "1.0.0",
+          dependencies: { "a-dep": "1.0.1" },
+        }),
+      },
+    });
+    const link = join(packageDir, "node_modules", "member");
+
+    for (const savesLockfile of [true, false]) {
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile });
+      expect(await file(join(link, "package.json")).json()).toMatchObject({ name: "member" });
+      expect(await file(join(link, "node_modules", "a-dep", "package.json")).json()).toMatchObject({
+        version: "1.0.1",
+      });
+    }
+  },
+);
+
 // A workspace is one folder with one copy of each of its peers: what links it needs no copy per peer.
 describe.concurrent("a registry package and a workspace that has a peer dependency", () => {
   const workspace = { name: "no-deps", version: "1.0.0", peerDependencies: { "a-dep": "*" } };

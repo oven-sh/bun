@@ -502,7 +502,7 @@ static ALWAYS_INLINE const char* runImage(const char* path, u64 offset, int argc
     return failure;
 }
 
-size_t Natives::Processes::heapSize() { return state.used_pages * PAGE + state.outside_bytes; }
+size_t Natives::Processes::heapSize() { return (state.used_pages - (program.checking ? Checked::enclosed_pages : Fast::enclosed_pages)) * PAGE + state.outside_bytes; }
 
 // For a build that records. See src/parts/orders.ts.
 extern "C" const char* Bun__StaticTier__newOrderFile()

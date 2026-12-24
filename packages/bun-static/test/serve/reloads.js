@@ -107,3 +107,13 @@ for (const first of [
   });
   await ask(server, "GET /");
 }
+// The rejection of a handler that has closed its own connection counts as handled.
+for (const schedule of [f => f(), queueMicrotask]) {
+  const server = serve({
+    async fetch(request) {
+      schedule(() => server.stop(true));
+      return new Response(await request.text());
+    },
+  });
+  show(brief(await open(server, head("POST /", "Content-Length: 5") + "ab").closed));
+}

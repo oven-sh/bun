@@ -20,6 +20,9 @@ class Closing {
     if (this.#reason) this.#controller.abort(abortError(this.#reason));
     return this.#controller.signal;
   }
+  get isAborted() {
+    return this.#reason !== undefined;
+  }
   abort(reason = CLOSED) {
     this.#reason = reason;
     // As for_native_caller in AbortSignal.rs.
@@ -173,7 +176,7 @@ class Exchange {
     const state = $prelude.stateOfPromise(promise);
     if (state[0] === FULFILLED) return this.#answer(state[1]);
     // A rejection stays unhandled then.
-    if (this.isOver && (this.isUpgraded || state[0] === REJECTED)) return;
+    if (this.isOver && (this.isUpgraded || (state[0] === REJECTED && !this.#closing?.isAborted))) return;
     if (state[0] === REJECTED) return ($prelude.whenSettled(promise), this.fail(state[1]));
     this.#await(promise);
   }

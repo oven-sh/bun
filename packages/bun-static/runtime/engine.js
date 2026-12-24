@@ -392,7 +392,7 @@ function bridge(roots, units, open) {
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell. The value of a promise may lead back to it.
-    if (kind === "promise" && o && !subscriptions) unsubscribed.push({ promise: o, id, isEarly: true });
+    if (kind === "promise" && o && !subscriptions) unsubscribed.push({ promise: o, id: undefined, isEarly: true });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);

@@ -957,11 +957,13 @@ function serveThen(o, name, id) {
   if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
   const handled = o.$$handled === true || 1;
   const isJob = o.$$state === PENDING;
+  // Only a new copy comes with its id. If there was an earlier one, that has been handled or has reported the rejection.
+  const replacesCopy = !isJob && id !== undefined && o.$$handled === 1;
   const settleCopy = () =>
     engine(
       "settle",
       name,
-      o.$$handled === true,
+      o.$$handled === true || replacesCopy,
       o.$$state === FULFILLED,
       o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
       isJob ? earlyJobs : -1,

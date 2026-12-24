@@ -90,7 +90,29 @@ async function rings() {
         console.log((await Promise.all(results)).reduce((a, b) => a + b));
       }
 }
+/** A rejection is reported at most once, and only without a handler, however often the engine loses its copy. */
+async function collected() {
+  const [handle, see] = runInThisContext("[promise => void promise.catch(() => {}), promise => {}]");
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const reported = [];
+  process.on("unhandledRejection", reason => reported.push(reason));
+  const all = Object.entries({ handle, see, hide() {} }).flatMap(([name, give]) =>
+    ["pending", "rejected", "both"].map(when => {
+      const { promise, reject } = Promise.withResolvers();
+      if (when !== "rejected") give(promise);
+      reject(`${name} ${when}`);
+      if (when !== "pending") give(promise);
+      return promise;
+    }),
+  );
+  for (let round = 0; round < 3; round++) {
+    for (let n = 0; n < 4; n++) (await turn(), Bun.gc(true));
+    console.log(reported.splice(0).sort());
+    for (const promise of all) see(promise);
+  }
+}
 if (process.argv[2] === "values") await values();
+else if (process.argv[2] === "collected") await collected();
 else if (process.argv[2] === "rings") await rings();
 else if (process.argv[2]) for (let seed = 1; seed <= +process.argv[2]; seed++) await play(seed);
-else console.log("1000,values,rings");
+else console.log("1000,values,rings,collected");

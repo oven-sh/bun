@@ -539,6 +539,8 @@ struct Builder<'t> {
     guarded_break: Option<GuardedBreak>,
     /// For oxfmt: the current line is one that it prints verbatim.
     is_on_verbatim_line: bool,
+    /// The runs of backticks that are text in the open block, as in [`Node::number`](super::ast::Node::number).
+    lone_backticks: u32,
 }
 
 /// A line break before a line that is paragraph text only because it's indented. Prettier always strips the
@@ -575,11 +577,11 @@ enum Follower {
 }
 
 /// The first `len` bytes of `rest`, a line that starts with a code span, with as few backticks in front as the span's
-/// content allows.
-fn with_printed_backticks(rest: &[u8], len: usize) -> Vec<u8> {
+/// content and the `lone_backticks` before it allow.
+fn with_printed_backticks(rest: &[u8], len: usize, lone_backticks: u32) -> Vec<u8> {
     let run_at = |at: usize| rest[at..].iter().take_while(|&&byte| byte == b'`').count();
     let source_run = run_at(0);
-    let (mut lengths, mut at) = (0u64, source_run);
+    let (mut lengths, mut at) = (u64::from(lone_backticks), source_run);
     while let Some(skipped) = bun_core::strings::index_of_char_usize(&rest[at..], b'`') {
         at += skipped;
         let run = run_at(at);
@@ -1585,7 +1587,7 @@ impl Builder<'_> {
         let line = match follower {
             Follower::Code => {
                 let rest = text.get(it.line.0 as usize..).unwrap_or_default();
-                printed = with_printed_backticks(rest, line.len());
+                printed = with_printed_backticks(rest, line.len(), self.lone_backticks);
                 &printed[..]
             }
             _ => line,
@@ -1764,6 +1766,7 @@ impl RendererImpl for Builder<'_> {
     fn enter_block(&mut self, block_type: BlockType, data: u32, flags: u32) -> JsResult<()> {
         let (marker, marker_end, indent) = self.source;
         let lines = std::mem::take(&mut self.lines);
+        self.lone_backticks = 0;
         match block_type {
             BlockType::Doc => {}
             BlockType::Quote if flags & BLOCK_FOOTNOTE != 0 => {
@@ -2005,7 +2008,7 @@ impl RendererImpl for Builder<'_> {
             Kind::InlineCode => {
                 let value = self.code_value(marker_end, closing_start);
                 if let Some(node) = self.tree.get_mut(node) {
-                    node.value = value;
+                    (node.value, node.number) = (value, self.lone_backticks);
                 }
             }
             Kind::LinkReference | Kind::ImageReference => {
@@ -2025,6 +2028,14 @@ impl RendererImpl for Builder<'_> {
 
     fn text(&mut self, text_type: TextType, content: &[u8]) -> JsResult<()> {
         let is_white = |byte: &u8| is_space(*byte);
+        // Backticks that nothing closes are a text of their own. An escaped one is shorter than its source.
+        if text_type == TextType::Normal
+            && content.iter().all(|&byte| byte == b'`')
+            && (1..=32).contains(&content.len())
+            && self.inline_range.0 + content.len() as u32 == self.inline_range.1
+        {
+            self.lone_backticks |= 1 << (content.len() - 1);
+        }
         if self.is_in_image() {
             match text_type {
                 TextType::Normal | TextType::Code | TextType::Html | TextType::Latexmath => {
@@ -2278,6 +2289,7 @@ pub(crate) fn parse_lines(
         starts_with_check: false,
         guarded_break: None,
         is_on_verbatim_line: false,
+        lone_backticks: 0,
     };
     render_with_extensions(
         &text[first_line..],

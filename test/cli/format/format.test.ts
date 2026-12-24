@@ -2457,6 +2457,47 @@ describe.concurrent("bun fmt", () => {
       });
     });
 
+    describe("a code span after backticks that are text", () => {
+      // Each row is the text, Bun's output and Prettier 3.9.9's output, whose fence closes the backticks before it.
+      test.each([
+        ["a ` b ``c``\n", "a ` b ``c``\n", "a ` b `c`\n"],
+        ["# a ` b ``c``\n", "# a ` b ``c``\n", "# a ` b `c`\n"],
+        ["a ` b ```c``` ```d```\n", "a ` b ``c`` ``d``\n", "a ` b `c` `d`\n"],
+        ["a ` b `` c ````d````\n", "a ` b `` c ```d```\n", "a ` b `` c `d`\n"],
+        ["a `` b ```c`d```\n", "a `` b ```c`d```\n", "a `` b ``c`d``\n"],
+        ["a \\`` b ```c```\n", "a \\`` b ``c``\n", "a \\`` b `c`\n"],
+        ["a \\\\` b ``c``\n", "a \\\\` b ``c``\n", "a \\\\` b `c`\n"],
+        ["- > _a `_\n  > **b ``c``**\n", "- > _a `_\n  > **b ``c``**\n", "- > _a `_\n  > **b `c`**\n"],
+        ["![a ` b](c) ``d``\n", "![a ` b](c) ``d``\n", "![a ` b](c) `d`\n"],
+        ["a ` <b> ``c``\n", "a ` <b> ``c``\n", "a ` <b> `c`\n"],
+        // Prettier is right about these.
+        ["`a` ``b`` `c`\n", "`a` `b` `c`\n", null],
+        ["a \\` b ``c``\n", "a \\` b `c`\n", null],
+        ["a `` b ```c```\n", "a `` b `c`\n", null],
+        ["a `\n\n``b``\n", "a `\n\n`b`\n", null],
+        ['<a title="`"> ``b``\n', '<a title="`"> `b`\n', null],
+        ["[a](b`c) ``d``\n", "[a](b`c) `d`\n", null],
+        ['[a](b "`c`") ``d``\n', '[a](b "`c`") `d`\n', null],
+        ["[a][`b`] ``c``\n\n[`b`]: d\n", "[a][`b`] `c`\n\n[`b`]: d\n", null],
+        ["<http://a/`> ``b``\n", "<http://a/`> `b`\n", null],
+        ["| `   | ``a`` |\n| --- | --- |\n", "| `   | `a` |\n| --- | --- |\n", null],
+      ])("%j", async (before, after, byPrettier) => {
+        expect(after).not.toBe(byPrettier);
+        expect(Bun.markdown.html(after)).toBe(Bun.markdown.html(before));
+        const files = { "a.md": before, "b.md": after };
+        for (const config of [{}, { ".oxfmtrc.json": "{}" }]) {
+          const result = await format({ ...config, ...files }, Object.keys(files), { reads: Object.keys(files) });
+          expect(result.files).toEqual({ "a.md": after, "b.md": after });
+          expect(result.exitCode).toBe(0);
+        }
+      });
+
+      test("in a JSDoc comment", async () => {
+        const files = { "a.js": "/** A _b_ ` c ``d`` */\nlet a;\n" };
+        expect((await format(files, ["--jsdoc"], { reads: ["a.js"] })).files).toEqual(files);
+      });
+    });
+
     describe("spaces and tabs at the end of a line of code", () => {
       // They're part of the code. Prettier 3.9.9 and oxfmt 0.72.0 remove them.
       const blocks = {

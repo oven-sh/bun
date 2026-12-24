@@ -229,9 +229,13 @@ pub(crate) fn max_continuous_count(text: &[u8], marker: u8) -> usize {
     runs_of(text, marker).max().unwrap_or(0)
 }
 
-/// Prettier's `getMinNotPresentContinuousCount`
-fn min_not_present_continuous_count(text: &[u8], marker: u8) -> usize {
-    let mut present: smallvec::SmallVec<[usize; 8]> = runs_of(text, marker).collect();
+/// How many backticks go around `code`, the text of the code span `node`. Prettier's `getMinNotPresentContinuousCount`,
+/// which only looks at `code`: after a lone backtick it prints a fence of one, which closes that backtick instead.
+pub(crate) fn code_span_fence_len(code: &[u8], node: &Node) -> usize {
+    let mut present: smallvec::SmallVec<[usize; 8]> = runs_of(code, b'`').collect();
+    if node.number != 0 {
+        present.extend((1..=32).filter(|len| node.number >> (len - 1) & 1 != 0));
+    }
     crate::sort::sort(&mut present[..]);
     present.dedup();
     (1..)
@@ -1987,7 +1991,7 @@ impl<'a> Printer<'a, '_> {
             }
             code = Cow::Owned(escaped);
         }
-        let backticks = vec![b'`'; min_not_present_continuous_count(&code, b'`')];
+        let backticks = vec![b'`'; code_span_fence_len(&code, node)];
         let is_space_or_line_break = |byte: &u8| matches!(byte, b'\n' | b' ');
         let needs_padding = code.first() == Some(&b'`')
             || code.last() == Some(&b'`')

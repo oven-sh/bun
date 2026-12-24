@@ -24,6 +24,7 @@ use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, css, html, json};
+pub(crate) use printer::code_span_fence_len;
 
 /// True if Prettier treats the file at `path` as Markdown.
 pub fn is_markdown_path(path: &[u8]) -> bool {

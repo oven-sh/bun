@@ -132,6 +132,8 @@ FAIL prettier js/semicolons/suppressed-for-head-declaration.js { printWidth: 80,
 FAIL prettier js/semicolons/suppressed-for-head-declaration.js { printWidth: 100, semi: true }
 FAIL prettier js/semicolons/suppressed-source-paren-asi-guard.js { printWidth: 80, semi: false }
 FAIL prettier js/semicolons/suppressed-source-paren-asi-guard.js { printWidth: 100, semi: false }
+FAIL oxfmt jsdoc/fixtures/descriptions/043-list-interrupting-continuation.ts { jsdoc: true }
+FAIL oxfmt jsdoc/fixtures/main/024-non-escapable-character.js { jsdoc: true }
 FAIL prettier markdown/markdown/fence-info-backtick.md { printWidth: 80 }
 FAIL prettier markdown/markdown/fence-info-backtick.md { printWidth: 100 }
 FAIL oxfmt markdown/markdown/fence-info-backtick.md { printWidth: 80 }

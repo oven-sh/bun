@@ -2061,7 +2061,17 @@ impl RendererImpl for Builder<'_> {
             TextType::Html => Follower::Verbatim,
             _ => Follower::Other,
         });
+        let (start, end) = self.inline_range;
         match text_type {
+            // The printer of JSDoc comments escapes nothing, so `\*` and `&lt;` stay.
+            TextType::Normal | TextType::Entity
+                if self.syntax == Syntax::Plain
+                    && (text_type == TextType::Entity
+                        || (content.len() == 1 && end == start + 2)) =>
+            {
+                let text = self.text;
+                self.add_text(&text[start as usize..end as usize], true);
+            }
             // In an autolink.
             TextType::Normal if self.has_nul && bun_core::strings::contains_char(content, 0) => {
                 let mut value = Vec::new();

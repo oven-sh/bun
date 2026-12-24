@@ -1747,6 +1747,27 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("the jsdoc option keeps escapes and character references", async () => {
+    const lines = String.raw`Marks: \` and \`, \*a\*, \_b\_, \[c\](d), \<e\>, \\\\ and \@f.
+
+\# No heading
+
+\- no list
+
+1\. no list
+
+\> no quote
+
+- An &amp; and &lt;g&gt; &#35; in _a \* list_
+
+@param a The \<h\> and [i\]j](k), and so much more text that it takes two
+  lines, with \# and &lt;l&gt;`.split("\n");
+    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f(a) {}\n`;
+    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(text);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats Handlebars", async () => {
     const result = await format({ "a.hbs": '<div   class="a  b">{{foo   bar}}</div>\n', "b.handlebars": "{{a}}" }, [], {
       reads: ["a.hbs", "b.handlebars"],

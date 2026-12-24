@@ -844,8 +844,8 @@ extern "C" bool Bun__StaticTier__hasNoOptions() { return embedded.hasSystem == 1
 // What an executable without a payload compiles has the offset too, but is another program.
 static bool hasOwnImage() { return embedded.offset && embedded.hasPayload == !!*Bun__getStandaloneModuleGraphELFVaddr(); }
 
-// As env_var.rs reads a feature flag. It may be too early for getenv().
-static bool isToBeBun(char** variables)
+// As env_var.rs reads a feature flag. It may be too early for getenv(), and for the tracer that makes the order file.
+static ALWAYS_INLINE bool isToBeBun(char** variables)
 {
     for (size_t length = strlen(names.beBun); *variables; variables++) {
         if (strncmp(*variables, names.beBun, length) || (*variables)[length] != '=')

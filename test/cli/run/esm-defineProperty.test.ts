@@ -47,7 +47,7 @@ test("a default export of a node:vm context whose read throws is undefined", asy
     `,
   });
   const namespace = await import(join(String(dir), "a.cjs"));
-  expect(namespace.ok).toBe(1);
+  expect([namespace.ok, "default" in namespace, namespace.default]).toEqual([1, true, undefined]);
 });
 
 test("arraylike", () => {

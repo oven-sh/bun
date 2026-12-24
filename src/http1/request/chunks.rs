@@ -1,5 +1,5 @@
 use super::head::{split_run, stray_cr_in_trailers};
-use super::{Body, RequestError, RequestParser};
+use super::{Body, MAX_EXTENSION_LEN, RequestError, RequestParser};
 use crate::byte_sets::ABOVE_SPACE;
 
 impl RequestParser {
@@ -64,27 +64,31 @@ impl RequestParser {
         None
     }
 
-    /// The data of the next chunks, while they are complete, have 1 to 31 bytes and have no extension.
-    /// The parser is between two chunks before and after.
+    /// The data of the next chunks, while they are complete and valid and have 1 to 31 bytes.
+    /// Anything else is left to `next_chunk`, so the parser is between two chunks before and after.
     #[cold]
-    pub(super) fn take_tiny_chunks(&self, input: &mut &[u8]) -> Vec<u8> {
-        fn split(input: &[u8]) -> Option<(&[u8], &[u8])> {
-            let (high, low, rest) = match input {
-                [low, b'\r', b'\n', rest @ ..] => (0, low, rest),
-                [b'1', low, b'\r', b'\n', rest @ ..] => (16, low, rest),
-                _ => return None,
-            };
-            let len = high + char::from(*low).to_digit(16)? as usize;
-            let (data, rest) = rest.split_at_checked(len).filter(|_| len > 0)?;
-            Some((data, rest.strip_prefix(b"\r\n")?))
-        }
+    pub(super) fn take_tiny_chunks(&mut self, input: &mut &[u8]) -> Vec<u8> {
         let mut joined = Vec::new();
-        if self.body == Body::ChunkSize && !self.has_size_digit {
-            while let Some((data, rest)) = split(input) {
-                joined.extend_from_slice(data);
-                *input = rest;
-            }
+        if self.body != Body::ChunkSize || self.has_size_digit {
+            return joined;
         }
+        loop {
+            let mut rest = self.read_size_line(input);
+            if self.body != Body::ChunkData
+                || !(1..32).contains(&(self.remaining - 2))
+                || self.extension_len > MAX_EXTENSION_LEN
+            {
+                break;
+            }
+            let data = self.read_data(&mut rest);
+            if self.body != Body::ChunkSize {
+                break;
+            }
+            joined.extend_from_slice(data);
+            *input = rest;
+        }
+        self.start_chunk();
+        self.extension_len = 0;
         joined
     }
 

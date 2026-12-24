@@ -47,10 +47,10 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
 
     test("thousands of tiny chunks that a request brings at once are joined", async () => {
       await build("tiny");
-      const [few, many, mixed, ...invalid] = (await run(["./tiny"])).stdout.trim().split("\n");
+      const [few, many, padded, mixed, ...invalid] = (await run(["./tiny"])).stdout.trim().split("\n");
       expect([few, ...invalid]).toEqual(["4000,true", "400", "400", "400"]);
-      expect([many, mixed].map(line => line.split(",")[1])).toEqual(["true", "true"]);
-      expect(parseInt(many)).toBeLessThan(9e5);
+      expect([many, padded, mixed].map(line => line.split(",")[1])).toEqual(["true", "true", "true"]);
+      expect(Math.max(parseInt(many), parseInt(padded))).toBeLessThan(9e5);
     }, 300_000);
 
     describe.skipIf(isASAN)("costs", () => {

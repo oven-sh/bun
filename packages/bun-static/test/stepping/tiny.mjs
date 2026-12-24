@@ -13,9 +13,9 @@ const server = Bun.serve({
     return new Response(chunks.length + "," + (Buffer.concat(chunks).toString() === expected));
   },
 });
-function send(count, lengthAt, last = "") {
+function send(count, lengthAt, last = "", every = 1001) {
   const texts = Array.from({ length: count }, (_, n) => ("\r\n0\r\n" + n).repeat(9).slice(-lengthAt(n)));
-  const sizeOf = (text, n) => (n % 1001 ? "" : "0") + text.length.toString(16) + (n % 1003 ? "" : ";a=b");
+  const sizeOf = (text, n) => (n % every ? "" : "0") + text.length.toString(16) + (n % 1003 ? "" : ";a=b");
   const body = texts.map((text, n) => `${sizeOf(text, n)}\r\n${text}\r\n`).join("");
   expected = texts.join("");
   const socket = connect(server.port, "127.0.0.1");
@@ -29,6 +29,7 @@ function send(count, lengthAt, last = "") {
 }
 console.log(await send(4000, () => 1));
 console.log(await send(1e6, () => 1));
+console.log(await send(1e6, () => 1, "", 1));
 console.log(await send(2e5, n => 1 + (n % 35)));
 for (const last of ["1\r\nab\r\n", "1\na\r\n", "g\r\n"]) console.log(await send(5000, () => 1, last));
 server.stop(true);

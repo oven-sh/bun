@@ -822,6 +822,12 @@ impl ExitHandler {
         vm.exit_handler.exit_code.set(code);
     }
 
+    /// For the static tier, whose listener of 'uncaughtException' may start the engine.
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn Bun__setIsHandlingUncaughtException(vm: &VirtualMachine, value: bool) {
+        vm.is_handling_uncaught_exception.set(value);
+    }
+
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
         let exit_code = vm.exit_handler.exit_code.get();
         // `process.on('exit')` handlers are user script (see `on_exit`).

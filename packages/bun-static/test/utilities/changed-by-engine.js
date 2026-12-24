@@ -26,6 +26,26 @@ const cases = {
     process.once("exit", log).emit("exit", 0);
     log(inEngine("return process.listenerCount('exit')"));
   },
+  startsInExit() {
+    process.on("exit", () => log(inEngine("return [process.listenerCount('exit'), process._exiting].join()")));
+    process.once("exit", () => log(inEngine("return process.listenerCount('exit')")));
+  },
+  exitsInExit() {
+    process.on("exit", code => (log(code), inEngine("process.exit(5)")));
+    process.on("exit", () => log("too late")).exit(2);
+  },
+  changesInExit() {
+    process.on("exit", () => (inEngine("process.removeAllListeners('exit')"), log(process.listenerCount("exit"))));
+  },
+  throwsInExit() {
+    process.on("uncaughtException", () => (log("handling"), inEngine(""), fail()));
+    process.once("exit", fail);
+    setImmediate(fail);
+  },
+  throwsAfterHandling() {
+    process.on("uncaughtException", () => (log("handling"), inEngine("")));
+    (setImmediate(fail), setImmediate(fail));
+  },
   error: () => process.on("error", log).on("event", fail).emit("event"),
   errorInEngine: () => (inEngine("process.on('error', a)", log), process.on("event", fail).emit("event")),
 };

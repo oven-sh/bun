@@ -546,6 +546,16 @@ static void removeKeptListener(int index)
     if (emitter.eventListenerMap().remove(event, *listener))
         emitter.onDidChangeListener(emitter, event, false);
 }
+// Static code emits "exit", so the engine must not.
+static void noteExiting()
+{
+    auto* process = defaultGlobalObject()->processObject();
+    auto& vm = process->vm();
+    process->m_isExiting = true;
+    process->putDirect(vm, JSC::Identifier::fromString(vm, "_exiting"_s), JSC::jsBoolean(true));
+}
+extern "C" void Bun__setIsHandlingUncaughtException(void*, bool);
+static void noteHandling(bool isHandling) { Bun__setIsHandlingUncaughtException(defaultGlobalObject()->bunVM(), isHandling); }
 
 std::span<const Native> all()
 {
@@ -556,7 +566,7 @@ std::span<const Native> all()
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
         STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly),
-        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener) };
+        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener), STATIC_NATIVE(noteExiting), STATIC_NATIVE(noteHandling) };
     return natives;
 }
 

@@ -18,6 +18,7 @@ function answer(path) {
   if (name === "fill") while (size() < +value) kept.push(megabytes(1));
   if (name === "keep") kept.push(megabytes(+value));
   if (name === "count") return "<" + ++open + ">";
+  if (name === "together") return (setImmediate(() => open--), "<" + ++open + ">");
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);
   return "<" + (name === "peak" ? peak() : name === "open" ? open : sent) + ">";

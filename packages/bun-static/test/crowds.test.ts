@@ -143,10 +143,16 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         using server = await startBehind();
         await server.keepAsking();
         await once(server.socket[method](), "close");
-        expect(await server.ask("/open")).toBe(4);
+        // After a reset, the first answer may end the session.
+        expect(await server.ask("/open")).toBeGreaterThanOrEqual(method === "end" ? 4 : 1);
       },
       60_000,
     );
+    test("does not begin all at once what has piled up in a pause", async () => {
+      using server = await start(kind);
+      await server.fill(370);
+      expect(await server.ask(...Array(60).fill("/together"))).toBeLessThan(30);
+    }, 60_000);
     test("takes only as many requests of one read as there is room for", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);

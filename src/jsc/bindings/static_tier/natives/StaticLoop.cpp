@@ -232,15 +232,17 @@ static void noteHeldFrames(us_socket_t* socket)
     Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
     engineHoldsFrames = Admission::hasHeldFrames = true;
 }
-// Before the engine waits. They take turns.
+// Before the engine waits. A turn lasts for all that was held when it began, since a client may only read once it has all of its answers.
 NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
 {
     auto holds = [](us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true); };
     Vector<std::pair<MonotonicTime, us_socket_t*>> holders;
     for (auto* group = loop->data.head; group; group = group->next)
         for (auto* socket = group->head_sockets; socket; socket = socket->next)
-            if (holds(socket) && !us_socket_is_shut_down(socket))
-                holders.append({ Admission::sessionOf(socket->p.state.fd).resumedAt, socket });
+            if (holds(socket) && !us_socket_is_shut_down(socket)) {
+                auto& since = Admission::sessionOf(socket->p.state.fd).heldSince;
+                holders.append({ since ? since : since = MonotonicTime::now(), socket });
+            }
     std::ranges::sort(holders, {}, [](auto& holder) { return holder.first.secondsSinceEpoch().value(); });
     int ending = std::exchange(endingHolder, -1);
     auto turn = turns;
@@ -250,10 +252,14 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
         auto* socket = holders[n].second;
         if (!holds(socket))
             continue;
-        if (int fd = socket->p.state.fd; fd == ending || (isTheirTurn && !Admission::isOrGetsPaused())) {
+        if (int fd = socket->p.state.fd; fd == ending || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
             char nothing = 0;
-            Admission::sessionOf(fd).resumedAt = MonotonicTime::now(), Admission::hasAdmitted = true;
-            us_dispatch_data(socket, &nothing, 0);
+            int64_t before = Network::waitingBytes(socket, true);
+            Admission::hasAdmitted = true, us_dispatch_data(socket, &nothing, 0);
+            int64_t left = turn == turns && holds(socket) ? Network::waitingBytes(socket, true) : 0;
+            auto& session = Admission::sessionOf(fd);
+            if ((session.owed = std::min(session.owed ?: before, before) - (before - left)) <= 0)
+                session.owed = 0, session.heldSince = {};
         } else
             noteHeldFrames(socket);
     }
@@ -267,13 +273,17 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return !Admission::hasRefused;
     int type = us_internal_poll_type(poll);
     auto* socket = reinterpret_cast<us_socket_t*>(poll);
-    if (isBroken == LIBUS_ABOUT_FRAMES) {
+    if (isBroken >= LIBUS_ABOUT_FRAMES) {
         bool mayWait = type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
-        return !mayWait || !Admission::isOrGetsPaused() || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
+        return !mayWait || !Admission::framesWait(isBroken > LIBUS_ABOUT_FRAMES) || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
     }
-    // Those frames come before the end, for one client in each turn.
-    if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket) && bsd_peer_ended(poll->state.fd)) [[unlikely]]
-        return endingHolder = poll->state.fd, Admission::hasRefused = true, false;
+    if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket)) [[unlikely]] {
+        // Those frames come before the end, for one client in each turn.
+        if (bsd_peer_ended(poll->state.fd))
+            return endingHolder = poll->state.fd, Admission::hasRefused = true, false;
+        if (Admission::shareOf(0, Network::waitingBytes(socket, true)) < 0)
+            return noteHeldFrames(socket), false;
+    }
     if (isBroken)
         return type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admitsRest(poll->state.fd, turns);
     if (type == POLL_TYPE_SEMI_SOCKET)
@@ -285,9 +295,9 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
 }
 using Admission::noteBehind;
 // Whether a session of HTTP/2 is to hold back the requests and the data that it has read.
-static bool holdsFrames(int fd)
+static bool holdsFrames(int fd, bool hasOpened)
 {
-    return clients && clients->get(fd) && Admission::isOrGetsPaused() && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
+    return clients && clients->get(fd) && Admission::framesWait(hasOpened) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
 }
 static bool hasMuchMemory() { return Memory::level.left > 4l << 30; }
 // Returns those of the events that are to be served now.
@@ -296,9 +306,12 @@ static uint32_t admitted(int fd, uint32_t events)
     if (events & (POLLERR | POLLHUP) && events & POLLIN && clients && clients->get(fd)) [[unlikely]]
         return Admission::admitsRest(fd, turns) ? events : 0;
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
-    if (!mayWait || Admission::admits(fd, false))
+    if (!mayWait)
         return events;
-    return Admission::hasSession(fd) && Admission::admitsWindow(fd, Admission::sessionOf(fd).share) ? events : events & ~POLLIN;
+    int share = Admission::hasSession(fd) ? Admission::sessions->at(fd).share : 0;
+    if (share < 0 && (Admission::pausedAt || Admission::isPaced(MonotonicTime::now()))) [[unlikely]]
+        return Admission::noteRefusal(fd, false), events & ~POLLIN;
+    return Admission::admits(fd, false) || Admission::admitsWindow(fd, share) ? events : events & ~POLLIN;
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }

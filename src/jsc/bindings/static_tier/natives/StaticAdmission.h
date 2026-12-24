@@ -160,8 +160,9 @@ static bool admits(int fd, bool isListener)
 struct Session {
     // If it is the tier's, the argument for admitsWindow.
     int share = 0;
-    // If it is the engine's, when its held frames last had their turn.
-    MonotonicTime resumedAt;
+    // If it is the engine's, since when its held frames have waited for their turn, and how many bytes that still lasts.
+    MonotonicTime heldSince;
+    int64_t owed = 0;
 };
 static Vector<Session>* sessions;
 static bool hasSession(int fd) { return sessions && std::cmp_less(fd, sessions->size()); }
@@ -191,14 +192,51 @@ static bool hasRoomToSpare()
     return left >= least;
 }
 // The output of HTTP/2 only goes on after input. So a client that has some waiting is read in a pause, and its session holds back all but the windows.
-// The second is how much more input is little beside that output. It is 0 if none waits, or if too much has been held back.
+// The second is how much more input is little beside that output. It is 0 if none waits, and -1 if so much is held back that it is not to be read at all.
 NEVER_INLINE static bool admitsWindow(int fd, int share)
 {
     int unread = 0;
-    return share && pausedAt && !ioctl(fd, FIONREAD, &unread) && (unread <= share || (unread < 16 << 10 && hasRoomToSpare())) && (hasAdmitted = true);
+    return share > 0 && pausedAt && !ioctl(fd, FIONREAD, &unread) && (unread <= share || (unread < 16 << 10 && hasRoomToSpare())) && (hasAdmitted = true);
 }
 // As in sessions.js.
-static int shareOf(int64_t output, int64_t held) { return output && held < 64 << 10 ? std::max<int64_t>(std::min<int64_t>(output / 64, 64 << 10) - held, 1) : 0; }
+static int shareOf(int64_t output, int64_t held)
+{
+    if (held >= 64 << 10)
+        return -1;
+    return output ? std::max<int64_t>(std::min<int64_t>(output / 64, 64 << 10) - held, 1) : 0;
+}
+
+// Requests pile up in a long pause, and what they take may only show later. So they begin about as often as before, and twice as often after each step.
+constexpr Seconds stepOfPace = 750_ms;
+static MonotonicTime pacedFrom, nextRequestAt;
+static Seconds firstGap;
+static bool isPaced(MonotonicTime time) { return pacedFrom && time < pacedFrom + 8 * stepOfPace; }
+// Returns those of this second or of the last, whichever has had more.
+static unsigned countRequests(unsigned more)
+{
+    static uint64_t second;
+    static unsigned current, last;
+    if (uint64_t passed = (us_internal_coarse_ms() >> 10) - second)
+        second += passed, last = std::exchange(current, 0) * (passed == 1);
+    return std::max(current += more, last);
+}
+NEVER_INLINE static bool isTooEarly(bool hasOpened)
+{
+    auto now = MonotonicTime::now();
+    if (!isPaced(now))
+        return pacedFrom = {}, false;
+    double steps = (now - pacedFrom) / stepOfPace;
+    if (int whole = steps; hasOpened)
+        nextRequestAt = std::clamp(nextRequestAt, now - 1_ms, now) + firstGap / ((1 << whole) * (1 + steps - whole));
+    return now < nextRequestAt;
+}
+// Takes whether a stream has been opened since the last call.
+NEVER_INLINE static bool framesWait(bool hasOpened)
+{
+    if (hasOpened)
+        countRequests(1);
+    return isOrGetsPaused() || (pacedFrom && isTooEarly(hasOpened));
+}
 
 // The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.
 NEVER_INLINE static bool admitsRest(int fd, uint32_t turn)
@@ -246,6 +284,10 @@ NEVER_INLINE static void reviewPause()
     if (!isNew || (narrowUntil && leader.bytes > 1 << 20))
         narrowUntil = now + 1_s, leader.since = leader.heardAt = now;
     if (!isNew) {
+        if (now > pausedAt + patience / 4)
+            pacedFrom = now, firstGap = 1_s / std::max(countRequests(0), 250u);
+        else if (isPaced(pausedAt))
+            pacedFrom = std::min(now, pacedFrom + (now - pausedAt));
         crowd = std::max<int64_t>(lastPause.clients + lastPause.callers, 1);
         int64_t least = std::min(std::min<int64_t>(level.reserve / 4, 16 << 20) + (crowd << 20), std::max<int64_t>(level.reserve / 2, 64 << 20));
         ceiling = std::max({ before / 4 * 3, 2 * (before - lastPause.deepest), least }), ceilingEnds = us_internal_coarse_ms() + 60000;

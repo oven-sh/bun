@@ -629,10 +629,11 @@ void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long l
  * With no poll, it is asked whether a tick is to go on after a full batch. */
 struct us_poll_t;
 void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
-/* The doorman gets this in the place of is_broken, for us_socket_holds_frames. */
+/* The doorman gets this in the place of is_broken, for us_socket_holds_frames, plus has_opened. */
 #define LIBUS_ABOUT_FRAMES 2
-/* Whether HTTP/2 is to hold back the requests and the data that it has read. If so, it gets empty data later. */
-int us_socket_holds_frames(struct us_socket_t *s);
+/* Whether HTTP/2 is to hold back the requests and the data that it has read. If so, it gets empty data later.
+ * has_opened is 1 if the peer has opened a stream since the last call, otherwise 0. */
+int us_socket_holds_frames(struct us_socket_t *s, int has_opened);
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.

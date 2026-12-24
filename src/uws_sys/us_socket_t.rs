@@ -201,8 +201,8 @@ impl us_socket_t {
         c::us_socket_is_shut_down(self) > 0
     }
 
-    pub fn holds_frames(&self) -> bool {
-        c::us_socket_holds_frames(self) > 0
+    pub fn holds_frames(&self, has_opened: bool) -> bool {
+        c::us_socket_holds_frames(self, has_opened.into()) > 0
     }
 
     /// `None` when `getsockname()` fails or the address family has no port.
@@ -620,7 +620,7 @@ pub(crate) mod c {
             fatal_write_error: *mut i32,
         ) -> i32;
         pub(super) safe fn us_socket_shutdown_read(s: &us_socket_t);
-        pub(super) safe fn us_socket_holds_frames(s: &us_socket_t) -> i32;
+        pub(super) safe fn us_socket_holds_frames(s: &us_socket_t, has_opened: i32) -> i32;
         pub(super) safe fn us_socket_is_shut_down(s: &us_socket_t) -> i32;
         pub(super) safe fn us_socket_request_writable(s: &us_socket_t);
         pub(super) safe fn us_socket_get_fd(s: &us_socket_t) -> LIBUS_SOCKET_DESCRIPTOR;

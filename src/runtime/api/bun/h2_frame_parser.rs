@@ -2248,7 +2248,8 @@ impl H2FrameParser {
 
     /// Feeds inbound bytes to the engine and keeps what follows the last complete frame for the next read.
     fn receive(&self, bytes: &[u8]) {
-        let has_held = self.held_in_pause.take() > 0;
+        let mut may_wait = self.held_in_pause.take() > 0;
+        let noted_id = self.engine.last_peer_id.clone();
         if self.draining.get() != Draining::No {
             return;
         }
@@ -2268,7 +2269,9 @@ impl H2FrameParser {
         self.begin_batch();
         loop {
             let mut held = 0;
-            if (has_held || self.outbound_queue_size.get() > 0) && self.holds_frames() {
+            let has_opened = noted_id.replace(self.engine.last_peer_id.get()) != noted_id.get();
+            may_wait |= has_opened || self.outbound_queue_size.get() > 0;
+            if may_wait && self.holds_frames(has_opened) {
                 if direct {
                     owned.extend_from_slice(&bytes[pos..]);
                     direct = false;
@@ -4053,11 +4056,11 @@ impl H2FrameParser {
         }
     }
 
-    fn holds_frames(&self) -> bool {
+    fn holds_frames(&self, has_opened: bool) -> bool {
         self.engine.role.get() == Role::Server
             && match self.native_socket.get_if_heard() {
-                BunSocket::Tcp(socket) => socket.get().socket.get().holds_frames(),
-                BunSocket::Tls(socket) => socket.get().socket.get().holds_frames(),
+                BunSocket::Tcp(socket) => socket.get().socket.get().holds_frames(has_opened),
+                BunSocket::Tls(socket) => socket.get().socket.get().holds_frames(has_opened),
                 BunSocket::None => false,
             }
     }

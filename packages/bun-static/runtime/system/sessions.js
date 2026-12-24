@@ -102,8 +102,11 @@ class H2FrameParser {
   #askedInPass = 0;
   #holdsInput = false;
   #hasHeldInput = false;
-  /** The size of the input that waits for the end of a pause. */
+  /** The size of the input that waits for the end of a pause, and for how much of that it has its turn. */
   #postponed = 0;
+  #owed = 0;
+  /** Whether the peer has opened a stream since the last call of holdsFrames. */
+  #hasOpened = false;
 
   /** The handle of node:net, unless the output goes through the session's stream. */
   #handle;
@@ -210,8 +213,9 @@ class H2FrameParser {
     (this.#fromSocket(() => this.read(bytes)), this.#noteBehind());
   }
   #noteBehind() {
-    const isSpared = this.#queuedFrames && this.#isServer && this.#postponed < MAX_POSTPONED;
-    const share = isSpared ? Math.max(Math.min(this.#queuedSize >>> 6, MAX_POSTPONED) - this.#postponed, 1) : 0;
+    if (!this.#isServer) return;
+    const most = Math.min(this.#queuedSize >>> 6, MAX_POSTPONED);
+    const share = this.#postponed >= MAX_POSTPONED ? -1 : this.#queuedFrames && Math.max(most - this.#postponed, 1);
     if (share !== this.#notedShare && this.#isDirect)
       $sys.noteBehind(this.#handle.channel.fd, (this.#notedShare = share));
   }
@@ -649,17 +653,26 @@ class H2FrameParser {
   }
   /** One read may bring more requests than there is room to answer. */
   #mustWait() {
-    if (!this.#isServer || !(this.#queuedFrames || this.#postponed)) return false;
-    return this.#isDirect && $sys.holdsFrames(this.#handle.channel.fd);
+    const hasOpened = this.#hasOpened;
+    this.#hasOpened = false;
+    return this.#isServer && this.#isDirect && $sys.holdsFrames(this.#handle.channel.fd, hasOpened);
+  }
+  /** As resumeFrames in StaticLoop.cpp. */
+  #resume() {
+    const before = this.#postponed;
+    (this.#fromSocket(() => this.#receive()), this.#noteBehind());
+    this.#owed = Math.max(Math.min(this.#owed || before, before) - (before - this.#postponed), 0);
+    if (!this.#owed) (postponing.delete(this), postponing.add(this));
   }
   static #retrySoon() {
     $prelude.outsideContexts(() => setImmediate(H2FrameParser.#retry));
   }
   static #retry() {
     try {
-      for (const parser of postponing) {
-        if (parser.#session && parser.#handle && parser.#postponed && !parser.#mustWait())
-          (parser.#fromSocket(() => parser.#receive()), parser.#noteBehind());
+      let hasWaited = false;
+      for (const parser of [...postponing]) {
+        if (parser.#session && parser.#handle && parser.#postponed)
+          (hasWaited = parser.#mustWait() || hasWaited) || parser.#resume();
         if (!parser.#session || !parser.#handle || !parser.#postponed) postponing.delete(parser);
       }
     } finally {
@@ -673,8 +686,8 @@ class H2FrameParser {
   #receive(isLast) {
     (this.#prepare(), this.#run(BEGIN_READ, 0, +!!this.#unsent), this.#reads++);
     try {
-      for (let status = 1; this.#takeEvents(), status > 0 && this.#session;) {
-        const waits = !isLast && this.#mustWait();
+      for (let status = 1, waits = false; this.#takeEvents(), status > 0 && this.#session;) {
+        if (!isLast && (waits || this.#hasOpened || this.#queuedFrames || this.#postponed)) waits = this.#mustWait();
         [this.#events, this.#nextEvent] = [this.#run(RECEIVE, 0, clamped(this.bufferSize()), +waits), 0];
         if ((status = this.#events.pop()) <= 0) this.#postponed = 0 - status;
         if (status < 0) (postponing.size || H2FrameParser.#retrySoon(), postponing.add(this));
@@ -731,7 +744,7 @@ class H2FrameParser {
     const [handlers, stream] = [this.#handlers, this.#streams.get(id)];
     switch (event) {
       case ON_OPEN:
-        return this.#announce(this.#add(id));
+        return ((this.#hasOpened = true), this.#announce(this.#add(id)));
       case ON_PROMISE:
         return ((this.#add(id).isPromised = true), this.#forgetIfDone(this.#streams.get(id)));
       case ON_HEADERS:

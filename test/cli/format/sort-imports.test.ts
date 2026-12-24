@@ -1107,6 +1107,68 @@ describe.concurrent("sortImports sources", () => {
     expect(result.second.files).toEqual(result.files);
   });
 
+  test("the statements before and after an import stay two statements without it", async () => {
+    const starts = ["(() => a + b)()", "[a, b].forEach(f)", "`${a}`.at(b)", "+a.b(b)", "-a.b(b)", "/a/.test(a + b)"];
+    const files = Object.fromEntries(
+      starts.flatMap((code, index) => [
+        [`${index}.ts`, `import b from "b"\nconst x = y\nimport a from "a"\n;${code}\n`],
+        [`${index}-same-line.ts`, `import b from "b"\nconst x = y\nimport a from "a";\n${code}\n`],
+        [`${index}-more.ts`, `import c from "c"\nconst x = y\nimport b from "b"\n;${code}\nimport a from "a"\nc()\n`],
+      ]),
+    );
+    const codeOf = (texts: Record<string, string>) =>
+      Object.keys(files).map(name =>
+        texts[name].split("\n").filter(line => line.length > 0 && !line.startsWith("import ")),
+      );
+    const wanted = starts.flatMap(code => [
+      ["const x = y", `;${code}`],
+      ["const x = y", `;${code}`],
+      ["const x = y", `;${code}`, "c()"],
+    ]);
+    const plugin = (name: string) => ({ ".prettierrc": JSON.stringify({ plugins: [name], semi: false }) });
+    const organize = plugin("prettier-plugin-organize-imports");
+    const [unused, ...results] = await Promise.all([
+      format({
+        ...organize,
+        "a.ts": `"use client"\n\nimport a from "a"\n;(() => {})()\n`,
+        "b.ts": `const x = y\n\nimport a from "a"\n\nimport b from "b"\n\n;[1].forEach(f)\n`,
+        "c.ts": `export * from "b"\nconst x = y\nexport * from "a"\n;[1].forEach(f)\n`,
+      }),
+      format({ ...organize, ...files }),
+      format({ ...plugin("@trivago/prettier-plugin-sort-imports"), ...files }),
+      format({ ...plugin("@ianvs/prettier-plugin-sort-imports"), ...files }),
+    ]);
+    expect(unused).toMatchObject({
+      stderr: "",
+      exitCode: 0,
+      files: {
+        "a.ts": `"use client"\n\n;(() => {})()\n`,
+        "b.ts": `const x = y\n\n;[1].forEach(f)\n`,
+        "c.ts": `export * from "a"\nexport * from "b"\nconst x = y\n;[1].forEach(f)\n`,
+      },
+    });
+    for (const result of results) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(codeOf(result.files)).toEqual(wanted);
+      expect(codeOf(result.second.files)).toEqual(wanted);
+    }
+  });
+
+  test("a type cast in a comment stays after an import that moves", async () => {
+    const files = {
+      "a.js": 'import b from "b";\nfunction f() {}\nimport a from "a";\n/** @type {A} */ (a).b(b);\n',
+    };
+    const plugins = ["prettier-plugin-organize-imports", "@trivago/prettier-plugin-sort-imports"];
+    plugins.push("@ianvs/prettier-plugin-sort-imports");
+    const results = await Promise.all(
+      plugins.map(name => format({ ".prettierrc": JSON.stringify({ plugins: [name] }), ...files })),
+    );
+    for (const result of results) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(result.files["a.js"]).toEndWith("/** @type {A} */ (a).b(b);\n");
+    }
+  });
+
   test("skips a file with a syntax error", async () => {
     const code = `import { b, a } from "x";\nimport { from "x";\n`;
     const result = await format({ ...bunfig, "a.ts": code });

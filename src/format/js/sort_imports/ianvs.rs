@@ -7,6 +7,7 @@ use super::compare::natural_sort_case_sensitive;
 use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
+use bun_lint::ast::StmtTag;
 use bun_lint::regex::Regex;
 use bun_lint::span::Span;
 use bun_lint::utils::node::is_builtin_module;
@@ -699,6 +700,9 @@ pub(super) fn preprocess(
         .for_each(|it| remove_comments(&it.1));
     removed.extend(model.directives.iter().map(|it| it.span));
     removed.extend(model.interpreter.iter().map(|it| it.0));
+    if !model.is_contiguous {
+        removed.extend(super::missing_semicolons(model.file, &[StmtTag::Import]));
+    }
     crate::sort::sort_by_key(&mut removed[..], |span| span.start);
 
     let printer = Printer::new(model, AttributesKeyword::With, end_of_line)
@@ -746,6 +750,9 @@ pub(super) fn preprocess(
     for span in removed {
         if span.start > at {
             keep(&mut out, at, span.start);
+        }
+        if span.is_empty() {
+            out.push(b';');
         }
         at = at.max(span.end);
     }

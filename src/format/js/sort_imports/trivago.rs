@@ -6,6 +6,7 @@ use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
 use bun_core::strings::locale_compare;
+use bun_lint::ast::StmtTag;
 use bun_lint::regex::Regex;
 use bun_lint::span::Span;
 use bun_lint::utils::node::is_builtin_module;
@@ -318,6 +319,9 @@ pub(super) fn preprocess(
                 .map(|it| model.comments[*it as usize].span),
         );
     }
+    if !model.is_contiguous {
+        removed.extend(super::missing_semicolons(model.file, &[StmtTag::Import]));
+    }
     crate::sort::sort_by_key(&mut removed[..], |span| span.start);
     let (text, code) = (model.text, printer.code());
     let mut out = Vec::with_capacity(model.rest_start as usize + code.len() + 64);
@@ -356,6 +360,9 @@ pub(super) fn preprocess(
     for span in removed {
         if span.start > at {
             keep(&mut out, at, span.start);
+        }
+        if span.is_empty() {
+            out.push(b';');
         }
         at = at.max(span.end);
     }

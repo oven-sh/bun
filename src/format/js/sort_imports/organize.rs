@@ -11,7 +11,7 @@ use crate::text::CommentKind;
 use bun_core::strings;
 use bun_lint::ast::{
     Export, ExportSpec, ExprKind, ExprTag, File, Ident, Import, ImportPhase, ImportSpec, List,
-    ModuleName, Node, Stmt, StmtKind, import_phase_text,
+    ModuleName, Node, Stmt, StmtKind, StmtTag, import_phase_text,
 };
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
@@ -1645,6 +1645,10 @@ pub(super) fn preprocess<'a>(
         return None;
     }
     let mut changes = organizer.changes;
+    let movable = [StmtTag::Import, StmtTag::ExportNamed, StmtTag::ExportStar];
+    changes.extend(
+        (super::missing_semicolons(file, &movable).into_iter()).map(|it| (it, b";".to_vec())),
+    );
     crate::sort::sort_by_key(&mut changes[..], |change| change.0.start);
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;

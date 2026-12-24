@@ -2,8 +2,8 @@
 //!
 //! Prettier's plugins are preprocessors: they turn a file's text into another text, which Prettier then parses and
 //! formats. [`sorted_text`] returns that text. It matches the plugin's output byte for byte, so the formatter handles
-//! it exactly as Prettier would, including comments in odd places. Most files already have sorted imports, which
-//! `layout.rs` detects without parsing anything again.
+//! it exactly as Prettier would, including comments in odd places, except where the plugin breaks the code around the
+//! imports. Most files already have sorted imports, which `layout.rs` detects without parsing anything again.
 
 mod babel;
 mod compare;
@@ -20,7 +20,8 @@ mod trivago;
 pub(crate) use oxfmt::{ImportRun, PrintedImport, UnchangedImports};
 pub use settings::Settings;
 
-use bun_lint::ast::File;
+use bun_lint::ast::{File, StmtTag};
+use bun_lint::span::Span;
 
 #[derive(Debug)]
 enum How {
@@ -73,6 +74,32 @@ impl SortImports {
     pub fn applies_to_embedded_code(&self) -> bool {
         !matches!(self.how, How::Organize(_))
     }
+}
+
+/// Where a `;` has to be written, as empty spans: after each statement that a later one could continue without the
+/// declarations between the two, which are those in `movable`. The plugins let the two statements become one.
+fn missing_semicolons<'a>(file: &'a File<'a>, movable: &[StmtTag]) -> Vec<Span> {
+    let mut found = Vec::new();
+    let (mut open_end, mut is_after_movable) = (None, false);
+    for statement in file.body().iter() {
+        if movable.contains(&statement.tag()) {
+            is_after_movable = true;
+            continue;
+        }
+        let span = statement.span();
+        let text = file.slice(span);
+        if let Some(end) = open_end
+            && is_after_movable
+            && matches!(
+                text.first(),
+                Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/' | b'<')
+            )
+        {
+            found.push(Span::new(end, end));
+        }
+        (open_end, is_after_movable) = ((!text.ends_with(b";")).then_some(span.end), false);
+    }
+    found
 }
 
 /// `file`'s text with its imports sorted. It has to be parsed and formatted in place of `file`. Returns `None` if

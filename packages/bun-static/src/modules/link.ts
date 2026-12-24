@@ -879,7 +879,7 @@ class ModuleLinker {
   }
   /**
    * It has the same copies as the named imports. Its other members are only read on demand, which may start the engine.
-   * If the program adds members, this returns the statement that makes it at the first import.
+   * Returns the statement that makes it at the first import, with the members that the program has added by then.
    */
   #makePatchedNamespace([host, ...others]: File[], keys: Set<string>) {
     const [names, module] = [this.#names, `__module(${quote(host.path)})`];
@@ -887,16 +887,10 @@ class ModuleLinker {
       const copy = keys.has(key) && names.resolve(host, key).candidates[0].name;
       return [keyOf(key), copy || (key === "default" ? module : `${module}.${key}`)];
     });
-    if (keys.values().some(key => !(key in require(host.path)))) {
-      const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
-      for (const file of [host, ...others]) names.namespaces.delete(file);
-      const readers = members.map(([key, value]) => `${key}: [true, () => ${value}]`);
-      return `${targets.join(" = ")} = __grownNamespace({ __proto__: null, ${readers} }, ${module});`;
-    }
-    const getters = members.map(([key, value]) => `\n  get ${key}() { return ${value}; }`);
-    const name = this.#declare(names.namespace(host).name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
-    for (const other of others) this.#declare(names.namespace(other).name, name);
+    const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
     for (const file of [host, ...others]) names.namespaces.delete(file);
+    const readers = members.map(([key, value]) => `${key}: [true, () => ${value}]`);
+    return `${targets.join(" = ")} = __grownNamespace({ __proto__: null, ${readers} }, ${module});`;
   }
   /** Such members are read when their module is first imported, and not at the start. */
   #copyReplaced(hosts: File[]) {

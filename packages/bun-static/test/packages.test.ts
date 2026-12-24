@@ -57,6 +57,18 @@ agrees(
   },
   [INFERRED, PARTS],
 );
+agrees(
+  "beside a patch, an import() has the members that the build does not see being added",
+  {
+    "main.mjs": `const os = require("node:os");
+      os.hostname = () => "patched";
+      Object.assign(os, { assigned: 1 })[["comp", "uted"].join("")] = 2;
+      const names = await import("node:os");
+      console.log(names.hostname(), names.assigned, names.computed, Object.keys(names).join());`,
+  },
+  [LINKED, ["--without=bundler,inference", "--check"], ["--without=bundler,parts", "--check"]],
+);
+
 for (const patch of ["", `os.hostname = () => "patched";`])
   agrees(
     `an import() has the members that were added before it${patch && ", beside a patch"}`,

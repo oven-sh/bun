@@ -1886,6 +1886,42 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
   });
 
+  describe("--no-semi keeps the `;` between a declaration without a body and a block", () => {
+    // Prettier 3.9.9 and oxfmt leave it out, which makes the block the body.
+    const block = "{\n  a()\n}\n";
+    test.each([
+      ["function f(): void;\n"],
+      ["declare function f(): void;\n"],
+      ["export function f(): void;\n"],
+      ["export default function f(): void;\n"],
+      ['declare module "b";\n'],
+      ["function f(): void; // c\n// d\n"],
+      ["function f(): void;\n", "function f(): void;;\n;"],
+      ["b()\nfunction f(): void;\n", "b();\nfunction f(): void;"],
+      ["// prettier-ignore\nfunction   f(): void;\n"],
+      ["// prettier-ignore\nexport function   f(): void;\n"],
+    ])("%j", async (after, before = after) => {
+      const indented = (after + block).replace(/^(?=.)/gm, "  ");
+      const files = { "a.ts": `${before}{ a() }\n`, "b.ts": `${after}${block}c()\n` };
+      const expected = { "a.ts": after + block, "b.ts": files["b.ts"] };
+      if (!/export|module/.test(after)) files["c.ts"] = expected["c.ts"] = `function g() {\n${indented}  c()\n}\n`;
+      for (const config of [{}, { ".oxfmtrc.json": "{}" }]) {
+        const names = Object.keys(files);
+        const result = await formatChecked({ ...config, ...files }, ["--no-semi", ...names], { reads: names });
+        expect(result.files).toEqual(expected);
+        expect(result.exitCode).toBe(0);
+      }
+    });
+
+    test("and leaves it out before anything else", async () => {
+      const files = {
+        "a.ts": 'function f(): void;\nfunction f() {}\ndeclare module "a";\nif (a) {\n}\ntype B = C;\n{\n}\nd;\n{\n}\n',
+      };
+      const result = await formatChecked(files, ["--no-semi"], { reads: ["a.ts"] });
+      expect(result.files["a.ts"]).toBe(files["a.ts"].replaceAll(";", ""));
+    });
+  });
+
   describe("a Handlebars template whose meaning Prettier changes", () => {
     // Each entry is the template, Bun's output and Prettier 3.9.9's output, which means something else or no longer
     // parses. Where no other output is clearly right, the smallest part around the problem is left as written.

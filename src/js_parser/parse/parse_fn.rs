@@ -420,6 +420,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             func.flags.insert(Flags::Function::IsForwardDeclaration);
             return Ok(func);
         }
+        if Self::IS_TYPESCRIPT_ENABLED
+            && p.options.features.emit_decorator_metadata
+            && opts.allow_ts_decorators
+        {
+            for arg in func.args.iter() {
+                p.record_metadata_use(arg.ts_metadata);
+            }
+            p.record_metadata_use(func.return_ts_metadata);
+        }
         let mut temp_opts = opts;
         func.body = p.parse_fn_body(&mut temp_opts)?;
         if p.lexer.has_react_hooks_suppression_before || p.lexer.has_react_hooks_block_suppression {

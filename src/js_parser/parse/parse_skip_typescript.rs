@@ -59,6 +59,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(result)
     }
 
+    /// Counts the name that the metadata of a whole annotation reads. That of "Foo[]" reads none.
+    pub(crate) fn record_metadata_use(&mut self, metadata: Metadata) {
+        let name = match metadata {
+            Metadata::MIdentifier(name) => Some(name),
+            Metadata::MDot(names) => names.first().copied(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            self.record_usage_impl(name, false);
+            self.note_metadata_use(name);
+        }
+    }
+
     pub(crate) fn skip_type_script_binding(&mut self) -> Result<(), Error> {
         self.mark_type_script_only();
         // Nested destructuring patterns in skipped type positions recurse through
@@ -588,6 +601,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 } else {
                                     let ref_ = self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref;
                                     self.note_metadata_use(ref_);
+                                    // It keeps the module, and `record_metadata_use` the name
+                                    self.ignore_usage(ref_);
+                                    self.is_named_by_metadata_type.insert(ref_);
                                     Metadata::MIdentifier(ref_)
                                 };
                                 **result

@@ -111,7 +111,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
-const EXPECTED_VERSION: u32 = 72;
+/// Version 73: Decorator metadata keeps only the imports that it names.
+const EXPECTED_VERSION: u32 = 73;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

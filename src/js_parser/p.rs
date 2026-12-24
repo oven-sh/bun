@@ -241,6 +241,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) ts_use_counts: List<'a, u32>,
     /// How many of the `ts_use_counts` of an import item come from `emitDecoratorMetadata`.
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
+    /// What the types that `emitDecoratorMetadata` reads were bound to in the parse pass.
+    pub(crate) is_named_by_metadata_type: SymbolSet,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -6872,6 +6874,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// The lookup of a name missed a declaration below its class, which so lacks this use.
+    /// It counts where a type below names it too: without that, an import of a type would stop linking.
+    fn count_use_of_name_declared_below(&mut self, ref_: Ref) {
+        if self.is_control_flow_dead
+            || (self.symbols[ref_.inner_index() as usize].namespace_alias).is_some()
+        {
+            return;
+        }
+        let name = self.load_name_from_ref(ref_);
+        let hash = js_ast::scope::Members::hash(name);
+        let declared = (self.open_scopes())
+            .find_map(|scope| scope.get_member_with_hash(name, hash))
+            .map(|member| member.ref_);
+        if let Some(declared) = declared
+            && declared != ref_
+            && self.is_named_by_metadata_type.contains(declared)
+            && self.ts_use_counts[declared.inner_index() as usize] != 0
+        {
+            self.symbols[declared.inner_index() as usize].use_count_estimate += 1;
+        }
+    }
+
     /// Unlike `find_symbol`, this has no side effects.
     pub(crate) fn symbol_in_scope(&self, name: &[u8]) -> Option<&Symbol<'a>> {
         let member = (self.open_scopes()).find_map(|scope| scope.members.get(name))?;
@@ -6933,6 +6957,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
+                self.count_use_of_name_declared_below(ref_);
                 self.record_usage(ref_);
                 self.note_metadata_use(ref_);
                 let e = if self.is_import_item.contains(ref_) {
@@ -6955,6 +6980,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some((&root, members)) = refs.split_first() else {
                     return ident!(b"Object");
                 };
+                self.count_use_of_name_declared_below(root);
                 let mut value = Expr::init_identifier(root, loc);
                 if self.is_import_item.contains(root) {
                     self.record_usage(root);
@@ -8650,6 +8676,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),
+            is_named_by_metadata_type: Default::default(),
             exports_ref: Ref::NONE,
             require_ref: Ref::NONE,
             leaves_out_var_require: false,

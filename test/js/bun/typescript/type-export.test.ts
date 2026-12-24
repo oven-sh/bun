@@ -482,6 +482,101 @@ describe("an import that only decorator metadata reads", () => {
     expect(code).toContain(`import { A } from "barrel";`);
   });
 
+  test.concurrent.each([
+    ["run", undefined],
+    ["not bundled", ["--no-bundle"]],
+    ["bundled", ["--target=bun"]],
+    ["minified", ["--minify"]],
+  ])("is not imported by name if no metadata names it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "unused.ts": `console.log("evaluated"); export class Unused {}`,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import Default, { Type, Item, Types, Class } from "./types.ts";
+        import * as All from "./unused.ts";
+        import { Unused } from "./unused.ts";
+        @dec class Foo {
+          @dec field: Item[];
+          @dec declare declared: Item;
+          constructor(a: Type);
+          constructor(a: Type | string, b?: Class | Class) {}
+          @dec types(a: Default[], b: Type & Item, c: Type["a"], d: Types.Inner[], e: (Type | Item)[]): Item[] {}
+          @dec conditional(a: Type extends Item ? string : "a", b: Type extends Item ? Class : Class) {}
+          @dec values(a: Unused[], b: All.Unused[], c: Class | null) {}
+        }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({
+      stdout: "evaluated\nArray,Object,Object,Array,Array\nString,class\nArray,Array,class\nObject,class\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each([
+    ["an import", "Class", `import { Class } from "./types.ts";`, undefined],
+    ["a namespace import", "All.Class", `import * as All from "./types.ts";`, undefined],
+    ["an alias", "Alias", `import Alias = Above.Class;`, undefined],
+    ["an alias in a bundle", "Alias", `import Alias = Above.Class;`, ["--target=bun"]],
+    ["require() in a bundle", "All.Class", `const All = require("./types.ts");`, ["--target=bun"]],
+    ["import() in a bundle", "Class", `const { Class } = await import("./types.ts");`, ["--target=bun"]],
+  ])("stays if metadata above it names it: %s", async (_, type, declaration, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        namespace Above { export class Class { static id = "class" } }
+        function above() { class Foo { @dec method(a: ${type}) {} } }
+        ${declaration}
+        class Bar { @dec method(a: ${type}[]) {} }
+        above();
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array\nclass\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["an alias", "Alias", `import Alias = Above.Class;`, undefined],
+    ["require() in a bundle", "All.Class", `const All = require("./types.ts");`, ["--target=bun"]],
+  ])("stays if it shadows what metadata above it names: %s", async (_, type, declaration, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        namespace Above { export class Class { static id = "class" } }
+        class Alias {}
+        class All {}
+        namespace Inner {
+          function above() { class Foo { @dec method(a: ${type}) {} } }
+          ${declaration}
+          class Bar { @dec method(a: ${type}[]) {} }
+          above();
+        }
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Array\nclass\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["run", undefined],
+    ["bundled", ["--target=bun"]],
+  ])("goes if only metadata above it and code that is dropped name it: %s", async (_, flags) => {
+    using dir = tempDir("metadata-import", {
+      ...files,
+      "index.ts": `
+        import { dec } from "./log.js";
+        import Unused = Types.Inner;
+        if (false) console.log(Alias);
+        class Foo { @dec method(a: Types.Inner, b: Alias) {} }
+        import { Types } from "./types.ts";
+        namespace Below { export class Class {} }
+        import Alias = Below.Class;
+      `,
+    });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: "Object,Object\n", stderr: "", exitCode: 0 });
+  });
+
   const fromBun = `import Bun, { Server } from "bun"; class A { @dec m(a: Bun.Glob, b: Server) {} }`;
   test.concurrent.each([
     ['from "bun"', fromBun, undefined, "Glob,Object"],

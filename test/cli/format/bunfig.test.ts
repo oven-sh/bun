@@ -470,6 +470,14 @@ describe.concurrent("jsdoc", () => {
     expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
   });
 
+  // oxfmt moves @overload to the top, where @class ends the signature.
+  test("leaves a comment with a tag before @overload alone if another comment follows it directly", async () => {
+    const file = (second: string) =>
+      `/**\n * @constructor\n * @overload\n * @param {string}   a\n *//**\n * @private\n * ${second}\n */\nfunction A(a) {}\n`;
+    const result = await format({ ".oxfmtrc.json": `{ "jsdoc": true }`, "a.js": file("@param {number}   a   thing") });
+    expect(result.files["a.js"]).toBe(file("@param {number} a Thing"));
+  });
+
   const input = `/**
  * adds two numbers
  * @returns {number} the sum

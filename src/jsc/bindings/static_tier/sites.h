@@ -317,6 +317,15 @@ class Patcher {
     u8* code = fallocate(fd, 0, 0, size) ? nullptr : make_code(fd);
     return close(fd), code;
   }
+  // The same where no descriptor is free, or files may not be that long.
+  u8* make_code_in_segment(void) {
+    long id = syscall(SYS_shmget, IPC_PRIVATE, size, 0700);
+    if (id < 0) return nullptr;
+    u8* room = (u8*)syscall(SYS_shmat, id, nullptr, 0);
+    if (syscall(SYS_shmctl, id, IPC_RMID, nullptr); room == MAP_FAILED) return nullptr;
+    fill(room), __builtin___clear_cache((P)room, (P)room + size);
+    return (u8*)syscall(SYS_shmat, id, room, SHM_RDONLY | SHM_EXEC | SHM_REMAP) == room ? room : (munmap(room, size), nullptr);
+  }
 
 public:
   // Without success, the program goes on below 4 GB, which patched sites are right for too.
@@ -328,7 +337,7 @@ public:
     // Nothing is reserved in front of the executable, or by a lean process.
     static B has_place[3];
     for (u32 n = 0; n < (lean.is_on ? 3 : 1); n++) if (!(has_place[n] = has_place[n] || map_at(areas[n].start, areas[n].size, PROT_NONE))) return false;
-    u8* code = make_code(-1) ?: make_code_in_file();
+    u8* code = make_code(-1) ?: make_code_in_file() ?: make_code_in_segment();
     if (!code) return false;
     auto move = [](u8* from, u64 to, u64 size) { return !size || mremap(from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (P)to) != MAP_FAILED; };
     B has_moved = true;

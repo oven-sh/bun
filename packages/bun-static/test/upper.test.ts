@@ -238,6 +238,23 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "may begin while no file can be made",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+        import { openSync } from "node:fs";
+        console.log("start");
+        try { for (let n = 0; n < 100; n++) openSync("/dev/null"); } catch {}
+        console.log(Array.from({ length: process.argv[2] }, (_, n) => ({ text: "text " + n })).at(-1).text);`,
+      });
+      await build(cwd, "main.mjs", "inference", { BUN_STATIC_LOWER_HEAP: "6" });
+      for (const limit of ["-n 50", "-f 100"])
+        expect(await run(cwd, ["sh", "-c", `ulimit ${limit}; ./main 1e6`])).toBe("start\ntext 999999");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "does not have to begin while cells move",
     async () => {
       using cwd = tempDir("bun-static-upper", {

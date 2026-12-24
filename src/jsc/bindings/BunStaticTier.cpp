@@ -106,6 +106,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/resource.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>

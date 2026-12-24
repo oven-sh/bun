@@ -464,12 +464,15 @@ struct EarlyFrames final : JSC::HeapObserver {
       return has_any = true, with_frames_of(emptyString(), 0, format(vm, frames, line, column, url), frames.size());
     });
   }
-  static void complete(JSC::VM& vm, JSC::ErrorInstance* error) {
+  // Where the previous error had its keys. Finding that is slow.
+  struct Place { JSC::Structure* structure; JSC::PropertyOffset offset; };
+  static void complete(JSC::VM& vm, JSC::ErrorInstance* error, Place& last) {
     auto& rare = error->*&Error::m_rareData;
     if (!rare || error->hasMaterializedErrorInfo() || error->framesBesideReturnAddresses() || error->returnAddresses()) return;
     String& text = rare->stackString;
     if (text.isNull() || (text.length() && !text.startsWith(FRAME_START))) return;
-    JSC::PropertyOffset offset = error->structure()->getConcurrently(trace_name(vm).impl());
+    auto& [structure, offset] = last;
+    if (structure != error->structure()) structure = error->structure(), offset = structure->getConcurrently(trace_name(vm).impl());
     JSC::JSValue keys = JSC::isValidOffset(offset) ? error->getDirect(offset) : JSC::jsUndefined();
     if (!keys || !keys.isString() || !JSC::asString(keys)->length()) return;
     u32 count = 0;
@@ -482,8 +485,9 @@ struct EarlyFrames final : JSC::HeapObserver {
   void willGarbageCollect(void) final {}
   // The program's thread is stopped.
   void didGarbageCollect(JSC::CollectionScope) final {
+    Place last {};
     if (auto* errors = vm.heap.errorInstanceSpace<JSC::SubspaceAccess::Concurrently>(); std::exchange(has_any, false) && errors)
-      errors->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { complete(vm, static_cast<JSC::ErrorInstance*>(cell)); });
+      errors->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { complete(vm, static_cast<JSC::ErrorInstance*>(cell), last); });
   }
 };
 // When it first crosses. `is_new`: the request that is being answered may have made it.
@@ -492,7 +496,8 @@ OUTLINE void note_crossing(JSC::JSObject* o, B is_new) {
   auto* error = uncheckedDowncast<JSC::ErrorInstance>(o);
   if (error->hasMaterializedErrorInfo() || error->getDirect(vm, trace_name(vm))) return;
   error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
-  EarlyFrames::complete(vm, error);
+  EarlyFrames::Place none {};
+  EarlyFrames::complete(vm, error, none);
 }
 
 // Tail calls on a deep stack. See src/tails.ts.

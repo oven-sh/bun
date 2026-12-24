@@ -874,8 +874,21 @@ struct Marker {
   ALWAYS_INLINE void guess(Address word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
   void guess_all(P from, P to) { each_word(from, to, [&, last = 0ul](Address word, P) __attribute__((always_inline)) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
+  // Outside parts, a short string may be storage, so a long list of them would be copied to "unowned". What leads nowhere need not wait there.
+  [[gnu::noinline]] void keep_leaves(u64 first) {
+    for (Address cell : unowned.span().subspan(first)) {
+      if (!is_dead(cell)) continue;
+      B waits = !PAGE_OF(cell)->size;
+      if (!waits) each_word(R_P(cell), R_P(cell) + size_of_cell(cell), [&](Address word, P) { waits |= word % 4 == 0 && (reason & FOR_OWNERS || is_dead(word)) && cell_at(word) == word; });
+      waits ? (void)(unowned[first++] = cell) : set(cell);
+    }
+    unowned.shrink(first);
+  }
   void guess_and_drain(P from, P to) {
-    for (; to - from > (i64)PAGE; from += PAGE) guess_all(from, from + PAGE), drain();
+    for (; to - from > (i64)PAGE; from += PAGE) {
+      u64 known = unowned.size();
+      if (guess_all(from, from + PAGE), drain(); UNLIKELY(known > 1 << 18 || ((STRESSING || program.inspects) && collections % 2)) && !HAS_PARTS) keep_leaves(known);
+    }
     guess_all(from, to);
   }
   Address guess_storage(P a) {

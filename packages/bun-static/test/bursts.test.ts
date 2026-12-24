@@ -46,6 +46,18 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     // Otherwise it would inherit the peak of this process.
     expect(await run(["sh", "-c", "./stale; exit"], within(800))).toBe("70000007 true\n");
   }, 60_000);
+  test.each(["parts", "closed,parts"])(
+    "a collection does not list the strings of a local list again, without %s",
+    async without => {
+      const command = [bunExe(), join(import.meta.dir, "../cli.ts"), source("locals"), "--without", without];
+      await Promise.all([run([...command, "-o", "locals"]), run([...command, "-o", "checked", "--check"])]);
+      expect(await run(["./checked", "20000", "3"])).toStartWith("0 ");
+      const [wrong, peak] = (await run(["./locals", "5e6", "1001"])).split(" ").map(Number);
+      expect(wrong).toBe(0);
+      expect(peak).toBeLessThan(290);
+    },
+    600_000,
+  );
 
   async function serve(kind: string, limit: number) {
     const proc = Bun.spawn(["./requests", kind], { cwd: String(directory), env: within(limit) });

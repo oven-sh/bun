@@ -242,6 +242,8 @@ using Admission::noteBehind;
 // Returns those of the events that are to be served now.
 static uint32_t admitted(int fd, uint32_t events)
 {
+    if (events & (POLLERR | POLLHUP) && events & POLLIN && clients && clients->get(fd)) [[unlikely]]
+        return Admission::admitsRest(fd, turns) ? events : 0;
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
     if (!mayWait || Admission::admits(fd, false))
         return events;

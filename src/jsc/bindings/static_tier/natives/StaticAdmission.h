@@ -197,7 +197,7 @@ NEVER_INLINE static bool admitsRest(int fd, uint32_t turn)
         return true;
     if (std::exchange(lastTurn, turn) != turn)
         taken = 0;
-    return taken <= std::abs(Memory::level.left) / 16 && (taken += unread, hasAdmitted = true);
+    return taken <= std::max<int64_t>(std::abs(Memory::level.left) / 16, 64 << 10) && (taken += unread, hasAdmitted = true);
 }
 
 NEVER_INLINE static void reviewPause()

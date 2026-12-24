@@ -1128,7 +1128,7 @@ INLINE void note_lasting_addition(V v, const Body& before) {
   // An array may have the same layout. And in a memo, the word of an upper key would pass for the definition of a lower one.
   if (!key_on_heap(key) || may_be_index(key) || key & UNUSUAL || find_memo(STORES, &before, key)) return;
   if (Shape* above = shape_of(R_P(REALM->object)); !above->has_heap_keys && !(above->flags & EXOTIC))
-    watch_up_to(V_P(v), 0), remember_for_good(STORES, &before, key, P_R((P)s), false);
+    watch_up_to(V_P(v), 0), remember_for_good(STORES, &before, key, ((Body*)(v + 4))->shape.word, false);
 }
 // "v" has the tag of an ordinary object.
 template<auto otherwise, B is_shared = false> OUTLINE V search_and_set_by_text(V v, V name, V value) {

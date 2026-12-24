@@ -95,6 +95,10 @@ const cases = {
     }
     await Promise.all([0, 1, 2, 3, 4, 5].map(repeat));
   },
+  "beforeExit comes before a last rejection that nothing listens to"() {
+    process.on("beforeExit", () => log("beforeExit"));
+    setTimeout(() => setImmediate(() => void Promise.reject("fatal")), 5);
+  },
   async "an entry that fails in the result of a thread"() {
     await new Promise(resolve => pbkdf2("a", "b", 20000, 8, "sha1", resolve));
     throw (setImmediate(log, "too late"), "top");

@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "BunProcess.h"
 #include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"
@@ -969,9 +970,11 @@ extern "C" void Bun__StaticTier__afterTimers()
         postTasks(tasksOfPoll);
 }
 // As awaitsReport in runtime/open/system.js. A task gives the loop another turn.
-extern "C" void Bun__StaticTier__awaitReport(Zig::GlobalObject* global)
+extern "C" void Bun__StaticTier__awaitReport(Zig::GlobalObject* global, bool hasOtherMode)
 {
-    if (global->hasRejectedPromisesToReport())
+    if (!global->hasRejectedPromisesToReport())
+        return;
+    if (hasOtherMode || global->processObject()->wrapped().listenerCount(JSC::Identifier::fromString(global->vm(), "unhandledRejection"_s)))
         global->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
 }
 

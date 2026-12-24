@@ -177,7 +177,7 @@ unsafe extern "C" {
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub(crate) safe fn Bun__StaticTier__isRunning() -> bool;
     safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
-    safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject);
+    safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
 }
 
 /// The turn in which a static program has started this loop.
@@ -1213,12 +1213,14 @@ impl EventLoop {
         rest
     }
 
-    /// In a static executable, a rejection that has yet to be reported keeps the loop alive.
+    /// In a static executable, a rejection that has yet to be reported to a listener keeps the loop alive.
     #[inline]
     pub fn end_static_turn(&self) {
         let vm = self.vm_ref();
         if Bun__StaticTier__isRunning() && vm.is_main_thread() && !vm.is_event_loop_alive() {
-            Bun__StaticTier__awaitReport(vm.global());
+            use bun_options_types::schema::api::UnhandledRejections;
+            let has_other_mode = vm.unhandled_rejections_mode() != UnhandledRejections::Bun;
+            Bun__StaticTier__awaitReport(vm.global(), has_other_mode);
         }
     }
 

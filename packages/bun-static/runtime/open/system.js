@@ -1077,7 +1077,7 @@ function waitForEntry() {
 /** As in Node.js, the listeners of a rejection may give the loop more to do. */
 function awaitsReport() {
   "use shared";
-  for (const promise of rejections) if (!promise.$$handled) return !hasFailed;
+  for (const promise of rejections) if (!promise.$$handled) return !hasFailed && !SYSTEM_HOOKS.ignoresRejections?.();
   return false;
 }
 function runWhileAlive() {

@@ -302,6 +302,7 @@ function rejected(reason, promise) {
   if (emit("unhandledRejection", reason, promise)) return;
   ($sys.setContext(undefined), $prelude.noteError(true), printReport(reason));
 }
+hooks.ignoresRejections = () => !listenerCount("unhandledRejection");
 hooks.handled = promise => require("./mail").postOwn(() => emit("rejectionHandled", promise));
 
 // Warnings

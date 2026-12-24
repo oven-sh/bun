@@ -73,9 +73,23 @@ function forgetEntry(entry) {
   if (entry.token) entry.token.registered = withoutEntry(entry.token.registered, entry);
   if (entry.other && !entry.token.registered) tokensLike(entry.other).delete(entry.other);
   if (entry.watch) entry.watch.waiting = withoutEntry(entry.watch.waiting, entry);
+  if (entry.registry.entries?.delete(entry)) entry.registry.calls.deref()?.delete(entry);
   return ((entry.registry = undefined), true);
 }
-const finalize = entry => void (forgetEntry(entry) && $call(entry.cleanup, undefined, entry.held));
+function finalize(entry) {
+  const call = entry.cleanup ? entry : entry.registry?.calls.deref()?.get(entry);
+  if (forgetEntry(entry) && call) $call(call.cleanup, undefined, call.held);
+}
+/** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
+let lastingRegistries = 256;
+/** What the entries of such a one have in its place. */
+function standInFor(calls) {
+  const [entries, watch] = [new Set(), watchTarget(calls)];
+  const cleanup = all => entriesIn(all).forEach(forgetEntry);
+  watch.waiting = $any({ registry: LASTING, cleanup, held: entries, watch, token: undefined, other: false });
+  return { entries, calls: new WeakRef(calls) };
+}
+const LASTING = { entries: undefined, calls: undefined };
 const canBeWeak = x => $is(x, "object") || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
 const WEAKLY = "an object or a non-registered symbol";
 
@@ -93,6 +107,8 @@ class WeakRef {
 }
 class FinalizationRegistry {
   #cleanup;
+  #standIn;
+  #calls;
   constructor(cleanup) {
     if (typeof cleanup !== "function") throwTypeError("First argument to FinalizationRegistry should be a function");
     this.#cleanup = cleanup;
@@ -105,13 +121,18 @@ class FinalizationRegistry {
     if (given !== undefined && !canBeWeak(given))
       throwTypeError(`register requires ${WEAKLY} as the unregistration token`);
     const entry = $any({
-      registry: this,
+      registry: (this.#standIn ??=
+        lastingRegistries-- > 0 ? { ...LASTING } : standInFor((this.#calls = $any(new Map())))),
       cleanup,
       held: isTraced(target) && held,
       watch: isTraced(target) && watchTarget($any(target)),
       token: given && watchOf($any(given)),
       other: !isTraced(given) && given,
     });
+    if (this.#calls) {
+      if (entry.watch) (this.#calls.set(entry, { cleanup, held }), this.#standIn.entries.add(entry));
+      entry.cleanup = entry.held = undefined;
+    }
     if (entry.watch) entry.watch.waiting = withEntry(entry.watch.waiting, entry);
     if (entry.token) entry.token.registered = withEntry(entry.token.registered, entry);
   }
@@ -120,7 +141,7 @@ class FinalizationRegistry {
     if (!isTraced(token) && !tokensLike(token).has($any(token))) return false;
     let isFound = false;
     for (const entry of entriesIn(watchOf($any(token)).registered))
-      if (entry.registry === this) isFound = forgetEntry(entry);
+      if (entry.registry === this.#standIn) isFound = forgetEntry(entry);
     return isFound;
   }
 }

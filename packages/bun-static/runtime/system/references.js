@@ -14,7 +14,11 @@ const seen = new Set();
 const entries = new Set();
 let [limit, isScheduled] = [16, false];
 /** True only once. */
-const hasGone = entry => !!entry.cell && !targetIn(entry.cell) && ((entry.cell = undefined), true);
+const hasGone = entry => !!entry.cell && (!targetIn(entry.cell) || isOrphan(entry)) && ((entry.cell = undefined), true);
+/** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
+let lastingRegistries = 256;
+/** Such an entry holds a cell for the calls of its registry. */
+const isOrphan = entry => !entry.cleanup && !targetIn(entry.held);
 function tidy() {
   (seen.clear(), (isScheduled = false));
   if (entries.size < limit) return;
@@ -28,7 +32,10 @@ function finalize(entry) {
   if (!entries.delete(entry)) return;
   limit -= 2;
   entry.group?.delete(entry);
-  (0, entry.cleanup)(entry.held);
+  const calls = entry.cleanup ? undefined : targetIn(entry.held);
+  const { cleanup, held } = calls?.get(entry) ?? entry;
+  calls?.delete(entry);
+  cleanup?.(held);
 }
 function schedule() {
   if (isScheduled) return;
@@ -71,6 +78,8 @@ class WeakRef {
 class FinalizationRegistry {
   #cleanup;
   #groups = new WeakMap();
+  #calls;
+  #cellOfCalls;
   constructor(cleanup) {
     if (typeof cleanup !== "function")
       throw new TypeError("First argument to FinalizationRegistry should be a function");
@@ -86,6 +95,10 @@ class FinalizationRegistry {
       throw new TypeError("register requires an object or a non-registered symbol as the unregistration token");
     if (token && !this.#groups.has(token)) this.#groups.set(token, new Set());
     const entry = { cell, held, cleanup: this.#cleanup, group: this.#groups.get(token) };
+    if ((this.#calls ??= lastingRegistries-- <= 0 && new Map())) {
+      this.#calls.set(entry, { cleanup: entry.cleanup, held });
+      [entry.cleanup, entry.held] = [undefined, (this.#cellOfCalls ??= cellFor(this.#calls))];
+    }
     entry.group?.add(entry);
     if (entries.add(entry).size >= limit) schedule();
   }
@@ -93,7 +106,7 @@ class FinalizationRegistry {
     if (!isWeakKey(token))
       throw new TypeError("unregister requires an object or a non-registered symbol as the unregistration token");
     const group = this.#groups.get(token);
-    for (const entry of group ?? []) entries.delete(entry);
+    for (const entry of group ?? []) (entries.delete(entry), this.#calls && this.#calls.delete(entry));
     return this.#groups.delete(token) && group.size > 0;
   }
 }

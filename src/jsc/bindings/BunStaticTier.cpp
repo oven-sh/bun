@@ -80,6 +80,7 @@
 #include <unicode/uchar.h>
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
+#include <unicode/ustring.h>
 #include <wtf/FastFloat.h>
 #include <wtf/RAMSize.h>
 #include <wtf/SIMDUTF.h>

@@ -1233,9 +1233,23 @@ SHORTCUT(number_text) {
   return P_V(num_digits(value, V_f64(a)));
 }
 SHORTCUT(to_fixed) { NEED(V_is_number(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) <= 100); return P_V(num_fixed(V_f64(self), V_f64(a))); }
+// Of a wide string, written where it stays. Null if it does not fit.
+RARE P huge_case(P s, B upper) {
+  for (u64 length = LEN(s); str_fits(length, WIDE);) {
+    if (P plain = length == LEN(s) ? str_case_any(s, upper) : 0) return plain;
+    P out = str_new(length, WIDE);
+    UErrorCode error = U_ZERO_ERROR;
+    u64 needed = (upper ? u_strToUpper : u_strToLower)((char16_t*)DATA(out), length, (char16_t*)DATA(s), LEN(s), "", &error);
+    if (U_SUCCESS(error) && needed == length) return keep(P_V(s)), out;
+    if (dealloc(out), length = needed; U_FAILURE(error) && error != U_BUFFER_OVERFLOW_ERROR) break;
+  }
+  return 0;
+}
 template<B upper> OUTLINE V change_letters(SIX) {
-  if (IS_WIDE(self)) {
-    String whole = LEN(self) > HUGE_TEXT ? view_of(V_P(self)).toStringWithoutCopying() : text_of(V_P(self));
+  if (IS_WIDE(self) && LEN(self) > HUGE_TEXT) {
+    if (P changed = huge_case(V_P(self), upper)) return P_V(changed);
+  } else if (IS_WIDE(self)) {
+    String whole = text_of(V_P(self));
     whole = upper ? whole.convertToUppercaseWithoutLocale() : whole.convertToLowercaseWithoutLocale();
     if (str_fits(whole.length(), WIDE)) {
       P changed = take_text(whole);

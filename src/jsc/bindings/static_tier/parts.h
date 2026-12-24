@@ -880,9 +880,9 @@ OUTLINE V search_by_heap_text(V v, V name, SPARE) {
   TAIL get_by_atom(v, atom, 0, 0, 0, 0);
 }
 OUTLINE V get_by_recent_text(V v, V name, SPARE) {
-  __builtin_assume(name == (R)name);
+  __builtin_assume(name < UPPER_END);
   Body* b = (Body*)(v + 4);
-  if (Key key = recognized_key(name); key >= HEAP) {
+  if (Key key = recognized_key(name); key.word >= HEAP) {
     if (i64 n = guess_lasting_key(SHAPE(b), key, name); LIKELY(n >= 0)) return SLOT(b, n);
   } else if (key) {
     if (Memo* m = first_memo(READS, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key))) return value_by(m, b);
@@ -978,7 +978,7 @@ OUTLINE V get_variable(V v, V name, SPARE) {
 static V part_get_computed(V v, V name, SPARE) {
   if (UNLIKELY(!V_is_ref(v))) TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
   if (check_alive(v); LIKELY(name - IMAGE < CODE - IMAGE)) {
-    if (UNLIKELY((R)v == environment)) TAIL get_variable(v, name, 0, 0, 0, 0);
+    if (UNLIKELY(v == environment)) TAIL get_variable(v, name, 0, 0, 0, 0);
     IF_REMEMBERED_OF_OBJECT(v, name, found) return found;
     if (SHORT_TAG(v) == OBJECT_TAG) {
       if (Memo* m = other_memo(first_memo(READS, LAYOUT(v + 4), name), LAYOUT(v + 4), name)) return value_by(m, (Body*)(v + 4));
@@ -1026,7 +1026,8 @@ INLINE B store_by(const Answer* a, Body* b, V value) {
   return STORED(R_P(b->slots) + a->offset) = value, true;
 }
 INLINE B store_by(const Memo* m, Body* b, V value) {
-  u32 where = m->where, slots = b->slots;
+  u32 where = m->where;
+  Address slots = b->slots;
   if (is_own(m)) return LIKELY(where / 4 + 1 < b->room) && (part_store(slots + where, value), true);
   u32 count = SHAPE(b)->count;
   return LIKELY(2 * count + 1 < b->room) && (set_shape(b, where), part_store(slots + 8 * count, value), true);
@@ -1120,15 +1121,16 @@ INLINE void note_lasting_addition(V v, const Body& before) {
   Shape* s = SHAPE((Body*)(v + 4));
   if ((before.proto && before.proto != REALM->object) || s->flags || s->parent != before.shape || has_ended_additions) return;
   Key key = PROPERTIES(s)[s->count - 1].key;
-  // An array may have the same layout.
-  if (!key_on_heap(key) || may_be_index(key) || find_memo(STORES, &before, key)) return;
+  // An array may have the same layout. And in a memo, the word of an upper key would pass for the definition of a lower one.
+  if (!key_on_heap(key) || may_be_index(key) || key & UNUSUAL || find_memo(STORES, &before, key)) return;
   if (Shape* above = shape_of(R_P(REALM->object)); !above->has_heap_keys && !(above->flags & EXOTIC))
     watch_up_to(V_P(v), 0), remember_for_good(STORES, &before, key, P_R((P)s), false);
 }
 // "v" has the tag of an ordinary object.
 template<auto otherwise, B is_shared = false> OUTLINE V search_and_set_by_text(V v, V name, V value) {
   Key atom = 0;
-  if (Body before = *(Body*)(v + 4); set_by_text((Body*)(v + 4), V_P(name), value, false, atom)) {
+  Body* b = (Body*)(v + 4);
+  if (Body before { b->shape, b->proto }; set_by_text(b, V_P(name), value, false, atom)) {
     if (is_shared) note_lasting_addition(v, before);
     return keep(v), 0;
   }
@@ -1145,7 +1147,7 @@ template<auto otherwise> OUTLINE V set_by_heap_text(V v, V name, V value) {
       if (LIKELY(store_by(m, b, value))) return 0;
       TAIL store_growing(v, (V)m, value);
     }
-    if (key < HEAP) [[clang::noinline]] TAIL set_element<otherwise>(v, key, value);
+    if (key.word < HEAP) [[clang::noinline]] TAIL set_element<otherwise>(v, key, value);
     if (i64 n = guess_lasting_key(SHAPE(b), key, name); n >= 0 && LIKELY(n < b->room >> 1)) return part_store(b->slots + 8 * n, value);
     TAIL search_and_set_by_text<otherwise, true>(v, name, value);
   }
@@ -1270,7 +1272,7 @@ OUTLINE V has_unremembered(V v, V name, SPARE) {
   Body* b = (Body*)(v + 4);
   B is_by_text = on_heap(name) && !(SHAPE(b)->flags & EXOTIC);
   if (is_by_text && (guess_text_key(SHAPE(b), name) >= 0 || find_heap_key(SHAPE(b), V_P(name)) >= 0)) return keep(v), true;
-  Key key = (is_by_text ? recognized_key(name) : 0) ?: key_of(name);
+  Key key = (is_by_text ? recognized_key(name) : Key(0)) ?: key_of(name);
   P start = is_by_text && key_on_heap(key) ? R_P(b->proto) : V_P(v);
   if (is_atom(key) && key != name) TAIL part_has(v, key, 0, 0, 0, 0);
   if (!is_atom(key) || goes_without_memo(READS, SHAPE((Body*)(v + 4)), key))

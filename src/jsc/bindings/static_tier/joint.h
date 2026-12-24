@@ -67,7 +67,7 @@ static i64 dyn_trace_tables(u64 extent) {
     // The engine may still have the key of such an entry, or the collection.
     for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key.word, word_for(v) }); });
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = h.length;
-    if (graph.find_objects(listed.mutableSpan()); !graph.too_large) for (V v : listed) graph.find_groups(v);
+    if (graph.find_objects(listed.mutableSpan(), waiting); !graph.too_large) for (V v : listed) graph.find_groups(v);
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = 0;
     if (graph.too_large) return graph.too_large;
     graph.write_edges(j.edges);

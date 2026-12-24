@@ -254,7 +254,9 @@ struct LooseGraph {
 
   Marker& m;
   u64* seen = m.new_bits();
-  // For each word of "seen" that is not 0, how many bits the earlier ones have. That gives each object its place in "states".
+  // Those that have a state. In a large heap, one that is only reached once and is not asked about has none, since that memory may be lacking.
+  u64* ranked = seen;
+  // For each word of "ranked" that is not 0, how many bits the earlier ones have, plus 1. That gives each object its place in "states".
   u32 *ranks = nullptr, *states = nullptr;
   // The first are from the keys of weak entries to their values, by address. The others are among groups.
   List<Edge> entries {}, edges {};
@@ -265,7 +267,8 @@ struct LooseGraph {
   u32 closings = 0, nodes = ISOLATED;
 
   B is_loose(V v) { return m.is_dead(v) && TAG(v) != STRING_TAG; }
-  u32 rank(Address p) { return ranks[p / GRANULE / 64] + std::popcount(seen[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
+  B is_loose_target(Waiting w) { return !w.values && m.is_dead(w.key) && has_bit(seen, w.key); }
+  u32 rank(Address p) { return ranks[p / GRANULE / 64] + std::popcount(ranked[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
   void each_successor(R p, auto visit) {
     each_reference(R_P(p), [&](V v) __attribute__((always_inline)) { if (v - HEAP < UPPER_END - HEAP) visit(v); });
     if (UNLIKELY(entries.size())) for (Edge entry : std::ranges::equal_range(entries, p.word, {}, &Edge::from)) visit(address_for(entry.to));
@@ -273,20 +276,27 @@ struct LooseGraph {
   // The search gives up at a listed object that adds more references than this.
   u64 most_references = INT64_MAX;
   V too_large = 0;
-  void find_objects(std::span<V> listed) {
-    u64 references = 0;
-    auto reach = [&](V v) { if (is_loose(v) && (references++, !has_bit(seen, v))) put_bit(seen, v, true), pending.append(v); };
+  void find_objects(std::span<V> listed, std::span<Waiting> waiting) {
+    u64 references = 0, count = 0;
+    if (most_references == INT64_MAX && (STRESSING || state.used_pages > (64 << 20) / PAGE)) ranked = (u64*)Scratch::blank((page_top * PAGE - m.low) / GRANULE / 8) - m.low / GRANULE / 64;
+    auto reach = [&](V v) {
+      if (!is_loose(v)) return;
+      if (references++; has_bit(seen, v)) put_bit(ranked, v, true);
+      else put_bit(seen, v, true), pending.append(v), count++;
+    };
     std::ranges::sort(entries, {}, &Edge::from);
     for (V v : listed)
       for (u64 limit = (reach(v), references + most_references); pending.size();)
         if (each_successor(pending.takeLast(), reach); references > limit) return void(too_large = v);
-    u64 first = m.low / GRANULE / 64, end = page_top * PAGE / GRANULE / 64, count = 0;
+    for (V v : listed) if (is_loose(v)) put_bit(ranked, v, true);
+    for (Waiting w : waiting) if (is_loose_target(w)) put_bit(ranked, w.key, true);
+    u64 first = m.low / GRANULE / 64, end = page_top * PAGE / GRANULE / 64, places = 1;
     ranks = (u32*)Scratch::malloc(4 * (end - first)) - first;
-    auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) if (seen[n]) ranks[n] = count, count += std::popcount(seen[n]); };
+    auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) if (ranked[n]) ranks[n] = places, places += std::popcount(ranked[n]); };
     // Those of the gap have not been cleared.
     if (m.low < first_own()) count_bits(first, (HEAP + program.heap_size) / GRANULE / 64);
     count_bits(first_own() / GRANULE / 64, end);
-    states = (u32*)Scratch::calloc(4 * count);
+    states = (u32*)Scratch::calloc(4 * places);
     for (V v : listed) if (is_loose(v)) states[rank(v)] = LISTED;
     // What a list outgrows is not reused, and what it does not fill is not touched.
     open.reserveCapacity(count), starts.reserveCapacity(count), groups.reserveCapacity(FIRST_GROUP + count);
@@ -314,7 +324,7 @@ struct LooseGraph {
   void find_groups(R from) {
     for (pending.append(from); pending.size();) {
       R p = pending.takeLast();
-      u32 at = rank(p), was = states[at];
+      u32 at = has_bit(ranked, p) ? rank(p) : 0, was = at ? states[at] : UNVISITED;
       if (was <= LISTED) {
         starts.append(Start { (u32)open.size(), (u32)found.size(), (u32)pending.size(), was == LISTED, 1 });
         states[at] = OPEN | open.size(), open.append(at);
@@ -347,7 +357,7 @@ struct LooseGraph {
   }
   // If that node stays, so does all that the key leads to. If not, nothing leads to the key.
   void note_target(Waiting w) {
-    if (w.values || LEN(R_P(w.keys)) != 2 || !m.is_dead(w.key) || !has_bit(seen, w.key)) return;
+    if (!is_loose_target(w) || LEN(R_P(w.keys)) != 2) return;
     if (u32 group = states[rank(w.key)]; group != DEAD_END) vector_push(&loose_targets, w.keys), vector_push(&loose_targets, node_for(groups[groups[group].owner]));
   }
   u32 node_of(V v) { return !is_loose(v) ? 0 : groups[states[rank(v)]].node ?: ISOLATED; }
@@ -361,7 +371,7 @@ static void trace_listed(std::span<V> listed, P held, Vector& words) {
     // The engine may still have the key of such an entry, or the collection.
     for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key.word, word_for(v) }); });
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = h.length;
-    graph.find_objects(listed);
+    graph.find_objects(listed, waiting);
     for (V v : listed) if (graph.is_loose(v)) graph.find_groups(v);
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = 0;
     vector_push(&words, m.work / 48);

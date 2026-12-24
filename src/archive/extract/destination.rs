@@ -464,6 +464,44 @@ impl Destination {
         }))
         .is_ok()
     }
+
+    /// Otherwise the symlink has no place at `path`, or the file system has none, which each says in its own way.
+    fn is_about_disk(&self, err: &bun_sys::Error, path: &[u8]) -> bool {
+        match err.get_errno() {
+            E::EACCES | E::EPERM | E::EROFS => !self.takes_files_beside(path),
+            errno => is_resource_failure(errno),
+        }
+    }
+}
+
+/// `false` if the file stays: the symlink can't be made, or would not lead to something else in `root`.
+#[cfg(unix)]
+pub fn replace_file_with_symlink(root: &[u8], path: &[u8], target: &ZStr) -> bun_sys::Result<bool> {
+    let destination = Destination::make(root)?;
+    let replaced = destination.beside(path, &|parent, real, draft| {
+        let name = Path::from(bun_paths::basename(path));
+        let refused = || Err(bun_sys::Error::from_code(E::EXDEV, Tag::symlink));
+        if !is_symlink_target_safe(&Path::join(&[real, &name]), target.as_bytes()) {
+            return refused();
+        }
+        bun_sys::symlinkat(target, parent, draft)?;
+        let unlink = UnlinkOnDrop::new(parent, draft);
+        beneath::real_path(destination.0.fd(), &Path::join(&[real, draft]))?;
+        let (file, other) = (
+            bun_sys::lstatat(parent, &name)?,
+            bun_sys::fstatat(parent, draft)?,
+        );
+        if !S::ISREG(file.st_mode as _)
+            || (file.st_dev, file.st_ino) == (other.st_dev, other.st_ino)
+        {
+            return refused();
+        }
+        unlink.rename_to(parent, &name)
+    });
+    match replaced {
+        Err(err) if err.syscall == Tag::rename || destination.is_about_disk(&err, path) => Err(err),
+        replaced => Ok(replaced.is_ok()),
+    }
 }
 
 #[cfg(windows)]
@@ -595,12 +633,7 @@ impl DeferredSymlinks {
             let Err(err) = result else {
                 return Ok(true);
             };
-            // Otherwise it has no place there, or the file system has none, which each says in its own way.
-            let is_about_disk = match err.get_errno() {
-                E::EACCES | E::EPERM | E::EROFS => !destination.takes_files_beside(path.as_bytes()),
-                errno => is_resource_failure(errno),
-            };
-            match is_about_disk {
+            match destination.is_about_disk(&err, path.as_bytes()) {
                 true => Err(err.with_path(path)),
                 false => Ok(false),
             }

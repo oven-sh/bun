@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "bun";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync } from "fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, symlinkSync } from "fs";
 import { exists, stat } from "fs/promises";
 import { bunExe, bunEnv as env, githubTarball, isASAN, isPosix, isRoot, tempDir, tls, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
@@ -737,6 +737,18 @@ describe.concurrent("local template into an existing directory", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.skipIf(!isPosix)("--force uses the template's gitignore if its .gitignore is a link", async () => {
+    using dir = tempDir("create-local-gitignore-link", {
+      "bun-create/tpl/gitignore": "template",
+      "proj/.gitignore": "mine",
+    });
+    symlinkSync("gitignore", join(String(dir), "bun-create", "tpl", ".gitignore"));
+    const { exitCode } = await createInProj(String(dir), "--force");
+
+    expect(await tree(join(String(dir), "proj"))).toEqual({ ".gitignore": "template" });
+    expect(exitCode).toBe(0);
+  });
+
   it.each(["--no-install", "--force"])(
     "reports a .gitignore that the template's gitignore cannot replace (%s)",
     async flag => {
@@ -1236,7 +1248,7 @@ describe.concurrent.each(["local", "GitHub"])("a link in the destination of a %s
   });
 });
 
-const otherKindHint = "--force only overwrites a file with a file. Move them first";
+const otherKindHint = "--force does not swap a directory for a file, or a file for a directory. Move these first:";
 
 describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %s template", kind => {
   const template = { "README.md": "template", ".env": "", "new.txt": "template", "sub/nested.ts": "template" };
@@ -1288,17 +1300,15 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
 
   // It stopped there with EISDIR or ENOTDIR, after the files that come before.
   describe.each([
-    ["a directory where the template has a file", "README.md/index.md", ["  README.md"]],
-    ["a file where the template has a directory", "sub", underSub],
-  ])("%s", (_, mine, listed) => {
-    it.each([
-      [[], "To overwrite them, use --force"],
-      [["--force"], otherKindHint],
-    ])("is listed with %j, and nothing is written", async (args, hint) => {
+    ["a directory where the template has a file", "README.md/index.md", ["  README.md"], "  README.md"],
+    ["one in a directory that both have", "sub/nested.ts/index.ts", underSub.slice(-1), "  sub/nested.ts"],
+    ["a file where the template has a directory", "sub", underSub, "  sub"],
+  ])("%s", (_, mine, listed, toMove) => {
+    it.each([[[]], [["--force"]]])("is listed with %j, and nothing is written", async args => {
       using dir = tempDir("create-over-other-kind", { "bun-create/tpl": template, [`proj/${mine}`]: "mine" });
 
       expect(await createInProj(String(dir), template, ...args)).toEqual({
-        listed: [header, ...listed, hint],
+        listed: [header, ...listed, otherKindHint, toMove],
         exitCode: 1,
       });
       expect(await tree(join(String(dir), "proj"))).toEqual({ [mine]: "mine" });
@@ -1310,7 +1320,7 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
     for (const name of [".env", "README.md", "new.txt"]) symlinkSync("sub", join(String(dir), "proj", name));
 
     expect(await createInProj(String(dir), template, "--force")).toEqual({
-      listed: [header, ...underSub, otherKindHint],
+      listed: [header, ...underSub, otherKindHint, "  sub"],
       exitCode: 1,
     });
     expect(readdirSync(join(String(dir), "proj")).sort()).toEqual([".env", "README.md", "new.txt", "sub"]);
@@ -1385,11 +1395,29 @@ describe.concurrent("a link in a GitHub template", () => {
     return await create(cwd, ["dylan-conway/create-test", "dest", "--no-git", "--no-install", ...args], github.env);
   }
 
+  /** In `template` and in `files`, "-> a" is a link to `a`. */
+  async function createFrom(cwd: string, template: object, ...args: string[]) {
+    const entries = (Array.isArray(template) ? template : Object.entries(template)).map(([name, it]) =>
+      it.startsWith("-> ")
+        ? tarEntry(`pkg/${name}`, Buffer.alloc(0), it.slice(3))
+        : tarEntry(`pkg/${name}`, Buffer.from(it)),
+    );
+    using github = await serveGithub(gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)])));
+    const { err, exitCode } = await create(cwd, ["a/b", "dest", "--no-git", "--no-install", ...args], github.env);
+    const files: Record<string, string> = {};
+    for (const name of new Bun.Glob("**").scanSync({ cwd: join(cwd, "dest"), dot: true, onlyFiles: false })) {
+      const path = join(cwd, "dest", name);
+      if (lstatSync(path).isSymbolicLink()) files[name] = `-> ${readlinkSync(path)}`;
+      else if (lstatSync(path).isFile()) files[name] = await Bun.file(path).text();
+    }
+    return { files, warnings: err.match(/(?<=^warn: ).*/gm) ?? [], exitCode };
+  }
+  const notMade = (name: string, it: string) => `could not create the link ${name} ${it}`;
+
   it.skipIf(!isPosix).each([
-    ["a file", "link", [], "To overwrite them, use --force"],
-    ["a file", "link", ["--force"], otherKindHint],
-    ["a directory", "link/mine.txt", [], "To overwrite them, use --force"],
-    ["a directory", "link/mine.txt", ["--force"], otherKindHint],
+    ["a file", "link", [], ["To overwrite them, use --force"]],
+    ["a directory", "link/mine.txt", [], [otherKindHint, "  link"]],
+    ["a directory", "link/mine.txt", ["--force"], [otherKindHint, "  link"]],
   ])("conflicts with %s (%s) with %j", async (_, mine, args, hint) => {
     using dir = tempDir("create-link-over", { [`dest/${mine}`]: "mine" });
     const { err, exitCode } = await createInDest(String(dir), ...args);
@@ -1397,23 +1425,167 @@ describe.concurrent("a link in a GitHub template", () => {
     expect(err.slice(err.indexOf("error:")).split("\n").filter(Boolean)).toEqual([
       "error: The directory dest/ contains files that could conflict:",
       "  link",
-      hint,
+      ...hint,
     ]);
     expect(await tree(join(String(dir), "dest"))).toEqual({ [mine]: "mine" });
     expect(exitCode).toBe(1);
   });
 
-  it.each([[[]], [["--force"]]])("is named if it is not made, and leaves a file alone with %j", async args => {
+  it.each([
+    [[], ["leads-out", "README.md"]],
+    [["--force"], isPosix ? ["leads-out"] : ["leads-out", "README.md"]],
+  ])("is named if it is not made, and with %j leaves %j alone", async (args, kept) => {
     using dir = tempDir("create-link-skipped", { "dest/leads-out": "mine", "dest/README.md": "mine" });
     const { err, exitCode } = await createInDest(String(dir), ...args);
 
     expect(err.match(/(?<=^warn: ).*/gm)?.sort()).toEqual([
-      "could not create the link README.md -> a.txt",
+      ...(kept.includes("README.md") ? ["could not create the link README.md -> a.txt"] : []),
       "could not create the link leads-out -> ../a.txt",
       ...(isPosix ? [] : ["could not create the link link -> a.txt"]),
     ]);
-    expect(await tree(join(String(dir), "dest"))).toMatchObject({ "leads-out": "mine", "README.md": "mine" });
+    expect(await tree(join(String(dir), "dest"))).toMatchObject(Object.fromEntries(kept.map(name => [name, "mine"])));
     expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isPosix)("leaves a file alone if the extraction fails first", async () => {
+    using github = await serveGithub(tarball);
+    using dir = tempDir("create-link-force-fails", { "dest/link": "mine" });
+    await using proc = spawn({
+      cmd: ["sh", "-c", `trap '' XFSZ; ulimit -f 0 && exec "$0" create a/b dest --no-git --force`, bunExe()],
+      cwd: String(dir),
+      env: { ...env, ...github.env },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(err).toMatch(/^error: could not write the template into .*dest: EFBIG$/m);
+    expect(await Bun.file(join(String(dir), "dest", "link")).text()).toBe("mine");
+    expect(exitCode).toBe(1);
+  });
+
+  it.skipIf(!isPosix)("is told from your .gitignore link, which leads nowhere yet", async () => {
+    using dir = tempDir("create-your-link-stays", { "dest": {} });
+    symlinkSync("a", join(String(dir), "dest", ".gitignore"));
+    expect(await createFrom(String(dir), { "gitignore": "new", "a": "new" })).toEqual({
+      files: { ".gitignore": "-> a", "a": "new" },
+      warnings: [],
+      exitCode: 0,
+    });
+  });
+
+  describe.skipIf(!isPosix)("with --force", () => {
+    it.each([
+      [{ "a": "new", "x": "-> a", "sub/x": "-> ../a" }, ["x", "sub/x"]],
+      [{ "a": "new", "x": "-> y", "y": "-> a" }, ["x", "y"]],
+      [{ "sub/a": "new", "x": "-> y/a", "y": "-> sub" }, ["x", "y"]],
+    ])("%j replaces %j", async (template, mine) => {
+      using dir = tempDir("create-link-replaces", Object.fromEntries(mine.map(name => [`dest/${name}`, "mine"])));
+      expect(await createFrom(String(dir), template, "--force")).toEqual({
+        files: template,
+        warnings: [],
+        exitCode: 0,
+      });
+    });
+
+    it("replaces a file that has a second name in the template", async () => {
+      using dir = tempDir("create-link-replaces-hard-link", { "dest/a": "mine" });
+      linkSync(join(String(dir), "dest", "a"), join(String(dir), "dest", "x"));
+      const files = { "a": "new", "b": "new", "x": "-> b" };
+      expect(await createFrom(String(dir), files, "--force")).toEqual({ files, warnings: [], exitCode: 0 });
+    });
+
+    it.skipIf(isRoot)("writes nothing if the file is in a read-only folder", async () => {
+      using dir = tempDir("create-link-read-only-folder", { "dest/sub/x": "mine" });
+      chmodSync(join(String(dir), "dest", "sub"), 0o555);
+      try {
+        expect(await createFrom(String(dir), { "a": "new", "sub/x": "-> ../a" }, "--force")).toEqual({
+          files: { "sub/x": "mine" },
+          warnings: [],
+          exitCode: 1,
+        });
+      } finally {
+        chmodSync(join(String(dir), "dest", "sub"), 0o755);
+      }
+    });
+
+    // `gitignore` is renamed and `.npmignore` is removed.
+    it.each([
+      ["-> missing", {}, {}],
+      ["-> x", {}, {}],
+      ["-> y", { "y": "-> x" }, { "y": "-> x" }],
+      ["-> a/.", { "a": "new" }, { "a": "new" }],
+      ["-> out/a", {}, {}],
+      ["-> .npmignore", { ".npmignore": "new" }, {}],
+      ["-> gitignore", { "gitignore": "new" }, { ".gitignore": "new" }],
+      ["-> gitignore/a", { "gitignore/a": "new" }, { ".gitignore/a": "new" }],
+    ])("x %s beside %j leads to nothing else in there, so your x stays", async (x, template, files) => {
+      using dir = tempDir("create-link-nowhere", { "dest/x": "mine", "dest/y": "mine", "outside/a": "" });
+      symlinkSync("../outside", join(String(dir), "dest", "out"));
+      expect(await createFrom(String(dir), { ...template, x }, "--force")).toEqual({
+        files: { "x": "mine", "y": "mine", "out": "-> ../outside", ...files },
+        warnings: [notMade("x", x)],
+        exitCode: 0,
+      });
+    });
+
+    it.each([".gitignore", "sub/.gitignore", ".GitIgnore", ".gitattributes", ".gitmodules", ".mailmap"])(
+      "leaves your %s alone, since git would not read it",
+      async name => {
+        using dir = tempDir("create-link-for-git", { [`dest/${name}`]: "mine" });
+        const link = name.includes("/") ? "-> ../a" : "-> a";
+        expect(await createFrom(String(dir), { "a": "new", [name]: link }, "--force")).toEqual({
+          files: { "a": "new", [name]: "mine" },
+          warnings: [notMade(name, link)],
+          exitCode: 0,
+        });
+      },
+    );
+
+    const kept = "kept .gitignore: the template's gitignore is a link, which git does not read";
+    const notLinked = notMade(".gitignore", "-> gitignore");
+    it.each([
+      [{ "a": "new", "gitignore": "-> a" }, ".gitignore", { "a": "new", ".gitignore": "mine" }, [kept]],
+      [{ "gitignore": "-> .gitignore" }, ".gitignore", { ".gitignore": "mine" }, [kept]],
+      [{ "gitignore": "new", ".gitignore": "-> gitignore" }, ".gitignore", { ".gitignore": "new" }, [notLinked]],
+      [{ "gitignore": "new", ".gitignore": "-> gitignore" }, "a", { "a": "mine", ".gitignore": "new" }, []],
+      [{ "gitignore": "new", "x": "-> .gitignore" }, "x", { "x": "-> .gitignore", ".gitignore": "new" }, []],
+    ])("%j over %s leaves %j", async (template, mine, files, warnings) => {
+      using dir = tempDir("create-link-gitignore", { [`dest/${mine}`]: "mine" });
+      expect(await createFrom(String(dir), template, "--force")).toEqual({ files, warnings, exitCode: 0 });
+    });
+
+    it.each(["x", ".gitignore"])("a second run updates .gitignore if %s is a link to gitignore", async link => {
+      using dir = tempDir("create-link-twice", {});
+      for (const contents of ["first", "second"]) {
+        const template = { "gitignore": contents, [link]: "-> gitignore" };
+        const { files, exitCode } = await createFrom(String(dir), template, "--force");
+        expect([files.gitignore, files[".gitignore"], exitCode]).toEqual([undefined, contents, 0]);
+      }
+    });
+
+    it.each([
+      ["new", "-> a", {}],
+      ["new", "-> a", { "x": "mine" }],
+      ["-> a", "-> sub/b", { "x": "mine" }],
+      ["-> a", "-> sub/../a", { "x": "mine" }],
+    ])("x is %j and not %j over %j if the template has both", async (first, second, dest) => {
+      using dir = tempDir("create-link-twice-in-template", { dest });
+      const files = { "a": "new", "sub/b": "new", "x": first };
+      expect(await createFrom(String(dir), [...Object.entries(files), ["x", second]], "--force")).toEqual({
+        files,
+        warnings: [notMade("x", second)],
+        exitCode: 0,
+      });
+    });
+
+    it("does not replace what can be a file of the template where case is ignored", async () => {
+      using dir = tempDir("create-link-other-case", { "dest/X": "mine" });
+      const { files, ...result } = await createFrom(String(dir), { "a": "new", "x": "new", "X": "-> a" }, "--force");
+      expect(result).toEqual({ warnings: [notMade("X", "-> a")], exitCode: 0 });
+      expect(await Bun.file(join(String(dir), "dest", "x")).text()).toBe("new");
+      expect(files.X).not.toStartWith("->");
+    });
   });
 });
 

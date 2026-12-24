@@ -117,8 +117,7 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     expect(await run(cwd, [bunExe(), "main.mjs"])).toEqual({ stdout: output, stderr: "", exitCode: 0 });
     const emitted = [...new Bun.Glob(`${cwd}/kept/part*.ir`).scanSync()].map(path => Bun.file(path).size);
     // The library alone would have more than ten megabytes.
-    // On ARM64, a constant new.target has no fixed instructions in its packed form, so each build compiles those callers.
-    expect(emitted.reduce((a, b) => a + b)).toBeLessThan(process.arch === "arm64" ? 2.6e6 : 1.2e6);
+    expect(emitted.reduce((a, b) => a + b)).toBeLessThan(process.arch === "arm64" ? 1.5e6 : 1.2e6);
   });
 
   test("top-level code that takes long gets a JIT", async () => {

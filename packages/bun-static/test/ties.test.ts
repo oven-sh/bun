@@ -13,7 +13,7 @@ async function runIn(cwd: string, ...cmd: string[]) {
   return stdout.split("\n");
 }
 
-/** Each of the steps makes 1 GB of garbage. "setup" has to declare "result". */
+/** Each of the steps makes at least 1 GB of garbage. "setup" has to declare "result". */
 async function expectLittleMemory(flag: string, setup: string, steps: string[], megabytes: number) {
   using cwd = tempDir("bun-static-ties", {
     "main.mjs": `import { readFileSync } from "node:fs";
@@ -96,5 +96,12 @@ describe.concurrent
       ["refs.push(new WeakRef(make(n)))", "(o => registry.register(o, n, o))(make(n))"],
       450,
     );
+  }, 600_000);
+
+  test("a WeakRef does not keep an object that the engine has seen", async () => {
+    const setup = `const refs = [], kept = [], same = (0, eval)("/* bun:jsc */ x => x" + process.argv[2].slice(1));
+      const make = (n, o = [bytes(n), bytes(n)]) => (n % 1000 || kept.push(o), o);
+      const result = () => kept.every((o, n) => refs[1000 * n].deref() === o);`;
+    await expectLittleMemory(flag, setup, ["refs.push(new WeakRef(same(make(n))))"], 350);
   }, 600_000);
 });

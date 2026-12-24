@@ -23,7 +23,7 @@ function watchTarget(target) {
   if (watch.at < 0) ((watch.at = weakTargets.length), $push(watches, watch), $push(weakTargets, target));
   if (watches.length > watchLimit || $c_dyn_used_pages() > watchedPages) {
     watchLimit = watchedPages = Infinity;
-    setImmediate(dropTargets);
+    setImmediate(reviewTargets);
   }
   return watch;
 }
@@ -58,6 +58,16 @@ function dropTargets() {
   setWatchLimits();
   // What the callbacks get is still there.
   if (isFinalizing) setImmediate(() => ($c_collect_all(), setWatchLimits()));
+}
+/** The fewest pages in use since the engine was last asked, and the factor at which to ask again. */
+let [leastPages, patience] = [0, 2];
+/** A dead wrapper holds its target. If many were left each time, the limits would keep rising. */
+function reviewTargets() {
+  const isDue = () => $c_dyn_used_pages() > patience * (leastPages = $min(leastPages, $c_dyn_used_pages())) + 512;
+  if ((dropTargets(), !engineLeads || watches.length < 64 || !isDue())) return;
+  const before = watches.length;
+  (engine("collect"), dropTargets());
+  [leastPages, patience] = [$c_dyn_used_pages(), watches.length < before - 16 ? 2 : 8];
 }
 function setWatchLimits() {
   [watchLimit, watchedPages] = [2 * watches.length + 64 * $c_dyn_used_pages(), 2 * $c_dyn_used_pages() + 256];

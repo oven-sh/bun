@@ -720,16 +720,16 @@ void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long l
 
 static struct {
     struct us_loop_t *_Atomic loops[2];
-    int (*admits)(struct us_poll_t *);
+    int (*admits)(struct us_poll_t *, int);
 } doorman;
 
-void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *)) {
+void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int)) {
     doorman.admits = admits;
     doorman.loops[doorman.loops[0] && doorman.loops[0] != loop] = loop;
 }
 
-__attribute__((always_inline)) int us_internal_admits(struct us_loop_t *loop, struct us_poll_t *p) {
-    return LIKELY(!doorman.loops[0]) || (loop != doorman.loops[0] && loop != doorman.loops[1]) || doorman.admits(p);
+__attribute__((always_inline)) int us_internal_admits(struct us_loop_t *loop, struct us_poll_t *p, int is_broken) {
+    return LIKELY(!doorman.loops[0]) || (loop != doorman.loops[0] && loop != doorman.loops[1]) || doorman.admits(p, is_broken);
 }
 
 int us_loop_watch_guest(int fd) {
@@ -958,7 +958,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             if (queued >= 0) last = accepted + queued;
                         }
 
-                    } while (++accepted <= last && us_internal_admits(loop, p) &&
+                    } while (++accepted <= last && us_internal_admits(loop, p, 0) &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                 }
             }

@@ -150,6 +150,21 @@ static bool admits(int fd, bool isListener)
     return isExempt(fd, isListener) ? (credit += 1024 * !pausedAt, hasAdmitted = true) : (noteRefusal(fd, isListener), false);
 }
 
+// The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.
+NEVER_INLINE static bool admitsRest(int fd, uint32_t turn)
+{
+    static uint32_t lastTurn;
+    static int64_t taken;
+    int unread = 0;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    if (Memory::level.left >= Memory::level.reserve || ioctl(fd, FIONREAD, &unread) || !unread)
+        return true;
+    if (std::exchange(lastTurn, turn) != turn)
+        taken = 0;
+    return taken <= std::abs(Memory::level.left) / 16 && (taken += unread, hasAdmitted = true);
+}
+
 NEVER_INLINE static void reviewPause()
 {
     auto start = MonotonicTime::now();

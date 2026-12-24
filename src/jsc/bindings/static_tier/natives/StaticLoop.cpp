@@ -114,7 +114,7 @@ static int64_t connectionCount();
 
 namespace Loop {
 
-static int admitsPoll(us_poll_t*);
+static int admitsPoll(us_poll_t*, int isBroken);
 
 static int poller()
 {
@@ -221,12 +221,14 @@ static int64_t connectionCount()
     return (clients ? clients->bitCount() : 0) + std::max(polls(loopOfLodger), polls(Network::servingInEngine));
 }
 
-static int admitsPoll(us_poll_t* poll)
+static int admitsPoll(us_poll_t* poll, int isBroken)
 {
     int type = us_internal_poll_type(poll);
+    auto* socket = reinterpret_cast<us_socket_t*>(poll);
+    if (isBroken)
+        return type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admitsRest(poll->state.fd, turns);
     if (type == POLL_TYPE_SEMI_SOCKET)
         return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
-    auto* socket = reinterpret_cast<us_socket_t*>(poll);
     if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
         return true;
     // It is not the client that is idle.

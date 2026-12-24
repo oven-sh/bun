@@ -627,7 +627,7 @@ void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long l
 /* With epoll, two loops of one thread can have a doorman, which is the same for both. It is asked before a poll is read or accepts.
  * If it returns 0, the next tick finds that poll ready again. It must not change any poll. */
 struct us_poll_t;
-void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *));
+void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.

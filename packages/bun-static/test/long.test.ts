@@ -194,6 +194,15 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
   );
 
   test(
+    "a stream whose texts are too many bytes",
+    async () => {
+      using cwd = await build("expansion", "inference");
+      expect(await run(cwd, "./main")).toBe("RangeError: Out of memory");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a server adds up a body and sends it back",
     async () => {
       using cwd = await build("bodies", "inference");

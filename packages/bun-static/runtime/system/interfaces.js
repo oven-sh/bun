@@ -371,6 +371,8 @@ function joinAnyText(chunks) {
   }
   if (pieces.length) {
     if (text) pieces.push(text);
+    if (length > 2 ** 26 && pieces.reduce((size, piece) => size + Buffer.byteLength(piece), 0) >= 2 ** 31)
+      throw new RangeError("Out of memory");
     const bytes = pieces.length > 1 ? joinBytes(pieces) : pieces[0];
     chunks.length = pieces.length = 0;
     text = decodeText(bytes);

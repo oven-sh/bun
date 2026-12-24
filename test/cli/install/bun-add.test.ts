@@ -3177,6 +3177,29 @@ describe("-g and a relative local path", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.each([[false], [true]])("skips an empty name in the global package.json (bun.lock has it: %p)", async locked => {
+    const dependencies = { "": "." };
+    const lock = { lockfileVersion: 1, workspaces: { "": { dependencies } }, packages: { "": ["@root:", {}] } };
+    using dir = tempDir("bun-add-global-empty-name", {
+      ...files,
+      ".bun/install/global/package.json": JSON.stringify({ dependencies }),
+      ...(locked ? { ".bun/install/global/bun.lock": JSON.stringify(lock) } : {}),
+    });
+    const home = String(dir);
+    const modules = join(home, ".bun", "install", "global", "node_modules");
+
+    const added = await runGlobal(home, join(home, "pkg"), "add", "-g", ".");
+    expect(added.stderr).toContain('warn: skipping unnamed dependency ("." in "dependencies")');
+    expect(added.stderr).not.toContain("error:");
+    expect(await readdirSorted(join(modules, "mypkg"))).toEqual(["cli.js", "package.json"]);
+    expect(added.exitCode).toBe(0);
+
+    const removed = await runGlobal(home, home, "remove", "-g", "mypkg");
+    expect(removed.stderr).not.toContain("error:");
+    expect(await readdirSorted(modules)).not.toContain("mypkg");
+    expect(removed.exitCode).toBe(0);
+  });
+
   it("a path that doesn't exist leaves the global package.json usable", async () => {
     using dir = tempDir("bun-add-global-relative-missing", files);
     const home = String(dir);

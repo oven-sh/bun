@@ -231,7 +231,13 @@ static uint32_t admitted(int fd, uint32_t events)
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
-void reviewAdmission() { Admission::beforeWait(); }
+void reviewAdmission()
+{
+    // The engine's calls get here too, in the middle of its turn.
+    if (static uint32_t reviewed; Admission::isServer && std::exchange(reviewed, turns) != turns && !Admission::pausedAt)
+        Admission::reviewTurn();
+    Admission::beforeWait();
+}
 
 // The newest comes first. A loop has a group for each server and each kind of client.
 static bool someListener(us_loop_t* loop, auto test)

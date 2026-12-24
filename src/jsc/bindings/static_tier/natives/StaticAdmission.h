@@ -95,9 +95,41 @@ static bool wasKeptWaiting(int fd, double milliseconds)
 }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int fd, double milliseconds) { return isMainThread() && wasKeptWaiting(fd, milliseconds); }
 
+// The second is since the last long turn.
+static bool isServer, hasHadEvent;
+// Its buffer must not be in a frame that collects: old words would show through it.
+NEVER_INLINE static bool hasBeenLarge() { return Memory::Report("/proc/self/status").number("\nVmHWM:\t") << 10 > Memory::limit.bytes / 2; }
+// One call of a parser may take most of the memory, and nothing is collected meanwhile. So what such a turn has left must be gone before the next.
+static void reviewTurn()
+{
+    static uint64_t endedAt, relievedAt, retries, looks;
+    static int64_t usedBefore, goal, retryAbove;
+    uint64_t now = us_internal_coarse_ms();
+    bool wasLong = now - std::exchange(endedAt, now) >= 24;
+    if (looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale())
+        Memory::runtime->check();
+    auto& level = Memory::level;
+    auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };
+    int64_t grown = used() - std::exchange(usedBefore, used());
+    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.left > 0 && (grown > level.left / 3 || hasBeenLarge());
+    if (used() < goal)
+        retries = looks = 0;
+    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && now >= relievedAt + 8)) [[likely]]
+        return;
+    Memory::runtime->relieve();
+    endedAt = relievedAt = us_internal_coarse_ms();
+    // It may still be in use for the answer. To fill a megabyte takes about a millisecond.
+    if (isBurst)
+        goal = usedBefore - grown / 2, retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
+    else
+        retries--;
+    usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
+}
+
 // Whether to read from a client now, or to accept one. It does not collect.
 static bool admits(int fd, bool isListener)
 {
+    isServer = hasHadEvent = true;
     if (!pausedAt) {
         if (Memory::isStale())
             Memory::runtime->check();

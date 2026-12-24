@@ -806,6 +806,8 @@ function entriesOf(subject, withKeys) {
   "use shared";
   const known = $c_dyn_entries(subject, +withKeys);
   if (known) return known;
+  // Its keys would be in both heaps.
+  if (!withKeys && $is(subject, "host")) return listOf(engine("valuesOf", subject));
   const [o, out] = [toObject(subject), []];
   for (const key of keysToCopy(o, WITH_NAMES, true))
     if (isStillOwn(o, key)) (needRoomForNext(out.length), $push(out, withKeys ? [key, o[key]] : o[key]));

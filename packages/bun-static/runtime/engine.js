@@ -2874,6 +2874,7 @@ function bridge(roots, units, open) {
           // Its "lastIndex" is read-only, but it has the new pattern.
         }
       },
+      valuesOf: Object.values,
       keysOf: (o, mode) =>
         !mode
           ? OPERATIONS.enumerate(o)

@@ -110,6 +110,9 @@ const steps = {
         count-- ? steps.feedBulk() : (clearInterval(timer), process.stdin.off("data", next), resolve());
       (process.stdin.on("data", next), next());
     }),
+  feedAtChunk: () => process.stdin.once("data", steps.feed),
+  feedBulkAtChunk: () => process.stdin.once("data", steps.feedBulk),
+  endAtChunk: () => process.stdin.once("data", steps.end),
   ignore: () => process.stdin.removeAllListeners("data"),
   async weighChunk() {
     const weigh = () => (Bun.gc(true), process.memoryUsage().heapUsed);

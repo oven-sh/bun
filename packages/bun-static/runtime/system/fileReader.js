@@ -47,13 +47,12 @@ class Grace {
   #budget = GRACE_BYTES;
   #hasInput;
   #isWanted;
-  #onSpent;
   #isInBulk = false;
   /** The bytes of this period. */
   #count = 0;
   #timer;
-  constructor(hasInput, isWanted, onSpent) {
-    [this.#hasInput, this.#isWanted, this.#onSpent] = [hasInput, isWanted, onSpent];
+  constructor(hasInput, isWanted) {
+    [this.#hasInput, this.#isWanted] = [hasInput, isWanted];
   }
   get isPossible() {
     return this.#isInBulk;
@@ -69,14 +68,13 @@ class Grace {
   letsGo() {
     return !!this.#timer?.hasRef() && !this.#isWanted() && (this.#timer.unref(), true);
   }
-  /** Whether the input is wanted and ready. It blocks for up to a period, in case the writer has yet to wake up. */
+  /** Whether the input is ready. It blocks for up to a period, in case the writer has yet to wake up. */
   awaitsInput() {
-    if (!this.#isWanted()) return false;
     for (let n = 0; n < GRACE_PERIOD && !this.#hasInput(); n++) Bun.sleepSync(1);
     return this.#hasInput();
   }
   #wait() {
-    if (this.#budget < BYTES_PER_PERIOD) return void (this.#onSpent = void this.#onSpent?.());
+    if (this.#budget < BYTES_PER_PERIOD) return;
     this.#budget -= BYTES_PER_PERIOD;
     this.#timer = setTimeout(() => {
       this.#isInBulk = this.#count >= BULK || this.#hasInput();
@@ -95,6 +93,15 @@ class Grace {
   }
 }
 
+/** Less than that may be an answer that is meant for the next reader. */
+const BACKLOG = 2 ** 10;
+const queuedAfterMoment = fd => ($sys.sleepFor(1), $sys.queuedInput(fd));
+/** Whether its writer is far ahead, or still writing. It blocks for up to two milliseconds. */
+function isBeingFilled(fd) {
+  const queued = $sys.queuedInput(fd) || queuedAfterMoment(fd);
+  return queued >= BACKLOG || (queued > 0 && queuedAfterMoment(fd) > queued);
+}
+
 /** In milliseconds. Work that takes no longer is done before Bun's first poll. */
 const QUICK_WORK = 4;
 
@@ -110,12 +117,8 @@ class FileReader {
   #grace = new Grace(
     () => $sys.inputEvents(this.#fd) > 0,
     () => this.#isWanted(),
-    // There is no "beforeExit" with process.exit(), and its listeners may keep the process going.
-    () =>
-      process.prependOnceListener("beforeExit", () =>
-        process.prependOnceListener("exit", () => this.#warnIfCutShort()),
-      ),
   );
+  #watchesExit = false;
   /** A function, while process.stdin has the lock. That one reads even if nothing listens. */
   hasListeners;
   /** The position in a file, and the size that it had. */
@@ -261,16 +264,27 @@ class FileReader {
   }
   #linger() {
     if (this.#isHeld || this.#isTerminal) return;
-    this.#isArmed && this.#isAsked() ? this.#grace.update() : this.#grace.letsGo();
+    if (!this.#isArmed || !this.#isAsked()) return void this.#grace.letsGo();
+    this.#grace.update();
+    if (!this.#lastCount || !this.#isWanted()) return;
+    this.#watchExit();
   }
   #isWanted() {
     return this.hasListeners?.() ?? true;
   }
+  #watchExit() {
+    if (this.#watchesExit || this.#feed.target !== 0) return;
+    this.#watchesExit = true;
+    if ($sys.startupVariable("NODE_NO_WARNINGS") === "1") return;
+    // There is no "beforeExit" with process.exit(), and its listeners may keep the process going.
+    process.prependOnceListener("beforeExit", () => process.prependOnceListener("exit", () => this.#warnIfCutShort()));
+  }
   /** Bun may well have read all of it. */
   #warnIfCutShort() {
-    if (this.#isHeld || !this.#isArmed || !this.#isAsked() || $prelude.hooks.isQuiet?.()) return;
+    if (this.#isHeld || !this.#isArmed || !this.#isAsked() || !this.#isWanted() || $prelude.hooks.isQuiet?.()) return;
+    const [fd, grace] = [this.#fd, this.#grace];
     // At its end it is ready too.
-    if (this.#grace.awaitsInput() && $sys.queuedInput(this.#fd) > 0)
+    if (grace.isPossible ? grace.awaitsInput() && $sys.queuedInput(fd) > 0 : isBeingFilled(fd))
       $prelude.printError("warn: exiting before the end of stdin, because unref() was called on it\n");
   }
   setFlowing(flows) {

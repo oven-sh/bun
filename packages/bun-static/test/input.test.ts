@@ -248,6 +248,25 @@ describe.skipIf(!hasTier)("stdin", () => {
     await compare(["pipe", "socket"], "feed resume unref turn", "feed resume unref timeout");
     await expectOutput("pipe", "feed listen unref task", /^data "line 1\\n"\n$/);
   });
+  test.concurrent("it also says so if a backlog follows a short chunk, unless warnings are off", async () => {
+    for (const kind of ["pipe", "socket"] as const)
+      for (const engine of [[], ["engine"]]) {
+        const steps = [...engine, "feed", "count", "unrefAtChunk", "feedBulkAtChunk"];
+        for (const NODE_NO_WARNINGS of ["", "1"]) {
+          const result = await resultOf([programOf("steps"), ...steps], kind, { NODE_NO_WARNINGS });
+          const stderr = NODE_NO_WARNINGS ? "" : CUT_SHORT;
+          expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr, exitCode: 0 });
+        }
+      }
+  });
+  test.concurrent("after unref() it neither takes nor mentions how the writer reacts to a short chunk", async () => {
+    await compare(STREAMS, "feed count unrefAtChunk", "feed count unrefAtChunk feedAtChunk");
+    await compare(
+      ["pipe", "socket"],
+      "feed count unrefAtChunk endAtChunk",
+      "feed count unrefAtChunk feedAtChunk endAtChunk",
+    );
+  });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>
     expectOutput("pipe", "feed drop line", /^true\nline line 1\n$/),
   );

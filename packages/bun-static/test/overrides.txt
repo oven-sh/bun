@@ -170,7 +170,7 @@ noteNativeRejection open/traces.js prelude.js
 noteNewDue loop.js open/system.js
 noteRejection open/parts.js prelude.js
 noteSpecies open/parts.js open/patterns.js
-noteTables open/host.js open/parts.js
+noteTables host.js open/parts.js
 olderRejections open/library.js open/system.js
 onlyWrapped host.js open/host.js
 otherDecoder open/signals.js text.js

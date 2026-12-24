@@ -256,6 +256,7 @@ class Listener {
     if (!this.isListening) return;
     const [{ port }, isHeld] = [this, this.#isHeld];
     const converted = require("./movedserver").optionsForEngine(this, options);
+    noteServerOfEngine();
     let real;
     try {
       $sys.serverLend(this.id, true);

@@ -367,7 +367,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(host_end_message, writes) X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
   X(dyn_hold_owned, writes) X(host_collected, writes) X(host_tidy, writes) X(host_release, writes) X(host_microtasks, writes) X(host_may_pause, writes) X(host_has_ticks, writes) X(host_runs_ticks, writes) X(host_context, writes) X(host_masks, writes) X(host_enter, writes) \
   X(host_wake, writes) X(host_leave_turn, writes) X(host_has_other_zone, writes) X(host_has_server, writes) X(host_is_serving, writes) \
-  X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
+  X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(host_view_lend, writes) X(host_is_traced, writes) X(host_expect_returns, writes) X(str_utf8_into, writes) X(text_is_much, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
   X(big_of_number, writes) X(big_number, reads) X(big_text, writes) X(big_parse, writes) X(sys_file, writes) X(sys_transfer, writes) X(sys_open_cached, writes) X(sys_read_cached, writes) \
   X(sys_status, writes) X(sys_status_field, writes) X(sys_entries, writes) X(sys_link, writes) X(sys_file_text, writes) X(sys_real_path, writes) X(sys_fact, writes) X(sys_sleep, writes) X(sys_until_rest, writes) X(sys_rest, writes) \
   X(bytes_hash_key, writes) X(bytes_hash_text, writes) X(sys_uuid, writes) X(date_text, writes) X(re_skip_wide, reads) X(re_seek_wide, reads) \
@@ -380,7 +380,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
   X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_take_more, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(sys_has_usual_locale, writes) X(url_parse, writes) X(url_part, writes) \
-  X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
+  X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(sort_by_difference, writes) X(exceeds_limit, writes) X(str_pad, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_push_far, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
   X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(symbol_behind, writes) X(symbol_weaken, writes) X(symbol_pair, writes) X(symbol_with_id, writes) X(host_symbol, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 
@@ -391,8 +391,8 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
-  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
-  X(MIN_FAR) X(FREELY_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
+  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
+  X(MIN_FAR) X(FREELY_PADDED) X(MAX_PADDED) X(MIN_THINNED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.heap_end) X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.
 enum { PREBUILDS = 1, RESTORES, VERIFIES };

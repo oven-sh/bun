@@ -399,5 +399,7 @@ export function emulateLoader(
   if (exportsValue) exported.set("default", isUnwrapped ? "__thisModule.exports" : `${main}()`);
   const served = /\bfetch\b/.test(source) && exported.get("default");
   const tail = served ? SERVE.replaceAll("__default", () => served) : "";
-  return applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits]) + keeper + tail;
+  return (
+    applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits, ...(zones?.edits(top) ?? [])]) + keeper + tail
+  );
 }

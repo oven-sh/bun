@@ -172,10 +172,7 @@ function watchSignal(number) {
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
-    signalWatch = new Watch(fd, () => {
-      $prelude.noteSentSignal(false);
-      $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number));
-    });
+    signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number)));
     signalWatch.context = undefined;
     hooks.takeSignals = () => $sys.hasHadSignal() && (signalWatch.callback(), true);
     signalWatch.inBackground().want(READABLE);
@@ -184,9 +181,7 @@ function watchSignal(number) {
 }
 $provide("process._kill", function _kill(pid, signal) {
   if (forwarders || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
-  const errno = $sys.sendSignal(pid | 0, signal | 0);
-  if (signalWatch) $prelude.noteSentSignal(true);
-  return errno;
+  return $sys.sendSignal(pid | 0, signal | 0);
 });
 $provide("process.kill", function kill(pid, signal) {
   const number =

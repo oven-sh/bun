@@ -23,8 +23,14 @@ function detachable(buffer) {
   if ($prelude.isWasmBuffer(buffer)) throw notDetachable();
   return buffer;
 }
-const moved = buffer =>
-  $prelude.isHost(buffer) ? buffer.transferToFixedLength() : transferToFixedLength.call(detachable(buffer));
+function moved(buffer) {
+  if (!$prelude.isHost(buffer)) return transferToFixedLength.call(detachable(buffer));
+  try {
+    return buffer.transferToFixedLength();
+  } catch (error) {
+    throw error instanceof TypeError && !buffer.detached ? notDetachable() : error;
+  }
+}
 function ownChunk({ buffer, byteOffset, byteLength }) {
   if (!$prelude.isHost(buffer)) return new Uint8Array(moved(buffer), byteOffset, byteLength);
   const whole = copyOf(anyBytesIn(moved(buffer)));

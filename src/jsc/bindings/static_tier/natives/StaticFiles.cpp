@@ -385,7 +385,7 @@ static size_t knownSize;
 static bool mayWaitAt(int fd, const char* path, int use)
 {
     struct statx s;
-    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | (wantsTime ? STATX_MTIME : 0), &s))
+    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | STATX_BLOCKS | (wantsTime ? STATX_MTIME : 0), &s))
         return errno != ENOENT && errno != ENOTDIR;
     knownSize = use == Whole && S_ISREG(s.stx_mode) && s.stx_blocks ? s.stx_size : 0;
     if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))

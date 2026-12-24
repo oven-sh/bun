@@ -56,6 +56,8 @@ struct Bridge {
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
   B runs_code { false }, keeps_wrappers { false };
+  // Whether native code may know where the bytes of a view are.
+  B has_addresses { false };
   // See watch_real. A change fires the set of all, and that of the object's group of ids.
   struct Watch { JSC::Weak<JSObject> object; B is_pristine; JSC::ChainedWatchpoint of_all, of_group; };
   struct Watches { JSC::InlineWatchpointSet set { JSC::IsWatched }; std::unique_ptr<Watch> by_id[WATCHES_IN_GROUP]; };
@@ -538,13 +540,13 @@ OUTLINE void adopt_changes(void) {
   BRIDGE.depth++;
   for (u64 n = 0; n < changed.size(); n++) {
     if (!scope.exception() && changed.at(n).asCell()->structure()->didTransition()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
-    if (i32 id = BRIDGE.host_ids.get(JSC::asObject(changed.at(n))); id > 0) watch_real(JSC::asObject(changed.at(n)), id);
+    if (i32 id = BRIDGE.hosts.id_of(JSC::asObject(changed.at(n))); id > 0) watch_real(JSC::asObject(changed.at(n)), id);
   }
   BRIDGE.depth--;
 }
 // Whether it would still have the structure of its class, but for watch_real.
 static B is_pristine(JSObject* o) {
-  u32 id = BRIDGE.host_ids.get(o), group = id / WATCHES_IN_GROUP;
+  u32 id = BRIDGE.hosts.id_of(o), group = id / WATCHES_IN_GROUP;
   auto* watch = group < BRIDGE.watches.size() && BRIDGE.watches[group] ? BRIDGE.watches[group]->by_id[id % WATCHES_IN_GROUP].get() : nullptr;
   return watch && watch->object.get() == o && watch->is_pristine && watch->of_all.isOnList();
 }
@@ -922,7 +924,7 @@ INLINE void start_message(void) {
 
 // Taking turns
 
-INLINE Bridge::Member& member_for(JSObject* o, Key key) { return BRIDGE.members[key_hash(o->structureID().bits() + key) >> 16]; }
+INLINE Bridge::Member& member_for(JSObject* o, Key key) { return BRIDGE.members[key_hash(key + o->structureID().bits()) >> 16]; }
 // See "replacements" in engine.js.
 INLINE JSObject* replacements_of(JSValue method) {
   auto* all = uncheckedDowncast<JSC::JSWeakMap>(PART(Replacements));
@@ -1455,7 +1457,7 @@ BINDING(watchObject) {
 }
 BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie || BRIDGE.keeps_wrappers); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
-BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
+BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.hosts.id_of(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
   note_source();
@@ -1575,9 +1577,9 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isInTurn) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
+  X(turns) X(finishJobs) X(isInTurn) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(release)
+  X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
 #undef X

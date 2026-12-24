@@ -18,6 +18,8 @@
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
 #include "ZeroStack.h"
+#include <JavaScriptCore/HeapObserver.h>
+#include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <bitset>
 #include <wtf/HashCountedSet.h>
 #include <wtf/Box.h>
@@ -513,6 +515,19 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
     return OF_RUNTIME(new_binding)(globalObject);
 }
 
+extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject* globalObject, JSC::JSObject* object)
+{
+    if (object->classInfo() != StaticTierArray::info() || object->getArrayLength() <= 1024)
+        return object;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSC::JSValue handler = StaticTierArray::proxyOf(object)->handler();
+    JSC::JSValue method = handler.get(globalObject, JSC::Identifier::fromString(globalObject->vm(), "withoutElements"_s));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSValue copy = JSC::call(globalObject, method, handler, JSC::ArgList(), "not a wrapper"_s);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return JSC::asObject(copy);
+}
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
 {
     return JSC::JSValue::encode(readerOf(JSC::asObject(JSC::JSValue::decode(wrapper)), epoch));
@@ -571,6 +586,21 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks()
 extern "C" bool Bun__StaticTier__isRunning()
 {
     return arguments;
+}
+
+// The engine fits what it reserves to a limit on addresses, but not to one on what is writable. This is what the latter leaves, or 0 if it does not matter.
+extern "C" size_t Bun__StaticTier__writableBytesLeft()
+{
+    if (!arguments || !lean.is_on)
+        return 0;
+    auto [addresses, writable] = still_allowed();
+    return writable < std::min(addresses, UNLIMITED / 2) ? writable + 1 : 0;
+}
+
+// Under a limit, a program that has yet to start is not refused for what the engine would need.
+extern "C" bool Bun__StaticTier__mayDoWithoutEngine()
+{
+    return lean.is_on && !arguments;
 }
 
 extern "C" bool Bun__StaticTier__hasFrames()

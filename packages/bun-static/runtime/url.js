@@ -153,8 +153,8 @@ const pairsOf = query => query.$$pairs ?? badReceiver();
 const hasTooManyPairs = count => false;
 function pushPair(pairs, name, text) {
   "use shared";
-  if (hasTooManyPairs(pairs.length)) throwTooLong();
-  $push(pairs, { name, text });
+  if (hasTooManyPairs(pairs.length >> 1)) throwTooLong();
+  ($push(pairs, name), $push(pairs, text));
 }
 function addPair(query, name, text) {
   "use shared";
@@ -177,22 +177,24 @@ function addRecord(query, record) {
 /** Keys that only differ in lone surrogates become the same name. */
 function mergePairs(query) {
   "use rare";
-  const firsts = new Map();
-  keepPairs(query, pair => {
-    const first = firsts.get(pair.name);
-    first ? (first.text = pair.text) : firsts.set(pair.name, pair);
-    return !first;
-  });
+  const [pairs, firsts] = [pairsOf(query), new Map()];
+  for (let i = 0; i < pairs.length; i += 2) {
+    const first = firsts.get($at(pairs, i));
+    first === undefined ? firsts.set($at(pairs, i), i) : $put(pairs, first + 1, $at(pairs, i + 1));
+  }
+  keepPairs(query, (pairs, i) => firsts.get($at(pairs, i)) === i);
 }
 const isListedKey = (o, key) => true;
 function setPair(query, name, text) {
   "use shared";
   const pairs = pairsOf(query);
   let [count, isFound] = [0, false];
-  for (let i = 0; i < pairs.length; i++) {
-    const pair = $at(pairs, i);
-    if (pair.name !== name || !isFound) $swap(pairs, count++, i);
-    if (pair.name === name) [pair.text, isFound] = [text, true];
+  for (let i = 0; i < pairs.length; i += 2) {
+    if ($at(pairs, i) === name) {
+      if (isFound) continue;
+      ($put(pairs, i + 1, text), (isFound = true));
+    }
+    ($swap(pairs, count++, i), $swap(pairs, count++, i + 1));
   }
   if (!isFound) return addPair(query, name, text);
   $truncate(pairs, count);

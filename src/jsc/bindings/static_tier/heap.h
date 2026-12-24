@@ -997,9 +997,13 @@ static u32 view_epoch;
 NO_ROOT struct { R view; u32 epoch; } latest_views[32];
 NO_ROOT u32 view_count;
 INLINE auto& latest_view(u32 n) { return latest_views[(view_count - n) % std::size(latest_views)]; }
-// Once dyn_detach has searched the same pages often: the views from before an epoch, each below its DATA. Neither of those moves.
+struct [[gnu::packed]] IndexedView {
+  u64 bytes : 56, view : 40;
+  B operator<(const IndexedView& other) const { return bytes < other.bytes; }
+};
+// Once dyn_detach has searched the same pages often: the views from before an epoch, each with its bytes. Neither of those moves.
 // All but the last few are sorted. Any of them may have been freed.
-static struct { WTF::Vector<u64>* entries; u32 epoch, view_count, pages, idle_collections; u64 sorted, limit, searched_pages; } view_index;
+static struct { WTF::Vector<IndexedView>* entries; u32 epoch, view_count, pages, idle_collections; u64 sorted, limit, searched_pages; } view_index;
 INLINE void drop_view_index(void) { delete std::exchange(view_index, {}).entries; }
 INLINE void age_view_index(void) { if (view_index.idle_collections++ > 2) drop_view_index(); }
 INLINE void note_view(P view) {

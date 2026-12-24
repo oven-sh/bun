@@ -191,7 +191,9 @@ export const special = {
         (fast.port1.postMessage(text), receiveMessageOnPort(fast.port2));
       }
       let count = 0;
-      const [, kilobytes] = /RssShmem:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"));
+      // The code of a program with an upper heap is shared too, but cannot be written.
+      const parts = [...readFileSync("/proc/self/smaps", "utf8").matchAll(/ rw-s [^]*?Rss:\s*(\d+)/g)];
+      const kilobytes = parts.map(part => +part[1]).reduce((a, b) => a + b);
       while (receiveMessageOnPort(slow.port2)?.message === count * (text ? 1 : 1000)) count++;
       console.log(count, kilobytes < 4000);
     }

@@ -137,6 +137,8 @@ function factsOfView(x) {
 }
 
 const BUILT_IN_TAG = /Iterator|WeakRef|FinalizationRegistry|DisposableStack|Module|\./;
+const isOddBuffer = x => types.isArrayBuffer(x) && !(x instanceof ArrayBuffer);
+
 class ThreadCopier extends Copier {
   /** The engine cannot start over. */
   calls = 1;
@@ -146,7 +148,7 @@ class ThreadCopier extends Copier {
       if ($prelude.placeOfShared(x)) return x;
       throw refusal("A static worker cannot share a buffer that can grow, is of WebAssembly or is larger than 512 MB.");
     }
-    if (!$prelude.isHost(x) && !$prelude.wordsOf(x))
+    if (!$prelude.isHost(x) && !$prelude.wordsOf(x) && !isOddBuffer($prelude.knownBufferOf(x)))
       return $prelude.isNative(x) && !isPort(x) ? new Serialized(x) : undefined;
     if (ArrayBuffer.isView(x)) {
       const [name, buffer, offset, length] = factsOfView(x);

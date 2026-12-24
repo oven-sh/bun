@@ -219,7 +219,14 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             return Ok(Self::init(TaggedValue::Folder(folder)));
         }
 
-        match dependency::VersionTag::infer(res_str) {
+        let tag = match dependency::VersionTag::infer(res_str) {
+            // In a package.json this asks for GitHub's archive. Here it records a checkout.
+            dependency::VersionTag::Github if res_str.starts_with(b"git+") => {
+                dependency::VersionTag::Git
+            }
+            tag => tag,
+        };
+        match tag {
             dependency::VersionTag::Git => Ok(Self::init(TaggedValue::Git(
                 Repository::parse_append_git(res_str, string_buf)?,
             ))),

@@ -3430,6 +3430,43 @@ snapshots:
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("bun.lock keeps a git resolution on github.com a git resolution", async () => {
+    const url = "https://github.com/org/c.git";
+    const commit = "cccccccccccccccccccccccccccccccccccccccc";
+    using dir = tempDir("pnpm-v9-git-github", {
+      "package.json": JSON.stringify({ name: "git-github", dependencies: { c: "github:org/c" } }),
+      "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      c:
+        specifier: github:org/c
+        version: git+${url}#${commit}
+
+packages:
+
+  c@git+${url}#${commit}:
+    resolution: {commit: ${commit}, repo: ${url}, type: git}
+    version: 1.0.0
+
+snapshots:
+
+  c@git+${url}#${commit}: {}
+`,
+    });
+
+    for (const args of [
+      ["pm", "migrate"],
+      ["install", "--lockfile-only"],
+    ]) {
+      const { exitCode } = await run(String(dir), ...args);
+      expect(await bunLockOf(String(dir))).toContain(`"c": ["c@git+${url}#${commit}", {}, "${commit}"]`);
+      expect(exitCode).toBe(0);
+    }
+  });
+
   // [`repo` as pnpm writes it, the version of the importer, the URL in bun.lock]; LOCAL is the repository's file: URL.
   test.concurrent.each([
     ["LOCAL", "git+LOCAL", "git+LOCAL"],

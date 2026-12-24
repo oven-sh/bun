@@ -57,7 +57,7 @@ static const char* refute_kind(V v, u32 kind, B is_plain) {
   if (!kind || kind >= std::size(kinds)) return 0;
   auto [tag, shape, prototype] = kinds[kind];
   // See "dyn_distrust_patterns".
-  if (SHORT_TAG(v) != tag || (shape && ~shape && !begins_like(v, shape))) return "kind";
+  if (SHORT_TAG(v) != tag || (shape && shape != ~0u && !begins_like(v, shape))) return "kind";
   if (!is_plain || tag == FUNCTION_TAG) return 0;
   Shape* s = shape_of(V_P(v));
   if (prototype && body_of(V_P(v))->proto != prototype) return "plain: prototype";

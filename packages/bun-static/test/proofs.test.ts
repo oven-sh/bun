@@ -45,6 +45,19 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     expect(await run({}, exe)).toEqual({ stdout: "26641\n", stderr: "", exitCode: 0 });
   });
 
+  test("facts about patterns are checked after their fast paths have ended", async () => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        const hide = x => [x, JSON.parse("0")][process.argv.length - 2];
+        try { hide(Object.defineProperty)(Object.getPrototypeOf(hide(/s/)), Symbol.match, { enumerable: true }); } catch {}
+        console.log(new RegExp(/s/).test("s"), /s/.source);`,
+    });
+    const exe = `${directory}/main`;
+    const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed", "--without=inference"];
+    expect(await run({ BUN_STATIC_DOUBT: "1" }, ...build)).toMatchObject({ exitCode: 0 });
+    expect(await run({}, exe)).toEqual({ stdout: "true s\n", stderr: "", exitCode: 0 });
+  });
+
   test("nothing changes a sealed built-in", async () => {
     using directory = tempDir("bun-static-proofs", { "main.cjs": readFileSync(here("seal.js")) });
     const exe = `${directory}/main`;

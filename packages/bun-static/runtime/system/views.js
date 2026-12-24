@@ -126,12 +126,14 @@ function crossing() {
   const isDetached = $prelude.isDetached(buffer);
   const twin = $prelude.engine("new", handler.C, ...(isDetached ? [] : [buffer, byteOffset, length / 2]));
   if (isDetached) twin.buffer.transfer();
+  // Its members and its prototype may lead back to it.
+  $prelude.linkView(this, (handler.twin = twin));
   if (!handler.isUsual) {
     for (const key of Reflect.ownKeys(target))
       if (indexIn(key) === undefined) Reflect.defineProperty(twin, key, bare(getOwnPropertyDescriptor(target, key)));
     Reflect.setPrototypeOf(twin, Reflect.getPrototypeOf(target));
   }
-  return (handler.twin = twin);
+  return twin;
 }
 function viewOf(C, name, words) {
   const handler = new Handler(C, name, words);

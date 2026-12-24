@@ -185,6 +185,21 @@ describe("bun", () => {
       expect(stdout.toString()).not.toBeEmpty();
     });
 
+    test("getcompletes z prints each script with its own command", () => {
+      using dir = tempDir("getcompletes-descriptions", {
+        "package.json": JSON.stringify({
+          scripts: { deploy: "echo 1", prebuild: "echo 2", build: "echo 3", clean: "echo 4" },
+        }),
+      });
+      const { stdout, exitCode } = spawnSync({
+        cmd: [bunExe(), "getcompletes", "z"],
+        env: { ...bunEnv, SHELL: "bash" },
+        cwd: String(dir),
+      });
+      expect(stdout.toString()).toBe("build\techo 3\nclean\techo 4\ndeploy\techo 1");
+      expect(exitCode).toBe(0);
+    });
+
     // https://github.com/oven-sh/bun/issues/30086
     test("getcompletes keeps scripts whose names start with 'pre'/'post' when no sibling script exists", () => {
       using dir = tempDir("getcompletes-pre-post", {

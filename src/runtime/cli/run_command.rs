@@ -3482,6 +3482,11 @@ impl RunCommand {
         );
         let mut all_keys: Vec<&'static [u8]> = results.keys().iter().map(|k| &**k).collect();
         strings::sort_asc(&mut all_keys);
+        let descriptions: Vec<&'static [u8]> = all_keys
+            .iter()
+            .filter_map(|key| descriptions.get(results.get_index(&Box::from(*key))?))
+            .copied()
+            .collect();
         shell_out.commands = std::borrow::Cow::Borrowed(cli_arena().alloc_slice_copy(&all_keys));
         shell_out.descriptions =
             std::borrow::Cow::Borrowed(cli_arena().alloc_slice_copy(&descriptions));

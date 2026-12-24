@@ -72,7 +72,7 @@ impl ShellCompletions {
             writer.write_all(self.descriptions[0]);
         }
 
-        for (i, cmd) in self.commands[1..].iter().enumerate() {
+        for (i, cmd) in self.commands.iter().enumerate().skip(1) {
             writer.write_all(delimiter);
 
             writer.write_all(cmd);

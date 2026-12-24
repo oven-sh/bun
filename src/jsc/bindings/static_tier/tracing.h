@@ -940,6 +940,8 @@ struct Marker {
     static u32 known[251];
     u32& entry = known[(u64)a / 32 % std::size(known)];
     if (entry != P_R(a) && is_fixed_object(P_R(a))) entry = P_R(a);
+    // With an upper heap, its word may have several readings. Each visit would count as another owner of the elements.
+    if (entry == P_R(a) && top > mark_stack && top[-1] == entry) return true;
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
   void scan_words(P from, P to) {

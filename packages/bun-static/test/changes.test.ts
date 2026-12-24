@@ -207,6 +207,21 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     600_000,
   );
 
+  test("moved code, if the engine has made a standard stream while it starts", async () => {
+    using cwd = tempDir("bun-static-changes", {
+      rules: "aot moved",
+      "main.cjs": `function moved(n) {
+          return (process.stderr.mark = n + 1);
+        }
+        console.log(moved(1), process.stderr.mark);
+        globalThis.check = () => require("node:assert").deepStrictEqual({ a: 1 }, { a: 2 });
+        if (process.argv[2]) require(process.argv[2]);`,
+    });
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, "--without", "parts"];
+    expect(await run(`${cwd}`, ...build, "--signatures", "rules")).toMatchObject({ exitCode: 0 });
+    expect(await run(`${cwd}`, "./main")).toEqual({ stdout: "2 2\n", stderr: "", exitCode: 0 });
+  }, 600_000);
+
   test("a patch that both have is made in both", async () => {
     using cwd = tempDir("bun-static-changes", { "run.cjs": "module.exports = text => eval(text);" });
     const entry = join(import.meta.dir, "changes/guarded.cjs");

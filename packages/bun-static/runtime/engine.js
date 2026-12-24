@@ -2056,7 +2056,7 @@ function bridge(roots, units, open) {
       }
     }
   }
-  const poll = () => (pollSettings(), searchMissed(null));
+  const poll = () => (hasEarlyStreams && shareStreams(), pollSettings(), searchMissed(null));
   const expectCode = (keepsWrappers, text) => (binding.expectCode(keepsWrappers), expectChanges(text));
   /** The seal only refuses a change silently if evaluated text has been given the built-in. */
   function expectModuleText(text) {
@@ -2105,13 +2105,20 @@ function bridge(roots, units, open) {
     else if (loadedRoots.has("node:util")) followPlace(types, "node:util", "types", moduleAt("node:util"));
     const crypto = firstAt(globalThis, "crypto");
     if (followedBuiltins.has(crypto)) followPlace(crypto.subtle, "crypto", "subtle", crypto);
-    for (const key of STREAMS) if (binding.holds(key, process)) shareStream(key);
+    // With moved code, static code has yet to get the reply to its first request, and would take another for that.
+    if (staticModules === undefined) ((hasEarlyStreams = true), binding.pollAfter(1));
+    else shareStreams();
     // "require" finds these in its cache, and so does not tell of them.
     for (const name of loadedRoots)
       if (!name.startsWith("node:") && !(name in globalThis) && staticModules?.includes(` ${name} `))
         getBuiltinModule(name);
   }
   const STREAMS = ["stdout", "stderr"];
+  let hasEarlyStreams = false;
+  function shareStreams() {
+    hasEarlyStreams = false;
+    for (const key of STREAMS) if (binding.holds(key, process)) shareStream(key);
+  }
   const TERMINAL_FACTS = ["isTTY", "columns", "rows"];
   /** The engine's code may keep or change one that the engine has made, so static code must not make a second. */
   function shareStream(key) {

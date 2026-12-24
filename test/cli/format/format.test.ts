@@ -1615,6 +1615,39 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  describe("the parameter of a setter", () => {
+    const parameter = "milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests";
+    const inClass = (comma: string) => `class Settings {\n  set timeout(\n    ${parameter}${comma}\n  ) {}\n}\n`;
+    const inObject = (comma: string) => `x = {\n  set timeoutOfIt(\n    ${parameter}${comma}\n  ) {},\n};\n`;
+
+    // Prettier 3.9.9 and oxfmt print a comma after it, which JavaScriptCore rejects.
+    test.each([
+      ["a class", inClass],
+      ["an object", inObject],
+    ])("has no comma after it in %s", async (_, text) => {
+      expect(() => new Function(text(","))).toThrow(SyntaxError);
+      expect(() => new Function(text(""))).not.toThrow();
+      const files = { "a.js": text("").replace(/\(\s+(.*)\s+\)/, "($1)"), "b.js": text(","), "c.js": text("") };
+      for (const config of [{}, { ".oxfmtrc.json": '{ "printWidth": 80 }' }]) {
+        const result = await format({ ...config, ...files }, Object.keys(files), { reads: Object.keys(files) });
+        expect(result.files).toEqual({ "a.js": text(""), "b.js": text(""), "c.js": text("") });
+        expect(result.exitCode).toBe(0);
+      }
+    });
+
+    test("keeps Prettier's comma in TypeScript, as do methods", async () => {
+      const type = "SomeVeryLongNameOfAType<WithAnArgument> | AndAnotherVeryLongName";
+      const files = {
+        "a.ts": `class A {\n  set timeout(\n    value: ${type},\n  ) {}\n}\n`,
+        "b.js": inClass(",").replace("set timeout", "setTimeouts"),
+        "c.js": inClass(",").replace("set timeout", "static set"),
+      };
+      for (const env of [{}, formatsAll]) {
+        expect((await format(files, [], { reads: Object.keys(files), env })).files).toEqual(files);
+      }
+    });
+  });
+
   test("writes a comment that no printer handles after its statement", async () => {
     // The file used to be rejected with "The formatter failed". Once a printer handles this input's `/* a */`, which
     // would be the right fix, switch to another input that `bun fmt --debug-unprinted-comments <directory> <file>`

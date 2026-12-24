@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunExe, isASAN, tempDir } from "../../../test/harness";
 import { buildInParts, hasTier, run } from "./comparing";
+import { targetsASAN } from "./tier";
 
 describe.concurrent.skipIf(!hasTier)("lookups", () => {
   for (const mode of ["plain", "checked", "profiled"])
@@ -27,6 +28,22 @@ describe.concurrent.skipIf(!hasTier)("lookups", () => {
       },
       600_000,
     );
+
+  test.skipIf(isASAN || targetsASAN)(
+    "go on in the upper heap",
+    async () => {
+      using directory = tempDir("bun-static-lookups", {});
+      const [cli, source] = ["../cli.ts", "lookups/crossing.cjs"].map(name => join(import.meta.dir, name));
+      const build = [bunExe(), cli, source, "-o", "main", "--without", "inference"];
+      expect(await run(build, `${directory}`, { BUN_STATIC_LOWER_HEAP: "6" })).toMatchObject({ exitCode: 0 });
+      expect(await run(["./main", "20000"], `${directory}`)).toEqual({
+        stdout: "24 s19999\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    300_000,
+  );
 
   test.skipIf(isASAN)(
     "adding a key does not watch a chain of scopes",

@@ -23,6 +23,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -37,6 +38,7 @@
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
+extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
@@ -370,12 +372,13 @@ static double nextEvent(int timeout, bool onlyOfBatch)
 }
 
 static thread_local bool isStartingThread;
-static bool giveUpThread();
+static std::atomic<bool> areThreadsShort;
+static bool giveUpThread(), makeRoomForChild(bool);
 // The stack is as in Bun's pool. It would be whatever "ulimit -s" says.
 static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20)
 {
     SetForScope scope(isStartingThread, true);
-    Bun__giveUpThread = giveUpThread;
+    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild;
     sigset_t all, old;
     pthread_t thread;
     sigfillset(&all);
@@ -1123,15 +1126,10 @@ static void enlistHelpers()
         }
     }
 }
-// Under a limit on threads, these may have taken all, and the engine's pool ends the process unless it gets one. In Bun, the two are the same.
-static bool giveUpThread()
+// On the loop. Returns whether one has ended, if there were more than so many.
+static bool endThread(unsigned kept, bool waitsForBusy, Seconds patience)
 {
-    if (isStartingThread || !isOnLoop())
-        return false;
-    // Only the first request gets the last thread, or waits for a busy one.
-    static bool wasAsked;
-    bool isFirst = !std::exchange(wasAsked, true);
-    auto end = MonotonicTime::now() + 2_s;
+    auto end = MonotonicTime::now() + patience;
     auto pauses = [&] { return usleep(100), MonotonicTime::now() < end; };
     // The allocator may ask while this thread has it.
     std::unique_lock locker(pool().lock, std::defer_lock);
@@ -1139,7 +1137,7 @@ static bool giveUpThread()
         if (!pauses())
             return false;
     }
-    if (enlistHelpers(); isFirst ? !pool().threads : pool().threads < 2 || !pool().idle)
+    if (enlistHelpers(); pool().threads <= kept || !(waitsForBusy || pool().idle))
         return false;
     pool().mustShrink = true, pool().growsFrom = end;
     for (bool hasTime = true; hasTime && pool().mustShrink; locker.lock()) {
@@ -1154,6 +1152,31 @@ static bool giveUpThread()
     for (locker.unlock(); !syscall(SYS_tgkill, getpid(), leaver, 0) && pauses();) {
     }
     return true;
+}
+// Under a limit on threads, these may have taken all, and the engine's pool ends the process unless it gets one. In Bun, the two are the same.
+static bool giveUpThread()
+{
+    if (areThreadsShort = true; isStartingThread || !isOnLoop())
+        return false;
+    // Only the first request gets the last thread, or waits for a busy one.
+    static bool wasAsked;
+    bool isFirst = !std::exchange(wasAsked, true);
+    return endThread(!isFirst, isFirst, 2_s);
+}
+// A child counts against the same limit, and so do its children. Only a small "ulimit -u" is known before it has been reached.
+static bool makeRoomForChild(bool hasFailed)
+{
+    SetForScope keepsError(errno, errno);
+    static const bool isLimitSmall = [] {
+        rlimit limit;
+        return !getrlimit(RLIMIT_NPROC, &limit) && limit.rlim_cur < 64;
+    }();
+    if (!(hasFailed || areThreadsShort || isLimitSmall) || !isOnLoop())
+        return false;
+    bool hasEnded = false;
+    for (areThreadsShort = true; endThread(1, true, 20_ms);)
+        hasEnded = true;
+    return hasEnded || (hasFailed && endThread(0, true, 200_ms));
 }
 
 // An exit takes less time than it does to start a thread. So it gives recent changes a moment, or they would be lost or left half done.

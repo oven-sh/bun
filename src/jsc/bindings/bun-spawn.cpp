@@ -236,6 +236,11 @@ extern "C" __attribute__((weak)) void __asan_handle_vfork(void* sp);
 
 #endif
 
+#if OS(LINUX)
+// Set by a static program that has threads of its own. Returns whether it has ended any.
+std::atomic<bool (*)(bool hasFailed)> Bun__makeRoomForChild;
+#endif
+
 extern "C" ssize_t posix_spawn_bun(
     int* pid,
     const char* path,
@@ -560,10 +565,15 @@ extern "C" ssize_t posix_spawn_bun(
     // self-pipe trick. POSIX restricts vfork children to _exit()/exec*(), but
     // Linux permits the setup we need (setsid, ioctl, dup2, ...) before exec.
     if (child == -1 && !cgroup_failed) {
-        child = vfork();
-        if (child == 0) {
-            return startChild();
-        }
+        auto makeRoom = Bun__makeRoomForChild.load();
+        if (makeRoom)
+            makeRoom(false);
+        do {
+            child = vfork();
+            if (child == 0) {
+                return startChild();
+            }
+        } while (child == -1 && errno == EAGAIN && makeRoom && makeRoom(true));
     }
 #else
     // On macOS, we must use fork() because vfork() is more strictly enforced.

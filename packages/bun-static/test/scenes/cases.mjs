@@ -84,6 +84,17 @@ const cases = {
       const client = connect(server.address().port, "127.0.0.1", () => setTimeout(request, 10));
     });
   },
+  async "a timeout beside children that each start the next"() {
+    let [count, hasFired] = [0, false];
+    async function repeat() {
+      while (!hasFired && count < 400) {
+        await Bun.spawn(["echo"]).stdout.text();
+        if (++count === 10) setTimeout(() => (log(count < 300), (hasFired = true)), 1);
+        Bun.sleepSync(10);
+      }
+    }
+    await Promise.all([0, 1, 2, 3, 4, 5].map(repeat));
+  },
   async "an entry that fails in the result of a thread"() {
     await new Promise(resolve => pbkdf2("a", "b", 20000, 8, "sha1", resolve));
     throw (setImmediate(log, "too late"), "top");

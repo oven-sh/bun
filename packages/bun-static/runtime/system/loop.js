@@ -3,14 +3,17 @@
 const [READABLE, WRITABLE, FAILED, HUNG_UP] = [1, 4, 8, 16];
 const watches = [];
 
+/** Of the watch that was served last. A new one goes on from there, or a chain of them would keep a round from ending. */
+let [lastRound, lastTurns] = [0, 0];
+
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
   #events = 0;
   #isHeld = true;
   #isSource = true;
   context = $sys.context();
-  round;
-  turns = 0;
+  round = lastRound;
+  turns = lastTurns;
   /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
   takesStaleInput = false;
   /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
@@ -78,6 +81,7 @@ function serve(event, round) {
   const watch = watches[Math.floor(event / 65536)];
   if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
+  [lastRound, lastTurns] = [round, watch.turns];
   if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
   else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;

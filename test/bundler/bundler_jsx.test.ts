@@ -1759,6 +1759,44 @@ describe("bundler", () => {
       }
     }
 
+    // Like react-refresh's Babel plugin, so that an edit of the initial state resets the state.
+    const edits = [
+      ["useState({ a: 1 })", "useState({ a: 1, b: [] })", false],
+      ["useState([{ a: 1 }])", "useState([{ b: 1 }])", false],
+      ["useState(make(1))", "useState(make(2))", false],
+      ["useState(new Map())", "useState(new Set())", false],
+      ["useState(() => 1)", "useState(() => [])", false],
+      ["useState(`a${x}`)", "useState(`b${x}`)", false],
+      ["useState(x ? 1 : 2)", "useState(x ? 1 : 3)", false],
+      ["useReducer(make, { a: 1 })", "useReducer(make, { b: 1 })", false],
+      ["useReducer(make, { a: 1 }, make)", "useReducer(make, { b: 1 }, make)", false],
+      ["useState({ a: 1 })", "useState(\n{ a: 1 },\n)", true],
+      ["useState('a' /* a */)", 'useState("a" /* b */)', true],
+      ["useReducer(() => 1, { a: 1 })", "useReducer(() => 2, { a: 1 })", true],
+      ["useReducer(make, { a: 1 }, () => 1)", "useReducer(make, { a: 1 }, () => 2)", true],
+      ["useEffect(() => 1)", "useEffect(() => 2)", true],
+    ] as const;
+    itBundled("jsx/FastRefreshSignatureHasTheInitialState", {
+      files: {
+        "/index.tsx": /* js */ `
+          declare const make: any, useEffect: any, useReducer: any, useState: any, x: any;
+          ${edits
+            .flatMap(it => [it[0], it[1]])
+            .map((call, i) => `export function C${i}() { const state = ${call}; }`)
+            .join("\n")}
+        `,
+      },
+      backend: "cli",
+      reactFastRefresh: true,
+      onAfterBundle(api) {
+        const found = [...api.readFile("out.js").matchAll(/_s\d*\(C\d+, "(.+?)"/g)].map(m => m[1]);
+        expect(found).toHaveLength(edits.length * 2);
+        expect(edits.map(([before, after], i) => [before, after, found[2 * i] === found[2 * i + 1]])).toEqual(
+          edits.map(it => [...it]),
+        );
+      },
+    });
+
     // Like react-refresh's Babel plugin, so that a component keeps its state when its module runs again.
     itBundled("jsx/FastRefreshRegistersWrappedComponents", {
       files: {

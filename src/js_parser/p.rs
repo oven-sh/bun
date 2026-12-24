@@ -7725,8 +7725,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if (hook_call.args.len_u32() as usize) <= arg_index {
                     break 'hash_arg;
                 }
-                let arg = hook_call.args.slice()[arg_index];
+                let args = hook_call.args.slice();
+                let arg = args[arg_index];
                 arg.data.write_to_hasher(&mut ctx.hasher, &self.symbols);
+
+                // That leaves out objects, calls and functions. An inlined value is written elsewhere.
+                let call = hook_call.target.loc.start..=hook_call.close_paren_loc.start;
+                let end = (args.get(arg_index + 1).map(|next| next.loc))
+                    .filter(|next| call.contains(&next.start))
+                    .unwrap_or(hook_call.close_paren_loc);
+                if !arg.is_primitive_literal()
+                    && call.contains(&arg.loc.start)
+                    && let Some(text) = self.source.contents.get(arg.loc.i()..end.i())
+                {
+                    ctx.hasher.update(strings::trim_right(text, b" \t\r\n,"));
+                }
             }
         } else {
             match &hook_call.target.data {

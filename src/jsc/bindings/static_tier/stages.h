@@ -37,6 +37,8 @@ INLINE V advance_stage(V stage) {
   if (rule == f64_V(STAGE_FLATTENS)) return flatten_further(stage);
   if (rule == f64_V(STAGE_TAKES) && V_f64(count_on(stage, -1)) <= 0) return close_counted(upstream, 0), HOLE;
   for (;;) {
+    // Otherwise the difference that tests its kind would stay in the frame, and keep the cell before it.
+    asm volatile("" : "+r"(upstream));
     // What is dropped is not read.
     if (rule == f64_V(STAGE_DROPS) && V_f64(count_on(stage, -1)) > 0) {
       if (next_element(upstream) == HOLE && (helper(SKIP, upstream) != boolean(true) || *throwing)) return HOLE;

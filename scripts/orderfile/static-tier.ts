@@ -32,6 +32,8 @@ const [CLOSED, OPEN, PARTS] = [[], ["--without=closed,parts"], ["--without=infer
 // prettier-ignore
 const BENCHMARKS = { trees: 16, particles: 20, symbolic: 10, cache: 500000, layout: 400, logs: 50, async: 50, json: 100 };
 const TESTS = ["bridge", "compute", "language", "library", "moving", "parts", "system"];
+/** The upper heap replaces the code with a patched copy, from which the tracer cannot take its breakpoints. */
+const WITH_UPPER_HEAP = ["compute/watches.js"];
 /** The tests reach far more of the engine than an application does. What fewer runs enter would only dilute the rest. */
 const MIN_RUNS_WITH_ENGINE = [60, 20, 6];
 /** Like those, for each paragraph of the list. See clustersOf in generate.ts. */
@@ -45,7 +47,8 @@ function* programs(tiny: string): Generator<{ source: string; flags: string[]; a
     for (const flags of [CLOSED, OPEN, PARTS]) yield { source: `bench/programs/${name}.ts`, flags, args: [`${size}`] };
   for (const directory of TESTS)
     for (const name of readdirSync(join(PACKAGE, "test", directory)).sort())
-      if (/(?<!^common)\.[cm]?js$/.test(name)) yield { source: `test/${directory}/${name}`, flags: PARTS };
+      if (/(?<!^common)\.[cm]?js$/.test(name) && !WITH_UPPER_HEAP.includes(`${directory}/${name}`))
+        yield { source: `test/${directory}/${name}`, flags: PARTS };
 }
 
 function mostCommon(traces: number[][], minRuns: number): number[] {

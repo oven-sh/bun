@@ -24,22 +24,6 @@ function withConditions(target) {
   }
 }
 
-/** What `key` is in `map`, the `exports` or the `imports` of a package. The most specific pattern counts, as in Node.js. */
-function lookUp(map, key) {
-  if (Object.hasOwn(map, key)) return withConditions(map[key]);
-  let best;
-  for (const pattern of Object.keys(map)) {
-    const [before, behind] = pattern.split("*");
-    if (behind === undefined || key.length < pattern.length) continue;
-    if (!key.startsWith(before) || !key.endsWith(behind)) continue;
-    if (best && (before.length - best.before.length || behind.length - best.behind.length) <= 0) continue;
-    best = { pattern, before, behind };
-  }
-  if (!best) return;
-  const middle = key.slice(best.before.length, key.length - best.behind.length);
-  return withConditions(map[best.pattern])?.replaceAll("*", () => middle);
-}
-
 /** The file that `@import "<id>"` in a style sheet in the directory `base` means. */
 function resolveStylesheet(id, base) {
   const orWithEnding = file => [file, `${file}.css`].find(it => fs.statSync(it, { throwIfNoEntry: false })?.isFile());
@@ -47,16 +31,6 @@ function resolveStylesheet(id, base) {
     const file = orWithEnding(resolve(base, id));
     if (file) return file;
     throw new Error(`Can't resolve '${id}' in '${base}'`);
-  }
-  if (id.startsWith("#")) {
-    let directory = base;
-    while (!fs.existsSync(join(directory, "package.json")) && directory !== dirname(directory)) {
-      directory = dirname(directory);
-    }
-    const file = join(directory, "package.json");
-    const target = fs.existsSync(file) && lookUp(JSON.parse(read(file)).imports ?? {}, id);
-    // The target is a file of that package, or it names another package.
-    if (target && !target.startsWith("#")) return resolveStylesheet(target, directory);
   }
   const [, name, rest = ""] = /^((?:@[^/]+\/)?[^/]+)(?:\/(.*))?$/.exec(id);
   for (let directory = base; ; directory = dirname(directory)) {
@@ -68,8 +42,18 @@ function resolveStylesheet(id, base) {
         const exports = description.exports;
         const isMap =
           typeof exports === "object" && !Array.isArray(exports) && Object.keys(exports)[0]?.startsWith(".");
-        if (isMap) target = lookUp(exports, rest ? `./${rest}` : ".");
-        else target = rest ? undefined : withConditions(exports);
+        const key = rest ? `./${rest}` : ".";
+        if (!isMap) target = rest ? undefined : withConditions(exports);
+        else if (key in exports) target = withConditions(exports[key]);
+        else {
+          for (const [pattern, value] of Object.entries(exports)) {
+            const [before, behind] = pattern.split("*");
+            if (behind === undefined || !key.startsWith(before) || !key.endsWith(behind)) continue;
+            const middle = key.slice(before.length, key.length - behind.length);
+            target = withConditions(value)?.replaceAll("*", middle);
+            if (target != null) break;
+          }
+        }
       } else target = rest || description.style || "index";
       const file = target != null && orWithEnding(join(root, target));
       if (file) return file;
@@ -91,8 +75,7 @@ async function loadV4(tailwind, stylesheet) {
     base: dirname(stylesheet),
     loadModule: async (id, base, kind) => ({ base, module: await load(id, base, kind === "config" ? {} : () => {}) }),
     loadStylesheet: async (id, base) => {
-      // pnpm and isolated installs put a package's dependencies next to its real directory.
-      const file = fs.realpathSync(resolveStylesheet(id, base));
+      const file = resolveStylesheet(id, base);
       return { base: dirname(file), content: read(file) };
     },
     loadPlugin: id => load(id, dirname(stylesheet), () => {}),

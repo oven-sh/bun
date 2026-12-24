@@ -145,6 +145,7 @@ RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
   u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
+  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   park_hosts(), call_part(PART(Relieve), {});
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
   if (twins) free_spent_texts();

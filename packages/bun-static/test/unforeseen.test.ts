@@ -810,6 +810,16 @@ group("large programs", () => {
       }),
     ),
   );
+  test("what takes the linker is reported", async () => {
+    const files = large(17, {
+      "main.mjs": `import "./a.cjs";`,
+      "a.cjs": `module.exports = [require("./b.mjs")]; delete require.cache[__filename];`,
+      "b.mjs": `import a from "./a.cjs"; export const get = () => a;`,
+    });
+    const { stderr } = (await outcomes(files, USUAL)).build;
+    expect(stderr).toContain('"a.cjs" is in a cycle with an ES module');
+    expect(stderr).toContain('"a.cjs" deletes from require.cache');
+  });
   agrees("dead zones of a large file", [USUAL], {
     "main.mjs": `import "p";`,
     "node_modules/p/index.mjs": `${zones} // ${Buffer.alloc(2e6, "word ")}`,

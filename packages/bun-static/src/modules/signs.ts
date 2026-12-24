@@ -12,7 +12,7 @@ import { RESERVED } from "./bindings";
 import { isMistakenForScript } from "./file";
 import { PLUGIN, reach } from "./graph";
 import { REFLECTS } from "./link";
-import { importOrder } from "./order";
+import { importOrder, postorder } from "./order";
 import { importsPatched, unseenPatches } from "./patches";
 import { sectionsOf } from "./sections";
 
@@ -41,11 +41,21 @@ function awaitsBeforeEntry(source: string) {
   return mayAwait({ start: 0, end }) && statementsOf(source, 0, end).some(s => mayAwait(s) && awaits(s));
 }
 
-/** Whether a CommonJS file requires an ES module that leads back to it. */
-function reentersScript(contents: Contents, formats: Map<string, string | undefined>) {
+const formatsOf = ({ inputs }: Bun.BuildMetafile) =>
+  new Map(Object.entries(inputs).map(([name, { format }]) => [resolve(name), format]));
+
+/** A CommonJS file that requires an ES module which leads back to it. */
+function reenteredScript(contents: Contents, formats: Map<string, string | undefined>) {
   const next = (path: string) => contents.get(path)?.flatMap(i => (/statement|call/.test(i.kind) ? i.file : [])) ?? [];
-  const modulesOf = (path: string) => next(path).filter(file => formats.get(file) === "esm");
-  return contents.keys().some(path => formats.get(path) === "cjs" && reach(modulesOf(path), next).has(path));
+  const modulesOf = (path: string) =>
+    formats.get(path) === "cjs" ? next(path).filter(file => formats.get(file) === "esm") : [];
+  const left = new Set(postorder(contents.keys().flatMap(modulesOf), next).reverse());
+  const importers = new Map<string, string[]>();
+  for (const path of left) for (const file of next(path)) importers.getOrInsert(file, []).push(path);
+  for (const first of left) {
+    const cycle = reach([first], path => importers.get(path)?.filter(other => left.has(other)) ?? []);
+    for (const path of cycle) if (left.delete(path) && modulesOf(path).some(file => cycle.has(file))) return path;
+  }
 }
 
 const HOOKS_LOADER =
@@ -78,6 +88,13 @@ export function caveatsOfModules({ source, metafile }: Bundle, lessons: Lessons,
     const other = own.slice(n + 1).find(later => !importOrder(later.path, contents).includes(path));
     if (other && caveats.add(`${shown(other.path)} will wait for the top-level await of ${shown(path)}`)) break;
   }
+  const script = reenteredScript(contents, formatsOf(metafile!));
+  if (script) caveats.add(`${shown(script)} is in a cycle with an ES module, so an import may get its later exports`);
+  for (const { index } of source.includes("require.cache[") ? findInCode(source, /delete _*require\.cache\[/g) : []) {
+    const path = sections.findLast(({ start }) => start < index)?.path;
+    if (path && !path.includes("/node_modules/"))
+      caveats.add(`${shown(path)} deletes from require.cache, but a module that is compiled in will not run again`);
+  }
   if (lessons.deferring) caveats.add(`the deferred imports of ${shown(lessons.deferring)} will run at once`);
   for (const { index } of source.includes("using ") ? findInCode(source, RegExp(DISPOSES, "gm")) : []) {
     const path = sections.findLast(({ start }) => start < index)?.path;
@@ -98,7 +115,7 @@ export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
   if (source.length > MAX_LINKED_BUNDLE) return false;
   const contents = contentsOf(metafile!);
   if (lessons.deferring) return true;
-  const formats = new Map(Object.entries(metafile!.inputs).map(([name, { format }]) => [resolve(name), format]));
+  const formats = formatsOf(metafile!);
   const own = [...contents.keys().filter(path => !path.includes("/node_modules/"))];
   const texts = own
     .filter(path => /\.[cm]?[jt]sx?$/.test(path) && existsSync(path))
@@ -114,7 +131,7 @@ export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
   if (unseenPatches(source, metafile!, contents, lessons.entries[0]).some(({ isLate }) => isLate)) return true;
   if (isLarge) return spells(CHANGES_LOADER) || (own.length > 1 && (spells(DISPOSES) || awaitsBeforeEntry(source)));
   if (spells(PLUGIN) || (contents.size > 2 && awaitsBeforeEntry(source))) return true;
-  if (declaresReserved(source) || importsPatched(source, metafile!) || reentersScript(contents, formats)) return true;
+  if (declaresReserved(source) || importsPatched(source, metafile!) || reenteredScript(contents, formats)) return true;
   if (source.includes("__export(") && texts.some(text => REFLECTS.test(text) && /\* as \w+ from|\bimport\(/.test(text)))
     return true;
   // Bun runs a package of CommonJS before the modules that are imported ahead of it.

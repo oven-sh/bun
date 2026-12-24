@@ -58,6 +58,7 @@ Until the engine runs the event loop, the asynchronous ones of those **block**, 
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite`, `node:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
+So is one that uses SQLite, unless its loops only make queries or do a little with each row, and one that uses `bun:ffi` or a `BigInt64Array` beside other loops.
 The same goes for a server. One that is not in parts listens in the engine, with about twice the memory, and does not [reset clients](DESIGN.md#a-full-heap) as its heap fills.
 Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 

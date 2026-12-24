@@ -267,6 +267,7 @@ impl OutdatedCommand {
         let min_age_ms = manager.options.minimum_release_age_ms;
         let needs_extended = min_age_ms.is_some();
         let excludes = manager.options.minimum_release_age_excludes;
+        let features = manager.options.local_package_features;
 
         let declared =
             DeclaredDependencies::load(manager, workspace_pkg_ids, BrokenMember::LeftOut);
@@ -275,6 +276,9 @@ impl OutdatedCommand {
         for row in declared.rows() {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let dep = declared.dependency(row);
+            if !dep.behavior.is_enabled(features) {
+                continue;
+            }
             let resolution = manager.lockfile.packages.items_resolution()[row.package_id];
 
             let package_name =

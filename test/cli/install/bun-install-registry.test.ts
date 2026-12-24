@@ -12884,6 +12884,33 @@ describe.concurrent("outdated", () => {
     expect(cases.map(({ patterns }, i) => ({ patterns, listed: listed[i] }))).toEqual(cases);
   });
 
+  test("--production and --omit leave dependency groups out", async () => {
+    const { packageDir, packageJson, env } = await setupTest();
+    await write(
+      packageJson,
+      JSON.stringify({
+        name: "foo",
+        dependencies: { "a-dep": "1.0.1" },
+        devDependencies: { "no-deps": "1.0.0" },
+        peerDependencies: { "@types/no-deps": "1.0.0" },
+        optionalDependencies: { "prereleases-1": "1.0.0-future.1" },
+      }),
+    );
+    await runBunInstall(env, packageDir);
+
+    const [prod, dev, peer, optional] = ["a-dep", "no-deps (dev)", "@types/no-deps (peer)", "prereleases-1 (optional)"];
+    const cases: { flags: string[]; listed: string[] }[] = [
+      { flags: [], listed: [prod, dev, peer, optional] },
+      { flags: ["--production"], listed: [prod, peer, optional] },
+      { flags: ["--omit=dev"], listed: [prod, peer, optional] },
+      { flags: ["--omit=peer"], listed: [prod, dev, optional] },
+      { flags: ["--omit=optional"], listed: [prod, dev, peer] },
+      { flags: ["--omit=dev", "--omit=peer", "--omit=optional"], listed: [prod] },
+    ];
+    const listed = await Promise.all(cases.map(({ flags }) => outdatedPackages(env, packageDir, ...flags)));
+    expect(cases.map(({ flags }, i) => ({ flags, listed: listed[i] }))).toEqual(cases);
+  });
+
   test("an aliased dependency prints both of its names and a pattern matches either", async () => {
     const { packageDir, packageJson, env } = await setupTest();
     await write(

@@ -417,6 +417,12 @@ static void stopSoon(int, siginfo_t* info, void*)
     errno = saved;
 }
 
+void afterCodeWasReplaced()
+{
+    if (isStopping)
+        mprotect(code.data(), code.size(), PROT_READ);
+}
+
 void start(std::span<uint8_t> codeOfImage)
 {
     if (!self)

@@ -146,7 +146,7 @@ INLINE u64 word_of(u8 type, V v, Texts* texts) {
 
 OUTLINE V text_at(const char* at) {
   u64 size = strlen(at);
-  if (size > MAX_LENGTH) return too_long();
+  if (!str_fits(size, 0)) return too_long();
   return P_V(is_ascii((P)at, size) ? str_latin1(at, size) : str_of(String::fromUTF8WithLatin1Fallback(std::span(at, size))));
 }
 

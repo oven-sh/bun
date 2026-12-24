@@ -2,8 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
-
-const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+import { hasTier, targetsASAN } from "./tier";
 
 const spawn = (cmd: string[], variables = {}) =>
   Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env: { ...bunEnv, ...variables } });
@@ -66,6 +65,22 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     const { stdout, stderr } = await run([output], { BUN_STATIC_STATS: "1" });
     expect(stdout).toBe((await run([bunExe(), source])).stdout);
     expect(stderr).not.toContain("starting the engine");
+  });
+
+  // AddressSanitizer has its shadow there.
+  test.skipIf(isASAN || targetsASAN).each([
+    { BUN_STATIC_LOWER_HEAP: "6" },
+    { BUN_STATIC_UPPER_HEAP: "always" },
+    { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" },
+  ])("go on in the upper heap %j", async variables => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = [join(import.meta.dir, "static-workers/upper.mjs"), `${directory}/main`];
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--with=workers"], variables);
+    for (const filler of ["main", "worker", "none"]) {
+      const { stdout, stderr } = await run([output, "30", filler], { BUN_STATIC_STATS: "1" });
+      expect(stdout).toBe((await run([bunExe(), source, "30", filler])).stdout);
+      expect(stderr).not.toContain("starting the engine");
+    }
   });
 
   test("bear with replaced built-ins", async () => {

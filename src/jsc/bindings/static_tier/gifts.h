@@ -167,7 +167,7 @@ static void put_gift(JSValue x) {
 }
 static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
-  switchStack(&programStack, threadStack(), [] {
+  run_errand([] {
     start_message(), rest_of_gift->writer.clear_sent();
     if (UNLIKELY(is_engine_pressed) || (STRESSING && stress.seed > 1 && !stress.below(4 + (BRIDGE.turns + rest_of_gift->writer.sent) / 256))) {
       auto level = (collect_engine(), Natives::Memory::measure(0));

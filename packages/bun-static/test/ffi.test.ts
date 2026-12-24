@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, isMusl, tempDir } from "../../../test/harness";
-import { hasTier } from "./tier";
+import { hasTier, targetsASAN } from "./tier";
 
 const WITHOUT_ASLR = isASAN ? ["setarch", "-R"] : [];
 
@@ -39,6 +39,21 @@ describe.concurrent.skipIf(!hasTier || isMusl)("bun:ffi", () => {
     const [entry, exe] = [local(`ffi/${name}.mjs`), `${directory}/main`];
     await build(entry, exe, "--without", "ffi");
     expect(await run([exe], STATS)).toEqual({ ...(await run([bunExe(), entry])), startsEngine: true });
+  });
+
+  // AddressSanitizer has its shadow there.
+  test.skipIf(isASAN || targetsASAN).each([
+    { BUN_STATIC_LOWER_HEAP: "6" },
+    { BUN_STATIC_UPPER_HEAP: "always" },
+    { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" },
+  ])("goes on in the upper heap %j", async variables => {
+    using directory = tempDir("bun-static-ffi", {});
+    const [entry, exe] = [local("ffi/upper.mjs"), `${directory}/main`];
+    await run([bunExe(), local("../cli.ts"), entry, "-o", exe, "--without=inference"], variables);
+    for (const args of [["30"], ["30", "engine"]]) {
+      const { stdout } = await run([bunExe(), entry, ...args]);
+      expect(await run([exe, ...args], STATS)).toEqual({ stdout, startsEngine: args.length > 1 });
+    }
   });
 
   test("keeps signatures from the program", async () => {

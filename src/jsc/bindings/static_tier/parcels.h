@@ -295,7 +295,7 @@ static V parcel_read(P build) {
 static B parcel_open_window(P window, u32 handle) {
   static_assert(Natives::Threads::unitSize % PAGE == 0);
   auto block = Natives::Threads::sharedBlock(handle);
-  if (block.empty() || block.size() > MAX_BYTES || !has_room(block.size())) return false;
+  if (block.empty() || block.size() > MAX_BYTES || (lacks_pages_for(block.size()) && !makes_room(block.size()))) return false;
   u64 count = block.size() / PAGE, start = find_pages(count);
   claim_pages(start, start, start + count, false), state.pages[start].is_bytes = true;
   for (u64 n = start; n < std::min(start + count, LOWER_PAGES); n++) blank_pages[n] = true;

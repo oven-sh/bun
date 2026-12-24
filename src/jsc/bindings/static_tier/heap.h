@@ -421,10 +421,11 @@ INLINE i64 room_in_heap(void) { return (last_page_limit() - std::max(first_own_p
 INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !could_extend_heap(bytes); }
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
+RARE B extends_instead(u64 bytes);
 RARE B makes_room(u64 bytes) {
   if (lean.is_on) look_at_limits();
   auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || extend_heap(bytes + ROOM_FOR_ERROR);
+  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || extend_heap(bytes + ROOM_FOR_ERROR);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }

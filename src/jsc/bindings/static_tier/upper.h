@@ -80,7 +80,15 @@ RARE B extend_heap(u64 bytes) {
   u64 end = (page_top + 2) * PAGE + bytes;
   return !is_collecting && bytes < UPPER_END && extend_heap_to(upper_size || end <= HEAP_END ? end : std::max(end, UPPER + 2 * PAGE + bytes));
 }
-// The same question, but it does not start an upper heap.
+// Large cells that were asked for since a collection had to make room for one.
+NO_ROOT i64 large_since_shortage;
+// The free pages may be many, but in short runs. Then every few large cells would take a full collection.
+RARE B extends_instead(u64 bytes) {
+  static B was_short;
+  B is_soon = std::exchange(large_since_shortage, 0) + (i64)bytes < marked_bytes / 16;
+  return std::exchange(was_short, true) && is_soon && extend_heap(bytes) && !lacks_pages_for(bytes);
+}
+// The question of "extend_heap", but it does not start an upper heap.
 RARE B could_extend_heap(u64 bytes) {
   if (upper_size || was_heap_refused || !may_extend_heap()) return extend_heap(bytes);
   SetForScope keeps(errno, +errno);

@@ -326,6 +326,23 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent.each(["parts", "inference"])(
+    "grows instead of collecting for every few large cells, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      // What the switch skips counts as free, as gaps do.
+      await build(cwd, sourceOf("gaps"), without, { BUN_STATIC_UPPER_HEAP: "always" });
+      async function timeFrom(seed: number) {
+        const env = { ...bunEnv, BUN_STATIC_UPPER_SEED: String(seed) };
+        await using proc = Bun.spawn({ cmd: ["./main", "1", "500"], cwd: String(cwd), env, stdout: "ignore" });
+        expect(await proc.exited).toBe(0);
+        return Number(proc.resourceUsage()!.cpuTime.user);
+      }
+      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(3);
+    },
+    600_000,
+  );
+
   test.concurrent(
     "keeps a symbol whose address lies across two pages",
     async () => {

@@ -1574,7 +1574,8 @@ OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
   if (may_be_unmapped(page_top * PAGE + bytes) && bytes >= 1 << 20 && lean.is_on) look_at_limits();
-  UNLIKELY(lacks_pages_for(bytes)) ? collect(AMID_OBJECT | FULLY) : pace_large_cell(bytes);
+  large_since_shortage += bytes;
+  UNLIKELY(lacks_pages_for(bytes)) && !extends_instead(bytes) ? collect(AMID_OBJECT | FULLY) : pace_large_cell(bytes);
 }
 OUTLINE void pace_large_cell(i64 bytes) {
   if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);

@@ -1586,6 +1586,8 @@ BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.hosts.
 BINDING(collectJointly) { return JSC::jsNumber(collect_jointly(ARGUMENT(0).isTrue(), ARGUMENT(1).isTrue())); }
 BINDING(keepWrappers) { return BRIDGE.keeps_wrappers = true, hold_all(), JSC::jsUndefined(); }
 BINDING(markingWork) { return JSC::jsNumber(marking_work()); }
+// In nanoseconds.
+BINDING(threadTime) { return JSC::jsNumber(1e6 * thread_time()); }
 BINDING(survivingSize) { return JSC::jsNumber(realm->vm().heap.sizeAfterLastCollection()); }
 // Takes the bytes that the engine may allocate until a new context leads to a joint collection.
 BINDING(allowScripts) { return BRIDGE.scripts = 0, BRIDGE.script_limit = realm->vm().heap.totalBytesAllocated() + ARGUMENT(0).asNumber(), JSC::jsUndefined(); }
@@ -1718,7 +1720,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
-  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
+  X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X
   return binding;
 }

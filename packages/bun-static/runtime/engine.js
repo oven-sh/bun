@@ -630,7 +630,7 @@ function bridge(roots, units, open) {
   /** See joint.h. Returns the weight at which to do this again. */
   function relieveJointly(atOnce) {
     if (isSweepNext && !atOnce) return ((isSweepNext = false), binding.sweep(), jointLimit);
-    const [start, before, work] = [nanoseconds(), jointSize(), binding.markingWork()];
+    const [start, before, work] = [binding.threadTime(), jointSize(), binding.markingWork()];
     if (!jointLimit) afterFull = afterWhole = binding.survivingSize();
     const takesWhole = wholesLeft > 0 || afterFull + 8 * (afterFull - afterWhole) > work;
     // The engine's own collections make wrappers old.
@@ -649,7 +649,8 @@ function bridge(roots, units, open) {
     else if (isFull && 4 * (before - after) < before - afterFull) wholesLeft = 8;
     if (isFull) afterFull = after;
     // Even a young collection reads each weak table, and all of a dictionary that has changed. A single slow one must not raise the peak.
-    const took = isFull ? youngTime : nanoseconds() - start;
+    // Waiting for a processor does not count, or on a busy machine each would make the next one longer.
+    const took = isFull ? youngTime : binding.threadTime() - start;
     const allowance = ALLOWANCE / 2 + lastingWeight / 8 + (took < youngTime ? took : youngTime) / 3;
     youngTime = took;
     binding.allowScripts(2 * allowance);

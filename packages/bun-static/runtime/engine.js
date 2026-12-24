@@ -2292,7 +2292,7 @@ function bridge(roots, units, open) {
     if (holder !== o && first === undefined) unlessThrown(Op.ACCEPT, process, place[0].split("/")[0], key);
   }
   function warnOfFreezing(o) {
-    if (!isQuiet() && !(o && unlessThrown(Op.RESTRICT, o)))
+    if (!isQuiet() && !(o && unlessThrown(Op.FREEZE_BUILTIN, o)))
       warnOnce("statically compiled code does not see that other code has frozen or sealed a built-in");
   }
   /** An object has got another prototype, or without a key, can no longer be extended. */
@@ -2303,7 +2303,7 @@ function bridge(roots, units, open) {
     const holder = own || ((followedBuiltins.has(o) || twins.includes(o)) && o);
     if (!holder) return;
     if (!key && (o === Math || o === JSON || o === Reflect))
-      return void request(Op.RESTRICT, holder, Object.isSealed(o), Object.isFrozen(o));
+      return void request(Op.FREEZE_BUILTIN, holder, Object.isSealed(o), Object.isFrozen(o));
     // The system library sets up its modules and their subclasses later than Bun does, and would fail to.
     if (!key) return warnOfFreezing(holder);
     // Bun links the prototypes of `process` and of its streams late.

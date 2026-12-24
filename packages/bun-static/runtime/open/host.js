@@ -526,7 +526,7 @@ function serveObject(request, o, values) {
         !!o["__core-js_shared__"]?.state?.has(name) ||
         Object.getOwnPropertyNames(name).some(key => key.startsWith("Symbol(src)"))
       );
-    case Op.RESTRICT:
+    case Op.FREEZE_BUILTIN:
       if (name === undefined) return !!($state(o) & CLOSED);
       return void restrict(o, value ? READ_ONLY | PERMANENT : name ? PERMANENT : 0);
     case Op.JSON:

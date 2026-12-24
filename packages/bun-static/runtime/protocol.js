@@ -120,7 +120,7 @@ const Op = {
   /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. */
   IMPORTED: 89,
   /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
-  RESTRICT: 90,
+  FREEZE_BUILTIN: 90,
   /** Whether core-js has made a function pass for a built-in. */
   IS_POLYFILL: 91,
 };

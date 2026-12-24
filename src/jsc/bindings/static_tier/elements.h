@@ -107,7 +107,7 @@ static void typed_sort(P view, u64 format) {
 // Of an Int32Array whose pairs are BigInts.
 static void typed_sort_words(P view, u64 is_signed) {
   if (TAG(view) != I32_TAG) return;
-  std::span items((u64*)DATA(view), LEN(view) / 2);
+  std::span items((u64*)BYTES_OF(view), LEN(view) / 2);
   auto flip = [&] { for (u64& x : items) x ^= is_signed << 63; };
   flip(), sort_many(items.data(), items.size()), flip();
 }
@@ -190,15 +190,15 @@ static i64 typed_find(P view, u64 format, f64 x, i64 from, i64 step) {
 // These three are for the same arrays as typed_sort_words.
 static i64 typed_find_words(P view, u64 low, u64 high, i64 from, i64 step) {
   u64 wanted = high << 32 | (u32)low;
-  return TAG(view) != I32_TAG ? -1 : find_element((u64*)DATA(view), LEN(view) / 2, from, step, [=](u64 item) { return item == wanted; });
+  return TAG(view) != I32_TAG ? -1 : find_element((u64*)BYTES_OF(view), LEN(view) / 2, from, step, [=](u64 item) { return item == wanted; });
 }
 static void typed_reverse_words(P view) {
-  if (TAG(view) == I32_TAG) std::ranges::reverse(std::span((u64*)DATA(view), LEN(view) / 2));
+  if (TAG(view) == I32_TAG) std::ranges::reverse(std::span((u64*)BYTES_OF(view), LEN(view) / 2));
 }
 static P typed_join_words(P view, u64 is_signed) {
   if (TAG(view) != I32_TAG || LEN(view) < 2) return EMPTY;
   WTF::Vector<u8, 256> text;
-  for (u64 x : std::span((u64*)DATA(view), LEN(view) / 2)) {
+  for (u64 x : std::span((u64*)BYTES_OF(view), LEN(view) / 2)) {
     char digits[21], *end = (is_signed ? std::to_chars(digits, digits + 20, (i64)x) : std::to_chars(digits, digits + 20, x)).ptr;
     *end++ = ',';
     text.append(std::span((const u8*)digits, end - digits));

@@ -52,6 +52,8 @@ pub(crate) fn write_ts_mapped_type<'a>(
                         true => " in",
                         false => " in ",
                     },
+                    // For a union that fits on the line. This space and the comment's are printed as one.
+                    comment_brings_its_space.then_some(space()),
                     param.constraint()
                 ]
             );

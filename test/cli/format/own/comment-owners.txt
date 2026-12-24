@@ -1553,6 +1553,7 @@ types/line-comment-after-the-comma-of-an-import-type.ts
 types/line-comment-behind-in-before-a-union.ts
 24 28 T Identifier 19 20 -
 210 214 T Identifier 205 206 -
+252 256 T Identifier 247 248 -
 types/prettier-ignore-after-the-minus-of-a-number.ts
 15 36 L Literal 37 38 -
 55 73 L Literal 74 75 -

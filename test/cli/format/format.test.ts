@@ -1365,6 +1365,16 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test.each([{ ".prettierrc": "{}" }, { ".oxfmtrc.json": "{}" }])(
+    "a line comment after the `in` of a mapped type leaves a space before a union that fits, with %j",
+    async config => {
+      const text = "type A = {\n  [K in // c\n    | keyof B\n    | keyof C]: 1;\n};\n";
+      const result = await format({ ...config, "a.ts": text }, [], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": "type A = {\n  [\n    K in keyof B | keyof C // c\n  ]: 1;\n};\n" });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
   // 0.72 put a function's only parameter on its own line unless the return type is already broken in the source, so
   // they print

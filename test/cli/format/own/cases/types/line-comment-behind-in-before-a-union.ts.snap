@@ -13,6 +13,11 @@ type B = {
     K in keyof T // c
   ]: 1;
 };
+type C = {
+  [
+    K in keyof A | keyof B // c
+  ]: 1;
+};
 
 -------------------
 { printWidth: 100 }
@@ -27,6 +32,11 @@ type A = {
 type B = {
   [
     K in keyof T // c
+  ]: 1;
+};
+type C = {
+  [
+    K in keyof A | keyof B // c
   ]: 1;
 };
 

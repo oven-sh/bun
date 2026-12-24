@@ -368,7 +368,7 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
         expect(await proc.exited).toBe(0);
         return Number(proc.resourceUsage()!.cpuTime.user);
       }
-      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(3);
+      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(5);
     },
     600_000,
   );

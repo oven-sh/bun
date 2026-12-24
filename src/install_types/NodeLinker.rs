@@ -110,9 +110,16 @@ pub struct PnpmMatcher {
     pub behavior: Behavior,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Polarity {
+    Include,
+    /// The pattern starts with `!`.
+    Exclude,
+}
+
 pub struct Matcher {
     pub(crate) pattern: Pattern,
-    pub is_exclude: bool,
+    pub polarity: Polarity,
 }
 
 pub enum Pattern {
@@ -144,7 +151,7 @@ impl PnpmMatcher {
     // transient UTF-16→UTF-8 transcoding inside `slice`/`string_cloned`.
     pub fn from_expr(
         expr: &ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
     ) -> Result<PnpmMatcher, FromExprError> {
         // Scratch arena for `E::String::slice` / `as_string_cloned`.
@@ -158,16 +165,16 @@ impl PnpmMatcher {
         match expr.data {
             ast::ExprData::EString(mut s) => {
                 let matcher = create_matcher(s.slice(&arena));
-                has_include = has_include || !matcher.is_exclude;
-                has_exclude = has_exclude || matcher.is_exclude;
+                has_include = has_include || matcher.polarity == Polarity::Include;
+                has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
                 matchers.push(matcher);
             }
             ast::ExprData::EArray(patterns) => {
                 for pattern_expr in patterns.slice() {
-                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena)? {
+                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena) {
                         let matcher = create_matcher(pattern);
-                        has_include = has_include || !matcher.is_exclude;
-                        has_exclude = has_exclude || matcher.is_exclude;
+                        has_include = has_include || matcher.polarity == Polarity::Include;
+                        has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
                         matchers.push(matcher);
                     } else {
                         log.add_error_opts(
@@ -252,11 +259,11 @@ impl PnpmMatcher {
                 for matcher in self.matchers.iter() {
                     match &matcher.pattern {
                         Pattern::MatchAll => {
-                            matches = !matcher.is_exclude;
+                            matches = matcher.polarity == Polarity::Include;
                         }
                         Pattern::Regex(regex) => {
                             if regex.matches(&name_str) {
-                                matches = !matcher.is_exclude;
+                                matches = matcher.polarity == Polarity::Include;
                             }
                         }
                     }
@@ -270,16 +277,16 @@ impl PnpmMatcher {
 pub fn create_matcher(raw: &[u8]) -> Matcher {
     let mut trimmed = strings::trim(raw, &strings::WHITESPACE_CHARS);
 
-    let mut is_exclude = false;
+    let mut polarity = Polarity::Include;
     if strings::starts_with_char(trimmed, b'!') {
-        is_exclude = true;
+        polarity = Polarity::Exclude;
         trimmed = &trimmed[1..];
     }
 
     if trimmed == b"*" {
         return Matcher {
             pattern: Pattern::MatchAll,
-            is_exclude,
+            polarity,
         };
     }
 
@@ -295,6 +302,6 @@ pub fn create_matcher(raw: &[u8]) -> Matcher {
             source: source.into_boxed_slice(),
             compiled: OnceCell::new(),
         }),
-        is_exclude,
+        polarity,
     }
 }

@@ -54,7 +54,7 @@ fn check<'a>(e: Expr<'a>, left: Expr<'a>, operator: &'static str, cx: &Cx<'a, No
     let report = cx.report(e, message).data("operator", operator);
     // `a?.b!` is a `ChainExpression`.
     if left.tag() != ExprTag::NonNull || left.is_in_optional_chain() {
-        let report = match cx.language().is_oxlint && message.id == CONFUSING_EQUAL.id {
+        let report = match cx.language().is_oxlint() && message.id == CONFUSING_EQUAL.id {
             true => report.help(
                 "Wrap left-hand side in parentheses to avoid putting non-null assertion `!` and `=` together.",
             ),

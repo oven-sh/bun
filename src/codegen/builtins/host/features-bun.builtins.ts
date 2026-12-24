@@ -19,7 +19,7 @@ const withMembers = (holder: b.BuiltinPath, ...names: readonly string[]) => [
   ...names.map(name => `${holder}.${name}`),
 ];
 
-const runtimeTranspilerFeatures = ["RuntimeTranspiler", "Buffer", "RegExp"];
+const runtimeTranspilerFeatures = ["RuntimeTranspiler", "Macros", "Buffer", "RegExp"];
 const interpreterFeatures = ["Interpreter", "BuiltinSourceText", "RegExpUnicodeProperties"];
 const serveFeatures = ["Serve", "Cookie", ...tlsSocketFeatures, "NodeHttp"];
 const inspectorFeatures = ["Inspector", ...runtimeTranspilerFeatures, "Sockets", ...serveFeatures, "Profilers"];
@@ -146,6 +146,14 @@ export default b.declarations(
       "stringToFlagsForTesting",
     ),
   ),
+  extendAll(["InternalForTesting", "Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(
+    ["InternalForTesting"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "icuToASCII", "icuToUnicode"),
+  ),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "Cookie.bind.ts", "decodeURIComponentSIMD")),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD")),
+  extendAll(["InternalForTesting", "Udp"], ...nativeBindings("Bindgen", "udp_socket.bind.ts", "dgramListenFd")),
   extendAll(["InternalForTesting", "FsStats"], ...nativeBindings("Bindgen", "Stat.bind.ts", "createStatsForIno")),
   extendAll(["InternalForTesting", "Test"], ...nativeBindings("Bindgen", "FakeTimers.bind.ts", "fakeLibraryTimers")),
   extendAll(["InternalForTesting", "Buffer"], ...nativeBindings("Bindgen", "memory_pressure.bind.ts", "psiTrigger")),
@@ -242,8 +250,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "Buffer"], "Bun.Archive"),
-  extendAll(["Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer", "Date"], "Bun.Archive"),
 
   extendAll(["Semver"], "Bun.semver"),
   extendAll(["Diff"], "Bun.diff"),
@@ -272,6 +279,7 @@ export default b.declarations(
     ...nativeBindings("Cpp", "JSSQLStatement.cpp", "createJSSQLStatementConstructor"),
   ),
   extendAll(["Sqlite"], "bun:sqlite"),
+  extendAll(["Sqlite", "Buffer"], ...nativeBindings("Bindgen", "node_fs_binding.bind.ts", "findEmbeddedFile")),
 
   extendAll(
     ["Sql", "X509", ...tlsSocketFeatures, "Int32Array", "Float32Array"],
@@ -312,18 +320,20 @@ export default b.declarations(
   extendAll(["BunJsc", ...inspectorFeatures], "bun:jsc.startRemoteDebugger"),
   extendAll(
     ["BunJsc", "Profilers"],
-    "bun:jsc.codeCoverageForFile",
     "bun:jsc.generateHeapSnapshotForDebugging",
     "bun:jsc.profile",
     "bun:jsc.samplingProfilerStackTraces",
     "bun:jsc.startSamplingProfiler",
   ),
+  extendAll(["BunJsc", "Profilers", "CodeCoverage"], "bun:jsc.codeCoverageForFile"),
   extendAll(["BunJsc"], "node:v8"),
 
   extendAll(["ModuleGraph"], "Bun.ModuleGraph"),
   extendAll(["Valkey", "X509", ...tlsSocketFeatures, "FileSink"], "Bun.redis", "Bun.RedisClient"),
 
-  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler", "Bun.registerMacro"),
+  // transformSync() copies the object that it hands to macros.
+  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures, "StructuredClone"], "Bun.Transpiler"),
+  extendAll(["Macros", ...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.registerMacro"),
 
   // JSBundler.rs from_js(): `check` and `dts` enter the type checker. `compile`, and a `target` that starts with "bun-", enter the compiler, which checks types,
   // or copy this executable for a program that runs on the JIT compilers. A plugin may change the options before they are read.
@@ -376,7 +386,6 @@ export default b.declarations(
       "dgramGetSockNameFd",
       "dgramGuessHandleType",
       "dgramIsFdAdopted",
-      "dgramListenFd",
       "dgramNewSocketFd",
       "disconnect",
       "getFd",
@@ -461,18 +470,19 @@ export default b.declarations(
   extendAll(
     ["BunUtilities"],
     "Bun.stripANSI",
-    "Bun.mmap",
     "Bun.which",
     "Bun.indexOfLine",
     "Bun.sleep",
     "Bun.sleepSync",
     "Bun.gc",
     "Bun.shrink",
-    "Bun.allocUnsafe",
     "Bun.nanoseconds",
     "Bun.peek",
     "Bun.concatArrayBuffers",
   ),
+
+  extendAll(["Mmap"], "Bun.mmap"),
+  extendAll(["AllocUnsafe"], "Bun.allocUnsafe"),
 
   extendAll(["Image", ...s3RequestFeatures], "Bun.Image", "Blob.prototype.image"),
   extendAll(["Cookie"], "Bun.Cookie", "Bun.CookieMap", "%BunRequest%.prototype.cookies"),
@@ -488,7 +498,7 @@ export default b.declarations(
 
   extendAll(tlsSocketFeatures, ...nativeBindings("Bindgen", "SecureContext.bind.ts", "SecureContext")),
   extendAll(["TlsSockets", "X509"], "%TLSSocket%"),
-  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%", "%DebugHTTPSServer%"),
+  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%"),
 
   extendAll(
     ["Tls"],
@@ -507,6 +517,7 @@ export default b.declarations(
       "checkServerIdentityInHandshake",
       "firstFlightBeforeFin",
       "releaseHeldFlight",
+      "usePsk",
     ),
     ...nativeBindings(
       "NewCppFunction",
@@ -536,7 +547,7 @@ export default b.declarations(
     ],
     "Bun.serve",
   ),
-  extendAll(["Serve"], "%HTTPServer%", "%DebugHTTPServer%", "%ServerWebSocket%"),
+  extendAll(["Serve"], "%HTTPServer%", "%ServerRouteList%", "%ServerWebSocket%"),
 
   b.fn("Bun.file", [
     {
@@ -600,6 +611,20 @@ export default b.declarations(
   extendAll(["FileSink"], "%FileSink%"),
 
   extendAll(["WebAssembly"], "node:wasi"),
+  // The loader makes the module of a WebAssembly file as it makes that of a data file.
+  extendAll(
+    ["WebAssembly", "DataFileLoaders"],
+    ...nativeBindings(
+      "NewCppFunction",
+      "BunModuleSource.cpp",
+      "jsFunctionImportSourceByName",
+      "jsFunctionLoadModuleSource",
+    ),
+  ),
+  extendAll(
+    ["DataFileLoaders"],
+    ...nativeBindings("NewCppFunction", "BunModuleSource.cpp", "jsFunctionImportDeferredByName"),
+  ),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(
@@ -615,9 +640,9 @@ export default b.declarations(
     ),
   ),
 
+  extendAll(["Profilers", "JSONParse"], "Bun.generateHeapSnapshot"),
   extendAll(
     ["Profilers"],
-    "Bun.generateHeapSnapshot",
     ...nativeBindings(
       "NewCppFunction",
       "JSInspectorProfiler.cpp",

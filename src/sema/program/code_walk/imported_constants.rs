@@ -2,9 +2,10 @@ use super::*;
 use crate::bind::{Binding, BindingInitializer, BindingKind};
 use crate::fold::{Constant, FoldedValue};
 use crate::hir::ExprFlags;
+use crate::hir::ImportPhase;
 use crate::module_format::ModuleFormat;
 use crate::resolve::{CodeResolution, SiteResolution};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ impl NamesLookedUp<'_> {
             .code
             .targets
             .iter()
-            .any(|it| it.has_type_of_shared_kind)
+            .any(|it| it.shared_type.is_some())
         {
             self.with_shared_types_since.push(file);
         }
@@ -240,7 +241,9 @@ impl<'s> Exports<'_, 's, '_> {
                 Some(&Decl::ImportDefault(import)) => {
                     self.resolve_in_target(file, ImportSiteKind::Import(import), known::default)
                 }
-                Some(&Decl::ImportNamespace(import)) if !hir[import].is_deferred => {
+                Some(&Decl::ImportNamespace(import))
+                    if hir[import].phase == ImportPhase::Evaluation =>
+                {
                     self.namespace_of_target(file, ImportSiteKind::Import(import))
                 }
                 _ => Export::Unknown,
@@ -499,6 +502,24 @@ impl<'s> Exports<'_, 's, '_> {
         };
         Some(ImportedConstant { name, value })
     }
+
+    /// The files that `constants` of `file` come out of or through.
+    fn find_sources(mut self, file: u32, constants: &[ImportedConstant]) -> Vec<u32> {
+        for constant in constants {
+            self.find_constant(file, constant.name);
+        }
+        let mut sources: Vec<u32> = self.resolved.keys().map(|asked| asked.0).collect();
+        sources.sort_by_u32(|&source| source);
+        sources.dedup();
+        sources
+    }
+}
+
+struct ImporterToFold {
+    index: u32,
+    constants: Vec<ImportedConstant>,
+    /// Empty without `WalkState::value_sources`.
+    sources: Vec<u32>,
 }
 
 fn is_type_declaration(declaration: Decl) -> bool {
@@ -602,7 +623,7 @@ fn find_forms_that_share_a_module(
     for &importer in parsed {
         let importer = &files[importer as usize];
         for (target, &form) in importer.code_targets().iter().zip(&importer.targets) {
-            if !target.has_type_of_shared_kind || form == NOT_LOADED {
+            if target.shared_type.is_none() || form == NOT_LOADED {
                 continue;
             }
             let forms = match forms_of_shared_types.get_mut(target.key.path) {
@@ -639,7 +660,7 @@ fn find_files_stored_by_mocks<'s>(
     };
     whole.retain(|file| !has_every_export(file));
     variables.retain(|(file, _)| !has_every_export(file) && !whole.contains(file));
-    variables.sort_unstable();
+    variables.sort_numbers();
     let whole = whole.into_iter();
     let mut found: Vec<_> = whole.map(|it| (it, StoredByMocks::EveryExport)).collect();
     for of_file in variables.chunk_by(|variable, next| variable.0 == next.0) {
@@ -650,7 +671,7 @@ fn find_files_stored_by_mocks<'s>(
         };
         let mut all: Vec<SymbolId> = known.to_vec();
         all.extend(of_file.iter().map(|variable| variable.1));
-        all.sort_unstable();
+        all.sort_numbers();
         all.dedup();
         let all = slice_in(&all, context.session.arena());
         found.push((file, StoredByMocks::Variables(all)));
@@ -746,7 +767,7 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
     let look_up = |share: &[u32]| {
         let spare = spare_tables.lock().pop().unwrap_or_default();
         let mut exports = Exports::new(&state.files, &looked_up, &stars).reusing(spare);
-        let mut importers: Vec<(u32, Vec<ImportedConstant>)> = Vec::new();
+        let mut importers: Vec<ImporterToFold> = Vec::new();
         let mut reads: Vec<(u32, u32)> = Vec::new();
         let mut holders: Vec<(u32, Vec<u32>)> = Vec::new();
         for &index in share {
@@ -786,7 +807,17 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
                 holders.push((index, holders_of_names));
             }
             if !are_same(&found, &file.imported_constants) {
-                importers.push((index, found));
+                let sources = match state.value_sources {
+                    Some(_) => {
+                        Exports::new(&state.files, &looked_up, &stars).find_sources(index, &found)
+                    }
+                    None => Vec::new(),
+                };
+                importers.push(ImporterToFold {
+                    index,
+                    constants: found,
+                    sources,
+                });
             }
         }
         spare_tables.lock().push(exports.into_spare_tables());
@@ -798,7 +829,7 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
         *answers[share].lock() = Some(look_up(shares[share]));
     });
     drop(spare_tables);
-    let mut importers: Vec<(u32, Vec<ImportedConstant>)> = Vec::new();
+    let mut importers: Vec<ImporterToFold> = Vec::new();
     for mut answer in answers {
         let answer = answer.get_mut().take();
         let (importers_of_share, reads_of_share, holders_of_share) =
@@ -811,11 +842,14 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
     looked_up.stars = stars;
     state.names_looked_up = looked_up;
     let mut folded_again: Vec<u32> = Vec::new();
-    for (index, found) in importers {
-        let file = &mut state.files[index as usize];
-        file.imported_constants = found;
+    for importer in importers {
+        let file = &mut state.files[importer.index as usize];
+        file.imported_constants = importer.constants;
         file.foldings_with_constants += 1;
-        folded_again.push(index);
+        folded_again.push(importer.index);
+        if let Some(value_sources) = &mut state.value_sources {
+            value_sources.extend(importer.sources.into_iter().map(|it| (importer.index, it)));
+        }
     }
     for (index, stored) in stored_by_mocks {
         let file = &mut state.files[index as usize];

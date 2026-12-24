@@ -66,9 +66,6 @@ impl Default for MdxOptions<'_> {
         Self {
             jsx_import_source: b"react",
             md_options: md::Options {
-                tables: true,
-                strikethrough: true,
-                tasklists: true,
                 no_indented_code_blocks: true,
                 ..md::Options::default()
             },
@@ -164,170 +161,159 @@ fn parse_module(
     let arena = bun_alloc::Arena::new();
     let mut ast_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_allocator.enter();
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let js_source = bun_ast::Source::init_path_string(b"document.mdx", source);
-    bun_js_parser::parse::parse_entry::with_fragment_parser(
-        &js_source,
-        &mut log,
-        &arena,
-        |parser| {
-            let statements = match parser.module_statements() {
-                Ok(statements) => statements,
-                Err(err)
-                    if parser.is_at_end()
-                        && matches!(
-                            err,
-                            bun_js_parser::Error::SyntaxError
-                                | bun_js_parser::Error::Lexer(
-                                    bun_js_parser::lexer::Error::SyntaxError
-                                        | bun_js_parser::lexer::Error::UnexpectedSyntax
-                                )
-                        ) =>
-                {
-                    return Err(MdxError::IncompleteJavaScript);
-                }
-                Err(err) => return Err(err.into()),
-            };
-            collect_names(parser, names)?;
-            let mut output = Vec::new();
-            for &(start, statement, end) in &statements {
-                let mut text = Vec::new();
-                let mut layout = false;
-                let mut layout_alias = None;
-                if let Data::SExportDefault(default) = &statement.data {
-                    layout = true;
-                    let value_start = parser.default_value_start(start)?;
-                    let name = match default.value {
-                        StmtOrExpr::Expr(_) => None,
-                        StmtOrExpr::Stmt(value) => match value.data {
-                            Data::SFunction(function) => function.func.name,
-                            Data::SClass(class) => class.class.class_name,
-                            _ => None,
-                        },
-                    };
-                    if let Some(name) = name {
-                        push_all(&mut text, &source[value_start..end])?;
-                        push_all(&mut text, b"\nconst ")?;
-                        push_all(&mut text, layout_name)?;
-                        push_all(&mut text, b" = ")?;
-                        let range = js_source.range_of_identifier(name.loc);
-                        push_all(
-                            &mut text,
-                            &source[range.loc.start as usize
-                                ..range.loc.start as usize + range.len as usize],
-                        )?;
-                        push_all(&mut text, b";\n")?;
-                    } else {
-                        push_all(&mut text, b"const ")?;
-                        push_all(&mut text, layout_name)?;
-                        push_all(&mut text, b" = ")?;
-                        push_all(&mut text, &source[value_start..end])?;
-                        push_all(&mut text, b";\n")?;
-                    }
-                } else if let Data::SExportStar(star) = &statement.data
-                    && star
-                        .alias
-                        .as_ref()
-                        .is_some_and(|alias| alias.original_name.slice() == b"default")
-                {
-                    layout = true;
-                    push_all(&mut text, b"import * as ")?;
+    bun_js_parser::parse::parse_entry::with_fragment_parser(&js_source, &log, &arena, |parser| {
+        let statements = match parser.module_statements() {
+            Ok(statements) => statements,
+            Err(err)
+                if parser.is_at_end()
+                    && matches!(
+                        err,
+                        bun_js_parser::Error::SyntaxError
+                            | bun_js_parser::Error::Lexer(
+                                bun_js_parser::lexer::Error::SyntaxError
+                                    | bun_js_parser::lexer::Error::UnexpectedSyntax
+                            )
+                    ) =>
+            {
+                return Err(MdxError::IncompleteJavaScript);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        collect_names(parser, names)?;
+        let mut output = Vec::new();
+        for &(start, statement, end) in &statements {
+            let mut text = Vec::new();
+            let mut layout = false;
+            let mut layout_alias = None;
+            if let Data::SExportDefault(default) = &statement.data {
+                layout = true;
+                let value_start = parser.default_value_start(start)?;
+                let name = match default.value {
+                    StmtOrExpr::Expr(_) => None,
+                    StmtOrExpr::Stmt(value) => match value.data {
+                        Data::SFunction(function) => function.func.name,
+                        Data::SClass(class) => class.class.class_name,
+                        _ => None,
+                    },
+                };
+                if let Some(name) = name {
+                    push_all(&mut text, &source[value_start..end])?;
+                    push_all(&mut text, b"\nconst ")?;
                     push_all(&mut text, layout_name)?;
-                    push_all(&mut text, b" from ")?;
-                    let range = parser.import_range(star.import_record_index);
-                    push_all(&mut text, &source[range.loc.start as usize..end])?;
-                } else if let Some((items, import)) = match statement.data {
-                    Data::SExportClause(clause) => Some((clause.items, None)),
-                    Data::SExportFrom(clause) => {
-                        Some((clause.items, Some(clause.import_record_index)))
-                    }
-                    _ => None,
+                    push_all(&mut text, b" = ")?;
+                    let range = js_source.range_of_identifier(name.loc);
+                    push_all(
+                        &mut text,
+                        &source[range.loc.start as usize
+                            ..range.loc.start as usize + range.len as usize],
+                    )?;
+                    push_all(&mut text, b";\n")?;
+                } else {
+                    push_all(&mut text, b"const ")?;
+                    push_all(&mut text, layout_name)?;
+                    push_all(&mut text, b" = ")?;
+                    push_all(&mut text, &source[value_start..end])?;
+                    push_all(&mut text, b";\n")?;
                 }
-                .filter(|(items, _)| items.iter().any(|item| item.alias.slice() == b"default"))
-                {
-                    let mut exports = Vec::new();
-                    for item in items.iter() {
-                        let mut import_name = Vec::new();
-                        let name = if import.is_some() {
-                            push_all(&mut import_name, b"\"")?;
-                            append_json_string_escaped(
-                                &mut import_name,
-                                item.original_name.slice(),
-                            )?;
-                            push_all(&mut import_name, b"\"")?;
-                            import_name.as_slice()
-                        } else {
-                            let range = js_source.range_of_identifier(item.name.loc);
-                            &source[range.loc.start as usize
-                                ..range.loc.start as usize + range.len as usize]
-                        };
-                        if item.alias.slice() == b"default" {
-                            if layout {
-                                return Err(MdxError::DuplicateLayout);
-                            }
-                            layout = true;
-                            if let Some(import) = import {
-                                push_all(&mut text, b"import { ")?;
-                                push_all(&mut text, name)?;
-                                push_all(&mut text, b" as ")?;
-                                push_all(&mut text, layout_name)?;
-                                push_all(&mut text, b" } from ")?;
-                                let range = parser.import_range(import);
-                                push_all(&mut text, &source[range.loc.start as usize..end])?;
-                            } else {
-                                let mut alias = Vec::new();
-                                push_all(&mut alias, name)?;
-                                layout_alias = Some(alias);
-                            }
-                        } else {
-                            if !exports.is_empty() {
-                                push_all(&mut exports, b", ")?;
-                            }
-                            push_all(&mut exports, name)?;
-                            push_all(&mut exports, b" as \"")?;
-                            append_json_string_escaped(&mut exports, item.alias.slice())?;
-                            push_all(&mut exports, b"\"")?;
+            } else if let Data::SExportStar(star) = &statement.data
+                && star
+                    .alias
+                    .as_ref()
+                    .is_some_and(|alias| alias.original_name.slice() == b"default")
+            {
+                layout = true;
+                push_all(&mut text, b"import * as ")?;
+                push_all(&mut text, layout_name)?;
+                push_all(&mut text, b" from ")?;
+                let range = parser.import_range(star.import_record_index);
+                push_all(&mut text, &source[range.loc.start as usize..end])?;
+            } else if let Some((items, import)) = match statement.data {
+                Data::SExportClause(clause) => Some((clause.items, None)),
+                Data::SExportFrom(clause) => Some((clause.items, Some(clause.import_record_index))),
+                _ => None,
+            }
+            .filter(|(items, _)| items.iter().any(|item| item.alias.slice() == b"default"))
+            {
+                let mut exports = Vec::new();
+                for item in items.iter() {
+                    let mut import_name = Vec::new();
+                    let name = if import.is_some() {
+                        push_all(&mut import_name, b"\"")?;
+                        append_json_string_escaped(&mut import_name, item.original_name.slice())?;
+                        push_all(&mut import_name, b"\"")?;
+                        import_name.as_slice()
+                    } else {
+                        let range = js_source.range_of_identifier(item.name.loc);
+                        &source[range.loc.start as usize
+                            ..range.loc.start as usize + range.len as usize]
+                    };
+                    if item.alias.slice() == b"default" {
+                        if layout {
+                            return Err(MdxError::DuplicateLayout);
                         }
-                    }
-                    if !exports.is_empty() {
-                        push_all(&mut text, b"\nexport { ")?;
-                        push_all(&mut text, &exports)?;
-                        push_all(&mut text, b" }")?;
+                        layout = true;
                         if let Some(import) = import {
-                            push_all(&mut text, b" from ")?;
+                            push_all(&mut text, b"import { ")?;
+                            push_all(&mut text, name)?;
+                            push_all(&mut text, b" as ")?;
+                            push_all(&mut text, layout_name)?;
+                            push_all(&mut text, b" } from ")?;
                             let range = parser.import_range(import);
                             push_all(&mut text, &source[range.loc.start as usize..end])?;
                         } else {
-                            push_all(&mut text, b";\n")?;
+                            let mut alias = Vec::new();
+                            push_all(&mut alias, name)?;
+                            layout_alias = Some(alias);
                         }
-                    }
-                } else {
-                    push_all(&mut text, &source[start..end])?;
-                }
-                output.try_reserve(1)?;
-                output.push(TopLevelStatement {
-                    text,
-                    kind: if matches!(statement.data, Data::SImport(_)) {
-                        StmtKind::Import
                     } else {
-                        StmtKind::Export
-                    },
-                    layout,
-                    layout_alias,
-                });
+                        if !exports.is_empty() {
+                            push_all(&mut exports, b", ")?;
+                        }
+                        push_all(&mut exports, name)?;
+                        push_all(&mut exports, b" as \"")?;
+                        append_json_string_escaped(&mut exports, item.alias.slice())?;
+                        push_all(&mut exports, b"\"")?;
+                    }
+                }
+                if !exports.is_empty() {
+                    push_all(&mut text, b"\nexport { ")?;
+                    push_all(&mut text, &exports)?;
+                    push_all(&mut text, b" }")?;
+                    if let Some(import) = import {
+                        push_all(&mut text, b" from ")?;
+                        let range = parser.import_range(import);
+                        push_all(&mut text, &source[range.loc.start as usize..end])?;
+                    } else {
+                        push_all(&mut text, b";\n")?;
+                    }
+                }
+            } else {
+                push_all(&mut text, &source[start..end])?;
             }
-            Ok(output)
-        },
-    )
+            output.try_reserve(1)?;
+            output.push(TopLevelStatement {
+                text,
+                kind: if matches!(statement.data, Data::SImport(_)) {
+                    StmtKind::Import
+                } else {
+                    StmtKind::Export
+                },
+                layout,
+                layout_alias,
+            });
+        }
+        Ok(output)
+    })
 }
 
 fn is_table_start(previous_line: &[u8], line: &[u8]) -> bool {
     if !strings::contains_char(previous_line, b'|') || !strings::contains_char(line, b'-') {
         return false;
     }
-    let underline = crate::line_analysis::parse_table_underline(line, &mut []);
-    underline.is_underline
-        && underline.col_count == crate::line_analysis::count_table_columns(previous_line)
+    crate::line_analysis::parse_table_underline(line, &mut [])
+        == Some(crate::line_analysis::count_table_columns(previous_line))
 }
 
 /// ESM blocks can appear between Markdown blocks anywhere in the document.
@@ -505,168 +491,156 @@ fn replace_expressions<'a>(
     let arena = bun_alloc::Arena::new();
     let mut ast_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_allocator.enter();
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let js_source = bun_ast::Source::init_path_string(b"document.mdx", source);
-    bun_js_parser::parse::parse_entry::with_fragment_parser(
-        &js_source,
-        &mut log,
-        &arena,
-        |parser| {
-            let mut i = 0;
-            let mut copied_until = 0;
-            let mut brackets: Vec<(bool, bool)> = Vec::new();
-            let mut last_bang = None;
-            let mut previous_line: &[u8] = b"";
-            let mut in_table = false;
-            let mut fence: Option<(u8, usize)> = None;
-            let mut line_start = 0;
-            while let Some(offset) = strings::index_of_any(&source[i..], b"\n`~\\{[]!") {
-                i += offset;
-                let c = source[i];
-                if c == b'\n' {
-                    let line = source[line_start..i].trim_ascii();
-                    if line.is_empty() {
-                        brackets.clear();
-                        in_table = false;
-                    } else if tables && fence.is_none() {
-                        if in_table {
-                            in_table = strings::contains_char(line, b'|');
-                        } else if strings::contains_char(previous_line, b'|')
-                            && strings::contains_char(line, b'-')
-                        {
-                            in_table = is_table_start(previous_line, line);
-                        }
+    bun_js_parser::parse::parse_entry::with_fragment_parser(&js_source, &log, &arena, |parser| {
+        let mut i = 0;
+        let mut copied_until = 0;
+        let mut brackets: Vec<(bool, bool)> = Vec::new();
+        let mut last_bang = None;
+        let mut previous_line: &[u8] = b"";
+        let mut in_table = false;
+        let mut fence: Option<(u8, usize)> = None;
+        let mut line_start = 0;
+        while let Some(offset) = strings::index_of_any(&source[i..], b"\n`~\\{[]!") {
+            i += offset;
+            let c = source[i];
+            if c == b'\n' {
+                let line = source[line_start..i].trim_ascii();
+                if line.is_empty() {
+                    brackets.clear();
+                    in_table = false;
+                } else if tables && fence.is_none() {
+                    if in_table {
+                        in_table = strings::contains_char(line, b'|');
+                    } else if strings::contains_char(previous_line, b'|')
+                        && strings::contains_char(line, b'-')
+                    {
+                        in_table = is_table_start(previous_line, line);
                     }
-                    previous_line = line;
-                    line_start = i + 1;
                 }
-                if c == b'`' || c == b'~' {
-                    let run = source[i..].iter().take_while(|&&b| b == c).count();
-                    let block_start = i >= line_start
-                        && i - line_start <= 3
-                        && source[line_start..i].iter().all(|&b| b == b' ');
-                    if run >= 3 && block_start {
-                        if let Some((delimiter, length)) = fence {
-                            if c == delimiter
-                                && run >= length
-                                && first_line(&source[i + run..]).trim_ascii().is_empty()
-                            {
-                                fence = None;
-                            }
-                        } else {
-                            fence = Some((c, run));
+                previous_line = line;
+                line_start = i + 1;
+            }
+            if c == b'`' || c == b'~' {
+                let run = source[i..].iter().take_while(|&&b| b == c).count();
+                let block_start = i >= line_start
+                    && i - line_start <= 3
+                    && source[line_start..i].iter().all(|&b| b == b' ');
+                if run >= 3 && block_start {
+                    if let Some((delimiter, length)) = fence {
+                        if c == delimiter
+                            && run >= length
+                            && first_line(&source[i + run..]).trim_ascii().is_empty()
+                        {
+                            fence = None;
                         }
-                    } else if fence.is_none() && c == b'`' {
-                        let mut end = i + run;
-                        while end < source.len() {
-                            if in_table && matches!(source[end], b'|' | b'\n') {
-                                break;
-                            }
-                            if in_table
-                                && source[end] == b'\\'
-                                && source.get(end + 1) == Some(&b'|')
-                            {
-                                end += 2;
-                                continue;
-                            }
-                            if source[end] == b'\n'
-                                && first_line(&source[end + 1..]).trim_ascii().is_empty()
-                            {
-                                break;
-                            }
-                            if source[end] == b'`' {
-                                let closing =
-                                    source[end..].iter().take_while(|&&b| b == b'`').count();
-                                if closing == run {
-                                    end += closing;
-                                    if let Some(nl) =
-                                        strings::last_index_of_char(&source[i..end], b'\n')
-                                    {
-                                        line_start = i + nl + 1;
-                                    }
-                                    i = end;
-                                    break;
-                                }
-                                end += closing;
-                            } else {
-                                end += 1;
-                            }
+                    } else {
+                        fence = Some((c, run));
+                    }
+                } else if fence.is_none() && c == b'`' {
+                    let mut end = i + run;
+                    while end < source.len() {
+                        if in_table && matches!(source[end], b'|' | b'\n') {
+                            break;
                         }
-                        if i == end {
+                        if in_table && source[end] == b'\\' && source.get(end + 1) == Some(&b'|') {
+                            end += 2;
                             continue;
                         }
+                        if source[end] == b'\n'
+                            && first_line(&source[end + 1..]).trim_ascii().is_empty()
+                        {
+                            break;
+                        }
+                        if source[end] == b'`' {
+                            let closing = source[end..].iter().take_while(|&&b| b == b'`').count();
+                            if closing == run {
+                                end += closing;
+                                if let Some(nl) =
+                                    strings::last_index_of_char(&source[i..end], b'\n')
+                                {
+                                    line_start = i + nl + 1;
+                                }
+                                i = end;
+                                break;
+                            }
+                            end += closing;
+                        } else {
+                            end += 1;
+                        }
                     }
-                    i += run;
+                    if i == end {
+                        continue;
+                    }
+                }
+                i += run;
+                continue;
+            }
+            if fence.is_none() {
+                if c == b'\\' && source.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+                    i += 2;
                     continue;
                 }
-                if fence.is_none() {
-                    if c == b'\\' && source.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
-                        i += 2;
-                        continue;
-                    }
-                    if c == b'!' {
-                        last_bang = Some(i);
-                    } else if c == b'[' {
-                        brackets.try_reserve(1)?;
-                        brackets.push((last_bang.is_some_and(|pos| pos + 1 == i), false));
-                    } else if c == b']'
-                        && let Some((image, has_link)) = brackets.pop()
+                if c == b'!' {
+                    last_bang = Some(i);
+                } else if c == b'[' {
+                    brackets.try_reserve(1)?;
+                    brackets.push((last_bang.is_some_and(|pos| pos + 1 == i), false));
+                } else if c == b']'
+                    && let Some((image, has_link)) = brackets.pop()
+                {
+                    if (image || !has_link)
+                        && let Some(link) = crate::links::parse_inline_link(source, i + 1, false)
                     {
-                        if (image || !has_link)
-                            && let Some(link) =
-                                crate::links::parse_inline_link(source, i + 1, false)
-                        {
-                            if !image && let Some(parent) = brackets.last_mut() {
-                                parent.1 = true;
-                            }
-                            if let Some(nl) =
-                                strings::last_index_of_char(&source[i..link.end], b'\n')
-                            {
-                                line_start = i + nl + 1;
-                            }
-                            i = link.end;
-                            continue;
-                        }
-                        if has_link && let Some(parent) = brackets.last_mut() {
+                        if !image && let Some(parent) = brackets.last_mut() {
                             parent.1 = true;
                         }
-                    }
-                    if c == b'{' {
-                        let end = parser.expression_end(i)?;
-                        let mut placeholder = Vec::new();
-                        push_all(&mut placeholder, &prefix)?;
-                        let mut num_buf = [0u8; 20];
-                        push_all(&mut placeholder, format_usize(&mut num_buf, slots.len()))?;
-                        push_all(&mut placeholder, &[1])?;
-                        let mut original = Vec::new();
-                        push_all(&mut original, &source[i + 1..end - 1])?;
-                        push_all(&mut output, &source[copied_until..i])?;
-                        push_all(&mut output, &placeholder)?;
-                        copied_until = end;
-                        slots.try_reserve(1)?;
-                        slots.push(ExpressionSlot {
-                            original: original.into_boxed_slice(),
-                            placeholder: placeholder.into_boxed_slice(),
-                        });
-                        if let Some(nl) = strings::last_index_of_char(&source[i..end], b'\n') {
+                        if let Some(nl) = strings::last_index_of_char(&source[i..link.end], b'\n') {
                             line_start = i + nl + 1;
                         }
-                        i = end;
+                        i = link.end;
                         continue;
                     }
+                    if has_link && let Some(parent) = brackets.last_mut() {
+                        parent.1 = true;
+                    }
                 }
-                i += 1;
+                if c == b'{' {
+                    let end = parser.expression_end(i)?;
+                    let mut placeholder = Vec::new();
+                    push_all(&mut placeholder, &prefix)?;
+                    let mut num_buf = [0u8; 20];
+                    push_all(&mut placeholder, format_usize(&mut num_buf, slots.len()))?;
+                    push_all(&mut placeholder, &[1])?;
+                    let mut original = Vec::new();
+                    push_all(&mut original, &source[i + 1..end - 1])?;
+                    push_all(&mut output, &source[copied_until..i])?;
+                    push_all(&mut output, &placeholder)?;
+                    copied_until = end;
+                    slots.try_reserve(1)?;
+                    slots.push(ExpressionSlot {
+                        original: original.into_boxed_slice(),
+                        placeholder: placeholder.into_boxed_slice(),
+                    });
+                    if let Some(nl) = strings::last_index_of_char(&source[i..end], b'\n') {
+                        line_start = i + nl + 1;
+                    }
+                    i = end;
+                    continue;
+                }
             }
-            collect_names(parser, names)?;
-            let output = if slots.is_empty() {
-                Cow::Borrowed(source)
-            } else {
-                push_all(&mut output, &source[copied_until..])?;
-                Cow::Owned(output)
-            };
-            Ok((output, slots))
-        },
-    )
+            i += 1;
+        }
+        collect_names(parser, names)?;
+        let output = if slots.is_empty() {
+            Cow::Borrowed(source)
+        } else {
+            push_all(&mut output, &source[copied_until..])?;
+            Cow::Owned(output)
+        };
+        Ok((output, slots))
+    })
 }
 
 // ========================================
@@ -792,7 +766,7 @@ pub fn compile(src: &[u8], options: &MdxOptions<'_>) -> Result<Vec<u8>, MdxError
 /// Serializes YAML frontmatter as a JavaScript literal, preserving own
 /// `__proto__` properties with computed keys.
 fn emit_frontmatter_as_json(out: &mut Vec<u8>, yaml_content: &[u8]) -> Result<(), MdxError> {
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let arena = bun_alloc::Arena::new();
     let mut ast_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_allocator.enter();
@@ -800,7 +774,7 @@ fn emit_frontmatter_as_json(out: &mut Vec<u8>, yaml_content: &[u8]) -> Result<()
 
     let expr = match bun_parsers::yaml::YAML::parse(
         &source,
-        &mut log,
+        &log,
         &arena,
         bun_parsers::yaml::CyclicAliases::Reject,
     ) {
@@ -927,7 +901,7 @@ fn append_json_string_escaped(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Mdx
 // ========================================
 
 fn collect_names(
-    parser: &bun_js_parser::parse::parse_entry::FragmentParser<'_, '_>,
+    parser: &bun_js_parser::parse::parse_entry::FragmentParser<'_, '_, '_>,
     names: &mut std::collections::HashSet<Vec<u8>>,
 ) -> Result<(), MdxError> {
     for name in parser.names() {

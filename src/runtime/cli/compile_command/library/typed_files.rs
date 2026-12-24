@@ -1,8 +1,10 @@
 use bun_ast::{Loader, Log};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
 use bun_paths::Path;
+use bun_sema_driver::declaration_imports::declares_globals;
 use bun_sema_driver::typed_files::javascript_path_beside;
 
+use super::declarations::name_source;
 use crate::cli::check_command::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, take_module_types,
     typed_files_for_build, warn_unless_package_states,
@@ -11,6 +13,7 @@ use crate::cli::check_command::{
 pub(crate) struct TypedOutputs<'a> {
     pub(crate) working_directory: &'a [u8],
     pub(crate) outdir: &'a [u8],
+    pub(crate) writes_to_outdir: bool,
     pub(crate) tsconfig: Option<&'a [u8]>,
     pub(crate) conditions: &'a [Box<[u8]>],
     pub(crate) loaders: &'a bun_ast::LoaderHashTable,
@@ -19,16 +22,9 @@ pub(crate) struct TypedOutputs<'a> {
     pub(crate) writes_package_json: bool,
 }
 
-/// `index.aot.ts`: `index.js` with its types, which `--aot` compiles.
-pub(crate) fn is_typed_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset
-        && file.loader == Loader::Ts
-        && javascript_path_beside(&file.dest_path).is_some()
-}
-
 pub(crate) fn add_typed_files(
     request: &TypedOutputs<'_>,
-    log: &mut Log,
+    log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> CompilerOptions {
     let mut outdir = Path::resolve(&[request.working_directory, request.outdir]);
@@ -40,7 +36,7 @@ pub(crate) fn add_typed_files(
         OutputFileValue::Saved(_) => {
             bun_sys::File::read_from(bun_core::Fd::cwd(), &path_of(file)).ok()
         }
-        OutputFileValue::Copy(_) | OutputFileValue::Noop => None,
+        OutputFileValue::Copy | OutputFileValue::Noop => None,
     };
     struct Written<'f> {
         path: Vec<u8>,
@@ -86,7 +82,7 @@ pub(crate) fn add_typed_files(
         })
         .collect();
     let modules = take_module_types();
-    let typed_files = typed_files_for_build(
+    let mut typed_files = typed_files_for_build(
         &TypedFilesRequest {
             cwd: request.working_directory,
             tsconfig: request.tsconfig,
@@ -98,6 +94,17 @@ pub(crate) fn add_typed_files(
         },
         log,
     );
+    for typed in &mut typed_files.files {
+        let javascript = javascript_path_beside(&typed.path);
+        let own = (written.iter()).filter(|it| javascript.as_ref() == Some(&it.path));
+        let source = own.chain(&written).find_map(|it| it.entry_point);
+        if let Some(source) = source
+            && request.writes_to_outdir
+            && declares_globals(&typed.path, &typed.text)
+        {
+            name_source(&mut typed.text, &typed.path, source, false);
+        }
+    }
     drop(javascript);
     drop(written);
     if request.drops_source_maps {
@@ -110,7 +117,7 @@ pub(crate) fn add_typed_files(
         output_files.push(OutputFile {
             loader: Loader::Ts,
             input_loader: Loader::Ts,
-            output_kind: OutputKind::Asset,
+            output_kind: OutputKind::AotSource,
             dest_path: Path::relative(&outdir, &typed.path)
                 .into_portable()
                 .as_bytes()
@@ -153,7 +160,7 @@ fn drop_source_maps(outdir: &[u8], output_files: &mut Vec<OutputFile>) {
                     bun_sys::File::write_file(bun_core::Fd::cwd(), &path, text).ok()?;
                     Some(text.len())
                 }),
-            OutputFileValue::Copy(_) | OutputFileValue::Noop => None,
+            OutputFileValue::Copy | OutputFileValue::Noop => None,
         };
         if let Some(length) = length {
             (file.size, file.size_without_sourcemap) = (length, length);

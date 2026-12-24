@@ -292,11 +292,11 @@ it("compresses with a dictionary", () => {
     "14004 92b0b080",
     "13987 327d3cc9",
     "13944 6fc78599",
-    "13641 b7cd5b56",
-    "13641 b7cd5b56",
-    "13564 daf789f5",
-    "13564 daf789f5",
-    "13525 a179b4ad",
+    "13624 5bb76a12",
+    "13624 5bb76a12",
+    "13552 48538044",
+    "13552 48538044",
+    "13515 130f93e1",
     "13299 2161efc8",
     "13238 a9dc2b8b",
   ]);
@@ -436,11 +436,11 @@ describe("a short input with crowded hashes", () => {
       roundTrip(bases, { [QUALITY]: quality }, bases.subarray(20000, 21000)),
     ]);
     expect(answers.map(String)).toEqual([
-      "9799 6ff324ec,9683 d7b8a98f",
-      "9799 6ff324ec,9683 d7b8a98f",
-      "9880 d2e389df,9700 349d4430",
-      "9880 d2e389df,9700 349d4430",
-      "9880 d2e389df,9700 349d4430",
+      "9799 6ff324ec,9621 5ea6956d",
+      "9799 6ff324ec,9621 5ea6956d",
+      "9880 d2e389df,9699 03040d51",
+      "9880 d2e389df,9699 03040d51",
+      "9880 d2e389df,9699 03040d51",
     ]);
   });
 
@@ -1009,7 +1009,7 @@ it("stops looking for longer matches in a dictionary where its buffer wraps arou
   const dictionary = Buffer.concat([first, second, Buffer.alloc(1), second.subarray(0, 9), Buffer.alloc(8)]);
   const pieces = [Buffer.alloc(2 ** 17 - 4), first, Buffer.alloc(2 ** 17 - 26), second, Buffer.alloc(2 ** 17 - 24)];
   const steps = [...pieces, second, Buffer.alloc(2 ** 17 - 21)].map(piece => [FLUSH, piece]);
-  expect(roundTripInSteps([...steps, [FINISH, first]], { [QUALITY]: 5, [LGWIN]: 10 }, dictionary)).toBe("182 1f6d4656");
+  expect(roundTripInSteps([...steps, [FINISH, first]], { [QUALITY]: 5, [LGWIN]: 10 }, dictionary)).toBe("131 d13f90c0");
 });
 
 it("takes the most recent of the distances that reach into a dictionary", () => {
@@ -1711,7 +1711,7 @@ it.each([
   [5, 10, false, "2510 4c307290"],
   [5, 17, false, "2617 26111c00"],
   [9, 10, false, "2510 4c307290"],
-  [5, 10, true, "2489 c4b23f83"],
+  [5, 10, true, "2353 8a81d9f7"],
 ])(
   "stops looking for matches where its buffer wraps around at quality %d, window %d, dictionary %p",
   (quality, size, hasDictionary, expected) => {
@@ -2429,17 +2429,17 @@ describe("patchwork", () => {
     ],
     [
       5,
-      "1193 111114 1be564e8,2165 19022 fbfeedd6,2418 1753 8587401d,2765 120648 c2461a21,2777 14586 9ae43528,3185 52963 b6d67ba6",
+      "1193 111061 37feeec9,2165 19022 fbfeedd6,2418 1753 8587401d,2765 120576 20882592,2777 14586 9ae43528,3185 52963 b6d67ba6",
     ],
     [
       6,
       "1242 151444 eb214725,1602 7976 d5fdd829,1926 219421 a156bd34,1986 17172 0d91d007,2346 6172 6cb5e7ea,2454 2933 b88b827d,5590 71048 03c6c8da",
     ],
-    [7, "2707 2686 293328d6,2995 39091 215ced56,3499 9199 61960188,6756 1872 8b57ee6b,6857 135813 341c340a"],
+    [7, "2707 2686 293328d6,2995 39091 215ced56,3499 9199 61960188,6756 1872 8b57ee6b,6857 135483 03702536"],
     [8, "104 17891 862f56bc,500 14246 908efc05,584 650 b7359f31,1148 159415 814e5037,2192 10276 8fa5a01f"],
     [
       9,
-      "165 82259 b2b371b7,741 7837 21a4e167,1089 272 ddd91caa,1293 61960 9a3db333,1437 31802 9fcf5255,1497 31541 ae4b0209,2361 34010 980a3e25,2445 48654 d920f4a9,8993 3458 2161fa04",
+      "165 82259 b2b371b7,741 7837 21a4e167,1089 272 ddd91caa,1293 61960 9a3db333,1437 31802 9fcf5255,1497 31541 ae4b0209,2361 34010 980a3e25,2445 48654 d920f4a9,8993 3461 34ff4201",
     ],
     [
       10,
@@ -3257,5 +3257,396 @@ describe.each([2, 3, 4, 5, 6, 7, 8, 9])("quality %d", quality => {
   it.each(kinds)("finds the short copies in %s, whatever is before", (_, data, most) => {
     const large = Object.entries(prefixes).filter(([, prefix]) => size(Buffer.concat([prefix, data])) >= most);
     expect(large.map(([name]) => name)).toEqual([]);
+  });
+});
+
+describe("a dictionary", () => {
+  const random = createCipheriv("aes-128-ctr", Buffer.alloc(16, 4), Buffer.alloc(16)).update(Buffer.alloc(1 << 20));
+  const part = (start, length) => random.subarray(start, start + length);
+  const pieces = (buffer, count, length) =>
+    Array.from({ length: count }, (_, i) => {
+      const at = noise.readUInt32LE(4 * i) % (buffer.length - length);
+      return buffer.subarray(at, at + length);
+    });
+  function edited(buffer, ...steps) {
+    const copy = Buffer.from(buffer);
+    for (let at = 0, i = 0; (at += steps[i++ % steps.length]) < copy.length;) copy[at] ^= 1 + (random[at] & 15);
+    return copy;
+  }
+  /** The last stream starts after `offset` bytes. */
+  function compress(dictionary, parts, params, { flush = Infinity, offset = 0 } = {}) {
+    const input = Buffer.concat([parts].flat(3));
+    const first = offset
+      ? [drive(bare(ENCODE, params, dictionary), [[FLUSH, input.subarray(0, offset)]], 1 << 16)]
+      : [];
+    const steps = Array.from(window(input.subarray(offset), flush), it => [flush < Infinity ? FLUSH : PROCESS, it]);
+    const engine = bare(ENCODE, { ...params, [STREAM_OFFSET]: offset }, dictionary);
+    const last = drive(engine, [...steps, [FINISH, Buffer.alloc(0)]], 1 << 16);
+    const options = { [DECODER_LARGE_WINDOW]: params[LARGE_WINDOW] ?? 0 };
+    expect(input.equals(decompress(Buffer.concat([...first, last]), options, dictionary))).toBe(true);
+    return last;
+  }
+
+  const found = (length, count, piece) => () => [part(0, length), pieces(part(0, length), count, piece)];
+  it.each([
+    [
+      "if it has 1 MB",
+      found(1 << 20, 300, 2000),
+      22,
+      {},
+      1400,
+      "1206 4b88a396,1206 4b88a396,1206 4b88a396,1216 942e4047,1220 8cc6c892",
+    ],
+    [
+      "if it has 300 KB and the window 16 bits",
+      found(300_000, 300, 2000),
+      16,
+      {},
+      1300,
+      "1121 24cc8ffc,1121 24cc8ffc,1121 24cc8ffc,1121 24cc8ffc,1121 24cc8ffc",
+    ],
+    [
+      "if it has 100 KB and the window 10 bits",
+      found(100_000, 3000, 100),
+      10,
+      {},
+      9600,
+      "8472 a1590243,8472 a1590243,8472 a1590243,8472 a1590243,8472 a1590243",
+    ],
+    [
+      "by a short stream",
+      found(60_000, 130, 30),
+      22,
+      {},
+      380,
+      "341 df565303,341 df565303,341 df565303,341 df565303,341 df565303",
+    ],
+    [
+      "in another version of it",
+      () => [random, Array.from(window(random, 1000), (it, i) => [it.subarray(3), noise.subarray(i, i + 5)])],
+      16,
+      {},
+      7000,
+      "6507 0b9778af,6507 0b9778af,5157 8233d19f,5157 8233d19f,5157 8233d19f",
+    ],
+    [
+      "again and again if the window is smaller",
+      () => [part(0, 3164), Buffer.alloc(600_000, part(0, 3164))],
+      10,
+      {},
+      800,
+      "690 8bf1d8eb,690 8bf1d8eb,690 8bf1d8eb,690 8bf1d8eb,690 8bf1d8eb",
+    ],
+    [
+      "between flushes of a stream that continues another one",
+      found(300_000, 100, 5000),
+      16,
+      { flush: 5000, offset: 5000 },
+      2000,
+      "1520 7965002f,1520 7965002f,1520 7965002f,1520 7965002f,1520 7965002f",
+    ],
+  ])("is found %s", (_, make, bits, options, most, expected) => {
+    const [dictionary, ...parts] = make();
+    const answers = [5, 6, 7, 8, 9].map(it => compress(dictionary, parts, { [QUALITY]: it, [LGWIN]: bits }, options));
+    expect(Math.max(...answers.map(it => it.length))).toBeLessThan(most);
+    expect(answers.map(digest).join()).toBe(expected);
+  });
+
+  const prose = once(() => {
+    let words = "";
+    for (let i = 0; i < 26_000; i++) words += pickWord(random[i], i);
+    return Buffer.from(words);
+  });
+  const masked = (length, mask, first = 0) => bytesOf(length, i => first + (random[i] & mask));
+  const times = (length, make) => Array.from({ length }, (_, i) => make(i));
+  const counter = (length, step) => {
+    const halves = new Uint32Array(2 * length);
+    for (let i = 0; i < length; i++) halves[2 * i] = i * step;
+    return Buffer.from(halves.buffer);
+  };
+  const tail = length => part(3000 - length, length);
+  it.each([
+    [
+      "copies in the window that end earlier",
+      () => [part(0, 300_000), pieces(part(0, 300_000), 500, 2000)],
+      {},
+      {},
+      "12159 4d83d28d,2009 2e46940e,2015 f8aea725",
+    ],
+    [
+      "other distance codes",
+      () => [part(0, 200_000), pieces(part(0, 200_000), 900, 600)],
+      { [LGWIN]: 16, [LARGE_WINDOW]: 1, [NPOSTFIX]: 2, [NDIRECT]: 12 },
+      {},
+      "198664 e8e62031,3199 6a76f879,3199 6a76f879",
+    ],
+    [
+      "runs",
+      () => [Buffer.alloc(200_000, 1), bytesOf(40_000, i => (random[i] < 12 ? random[i + 1] : 1))],
+      { [LGWIN]: 10 },
+      {},
+      "4226 e6da1581,4218 9c839f70,4255 f5c9bbcd",
+    ],
+    [
+      "chance matches among four letters",
+      () => [masked(200_000, 3, 97), edited(masked(200_000, 3, 97), 25, 35, 30)],
+      {},
+      {},
+      "12997 1bebdf64,6548 85d3cbdd,7472 fede4f5e",
+    ],
+    [
+      "chance matches in text",
+      () => [prose(), edited(prose(), 15, 25, 20)],
+      {},
+      {},
+      "39406 3af609cb,12091 e5d69436,11110 74b43b8d",
+    ],
+    [
+      "the last distance",
+      () => [prose(), edited(prose(), 40, 3, 4, 3)],
+      {},
+      {},
+      "28175 4c3325fe,13093 db2d1503,13119 d044bada",
+    ],
+    [
+      "the last distance after a short stream",
+      () => [prose(), Buffer.alloc(100), edited(prose(), 40, 3, 4, 3)],
+      {},
+      { offset: 100 },
+      "28197 a41871ad,13097 1b8254ec,13123 68acc2c4",
+    ],
+    [
+      "the last distance after a long stream",
+      () => [prose(), Buffer.alloc(300_000), edited(prose().subarray(0, 100_000), 40, 3, 4, 3)],
+      { [LGWIN]: 18 },
+      { offset: 300_000 },
+      "24436 04a4b1d9,21612 5fbc4472,21480 25879f03",
+    ],
+    [
+      "what the other tables remember",
+      () => [part(0, 100_000), Buffer.alloc(1_200_000), pieces(part(0, 100_000), 3000, 10)],
+      { [LGWIN]: 20 },
+      {},
+      "13874 658bb7fb,15475 197c8ded,12011 6d7e672b",
+    ],
+    [
+      "noise before it",
+      () => [part(0, 100_000), part(200_000, 200_000), pieces(part(0, 100_000), 200, 500)],
+      { [LGWIN]: 14 },
+      {},
+      "285277 a5d47f53,200710 bfa6ab80,200710 bfa6ab80",
+    ],
+    [
+      "text before it",
+      () => [part(0, 100_000), Buffer.alloc(200_000, text), pieces(part(0, 100_000), 2000, 20)],
+      { [LGWIN]: 14 },
+      {},
+      "91540 7507e892,54678 b0595ee3,65604 5e6296aa",
+    ],
+    [
+      "noise around it",
+      () => [
+        part(0, 30_000),
+        times(150, i => [part(100_000 + 4000 * i, 4000), part(40 * i, 40)]),
+        pieces(part(100_000, 600_000), 300, 300),
+      ],
+      {},
+      {},
+      "610592 42d41944,610592 42d41944,609019 99bc5fdb",
+    ],
+    [
+      "short flushes",
+      () => [part(0, 300_000), text, pieces(part(0, 300_000), 300, 24)],
+      { [LGWIN]: 16 },
+      { flush: 100 },
+      "21658 7554a1f0,17804 852e6817,17227 01ffba4c",
+    ],
+    [
+      "flushes in a long copy",
+      () => [part(0, 100), part(1000, 100_000), part(1000, 100_000), edited(part(1000, 100_000), 20, 30)],
+      { [LGWIN]: 17 },
+      { flush: 700 },
+      "111314 c59d57bb,109969 0c8ee033,109969 0c8ee033",
+    ],
+    [
+      "a flush at its end",
+      () => [part(0, 200_000), part(60_000, 140_000), part(60_000, 140_000)],
+      { [LGWIN]: 10 },
+      { flush: 140_000 },
+      "140028 8017c032,45 9a41bb2e,45 9a41bb2e",
+    ],
+    [
+      "its end, which is like its start",
+      () => [Buffer.concat([part(0, 2500), part(0, 30)]), part(30, 300), part(9000, 1500), part(0, 330)],
+      { [LGWIN]: 10 },
+      {},
+      "1825 e5f83fed,1523 a107aa10,1523 a107aa10",
+    ],
+    [
+      "noise that is looked at twice",
+      () => {
+        const bytes = Buffer.from(part(200_000, 300_000));
+        for (let at = 180_000; at < bytes.length; at += 12_000) {
+          bytes.copyWithin(at, at - 8000, at - 7400);
+          part(at - 180_000, 80).copy(bytes, at + 600);
+        }
+        return [part(0, 120_000), bytes];
+      },
+      { [LGWIN]: 14 },
+      {},
+      "294120 4df4a570,293587 0af36f0c,293587 0af36f0c",
+    ],
+    [
+      "what follows its end",
+      () => [
+        part(0, 3000),
+        part(0, 700),
+        times(150, i => [tail(40 + noise[i]), part(0, 100 + noise[i + 1]), part(4000 + i, 1)]),
+      ],
+      { [LGWIN]: 10 },
+      {},
+      "5920 19ceb014,854 b286a538,854 b286a538",
+    ],
+    [
+      "a little that follows its end",
+      () => [
+        part(0, 3000),
+        part(0, 700),
+        times(300, i => [tail(20 + (noise[i] & 15)), part(0, 20 + (noise[i + 1] & 15)), part(4000 + 2000 * i, 1100)]),
+      ],
+      { [LGWIN]: 10 },
+      {},
+      "346590 558a2189,331777 4244d611,331777 4244d611",
+    ],
+    [
+      "what follows its end among noise",
+      () => {
+        const bytes = masked(180_000, 127);
+        const some = (start, length) => bytes.subarray(start, start + length);
+        return [
+          some(0, 1000),
+          some(1000, 90),
+          some(2000, 20_000),
+          times(8, i => [
+            some(1000, 90),
+            some(22_000 + 18_000 * i, 9000),
+            some(940, 150),
+            some(31_000 + 18_000 * i, 9000),
+          ]),
+        ];
+      },
+      { [LGWIN]: 14 },
+      {},
+      "144240 476c5a2b,144164 a00ab928,144164 a00ab928",
+    ],
+    [
+      "a counter",
+      () => [part(0, 1000), Buffer.from(Uint32Array.from({ length: 100_000 }, (_, i) => i).buffer)],
+      { [LGWIN]: 16 },
+      {},
+      "170607 cf14d5af,62427 c010a1b9,62427 c010a1b9",
+    ],
+    [
+      "a counter with another step",
+      () => [counter(60_000, 1), counter(30_000, 2)],
+      {},
+      {},
+      "44075 6e394758,18594 abcce59a,18665 dbc2b5fa",
+    ],
+    [
+      "a counter between flushes",
+      () => [part(0, 1000), counter(16_000, 1)],
+      { [LGWIN]: 14 },
+      { flush: 20_000 },
+      "17768 129ad9f0,15243 6350f3e0,15871 516a96f3",
+    ],
+    [
+      "a counter after a short stream",
+      () => [part(0, 1000), counter(25_000, 256)],
+      {},
+      { flush: 20_000, offset: 100 },
+      "28866 b0163434,23840 93784298,24355 e4f435ef",
+    ],
+    [
+      "a counter after a short stream, with no bytes",
+      () => [part(0, 0), counter(25_000, 256)],
+      {},
+      { flush: 20_000, offset: 100 },
+      "33907 16ebcae3,23854 c07f2ec6,24336 4ecaa473",
+    ],
+    [
+      "a counter, with two bytes",
+      () => [part(0, 2), counter(40_000, 3)],
+      { [LGWIN]: 12 },
+      {},
+      "45661 f624f749,28577 061fdb1c,28577 061fdb1c",
+    ],
+    [
+      "the stride of edited records",
+      () => {
+        const records = bytesOf(160_000, i => [random[i], random[i] & 1, i >> 12][i % 16] ?? 0);
+        return [records, edited(records.subarray(16_000), 20, 33, 27)];
+      },
+      {},
+      {},
+      "17865 0bc9c15e,12035 d42d22eb,10654 9563ef37",
+    ],
+    [
+      "short pieces between flushes",
+      () => [part(0, 100_000), pieces(part(0, 100_000), 5000, 10)],
+      {},
+      { flush: 700 },
+      "18274 98e80042,16638 e37c394b,14316 1bbed65f",
+    ],
+    [
+      "text between short pieces",
+      () => [random, pieces(random, 1200, 16).map((it, i) => [it, prose().subarray(100 * i, 100 * i + 100)])],
+      { [LGWIN]: 16 },
+      {},
+      "55118 4643dfe9,36389 c653c699,35561 f9b0b84d",
+    ],
+    [
+      "noise that has left the window",
+      () => [
+        part(0, 30_000),
+        times(150, i => [part(100_000 + 4000 * i, 4000), part(40 * i, 40)]),
+        pieces(part(100_000, 600_000), 300, 300),
+      ],
+      { [LGWIN]: 14 },
+      {},
+      "695561 34d4a50d,695561 5ceee578,695561 5ceee578",
+    ],
+    [
+      "a copy of its end that has left the window",
+      () => [random, times(2, () => [part(0, 10_000), random.subarray(600_000)])],
+      { [LGWIN]: 16 },
+      {},
+      "98522 c5fbed6b,31 fa33d62e,31 fa33d62e",
+    ],
+    [
+      "edited copies",
+      () => [part(0, 1000), edited(Buffer.alloc(450_000, text.subarray(0, 15_000)), 100, 170, 130, 211)],
+      { [LGWIN]: 16 },
+      {},
+      "16554 fdbe78ee,14930 0ef461e2,15046 320336ec",
+    ],
+    [
+      "copies from inside and outside of the window",
+      () => {
+        const bytes = Buffer.from(part(0, 488_000));
+        for (let at = 200_000; at < bytes.length; at += 36_000) {
+          bytes.copyWithin(at, at - 90_000, at - 82_000);
+          bytes.copyWithin(at + 8000, at - 32_000, at - 24_000);
+        }
+        return [part(900_000, 20), bytes];
+      },
+      { [LGWIN]: 16 },
+      {},
+      "430096 afb9292b,430096 afb9292b,430096 afb9292b",
+    ],
+  ])("is weighed against %s", (_, make, params, options, expected) => {
+    const [dictionary, ...parts] = make();
+    const answers = [4, 5, 9].map(it => digest(compress(dictionary, parts, { ...params, [QUALITY]: it }, options)));
+    expect(answers.join()).toBe(expected);
   });
 });

@@ -1,0 +1,2 @@
+[bun_ast]
+"tested_then_asserted:src/ast/fold_string_addition.rs" = 2

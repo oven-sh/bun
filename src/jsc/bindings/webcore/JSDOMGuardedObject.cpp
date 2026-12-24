@@ -71,10 +71,4 @@ void DOMGuardedObject::removeFromGlobalObject()
     m_globalObject.clear();
 }
 
-void DOMGuardedObject::contextDestroyed()
-{
-    ActiveDOMCallback::contextDestroyed();
-    clear();
-}
-
 }

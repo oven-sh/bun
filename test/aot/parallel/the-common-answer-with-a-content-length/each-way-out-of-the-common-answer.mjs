@@ -88,12 +88,14 @@ const port = server.address().port;
 function ask(text, times = 1) {
   return new Promise(done => {
     const socket = net.connect(port, "127.0.0.1");
-    let got = "", asked = 1;
+    let got = "", asked = 1, timer;
     const finish = () => { clearTimeout(timer); socket.destroy(); done(got); };
-    const timer = setTimeout(finish, 400);
     socket.on("data", chunk => {
       got += chunk.toString("latin1");
-      if (asked < times && got.split("HTTP/1.1 ").length - 1 === asked) { asked++; socket.write(text); }
+      const answers = got.split("HTTP/1.1 ").length - 1;
+      if (asked < times && answers === asked) { asked++; socket.write(text); }
+      // Bytes that do not come have no event. The server closes behind all that it has written.
+      else if (answers >= times) timer ??= setTimeout(() => socket.end(), 400);
     });
     socket.on("close", finish);
     socket.on("error", finish);

@@ -1,4 +1,4 @@
-import type { SSLMode } from "./options";
+import type { DefinedPostgresOrMySQLOptions, SSLMode } from "./options";
 import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
@@ -15,7 +15,7 @@ const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } =
   require("internal/sql/shared") as typeof import("./shared").default;
 const { describeAddress } = require("internal/sql/options");
 const AsyncContextFrame = require("internal/async_context_frame");
-const { isStoppedModuleGraphRunning } = require("internal/shared");
+const { isStoppedModuleGraphRunning, reportUncaughtException } = require("internal/shared");
 const monotonicNowMs: () => number = $bindgen("Timer.bind.ts", "monotonicNowMs");
 /// how many times `bun --hot` has reloaded the program, -1 without --hot
 const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
@@ -390,7 +390,7 @@ function tryOtherPassword(login: Login, err: Error | null, connection: Pick<Nati
  */
 async function createPooledConnectionHandle<ConnectionHandle extends NativeConnection>(
   adapter: BaseSQLAdapter<ConnectionHandle, any>,
-  options: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions,
+  options: DefinedPostgresOrMySQLOptions,
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
   onClose: (err: Error | null) => void,
   onRetire: (() => void) | undefined,
@@ -486,7 +486,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   extends SQLDialect
   implements DatabaseAdapter<PooledConnection, ConnectionHandle, QueryHandle>
 {
-  public readonly connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions;
+  public readonly connectionInfo: DefinedPostgresOrMySQLOptions;
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
@@ -561,12 +561,12 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
       try {
         AsyncContextFrame.run(this.callbackAsyncContext, callback, this.connectionInfo, err);
       } catch (thrown) {
-        reportError(thrown);
+        reportUncaughtException(thrown);
       }
     }
   }
 
-  constructor(connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
+  constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
     super();
     this.connectionInfo = connectionInfo;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();

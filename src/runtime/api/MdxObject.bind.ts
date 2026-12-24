@@ -28,7 +28,7 @@ export const CompileOptions = b.dictionary(
 export const mdx = b.namespace({
   compile: {
     args: {
-      input: b.bytes({ from: ["string", "buffer"], shared: "copied", held: "handle" }),
+      input: b.bytes({ from: ["string", "buffer"], held: "handle" }),
       options: CompileOptions.otherAsNull,
     },
     returns: b.string.utf8,

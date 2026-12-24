@@ -4,7 +4,7 @@
 # Inn.prototype.lets = function (room, seats) { var there = this.rooms[room], list = Array.isArray(there) ? there : there ? [there] : []; list.unshift(new Guest(seats)); this.rooms[room] = list[1] ? list : list[0]; return list.length; };
 # Inn.prototype.counts = function (room, most) { var there = this.rooms[room], free = most; if (there === undefined) return -1; if (there.seats > 0) return most - there.seats; for (var at = there.length - 1; at >= 0; at--) free -= there[at].seats; return free; };
 # var inn = new Inn();
-# inn.lets("east", 2); inn.lets("west", 1); inn.lets("west", 3); inn.lets("west", 4);
+# inn.lets("east", 2); inn.lets("west", 1); inn.lets("west", 3); inn.lets("west", 4); for (var side of ["north", "south"]) inn.lets(side, 1);
 # function night(turn) { var sum = turn; for (var i = 0; i < 16; i++) sum = sum * 2 + inn.counts("east", i) - inn.counts("west", 9) & 1023; return sum; }
 # print(night(1)); print(night(2));
 # -- end of source

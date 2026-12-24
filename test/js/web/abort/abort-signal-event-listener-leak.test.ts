@@ -69,7 +69,7 @@ describe("addEventListener({ signal }) does not leak abort algorithms", () => {
 
   test("aborting the signal still removes listeners", () => {
     // Regression guard: after associating the algorithm with the
-    // RegisteredEventListener, aborting the signal must still work.
+    // listener, aborting the signal must still work.
     const controller = new AbortController();
     const signal = controller.signal;
     const target = new EventTarget();
@@ -112,13 +112,8 @@ describe("addEventListener({ signal }) does not leak abort algorithms", () => {
   });
 
   test("GC of signal with self-referencing { signal } listener does not crash", async () => {
-    // signal.addEventListener(type, fn, { signal }) stores a WeakPtr back
-    // to the signal on the RegisteredEventListener. When the signal is
-    // GC'd without aborting, ~AbortSignal() must invalidate that WeakPtr
-    // before m_algorithms is destroyed, otherwise ~EventTarget() →
-    // EventListenerMap::clear() → markAsRemoved() resolves it (the
-    // WeakPtrFactory base destructor runs after ~EventTarget()) and calls
-    // removeAlgorithm() on a freed Vector / ref()s a mid-deletion object.
+    // With signal.addEventListener(type, fn, { signal }) the listener refers
+    // back to the signal, and must not touch it while both are destroyed.
     // Run in a subprocess so an ASAN report or debug ASSERT surfaces as a
     // non-zero exit instead of taking down the test runner.
     await using proc = Bun.spawn({

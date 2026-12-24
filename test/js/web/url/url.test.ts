@@ -1,5 +1,6 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { resolveObjectURL } from "node:buffer";
 import util from "node:util";
 
@@ -324,6 +325,29 @@ describe("url", () => {
     // A path whose first segment merely starts with "." gets no guard.
     expect(util.inspect(new URL("foo:/.foo"), { showHidden: true })).toContain("pathname_start: 4,");
   });
+  it("the getters of URLContext only read data properties", () => {
+    let context: any;
+    (Object.prototype as any)[util.inspect.custom] = function () {
+      if (this.constructor?.name === "URLContext") context = this;
+      return this;
+    };
+    try {
+      util.inspect(new URL("http://a:1/?x"), { showHidden: true });
+    } finally {
+      delete (Object.prototype as any)[util.inspect.custom];
+    }
+    expect([context.hasPort, context.hasSearch, context.hasHash]).toEqual([true, true, false]);
+    expect(Object.getOwnPropertyDescriptor(context.constructor, "prototype")!.writable).toBe(false);
+    const hasPort = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(context), "hasPort")!.get!;
+    const receivers = [
+      { port: 1 },
+      Object.create({ port: 1 }),
+      Object.defineProperty({}, "port", { get: expect.unreachable }),
+      new Proxy({ port: 1 }, { get: expect.unreachable, getOwnPropertyDescriptor: expect.unreachable }),
+    ];
+    expect(receivers.map(it => hasPort.call(it))).toEqual([true, false, false, false]);
+  });
+
   it("works", () => {
     const inputs = [
       [
@@ -541,6 +565,15 @@ describe("url.searchParams lazy href sync", () => {
       entries: [["n", "v"]],
     });
 
+    // Also when the new href has the query that the URL had.
+    sp.append("dropped", "z");
+    u.href = "https://other/?n=v#h";
+    u.hash = "";
+    expect({ href: u.href, entries: [...sp] }).toEqual({
+      href: "https://other/?n=v",
+      entries: [["n", "v"]],
+    });
+
     // Deleting all params removes the '?' entirely.
     sp.delete("n");
     expect({ href: u.href, search: u.search, size: sp.size }).toEqual({
@@ -554,6 +587,49 @@ describe("url.searchParams lazy href sync", () => {
     sp.append("a", "2");
     sp.sort();
     expect(u.search).toBe("?a=2&z=1");
+  });
+
+  const otherParts = [
+    ["protocol", "https", "https://a/?a=1&b=%20"],
+    ["username", "u?x=1", "http://u%3Fx%3D1@a/?a=1&b=%20"],
+    ["password", "p?x=1", "http://:p%3Fx%3D1@a/?a=1&b=%20"],
+    ["host", "b?x=1", "http://b/?a=1&b=%20"],
+    ["hostname", "b?x=1", "http://b/?a=1&b=%20"],
+    ["port", "81", "http://a:81/?a=1&b=%20"],
+    ["pathname", "/p?x=1", "http://a/p%3Fx=1?a=1&b=%20"],
+    ["hash", "?x=1", "http://a/?a=1&b=%20#?x=1"],
+  ] as const;
+
+  test.each(otherParts)("%s = %j keeps the pairs", (part, value, href) => {
+    const u = new URL("http://a/?a=1&b=%20");
+    const sp = u.searchParams;
+    u[part] = value;
+    expect({ href: u.href, pairs: String(sp) }).toEqual({ href, pairs: "a=1&b=+" });
+  });
+
+  // heapStats() does not count what ASAN allocates, and is slow in a debug build. Other threads only add to a count.
+  test.skipIf(isASAN || isDebug).each(otherParts)("%s = %j does not parse the query again", (part, value) => {
+    let fewest = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const u = new URL("http://a/?" + Buffer.alloc(4 * 5000, "a=1&").toString());
+      expect(u.searchParams.size).toBe(5000);
+      const before = heapStats().mimalloc.malloc_normal_count;
+      u[part] = value;
+      fewest = Math.min(fewest, heapStats().mimalloc.malloc_normal_count - before);
+    }
+    expect(fewest).toBeLessThan(5000);
+  });
+
+  // These move the query until https://github.com/oven-sh/WebKit/pull/724 lands.
+  test.each([
+    ["host", "b\uff1fx=1:81"],
+    ["hostname", "b\uff1fx=1"],
+    ["hostname", "b\uff03"],
+  ] as const)("%s = %j leaves the pairs of the query that the URL has", (part, value) => {
+    const u = new URL("http://a/?a=1&b=%20");
+    const sp = u.searchParams;
+    u[part] = value;
+    expect([...sp]).toEqual([...new URLSearchParams(u.search)]);
   });
 
   // N appends through a URL-bound URLSearchParams used to re-serialize and

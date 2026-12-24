@@ -15,9 +15,16 @@
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSModuleEnvironment.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSModuleNamespaceObject.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/SyntheticModuleRecord.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
+#include <wtf/ScopedLambda.h>
 #include "JSCommonJSExtensions.h"
 
 #include "PathInlines.h"
@@ -880,10 +887,107 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreloadModules,
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
+// Empty if the export stays as it is.
+static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* exports, const Identifier& name, JSValue current)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+
+    PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
+    bool isOwn = exports->methodTable()->getOwnPropertySlot(exports, globalObject, name, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isOwn) {
+        JSValue value = slot.getValue(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (value == current)
+            return {};
+        if (!value.isObject()) {
+            // process.title is another string each time it is read.
+            bool isSameValue = sameValue(globalObject, value, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            return isSameValue ? JSValue() : value;
+        }
+        // Module.wrapper is another object each time it is read.
+        if (slot.isCustom()) {
+            JSValue again = slot.getValue(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (again != value)
+                return {};
+        }
+        return value;
+    }
+
+    JSValue inherited = exports->get(globalObject, name);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (inherited == current)
+        return {};
+    // exportObjectProperties() binds the methods that an object inherits. Other exports were the object's own.
+    auto* bound = dynamicDowncast<JSBoundFunction>(current);
+    if (!bound || bound->boundThis() != exports)
+        return jsUndefined();
+    if (inherited == bound->targetFunction())
+        return {};
+    if (!inherited.isCallable())
+        return inherited;
+    RELEASE_AND_RETURN(scope, bindInheritedMethod(globalObject, exports, name, asObject(inherited)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The getters of a module can load other modules.
+    MarkedArgumentBuffer records;
+    auto* mocks = defaultGlobalObject(globalObject)->onLoadPlugins.virtualModules.get();
+    for (auto& entry : testFileModuleLoader(defaultGlobalObject(globalObject))->moduleMap().values()) {
+        auto* record = entry->record() ? dynamicDowncast<SyntheticModuleRecord>(entry->record()) : nullptr;
+        if (!record || !record->moduleEnvironmentMayBeNull())
+            continue;
+        String key = record->moduleKey().string();
+        if (!key.startsWith("node:"_s) || (mocks && (mocks->contains(key) || mocks->contains(key.substring("node:"_s.length())))))
+            continue;
+        records.append(record);
+    }
+
+    for (size_t i = 0; i < records.size(); i++) {
+        auto* record = uncheckedDowncast<SyntheticModuleRecord>(records.at(i).asCell());
+        auto* moduleNamespace = record->getModuleNamespace(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue defaultExport = moduleNamespace->get(globalObject, vm.propertyNames->defaultKeyword);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto* exports = defaultExport.getObject();
+        if (!exports)
+            continue;
+
+        auto* environment = record->moduleEnvironment();
+        for (auto& exportEntry : record->exportEntries().values()) {
+            const auto& name = exportEntry.exportName;
+            if (name == vm.propertyNames->defaultKeyword)
+                continue;
+            SymbolTableEntry::Fast variable = environment->symbolTable()->get(name.impl());
+            // An export that nothing has read yet is read off the object later.
+            JSValue current = variable.isNull() ? JSValue() : environment->variableAt(variable.scopeOffset()).get();
+            if (!current)
+                continue;
+
+            JSValue value = changedBuiltinExport(globalObject, exports, name, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!value)
+                continue;
+            moduleNamespace->overrideExportValue(globalObject, name, value);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        JSC::AOT::syncBuiltinExports(globalObject, [&](JSObject* exports, const Identifier& name, JSValue current) {
+            return changedBuiltinExport(globalObject, exports, name, current);
+        });
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+#endif
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 

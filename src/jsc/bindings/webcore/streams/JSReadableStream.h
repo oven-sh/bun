@@ -50,6 +50,8 @@ public:
     ReadableStreamState m_state { ReadableStreamState::Readable };
     // The Bun lazy-start mode; tells materializeIfNeeded() what to do.
     BunStreamMode m_bunMode { BunStreamMode::Default };
+    // Bun: that lazy start failed and was thrown to its consumer. cancel() then fulfills, where the Streams standard rejects with the stored error.
+    bool m_lazyStartFailed { false };
     // The tag for the ERASED m_controller below. Every switch over it is TOTAL.
     ControllerKind m_controllerKind { ControllerKind::None };
     // [[disturbed]]
@@ -83,7 +85,7 @@ public:
     // Bun extension state
 
     // `$bunNativePtr`: empty = not native; a JSCell = the JS{Blob,File,Bytes}Internal-
-    // ReadableStreamSource handle from Rust; jsNumber(-1) = detached.
+    // ReadableStreamSource handle from Rust. Set once: ReadableStream::source() borrows the wrapped source.
     JSC::WriteBarrier<JSC::Unknown> m_nativePtr;
     // The converted type:"direct" source. Non-null ⇔ type:"direct" AND not yet consumed.
     JSC::WriteBarrier<JSDirectStreamSource> m_directSource;
@@ -101,8 +103,15 @@ public:
     // Bun helpers
 
     // Runs the lazy-start thunk if any. Idempotent. MUST be the first thing every consumer
-    // does. userJS: YES (direct pull setup / native handle.start()).
-    void materializeIfNeeded(JSC::JSGlobalObject*);
+    // does. A start that fails leaves the stream errored and is thrown. userJS: YES (direct pull setup / native handle.start()).
+    void materializeIfNeeded(JSC::JSGlobalObject* globalObject)
+    {
+        if (m_bunMode == BunStreamMode::Default) [[likely]]
+            return;
+        materializeSlow(globalObject);
+    }
+    // For a consumer whose contract reports a source failure through the stream: a failed start is not thrown.
+    void materializeOrError(JSC::JSGlobalObject*);
 
     // The value the old `$bunNativePtr` DOMAttribute getter returned.
     JSC::JSValue nativePtrForJS() const
@@ -120,10 +129,10 @@ public:
             return {};
         return m_nativePtr.get(); // may be empty
     }
-    // Transferred to a node:stream Readable, drained as a Body, or detached: the handle is off limits.
+    // Transferred to a node:stream Readable or drained as a Body: the handle is off limits.
     bool nativeHandleDetached() const
     {
-        return m_transferred || m_consumedAsBody || (m_nativePtr.get().isInt32() && m_nativePtr.get().asInt32() == -1);
+        return m_transferred || m_consumedAsBody;
     }
     // Nothing has started or locked the native source: every byte is behind its handle, none in a controller's queue.
     bool hasPendingNativeSource() const
@@ -140,6 +149,7 @@ public:
 private:
     JSReadableStream(JSC::VM&, JSC::Structure*);
     void finishCreation(JSC::VM&);
+    void materializeSlow(JSC::JSGlobalObject*);
 };
 
 using JSReadableStreamConstructor = JSStreamConstructor<JSReadableStream>;

@@ -13,14 +13,15 @@ use crate::webcore::blob::{
     write_file_with_source_destination,
 };
 use crate::webcore::s3::credentials_jsc::copy_options;
-use crate::webcore::{Blob, BlobExt as _};
+use crate::webcore::{Blob, BlobExt as _, EncodingLabel, TextDecoder};
 use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
+use bun_core::{self, LosslessFrom, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
     JsThread, Strong,
@@ -28,10 +29,11 @@ use bun_jsc::{
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
 use bun_paths::{Path, portable};
+use bun_ptr::RefPtr;
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
-use bun_zip::{Compression, DosTime, Source as _};
+use bun_zip::{CodePage, Compression, DosTime, EntryKind, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
 
@@ -68,6 +70,7 @@ enum Contents {
         known: Known,
         /// Applied on the way out.
         gzip: Option<Level>,
+        reading: Reading,
         /// There is nothing left in a pipe for the next one.
         is_drained: Arc<AtomicBool>,
     },
@@ -86,6 +89,7 @@ impl Clone for Contents {
                 data,
                 known,
                 gzip,
+                reading,
                 is_drained,
             } => Self::Packed {
                 data: Located {
@@ -94,6 +98,7 @@ impl Clone for Contents {
                 },
                 known: *known,
                 gzip: *gzip,
+                reading: reading.clone(),
                 is_drained: Arc::clone(is_drained),
             },
             Self::Loose { files, recipe } => Self::Loose {
@@ -110,32 +115,48 @@ pub(crate) struct Archive {
 }
 
 /// The range of its store that `blob` covers, without its name and type. Free to cross threads.
-fn contents_of(blob: &Blob, global: &JSGlobalObject) -> Option<Blob> {
-    let contents = Blob::init_with_store(blob.store()?.clone(), global);
+fn contents_of(blob: &Blob) -> Option<Blob> {
+    let contents = Blob::init_with_store(blob.store()?.clone());
     contents.offset.set(blob.offset.get());
     contents.size.set(blob.size.get());
+    contents
+        .is_file_slice
+        .set(crate::webcore::blob::is_slice_of_its_own(blob));
     Some(contents)
 }
 
-struct BlobBytes(Blob);
+struct StoreRange {
+    store: RefPtr<Store>,
+    offset: u64,
+    size: u64,
+}
 
-impl AsRef<[u8]> for BlobBytes {
+impl AsRef<[u8]> for StoreRange {
     fn as_ref(&self) -> &[u8] {
-        self.0.shared_view()
+        self.store.view(self.offset, self.size)
     }
+}
+
+fn store_range(blob: &Blob) -> Option<StoreRange> {
+    Some(StoreRange {
+        store: blob.store()?.clone(),
+        offset: blob.offset.get(),
+        size: blob.size.get(),
+    })
 }
 
 fn file_range(blob: &Blob) -> Option<FileRange> {
     let store::Data::File(file) = &blob.store()?.data else {
         return None;
     };
+    let (offset, max_len) = crate::webcore::blob::part_to_copy(blob);
     Some(FileRange {
         location: match &file.pathlike {
             PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),
             PathOrFileDescriptor::Fd(fd) => Location::Fd(*fd),
         },
-        offset: blob.offset.get(),
-        max_len: blob.size.get(),
+        offset,
+        max_len,
     })
 }
 
@@ -236,12 +257,8 @@ impl Archive {
         {
             let mut formatter = formatter.indented();
             formatter.write_indent(writer).map_err(fmt_err)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>files<d>:<r> "),
-            )
-            .map_err(fmt_err)?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>files<d>:<r> ")
+                .map_err(fmt_err)?;
             formatter
                 .print_as::<W, ENABLE_ANSI_COLORS>(
                     jsc::FormatTag::Double,
@@ -336,9 +353,7 @@ fn detect(input: View<'_>) -> Fallible<Format> {
         Ok(false) => Ok(Format::Zip),
         Ok(true) | Err(Failure::Zip(_)) if skipped != 0 => Ok(Format::Tar),
         Ok(true) => Err(unrecognized.into()),
-        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => {
-            Err(unrecognized.into())
-        }
+        Err(Failure::Zip(error)) if error.problem == Problem::NoEnd => Err(unrecognized.into()),
         Err(error) => Err(error),
     }
 }
@@ -352,11 +367,144 @@ enum Method {
     Other,
 }
 
+#[derive(Clone, Copy)]
+enum NameEncoding {
+    Dos(CodePage),
+    Web(EncodingLabel),
+}
+
+impl NameEncoding {
+    /// Those of `TextDecoder` in which ASCII is itself, and all that Windows writes names in.
+    #[optimize(size)]
+    fn from_label(label: &[u8]) -> Option<Self> {
+        use EncodingLabel as Label;
+        let label = EncodingLabel::trim(label);
+        let number = |prefix: &[u8]| {
+            let (start, digits @ [_, _, _]) = label.split_at_checked(prefix.len())? else {
+                return None;
+            };
+            let number = bun_core::fmt::parse_unsigned::<u16>(digits, 10).ok();
+            number.filter(|_| start.eq_ignore_ascii_case(prefix))
+        };
+        let number_of_windows = number(b"cp");
+        let page = (number_of_windows.or_else(|| number(b"ibm"))).and_then(CodePage::with_number);
+        if let Some(page) = page {
+            return Some(Self::Dos(page));
+        }
+        let known = match number_of_windows {
+            Some(874) => Label::Windows874,
+            Some(932) => Label::ShiftJis,
+            Some(936) => Label::Gbk,
+            Some(949) => Label::EucKr,
+            Some(950) => Label::Big5,
+            _ => Label::which(label)?,
+        };
+        let has_ascii = !matches!(
+            known,
+            Label::Utf16Be | Label::Utf16Le | Label::Iso2022Jp | Label::Replacement
+        );
+        has_ascii.then_some(Self::Web(known))
+    }
+
+    #[optimize(size)]
+    fn decode(self, name: &[u8], out: &mut Vec<u8>) -> Result<(), Problem> {
+        let encoding = match self {
+            Self::Dos(page) => return page.decode(name, out),
+            Self::Web(encoding) => encoding,
+        };
+        let decoded =
+            TextDecoder::decode_strictly(encoding, name).map_err(|error| match error {
+                strings::ToUTF16Error::InvalidByteSequence => Problem::OtherEncoding,
+                strings::ToUTF16Error::OutOfMemory => bun_alloc::AllocError.into(),
+            })?;
+        *out = strings::to_utf8_list_with_type(core::mem::take(out), &decoded)?;
+        Ok(())
+    }
+}
+
+struct Password(Vec<u8>);
+
+impl AsRef<[u8]> for Password {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        bun_alloc::secure_zero(&mut self.0);
+    }
+}
+
+/// What a zip archive does not tell.
+#[derive(Clone, Default)]
+struct Reading {
+    password: Option<SharedBytes>,
+    encoding: Option<NameEncoding>,
+}
+
+impl Reading {
+    #[optimize(size)]
+    fn from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<Self> {
+        let get = |name: &str| JsResult::Ok(options.get(global, name)?.filter(|it| !it.is_null()));
+        let refuse = |why: &str| global.throw_invalid_arguments(format_args!("Archive: {why}"));
+        let mut reading = Self::default();
+        if let Some(password) = get("password")? {
+            let mut buffer = None;
+            if !password.is_string() && password.as_array_buffer(global).is_none() {
+                return Err(refuse("password option must be a string or a buffer"));
+            }
+            let bytes = try_to_vec(&get_entry_data(global, password, &mut buffer)?)?;
+            reading.password = Some(Arc::new(Password(bytes)));
+        }
+        if let Some(label) = get("encoding")? {
+            if !label.is_string() {
+                return Err(refuse("encoding option must be a string"));
+            }
+            let label = label.to_utf8(global)?;
+            reading.encoding = Some(NameEncoding::from_label(&label).ok_or_else(|| {
+                let label = bun_core::fmt::quote(&label);
+                let code = ErrorCode::ENCODING_NOT_SUPPORTED;
+                (global.err(code, format_args!("Unsupported encoding label {label}"))).throw()
+            })?);
+        }
+        Ok(reading)
+    }
+
+    /// The name of an option that is set
+    fn any(&self) -> Option<&'static str> {
+        let all = [
+            ("password", self.password.is_some()),
+            ("encoding", self.encoding.is_some()),
+        ];
+        all.into_iter().find(|it| it.1).map(|it| it.0)
+    }
+
+    fn refuse(&self, global: &JSGlobalObject) -> JsResult<()> {
+        match self.any() {
+            Some(name) => Err(global.throw_invalid_arguments(format_args!(
+                "Archive: {name} option is only for reading an existing zip archive"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn with_options<T>(self, run: impl FnOnce(zip::ReadOptions<'_>) -> T) -> T {
+        let decode = (self.encoding)
+            .map(|encoding| move |name: &[u8], out: &mut Vec<u8>| encoding.decode(name, out));
+        run(zip::ReadOptions {
+            password: self.password,
+            encoding: decode.as_ref().map(|it| it as _),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Options {
     format: Option<Format>,
     compress: Option<Method>,
     level: Option<JSValue>,
+    reading: Reading,
 }
 
 impl Options {
@@ -393,10 +541,16 @@ impl Options {
             b"zstd" => Method::Zstd,
             _ => Method::Other,
         });
+        let level = options.get_truthy(global, "level")?;
+        let reading = Reading::from_js(global, options)?;
+        if format == Some(Format::Tar) || compress.is_some() {
+            reading.refuse(global)?;
+        }
         Ok(Self {
             format,
             compress,
-            level: options.get_truthy(global, "level")?,
+            level,
+            reading,
         })
     }
 
@@ -497,11 +651,12 @@ fn dos_time_to_ms_in(time_zone: u32, time: DosTime) -> i64 {
 }
 
 impl Contents {
-    fn packed(data: Blob, known: Known, gzip: Option<Level>) -> Self {
+    fn packed(data: Blob, known: Known, gzip: Option<Level>, reading: Reading) -> Self {
         Self::Packed {
             data: Located::new(data),
             known,
             gzip,
+            reading,
             is_drained: Arc::default(),
         }
     }
@@ -529,24 +684,26 @@ impl Contents {
         expected: &str,
     ) -> JsResult<Self> {
         let known = options.format.map_or(Known::Nothing, Known::Claimed);
+        let expects_format = options.format.is_some() || options.reading.any().is_some();
 
         // For Blob, ref the existing store (zero-copy)
         if let Some(blob) = data.as_class_ref::<Blob>()
-            && let Some(data) = contents_of(&blob, global)
+            && let Some(data) = contents_of(&blob)
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
-                .or_else(|| options.format.map(|_| blob_of(Vec::new(), global)))
+                .or_else(|| expects_format.then(|| blob_of(Vec::new())))
         {
             let gzip = options.gzip_around(global, known, None)?;
-            return Ok(Self::packed(data, known, gzip));
+            return Ok(Self::packed(data, known, gzip, options.reading.clone()));
         }
 
         // For ArrayBuffer/TypedArray, copy the data
         if let Some(array_buffer) = data.as_array_buffer(global) {
             let gzip = options.gzip_around(global, known, None)?;
-            let data = blob_of(try_to_vec(array_buffer.slice())?, global);
-            return Ok(Self::packed(data, known, gzip));
+            let data = blob_of(try_to_vec(array_buffer.slice())?);
+            return Ok(Self::packed(data, known, gzip, options.reading.clone()));
         }
 
+        options.reading.refuse(global)?;
         let recipe = match options.format {
             Some(Format::Zip) => Recipe::Zip(zip::Settings {
                 compression: options.zip(global, Compression::Deflate(Level::DEFAULT))?,
@@ -674,18 +831,18 @@ impl Contents {
                 // What it has against the name should come up before anything is overwritten.
                 (Tarball::new().add(&name, b"-", None, now)).map_err(refused)?;
             }
-            let shared = blob.as_ref().and_then(|blob| contents_of(blob, global));
+            let shared = blob.as_ref().and_then(|blob| store_range(blob));
             files.push(NewFile {
                 name: name.into(),
                 origin: match (on_disk, shared, data) {
                     (Some(range), ..) => Origin::File(range),
-                    (None, Some(shared), _) => Origin::Memory(Arc::new(BlobBytes(shared))),
+                    (None, Some(shared), _) => Origin::Memory(Arc::new(shared)),
                     (None, None, Utf8Bytes::Owned(text)) => Origin::Memory(Arc::new(text)),
                     (None, None, data) => Origin::Memory(Arc::new(try_to_vec(&data)?)),
                 },
                 permissions: permissions.or_else(|| (is_zip && is_directory).then_some(0o755)),
                 modified: match &blob {
-                    Some(blob) if is_zip && blob.is_jsdom_file.get() => {
+                    Some(blob) if is_zip && blob.interface.get() == BlobInterface::File => {
                         blob.last_modified.get() as i64
                     }
                     _ => now,
@@ -715,9 +872,10 @@ impl Contents {
 
         Ok(match (tarball, recipe) {
             (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
-                blob_of(tarball.writer.finish(true).map_err(fail)?, global),
+                blob_of(tarball.writer.finish(true).map_err(fail)?),
                 Known::Certain(Format::Tar),
                 gzip,
+                Reading::default(),
             ),
             _ => Self::Loose {
                 files: files.into(),
@@ -776,8 +934,8 @@ impl Contents {
 }
 
 /// `Blob::init` makes no store for no bytes.
-fn blob_of(data: Vec<u8>, global: &JSGlobalObject) -> Blob {
-    Blob::init_with_store(Store::init(data), global)
+fn blob_of(data: Vec<u8>) -> Blob {
+    Blob::init_with_store(Store::init(data))
 }
 
 struct Span {
@@ -881,7 +1039,7 @@ fn zip_name(global: &JSGlobalObject, key: &[u8]) -> JsResult<Vec<u8>> {
         )));
     }
     if name.len() > usize::from(u16::MAX) {
-        let error = bun_zip::Problem::NameTooLong.into();
+        let error = Problem::NameTooLong.into();
         return Err(global.throw_value(error_to_js(global, &error)));
     }
     Ok(name)
@@ -942,6 +1100,7 @@ impl Archive {
         let path = path_from_js(global, path_arg)?;
 
         let mut options = Options::from_js(global, options.to_js())?;
+        options.reading.refuse(global)?;
         let contents = match data_arg.as_class_ref::<Archive>() {
             Some(archive) => archive.contents.with_options(global, &options)?,
             None => {
@@ -1133,7 +1292,6 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
 enum Operation {
     Extract {
         path: Box<[u8]>,
@@ -1191,14 +1349,22 @@ impl Opened {
     fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
         let input = match &data.on_disk {
             Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
-            None if !data.is_s3() => Input::Memory(Arc::new(BlobBytes(data.dupe()))),
+            None if !data.is_s3()
+                && let Some(range) = store_range(data) =>
+            {
+                Input::Memory(Arc::new(range))
+            }
             _ => return Ok(None),
         };
         Ok(Some(Self { input, known }))
     }
 
-    fn format(&self) -> Fallible<Format> {
-        (self.known.format()).map_or_else(|| detect(self.input.view()), Ok)
+    fn format(&self, reading: &Reading) -> Fallible<Format> {
+        let format = (self.known.format()).map_or_else(|| detect(self.input.view()), Ok)?;
+        match (format, reading.any()) {
+            (Format::Tar, Some(option)) => Err(Failure::OptionForZip(option)),
+            _ => Ok(format),
+        }
     }
 
     fn all<'a>(&'a self, buffer: &'a mut Vec<u8>) -> Fallible<&'a [u8]> {
@@ -1244,8 +1410,9 @@ impl Opened {
         path: &[u8],
         globs: Option<&[GlobPattern]>,
         restores_times: bool,
+        reading: Reading,
     ) -> Fallible<Outcome> {
-        let extracted = with_filter(globs, |filter| match self.format()? {
+        let extracted = with_filter(globs, |filter| match self.format(&reading)? {
             Format::Tar => {
                 let mut buffer = Vec::new();
                 extract::tarball(self.all(&mut buffer)?, path, filter, restores_times)
@@ -1257,7 +1424,10 @@ impl Opened {
                     bun_zip::Modified::Utc(ms) => ms,
                     bun_zip::Modified::Local(time) => dos_time_to_ms_in(*time_zone, time),
                 };
-                zip::extract(self.input, path, filter, restores_times.then_some(&to_ms))
+                reading.with_options(|options| {
+                    let to_ms = restores_times.then_some(&to_ms as _);
+                    zip::extract(self.input, path, filter, to_ms, options)
+                })
             }
         });
         match extracted {
@@ -1267,11 +1437,13 @@ impl Opened {
     }
 
     #[inline(never)]
-    fn files(self, globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
-        if self.format()? == Format::Tar {
+    fn files(self, globs: Option<&[GlobPattern]>, reading: Reading) -> Fallible<Vec<FileEntry>> {
+        if self.format(&reading)? == Format::Tar {
             return read_files_of_tar(self.all(&mut Vec::new())?, globs);
         }
-        let files = with_filter(globs, |filter| zip::read_files(self.input, filter))?;
+        let files = with_filter(globs, |filter| {
+            reading.with_options(|options| zip::read_files(self.input, filter, options))
+        })?;
         let files = files.into_iter().map(|file| FileEntry {
             path: file.name.into(),
             data: file.data,
@@ -1304,7 +1476,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         let path = bun_archive::display_path(entry)?;
         if let Some(globs) = globs {
             // All that `extract()` selects, and what is asked for by its key.
-            let destination = extract::destination_of(&path, false)?;
+            let destination = extract::destination_of(&path, EntryKind::File)?;
             let verdict = match destination.map(|it| judge(globs, &it)) {
                 None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
                 Some(verdict) => verdict,
@@ -1314,7 +1486,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             }
         }
         let path = Box::from(path);
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();
@@ -1391,13 +1563,13 @@ impl NewArchiveFile<'_> {
     fn create(&self) -> bun_sys::Result<File> {
         let path = self.path_to_open();
         creating_parents(&mut { self.mkdirp }, path, || {
-            self.create_at(Fd::cwd(), path, 0)
+            self.create_at(Fd::cwd(), path)
         })
     }
 
     #[optimize(size)]
-    fn create_at(&self, dir: Fd, path: &[u8], flags: i32) -> bun_sys::Result<File> {
-        let flags = flags | O::CREAT | O::WRONLY;
+    fn create_at(&self, dir: Fd, path: &[u8]) -> bun_sys::Result<File> {
+        let flags = O::CREAT | O::WRONLY;
         let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
             return File::openat(dir, path, flags | O::TRUNC, self.mode());
         };
@@ -1521,16 +1693,7 @@ impl NewArchiveFile<'_> {
     #[optimize(size)]
     fn copy(&self, draft: &File, len: u64, dir: &Dir, name: &ZStr) -> Fallible<u64> {
         draft.seek_to(0).map_err(Failure::Write)?;
-        // It can have become something else in the meantime.
-        #[cfg(unix)]
-        const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
-        #[cfg(windows)]
-        const FLAGS: i32 = 0;
-        let file = (self.create_at(dir.fd(), name, FLAGS)).map_err(Failure::Write)?;
-        if cfg!(unix) && !file.stat().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
-            let err = bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write);
-            return Err(Failure::Write(err));
-        }
+        let file = (self.create_at(dir.fd(), name)).map_err(Failure::Write)?;
         let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
         match bun_sys::copy_file(draft.fd(), file.fd()) {
             // `copy_file_range()` can take what it cannot do for the end of the file.
@@ -1560,7 +1723,6 @@ struct Task {
     outcome: Fallible<Outcome>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct TaskJs {
     promise: JSPromiseStrong,
     /// Of a write to S3.
@@ -1611,15 +1773,21 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
-                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
-                _ => true,
-            },
+            Format::Zip => {
+                let kind = match pack::is_directory(name) {
+                    true => EntryKind::Directory,
+                    false => EntryKind::File,
+                };
+                match extract::destination_of(name, kind) {
+                    Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                    _ => true,
+                }
+            }
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
                     && !strings::contains_char(name, 0)
-                    && extract::destination_of(name, false)
+                    && extract::destination_of(name, EntryKind::File)
                         .is_ok_and(|it| it.as_deref() == Some(name));
                 !is_plain || match_glob_patterns(globs, name)
             }
@@ -1641,9 +1809,13 @@ impl Task {
     fn read(
         &self,
         globs: Option<&[GlobPattern]>,
-        read: impl FnOnce(Opened) -> Fallible<Outcome>,
+        read: impl FnOnce(Opened, Reading) -> Fallible<Outcome>,
     ) -> Fallible<Outcome> {
-        self.open(globs)?.map_or(Ok(Outcome::NotReadYet), read)
+        let reading = match &self.contents {
+            Contents::Packed { reading, .. } => reading.clone(),
+            Contents::Loose { .. } => Reading::default(),
+        };
+        (self.open(globs)?).map_or(Ok(Outcome::NotReadYet), |opened| read(opened, reading))
     }
 
     fn make(&self) -> Fallible<Outcome> {
@@ -1745,11 +1917,15 @@ impl Task {
                 restores_times,
             } => {
                 let globs = globs.as_deref();
-                self.read(globs, |opened| opened.extract(path, globs, *restores_times))
+                self.read(globs, |opened, reading| {
+                    opened.extract(path, globs, *restores_times, reading)
+                })
             }
             Operation::Files { globs } => {
                 let globs = globs.as_deref();
-                self.read(globs, |opened| opened.files(globs).map(Outcome::Files))
+                self.read(globs, |opened, reading| {
+                    opened.files(globs, reading).map(Outcome::Files)
+                })
             }
             Operation::Blob => self.make(),
             Operation::Bytes => match self.make()? {
@@ -1842,7 +2018,7 @@ impl Task {
             Outcome::Bytes(bytes) if matches!(self.operation, Operation::Bytes) => {
                 return JSValue::create_buffer(global, bytes);
             }
-            Outcome::Bytes(bytes) => blob_of(bytes, global),
+            Outcome::Bytes(bytes) => blob_of(bytes),
             Outcome::Ready => self.ready_blob().to_blob(),
         };
         let Operation::WriteToBlob {
@@ -1935,7 +2111,7 @@ impl ReadBytesHandler for WaitingForBytes {
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {
-                    *data = Located::new(blob_of(bytes, global));
+                    *data = Located::new(blob_of(bytes));
                 }
                 let cx = global.js_thread(global.bun_vm().context_of(self.context));
                 bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);
@@ -1954,8 +2130,8 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
     let map = JSMap::create(global);
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
     for entry in files {
-        let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
-        blob.is_jsdom_file.set(true);
+        let blob = Blob::create_with_bytes_and_allocator(entry.data, false);
+        blob.interface.set(BlobInterface::File);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {
             Modified::Ms(ms) => ms,
@@ -1975,6 +2151,9 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
         Failure::Zip(error) => error,
         Failure::Read(err) | Failure::Write(err) => return err.to_js(global),
         Failure::Alloc(_) => return global.create_out_of_memory_error(),
+        Failure::OptionForZip(_) => {
+            return (global.err(ErrorCode::INVALID_ARG_VALUE, format_args!("{error}"))).to_js();
+        }
         error => return global.create_error_instance(format_args!("{error}")),
     };
     let (code, what) = match error.problem.kind() {
@@ -1982,6 +2161,12 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
         Kind::UnsupportedFeature => (
             ErrorCode::ZIP_UNSUPPORTED_FEATURE,
             "unsupported ZIP feature",
+        ),
+        Kind::MissingPassword => (ErrorCode::ZIP_MISSING_PASSWORD, "missing ZIP password"),
+        Kind::InvalidPassword => (ErrorCode::ZIP_INVALID_PASSWORD, "invalid ZIP password"),
+        Kind::InvalidEncodedData => (
+            ErrorCode::ENCODING_INVALID_ENCODED_DATA,
+            "The encoded data was not valid",
         ),
         Kind::CorruptEntry => (ErrorCode::ZIP_ENTRY_CORRUPT, "ZIP entry is corrupt"),
         Kind::EntryTooLarge => (
@@ -1999,11 +2184,17 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
 
 /// One pattern of the `glob` option.
 pub(crate) struct GlobPattern {
-    /// It started with `!`, which isn't part of `glob`.
-    is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
-    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
-    folded: Option<glob::Prepared<Box<[u8]>>>,
+    effect: Effect,
+}
+
+enum Effect {
+    Includes,
+    /// It started with `!`, which isn't part of `glob`.
+    Excludes {
+        /// For what is [`extract::folded`]. Only where file systems usually ignore case.
+        folded: Option<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -2011,29 +2202,38 @@ const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
-        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        let mut pattern = positive.unwrap_or(pattern);
         while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
             pattern = rest;
         }
         GlobPattern {
-            is_negative,
             glob: glob::Prepared::new(pattern.into()),
-            // `[A-Z]` is there to tell case apart.
-            folded: Some(pattern)
-                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
-                .filter(|it| !strings::contains_char(it, b'['))
-                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+            effect: match positive {
+                None => Effect::Includes,
+                Some(_) => Effect::Excludes {
+                    // `[A-Z]` is there to tell case apart.
+                    folded: Some(pattern)
+                        .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
+                        .filter(|it| !strings::contains_char(it, b'['))
+                        .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+                },
+            },
         }
     }
 
     fn excludes(&self, pathname: &[u8]) -> bool {
-        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+        matches!(self.effect, Effect::Excludes { .. })
+            && !self.glob.pattern().is_empty()
+            && self.glob.r#match(pathname).matches()
     }
 }
 
 fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
     let mut folded = None;
-    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    let mut folded_patterns = patterns.iter().filter_map(|it| match &it.effect {
+        Effect::Includes => None,
+        Effect::Excludes { folded } => folded.as_ref(),
+    });
     if USUALLY_IGNORES_CASE
         && folded_patterns.any(|pattern| {
             let folded = folded.get_or_insert_with(|| extract::folded(pathname));
@@ -2059,7 +2259,7 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     let mut matches_positive = false;
 
     for pattern in patterns {
-        if pattern.is_negative {
+        if let Effect::Excludes { .. } = pattern.effect {
             // Negative pattern - if it matches, exclude the file
             if pattern.excludes(pathname) {
                 return false;

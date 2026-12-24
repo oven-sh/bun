@@ -1,9 +1,8 @@
 
 import { availableParallelism } from "node:os";
-import { existsSync } from "node:fs";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
-import { build, buildWithNodeGyp, isBuilt, parseBindingGyp, warmNodeGyp } from "./harness";
+import { join, resolve } from "node:path";
+import { isCI, isWindows } from "../../harness";
+import { buildWithNodeGyp, isBuilt, linkWindowsImageCache, tryBuildFast, warmNodeGyp } from "./harness";
 
 const dirs = [...new Set(process.argv.slice(2).map(dir => resolve(dir)))];
 if (dirs.length === 0) {
@@ -12,6 +11,13 @@ if (dirs.length === 0) {
 }
 
 const started = performance.now();
+if (isWindows && isCI) {
+  try {
+    linkWindowsImageCache(process.env.LOCALAPPDATA!);
+  } catch (error) {
+    console.error("prebuild: node-gyp will download its headers:", error);
+  }
+}
 const pending = (await Promise.all(dirs.map(async dir => ((await isBuilt(dir)) ? null : dir)))).filter(
   (dir): dir is string => dir !== null,
 );
@@ -20,71 +26,50 @@ console.log(`prebuild: ${pending.length}/${dirs.length} addon(s) to build`);
 let built = 0;
 const failed: string[] = [];
 
-if (pending.length) {
-  if (process.platform !== "win32") {
-    await warmNodeGyp();
-    const width = Math.max(2, Math.min(8, availableParallelism()));
-    let next = 0;
-    const worker = async () => {
-      for (;;) {
-        const dir = pending[next++];
-        if (dir === undefined) return;
-        try {
-          await build(dir);
-          built++;
-        } catch (error) {
-          failed.push(dir);
-          console.error(`prebuild: ${dir} failed:`, error);
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(width, pending.length) }, worker));
-  } else {
-    const combinedDir = join(import.meta.dir, ".prebuild");
-    await mkdir(combinedDir, { recursive: true });
-    const targets: { target_name: string; sources: string[]; defines?: string[] }[] = [];
-    const copies: { from: string; to: string }[] = [];
-    for (const dir of pending) {
-      const parsed = await parseBindingGyp(dir);
-      if (parsed === null) {
-        failed.push(dir); // not the trivial shape — its do.test.ts builds it alone
-        continue;
-      }
-      const ns = relative(join(import.meta.dir, "test"), dir)
-        .replaceAll("/", "_")
-        .replaceAll("\\", "_");
-      for (const target of parsed) {
-        const name = `${ns}__${target.target_name}`;
-        targets.push({
-          target_name: name,
-          sources: target.sources.map(source => relative(combinedDir, join(dir, source)).replaceAll("\\", "/")),
-          ...(target.defines ? { defines: target.defines } : {}),
-        });
-        copies.push({
-          from: join(combinedDir, "build", "Debug", `${name}.node`),
-          to: join(dir, "build", "Debug", `${target.target_name}.node`),
-        });
-      }
+let warmed: Promise<void> | undefined;
+let withNodeGyp = 0;
+
+async function buildOne(dir: string) {
+  try {
+    if (!(await tryBuildFast(dir))) {
+      withNodeGyp++;
+      await (warmed ??= warmNodeGyp());
+      await buildWithNodeGyp(dir);
     }
-    if (targets.length) {
-      await writeFile(join(combinedDir, "binding.gyp"), JSON.stringify({ targets }, null, 2));
-      try {
-        await buildWithNodeGyp(combinedDir);
-        for (const { from, to } of copies) {
-          if (!existsSync(from)) throw new Error(`combined build did not produce ${basename(from)}`);
-          await mkdir(dirname(to), { recursive: true });
-          await copyFile(from, to);
-        }
-        built += pending.length - failed.length;
-      } catch (error) {
-        console.error("prebuild: combined node-gyp build failed; tests will build their own:", error);
-        failed.push(...pending.filter(dir => !failed.includes(dir)));
-      }
-    }
+    built++;
+  } catch (error) {
+    failed.push(dir);
+    console.error(`prebuild: ${dir} failed:`, error);
   }
 }
 
+// On a new Windows machine the first run of node-gyp takes 25 s longer, most of it in MSBuild. That would count
+// against the limit of the next test that needs one.
+async function runNodeGypOnce() {
+  const dir = join(import.meta.dir, ".prebuild");
+  try {
+    await Bun.write(join(dir, "empty.cc"), "#include <node.h>\n#include <uv.h>\n");
+    await Bun.write(join(dir, "binding.gyp"), `{ "targets": [{ "target_name": "empty", "sources": ["empty.cc"] }] }`);
+    await (warmed ??= warmNodeGyp());
+    await buildWithNodeGyp(dir);
+  } catch (error) {
+    console.error("prebuild: node-gyp did not run to its end:", error);
+  }
+}
+
+// A node-gyp that finds the header cache half filled installs over it, so one addon goes first.
+const [first, ...others] = pending;
+if (first) await buildOne(first);
+const once = first && isWindows && isCI && withNodeGyp === 0 ? runNodeGypOnce() : undefined;
+const rest = others.values();
+await Promise.all(
+  Array.from({ length: Math.max(2, Math.min(8, availableParallelism())) }, async () => {
+    for (const dir of rest) await buildOne(dir);
+  }),
+);
+await once;
+
 const seconds = ((performance.now() - started) / 1000).toFixed(1);
 console.log(
-  `prebuild: ${built} built, ${dirs.length - pending.length} already built, ${failed.length} left to their tests, in ${seconds}s`,
+  `prebuild: ${built} built, ${withNodeGyp} given to node-gyp, ${dirs.length - pending.length} already built, ${failed.length} left to their tests, in ${seconds}s`,
 );

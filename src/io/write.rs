@@ -109,13 +109,13 @@ impl<B: AsRef<[u8]>> FixedBufferStream<B> {
 
     /// Read up to `out.len()` bytes from the current position, advancing it.
     /// Returns the number of bytes read (may be `< out.len()` at EOF).
-    pub fn read_all(&mut self, out: &mut [u8]) -> Result<usize> {
+    pub fn read_all(&mut self, out: &mut [u8]) -> usize {
         let buf = self.buffer.as_ref();
         let avail = buf.len().saturating_sub(self.pos);
         let n = avail.min(out.len());
         out[..n].copy_from_slice(&buf[self.pos..self.pos + n]);
         self.pos += n;
-        Ok(n)
+        n
     }
 
     /// Read exactly `out.len()` bytes from the current position, advancing it.

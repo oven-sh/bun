@@ -1,5 +1,5 @@
 import { deriveFeatureEdges } from "./edges.ts";
-import { isUnwindRecordOf, onlyReturns, sortedUnique } from "./entry-points.ts";
+import { isUnwindRecordOf, onlyReturns, sortedUnique, type BuiltinFunctions } from "./entry-points.ts";
 import { isOutsideCompiledPrograms } from "./features.ts";
 import { findEdge, propagateFeatureSets, reach, type SectionGraph } from "./graph.ts";
 import {
@@ -264,6 +264,9 @@ function bytesOfSets(
   return bytes;
 }
 
+// What built-in functions come to lies together, however little each of it is: a program uses few of them.
+const hasFunctions = (members: number[]) => members.length > 0 && members.at(-1)! >= featureIndexLimit;
+
 function joinSmallSets(
   graph: SectionGraph,
   exactSetOf: Uint32Array,
@@ -284,7 +287,8 @@ function joinSmallSets(
   );
   const joinedSet = Uint32Array.from(sets.keys());
   for (let set = 1; set < sets.length; set++) {
-    if (bytes[set]! >= smallestGroupBytes) continue;
+    // A host function is refused by its address, so what one feature alone has leaves with that feature.
+    if (bytes[set]! >= smallestGroupBytes || sets[set]!.length === 1 || hasFunctions(sets[set]!)) continue;
     const superset = largeSets.find(({ members }) => sets[set]!.every(member => members.has(member)));
     if (superset !== undefined) joinedSet[set] = superset.set;
   }
@@ -302,7 +306,8 @@ function orderGroups(
   const bytes = bytesOfSets(graph, setOf, sets.length, isMovable);
   const groups: Group[] = [];
   for (let set = 1; set < sets.length; set++) {
-    if (bytes[set]! >= smallestGroupBytes) groups.push({ set, bytes: bytes[set]! });
+    const smallest = hasFunctions(sets[set]!) ? 1 : smallestGroupBytes;
+    if (bytes[set]! >= smallest) groups.push({ set, bytes: bytes[set]! });
   }
   groups.sort(
     (a, b) =>
@@ -337,6 +342,55 @@ function checkMinimumSizes(
   return { removableBytes, featuresNearMinimum, failures };
 }
 
+/** `byFeatures` with the built-in functions cut from their tables. Who refers to what is judged without that. */
+export function cutFunctions(byFeatures: Partition, input: PartitionInput, functions: BuiltinFunctions): Partition {
+  const { graph, model, isMovable } = input;
+  const edgeKind = byFeatures.edgeKind.slice();
+  const isSoftEntry = new Uint8Array(graph.count);
+  const isCut = new Set<number>();
+  for (const [referrer, entry] of functions.references) {
+    const edge = findEdge(graph, referrer, entry);
+    if (edge === -1 || edgeKind[edge] !== EdgeKind.Ordinary) continue;
+    edgeKind[edge] = EdgeKind.Soft;
+    isCut.add(entry);
+  }
+  for (let edge = 0; edge < edgeKind.length; edge++) {
+    if (edgeKind[edge] === EdgeKind.Soft) isSoftEntry[graph.successors[edge]!] = 1;
+  }
+  const isRetained = reach(graph, nodesWith(byFeatures.isRoot), edgeKind);
+  const seeds = new Map(byFeatures.seeds);
+  for (const entry of isCut) {
+    const features = seeds.get(entry) ?? [];
+    seeds.set(entry, [...features, featureIndexLimit + functions.groupOfEntry.get(entry)!]);
+  }
+  const memberLimit = featureIndexLimit + functions.groups.length;
+  const { setOf: exactSetOf, sets } = propagateFeatureSets(graph, seeds, edgeKind, isRetained, memberLimit);
+  const layoutRank = Uint16Array.from({ length: memberLimit }, (_, member) =>
+    member < featureIndexLimit ? byFeatures.layoutRank[member]! : model.features.length + member - featureIndexLimit,
+  );
+  const setRanks = rankSets(sets, layoutRank);
+  const setOf = joinSmallSets(graph, exactSetOf, sets, setRanks, isSoftEntry);
+  const groups = orderGroups(graph, setOf, sets, setRanks, isMovable);
+  return {
+    ...byFeatures,
+    isRetained,
+    exactSetOf,
+    setOf,
+    sets,
+    edgeKind,
+    layoutRank,
+    ...groups,
+    groupsOutsidePrograms: countGroupsOutsidePrograms(model, groups.groups, sets),
+    functionGroups: functions.groups,
+  };
+}
+
+function countGroupsOutsidePrograms(model: FeatureModel, groups: Group[], sets: number[][]): number {
+  const outsidePrograms = new Set(model.features.filter(isOutsideCompiledPrograms).map(feature => feature.index));
+  const firstGroupInPrograms = groups.findIndex(({ set }) => sets[set]!.some(feature => !outsidePrograms.has(feature)));
+  return firstGroupInPrograms < 0 ? groups.length : firstGroupInPrograms;
+}
+
 export function partition(input: PartitionInput): Partition {
   const { graph, entryPoints, model, isMovable, isCode } = input;
   const exportFeatures = model.features
@@ -365,8 +419,6 @@ export function partition(input: PartitionInput): Partition {
   const setRanks = rankSets(sets, layoutRank);
   const setOf = joinSmallSets(graph, exactSetOf, sets, setRanks, isSoftEntry);
   const { groups, groupOfSet } = orderGroups(graph, setOf, sets, setRanks, isMovable);
-  const outsidePrograms = new Set(model.features.filter(isOutsideCompiledPrograms).map(feature => feature.index));
-  const firstGroupInPrograms = groups.findIndex(({ set }) => sets[set]!.some(feature => !outsidePrograms.has(feature)));
   const minimumSizes = checkMinimumSizes(graph, model, groups, sets);
   const { removableBytes, featuresNearMinimum } = minimumSizes;
   return {
@@ -381,7 +433,8 @@ export function partition(input: PartitionInput): Partition {
     edges,
     layoutRank,
     groups,
-    groupsOutsidePrograms: firstGroupInPrograms < 0 ? groups.length : firstGroupInPrograms,
+    groupsOutsidePrograms: countGroupsOutsidePrograms(model, groups, sets),
+    functionGroups: [],
     groupOfSet,
     removableBytes,
     featuresNearMinimum,

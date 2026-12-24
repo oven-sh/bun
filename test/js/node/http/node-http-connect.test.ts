@@ -230,10 +230,16 @@ describe("HTTP server CONNECT", () => {
 
     // A loopback port with no listener, so the upstream connect is refused
     // without DNS. The established connection keeps the port bound, so a
-    // concurrent listen(0) can't claim it during the test.
+    // concurrent listen(0) can't claim it during the test. localAddress has
+    // bind() choose it: a port that connect() chose, Linux may also choose for
+    // the upstream socket, which then connects to itself.
     await using sink = net.createServer();
     await once(sink.listen(0, "127.0.0.1"), "listening");
-    const holder = net.connect((sink.address() as AddressInfo).port, "127.0.0.1");
+    const holder = net.connect({
+      port: (sink.address() as AddressInfo).port,
+      host: "127.0.0.1",
+      localAddress: "127.0.0.1",
+    });
     await once(holder, "connect");
     const target = `127.0.0.1:${holder.localPort}`;
 
@@ -3182,3 +3188,43 @@ test("only a CONNECT or a body-less Upgrade request gets a 'head' Buffer from th
     Object.fromEntries(Object.entries(cases).map(([url, [, , head]]) => [url, head])),
   );
 });
+
+// As in Node.js, and like every other net.Socket.
+test.each(["connect", "upgrade"] as const)(
+  "destroy() over unread input resets the connection of a '%s' socket",
+  async event => {
+    const requests = {
+      connect: "CONNECT example.com:80 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+      upgrade: "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n",
+    };
+    await using server = http.createServer();
+    server.on(event, (_request, socket: Duplex) => {
+      socket.on("error", () => {});
+      socket.write(ESTABLISHED);
+      client.once("data", () => {
+        // Called before the server gets back to its loop, so it has not read these bytes.
+        client.write("unread", () => {
+          socket.write(Buffer.alloc(16 * 1024 * 1024, "t"));
+          socket.destroy();
+          destroyed.resolve();
+        });
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const destroyed = Promise.withResolvers<void>();
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    client.write(requests[event]);
+    const events: string[] = [];
+    client.on("error", (error: NodeJS.ErrnoException) => events.push(error.code!));
+    client.on("end", () => events.push("end"));
+    const closed = new Promise<void>(resolve => client.once("close", () => resolve()));
+    client.resume();
+    await destroyed.promise;
+    // macOS 26 can lose a reset that is sent while data is on its way, from Node.js too. One that arrived shows within a
+    // few turns of the loop. Otherwise a byte to the connection, which the server has closed by now, draws another.
+    for (let turns = 0; turns < 1000 && !client.destroyed; turns++) await new Promise(resolve => setImmediate(resolve));
+    if (!client.destroyed) client.write("?");
+    await closed;
+    expect(events).toEqual(["ECONNRESET"]);
+  },
+);

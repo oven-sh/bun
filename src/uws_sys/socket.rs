@@ -9,14 +9,18 @@
 //! Shape: `InternalSocket` is a `Copy` tagged reference, passed by value, and all `NewSocketHandler` methods take `&self`.
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_uint, c_void};
+#[cfg(not(windows))]
+use core::ffi::c_int;
+use core::ffi::{c_uint, c_void};
 use core::mem::size_of;
 use core::net::SocketAddr;
 use core::ptr::NonNull;
 
 use bun_core::Fd;
 
-use crate::{CloseCode, ConnectingSocket, QueuedInput, us_bun_verify_error_t, us_socket_t};
+use crate::{
+    CloseCode, ConnectingSocket, QueuedInput, SniAnswer, us_bun_verify_error_t, us_socket_t,
+};
 
 bun_core::declare_scope!(uws, visible);
 
@@ -309,6 +313,11 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// Over TCP: whether unread input would make a close a reset, which loses what the kernel has yet to send.
+    pub fn close_would_drop_output(&self) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.close_would_drop_output())
+    }
+
     /// What the read side holds right now, without waiting for the loop to
     /// poll. Transports the loop does not `recv()` report nothing queued.
     pub fn queued_input(&self) -> QueuedInput {
@@ -319,7 +328,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
-    pub fn get_verify_error(&self) -> us_bun_verify_error_t {
+    pub fn get_verify_error(&self) -> us_bun_verify_error_t<'static> {
         self.with_open_ssl(crate::ssl::us_ssl_socket_verify_error_from_ssl)
             .unwrap_or_default()
     }
@@ -354,7 +363,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             connected s => s.close(code),
             connecting c => c.close(),
             detached => {},
-            transport t => t.close(),
+            transport t => {
+                // Deliver no data behind a forceful close.
+                if IS_SSL && code != CloseCode::Normal {
+                    t.shutdown_read();
+                }
+                t.close()
+            },
         )
     }
 
@@ -370,6 +385,14 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         match self.socket {
             InternalSocket::Connected(s) => s.close_now(),
             _ => self.close(CloseCode::FastShutdown),
+        }
+    }
+
+    /// `CloseCode::Failure` with a FIN ahead of the reset where possible: see `us_socket_close_fin_then_reset`.
+    pub fn close_fin_then_reset(&self) {
+        match self.socket {
+            InternalSocket::Connected(s) => s.close_fin_then_reset(),
+            _ => self.close(CloseCode::Failure),
         }
     }
 
@@ -564,12 +587,12 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     }
 
     /// Resume a handshake suspended by an asynchronous SNICallback.
-    pub fn sni_resolve(&self, ctx: Option<bun_boringssl_sys::OwnedSslCtx>, error: bool) {
+    pub fn sni_resolve(&self, answer: SniAnswer) {
         if let InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) = self.socket {
-            return s.sni_resolve(ctx, error);
+            return s.sni_resolve(answer);
         }
-        let waited =
-            self.with_open_ssl(|ssl| crate::ssl::us_ssl_sni_resolve(ssl, ctx, c_int::from(error)));
+        let (ctx, error) = answer.into_ffi();
+        let waited = self.with_open_ssl(|ssl| crate::ssl::us_ssl_sni_resolve(ssl, ctx, error));
         if waited.is_some_and(|waited| waited != 0) {
             // Drives the handshake again.
             self.flush();

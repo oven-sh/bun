@@ -9,8 +9,10 @@ use core::fmt;
 use bun_alloc::Arena as Bump;
 use bun_ast::Log;
 use bun_collections::bit_set::{ArrayBitSet, num_masks_for};
-use bun_collections::{ArrayHashMap, StringArrayHashMap, VecExt};
+use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap, VecExt};
 use bun_core::{StackCheck, strings};
+
+use crate::comments::Comments;
 
 // ───────────────────────────── re-exports ─────────────────────────────
 //
@@ -19,7 +21,7 @@ use bun_core::{StackCheck, strings};
 /// `bun.ast.Index` — bundler source-file index. Hoisted into
 /// `bun_options_types` to keep css below the parser tier.
 use bun_ast::Index as SrcIndex;
-type SymbolList = Vec<bun_ast::Symbol>;
+type SymbolList<'bump> = Vec<bun_ast::Symbol<'bump>>;
 use bun_ast::{ImportKind, ImportRecord};
 
 pub use crate::compat::{self, Feature};
@@ -147,15 +149,6 @@ impl VendorPrefix {
 pub use crate::SourceLocation;
 
 impl SourceLocation {
-    pub(crate) fn to_logger_location(self, file: &[u8]) -> bun_ast::Location {
-        bun_ast::Location {
-            file: Box::from(file),
-            line: i32::try_from(self.line).expect("int cast"),
-            column: i32::try_from(self.column).expect("int cast"),
-            ..Default::default()
-        }
-    }
-
     /// Create a new ParseError at this location for an unexpected token
     pub(crate) fn new_unexpected_token_error(
         self,
@@ -259,6 +252,12 @@ pub trait EnumProperty: Sized + Copy + Into<&'static str> {
 /// closing token was found, `false` if the end of input was reached first
 /// (the block is unclosed).
 fn consume_until_end_of_block(block_type: BlockType, tokenizer: &mut Tokenizer) -> bool {
+    if let (BlockType::CurlyBracket, Some(b'}')) | (BlockType::Parenthesis, Some(b')')) =
+        (block_type, tokenizer.next_byte())
+    {
+        tokenizer.advance(1);
+        return true;
+    }
     let mut stack = SmallList::<BlockType, 16>::with_one(block_type);
 
     while let Ok(tok) = tokenizer.next() {
@@ -342,9 +341,17 @@ fn parse_custom_at_rule_prelude<'bump, T: CustomAtRuleParser<'bump>>(
         }
     }
 
-    options.warn(&input.new_error(BasicParseErrorKind::at_rule_invalid(name)));
     input.skip_whitespace();
-    let tokens = TokenListFns::parse(input, options, 0)?;
+    let start = input.state();
+    // esbuild bundles no `url()` in a prelude, but in `@function --f(--a: url(a.png))` it is a value that gets loaded.
+    let has_values = input
+        .expect_function()
+        .is_ok_and(|it| it.starts_with(b"--"));
+    input.reset(&start);
+    let tokens = match has_values {
+        true => TokenListFns::parse(input, options, 0)?,
+        false => input.parse_with_raw_url_tokens(|i| TokenListFns::parse(i, options, 0))?,
+    };
     Ok(AtRulePrelude::Unknown { name, tokens })
 }
 
@@ -831,8 +838,8 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
         if !this.track_layers_and_imports {
             return;
         }
-        if amount > 0 {
-            this.anon_layer_count += u32::try_from(amount).expect("int cast");
+        if let Ok(amount) = u32::try_from(amount) {
+            this.anon_layer_count += amount;
         } else {
             this.anon_layer_count -= amount.unsigned_abs();
         }
@@ -846,7 +853,6 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
 
 pub enum AtRulePrelude<'bump, T> {
     FontFace,
-    FontFeatureValues,
     FontPaletteValues(DashedIdent<'bump>),
     CounterStyle(CustomIdent<'bump>),
     Import {
@@ -875,7 +881,7 @@ pub enum AtRulePrelude<'bump, T> {
         prefix: VendorPrefix,
     },
     Page(Vec<PageSelector<'bump>>),
-    MozDocument,
+    MozDocument(&'bump [u8]),
     Layer(SmallList<LayerName<'bump>, 1>),
     Container {
         name: Option<ContainerName<'bump>>,
@@ -902,7 +908,7 @@ impl<T> AtRulePrelude<'_, T> {
             AtRulePrelude::Media(_)
                 | AtRulePrelude::Supports(_)
                 | AtRulePrelude::Container { .. }
-                | AtRulePrelude::MozDocument
+                | AtRulePrelude::MozDocument(_)
                 | AtRulePrelude::Layer(_)
                 | AtRulePrelude::StartingStyle
                 | AtRulePrelude::Scope { .. }
@@ -980,20 +986,20 @@ impl<'a, 'bump, AtRuleParserT: CustomAtRuleParser<'bump>>
 
 /// Whether the declarations of one block may use `composes`.
 #[derive(Clone, Copy)]
-pub enum ComposesState {
-    /// The block belongs to a rule whose selector is the single class `class`.
+pub enum ComposesState<'bump> {
+    /// The block belongs to a rule whose selectors are the single classes `classes`.
     Allow {
         loc: SourceLocation,
-        class: ast::Ref,
+        classes: &'bump [ast::Ref],
     },
     DisallowNested(SourceLocation),
     DisallowNotSingleClass(SourceLocation),
     DisallowEntirely,
 }
 
-impl ComposesState {
+impl ComposesState<'_> {
     /// The state of a block nested in a block with this state.
-    fn nested(self) -> ComposesState {
+    fn nested(self) -> Self {
         match self {
             ComposesState::Allow { loc, .. } => ComposesState::DisallowNested(loc),
             state => state,
@@ -1003,14 +1009,14 @@ impl ComposesState {
 
 /// Dispatch trait for `parse_declaration_impl`. Implemented by `NestedRuleParser`.
 pub trait ComposesCtx<'bump> {
-    fn composes_state(&self) -> ComposesState;
+    fn composes_state(&self) -> ComposesState<'bump>;
     fn record_composes(&mut self, class: ast::Ref, composes: &Composes<'bump>);
 }
 /// Unit `ComposesCtx` for callers that don't track `composes:`.
 pub struct NoComposesCtx;
-impl ComposesCtx<'_> for NoComposesCtx {
+impl<'bump> ComposesCtx<'bump> for NoComposesCtx {
     #[inline]
-    fn composes_state(&self) -> ComposesState {
+    fn composes_state(&self) -> ComposesState<'bump> {
         ComposesState::DisallowEntirely
     }
     #[inline]
@@ -1032,7 +1038,7 @@ pub struct NestedRuleParser<'a, 'bump, T: CustomAtRuleParser<'bump>> {
     pub(crate) is_in_scope_rule: bool,
     pub(crate) allow_declarations: bool,
 
-    pub(crate) composes_state: ComposesState,
+    pub(crate) composes_state: ComposesState<'bump>,
     pub(crate) composes: &'a mut ComposesMap<'bump>,
     pub(crate) local_properties: &'a mut LocalPropertyUsage<'bump>,
 }
@@ -1046,6 +1052,13 @@ impl<'a, 'bump, T: CustomAtRuleParser<'bump>> NestedRuleParser<'a, 'bump, T> {
             column: loc.column,
         }
     }
+}
+
+pub struct StyleRulePrelude<'bump> {
+    /// `None` for `:global {}` and `:local {}`, whose contents belong to the enclosing block.
+    selectors: Option<SelectorList<'bump>>,
+    /// A bare `:global` or `:local` at the end of the prelude sets the scope of the block.
+    is_block_global: bool,
 }
 
 // ───────────────────── DeclarationParser / RuleBodyItemParser ────────────────
@@ -1148,13 +1161,13 @@ mod rule_parsers {
     // two composes fields into a small adaptor that implements the
     // `ComposesCtx` dispatch trait.
     struct NestedComposesCtx<'a, 'bump> {
-        state: ComposesState,
+        state: ComposesState<'bump>,
         arena: &'bump Bump,
         composes: &'a mut ComposesMap<'bump>,
     }
     impl<'a, 'bump> ComposesCtx<'bump> for NestedComposesCtx<'a, 'bump> {
         #[inline]
-        fn composes_state(&self) -> ComposesState {
+        fn composes_state(&self) -> ComposesState<'bump> {
             self.state
         }
         fn record_composes(&mut self, class: ast::Ref, composes: &Composes<'bump>) {
@@ -1359,13 +1372,13 @@ mod rule_parsers {
     impl<'a, 'bump, AtRuleParserT: CustomAtRuleParser<'bump>> QualifiedRuleParser<'bump>
         for TopLevelRuleParser<'a, 'bump, AtRuleParserT>
     {
-        type Prelude = SelectorList<'bump>;
+        type Prelude = StyleRulePrelude<'bump>;
         type QualifiedRule = ();
 
         fn parse_prelude(
             this: &mut Self,
             input: &mut Parser<'_, 'bump>,
-        ) -> CssResult<'bump, SelectorList<'bump>> {
+        ) -> CssResult<'bump, Self::Prelude> {
             this.state = TopLevelState::Body;
             let mut nested_parser = this.nested();
             <NestedRuleParser<'_, 'bump, AtRuleParserT> as QualifiedRuleParser>::parse_prelude(
@@ -1376,7 +1389,7 @@ mod rule_parsers {
 
         fn parse_block(
             this: &mut Self,
-            prelude: SelectorList<'bump>,
+            prelude: Self::Prelude,
             start: &ParserState,
             input: &mut Parser<'_, 'bump>,
         ) -> CssResult<'bump, ()> {
@@ -1408,7 +1421,7 @@ mod rule_parsers {
             &mut self,
             input: &mut Parser<'_, 'bump>,
             is_style_rule: bool,
-            composes_state: ComposesState,
+            composes_state: ComposesState<'bump>,
         ) -> CssResult<'bump, (DeclarationBlock<'bump>, CssRuleList<'bump, T::AtRule>)> {
             // TODO: think about memory management in error cases
             let mut rules = CssRuleList::<T::AtRule>::default();
@@ -1429,43 +1442,7 @@ mod rule_parsers {
                 composes: &mut *self.composes,
                 local_properties: &mut *self.local_properties,
             };
-            // Spell out the impl with a fresh lifetime so `nested_parser` isn't
-            // forced to borrow `rules` for `'a`.
-            let parse_declarations =
-                <NestedRuleParser<'_, 'bump, T> as RuleBodyItemParser>::parse_declarations(
-                    &nested_parser,
-                );
-            // TODO: think about memory management
-            let mut errors: Vec<ParseError<ParserError>> = Vec::new();
-            let mut iter = RuleBodyParser::new(input, &mut nested_parser);
-
-            while let Some(result) = iter.next() {
-                if let Err(e) = result {
-                    if parse_declarations {
-                        iter.parser.declarations.clear();
-                        iter.parser.important_declarations.clear();
-                        errors.push(e);
-                    } else {
-                        if iter.parser.options.error_recovery {
-                            iter.parser.options.warn(&e);
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-
-            if parse_declarations {
-                if !errors.is_empty() {
-                    if self.options.error_recovery {
-                        for e in errors {
-                            self.options.warn(&e);
-                        }
-                    } else {
-                        return Err(errors.remove(0));
-                    }
-                }
-            }
+            nested_parser.parse_block_contents(input)?;
 
             Ok((
                 DeclarationBlock {
@@ -1474,6 +1451,19 @@ mod rule_parsers {
                 },
                 rules,
             ))
+        }
+
+        fn parse_block_contents(&mut self, input: &mut Parser<'_, 'bump>) -> CssResult<'bump, ()> {
+            let mut iter = RuleBodyParser::new(input, self);
+            while let Some(result) = iter.next() {
+                if let Err(e) = result {
+                    if iter.parser.options.error_recovery != ErrorRecovery::All {
+                        return Err(e);
+                    }
+                    iter.parser.options.warn(&e);
+                }
+            }
+            Ok(())
         }
 
         pub(crate) fn parse_style_block(
@@ -1532,7 +1522,7 @@ mod rule_parsers {
                         let position = input.position();
                         let keyframes_name =
                             input.try_parse(css_rules::keyframes::KeyframesName::parse)?;
-                        if input.flags.css_modules()
+                        if input.flags.local_scope()
                             && let KeyframesName::Ident(ident) = &keyframes_name
                         {
                             // The symbol exports the name. The printer hashes it as the linker does.
@@ -1558,21 +1548,10 @@ mod rule_parsers {
                         break 'brk AtRulePrelude::Page(selectors);
                     },
                     b"-moz-document" => {
-                        // Firefox only supports the url-prefix() function with no
-                        // arguments as a legacy CSS hack.
-                        input.expect_function_matching(b"url-prefix")?;
-                        input.parse_nested_block(|input2| {
-                            // Firefox also allows an empty string as an argument...
-                            let _ = input2.try_parse(|input2| -> CssResult<()> {
-                                let s = input2.expect_string()?;
-                                if !s.is_empty() {
-                                    return Err(input2.new_custom_error(ParserError::invalid_value));
-                                }
-                                Ok(())
-                            });
-                            input2.expect_exhausted()
-                        })?;
-                        break 'brk AtRulePrelude::MozDocument;
+                        break 'brk AtRulePrelude::MozDocument(css_rules::document::parse_prelude(input)?);
+                    },
+                    b"import" => {
+                        this.options.reject("@import is only valid at the top level", input.current_source_location(), Box::default());
                     },
                     b"layer" => {
                         let names: SmallList<LayerName, 1> =
@@ -1692,7 +1671,7 @@ mod rule_parsers {
                 AtRulePrelude::FontPaletteValues(name) => {
                     let rule = css_rules::font_palette_values::FontPaletteValuesRule::parse(
                         name, input, loc,
-                    )?;
+                    );
                     this.rules.v.push(CssRule::FontPaletteValues(rule));
                     Ok(())
                 }
@@ -1782,6 +1761,7 @@ mod rule_parsers {
                         .v
                         .push(CssRule::Keyframes(css_rules::keyframes::KeyframesRule {
                             name,
+                            is_local: input.flags.local_scope(),
                             keyframes,
                             vendor_prefix: prefix,
                             loc,
@@ -1794,11 +1774,12 @@ mod rule_parsers {
                     this.rules.v.push(CssRule::Page(rule));
                     Ok(())
                 }
-                AtRulePrelude::MozDocument => {
+                AtRulePrelude::MozDocument(prelude) => {
                     let rules = this.parse_style_block(input)?;
                     this.rules
                         .v
                         .push(CssRule::MozDocument(css_rules::document::MozDocumentRule {
+                            prelude,
                             rules,
                             loc,
                         }));
@@ -1889,8 +1870,18 @@ mod rule_parsers {
                         }));
                     Ok(())
                 }
-                AtRulePrelude::FontFeatureValues => unreachable!(),
                 AtRulePrelude::Unknown { name, tokens } => {
+                    use css_rules::known::KnownAtRule;
+                    if !this.is_in_style_rule
+                        && let Ok(rule) = input
+                            .try_parse(|i| KnownAtRule::parse_block(name, i, this.options, loc))
+                    {
+                        this.rules.v.push(CssRule::Known(KnownAtRule {
+                            prelude: tokens,
+                            ..rule
+                        }));
+                        return Ok(());
+                    }
                     this.rules.v.push(CssRule::Unknown(UnknownAtRule {
                         name,
                         prelude: tokens,
@@ -1962,18 +1953,20 @@ mod rule_parsers {
     impl<'a, 'bump, T: CustomAtRuleParser<'bump>> QualifiedRuleParser<'bump>
         for NestedRuleParser<'a, 'bump, T>
     {
-        type Prelude = SelectorList<'bump>;
+        type Prelude = StyleRulePrelude<'bump>;
         type QualifiedRule = ();
 
         fn parse_prelude(
             this: &mut Self,
             input: &mut Parser<'_, 'bump>,
-        ) -> CssResult<'bump, SelectorList<'bump>> {
+        ) -> CssResult<'bump, Self::Prelude> {
+            let start = input.state();
+            input.input.has_scope_switch = false;
             let mut selector_parser = selector_parser::SelectorParser {
                 is_nesting_allowed: true,
                 options: this.options,
             };
-            if this.is_in_style_rule || this.is_in_scope_rule {
+            let selectors = if this.is_in_style_rule || this.is_in_scope_rule {
                 SelectorList::parse_relative(
                     &mut selector_parser,
                     input,
@@ -1987,15 +1980,52 @@ mod rule_parsers {
                     selector_parser::ParseErrorRecovery::DiscardList,
                     selector_parser::NestingRequirement::None,
                 )
+            };
+
+            let mut is_block_global = input.flags.contains(ParserOpts::GLOBAL_SCOPE);
+            // In esbuild any bare `:global` lasts into the block, so one pass is enough. Here only one that
+            // ends the prelude does: `:global .a { animation: b }` refers to the local `b`.
+            if input.input.has_scope_switch {
+                let (end, flags) = (input.state(), input.flags);
+                input.reset(&start);
+                let (mut has_switch, mut has_selector) = (false, false);
+                loop {
+                    input.skip_whitespace();
+                    if selector_parser::eat_scope_switch(input) {
+                        has_switch = true;
+                    } else if input.next().is_ok() {
+                        has_selector = true;
+                        input.flags = flags;
+                    } else {
+                        break;
+                    }
+                }
+                is_block_global = !core::mem::replace(&mut input.flags, flags).local_scope();
+                if has_switch && !has_selector {
+                    return Ok(StyleRulePrelude {
+                        selectors: None,
+                        is_block_global,
+                    });
+                }
+                input.reset(&end);
             }
+
+            Ok(StyleRulePrelude {
+                selectors: Some(selectors?),
+                is_block_global,
+            })
         }
 
         fn parse_block(
             this: &mut Self,
-            selectors: SelectorList<'bump>,
+            prelude: Self::Prelude,
             start: &ParserState,
             input: &mut Parser<'_, 'bump>,
         ) -> CssResult<'bump, ()> {
+            let global = prelude.is_block_global;
+            let Some(selectors) = prelude.selectors else {
+                return input.parse_with_global_scope(global, |i| this.parse_block_contents(i));
+            };
             let loc = this.get_loc(start);
             let composes_loc = SourceLocation {
                 line: loc.line,
@@ -2005,22 +2035,26 @@ mod rule_parsers {
                 ComposesState::DisallowEntirely
             } else if this.is_in_style_rule {
                 ComposesState::DisallowNested(composes_loc)
-            } else if let [selector] = selectors.v.slice()
-                && let [component] = selector.components.as_slice()
-                && let Some(class) = component.as_class().and_then(|class| class.as_ref())
+            } else if let Some(classes) = (selectors.v.slice().iter())
+                .map(single_local_class)
+                .collect::<Option<SmallList<ast::Ref, 1>>>()
             {
                 ComposesState::Allow {
                     loc: composes_loc,
-                    class,
+                    classes: this.arena.alloc_slice_copy(classes.slice()),
                 }
             } else {
                 ComposesState::DisallowNotSingleClass(composes_loc)
             };
             let location = input.position();
-            let (declarations, rules) = this.parse_nested(input, true, composes_state)?;
+            let (declarations, rules) = input
+                .parse_with_global_scope(global, |i| this.parse_nested(i, true, composes_state))?;
 
             // Track which properties the class sets, to validate a `composes` of it later.
-            if let ComposesState::Allow { class, .. } = composes_state {
+            if let ComposesState::Allow {
+                classes: &[class], ..
+            } = composes_state
+            {
                 let len = input.position() - location;
                 let mut usage = PropertyBitset::init_empty();
                 let mut custom_properties: Vec<&'bump [u8]> = Vec::new();
@@ -2136,6 +2170,20 @@ mod rule_parsers {
         }
     }
 
+    /// The class of `.a` or `:local(.a)`.
+    fn single_local_class(mut selector: &selector_parser::Selector) -> Option<ast::Ref> {
+        use selector_parser::{Component, PseudoClass};
+        loop {
+            match selector.components.as_slice() {
+                [Component::Class(class)] => return class.as_ref(),
+                [Component::NonTsPseudoClass(PseudoClass::Local { selector: inner })] => {
+                    selector = inner;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     #[inline]
     fn parse_media_list<'bump>(
         input: &mut Parser<'_, 'bump>,
@@ -2149,6 +2197,7 @@ mod rule_parsers {
 pub struct ToCssResult {
     /// Serialized CSS code.
     pub code: Vec<u8>,
+    pub mappings: Vec<crate::printer::Mapping>,
 }
 
 #[derive(Default)]
@@ -2166,22 +2215,22 @@ pub type BundlerCssRule<'bump> = CssRule<'bump, BundlerAtRule>;
 
 /// Additional data we don't want stored on the stylesheet
 #[derive(Default)]
-pub struct StylesheetExtra {
+pub struct StylesheetExtra<'bump> {
     /// Used when css modules is enabled
-    pub symbols: SymbolList,
+    pub symbols: SymbolList<'bump>,
     /// A value holds `revert-rule`, which rolls back the style rule that holds it.
     pub(crate) may_revert_rule: bool,
 }
 
-pub struct ParserExtra {
-    pub(crate) symbols: SymbolList,
+pub struct ParserExtra<'bump> {
+    pub(crate) symbols: SymbolList<'bump>,
     pub(crate) local_scope: LocalScope,
     pub(crate) source_index: SrcIndex,
 }
 
 /// Reference to a symbol in a stylesheet.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CssRef(pub u32);
 
 bitflags::bitflags! {
@@ -2222,7 +2271,6 @@ impl CssRef {
     }
 }
 
-#[derive(Default)]
 pub struct LocalEntry {
     pub ref_: CssRef,
     pub loc: bun_ast::Loc,
@@ -2307,7 +2355,7 @@ pub struct StyleSheet<'bump, AtRule> {
     /// A list of top-level rules within the style sheet.
     pub rules: CssRuleList<'bump, AtRule>,
     pub(crate) sources: Vec<Box<[u8]>>,
-    pub(crate) license_comments: Vec<&'bump [u8]>,
+    pub comments: Comments<'bump>,
     /// [`ParserOptions::css_modules`] of the parse.
     pub(crate) css_modules: Option<css_modules::Config>,
     /// [`ParserOptions::flags`] of the parse.
@@ -2330,7 +2378,7 @@ impl<AtRule> StyleSheet<'_, AtRule> {
         Self {
             rules: CssRuleList::default(),
             sources: Vec::new(),
-            license_comments: Vec::new(),
+            comments: Comments::default(),
             css_modules: None,
             flags: ParserFlags::default(),
             layer_names: Vec::new(),
@@ -2360,6 +2408,13 @@ mod stylesheet_impl {
     use super::*;
 
     impl<'bump, AtRule> StyleSheet<'bump, AtRule> {
+        /// For `--minify-syntax`. Goes before `minify`, which merges the rules that this unwraps.
+        pub fn mangle_rules(&mut self, extra: &StylesheetExtra) {
+            if !extra.may_revert_rule {
+                css_rules::mangle::mangle_style_sheet(&mut self.rules);
+            }
+        }
+
         /// Minify and transform the style sheet for the provided browser targets.
         ///
         /// Note: `arena` is the arena that owns this stylesheet's AST.
@@ -2442,14 +2497,7 @@ mod stylesheet_impl {
             printer: &mut Printer<'a>,
             project_root: Option<&[u8]>,
         ) -> Result<(), PrintErr> {
-            // #[cfg(feature = "sourcemap")] if printer.source_map.is_some() { ... }
-
-            for comment in &self.license_comments {
-                printer.write_str("/*")?;
-                printer.write_comment(comment)?;
-                printer.write_str("*/")?;
-                printer.newline()?;
-            }
+            printer.print_leading_legal_comments(&self.comments.legal_comments)?;
 
             if let Some(config) = &self.css_modules {
                 printer.css_module = Some(CssModule::new(
@@ -2469,12 +2517,13 @@ mod stylesheet_impl {
             options: &PrinterOptions<'a>,
             import_info: Option<ImportInfo<'a>>,
             local_names: Option<&'a LocalsResultsMap>,
-            symbols: &'a bun_ast::symbol::Map,
+            symbols: &'a bun_ast::symbol::Map<'a>,
         ) -> PrintResult<ToCssResult> {
             // TODO: this is not necessary
             // Make sure we always have capacity > 0: https://github.com/napi-rs/napi-rs/issues/1124.
             // PERF: this always heap-allocates — profile if hot.
             let mut dest: Vec<u8> = Vec::with_capacity(1);
+            let mut mappings = Vec::new();
             let mut printer = Printer::new(
                 arena,
                 bun_alloc::ArenaVec::new_in(arena),
@@ -2484,11 +2533,15 @@ mod stylesheet_impl {
                 local_names,
                 symbols,
             );
+            printer.mappings = options.add_source_mappings.then_some(&mut mappings);
             let printed = self
                 .header_to_css(&mut printer, options.project_root)
                 .and_then(|()| self.rules.to_css(&mut printer, None));
             printer.finish(printed)?;
-            return Ok(ToCssResult { code: dest });
+            return Ok(ToCssResult {
+                code: dest,
+                mappings,
+            });
         }
 
         pub fn parse(
@@ -2497,8 +2550,10 @@ mod stylesheet_impl {
             options: ParserOptions<'_>,
             import_records: Option<&mut Vec<ImportRecord<'bump>>>,
             source_index: SrcIndex,
-        ) -> Maybe<(StyleSheet<'bump, DefaultAtRule>, StylesheetExtra), Err<ParserError<'bump>>>
-        {
+        ) -> Maybe<
+            (StyleSheet<'bump, DefaultAtRule>, StylesheetExtra<'bump>),
+            Err<ParserError<'bump>>,
+        > {
             // Returns the concrete `StyleSheet<DefaultAtRule>`. Callers that
             // need a custom at-rule call `parse_with` directly.
             let mut at_rule_parser = BundlerAtRuleParser {
@@ -2527,7 +2582,7 @@ mod stylesheet_impl {
             at_rule_parser: &mut P,
             import_records: Option<&mut Vec<ImportRecord<'bump>>>,
             source_index: SrcIndex,
-        ) -> Maybe<(Self, StylesheetExtra), Err<ParserError<'bump>>> {
+        ) -> Maybe<(Self, StylesheetExtra<'bump>), Err<ParserError<'bump>>> {
             check_input_len(code)?;
             let mut composes = ComposesMap::default();
             let mut parser_extra = ParserExtra {
@@ -2538,6 +2593,8 @@ mod stylesheet_impl {
             let mut local_properties = LocalPropertyUsage::default();
 
             let mut input = ParserInput::new(code, arena);
+            input.tokenizer.comments.keeps_all =
+                options.flags.contains(ParserFlags::ALL_LEGAL_COMMENTS);
             let mut parser = Parser::new(
                 &mut input,
                 import_records,
@@ -2549,22 +2606,6 @@ mod stylesheet_impl {
                 Some(&mut parser_extra),
             );
 
-            let mut license_comments: Vec<&'bump [u8]> = Vec::new();
-            let mut state = parser.state();
-            while let Ok(token) = parser.next_including_whitespace_and_comments() {
-                match *token {
-                    Token::Whitespace(_) => {}
-                    Token::Comment(comment) => {
-                        if comment.first() == Some(&b'!') {
-                            license_comments.push(comment);
-                        }
-                    }
-                    _ => break,
-                }
-                state = parser.state();
-            }
-            parser.reset(&state);
-
             let mut rules = CssRuleList::<AtRule>::default();
             let mut rule_parser = TopLevelRuleParser::new(
                 arena,
@@ -2574,12 +2615,17 @@ mod stylesheet_impl {
                 &mut composes,
                 &mut local_properties,
             );
+            if (options.css_modules.as_ref()).is_some_and(|config| config.is_global_by_default) {
+                parser
+                    .flags
+                    .insert(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK);
+            }
             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
 
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
                     let result_options = rule_list_parser.parser.options;
-                    if result_options.error_recovery {
+                    if result_options.error_recovery == ErrorRecovery::All {
                         result_options.warn(&e);
                         continue;
                     }
@@ -2599,12 +2645,13 @@ mod stylesheet_impl {
             let layer_names = P::take_layer_names(at_rule_parser);
             let layers_pre_import = P::take_layers_pre_import(at_rule_parser);
             let may_revert_rule = parser.input.may_revert_rule;
+            let comments = core::mem::take(&mut parser.input.tokenizer.comments);
 
             Ok((
                 Self {
                     rules,
                     sources,
-                    license_comments,
+                    comments,
                     css_modules: options.css_modules,
                     flags: options.flags,
                     layer_names,
@@ -2681,7 +2728,10 @@ mod stylesheet_impl {
             self.declarations.to_css(&mut printer)?;
 
             drop(printer);
-            Ok(ToCssResult { code: dest })
+            Ok(ToCssResult {
+                code: dest,
+                mappings: Vec::new(),
+            })
         }
     }
 
@@ -2692,7 +2742,7 @@ mod stylesheet_impl {
             options: ParserOptions<'_>,
             import_records: &mut Vec<ImportRecord<'bump>>,
             source_index: SrcIndex,
-        ) -> Maybe<(Self, StylesheetExtra), Err<ParserError<'bump>>> {
+        ) -> Maybe<(Self, StylesheetExtra<'bump>), Err<ParserError<'bump>>> {
             let mut at_rule_parser = BundlerAtRuleParser {
                 arena,
                 track_layers_and_imports: true,
@@ -2843,77 +2893,109 @@ where
 
 // ───────────────────────────── ParserOptions ─────────────────────────────
 
+#[derive(Default)]
+pub struct WarningSource<'a> {
+    path: &'a [u8],
+    contents: &'a [u8],
+    lines: core::cell::OnceCell<Vec<core::ops::Range<usize>>>,
+}
+
+impl<'a> WarningSource<'a> {
+    /// A minified file is one line, which every warning would copy and print.
+    const MAX_LINE_TEXT_LEN: usize = 1024;
+
+    pub fn new(path: &'a [u8], contents: &'a [u8]) -> Self {
+        Self {
+            path,
+            contents,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn locate(&self, location: SourceLocation) -> bun_ast::Location {
+        let lines = self.lines.get_or_init(|| {
+            let mut next = 0;
+            let lines = strings::split(self.contents, b"\n").map(|line| {
+                let start = next;
+                next += line.len() + 1;
+                start..start + line.strip_suffix(b"\r").unwrap_or(line).len()
+            });
+            lines.collect()
+        });
+        bun_ast::Location {
+            file: Box::from(self.path),
+            line: location.line as i32 + 1,
+            column: location.column as i32,
+            line_text: (lines.get(location.line as usize))
+                .filter(|line| line.len() <= Self::MAX_LINE_TEXT_LEN)
+                .and_then(|line| self.contents.get(line.clone()))
+                .map(Box::from),
+            ..Default::default()
+        }
+    }
+}
+
+/// What is a warning and not an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorRecovery {
+    None,
+    /// What `ParserOptions::reject` reports.
+    IneffectiveRules,
+    /// Also invalid rules and declarations, which are ignored.
+    All,
+}
+
 pub struct ParserOptions<'a> {
-    /// Names the file in warnings and in CSS module hashes.
+    /// Names the file in CSS module hashes.
     pub filename: &'a [u8],
+    /// The file that warnings point into.
+    pub source: WarningSource<'a>,
     /// Whether to enable [CSS modules](https://github.com/css-modules/css-modules).
     pub css_modules: Option<css_modules::Config>,
     /// The source index to assign to all parsed rules. Impacts the source map
     /// when the style sheet is serialized.
     pub(crate) source_index: u32,
-    /// Whether to ignore invalid rules and declarations rather than erroring.
-    pub error_recovery: bool,
+    pub error_recovery: ErrorRecovery,
     /// A list that will be appended to when a warning occurs.
-    ///
-    /// Stored as a raw `NonNull<Log>` so `warn(&self)`
-    /// can soundly write through it. Deriving `&mut Log` from a `&self`-reachable
-    /// `&'a mut Log` (the previous representation) is UB under Stacked Borrows
-    /// — see PORTING.md §Forbidden patterns. Only `default` sets it, from a
-    /// `&'a mut Log`.
-    logger: Option<core::ptr::NonNull<Log>>,
+    logger: Option<&'a Log>,
     /// Feature flags to enable.
     pub flags: ParserFlags,
-    _lt: core::marker::PhantomData<&'a mut Log>,
 }
 
 impl<'a> ParserOptions<'a> {
     pub(crate) fn warn(&self, warning: &ParseError<ParserError>) {
-        if let Some(lg) = self.logger {
-            // SAFETY: `logger` was constructed from a unique `&'a mut Log` (see
-            // `default`); the pointee outlives `'a` and no other borrow of the
-            // Log exists for the duration of parsing.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
-            lg.add_warning_fmt_line_col(
-                self.filename,
-                warning.location.line,
-                warning.location.column,
-                format_args!("{}", warning.kind),
-            );
-        }
+        let SourceLocation { line, column } = warning.location;
+        self.warn_fmt(format_args!("{}", warning.kind), line, column);
     }
 
     pub(crate) fn warn_fmt(&self, args: fmt::Arguments<'_>, line: u32, column: u32) {
-        if let Some(lg) = self.logger {
-            // SAFETY: see `warn` — `logger` carries `*mut Log` provenance from a
-            // unique `&'a mut Log`; no other borrow exists during this call.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
-            lg.add_warning_fmt_line_col(self.filename, line, column, args);
+        if let Some(log) = self.logger {
+            let location = self.source.locate(SourceLocation { line, column });
+            log.add_fmt_at(bun_ast::Kind::Warn, location, args, Box::default());
         }
     }
 
-    pub(crate) fn warn_fmt_with_notes(
-        &self,
-        args: fmt::Arguments<'_>,
-        line: u32,
-        column: u32,
-        notes: Box<[bun_ast::Data]>,
-    ) {
-        if let Some(lg) = self.logger {
-            // SAFETY: see `warn`.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
-            lg.add_warning_fmt_line_col_with_notes(self.filename, line, column, args, notes);
+    /// For text that parses but can have no effect. The parser goes on, and the build fails.
+    #[cold]
+    pub(crate) fn reject(&self, text: &str, at: SourceLocation, notes: Box<[bun_ast::Data]>) {
+        let kind = match self.error_recovery {
+            ErrorRecovery::None => bun_ast::Kind::Err,
+            ErrorRecovery::IneffectiveRules | ErrorRecovery::All => bun_ast::Kind::Warn,
+        };
+        if let Some(log) = self.logger {
+            log.add_fmt_at(kind, self.source.locate(at), format_args!("{text}"), notes);
         }
     }
 
-    pub fn default(log: Option<&'a mut Log>) -> ParserOptions<'a> {
+    pub fn default(log: Option<&'a Log>) -> ParserOptions<'a> {
         ParserOptions {
             filename: b"",
+            source: WarningSource::default(),
             css_modules: None,
             source_index: 0,
-            error_recovery: false,
-            logger: log.map(core::ptr::NonNull::from),
+            error_recovery: ErrorRecovery::None,
+            logger: log,
             flags: ParserFlags::default(),
-            _lt: core::marker::PhantomData,
         }
     }
 }
@@ -2928,6 +3010,8 @@ bitflags::bitflags! {
         const CUSTOM_MEDIA = 0b010;
         /// Whether to enable the non-standard >>> and /deep/ selector combinators used by Vue and Angular.
         const DEEP_SELECTOR_COMBINATOR = 0b100;
+        /// Whether to collect more legal comments than the leading `/*!` ones.
+        const ALL_LEGAL_COMMENTS = 0b1000;
     }
 }
 
@@ -2951,6 +3035,8 @@ bitflags::bitflags! {
         const CLIP_COLORS = 0b1000;
         /// Lengths and percentages have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
         const NON_NEGATIVE = 0b10000;
+        /// `GLOBAL_SCOPE`, as it was before any bare `:global` or `:local` in this selector.
+        const GLOBAL_BLOCK = 0b100000;
     }
 }
 impl ParserOpts {
@@ -2987,7 +3073,7 @@ pub struct Parser<'a, 'bump> {
     pub(crate) stop_before: Delimiters,
     pub(crate) flags: ParserOpts,
     pub(crate) import_records: Option<&'a mut Vec<ImportRecord<'bump>>>,
-    pub(crate) extra: Option<&'a mut ParserExtra>,
+    pub(crate) extra: Option<&'a mut ParserExtra<'bump>>,
 }
 
 impl<'a, 'bump> Parser<'a, 'bump> {
@@ -3011,28 +3097,30 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         let source_index = extra.source_index.get();
 
         // Borrowed probe so a repeated class/id name doesn't box a fresh key
-        // per selector; `StringArrayHashMap::get_or_put` boxes on miss only.
-        let gop = local_scope.get_or_put(name).expect("unreachable");
-        let entry = gop.value_ptr;
-        if gop.found_existing {
-            let prev_tag = entry.ref_.tag();
-            if !prev_tag.contains(CssRefTag::CLASS) && tag.contains(CssRefTag::CLASS) {
-                entry.loc = loc;
-                entry.ref_.set_tag(prev_tag | tag);
+        // per selector; `StringArrayHashMap::entry_ref` boxes on miss only.
+        let entry = match local_scope.entry_ref(name) {
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                let prev_tag = entry.ref_.tag();
+                if !prev_tag.contains(CssRefTag::CLASS) && tag.contains(CssRefTag::CLASS) {
+                    entry.loc = loc;
+                    entry.ref_.set_tag(prev_tag | tag);
+                }
+                entry
             }
-        } else {
-            let inner_index = u32::try_from(symbols.len()).unwrap();
-            symbols.push(bun_ast::Symbol {
-                kind: bun_ast::SymbolKind::LocalCss,
-                // `name` points into the parser source or arena, which outlive the symbol table.
-                original_name: name.into(),
-                ..Default::default()
-            });
-            *entry = LocalEntry {
-                ref_: CssRef::new(inner_index, tag),
-                loc,
-            };
-        }
+            MapEntry::Vacant(entry) => {
+                let inner_index = u32::try_from(symbols.len()).unwrap();
+                symbols.push(bun_ast::Symbol {
+                    kind: bun_ast::SymbolKind::LocalCss,
+                    original_name: name,
+                    ..Default::default()
+                });
+                entry.insert(LocalEntry {
+                    ref_: CssRef::new(inner_index, tag),
+                    loc,
+                })
+            }
+        };
 
         entry.ref_.to_real_ref(source_index)
     }
@@ -3058,6 +3146,8 @@ impl<'a, 'bump> Parser<'a, 'bump> {
                     len: i32::try_from(end_position - start_position).expect("int cast"),
                 },
                 tag: Default::default(),
+                phase: Default::default(),
+                attributes: Default::default(),
                 loader: None,
                 source_index: Default::default(),
                 original_path: b"",
@@ -3083,7 +3173,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         input: &'a mut ParserInput<'bump>,
         import_records: Option<&'a mut Vec<ImportRecord<'bump>>>,
         flags: ParserOpts,
-        extra: Option<&'a mut ParserExtra>,
+        extra: Option<&'a mut ParserExtra<'bump>>,
     ) -> Self {
         Parser {
             input,
@@ -3222,7 +3312,8 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
         let saved = self.flags;
-        self.flags.set(ParserOpts::GLOBAL_SCOPE, global);
+        self.flags
+            .set(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK, global);
         let result = func(self);
         self.flags = saved;
         result
@@ -3561,6 +3652,9 @@ impl<'a, 'bump> Parser<'a, 'bump> {
     /// Check whether the input is exhausted. That is, if `.next()` would
     /// return a token. This ignores whitespace and comments.
     pub(crate) fn expect_exhausted(&mut self) -> CssResult<'bump, ()> {
+        if self.at_start_of.is_none() && self.next_byte().is_none() {
+            return Ok(());
+        }
         let start = self.state();
         let result: CssResult<()> = match self.next() {
             Ok(t) => {
@@ -3757,6 +3851,8 @@ pub struct ParserInput<'bump> {
     /// instead of re-scanning (and re-recursing through) the truncated
     /// suffix once per backtracking alternative per nesting level.
     unclosed_block_at_eof: Option<UnclosedBlockAtEof>,
+    /// The selector of this rule has a bare `:global` or `:local`.
+    pub(crate) has_scope_switch: bool,
     math_fn_parse_failures: u64,
     /// Monotonic count of raw token-list parse failures
     /// (`TokenList::parse_into`). A token-list parse is context-free: it
@@ -3769,6 +3865,8 @@ pub struct ParserInput<'bump> {
     token_list_parse_failures: u64,
     /// See `StylesheetExtra::may_revert_rule`.
     may_revert_rule: bool,
+    /// Monotonic count. See `Calc::parse_or_keep_as_written`.
+    pub(crate) extreme_calc_numbers: u64,
 }
 
 /// See `ParserInput::unclosed_block_at_eof`.
@@ -3791,9 +3889,11 @@ impl<'bump> ParserInput<'bump> {
             stack_check: StackCheck::init(),
             out_of_stack: false,
             unclosed_block_at_eof: None,
+            has_scope_switch: false,
             math_fn_parse_failures: 0,
             token_list_parse_failures: 0,
             may_revert_rule: false,
+            extreme_calc_numbers: 0,
         }
     }
 }
@@ -4024,6 +4124,7 @@ pub struct Tokenizer<'bump> {
     pub(crate) current_line_start_position: usize,
     pub(crate) current_line_number: u32,
     pub(crate) arena: &'bump Bump,
+    comments: Comments<'bump>,
 }
 
 const FORM_FEED_BYTE: u8 = 0x0C;
@@ -4037,6 +4138,20 @@ const MAX_ONE_B: u32 = 0x80;
 const MAX_TWO_B: u32 = 0x800;
 const MAX_THREE_B: u32 = 0x10000;
 
+/// How many letters, digits, `_` and `-` are at the start of `bytes`.
+fn ascii_name_len(bytes: &[u8]) -> usize {
+    static IS_IN_NAME: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0u8;
+        while byte.is_ascii() {
+            table[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+            byte += 1;
+        }
+        table
+    };
+    (bytes.iter().take_while(|&&byte| IS_IN_NAME[byte as usize])).count()
+}
+
 impl<'bump> Tokenizer<'bump> {
     pub(crate) fn init_with_arena(src: &'bump [u8], arena: &'bump Bump) -> Tokenizer<'bump> {
         Tokenizer {
@@ -4045,6 +4160,7 @@ impl<'bump> Tokenizer<'bump> {
             current_line_start_position: 0,
             current_line_number: 0,
             arena,
+            comments: Comments::default(),
         }
     }
 
@@ -4472,7 +4588,7 @@ impl<'bump> Tokenizer<'bump> {
         let value = self.consume_name();
         if !self.is_eof() && self.next_byte_unchecked() == b'(' {
             self.advance(1);
-            if strings::eql_case_insensitive_ascii_check_length(value, b"url") {
+            if value.eq_ignore_ascii_case(b"url") {
                 if let Some(tok) = self.consume_unquoted_url() {
                     return tok;
                 }
@@ -4487,12 +4603,13 @@ impl<'bump> Tokenizer<'bump> {
         let mut value_bytes: CopyOnWriteStr;
 
         loop {
+            let rest = self.src.get(self.position..).unwrap_or_default();
+            self.advance(ascii_name_len(rest));
             if self.is_eof() {
                 return self.slice_from(start_pos);
             }
             // todo_stuff.match_byte
             match self.next_byte_unchecked() {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => self.advance(1),
                 b'\\' | 0 => {
                     value_bytes = CopyOnWriteStr::Borrowed(self.slice_from(start_pos));
                     break;
@@ -4893,6 +5010,10 @@ impl<'bump> Tokenizer<'bump> {
                     self.advance(1);
                     if self.next_byte() == Some(b'/') {
                         self.advance(1);
+                        let (start, end_loc) =
+                            (start_position - b"/*".len(), self.current_source_location());
+                        self.comments
+                            .add(self.arena, &self.src[..self.position], start, end_loc);
                         return &self.src[start_position..end_position];
                     }
                 }
@@ -5603,7 +5724,7 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
+        for (i, &b) in value.iter().enumerate().skip(ascii_name_len(value)) {
             let escaped: Option<&[u8]> = match b {
                 b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' => continue,
                 // the unicode replacement character
@@ -5696,9 +5817,9 @@ pub mod serializer {
             return Ok(());
         }
 
-        if value.starts_with(b"--") {
+        if let Some(rest) = value.strip_prefix(b"--") {
             writer.write_all(b"--")?;
-            return serialize_name(&value[2..], writer);
+            return serialize_name(rest, writer);
         } else if value == b"-" {
             return writer.write_all(b"\\-");
         } else {
@@ -5720,10 +5841,11 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
+        for (i, b) in bytes_that_may_be_escaped(value) {
             let hex = match b {
                 0..=b' ' | 0x7F => true,
                 b'(' | b')' | b'"' | b'\'' | b'\\' => false,
+                b'/' if is_in_closing_style_tag(value, i) => false,
                 _ => continue,
             };
             writer.write_all(&value[chunk_start..i])?;
@@ -5774,6 +5896,30 @@ pub mod serializer {
         Ok(())
     }
 
+    /// Whether `slash` is in a `</style`, which would end the `<style>` element that the output is put in.
+    fn is_in_closing_style_tag(text: &[u8], slash: usize) -> bool {
+        slash >= 1
+            && text.get(slash - 1) == Some(&b'<')
+            && (text.get(slash + 1..slash + 6)).is_some_and(|it| it.eq_ignore_ascii_case(b"style"))
+    }
+
+    /// In a URL or a string, with their indices. A data URL can be large.
+    fn bytes_that_may_be_escaped(text: &[u8]) -> impl Iterator<Item = (usize, u8)> {
+        static MAY_BE_ESCAPED: [bool; 256] = {
+            let mut table = [false; 256];
+            let mut byte = 0u8;
+            while byte.is_ascii() {
+                table[byte as usize] = matches!(
+                    byte,
+                    0..=b' ' | 0x7F | b'(' | b')' | b'"' | b'\'' | b'\\' | b'/'
+                );
+                byte += 1;
+            }
+            table
+        };
+        (text.iter().copied().enumerate()).filter(|&(_, byte)| MAY_BE_ESCAPED[byte as usize])
+    }
+
     pub(crate) fn hex_escape<W: WriteAll + ?Sized>(
         ascii_byte: u8,
         writer: &mut W,
@@ -5810,13 +5956,14 @@ pub mod serializer {
 
         pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_io::Result<()> {
             let mut chunk_start: usize = 0;
-            for (i, &b) in str.iter().enumerate() {
+            for (i, b) in bytes_that_may_be_escaped(str) {
                 let escaped: Option<&[u8]> = match b {
                     b'"' => Some(b"\\\""),
                     b'\\' => Some(b"\\\\"),
                     // replacement character
                     0 => Some(REPLACEMENT_CHAR_UTF8),
                     0x01..=0x1F | 0x7F => None,
+                    b'/' if is_in_closing_style_tag(str, i) => Some(b"\\/"),
                     _ => continue,
                 };
                 self.inner.write_all(&str[chunk_start..i])?;
@@ -5948,7 +6095,47 @@ pub fn dtoa_short(buf: &mut [u8; 129], value: f32, precision: u8) -> (&[u8], Opt
     (str, Some(notation))
 }
 
+/// An `f32` keeps any six digits, so these are its shortest ones. Returns where in `buf` they start.
+fn write_short_decimal(buf: &mut [u8; 129], value: f32) -> Option<(usize, Notation)> {
+    let magnitude = value.abs();
+    let (decimals, mut digits) = [1.0, 10.0, 100.0, 1000.0f32]
+        .into_iter()
+        .enumerate()
+        .find_map(|(decimals, scale)| {
+            let digits = (magnitude * scale + 0.5) as u32;
+            (digits < 1_000_000 && digits as f32 / scale == magnitude).then_some((decimals, digits))
+        })?;
+    let mut start = buf.len();
+    let mut prepend = |byte| {
+        start -= 1;
+        buf[start] = byte;
+    };
+    let mut count = 0;
+    while digits > 0 || count <= decimals {
+        prepend(b'0' + (digits % 10) as u8);
+        digits /= 10;
+        count += 1;
+        if count == decimals {
+            prepend(b'.');
+        }
+    }
+    if value.is_sign_negative() {
+        prepend(b'-');
+    }
+    let notation = Notation {
+        decimal_point: decimals > 0,
+        scientific: false,
+    };
+    Some((start, notation))
+}
+
 pub(crate) fn dtoa_short_impl(buf: &mut [u8; 129], value: f32, precision: u8) -> (&[u8], Notation) {
+    if precision >= 6
+        && value.to_bits() != (-0f32).to_bits()
+        && let Some((start, notation)) = write_short_decimal(buf, value)
+    {
+        return (&buf[start..], notation);
+    }
     buf[0] = b'0';
     debug_assert!(value.is_finite());
     // Format the f32, not `value as f64`: `restrict_prec` rounds its shortest round-trip digits.

@@ -19,7 +19,7 @@
 #include <JavaScriptCore/JSPromise.h>
 
 // The extern "C" / Rust FFI surface. Every symbol name, signature, and ReadableStreamTag
-// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Direct=3 [never emitted], Bytes=4)
+// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4)
 // is frozen by ReadableStream.rs's assert_ffi_discr!.
 
 namespace Bun {
@@ -212,6 +212,15 @@ extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReada
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     return stream && stream->m_state == ReadableStreamState::Closed && !stream->m_disturbed && !isReadableStreamLocked(stream);
+}
+
+// Empty unless the stream has failed.
+extern "C" JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || stream->m_state != ReadableStreamState::Errored)
+        return JSValue::encode({});
+    return JSValue::encode(stream->m_storedError.get());
 }
 
 // A Body consumer took this stream's contents; its spec reader is never released.

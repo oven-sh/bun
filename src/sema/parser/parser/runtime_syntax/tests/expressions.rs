@@ -246,7 +246,7 @@ fn unclosed_syntax() {
 #[test]
 fn jsx() {
     let options = Options {
-        is_jsx: true,
+        language: Language::Tsx,
         ..typescript()
     };
     let text = "<a b=\"&amp;\">x &lt; y{\"s\"}</a>";
@@ -515,5 +515,53 @@ fn diagnostic_classes() {
     for &(text, options, code, class) in cases {
         let found = errors_with_codes(text, options, &[code]);
         assert_eq!(found, [(code, class)], "{text}");
+    }
+}
+
+#[test]
+fn calls_of_a_function_named_async() {
+    let compiled_typescript = Options {
+        compiles: true,
+        ..typescript()
+    };
+    let calls: &[(&str, usize)] = &[
+        ("async(...a)", 1),
+        ("async(...a, 1)", 1),
+        ("async(...[1, 2])", 1),
+        ("a ? async() : 0", 1),
+        ("a ? b ? async() : c : async()", 2),
+        ("switch (a) { case async(): b; case async(...a): { c } }", 2),
+        ("async()\n{ a }", 1),
+        // Two comparisons
+        ("async<a, b>(c)", 0),
+    ];
+    let count = |file: &FileBuilder, tag: ExprTag| {
+        let tags = file.exprs.iter().map(|expr| expr.kind.tag());
+        tags.filter(|&it| it == tag).count()
+    };
+    for &(text, expected) in calls {
+        let (file, _) = parsed(text, compiled_javascript());
+        assert_eq!(count(&file, ExprTag::Call), expected, "{text}");
+        assert!(file.fns.is_empty(), "{text}");
+    }
+    for text in [
+        "async (...a) => a",
+        "async () => a",
+        "a ? async () => b : async (...c) => d",
+    ] {
+        for options in [compiled_javascript(), compiled_typescript] {
+            let (file, _) = parsed(text, options);
+            assert!(!file.fns.is_empty(), "{text}");
+            assert_eq!(count(&file, ExprTag::Call), 0, "{text}");
+        }
+    }
+    for text in [
+        "async (): Promise<void> => {}",
+        "a ? async (): Promise<void> => {} : b",
+        "async (...a: T[]): Promise<T[]> => a",
+        "async <T, U>(a: T, b: U) => a",
+    ] {
+        let (file, _) = parsed(text, compiled_typescript);
+        assert_eq!(file.fns.len(), 1, "{text}");
     }
 }

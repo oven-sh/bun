@@ -158,16 +158,24 @@ enum CodecError {
     Brotli(bun_brotli::DecodeError),
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Compress { level: Option<i32> },
+    Decompress,
+}
+
 impl CompressionStreamCoder {
     fn new(
         format: Format,
-        decompress: bool,
+        direction: Direction,
         high_water_mark: usize,
-        level: Option<i32>,
     ) -> Result<Box<Self>, CodecError> {
         let inflater = |container| Backend::Inflate(Box::new(Inflater::new(container)));
-        let backend = match (format, decompress) {
-            (Format::Deflate | Format::DeflateRaw | Format::Gzip, false) => {
+        let backend = match (format, direction) {
+            (
+                Format::Deflate | Format::DeflateRaw | Format::Gzip,
+                Direction::Compress { level },
+            ) => {
                 let container = match format {
                     Format::DeflateRaw => deflate::Container::Raw,
                     Format::Gzip => deflate::Container::Gzip,
@@ -185,10 +193,10 @@ impl CompressionStreamCoder {
                     .map_err(|_| CodecError::Message("failed to initialize deflate"))?;
                 Backend::Deflate(deflater)
             }
-            (Format::Deflate, true) => inflater(inflate::Container::Zlib),
-            (Format::DeflateRaw, true) => inflater(inflate::Container::Raw),
-            (Format::Gzip, true) => inflater(inflate::Container::Gzip),
-            (Format::Brotli, false) => {
+            (Format::Deflate, Direction::Decompress) => inflater(inflate::Container::Zlib),
+            (Format::DeflateRaw, Direction::Decompress) => inflater(inflate::Container::Raw),
+            (Format::Gzip, Direction::Decompress) => inflater(inflate::Container::Gzip),
+            (Format::Brotli, Direction::Compress { level }) => {
                 if bun_removable_features::is_removed(
                     bun_removable_features::Feature::BrotliEncoder,
                 ) {
@@ -199,7 +207,7 @@ impl CompressionStreamCoder {
                 let quality = level.unwrap_or(bun_brotli::MAX_QUALITY);
                 Backend::BrotliEncode(Box::new(bun_brotli::Encoder::with_quality(quality)))
             }
-            (Format::Brotli, true) => {
+            (Format::Brotli, Direction::Decompress) => {
                 if bun_removable_features::is_removed(
                     bun_removable_features::Feature::BrotliDecoder,
                 ) {
@@ -209,10 +217,12 @@ impl CompressionStreamCoder {
                 }
                 Backend::BrotliDecode(Box::default())
             }
-            (Format::Zstd, false) => Backend::ZstdEncode(Box::new(bun_zstd::Encoder::new(
-                level.unwrap_or(bun_zstd::DEFAULT_LEVEL),
-            ))),
-            (Format::Zstd, true) => Backend::ZstdDecode(Box::new(bun_zstd::Decoder::new())),
+            (Format::Zstd, Direction::Compress { level }) => Backend::ZstdEncode(Box::new(
+                bun_zstd::Encoder::new(level.unwrap_or(bun_zstd::DEFAULT_LEVEL)),
+            )),
+            (Format::Zstd, Direction::Decompress) => {
+                Backend::ZstdDecode(Box::new(bun_zstd::Decoder::new()))
+            }
         };
         Ok(Box::new(Self {
             backend,
@@ -551,9 +561,14 @@ pub(crate) extern "C" fn CompressionStreamCoder__create(
         CompressionStreamCoder__create
     );
     let format = Format::from_u8(format)?;
-    let level = (has_level && !decompress).then_some(level);
-    let mut coder =
-        CompressionStreamCoder::new(format, decompress, high_water_mark.max(1), level).ok()?;
+    let direction = if decompress {
+        Direction::Decompress
+    } else {
+        Direction::Compress {
+            level: has_level.then_some(level),
+        }
+    };
+    let mut coder = CompressionStreamCoder::new(format, direction, high_water_mark.max(1)).ok()?;
     if !matches!(coder.backend, Backend::Deflate(_) | Backend::Inflate(_)) {
         coder.loan = SpareCodecMemory::lend(|spare| coder.swap_memory(spare));
     }
@@ -683,15 +698,13 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__transformInto(
     let result = match step {
         Ok(has_more) => {
             *more = has_more;
-            'write: {
+            if out.is_empty() {
+                JSValue::UNDEFINED
+            } else {
                 // The sink copies what it needs before returning.
-                let handle = controller.sink_handle();
-                if out.is_empty() || handle.is_none() {
-                    break 'write JSValue::UNDEFINED;
-                }
-                handle
-                    .write(&crate::webcore::streams::Result::Temporary(&out))
-                    .to_js(&global.js_thread_of_caller())
+                controller
+                    .write_transformed(global, &out)
+                    .unwrap_or(JSValue::UNDEFINED)
             }
         }
         Err(e) => {
@@ -720,18 +733,13 @@ unsafe extern "C" {
     );
 }
 
-/// The output as a `Uint8Array`. Zero if it throws.
-///
-/// # Safety
-/// `out_owner` is that of the running `Bun__CompressionStream__deliverAsync`, which is done with `out`.
+/// Takes `out_owner` of the running `deliverAsync` as a `Uint8Array`, invalidating `out`. Zero if it throws.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn CompressionStreamCoder__takeOutput(
+pub(crate) extern "C" fn CompressionStreamCoder__takeOutput(
     global: &JSGlobalObject,
-    out_owner: *mut c_void,
+    out_owner: &mut Vec<u8>,
 ) -> JSValue {
-    // SAFETY: fn contract.
-    let out = core::mem::take(unsafe { &mut *out_owner.cast::<Vec<u8>>() });
-    output_to_js(global, OutputScratch(out))
+    output_to_js(global, OutputScratch(core::mem::take(out_owner)))
 }
 
 /// One step of a large `CompressionStream`/`DecompressionStream` chunk, run

@@ -15,6 +15,12 @@ impl PrivateCopy {
     pub fn into_raw(self) -> core::ptr::NonNull<[u8]> {
         self.0.into_raw()
     }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `map` maps a readable range of the running executable.
+        // The process already relies on that file not changing.
+        unsafe { self.0.as_slice() }
+    }
 }
 
 /// `None` if the bytes have to be copied instead.

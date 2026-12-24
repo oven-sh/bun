@@ -54,10 +54,16 @@ pub(crate) struct Grid {
     pub(crate) high: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntropyCoding {
+    Huffman,
+    Arithmetic,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub(crate) process: Process,
-    pub(crate) is_arithmetic: bool,
+    pub(crate) coding: EntropyCoding,
     pub(crate) precision: u8,
     pub(crate) width: u16,
     pub(crate) height: u16,
@@ -272,7 +278,11 @@ impl<'a> Segments<'a> {
         }
         Ok(Frame {
             process,
-            is_arithmetic: marker >= SOF9,
+            coding: if marker >= SOF9 {
+                EntropyCoding::Arithmetic
+            } else {
+                EntropyCoding::Huffman
+            },
             precision,
             width,
             height,

@@ -5873,7 +5873,7 @@ it("http2 materializes pseudo, known, unknown and all-digit header names the sam
         "content-type": "text/plain",
         "set-cookie": ["a=1", "b=2"],
         "x-unknown": "u1, u2",
-        "123": "first",
+        "123": "first, second",
       },
       rawHeaders: [
         ...[":status", "201"],
@@ -5892,7 +5892,7 @@ it("http2 materializes pseudo, known, unknown and all-digit header names the sam
 });
 
 // The name strings in rawHeaders wrap the atoms the headers object is keyed by: the per-VM
-// HTTPHeaderIdentifiers entry for pseudo-headers and known names, the atom the block was keyed
+// string of the name for pseudo-headers and known names, the atom the block was keyed
 // with for anything else. jscDescribe reports such strings as atomic; a name string built per block
 // instead (a JSString over WebCore's static name string, or a copy of the wire bytes) is not.
 // Checked before the names are used as keys anywhere, since that can atomize a string in place.
@@ -9449,6 +9449,41 @@ it("write() completes its callback on a later turn, not inside write()", async (
   }
 });
 
+it.each([
+  ["one of several", { "x-a": ["a", "b\nc"], "x-b": "b\0c", "x-c": "c" }, ["x-a", "a", "x-c", "c"]],
+  ["the only one", { "x-a": "b\rc" }, []],
+])("an invalid trailer value (%s): addTrailers() omits it, sendTrailers() throws", async (_, trailers, expected) => {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const seen = { request: undefined, response: [] };
+  const server = http2.createServer((req, res) => {
+    req.stream.on("error", reject);
+    req.resume().on("end", () => {
+      seen.request = req.rawTrailers;
+      res.addTrailers(trailers);
+      res.end("ok");
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`).on("error", reject);
+  try {
+    const req = client.request({ ":method": "POST" }, { waitForTrailers: true });
+    req.on("trailers", (headers, flags, raw) => (seen.response = raw));
+    req.on("error", reject).on("close", resolve).resume();
+    const sent = once(req, "wantTrailers").then(() => {
+      expect(() => req.sendTrailers(trailers)).toThrow(
+        expect.objectContaining({ code: "ERR_HTTP2_INVALID_HEADER_VALUE" }),
+      );
+      req.sendTrailers({ "x-retry": "1" });
+    });
+    req.end("ok");
+    await Promise.all([sent, promise]);
+    expect({ ...seen, rstCode: req.rstCode }).toEqual({ request: ["x-retry", "1"], response: expected, rstCode: 0 });
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
 it("sendTrailers({}) ends the stream without a trailer block", async () => {
   // An empty trailer object ends the stream with an empty END_STREAM DATA frame rather than a
   // HEADERS frame: the peer sees the body end and no 'trailers' event, and the stream closes
@@ -11374,5 +11409,45 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
       expect({ aborted: stream.aborted, emitted: events.includes("aborted") }).toEqual({ aborted, emitted: aborted });
     };
     await withRawClient(onStream, run, NGHTTP2_CANCEL);
+  });
+});
+
+describe("pskCallback", () => {
+  const psk = Buffer.alloc(16, 1);
+  const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+
+  async function request(key) {
+    const names = [];
+    const server = http2.createSecureServer(
+      { ...suites, pskIdentityHint: "hint", pskCallback: (socket, identity) => (names.push(identity), psk) },
+      (req, res) => res.end(`${req.httpVersion} ${req.socket.getCipher().name}`),
+    );
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const session = http2.connect(`https://127.0.0.1:${server.address().port}`, {
+      ...suites,
+      checkServerIdentity() {},
+      pskCallback: hint => (names.push(hint), { psk: key, identity: "alice" }),
+    });
+    try {
+      await once(session, "connect");
+      const body = await session.request().setEncoding("utf8").toArray();
+      return { names, outcome: body.join("") };
+    } catch (error) {
+      return { names, outcome: error.code };
+    } finally {
+      session.destroy();
+      server.close();
+    }
+  }
+
+  it("serves a request", async () => {
+    expect(await request(psk)).toEqual({ names: ["hint", "alice"], outcome: "2.0 ECDHE-PSK-CHACHA20-POLY1305" });
+  });
+
+  it("fails with the wrong key", async () => {
+    expect(await request(Buffer.alloc(16, 2))).toEqual({
+      names: ["hint", "alice"],
+      outcome: "ERR_SSL_SSLV3_ALERT_BAD_RECORD_MAC",
+    });
   });
 });

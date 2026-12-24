@@ -1,0 +1,2 @@
+[bun_runtime]
+"null_means_absent:src/runtime/node/quic/endpoint.rs" = 1

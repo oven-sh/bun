@@ -1,6 +1,6 @@
 //! `Bun.mdx` — compile MDX source to a JSX module via `bun_md::mdx`.
 
-use crate::api::markdown_object::{apply_autolinks, parser_err_to_js};
+use crate::api::markdown_object::{apply_autolinks, parser_err_to_js, reject_oversized_buffer};
 use crate::generated_bindgen::mdx_object::CompileOptions;
 use bun_jsc::JsResult;
 use bun_jsc::bindgen::{JsBytes, JsScope};
@@ -25,9 +25,11 @@ pub(crate) fn compile<'a>(
                 }
             )*};
         }
+        if given.strikethrough == Some(false) {
+            md_options.strikethrough = bun_md::root::Strikethrough::Off;
+        }
         flags!(
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -44,9 +46,10 @@ pub(crate) fn compile<'a>(
         }
     }
 
-    let input = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let input = input.get_or_copy_if_buffer(&cx.heap)?;
     let input_len = input.len();
-    let compiled = mdx::compile(input, &mdx_options);
+    let compiled = mdx::compile(&input, &mdx_options);
     let global = cx.global();
     compiled.map_err(|err| match err {
         mdx::MdxError::OutOfMemory => global.throw_out_of_memory(),

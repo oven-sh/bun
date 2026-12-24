@@ -13,7 +13,7 @@ use crate::check::aot::{ClassRef, FunctionRef};
 use crate::hir::*;
 use crate::import_sites::is_free_common_js;
 use crate::program::{FileId, Sym};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::hash::Hash;
@@ -315,7 +315,12 @@ fn is_evaluated_by_file_body(hir: &File<'_>, bound: &Bound<'_>, mut expr: ExprId
     })
 }
 
-fn find_value_unless_this_has_one(hir: &File<'_>, expr: ExprId) -> Option<ExprId> {
+fn find_value_unless_this_has_one<'s, C: ReferentContext<'s>>(
+    context: &C,
+    file: FileId,
+    expr: ExprId,
+) -> Option<ExprId> {
+    let (hir, bound) = (context.hir(file), context.bound(file));
     let ExprKind::Binary {
         op: BinOp::Or,
         left,
@@ -324,7 +329,11 @@ fn find_value_unless_this_has_one(hir: &File<'_>, expr: ExprId) -> Option<ExprId
     else {
         return None;
     };
-    let is_this = |it: ExprId| matches!(hir[hir.skip_type_assertions(it)].kind, ExprKind::This);
+    let is_this = |it: ExprId| {
+        matches!(hir[hir.skip_type_assertions(it)].kind, ExprKind::This)
+            || find_symbol_named_by(hir, bound, it)
+                .is_some_and(|variable| context.begins_with_inner_exports(file, variable))
+    };
     let read = match hir[hir.skip_type_assertions(left)].kind {
         ExprKind::Binary {
             op: BinOp::And,
@@ -357,20 +366,20 @@ pub(super) fn index_member_stores<'s, C: ReferentContext<'s>>(
     if !bound.runtime.is_computed() {
         return stores;
     }
-    stores.holds_long_literals = true;
+    let mut values_in_long_literals = Vec::new();
     for node in (0..hir.exprs.len() as u32).map(ExprId) {
         match hir[node].kind {
             ExprKind::Object(properties) if properties.len() > LONG_LITERAL => {
-                let first = stores.values_in_long_literals.len();
+                let first = values_in_long_literals.len();
                 for property in properties.iter() {
                     match hir.runtime_property_key(property) {
                         PropKey::Private(_) => {}
-                        PropKey::Name(name) => stores.values_in_long_literals.push((
+                        PropKey::Name(name) => values_in_long_literals.push((
                             number_of_pair(properties.start, name.0),
                             holds_value(hir, property).then(|| hir[property].value),
                         )),
                         PropKey::None | PropKey::Computed(_) => {
-                            stores.values_in_long_literals.truncate(first);
+                            values_in_long_literals.truncate(first);
                         }
                     }
                 }
@@ -409,7 +418,8 @@ pub(super) fn index_member_stores<'s, C: ReferentContext<'s>>(
     }
     (stores.assignments).sort_by_u64(|it| number_of_pair(it.holder.0, it.name.0));
     stores.copies.sort_by_u32(|it| it.0.0);
-    stores.values_in_long_literals.sort_by_u64(|it| it.0);
+    values_in_long_literals.sort_by_u64(|it| it.0);
+    stores.values_in_long_literals = Some(values_in_long_literals);
     stores
 }
 
@@ -423,15 +433,13 @@ fn holds_value(hir: &File<'_>, property: PropId) -> bool {
 }
 
 fn find_value_in_long_literal(
-    stores: &MemberStores,
+    values: &[(u64, Option<ExprId>)],
     properties: Span<PropId>,
     name: Atom,
 ) -> Option<ExprId> {
     let key = number_of_pair(properties.start, name.0);
-    let end = stores
-        .values_in_long_literals
-        .partition_point(|it| it.0 <= key);
-    match stores.values_in_long_literals[..end].last() {
+    let end = values.partition_point(|it| it.0 <= key);
+    match values[..end].last() {
         Some(&(found, value)) if found == key => value,
         _ => None,
     }
@@ -917,7 +925,7 @@ impl<'c, 's, C: ReferentContext<'s>> ReferentWalk<'c, 's, C> {
             } => Step::Expression(file, value),
             ExprKind::Object(properties) => self.step_object_literal(file, properties),
             ExprKind::Binary { op: BinOp::Or, .. } => {
-                match find_value_unless_this_has_one(hir, expr) {
+                match find_value_unless_this_has_one(context, file, expr) {
                     Some(value) => {
                         self.certainty = ReferentCertainty::Expected;
                         Step::Expression(file, value)
@@ -1031,9 +1039,9 @@ impl<'c, 's, C: ReferentContext<'s>> ReferentWalk<'c, 's, C> {
         let mut value = None;
         if properties.len() > LONG_LITERAL
             && let Some(stores) = context.member_stores(file)
-            && stores.holds_long_literals
+            && let Some(values) = &stores.values_in_long_literals
         {
-            value = find_value_in_long_literal(stores, properties, name);
+            value = find_value_in_long_literal(values, properties, name);
         } else {
             for property in properties.iter() {
                 match hir.runtime_property_key(property) {

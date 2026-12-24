@@ -4,6 +4,11 @@
 # Collected from Buildkite builds 98887..99420 (2026-08-16); extend with
 # `node scripts/update-parallel-allowlist.mjs --denylist-from-annotations` (appends any
 # file whose flaky annotation in the scanned builds says "in the parallel batch") or by hand.
+bake/dev/bundle.test.ts
+bake/dev/css.test.ts
+bake/dev/esm.test.ts
+bake/dev/hot.test.ts
+bake/dev/html.test.ts
 bundler/esbuild/css.test.ts
 bundler/metafile.test.ts
 bundler/resolver/cache-invalidation.test.ts
@@ -12,6 +17,7 @@ bundler/transpiler/runtime-transpiler.test.ts
 bundler/transpiler/template-literal.test.ts
 bundler/transpiler/transpiler-stack-overflow.test.ts
 bundler/transpiler/transpiler.test.js
+cli/check/differential-cases-8.test.ts
 cli/env/bun-options.test.ts
 cli/hot/watch-many-dirs.test.ts
 cli/inspect/bun-inspector-protocol.test.ts

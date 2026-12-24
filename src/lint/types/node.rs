@@ -1,7 +1,7 @@
 //! `ts.Node` and `ts.SourceFile`: the syntax of any file in the program.
 
 use super::{ModifierFlags, NodeFlags, Signature, TsSymbol, Type};
-use crate::ast::{self, File};
+use crate::ast::{self, File, FileKind};
 use crate::span::Span;
 use bun_sema::check::services::{Child, FileInfo, NodeRef};
 use bun_sema::node::{Node as RawNode, NodeData};
@@ -271,6 +271,21 @@ impl<'a> TsNode<'a> {
         Type::new(self.file, id)
     }
 
+    /// The type that this expression would have in a place where `contextual_type` is expected, for a fix that moves it there.
+    /// Nothing is cached, so call it once. A function in it keeps its parameter types, so ask
+    /// [`is_context_sensitive`](Self::is_context_sensitive) first.
+    pub fn get_type_in_context(self, contextual_type: Option<Type<'a>>) -> Type<'a> {
+        let expected = contextual_type.map(Type::id);
+        let id = (self.file).query(|q| q.type_of_expression_in_context(self.raw, expected));
+        Type::new(self.file, id)
+    }
+
+    /// `checker.isContextSensitive(node)`: the expression is, or holds, a function whose parameters get their types from
+    /// the expression's place.
+    pub fn is_context_sensitive(self) -> bool {
+        self.file.query(|q| q.is_context_sensitive(self.raw))
+    }
+
     /// The text of the `@deprecated` tag among `getJSDocTags(node)`. Only the node's own tags count, nothing is
     /// inherited.
     pub fn deprecation(self) -> Option<&'a [u8]> {
@@ -376,7 +391,7 @@ impl<'a> SourceFile<'a> {
 
     /// `sourceFile.isDeclarationFile`
     pub fn is_declaration_file(self) -> bool {
-        self.info().is_declaration_file
+        self.info().kind == FileKind::Declaration
     }
 
     /// `program.isSourceFileFromExternalLibrary(sourceFile)`: the file was found in `node_modules`.

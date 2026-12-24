@@ -13,7 +13,7 @@
 import { dns } from "bun";
 import { dnsIsAllLoopbackOfOneFamily, dnsIsLocalhostName } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isIPv6, isLinux, isMusl } from "harness";
+import { bunEnv, bunExe, isIPv6, isLinux, isMusl, libcPathForDlopen } from "harness";
 import { reservedPort } from "../../../_util/reserved-port";
 
 // The DNS cache is process-global and a failed connect evicts its entry, so
@@ -64,21 +64,22 @@ async function run(
   return { out, stderr, exitCode, signal: proc.signalCode };
 }
 
-// The backlog-0 trick and 127.0.0.0/8-on-lo are Linux-specific; the raw setup dlopens glibc.
+// The backlog-0 trick and 127.0.0.0/8-on-lo are Linux-specific.
 const canBlackhole = isLinux && !isMusl;
 const blackholeHelper = /* js */ `
   const { dlopen } = require("bun:ffi");
-  const libc = dlopen("libc.so.6", {
+  const libc = dlopen(${JSON.stringify(isLinux && libcPathForDlopen())}, {
     socket:   { args: ["int","int","int"],           returns: "int" },
     bind:     { args: ["int","ptr","int"],           returns: "int" },
     listen:   { args: ["int","int"],                 returns: "int" },
     connect:  { args: ["int","ptr","int"],           returns: "int" },
     close:    { args: ["int"],                       returns: "int" },
     setsockopt:{args: ["int","int","int","ptr","int"],returns:"int" },
+    getsockname:{args: ["int","ptr","ptr"],          returns: "int" },
   });
   // Left open, LeakSanitizer takes seconds at exit to find it suppressed.
   process.on("exit", () => libc.close());
-  const AF_INET=2, SOCK_STREAM=1, SOCK_NONBLOCK=0o4000, SOL_SOCKET=1, SO_REUSEADDR=2;
+  const AF_INET=2, AF_INET6=10, IPPROTO_IPV6=41, IPV6_V6ONLY=26, SOCK_STREAM=1, SOCK_NONBLOCK=0o4000, SOL_SOCKET=1, SO_REUSEADDR=2;
   function sockaddr_in(ip, port) {
     const b = new Uint8Array(16);
     new DataView(b.buffer).setUint16(0, AF_INET, true);
@@ -87,6 +88,18 @@ const blackholeHelper = /* js */ `
     return b;
   }
   const fds = [];
+  // A port that is free on every IPv4 address, and with AF_INET6 on every IPv6 address too. The wildcard
+  // is bound and does not listen, so sockets with SO_REUSEADDR can be bound beside it.
+  function reservePort(family) {
+    const fd = libc.symbols.socket(family, SOCK_STREAM, 0);
+    if (family === AF_INET6) libc.symbols.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, new Int32Array([0]), 4);
+    libc.symbols.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, new Int32Array([1]), 4);
+    const b = new Uint8Array(28);
+    new DataView(b.buffer).setUint16(0, family, true);
+    if (libc.symbols.bind(fd, b, 28) !== 0 || libc.symbols.getsockname(fd, b, new Int32Array([28])) !== 0)
+      throw new Error("could not reserve a port");
+    return new DataView(b.buffer).getUint16(2);
+  }
   // listen(fd, 0) + fill the one-slot accept queue so further SYNs to
   // ip:port are silently dropped (same EINPROGRESS a filtered network
   // produces).
@@ -158,7 +171,7 @@ describe.concurrent.each([
   test("resolver's first address stays first", async () => {
     const { out, stderr, exitCode, signal } = await run(
       /* js */ `
-      using server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+      using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
       const port = server.port;
       // v4-first input stays v4-first.
       const order = dnsCacheSeed("he-v4first-" + port + ".test", [
@@ -187,7 +200,7 @@ describe.concurrent.each([
       const { out, stderr, exitCode, signal } = await run(
         /* js */ `
         ${blackholeHelper}
-        using server = Bun.serve({ port: 0, hostname: "::1", fetch: () => new Response("ok via ::1") });
+        using server = Bun.serve({ port: reservePort(AF_INET6), hostname: "::1", fetch: () => new Response("ok via ::1") });
         const port = server.port;
         const dead = ["127.0.0.2","127.0.0.3","127.0.0.4","127.0.0.5"];
         for (const ip of dead) blackhole(ip, port);
@@ -232,7 +245,7 @@ describe.concurrent.each([
         /* js */ `
         ${blackholeHelper}
 
-        using server = Bun.serve({ port: 0, hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
+        using server = Bun.serve({ port: reservePort(AF_INET), hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
         const port = server.port;
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
@@ -291,7 +304,7 @@ describe.concurrent.each([
         ${blackholeHelper}
         const { sweepSocketTimers } = require("bun:internal-for-testing");
 
-        const port = ${await reservedPort()};
+        const port = reservePort(AF_INET);
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
         const host = "he-timeout-" + port + ".test";
@@ -333,6 +346,7 @@ describe.concurrent.each([
 function dialHelper(client: string) {
   return /* js */ `
     const net = require("node:net");
+    ${isLinux ? blackholeHelper : ""}
     // Answers any request with the address it listens on and counts accepted connections.
     function listen(hostname, port = 0) {
       let accepted = 0;
@@ -353,9 +367,10 @@ function dialHelper(client: string) {
     }
     // A listener on \`address\` plus take(port) on the same port of another address.
     // Another process can own the number there, so take a new port on a clash.
+    // Linux picks at random and lets a listener in beside a hold, so there the number is reserved on every address.
     async function listenWith(address, take) {
       for (let i = 0; ; i++) {
-        const server = listen(address);
+        const server = listen(address, ${isLinux ? `reservePort(${hasIPv6Loopback ? "AF_INET6" : "AF_INET"})` : 0});
         try {
           return [server, await take(server.port)];
         } catch (e) {
@@ -476,7 +491,6 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
       const order = dnsCacheSeed(host, ["::1", "127.0.0.1", "::ffff:127.0.0.3", "127.0.0.2"]);
       const first = await dial(host, remembered.port);
       remembered.stop();
-      await hold("127.0.0.1", remembered.port);
       const second = await dial(host, remembered.port);
       const accepted = [await sameFamily.accepted(), await otherFamily.accepted()];
       console.log(JSON.stringify({ mapped, order, first, second, accepted }));
@@ -503,14 +517,12 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
     const result = await run(
       /* js */ `
       ${dialHelper(client)}
-      const [remembered, release] = await listenWith("127.0.0.1", port => hold("127.0.0.2", port));
+      const [remembered] = await listenWith("127.0.0.1", port => hold("127.0.0.2", port));
       const host = "he-in-front-" + remembered.port + ".test";
       dnsCacheSeed(host, ["127.0.0.2", "127.0.0.1"]);
       const first = await dial(host, remembered.port);
-      await release();
       listen("127.0.0.2", remembered.port);
       remembered.stop();
-      await hold("127.0.0.1", remembered.port);
       const second = await dial(host, remembered.port);
       console.log(JSON.stringify({ first, second }));
       process.exit(0);
@@ -529,7 +541,6 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
     const result = await run(
       /* js */ `
       ${dialHelper(client)}
-      ${blackholeHelper}
       const dead = ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6"];
       const [server] = await listenWith("127.0.0.1", port => dead.forEach(ip => blackhole(ip, port)));
       const host = "he-silent-" + server.port + ".test";
@@ -594,7 +605,6 @@ describe.skipIf(!canBlackhole).concurrent("connection attempt delay (RFC 8305 §
   // Starts a fetch() to eight silent addresses. pending() is how many of its attempts are in SYN_SENT.
   const silentFetch = /* js */ `
     ${dialHelper("fetch()")}
-    ${blackholeHelper}
     const dead = Array.from({ length: 8 }, (_, i) => "127.0.0." + (i + 2));
     const [{ port }] = await listenWith("127.0.0.1", port => dead.forEach(ip => blackhole(ip, port)));
     const remotePort = ":" + port.toString(16).toUpperCase().padStart(4, "0");
@@ -716,6 +726,11 @@ function reachThroughName(name: string, addresses: string[]) {
     const name = ${JSON.stringify(name)};
     const bound = [];
     const results = [];
+    const answers = (host, port) => new Promise(resolve => {
+      const socket = net.connect({ host, port });
+      socket.once("connect", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
     for (const address of ${JSON.stringify(addresses)}) {
       const other = address.includes(":") ? "127.0.0.1" : "::1";
       const serve = () => Bun.serve({
@@ -740,7 +755,7 @@ function reachThroughName(name: string, addresses: string[]) {
         helper = Bun.listen({ hostname: other, port: 0, socket: { open() {}, data() {} } });
       } catch {}
       let guard;
-      while (helper && !guard) {
+      while (helper) {
         try {
           guard = await new Promise((resolve, reject) => {
             const socket = net.connect({ host: other, port: helper.port, localAddress: other, localPort: server.port });
@@ -749,9 +764,13 @@ function reachThroughName(name: string, addresses: string[]) {
           });
         } catch (e) {
           if (e.code !== "EADDRINUSE") throw e;
-          server.stop(true);
-          server = serve();
         }
+        // macOS and Windows bind it beside a listener on the wildcard address.
+        if (guard && !(await answers(other, server.port))) break;
+        guard?.destroy();
+        guard = undefined;
+        server.stop(true);
+        server = serve();
       }
       bound.push(address);
       const result = { address };
@@ -871,27 +890,12 @@ describe.concurrent("dns result order applies to fetch() and Bun.connect()", () 
   ])("--dns-result-order=%s, once %s has connected, dials %s first", async (flag, other, first) => {
     const { out, stderr, exitCode } = await run(
       /* js */ `
-      const listen = (hostname, port) => Bun.listen({ hostname, port, socket: { data() {} } });
-      async function dial(port) {
-        const socket = await Bun.connect({ hostname: "lead.test", port, socket: { data() {} } });
-        const address = socket.remoteAddress;
-        socket.terminate();
-        return address;
-      }
-      function listenOnBoth() {
-        for (;;) {
-          const v4 = listen("127.0.0.1", 0);
-          try {
-            return { port: v4.port, "127.0.0.1": v4, "::1": listen("::1", v4.port) };
-          } catch {
-            v4.stop(true);
-          }
-        }
-      }
-      const [one, both] = [listenOnBoth(), listenOnBoth()];
-      one[${JSON.stringify(other === "::1" ? "127.0.0.1" : "::1")}].stop(true);
+      ${dialHelper("Bun.connect()")}
+      const [one] = await listenWith("127.0.0.1", port => ${other === "::1" ? "listen" : "hold"}("::1", port));
+      ${other === "::1" ? "one.stop();" : ""}
+      const [both] = await listenWith("127.0.0.1", port => listen("::1", port));
       dnsCacheSeed("lead.test", ["127.0.0.1", "::1"]);
-      console.log(JSON.stringify([await dial(one.port), await dial(both.port)]));
+      console.log(JSON.stringify([await dial("lead.test", one.port), await dial("lead.test", both.port)]));
       process.exit(0);
     `,
       { execArgs: [`--dns-result-order=${flag}`] },
@@ -942,3 +946,32 @@ describe.concurrent("dns result order applies to fetch() and Bun.connect()", () 
     });
   });
 });
+
+test.concurrent.skipIf(!canBlackhole)(
+  "the event loop wakes for a timeout that a sweep missed because the host was being resolved",
+  async () => {
+    const { out, exitCode, signal } = await run(
+      /* js */ `
+      ${blackholeHelper}
+      const { sweepSocketTimers } = require("bun:internal-for-testing");
+
+      const port = reservePort(AF_INET);
+      blackhole("127.0.0.2", port);
+      blackhole("127.0.0.3", port);
+      const host = "he-missed-" + port + ".test";
+      dnsCacheSeed(host, ["127.0.0.2", "127.0.0.3"]);
+
+      const ws = new WebSocket("ws://" + host + ":" + port);
+      // Before the next loop iteration starts to dial.
+      sweepSocketTimers(1);
+      const { message } = await new Promise(resolve => (ws.onerror = resolve));
+      console.log(JSON.stringify(message.split(" failed: ")[1]));
+      for (const fd of fds) libc.symbols.close(fd);
+      process.exit(0);
+    `,
+      { timeoutMs: 15_000, env: { BUN_CONFIG_WS_HANDSHAKE_TIMEOUT: "5" } },
+    );
+    expect({ out, exitCode, signal }).toEqual({ out: "Timeout", exitCode: 0, signal: null });
+  },
+  20_000,
+);

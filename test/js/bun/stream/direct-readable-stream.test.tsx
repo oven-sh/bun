@@ -311,6 +311,7 @@ describe("ReactDOM", () => {
       it("(setup)", () => {
         server = serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,

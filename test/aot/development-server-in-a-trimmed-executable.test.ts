@@ -26,19 +26,19 @@ const refusal =
 const programs: Record<string, { isRefused: boolean; source: string }> = {
   "app is written": {
     isRefused: false,
-    source: `const entry = process.cwd() + "/entry.ts";\nconst server = Bun.serve({ port: 0, app: { root: process.cwd(), framework: ${framework} } });\n${asks}`,
+    source: `const entry = process.cwd() + "/entry.ts";\nconst server = Bun.serve({ port: 0, development: true, app: { root: process.cwd(), framework: ${framework} } });\n${asks}`,
   },
   "the options are not seen": {
     isRefused: true,
-    source: `const entry = process.cwd() + "/entry.ts";\nconst server = Bun.serve(JSON.parse(JSON.stringify({ port: 0, app: { root: process.cwd(), framework: ${framework} } })));\n${asks}`,
+    source: `const entry = process.cwd() + "/entry.ts";\nconst server = Bun.serve(JSON.parse(JSON.stringify({ port: 0, development: true, app: { root: process.cwd(), framework: ${framework} } })));\n${asks}`,
   },
   "the function called is one of two and app is written": {
     isRefused: false,
-    source: `const entry = process.cwd() + "/entry.ts";\n${oneOfTwo}const server = (flag ? Bun.serve : other)({ port: 0, app: { root: process.cwd(), framework: ${framework} } });\n${asks}`,
+    source: `const entry = process.cwd() + "/entry.ts";\n${oneOfTwo}const server = (flag ? Bun.serve : other)({ port: 0, development: true, app: { root: process.cwd(), framework: ${framework} } });\n${asks}`,
   },
   "the function called is one of two and the options are not seen": {
     isRefused: true,
-    source: `const entry = process.cwd() + "/entry.ts";\n${oneOfTwo}const server = (flag ? Bun.serve : other)(JSON.parse(JSON.stringify({ port: 0, app: { root: process.cwd(), framework: ${framework} } })));\n${asks}`,
+    source: `const entry = process.cwd() + "/entry.ts";\n${oneOfTwo}const server = (flag ? Bun.serve : other)(JSON.parse(JSON.stringify({ port: 0, development: true, app: { root: process.cwd(), framework: ${framework} } })));\n${asks}`,
   },
 };
 const late = {

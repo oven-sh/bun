@@ -9,14 +9,14 @@ impl Checker<'_, '_> {
     pub(in crate::check) fn is_strict_mode_code(&self, file: FileId, node: Node) -> bool {
         let hir = self.hir(file);
         let class = hir.get_containing_class_excluding_class_decorators(node);
-        if hir.is_strict || class.is_some() {
+        if hir.is_strict() || class.is_some() {
             return true;
         }
         let function = hir.function_of(hir.get_containing_function(node));
         let is_in_strict_function = hir
             .fns
             .get(function.idx())
-            .is_some_and(|function| function.is_strict);
+            .is_some_and(|function| function.is_strict());
         let is_strict_namespace = |ancestor: Node| match hir.data(ancestor) {
             NodeData::Stmt(statement) => {
                 matches!(hir[statement].kind, StmtKind::Module(it) if hir.is_strict_namespace(it))

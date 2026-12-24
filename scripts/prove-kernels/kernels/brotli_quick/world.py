@@ -52,7 +52,7 @@ for members in [
     dict.fromkeys(["at_start", "at_end", "cost", "base", "best"], (16768, 4)),
     {"seconds": (9600, 4), "equal": (9600, 4), "other": (9600, 4), "promising": (308, 0)},
     {"keys": (16768, 4), "results": (8256, 4), "around": (33024, 4), "stops": (8256, 4)},
-    dict.fromkeys(["picks", "steps", "here", "there"], (8384, 4)),
+    {"sources": (17152, 4)} | dict.fromkeys(["picks", "steps", "here", "there"], (8384, 4)),
     {"inserts": (9600, 4), "recent": (38400, 4)},
 ]:
     start = 120640
@@ -64,7 +64,7 @@ USUAL = ("valid", "starts", "ends", "distances", "list", "first", "previous", *P
 # Bytes for each literal there is room for, the size of a cell, and further bytes.
 SYMBOLS = {"codes": (8, 8, 8 * FIRST_COMMAND), "literal_ends": (1, 2, 0), "literals": (4, 4, 0), "items": (2, 2, 0)}
 NAMESPACES = ("N_AVX2", "N_SSSE3", "N_NEON_WITHOUT_AES")
-TABLES = ("landmarks", "seams", "tables0", "tables1", "tables2")
+TABLES = ("prepared", "landmarks", "seams", "tables0", "tables1", "tables2")
 MARK, MATCH = ("commands", "literals", "covered"), ("start", "end", "distance")
 
 least, most = lambda a, b: If(ULT(a, b), a, b), lambda a, b: If(UGT(a, b), a, b)
@@ -190,6 +190,7 @@ class Memory(World):
         for it in ("grams0", "grams1", "grams2"):
             del self.fixed[f"settings.{it}"]
         others = {"landmarks": Table(self.landmark_bits), "seams": Table(self.seam_bits, 1, lambda it: ULE(it, 4))}
+        others["prepared"] = Table(self.prepared_bits)
         for it in range(3):
             table = others[f"tables{it}"] = Table(self.array("table_bits")[it], 31, lambda it: it == 0)
             table.stop = If(ULT(it, self.table_count), table.stop, 0)
@@ -259,6 +260,7 @@ class Memory(World):
             "input": And(ULT(self.size, WORD), below(self.size, self.origin), ULE(self.stream_offset, 1 << 30)),
             "tables": And(ULT(self.table_count - 1, 3), ULE(self.position_bits - 12, 18)),
             "bits": below(24, *self.array("table_bits"), self.landmark_bits, self.seam_bits),
+            "prepared bits": ULE(self.prepared_bits, 26),
             "grams": And(ULE(self.grams0 - 3, 5), order(self.grams0, self.grams2, 24), order(3, self.grams1, 24)),
             "radius": Or(self.radius == 0, And(ULE(self.table_bits0, 20), UGE(self.max_backward, 1 << 13))),
             "hasty": If(
@@ -339,6 +341,9 @@ class Memory(World):
 
     def is_sparse(self, state):
         return And(self.radius != 0, state.flags & 6 == 0)
+
+    def prepared(self, a, state):
+        return {"prepared": Or(state.is_prepared == 0, UGE(a.prepared, 4 << self.prepared_bits))}
 
     def tables(self, a, state):
         """`a` has the ghosts."""
@@ -502,6 +507,7 @@ class Memory(World):
             "room": Or(is_short, And(self.room == MAX_ROOM, ULE(most_, MAX_ROOM - 44 + 2 * slack))),
             "credit": Or(state.word_credit == 0, self.tries_words),
             "tables": Or(state.table_bits == 0, And(*self.tables(a, state).values())),
+            **self.prepared(a, state),
         }
 
     def far_enough(self):

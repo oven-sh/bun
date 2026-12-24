@@ -2,7 +2,7 @@ use core::fmt::Arguments;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec as BumpVec;
-use bun_ast::{ImportRecord, Log, Range, Ref, Source};
+use bun_ast::{ImportRecord, Loader, Log, Range, Ref, Source};
 use bun_collections::ArrayHashMap;
 use bun_core::StackCheck;
 use bun_core::fmt::quote;
@@ -103,16 +103,31 @@ pub struct Config {
     /// Whether to scope custom identifiers
     /// Default is `true`.
     pub(crate) custom_idents: bool,
+
+    /// Whether only the names under `:local` are scoped.
+    pub(crate) is_global_by_default: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
+impl Config {
+    /// `None` if the file is not a CSS module.
+    pub fn for_file(loader: Loader, path: &[u8]) -> Option<Self> {
+        is_module(loader, path).then(|| Self {
             pattern: Pattern::default(),
             dashed_idents: false,
             animation: true,
             custom_idents: true,
-        }
+            is_global_by_default: loader == Loader::GlobalCss,
+        })
+    }
+}
+
+pub fn is_module(loader: Loader, path: &[u8]) -> bool {
+    const SUFFIX: &[u8] = b".module.css";
+    match loader {
+        Loader::LocalCss | Loader::GlobalCss => true,
+        // Unlike in esbuild: plugins return the "css" loader for these files too.
+        Loader::Css => path.len() > SUFFIX.len() && path.ends_with(SUFFIX),
+        _ => false,
     }
 }
 
@@ -190,28 +205,17 @@ fn hash<'a>(bump: &'a Bump, args: Arguments<'_>, at_start: bool) -> &'a [u8] {
     bun_base64::wyhash_url_safe(bump, args, at_start)
 }
 
-pub fn is_module_path(path: &[u8]) -> bool {
-    const SUFFIX: &[u8] = b".module.css";
-    path.len() > SUFFIX.len() && path.ends_with(SUFFIX)
-}
-
 pub fn scoped_name(scratch: &Bump, pretty_path: &[u8], local: &[u8]) -> Box<[u8]> {
-    use std::io::Write as _;
+    use bstr::ByteSlice as _;
     let path_hash = hash(
         scratch,
         // use path relative to cwd for determinism
-        format_args!("{}", bstr::BStr::new(pretty_path)),
+        format_args!("{}", pretty_path.to_str_lossy()),
         false,
     );
-    let mut name = Vec::<u8>::new();
-    write!(
-        &mut name,
-        "{}_{}",
-        bstr::BStr::new(local),
-        bstr::BStr::new(path_hash)
-    )
-    .expect("infallible: in-memory write");
-    name.into_boxed_slice()
+    [local.to_str_lossy().as_bytes(), b"_", path_hash]
+        .concat()
+        .into()
 }
 
 /// One of the space-separated names in the string a CSS module exports for a local.
@@ -252,7 +256,7 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         sheet: &BundlerStyleSheet<'bump>,
         local: CssRef,
         source_index: u32,
-        log: &mut Log,
+        log: &Log,
     ) -> &[ExportedName<'bump>] {
         self.visited.clear_retaining_capacity();
         self.names.clear();
@@ -265,7 +269,7 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         sheet: &BundlerStyleSheet<'bump>,
         local: CssRef,
         source_index: u32,
-        log: &mut Log,
+        log: &Log,
     ) {
         let ref_ = local.to_real_ref(source_index);
         if self.visited.insert(ref_, ()).is_some() {
@@ -286,7 +290,7 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         sheet: &BundlerStyleSheet<'bump>,
         compose: &Composes<'bump>,
         source_index: u32,
-        log: &mut Log,
+        log: &Log,
     ) {
         if !self.stack_check.is_safe_to_recurse() {
             self.out_of_stack = true;
@@ -359,7 +363,7 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         local: &LocalEntry,
         source_index: u32,
         compose: &Composes,
-        log: &mut Log,
+        log: &Log,
     ) {
         if !local.ref_.can_be_composed() {
             log.add_range_error_fmt_with_note(

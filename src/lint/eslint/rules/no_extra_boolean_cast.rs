@@ -73,7 +73,7 @@ fn needs_parens<'a>(previous: Expr<'a>, node: Expr<'a>) -> bool {
 
 /// oxlint doesn't check for comments.
 fn has_comments_inside(e: Expr) -> bool {
-    !e.file().language().is_oxlint && e.file().comments_in(e).next().is_some()
+    !e.file().language().is_oxlint() && e.file().comments_in(e).next().is_some()
 }
 
 /// Returns a space if `replacement` can't directly follow the token that `replaced` directly follows.
@@ -129,6 +129,10 @@ fn is_rejected_by_typescript<'a>(cast: Expr<'a>, argument: Expr<'a>) -> bool {
             Some(Declaration::ImportDefault(_) | Declaration::ImportSpec(_)) => {
                 argument.symbol().is_some_and(|it| it.references().any(is_called))
             }
+            // Another file declares it.
+            None if argument.symbol().is_none() => {
+                argument.file().unresolved_references_to(argument.text()).any(is_called)
+            }
             _ => visible_function(argument).is_some() || is_visibly_promise(visible_value(argument)),
         },
         ExprKind::Dot { obj, .. } => matches!(declaration_of(obj), Some(Declaration::Enum(_))),
@@ -140,7 +144,7 @@ impl NoExtraBooleanCast {
     /// ESLint's `isInFlaggedContext`.
     fn is_in_flagged_context<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) -> bool {
         // oxlint treats the two options as one.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let inner = self.enforce_for_inner_expressions || self.enforce_for_logical_operands && is_oxlint;
         let logical = inner || self.enforce_for_logical_operands;
         let is_flagged = cx.state.find(Node::Expr(e), |child, parent| {

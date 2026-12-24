@@ -103,6 +103,96 @@ export class Text extends Schema<string> { private n = 1; }
   return files;
 }
 
+// What a function reads off a value tells which record it expects. A function that a comparator calls looks for that record in the files that import its own too, one in a loop does not.
+// A thread once kept one answer for both, the one that it was asked for first.
+function writeComparators() {
+  const library: string[] = [];
+  const makers: string[] = [];
+  const names = ["makers"];
+  const uses: string[] = [];
+  // Long enough that no function with it is inlined.
+  const rest = Array.from({ length: 40 }, (_, i) => `if (sum === ${1000 + i}) sum += ${i} + text.length;`).join(" ");
+  for (let i = 0; i < 24; i++) {
+    const read = `sum += item.first${i} * 3; sum += item.second${i}; ${rest}`;
+    library.push(
+      `function rank${i}(item, text) { let sum = 0; ${read} return sum; }`,
+      `export function sort${i}(list) { return [...list].sort((a, b) => rank${i}(a, "a") - rank${i}(b, "b")); }`,
+    );
+    names.push(`sort${i}`);
+    uses.push(`const list${i} = hide(sort${i}(hide([4, 2, 3].map(n => ({ first${i}: n, second${i}: -n })))));`);
+    for (let k = 0; k < 3; k++) {
+      library.push(
+        `export function add${i}_${k}(list, text) { let sum = ${k}; for (let at = 0; at < list.length; at++) { const item = list[at]; ${read} } return sum; }`,
+      );
+      names.push(`add${i}_${k}`);
+      uses.push(`total += add${i}_${k}(list${i}, "c");`);
+    }
+    // An answer is kept where more than four records hold each name.
+    for (let k = 0; k < 5; k++)
+      makers.push(`n => ({ first${i}: n, a${i}_${k}: n })`, `n => ({ second${i}: n, b${i}_${k}: n })`);
+  }
+  return {
+    "library.js": `${library.join("\n")}\nexport const makers = [${makers.join(", ")}];\n`,
+    "entry.js": `import { ${names.join(", ")} } from "./library.js";
+function hide(value) {
+  const name = "hidden" + process.argv.length;
+  globalThis[name] = [];
+  globalThis[name].push(value);
+  return globalThis[name].pop();
+}
+function run() {
+  let total = 0;
+  for (const make of makers) total += Object.keys(hide(make(1))).length;
+  ${uses.join("\n  ")}
+  return total;
+}
+console.log(run());
+`,
+  };
+}
+
+// `{ ...record }` keeps the layouts of `record` where it holds only literals, and the build lists them for each copy, as a type. Each function here copies a pair that no other type names.
+// The threads that looked for the copies once made those types themselves, all in the one table of the build: a build on two threads or more ended with `panic: abort() called`,
+// with `Segmentation fault`, or not at all (#51275). The method laid on a second prototype makes the build unite two sets of layouts when the copies are listed, which is where it aborted.
+function writeCopiesOfRecords() {
+  const files: Record<string, string> = {};
+  const imports: string[] = [];
+  const calls: string[] = [];
+  for (let module = 0; module < 12; module++) {
+    const functions: string[] = [];
+    for (let index = 0; index < 50; index++) {
+      const id = `${module}_${index}`;
+      functions.push(`export function copy${id}(flag) {
+  const record = flag ? { a${id}: 1, b${id}: "x" } : { c${id}: 2, d${id}: true };
+  const copied = { ...record };
+  return Object.keys(copied).length;
+}`);
+      calls.push(`count += m${module}.copy${id}(flag);`);
+    }
+    files[`m${module}.mjs`] = functions.join("\n") + "\n";
+    imports.push(`import * as m${module} from "./m${module}.mjs";`);
+  }
+  files["entry.mjs"] = `${imports.join("\n")}
+const flag = process.argv.length > 2;
+let count = 0;
+${calls.join("\n")}
+// A pair of literals that is a type before the copies are listed.
+function pair(flag) {
+  return flag ? { first1: 1, first2: "x" } : { second1: 2, second2: true };
+}
+class Mixin {
+  constructor() { this.name = "mixin"; }
+  hello() { return "hello " + this.name; }
+}
+class Subject {
+  constructor() { this.name = "subject"; this.size = 1; }
+}
+Subject.prototype.hello = Mixin.prototype.hello;
+console.log(count, Object.keys(pair(flag)).length, new Mixin().hello(), new Subject().hello());
+`;
+  return files;
+}
+
 describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-give-the-same-bytes", () => {
   const folder = String(tempDir("aot-same-bytes-by-threads", sources));
   const folderOfNamedTypes = String(tempDir("aot-same-bytes-by-threads-named-types", sourcesOfNamedTypes));
@@ -116,6 +206,8 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
     tempDir("aot-same-bytes-by-threads-own-alias", writeSidesOfUnion("union first", "number")),
   );
   const folderOfVariances = String(tempDir("aot-same-bytes-by-threads-variances", writeRingOfVariances()));
+  const folderOfComparators = String(tempDir("aot-same-bytes-by-threads-comparators", writeComparators()));
+  const folderOfCopies = String(tempDir("aot-same-bytes-by-threads-copies", writeCopiesOfRecords()));
   afterAll(() => {
     for (const each of [
       folder,
@@ -124,6 +216,8 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       folderOfUnionLast,
       folderOfOwnAlias,
       folderOfVariances,
+      folderOfComparators,
+      folderOfCopies,
     ])
       rmSync(each, { recursive: true, force: true });
   });
@@ -216,6 +310,44 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       expect(hashes).toEqual(hashes.map(() => hashes[0]));
     });
   }, 600_000);
+
+  test("builds of functions called by comparators are equal on one thread and on eight", async () => {
+    await slot(async () => {
+      const hashes = await hashBuilds(folderOfComparators, "./entry.js", [1, 8]);
+      expect(hashes[1]).toBe(hashes[0]);
+    });
+  }, 600_000);
+
+  test("builds of 600 functions that each copy a record of their own are equal on one thread and on many", async () => {
+    await slot(async () => {
+      const hashes = await hashBuilds(folderOfCopies, "./entry.mjs", [1, 2, 4, 8]);
+      expect(hashes).toEqual(hashes.map(() => hashes[0]));
+      const executable = join(folderOfCopies, isWindows ? "copies.exe" : "copies");
+      built(
+        await spawned(
+          [
+            bunExe(),
+            "build",
+            "--compile",
+            ...withoutDebugInformation,
+            "--aot",
+            "--aot-threads=8",
+            "./entry.mjs",
+            "--outfile",
+            executable,
+          ],
+          folderOfCopies,
+          bunEnv,
+        ),
+      );
+      const run = await spawned([executable], folderOfCopies, bunEnv);
+      expect({ stdout: run.stdout, stderr: run.stderr, exitCode: run.exitCode }).toEqual({
+        stdout: "1200 2 hello mixin hello subject\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
 
   test("an alias that a package declares is trusted through no value, on any number of threads", async () => {
     await slot(async () => {

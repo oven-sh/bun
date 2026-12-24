@@ -1,6 +1,7 @@
 use bun_lint::prelude::*;
 use bun_lint::types::TypeFlags;
 use bun_lint::types::tsutils::{is_thenable_type, union_constituents};
+use bun_lint::types::utils::is_certainly_void;
 
 /// Disallow the `void` operator except when used to discard a value.
 pub struct NoMeaninglessVoidOperator {
@@ -35,7 +36,7 @@ fn unwrap_void_argument(node: Expr<'_>) -> Expr<'_> {
 /// Removes the `void` at the start of `node` and the trivia before the next token. tsgolint 7.0 keeps the trivia.
 fn fix(fixer: Fixer, node: Expr) -> Fix {
     let (file, start) = (fixer.file(), node.span().start);
-    let end = if file.language().is_oxlint { start + 4 } else { skip_trivia(file.text(), start + 4) };
+    let end = if file.language().is_oxlint() { start + 4 } else { skip_trivia(file.text(), start + 4) };
     fixer.remove(Span::new(start, end))
 }
 
@@ -62,7 +63,7 @@ impl Rule for NoMeaninglessVoidOperator {
             // `() => void (x = 1)` discards the value of the assignment.
             ExprKind::Assign { .. } => return,
             // tsgolint 7.0 only goes by the type, whatever the operand is.
-            _ if cx.language().is_oxlint => {}
+            _ if cx.language().is_oxlint() => {}
             ExprKind::Call(_) => {}
             // `void 0` is a common way to write `undefined`.
             ExprKind::Number(0.0) => return,
@@ -85,9 +86,13 @@ impl Rule for NoMeaninglessVoidOperator {
             union_constituents(arg_type).iter().all(|part| part.has_flags(flags))
         };
         if every_part_is(TypeFlags::VOID | TypeFlags::UNDEFINED) {
+            let is_safe = || {
+                matches!(node.parent(), Node::Stmt(parent) if parent.tag() == StmtTag::Expr)
+                    || is_certainly_void(unwrap_void_argument(argument))
+            };
             cx.report(node, MEANINGLESS_VOID_OPERATOR)
                 .data("type", arg_type.to_text())
-                .fix(|fixer| fix(fixer, node));
+                .fix_where_safe(is_safe, |fixer| fix(fixer, node));
         } else if self.check_never
             && every_part_is(TypeFlags::VOID | TypeFlags::UNDEFINED | TypeFlags::NEVER)
         {

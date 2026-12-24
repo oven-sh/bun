@@ -26,6 +26,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#endif
+#if defined(__APPLE__) && !defined(TCP_NOTIMEWAIT)
+/* netinet/tcp_private.h */
+#define TCP_NOTIMEWAIT 0x208
+#endif
 
 int us_socket_local_port(struct us_socket_t *s) {
     struct bsd_addr_t addr;
@@ -162,6 +170,13 @@ int us_socket_queued_input(struct us_socket_t *s) {
         return LIBUS_QUEUED_INPUT_NONE;
     }
     return bsd_queued_input(us_poll_fd(&s->p));
+}
+
+int us_socket_close_would_drop_output(struct us_socket_t *s) {
+    if (s->flags.is_closed || !us_socket_is_established(s)) {
+        return 0;
+    }
+    return bsd_has_undelivered_output(us_poll_fd(&s->p)) && bsd_queued_input(us_poll_fd(&s->p)) == LIBUS_QUEUED_INPUT_DATA;
 }
 
 /* Detach c from its group + drop the borrowed SSL_CTX ref, but leave c
@@ -361,6 +376,29 @@ struct us_socket_t *us_socket_close_now(struct us_socket_t *s) {
     return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, NULL);
 }
 
+struct us_socket_t *us_socket_close_fin_then_reset(struct us_socket_t *s) {
+#ifdef __APPLE__
+    if (!us_socket_is_closed(s)) {
+        /* XNU resets a closed socket once it has been in FIN_WAIT_2 for TCP_KEEPINTVL * TCP_KEEPCNT. The option's unit
+         * is a second, but the product is 32 bits of milliseconds: 1000 * 158913790 wraps to 48. See TCP_CONN_MAXIDLE in
+         * https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/tcp_timer.h */
+        int one = 1, count_for_48_ms = 158913790;
+        setsockopt(us_poll_fd(&s->p), IPPROTO_TCP, TCP_KEEPINTVL, &one, sizeof(one));
+        setsockopt(us_poll_fd(&s->p), IPPROTO_TCP, TCP_KEEPCNT, &count_for_48_ms, sizeof(count_for_48_ms));
+        setsockopt(us_poll_fd(&s->p), IPPROTO_TCP, TCP_NOTIMEWAIT, &one, sizeof(one));
+        return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, NULL);
+    }
+#elif defined(__linux__)
+    if (!us_socket_is_closed(s) && !s->ssl_spilled && !us_internal_has_unsent_bytes(s)) {
+        /* Where a sandbox refuses the option, the FIN is worth the TIME_WAIT. */
+        int no_fin_wait2 = -1;
+        setsockopt(us_poll_fd(&s->p), IPPROTO_TCP, TCP_LINGER2, &no_fin_wait2, sizeof(no_fin_wait2));
+        return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, NULL);
+    }
+#endif
+    return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, NULL);
+}
+
 #ifndef WIN32
 void us_socket_read_now(struct us_socket_t *s) {
     if (us_socket_is_closed(s)) {
@@ -384,7 +422,7 @@ struct us_socket_t *us_socket_close_lingering(struct us_socket_t *s) {
     us_socket_timeout(s, LIBUS_LINGER_SECONDS);
     s->group->loop->data.num_lingering += !s->lingering;
     s->lingering = 1;
-    /* The graceful TLS close waits for the peer's close_notify in the same way. */
+    /* The graceful TLS close sends the FIN behind its close_notify, and waits in the same way. */
     if (s->ssl) {
         return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
     }

@@ -26,8 +26,6 @@ pub enum Error {
     JSError,
     #[error("InvalidPath")]
     InvalidPath,
-    #[error("failed to parse multipart data")]
-    FailedToParseMultipartData,
     #[error("boundary is too long")]
     BoundaryIsTooLong,
     #[error("missing final boundary")]
@@ -42,8 +40,6 @@ pub enum Error {
     TooSmall,
     #[error("InvalidValue")]
     InvalidValue,
-    #[error("ConnectionFailed")]
-    ConnectionFailed,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -100,8 +96,6 @@ pub enum Error {
     CouldntReadCurrentDirectory,
     #[error("FailedToGetTempPath")]
     FailedToGetTempPath,
-    #[error("InvalidHeaderName")]
-    InvalidHeaderName,
     #[error("FormatError")]
     FormatError,
     #[error("BlobNotFound")]
@@ -306,7 +300,6 @@ impl Error {
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
             Self::InvalidPath => "InvalidPath",
-            Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",
             Self::MissingFinalBoundary => "missing final boundary",
             Self::IsMissingHeaderEnd => "is missing header end",
@@ -314,7 +307,6 @@ impl Error {
             Self::IsMissingHeaderColonSeparator => "is missing header colon separator",
             Self::TooSmall => "TooSmall",
             Self::InvalidValue => "InvalidValue",
-            Self::ConnectionFailed => "ConnectionFailed",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",
@@ -345,7 +337,6 @@ impl Error {
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::CouldntReadCurrentDirectory => "CouldntReadCurrentDirectory",
             Self::FailedToGetTempPath => "FailedToGetTempPath",
-            Self::InvalidHeaderName => "InvalidHeaderName",
             Self::FormatError => "FormatError",
             Self::BlobNotFound => "BlobNotFound",
             Self::InvalidRoutePattern => "InvalidRoutePattern",

@@ -14,8 +14,6 @@
 #ifndef HEADERS_HANDWRITTEN
 #define HEADERS_HANDWRITTEN
 typedef struct VirtualMachine VirtualMachine;
-// exists to make headers.h happy
-typedef struct CppWebSocket CppWebSocket;
 
 namespace WTF {
 class String;
@@ -76,20 +74,16 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `ResponseKind` in src/uws/lib.rs.
-enum class UWSResponseKind : int32_t {
-    TCP = 0,
-    SSL = 1,
-    H2 = 2,
-    H3 = 3,
-};
-
-// `bun_core::ffi::FfiSlice`
+// `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
 template<typename T>
 struct FfiSlice {
     const T* ptr;
     size_t len;
+
+    std::span<const T> span() const { return { ptr, len }; }
 };
+static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
+static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
 #endif
 
 typedef struct BunString {
@@ -150,7 +144,7 @@ public:
 
     static OwnedString adopt(BunString string) { return OwnedString { string }; }
     [[nodiscard]] BunString leak() { return std::exchange<BunString>(*this, {}); }
-    const BunString& get() const { return *this; }
+    const BunString& get() const LIFETIME_BOUND { return *this; }
 
     WTF::String transferToWTFString();
     JSC::JSValue transferToJS(JSC::JSGlobalObject*);
@@ -230,6 +224,8 @@ typedef struct ResolvedSource {
     Bun::OwnedString source_code;
     Bun::OwnedString source_url;
     bool isCommonJSModule;
+    // The module has a module source object that the host makes (see Bun::moduleLoaderModuleSource).
+    bool has_module_source;
     // `bun build --compile`: StringImpl::hash() of source_code computed at build time (0 = unknown).
     uint32_t source_code_hash;
     JSC::EncodedJSValue cjsCustomExtension;
@@ -249,7 +245,7 @@ typedef struct ResolvedSource {
     // validated against). If empty, origin is derived from source_url.
     Bun::OwnedString origin_path;
 } ResolvedSource;
-static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, is_prelinked_module) == 77 && OBJECT_OFFSETOF(ResolvedSource, depends_on_more_than_source) == 78 && OBJECT_OFFSETOF(ResolvedSource, is_static) == 79 && OBJECT_OFFSETOF(ResolvedSource, bytecode_cache) == 80 && sizeof(ResolvedSourceBytecode) == 24 && OBJECT_OFFSETOF(ResolvedSource, module_info) == 104, "ResolvedSource layout is mirrored in src/jsc/ResolvedSource.rs");
+static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, has_module_source) == 49 && OBJECT_OFFSETOF(ResolvedSource, is_prelinked_module) == 77 && OBJECT_OFFSETOF(ResolvedSource, depends_on_more_than_source) == 78 && OBJECT_OFFSETOF(ResolvedSource, is_static) == 79 && OBJECT_OFFSETOF(ResolvedSource, bytecode_cache) == 80 && sizeof(ResolvedSourceBytecode) == 24 && OBJECT_OFFSETOF(ResolvedSource, module_info) == 104, "ResolvedSource layout is mirrored in src/jsc/ResolvedSource.rs");
 inline constexpr uint32_t ResolvedSourceTagPackageJSONTypeModule = 1;
 using ErrorableResolvedSource = Errorable<ResolvedSource>;
 static_assert(sizeof(ErrorableResolvedSource) == 144 && alignof(ErrorableResolvedSource) == 8, "ErrorableResolvedSource layout is mirrored in src/jsc/Errorable.rs");
@@ -307,6 +303,7 @@ typedef struct ZigStackFrame {
     ZigStackFrameCode code_type;
     bool is_async;
     bool remapped;
+    bool is_of_throw;
     int32_t jsc_stack_frame_index;
 
     ZigStackFrame()
@@ -314,10 +311,18 @@ typedef struct ZigStackFrame {
         , code_type {}
         , is_async(false)
         , remapped(false)
+        , is_of_throw(false)
         , jsc_stack_frame_index(-1)
     {
     }
 } ZigStackFrame;
+
+// Which stack the `jsc_stack_frame_index` of a trace's frames counts in.
+enum class ZigStackTraceSource : uint8_t {
+    None,
+    Error,
+    Throw,
+};
 
 typedef struct ZigStackTrace {
     Bun::OwnedString* source_lines_ptr;
@@ -327,6 +332,7 @@ typedef struct ZigStackTrace {
     ZigStackFrame* frames_ptr;
     uint8_t frames_len;
     uint8_t frames_cap;
+    ZigStackTraceSource frames_source;
     RefPtr<JSC::SourceProvider> referenced_source_provider;
 } ZigStackTrace;
 
@@ -377,7 +383,7 @@ inline constexpr BunLoaderType BunLoaderTypeYAML = 19;
 inline constexpr BunLoaderType BunLoaderTypeJSON5 = 20;
 inline constexpr BunLoaderType BunLoaderTypeMD = 21;
 inline constexpr BunLoaderType BunLoaderTypeXML = 22;
-inline constexpr BunLoaderType BunLoaderTypeMDX = 23;
+inline constexpr BunLoaderType BunLoaderTypeMDX = 28;
 
 #pragma mark - Stream
 
@@ -391,19 +397,6 @@ inline constexpr Encoding Encoding__base64 = 5;
 inline constexpr Encoding Encoding__base64url = 6;
 inline constexpr Encoding Encoding__hex = 7;
 inline constexpr Encoding Encoding__buffer = 8;
-
-#ifndef STRING_POINTER
-#define STRING_POINTER
-typedef struct StringPointer {
-    uint32_t off;
-    uint32_t len;
-} StringPointer;
-#endif
-
-typedef void WebSocketHTTPClient;
-typedef void WebSocketHTTPSClient;
-typedef void WebSocketClient;
-typedef void WebSocketClientTLS;
 
 #ifndef __cplusplus
 typedef struct Bun__ArrayBuffer Bun__ArrayBuffer;
@@ -420,16 +413,16 @@ namespace Bun {
 JSC::JSString* toJS(JSC::JSGlobalObject*, BunString);
 // Returns the empty identifier for a zero-length string with any tag.
 JSC::Identifier toIdentifier(JSC::VM&, const BunString&);
-BunString toString(WTF::String& wtfString);
-BunString toString(const WTF::String& wtfString);
-BunString toString(WTF::StringImpl* wtfString);
+BunString toString(WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(const WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(WTF::StringImpl* wtfString LIFETIME_BOUND);
 
 OwnedString toStringRef(JSC::JSGlobalObject* globalObject, JSC::JSValue value);
 OwnedString toStringRef(WTF::String wtfString);
 
 // This creates a detached string view, which cannot be ref/unref.
 // Be very careful using this, and ensure the memory owner does not get destroyed.
-BunString toStringView(WTF::StringView view);
+BunString toStringView(WTF::StringView view LIFETIME_BOUND);
 }
 
 typedef struct {

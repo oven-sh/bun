@@ -1,8 +1,6 @@
 //! Idle threads for a step that is too far down the stack to be handed them as an argument.
 
-use bun_threading::Guarded;
 use std::cell::Cell;
-use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 /// `in_parallel(n, f)` calls `f(i)` once for every `i < n`, on any number of threads, and returns after the last call.
@@ -39,17 +37,4 @@ pub fn with_helpers<R>(then: impl FnOnce(InParallel<'_>) -> R) -> R {
         Some(lent) => then(unsafe { lent.as_ref() }),
         None => then(&|count, work| (0..count).for_each(work)),
     }
-}
-
-/// `bun_alloc::prefault`
-#[inline]
-pub fn prefault<T: Send>(room: &mut [MaybeUninit<T>]) {
-    const AT_A_TIME: usize = 128 << 10;
-    if size_of_val(room) < 4 * AT_A_TIME || !cfg!(target_os = "linux") {
-        return bun_alloc::prefault(room);
-    }
-    let parts = room.chunks_mut(AT_A_TIME.div_ceil(size_of::<T>()));
-    let parts: Vec<_> = parts.map(Guarded::new).collect();
-    let prefault_part = |at: usize| bun_alloc::prefault(&mut **parts[at].lock());
-    with_helpers(|in_parallel| in_parallel(parts.len(), &prefault_part));
 }

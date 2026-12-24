@@ -1,18 +1,18 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include "ZigGlobalObject.h"
 #include "JavaScriptCore/ArgList.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "helpers.h"
 #include "IDLTypes.h"
-#include "DOMURL.h"
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSBase.h>
 #include <JavaScriptCore/BuiltinNames.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSClientData.h"
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/InternalFunction.h>
@@ -32,10 +32,8 @@
 #include "WebCoreJSBuiltins.h"
 #include <JavaScriptCore/JSObject.h>
 #include "Exception.h"
-#include "JSDOMException.h"
 #include "JSDOMConvert.h"
 #include "wtf/Compiler.h"
-#include "PathInlines.h"
 #include "wtf/text/ASCIILiteral.h"
 #include "BunObject+exports.h"
 #include "ErrorCode.h"
@@ -81,8 +79,7 @@
 #include "JavaScriptCore/BunV8HeapSnapshotBuilder.h"
 #include "BunObjectModule.h"
 #include "_NativeModule.h"
-#include "JSCookie.h"
-#include "JSCookieMap.h"
+#include "GeneratedCookie.h"
 #include "Secrets.h"
 
 #ifdef WIN32
@@ -109,8 +106,6 @@ namespace Bun {
 
 extern "C" bool has_bun_garbage_collector_flag_enabled;
 
-static JSValue constructCookieObject(VM& vm, JSObject* bunObject);
-static JSValue constructCookieMapObject(VM& vm, JSObject* bunObject);
 static JSValue constructModuleGraphObject(VM& vm, JSObject* bunObject);
 static JSValue constructSecretsObject(VM& vm, JSObject* bunObject);
 static JSValue constructWebViewObject(VM& vm, JSObject* bunObject);
@@ -415,8 +410,8 @@ static JSValue createBunShell(VM& vm, Zig::GlobalObject* globalObject)
         return {};
     }
 
-    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "braces"_s), 1, Bun::Bindgen::Generated::BunObject::jsBraces, ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
-    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "escape"_s), 1, Bun::Bindgen::Generated::BunObject::jsShellEscape, ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "braces"_s), 1, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::BunObject::jsBraces>(), ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "escape"_s), 1, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::BunObject::jsShellEscape>(), ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
     bunShell->putDirect(vm, JSC::Identifier::fromString(vm, "ShellError"_s), ShellError.getObject(), JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
 
     return bunShell;
@@ -512,6 +507,51 @@ static JSValue constructDNSObject(VM& vm, JSObject* bunObject)
 JSC_DECLARE_HOST_FUNCTION(jsFunctionJSONLParse);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionJSONLParseChunk);
 
+// The lexer needs text that does not change, so this decodes a batch of lines at a time. `charactersConsumed` counts bytes.
+static JSC::StreamingJSONParseResult parseJSONLBytes(JSGlobalObject* globalObject, std::span<const uint8_t> bytes, MarkedArgumentBuffer& values)
+{
+    using Status = JSC::StreamingJSONParseResult::Status;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (bytes.size() > String::MaxLength && simdutf::utf16_length_from_utf8(bytes) > String::MaxLength) {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+
+    constexpr size_t minBatchLength = 16 * KB;
+    // The start of a value that spans lines is parsed again with the next batch, so that batch grows with it.
+    constexpr size_t growthFactor = 8;
+    String text; // 8-bit only if it is ASCII.
+    StringView unfinished;
+    size_t offset = 0;
+    JSC::StreamingJSONParseResult total { 0, Status::Complete };
+    while (!bytes.empty() && total.status != Status::Error) {
+        size_t newline = WTF::find(byteCast<Latin1Character>(bytes), '\n', std::max(minBatchLength, growthFactor * unfinished.length()));
+        size_t batchLength = newline == notFound ? bytes.size() : newline + 1;
+        auto batch = Zig::convertUTF8ToString(bytes.first(batchLength));
+        bytes = bytes.subspan(batchLength);
+        if (!batch.isNull() && !unfinished.isNull())
+            batch = tryMakeString(std::exchange(unfinished, {}), batch);
+        text = WTF::move(batch);
+        if (text.isNull()) {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+
+        auto [consumed, status] = JSC::streamingJSONParse(globalObject, text, values);
+        RETURN_IF_EXCEPTION(scope, {});
+        total.status = status;
+        if (consumed) {
+            offset += text.is8Bit() ? consumed : simdutf::utf8_length_from_utf16le(text.span16().first(consumed));
+            total.charactersConsumed = offset;
+        }
+        if (status == Status::Complete) // What is left is ASCII whitespace.
+            offset += text.length() - consumed;
+        else
+            unfinished = StringView(text).substring(consumed);
+    }
+    return total;
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Jsonl, jsFunctionJSONLParse);
@@ -535,14 +575,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, C
         }
         auto* data = static_cast<const uint8_t*>(view->vector());
         size_t length = view->byteLength();
-        Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
-            if (!copyOfSharedBytes.tryAppend(std::span { data, length })) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            data = copyOfSharedBytes.span().data();
-        }
 
         // Skip UTF-8 BOM if present
         if (length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
@@ -550,25 +582,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, C
             length -= 3;
         }
 
-        result.status = JSC::StreamingJSONParseResult::Status::NeedsText;
-        if (length <= String::MaxLength) {
-            result = JSC::streamingJSONParse(globalObject, std::span { reinterpret_cast<const char8_t*>(data), length }, values);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
-        if (result.status == JSC::StreamingJSONParseResult::Status::NeedsText) {
-            values.clear();
-            size_t u16Length = simdutf::utf16_length_from_utf8(reinterpret_cast<const char*>(data), length);
-            if (u16Length > String::MaxLength) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(data), length });
-            if (str.isNull()) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            result = JSC::streamingJSONParse(globalObject, str, values);
-        }
+        result = parseJSONLBytes(globalObject, { data, length }, values);
     } else {
         auto* inputString = arg.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -642,14 +656,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParseChunk, (JSGlobalObject * globalObje
 
         const uint8_t* sliceData = data + start;
         size_t sliceLen = end - start;
-        Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
-            if (!copyOfSharedBytes.tryAppend(std::span { sliceData, sliceLen })) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            sliceData = copyOfSharedBytes.span().data();
-        }
 
         // Skip UTF-8 BOM if present at the start of the slice
         size_t bomOffset = 0;
@@ -659,32 +665,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParseChunk, (JSGlobalObject * globalObje
             bomOffset = 3;
         }
 
-        result.status = JSC::StreamingJSONParseResult::Status::NeedsText;
-        if (sliceLen <= String::MaxLength) {
-            result = JSC::streamingJSONParse(globalObject, std::span { reinterpret_cast<const char8_t*>(sliceData), sliceLen }, values);
-            RETURN_IF_EXCEPTION(scope, {});
-            readBytes = start + bomOffset + result.charactersConsumed;
-        }
-        if (result.status == JSC::StreamingJSONParseResult::Status::NeedsText) {
-            values.clear();
-            size_t u16Length = simdutf::utf16_length_from_utf8(reinterpret_cast<const char*>(sliceData), sliceLen);
-            if (u16Length > String::MaxLength) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(sliceData), sliceLen });
-            if (str.isNull()) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            result = JSC::streamingJSONParse(globalObject, str, values);
-            // Convert character offset back to UTF-8 byte offset
-            if (str.is8Bit()) {
-                readBytes = start + bomOffset + simdutf::utf8_length_from_latin1(reinterpret_cast<const char*>(str.span8().data()), result.charactersConsumed);
-            } else {
-                readBytes = start + bomOffset + simdutf::utf8_length_from_utf16le(reinterpret_cast<const char16_t*>(str.span16().data()), result.charactersConsumed);
-            }
-        }
+        result = parseJSONLBytes(globalObject, { sliceData, sliceLen }, values);
+        readBytes = start + bomOffset + result.charactersConsumed;
     } else {
         auto* inputString = arg.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -847,31 +829,6 @@ extern "C" SYSV_ABI double AOT__nanoseconds(JSC::JSGlobalObject* globalObject)
     return static_cast<double>(Bun__readOriginTimer(bunVM(globalObject)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionPathToFileURL, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
-{
-    auto& globalObject = *defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = globalObject.vm();
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    auto pathValue = callFrame->argument(0);
-
-    JSValue jsValue;
-
-    {
-        WTF::String pathString = pathValue.toWTFString(lexicalGlobalObject);
-        RETURN_IF_EXCEPTION(throwScope, {});
-        pathString = pathResolveWTFString(lexicalGlobalObject, pathString);
-
-        auto fileURL = WTF::URL::fileURLWithFileSystemPath(pathString);
-        auto object = WebCore::DOMURL::create(fileURL.string(), String());
-        jsValue = WebCore::toJSNewlyCreated<IDLInterface<DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
-    }
-
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto* jsDOMURL = uncheckedDowncast<JSDOMURL>(jsValue.asCell());
-    vm.heap.reportExtraMemoryAllocated(jsDOMURL, jsDOMURL->wrapped().memoryCostForGC());
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsValue));
-}
-
 JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -920,6 +877,11 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
             auto bytes = builder.jsonBytes();
             heapProfiler.clearSnapshots();
             RETURN_IF_EXCEPTION(throwScope, {});
+            // It returns no bytes if the snapshot is too large.
+            if (bytes.isEmpty()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, throwScope);
+                return {};
+            }
             auto released = bytes.releaseBuffer();
             auto span = released.leakSpan();
             auto buffer = ArrayBuffer::createFromBytes(std::span<const uint8_t> { span.data(), span.size() }, createSharedTask<void(void*)>([](void* p) {
@@ -932,6 +894,10 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
         auto json = builder.json();
         heapProfiler.clearSnapshots();
         RETURN_IF_EXCEPTION(throwScope, {});
+        if (json.isNull()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, throwScope);
+            return {};
+        }
         return JSC::JSValue::encode(jsString(vm, json));
     }
 
@@ -947,81 +913,8 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     }
     // Returning an object was a bad idea but it's a breaking change
     // so we'll just keep it for now.
-    JSC::JSValue jsonValue = JSONParseWithException(globalObject, json);
+    JSC::JSValue jsonValue = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, json);
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsonValue));
-}
-
-JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
-{
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue arg0 = callFrame->argument(0);
-    WTF::URL url;
-
-    auto path = JSC::JSValue::encode(arg0);
-    auto* domURL = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(path);
-    if (!domURL) {
-        if (arg0.isString()) {
-            url = WTF::URL(arg0.toWTFString(globalObject));
-            RETURN_IF_EXCEPTION(scope, {});
-        } else {
-            Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "url"_s, "string"_s, arg0);
-            return {};
-        }
-    } else {
-        url = domURL->href();
-    }
-
-    /// cannot turn non-`file://` URLs into file paths
-    if (!url.protocolIsFile()) [[unlikely]] {
-        Bun::ERR::INVALID_URL_SCHEME(scope, globalObject, "file"_s);
-        return {};
-    }
-
-// NOTE: On Windows, WTF::URL::fileSystemPath will handle UNC paths
-// (`file:\\server\share\etc` -> `\\server\share\etc`), so hostname check only
-// needs to happen on posix systems
-#if !OS(WINDOWS)
-    // file://host/path is illegal if `host` is not `localhost`.
-    // Should be `file:///` instead
-    if (url.host().length() > 0 && url.host() != "localhost"_s) [[unlikely]] {
-
-#if OS(DARWIN)
-        Bun::ERR::INVALID_FILE_URL_HOST(scope, globalObject, "darwin"_s);
-        return {};
-#else
-        Bun::ERR::INVALID_FILE_URL_HOST(scope, globalObject, "linux"_s);
-        return {};
-#endif
-    }
-#endif
-
-    // ban url-encoded slashes. '/' on posix, '/' and '\' on windows.
-    const StringView p = url.path();
-    if (p.contains('%')) {
-#if OS(WINDOWS)
-        if (p.contains("%2f"_s) || p.contains("%5c"_s) || p.contains("%2F"_s) || p.contains("%5C"_s)) {
-            Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must not include encoded \\ or / characters"_s);
-            return {};
-        }
-#else
-        if (p.contains("%2f"_s) || p.contains("%2F"_s)) {
-            Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must not include encoded / characters"_s);
-            return {};
-        }
-#endif
-    }
-
-    auto fileSystemPath = url.fileSystemPath();
-
-#if OS(WINDOWS)
-    if (!isAbsolutePath(fileSystemPath)) {
-        Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must be an absolute path"_s);
-        return {};
-    }
-#endif
-
-    return JSC::JSValue::encode(JSC::jsString(vm, fileSystemPath));
 }
 
 /* Source for BunObject.lut.h
@@ -1029,8 +922,8 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     $                                              constructBunShell                                                   DontDelete|PropertyCallback
     Archive                                        Bun::Bindgen::Generated::Archive::getArchiveConstructor             DontDelete|PropertyCallback
     ArrayBufferSink                                Bun::Bindgen::Generated::Sink::getArrayBufferSinkConstructor        DontDelete|PropertyCallback
-    Cookie                                         constructCookieObject                                               DontDelete|ReadOnly|PropertyCallback
-    CookieMap                                      constructCookieMapObject                                            DontDelete|ReadOnly|PropertyCallback
+    Cookie                                         Bun::Bindgen::Generated::Cookie::getCookieConstructor               DontDelete|ReadOnly|PropertyCallback
+    CookieMap                                      Bun::Bindgen::Generated::Cookie::getCookieMapConstructor            DontDelete|ReadOnly|PropertyCallback
     CryptoHasher                                   Bun::Bindgen::Generated::CryptoHasher::getCryptoHasherConstructor   DontDelete|PropertyCallback
     FFI                                            BunObject_lazyPropCb_wrap_FFI                                       DontDelete|PropertyCallback
     FetchSession                                   Bun::Bindgen::Generated::FetchSession::getFetchSessionConstructor   DontDelete|PropertyCallback
@@ -1077,7 +970,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     escapeHTML                                     jsFunctionBunEscapeHTML                                             DontDelete|Function 2
     fetch                                          constructBunFetchObject                                             ReadOnly|DontDelete|PropertyCallback
     file                                           Bun::Bindgen::Generated::Blob::jsFile                               DontDelete|Function 1
-    fileURLToPath                                  functionFileURLToPath                                               DontDelete|Function 1
+    fileURLToPath                                  Bun::Bindgen::Generated::DOMURL::jsFileURLToPath                    DontDelete|Function 1
     gc                                             Bun::Bindgen::Generated::BunObject::jsGc                            DontDelete|Function 1
     generateHeapSnapshot                           functionGenerateHeapSnapshot                                        DontDelete|Function 2
     gunzipSync                                     Bun::Bindgen::Generated::BunObject::jsGunzipSync                    DontDelete|Function 1
@@ -1098,7 +991,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     origin                                         BunObject_lazyPropCb_wrap_origin                                    DontEnum|ReadOnly|DontDelete|PropertyCallback
     version_with_sha                               constructBunVersionWithSha                                          DontEnum|ReadOnly|DontDelete|PropertyCallback
     password                                       Bun::Bindgen::Generated::PasswordObject::createPassword             DontDelete|PropertyCallback
-    pathToFileURL                                  functionPathToFileURL                                               DontDelete|Function 1
+    pathToFileURL                                  Bun::Bindgen::Generated::DOMURL::jsPathToFileURL                    DontDelete|Function 1
     peek                                           constructBunPeekObject                                              DontDelete|PropertyCallback
     plugin                                         constructPluginObject                                               ReadOnly|DontDelete|PropertyCallback
     randomUUIDv7                                   Bun::Bindgen::Generated::Crypto::jsRandomUUIDv7                     DontDelete|Function 2
@@ -1232,18 +1125,6 @@ static JSValue BunObject_lazyPropCb_wrap_stdout(VM& vm, JSObject* bunObject)
 #include "BunObject.lut.h"
 
 const JSC::ClassInfo JSBunObject::s_info = { "Bun"_s, &Base::s_info, &bunObjectTable, nullptr, CREATE_METHOD_TABLE(JSBunObject) };
-
-static JSValue constructCookieObject(VM& vm, JSObject* bunObject)
-{
-    auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(bunObject->globalObject());
-    return WebCore::JSCookie::getConstructor(vm, zigGlobalObject);
-}
-
-static JSValue constructCookieMapObject(VM& vm, JSObject* bunObject)
-{
-    auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(bunObject->globalObject());
-    return WebCore::JSCookieMap::getConstructor(vm, zigGlobalObject);
-}
 
 static JSValue constructModuleGraphObject(VM& vm, JSObject* bunObject)
 {

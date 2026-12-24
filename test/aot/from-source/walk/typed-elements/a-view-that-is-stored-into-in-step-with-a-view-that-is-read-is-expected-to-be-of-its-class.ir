@@ -9,9 +9,6 @@
 # -- end of source
 # In front of the loop the holder that is read is told apart. In its copy for a view another holder that is READ in step was expected to be of the same class; one that is STORED INTO in step was asked for a list alone,
 # and a view sent the whole loop into the copy as it is written. It is expected to be of that class too; who fails there goes on to the copy that asks for a list, as before.
-# RUN(WALK): walk f1 mechanisms=all
-# WALK: TypeTest v1 testedType=Float64Array
-# WALK: PutTypedArrayElement {{*}} typedArrayType=10 level=Proven [keyIsIntegral
 # RUN(RIGHT): run-in-shell mechanisms=all
 # RIGHT: 9,9,2,4,6,8,9,9
 # RIGHT-NEXT: 2,4

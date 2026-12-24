@@ -72,7 +72,7 @@ extern "C" fn on_hsk_done(qs: &mut quic::Socket, ok: c_int) {
         session.pending.len()
     );
     if ok == 0 {
-        session.closed = true;
+        session.mark_closed();
         return;
     }
     session.handshake_done = true;
@@ -96,14 +96,14 @@ extern "C" fn on_goaway(qs: &mut quic::Socket) {
         BStr::new(&session.hostname),
         session.port,
     );
-    session.closed = true;
+    session.mark_closed();
 }
 
 extern "C" fn on_conn_close(qs: &mut quic::Socket) {
     let Some(session) = session_of(qs) else {
         return;
     };
-    session.closed = true;
+    session.mark_closed();
     session.qsocket = None;
     let mut buf = [0u8; 256];
     let st = qs.status(&mut buf);
@@ -116,13 +116,13 @@ extern "C" fn on_conn_close(qs: &mut quic::Socket) {
     // This is lsquic's last callback for the socket.
     let _registry_ref =
         ClientContext::get().and_then(|ctx| ClientContext::as_mut(ctx).unregister(session));
-    if !session.handshake_done && !session.closed_by_us {
+    if !session.handshake_done && !session.is_closed_by_us() {
         super::alt_svc::report_unreachable(&session.hostname, session.port);
     }
-    while !session.pending.is_empty() {
+    while let Some(first) = session.pending.first() {
         // lsquic fires on_stream_close for every bound stream before
         // on_conn_closed, so anything still here never got a qstream.
-        let stream = session.pending[0].as_ptr();
+        let stream = first.as_ptr();
         // pending holds live Stream pointers owned by the session.
         debug_assert!(stream_ref(stream).qstream.is_none());
         session.retry_or_fail(

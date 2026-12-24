@@ -6,15 +6,16 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
-use bun_bundler::{Transpiler, entry_points::MacroEntryPoint};
+use bun_bundler::entry_points::MacroEntryPoint;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
-use bun_js_parser::Macro::MacroContext;
 
 use crate::expr_jsc::ExprJsc;
 use crate::generated_bindgen::macros::Bun__Macro__onSettled;
@@ -23,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
-    InitOptions as VirtualMachineInitOptions, VirtualMachine, runtime_hooks,
+    ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, VmThread, runtime_hooks,
 };
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
@@ -37,12 +38,13 @@ fn is_macro_path(str: &[u8]) -> bool {
     strings::has_prefix(str, NAMESPACE_WITH_COLON)
 }
 
+#[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
-    ctx: MacroContext<'_>,
+    host: &mut ParserHost<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
-    log: &mut Log,
+    log: &Log,
     source: &Source,
     import_range: Range,
     caller: Expr,
@@ -84,8 +86,6 @@ fn call_macro(
 
     debug_assert!(!is_macro_path(import_record_path_without_macro_prefix));
 
-    let transpiler = ctx.transpiler().cast::<Transpiler<'_>>();
-
     let input_specifier: &[u8] = 'brk: {
         if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
             import_record_path,
@@ -95,13 +95,14 @@ fn call_macro(
             break 'brk replacement.path.as_bytes();
         }
 
-        // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
-        let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.resolve(
-            source_dir,
-            import_record_path_without_macro_prefix,
-            bun_ast::ImportKind::Stmt,
-        ) {
+        let resolver = &mut *host.resolver;
+        let resolve_result = match resolver.log.redirect_to(host.resolver_log, || {
+            resolver.resolve(
+                source_dir,
+                import_record_path_without_macro_prefix,
+                bun_ast::ImportKind::Stmt,
+            )
+        }) {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
                 log.add_resolve_error(
@@ -152,18 +153,13 @@ fn call_macro(
 
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        // SAFETY: the contract of `MacroContext::new`.
-        start_thread(unsafe { &*transpiler }.env().clone_loaded()?)
+        let cli_args = TransformOptions::clone(host.options.cli_args());
+        start_thread(host.env().clone_loaded(), cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
-    match Invocation::post_and_wait(
-        thread,
-        input_specifier,
-        function_name,
-        args,
-        ctx.last_argument,
-    ) {
+    let last_argument = host.macro_last_argument;
+    match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
         Err(Failure::Message(text)) => {
@@ -173,22 +169,33 @@ fn call_macro(
     }
 }
 
-// `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
-#[bun_core::define_linked(bun_js_parser)]
-fn __bun_macro_context_call(
-    ctx: MacroContext<'_>,
+// `bun_bundler` cannot name JSC types, so it calls this, which is resolved at link time.
+#[bun_core::define_linked(bun_bundler)]
+fn __bun_call_macro(
+    host: &mut ParserHost<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
-    log: &mut Log,
+    log: &Log,
     source: &Source,
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
-    call_macro(
-        ctx,
+    bun_removable_features::call_removable_or!(
+        Macros,
+        ReturnDefault,
+        {
+            log.add_range_error(
+                Some(source),
+                import_range,
+                b"Macros cannot be used in this executable: --trim removed them",
+            );
+            Err(crate::Error::MacroFailed)
+        },
+        call_macro,
+        host,
         bump,
         import_record_path,
         source_dir,
@@ -236,7 +243,7 @@ enum Failure {
     Message(String),
 }
 
-fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
+fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
     let (started, has_started) = sync_channel(1);
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -244,8 +251,7 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
             // LSan does not scan the JS heap, and this VM is alive when the program exits.
             bun_core::asan::disable_leak_checks_on_current_thread();
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
-            let mut log = Log::init();
-            match init_vm(&mut log, &mut env) {
+            Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
                 Ok(vm) => {
                     let _ = started.send(Ok(vm.handle()));
                     vm.run_with_api_lock(|| {
@@ -264,15 +270,17 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
                         std::thread::park();
                     }
                 }
-            }
+            })
         });
     drop(thread.map_err(|_| Error::MacroLoadError)?);
     has_started.recv().expect("sent above")
 }
 
-fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static VirtualMachine> {
-    let cli = bun_options_types::context::try_get().expect("the CLI has started");
-    let mut transform_options = cli.args.clone();
+fn init_vm(
+    log: &'static Log,
+    env: &mut DotEnvLoader,
+    mut transform_options: TransformOptions,
+) -> crate::Result<&'static VirtualMachine> {
     // Build-only flags about the output bundle. The macro module's own
     // imports must still resolve.
     transform_options.external = Vec::new();
@@ -286,7 +294,7 @@ fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static Virt
     let options = VirtualMachineInitOptions {
         transform_options,
         env_loader: Some(NonNull::from(env)),
-        is_main_thread: false,
+        thread: VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options)?;
@@ -429,7 +437,7 @@ impl Invocation {
         }
         if let Some(bytes) = self.last_argument {
             let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
-                JSValue::deserialize(bytes, global)
+                JSValue::deserialize(bytes, global, bun_jsc::SerializeFor::Storage)
             })?;
             args.push(Strong::create(value, global));
         }
@@ -544,7 +552,7 @@ impl Conversion {
 
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
-                let _ = vm.uncaught_exception(global, value, false);
+                let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                 return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
@@ -561,7 +569,7 @@ impl Conversion {
                 })
             }
             Tag::Private if value.js_type() == jsc::JSType::DOMWrapper => {
-                let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+                let hooks = runtime_hooks();
                 if let Some(body_blob) = (hooks.body_mixin_get_blob)(value, global)? {
                     return Ok(Some(body_blob));
                 } else if let Some(blob) = value.as_class_ref::<WebCore::Blob>() {
@@ -570,7 +578,7 @@ impl Conversion {
                         content_type: blob.content_type_slice().to_vec(),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                    let _ = vm.uncaught_exception(global, value, false);
+                    let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                     return Err(Error::MacroFailed.into());
                 } else {
                     Node::String(Vec::new())
@@ -588,7 +596,7 @@ impl Conversion {
                 let object = value.get_object().expect("unreachable");
                 // SAFETY: `roots` keeps it for as long as `self`, which owns the iterator.
                 let object = unsafe { bun_ptr::detach_lifetime_ref(object) };
-                let options = JSPropertyIteratorOptions::new(false, true);
+                let options = JSPropertyIteratorOptions::with_values();
                 let properties = JSPropertyIterator::init(global, object, options)?;
                 self.next_cells.push(Strong::create(value, global));
                 let node = self.add(Node::Object(Vec::new()));
@@ -665,7 +673,7 @@ impl Conversion {
 fn expr_from_nodes(
     nodes: &[Node],
     bump: &bun_alloc::Arena,
-    log: &mut Log,
+    log: &Log,
     caller: Expr,
 ) -> crate::Result<Expr> {
     let loc = caller.loc;
@@ -741,7 +749,7 @@ fn expr_from_blob(
     bytes: &[u8],
     bump: &bun_alloc::Arena,
     content_type: &[u8],
-    log: &mut Log,
+    log: &Log,
     loc: Loc,
 ) -> crate::Result<Expr> {
     use bun_ast::{E, ExprData, StoreStr as Str};
@@ -785,10 +793,9 @@ fn expr_from_blob(
         let owned = output.to_owned_slice();
         // strip the surrounding quotes; copy into the bump arena so the
         // `E.String` data outlives `owned`.
-        let unquoted: &[u8] = if owned.len() >= 2 {
-            &owned[1..owned.len() - 1]
-        } else {
-            &owned[..]
+        let unquoted: &[u8] = match &owned[..] {
+            [_, inner @ .., _] => inner,
+            short => short,
         };
         let data = Str::new(bump.alloc_slice_copy(unquoted));
         return Ok(Expr::init(

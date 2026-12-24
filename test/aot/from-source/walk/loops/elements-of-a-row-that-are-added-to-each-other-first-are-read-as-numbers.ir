@@ -1,0 +1,14 @@
+# f1 = sum
+# -- source: elements-of-a-row-that-are-added-to-each-other-first-are-read-as-numbers.mjs
+# const rows = JSON.parse("[[1,2,3],[4,5,6],[7,8,9]]");
+# function sum(list) { let total = 0; for (const row of list) total += row[0] + row[1] + row[2]; return total; }
+# let out = "";
+# for (let k = 0; k < 2; k++) out += sum(rows) + ";" + sum(JSON.parse("[[0.5,2,3],[1,1,1]]")) + ";" + sum(JSON.parse('[[1,2,3],["x",1,1]]')) + ";" + sum(JSON.parse('[["1",2,3],[4,5,6]]')) + ";" + sum(JSON.parse('[[1,2]]')) + ";" + sum(JSON.parse('[[1,2,3],[null,true,1]]')) + ";";
+# print(out);
+# -- end of source
+# The elements are added to each other before the sum is added to a variable that starts as a number: the loop has a copy for rows of numbers all the same. Where one is a text, so is the answer.
+# RUN: walk f1 mechanisms=all
+# CHECK: = GetArrayElement {{*}}arrayStorage=Double {{*}}level=Proven {{*}}isInBounds
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 45;8.5;6x11;012315;NaN;8;45;8.5;6x11;012315;NaN;8;
+# ANSWERS-NEXT: exited with 0

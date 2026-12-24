@@ -401,6 +401,40 @@ test.concurrent("the JSON of a Blob or Response is still inlined after a later m
   expect(result).toEqual({ lines: ["4096a,4096b,4096c,4096d,4096e,4096f"], stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a string in the JSON of a Response is folded by its code units", async () => {
+  const result = await run({
+    "m.ts": `export const parts = () => Response.json({ e: "éa", lead: "\\ud83d", trail: "\\ude00" });`,
+    "index.ts": `
+      import { parts } from "./m.ts" with { type: "macro" };
+      const { e, lead, trail } = parts();
+      console.log((e + "!").length, e.charCodeAt(2), lead + trail === "😀");
+    `,
+  });
+  expect(result).toEqual({ lines: ["3 NaN true"], stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a macro gets the string that the program has", async () => {
+  const result = await run({
+    "m.ts": `
+      const json = Buffer.from('{"cut":"a\\xE2\\x82b","end":"\\xE2\\x82","rest":"\\xAC","empty":""}', "latin1");
+      export const parts = () => new Blob([json], { type: "application/json" });
+      export const units = text => escape(text);
+    `,
+    "index.ts": `
+      import { parts, units } from "./m.ts" with { type: "macro" };
+      const { cut, end, rest, empty } = parts();
+      console.log(units(cut), escape(cut));
+      console.log(units(end + rest), escape(end + rest));
+      console.log(units(empty + cut), units(empty + "x"), units(empty + empty) === "");
+    `,
+  });
+  expect(result).toEqual({
+    lines: ["a%uFFFDb a%uFFFDb", "%uFFFD%uFFFD %uFFFD%uFFFD", "a%uFFFDb x true"],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Both parse an empty JSON document. A Worker parses the defines again.
 test.concurrent("a macro that returns an empty JSON Blob doesn't change what an empty --define is", async () => {
   using dir = tempDir("macro-empty-json", {
@@ -696,6 +730,50 @@ describe.concurrent("the thread that runs macros", () => {
       expect({ lines, stderr, exitCode }).toEqual({ lines: ["defined undefined"], stderr: "", exitCode: 0 });
     },
   );
+
+  test.each(["build page.ts", "build --app ./prints.ts", "test ./prints.ts", "lint page.ts"])(
+    "has the options of bun %s",
+    async command => {
+      const { lines, stderr, exitCode } = await run({
+        "bunfig.toml": `[define]\nDEFINED = '"defined"'`,
+        "m.ts": `export const m = () => "a " + typeof DEFINED;`,
+        "page.ts": page,
+        "prints.ts": `import { result } from "./page.ts";\nconsole.log(result);`,
+        "eslint.config.js": `
+          import plugin from "./plugin.js";
+          export default [{ files: ["page.ts"], plugins: { plugin }, rules: { "plugin/rule": "error" } }];`,
+        "plugin.js": `
+          import { result as message } from "./page.ts";
+          const create = context => ({ Program: node => context.report({ node, message }) });
+          export default { rules: { rule: { create } } };`,
+        "index.ts": `
+          const { stdout } = Bun.spawnSync([process.execPath, ...${JSON.stringify(command.split(" "))}]);
+          console.log(stdout.includes("a string"));`,
+      });
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["true"], stderr: "", exitCode: 0 });
+    },
+  );
+
+  test("loads the plugins of [serve.static] in a compiled executable", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]`,
+      "plugin.ts": `export default { name: "plugin", setup: () => void (globalThis.isSetUp = true) };`,
+      "index.html": `<p></p>`,
+      "m.ts": `
+        import html from "./index.html";
+        export async function m() {
+          using server = Bun.serve({ port: 0, development: false, routes: { "/": html } });
+          await fetch(server.url, { method: "HEAD" });
+          return String(globalThis.isSetUp);
+        }`,
+      "page.ts": page,
+      "program.ts": `console.log((await import(process.cwd() + "/page.ts")).result);`,
+      "index.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./program" } });
+        Bun.spawnSync([outputs[0].path], { stdio: ["ignore", "inherit", "inherit"] });`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["true"], stderr: "", exitCode: 0 });
+  });
 
   test("does not have the options of Bun.build()", async () => {
     const { lines, stderr, exitCode } = await run({

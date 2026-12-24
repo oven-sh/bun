@@ -9,14 +9,18 @@ use bun_core::strings::{
     BOM, contains, contains_char, is_valid_utf8, last_index_of_char, rsplit_once_char,
     split_once_char, without_trailing_slash,
 };
-use bun_paths::{Path, path_buffer_pool};
+use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
+use bun_sema::content_mapper::Processes;
+pub use bun_sema::content_mapper::{Call, CallError, Connection, Mapper, Transport};
 use bun_sema::hir;
-use bun_sema::json::Json;
+pub use bun_sema::json::Json;
+use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
-    CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
-    is_same_path, join, parent_directory, root_length, to_file_name_lower_case, to_path,
+    CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
+    ScriptKind, ancestors, basename, case_insensitive_hash, inside, is_declaration_file_name,
+    is_javascript, is_plainly_normalized, is_same_path, join, output_declaration_file_name,
+    parent_directory, remove_file_extension, root_length, to_file_name_lower_case, to_path,
     typescript_path,
 };
 use bun_sema::session::{Arena, Session};
@@ -24,6 +28,7 @@ use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sys::{EntryKind, ExistsAtType, Fd};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// TypeScript's `lib.*.d.ts` files embedded in the executable, by name.
@@ -63,10 +68,13 @@ fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     is_representable.then_some(native)
 }
 
+pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
+    bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()
+}
+
 /// Opening a named pipe waits for a writer, and some devices never end.
 pub fn is_regular_file(path: &[u8]) -> bool {
-    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(&Path::from(it)).ok());
-    stat.is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
+    stat(path).is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
 }
 
 /// A drive's root is `/C:`. The system treats `C:` as the working directory on that drive, so it needs `/C:/`. The same
@@ -118,11 +126,7 @@ pub fn is_below_backslash(path: &[u8]) -> bool {
 }
 
 /// Logs an error and returns false if an entry point (or `cwd`, if there are none) is in or is a directory with a `\` in its name.
-pub fn check_entry_point_dirs(
-    cwd: &[u8],
-    entry_points: &[Vec<u8>],
-    log: &mut bun_ast::Log,
-) -> bool {
+pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_ast::Log) -> bool {
     let cwd_itself = [Vec::new()];
     let paths = if entry_points.is_empty() {
         &cwd_itself[..]
@@ -133,7 +137,8 @@ pub fn check_entry_point_dirs(
         let path = Path::resolve(&[cwd, path]);
         // Where there is no such directory, the checker is right to read the `\` as a separator.
         let is_unreadable = |dir: &[u8]| {
-            name_with_backslash(dir).is_some() && is_directory(Fd::cwd(), dir).unwrap_or_default()
+            name_with_backslash(dir).is_some()
+                && kind_at(Fd::cwd(), dir) == Some(ExistsAtType::Directory)
         };
         if bun_paths::ancestors(&path).any(is_unreadable) {
             log.add_error_fmt(
@@ -148,6 +153,137 @@ pub fn check_entry_point_dirs(
         }
     }
     true
+}
+
+/// `package_around` for a native path. The directory is native too.
+pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = from_native(path);
+    let (directory, name) = bun_sema::program::package_around(&UncachedDisk::new(&path), &path)?;
+    Some((to_native(directory).to_vec(), name))
+}
+
+/// What `require()` adds to `main` to find the file.
+pub const ENDS_OF_MAIN: [&[u8]; 3] = [b"", b".js", b"/index.js"];
+
+/// `"./a"` for `a.js` and for `a/index.js`.
+pub fn subpath_named_after(portable_path: &[u8]) -> Vec<u8> {
+    let extension = bun_paths::extension(portable_path);
+    let stem = &portable_path[..portable_path.len() - extension.len()];
+    match stem.strip_suffix(b"index") {
+        Some([]) => b".".to_vec(),
+        Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
+        _ => [&b"./"[..], stem].concat(),
+    }
+}
+
+/// The specifiers that can import the entry point at `path` from its package, and the declaration file that
+/// `package.json` names for it, or for what is built from it. Both paths are native. `built`: `outdir`, and `path`
+/// from `root`. `published`: its subpath, if the build writes a `package.json`. `inputs`: of `BuildFiles`.
+pub fn types_named_for(
+    path: &[u8],
+    built: Option<(&[u8], &[u8])>,
+    published: Option<Vec<u8>>,
+    inputs: &[Vec<u8>],
+) -> Option<(Vec<Vec<u8>>, Option<Vec<u8>>)> {
+    /// Adds each subpath with a file and its types, if any. `types`: of the conditions around `exports`.
+    fn add<'j>(
+        exports: &'j Json,
+        (subpath, types): (&'j [u8], Option<&'j [u8]>),
+        named: &mut Vec<[&'j [u8]; 3]>,
+    ) {
+        match exports {
+            Json::String(file) => named.push([subpath, file, types.unwrap_or_default()]),
+            Json::Array(items) => (items.iter()).for_each(|it| add(it, (subpath, types), named)),
+            Json::Object(members) => {
+                let types = exports.get(b"types").and_then(Json::as_str).or(types);
+                let is_types = |name: &[u8]| name == b"types" || name.starts_with(b"types@");
+                for (name, value) in members.iter().filter(|it| !is_types(&it.0)) {
+                    match name.starts_with(b".") && name != b"." {
+                        true => add(value, (name, None), named),
+                        false => add(value, (subpath, types), named),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = from_native(path);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let (directory, name) = bun_sema::program::package_around(&disk, &path)?;
+    let text = disk.read(&inside(directory, b"package.json"))?;
+    let json = parse_json_object(session.arena(), &text)?;
+    let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let is_implied = types.is_none() && json.get(b"exports").is_none();
+    let types = types.or_else(|| is_implied.then_some(b"index.d.ts"));
+    let (mut named, mut executables) = (Vec::new(), Vec::new());
+    let fields = [&b"exports"[..], b"module", b"main"].into_iter();
+    (fields.filter_map(|it| json.get(it))).for_each(|it| add(it, (b".", types), &mut named));
+    if json.get(b"exports").or_else(|| json.get(b"main")).is_none() {
+        named.extend(types.map(|types| [&b"."[..], b"index.js", types]));
+    }
+    (json.get(b"bin").into_iter()).for_each(|it| add(it, (b"", None), &mut executables));
+
+    let files =
+        |it: &[&[u8]; 3]| ENDS_OF_MAIN.map(|end| join(directory, &[b"./", it[1], end].concat()));
+    let is_source = |it: &&[&[u8]; 3]| files(it).contains(&path);
+    let bundle = built.map(|(outdir, in_root)| inside(outdir, in_root));
+    let bundle = bundle.as_deref().map(remove_file_extension);
+    let is_bundle =
+        |it: &&[&[u8]; 3]| (files(it).iter()).any(|it| bundle == Some(remove_file_extension(it)));
+    let in_package = without_leading_sep(&path[directory.len()..]);
+    let by_name = subpath_named_after(in_package.strip_prefix(b"src/").unwrap_or(in_package));
+    // `dist` stands for the package, and `dist/react` doesn't.
+    let has_main = |&(outdir, _): &(&[u8], &[u8])| {
+        let mains = named.iter().filter(|it| it[0] == b".");
+        mains
+            .flat_map(files)
+            .any(|it| parent_directory(&it) == outdir)
+    };
+    // `src/index.js` is the better guess than `src/a.js` and `src/a/index.js`.
+    let folders = ancestors(parent_directory(&path)).enumerate();
+    let is_other = (folders.take_while(|it| it.0 == 0 || it.1.len() > directory.len()))
+        .map(|it| [it.1, b"/index", bun_paths::extension(&path)].concat())
+        .any(|index| index != path && disk.is_file(&index))
+        || (executables.iter()).any(|it| is_source(&it) || is_bundle(&it));
+    let published = published
+        .or_else(|| built.filter(has_main).map(|it| subpath_named_after(it.1)))
+        .filter(|it| it != b"." || !is_other);
+    let subpaths = |is_meant: &dyn Fn(&&[&[u8]; 3]) -> bool| -> Vec<&[u8]> {
+        named.iter().filter(is_meant).map(|it| it[0]).collect()
+    };
+    let like = |subpath: &[u8]| subpaths(&|it| remove_file_extension(it[0]) == subpath);
+    let declared = [subpaths(&is_source), subpaths(&is_bundle), like(&by_name)];
+    let own = declared.into_iter().find(|it| !it.is_empty());
+    let own = own.unwrap_or_else(|| match &published {
+        Some(published) => [vec![&by_name[..], published], like(published)].concat(),
+        None => vec![&by_name[..]],
+    });
+    let is_built_by_another_tool = |[subpath, file, _]: &&[&[u8]; 3]| {
+        let file = join(directory, file);
+        own.contains(subpath)
+            && parent_directory(&file) != parent_directory(&path)
+            && !inputs.contains(&file)
+    };
+    // The tool that wrote `lib/cjs/index.js` wrote `lib/types/index.d.ts` too.
+    let folder = |it| bun_core::strings::split(without_leading_dot_slash(it), b"/").next();
+    let typed = || named.iter().filter(|it| !it[2].is_empty());
+    let hand_written = || typed().filter(|it| !is_implied && folder(it[1]) != folder(it[2]));
+    let found = (typed().find(is_source))
+        .or_else(|| hand_written().find(is_bundle))
+        .or_else(|| hand_written().find(is_built_by_another_tool));
+    let types = found.map(|it| join(directory, it[2])).and_then(|types| {
+        let spellings = [
+            Some(types.clone()).filter(|it| !is_javascript(it)),
+            output_declaration_file_name(&types, None),
+            Some([&types[..], b".d.ts"].concat()),
+            Some(inside(&types, b"index.d.ts")),
+        ];
+        spellings.into_iter().flatten().find(|it| disk.is_file(it))
+    });
+    Some((
+        own.iter().map(|it| [&name, &it[1..]].concat()).collect(),
+        types.map(|it| to_native(&it).to_vec()),
+    ))
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -168,14 +304,14 @@ pub(crate) fn file_from_argument(host: &dyn Host, cwd: &[u8], path: &[u8]) -> Ve
     named.unwrap_or_else(|| from_argument(cwd, path))
 }
 
-#[derive(Copy, Clone)]
 struct Entry {
     /// Offset of its name in `Listing::names`.
     start: u32,
     len: u32,
     /// `case_insensitive_hash` of its name.
     hash: u32,
-    is_directory: bool,
+    /// Unset for a link that nothing has asked about. `None` if it's dangling, or leads to neither a file nor a directory.
+    kind: OnceLock<Option<ExistsAtType>>,
     is_link: bool,
 }
 
@@ -183,11 +319,25 @@ impl Entry {
     fn name_in<'a>(&self, names: &'a [u8]) -> &'a [u8] {
         &names[self.start as usize..][..self.len as usize]
     }
+
+    /// Follows a link the first time. A `node_modules` can have thousands of links, of which a program needs a few.
+    fn kind_in(&self, directory: &[u8], names: &[u8]) -> Option<ExistsAtType> {
+        *self.kind.get_or_init(|| {
+            let name = self.name_in(names);
+            kind_at(Fd::cwd(), &Path::from_parts(&[directory, name])).or_else(|| {
+                // The whole path can be too long, or have too many links.
+                let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(directory).ok()?);
+                kind_at(directory.fd(), name)
+            })
+        })
+    }
 }
 
 /// The entries of a directory.
 #[derive(Default)]
 struct Listing {
+    /// The native path of the directory, if it has links to follow.
+    path: Box<[u8]>,
     /// The names, concatenated.
     names: Box<[u8]>,
     /// Sorted by `hash`, so names that differ only in case are adjacent, then by name.
@@ -197,6 +347,7 @@ struct Listing {
 /// A [`Listing`] under construction.
 #[derive(Default)]
 struct Entries {
+    path: Box<[u8]>,
     names: Vec<u8>,
     entries: Vec<Entry>,
 }
@@ -210,7 +361,8 @@ enum Found<'a> {
 }
 
 impl Entries {
-    fn push(&mut self, name: &[u8], is_directory: bool, is_link: bool) {
+    /// `kind`: `None` for a link that hasn't been followed.
+    fn push(&mut self, name: &[u8], kind: Option<ExistsAtType>, is_link: bool) {
         let (Ok(start), Ok(len)) = (self.names.len().try_into(), name.len().try_into()) else {
             return;
         };
@@ -219,26 +371,32 @@ impl Entries {
             start,
             len,
             hash: case_insensitive_hash(name) as u32,
-            is_directory,
+            kind: kind.map_or_else(OnceLock::new, |kind| Some(kind).into()),
             is_link,
         });
     }
 
     fn finish(self) -> Listing {
-        let Entries { names, mut entries } = self;
+        let Entries {
+            path,
+            names,
+            mut entries,
+        } = self;
+        let kind = |it: &Entry| it.kind_in(&path, &names).map(|kind| kind as u8);
         let name = |it: &Entry| it.name_in(&names);
         entries.shared_sort_unstable_by(|a, b| {
             (a.hash.cmp(&b.hash))
                 .then_with(|| name(a).cmp(name(b)))
-                .then(a.is_directory.cmp(&b.is_directory))
+                .then_with(|| kind(a).cmp(&kind(b)))
         });
         // An in-memory entry can have the same name as a link on disk.
         entries.dedup_by(|dropped, kept| {
-            let is_same = name(dropped) == name(kept) && dropped.is_directory == kept.is_directory;
+            let is_same = name(dropped) == name(kept) && kind(dropped) == kind(kept);
             kept.is_link |= is_same && dropped.is_link;
             is_same
         });
         Listing {
+            path,
             names: names.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
         }
@@ -255,12 +413,16 @@ enum Directory {
 impl Listing {
     fn with(self, more: &InMemory) -> Self {
         let mut all = Entries {
+            path: self.path,
             names: self.names.into_vec(),
             entries: self.entries.into_vec(),
         };
-        for (names, is_directory) in [(&more.files, false), (&more.directories, true)] {
+        for (names, kind) in [
+            (&more.files, ExistsAtType::File),
+            (&more.directories, ExistsAtType::Directory),
+        ] {
             for name in names {
-                all.push(name, is_directory, false);
+                all.push(name, Some(kind), false);
             }
         }
         all.finish()
@@ -270,14 +432,21 @@ impl Listing {
         entry.name_in(&self.names)
     }
 
+    fn kind(&self, entry: &Entry) -> Option<ExistsAtType> {
+        entry.kind_in(&self.path, &self.names)
+    }
+
     fn look_up(&self, name: &[u8]) -> Found<'_> {
         let hash = case_insensitive_hash(name) as u32;
         let from = self.entries.partition_point(|it| it.hash < hash);
         let with_hash = || self.entries[from..].iter().take_while(|it| it.hash == hash);
-        if let Some(exact) = with_hash().find(|it| self.name(it) == name) {
+        let exists = |entry: &Entry| self.kind(entry).is_some();
+        if let Some(exact) = with_hash().find(|it| self.name(it) == name && exists(it)) {
             return Found::Exact(exact);
         }
-        let different_case = with_hash().find(|it| is_same_path(self.name(it), name, false));
+        let different_case = with_hash().find(|it| {
+            is_same_path(self.name(it), name, CaseSensitivity::Insensitive) && exists(it)
+        });
         different_case.map_or(Found::Nothing, Found::DifferentCase)
     }
 
@@ -291,16 +460,16 @@ impl Listing {
 
     /// Returns the files and the directories, each sorted by name.
     fn sorted(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let names_of_kind = |is_directory: bool| {
-            let entries = self
-                .entries
-                .iter()
-                .filter(|it| it.is_directory == is_directory);
+        let names_of_kind = |kind: ExistsAtType| {
+            let entries = self.entries.iter().filter(|it| self.kind(it) == Some(kind));
             let mut names: Vec<Vec<u8>> = entries.map(|it| self.name(it).to_vec()).collect();
             names.shared_sort_unstable();
             names
         };
-        (names_of_kind(false), names_of_kind(true))
+        (
+            names_of_kind(ExistsAtType::File),
+            names_of_kind(ExistsAtType::Directory),
+        )
     }
 }
 
@@ -309,13 +478,14 @@ impl Listing {
 /// for entries that don't exist.
 pub struct Disk {
     pub threads: usize,
+    pub(crate) fitted: Option<Arc<crate::FittedThreads>>,
     /// `Some` while several programs are read through it at the same time.
     pub(crate) shares: bun_threading::Guarded<Option<Arc<crate::Shares>>>,
     pub(crate) caches: crate::ThreadCaches,
     /// True if a pool thread created this `Disk`. All the other pool threads may be blocked on the work it was created
     /// for, so nothing may wait for them, not even the threads that a request starts to coordinate its projects.
     created_on_pool_thread: bool,
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     /// Threads that request the same directory at the same time wait for the first one to read it.
     directories: ShardedMap<Vec<u8>, OnceLock<Directory>>,
     /// See `started_in`.
@@ -329,9 +499,8 @@ pub struct Disk {
     reader_limit: Option<bun_threading::Semaphore>,
     /// `Host::io_pool`
     io_pool: Option<&'static bun_threading::ThreadPool>,
-    /// Readers that aren't in use, least recently used first.
-    idle_readers: bun_threading::Guarded<Vec<Reader>>,
-    idle_buffers: bun_threading::Guarded<Vec<Vec<u8>>>,
+    /// Readers that aren't in use.
+    idle_readers: Box<[IdleReader; MAX_IDLE_READERS]>,
     /// See `Host::take_unreadable`.
     unreadable: bun_threading::Guarded<Vec<Vec<u8>>>,
     /// See `AlreadyRead`. Keyed by `tspath.Path`, so such a file is found however its name is spelled, like a file on
@@ -343,6 +512,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
+    /// `Provided::build_files`
+    pub(crate) build_files: BuildFiles,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -351,12 +522,18 @@ pub struct Disk {
     pub(crate) script_kinds: Vec<(Vec<u8>, ScriptKind)>,
     /// `Request::script_kinds_by_extension`
     pub(crate) script_kinds_by_extension: Vec<(Vec<u8>, ScriptKind)>,
+    /// `PlanOptions::parses_as_before_typescript_7_1`
+    pub(crate) parses_as_before_typescript_7_1: bool,
     pub before_read: Option<BeforeRead>,
     /// `Host::extended_config`. The projects of a build often extend the same file.
     extended_configs: bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>,
     /// `Host::shared_paths`
     paths: bun_threading::Guarded<FxHashSet<Arc<Paths>>>,
     pub(crate) scripts_of_page: Option<ScriptsOfPage>,
+    /// `Host::content_mapper_processes`
+    pub(crate) content_mapper_processes: Option<Processes>,
+    /// `Host::registers_content_mappers`
+    pub(crate) registers_content_mappers: bool,
 }
 
 /// The text of files that the check's caller has already read, by path in the checker's format, as UTF-8, without a
@@ -371,6 +548,19 @@ pub type BeforeRead = Box<dyn Fn(&[u8]) + Send + Sync>;
 /// `Host::scripts_of_page`. The paths are in the checker's format.
 pub type ScriptsOfPage = Box<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
 
+/// What a check does with the content mappers that configuration files list.
+#[derive(Default)]
+pub enum ContentMappers {
+    /// The caller can't be given `--runExternalCode`. See `Host::registers_content_mappers`.
+    #[default]
+    Unsupported,
+    /// The caller wasn't given `--runExternalCode`.
+    NotAllowed,
+    /// `--runExternalCode`: the transport starts them and talks to them. Only a flag that a person typed on the command
+    /// line may lead to this, or the caller of `Bun.build`.
+    Allowed(Box<dyn Transport>),
+}
+
 /// The inputs that a check's caller provides to its host.
 #[derive(Default)]
 pub struct Provided {
@@ -384,6 +574,9 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    pub content_mappers: ContentMappers,
+    /// `Options::build_files`
+    pub build_files: BuildFiles,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -398,12 +591,12 @@ struct InMemory {
 impl InMemory {
     fn by_directory(
         already_read: &AlreadyRead,
-        is_case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> FxHashMap<Vec<u8>, InMemory> {
         let mut by_directory: FxHashMap<Vec<u8>, InMemory> = FxHashMap::default();
         for path in already_read.keys() {
             let Split { mut parent, name } = split(path);
-            let key = to_path(parent, is_case_sensitive).into_owned();
+            let key = to_path(parent, case_sensitivity).into_owned();
             let mut is_new = !by_directory.contains_key(&key);
             let names = by_directory.entry(key).or_default();
             names.files.push(name.to_vec());
@@ -413,7 +606,7 @@ impl InMemory {
                 if directory.name.is_empty() {
                     break;
                 }
-                let key = to_path(directory.parent, is_case_sensitive).into_owned();
+                let key = to_path(directory.parent, case_sensitivity).into_owned();
                 is_new = !by_directory.contains_key(&key);
                 let names = by_directory.entry(key).or_default();
                 names.directories.push(directory.name.to_vec());
@@ -432,10 +625,17 @@ struct Reader {
     directory: Vec<u8>,
     /// Opened when a second file is read from `directory`.
     handle: Option<bun_sys::Dir>,
+    /// For `read_file`.
+    buffer: Vec<u8>,
 }
 
+/// Has a cache line to itself.
+#[derive(Default)]
+#[repr(align(128))]
+struct IdleReader(bun_threading::Guarded<Option<Box<Reader>>>);
+
 /// The maximum number of idle readers, and so of open directories, that are retained.
-const MAX_IDLE_READERS: usize = 16;
+const MAX_IDLE_READERS: usize = 32;
 
 /// The number of threads that read concurrently on macOS, where opening a file takes locks that all threads contend on.
 /// With 16 threads and 45,000 files, 4 to 10 perform equally when the system opens files quickly. When it's slow, which
@@ -480,7 +680,7 @@ fn read_file(directory: Fd, name: &[u8], buffer: &mut Vec<u8>) -> Option<Vec<u8>
 
 #[cfg(unix)]
 fn stamp_on_disk(path: &[u8]) -> Option<FileStamp> {
-    let stat = bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()?;
+    let stat = stat(path)?;
     Some(FileStamp {
         device: stat.st_dev as u64,
         inode: stat.st_ino as u64,
@@ -558,17 +758,17 @@ fn split(path: &[u8]) -> Split<'_> {
     }
 }
 
-/// Returns true if `path` is a directory and false if it's a regular file, following symlinks. Returns `None` if it
-/// doesn't exist or is neither. `FileExists` and `GetAccessibleEntries` only accept regular files, because reading a
-/// FIFO or a device can block forever.
-fn is_directory(directory: Fd, path: &[u8]) -> Option<bool> {
+/// Returns whether `path` is a directory or a regular file, following symlinks. Returns `None` if it doesn't exist or
+/// is neither. `FileExists` and `GetAccessibleEntries` only accept regular files, because reading a FIFO or a device
+/// can block forever.
+fn kind_at(directory: Fd, path: &[u8]) -> Option<ExistsAtType> {
     let path = &Path::from(path);
     if cfg!(windows) {
-        return Some(bun_sys::exists_at_type(directory, path).ok()? == ExistsAtType::Directory);
+        return bun_sys::exists_at_type(directory, path).ok();
     }
     match bun_sys::kind_from_mode(bun_sys::fstatat(directory, path).ok()?.st_mode as _) {
-        EntryKind::Directory => Some(true),
-        EntryKind::File => Some(false),
+        EntryKind::Directory => Some(ExistsAtType::Directory),
+        EntryKind::File => Some(ExistsAtType::File),
         _ => None,
     }
 }
@@ -585,27 +785,52 @@ impl Disk {
         self
     }
 
+    fn did_read(&self, bytes: usize) {
+        match &self.fitted {
+            Some(fitted) => fitted.did_read(bytes),
+            None => crate::did_read_source(bytes),
+        }
+    }
+
+    fn on_threads(
+        &self,
+        count: usize,
+        run: usize,
+        work: &(dyn Fn(usize) + Sync),
+        meanwhile: &mut dyn FnMut(),
+    ) {
+        let (caches, threads) = (&self.caches, self.threads);
+        match &self.fitted {
+            Some(fitted) => {
+                crate::for_each_fitted(caches, fitted, threads, count, run, work, meanwhile);
+            }
+            None => crate::for_each_parallel_while(caches, threads, count, run, work, meanwhile),
+        }
+    }
+
     /// `project`: a path in the project, in the checker's path format.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
-        let case_sensitive = is_file_system_case_sensitive(project);
+        let case_sensitivity = file_system_case_sensitivity(project);
         Disk {
             threads,
+            fitted: None,
             shares: bun_threading::Guarded::new(None),
-            in_memory: InMemory::by_directory(&already_read, case_sensitive),
-            already_read: match case_sensitive {
-                true => already_read,
-                false => (already_read.into_iter())
+            in_memory: InMemory::by_directory(&already_read, case_sensitivity),
+            already_read: match case_sensitivity {
+                CaseSensitivity::Sensitive => already_read,
+                CaseSensitivity::Insensitive => (already_read.into_iter())
                     .map(|(path, text)| (to_file_name_lower_case(&path), text))
                     .collect(),
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
+            build_files: BuildFiles::default(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),
             caches: Default::default(),
             created_on_pool_thread: !bun_threading::thread_pool::Thread::current().is_null(),
-            case_sensitive,
+            case_sensitivity,
             directories: ShardedMap::default(),
             working_directory: Vec::new(),
             real_directories: ShardedMap::default(),
@@ -619,14 +844,16 @@ impl Disk {
             // The bundler's condition, plus the same threshold for this check's own threads.
             io_pool: (threads > 3 && bun_threading::io_thread_pool::uses_io_pool())
                 .then(bun_threading::io_thread_pool::get),
-            idle_readers: bun_threading::Guarded::new(Vec::new()),
-            idle_buffers: bun_threading::Guarded::new(Vec::new()),
+            idle_readers: Box::default(),
             unreadable: bun_threading::Guarded::new(Vec::new()),
             bundled_libs: None,
             script_kinds: Vec::new(),
             script_kinds_by_extension: Vec::new(),
+            parses_as_before_typescript_7_1: false,
             before_read: None,
             scripts_of_page: None,
+            content_mapper_processes: None,
+            registers_content_mappers: false,
         }
     }
 
@@ -651,30 +878,13 @@ impl Disk {
             .map(|libs| (libs, name))
     }
 
-    /// Returns an idle reader whose last read was from `directory`. Otherwise returns a new one, or the least recently
-    /// used one once enough are retained.
-    fn take_reader(&self, directory: &[u8]) -> Reader {
-        let mut idle = self.idle_readers.lock();
-        match idle.iter().position(|r| r.directory == directory) {
-            Some(i) => idle.remove(i),
-            None if idle.len() >= MAX_IDLE_READERS => idle.remove(0),
-            None => Reader::default(),
+    /// Returns the place of the calling thread's reader. A thread tends to read the files of one directory in a row.
+    fn own_reader(&self) -> &bun_threading::Guarded<Option<Box<Reader>>> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static NUMBER: usize = THREADS.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn return_reader(&self, reader: Reader) {
-        let mut idle = self.idle_readers.lock();
-        if idle.len() >= MAX_IDLE_READERS {
-            idle.remove(0);
-        }
-        idle.push(reader);
-    }
-
-    fn return_buffer(&self, buffer: Vec<u8>) {
-        let mut idle = self.idle_buffers.lock();
-        if idle.len() < MAX_IDLE_READERS {
-            idle.push(buffer);
-        }
+        &self.idle_readers[NUMBER.with(|&number| number) % MAX_IDLE_READERS].0
     }
 
     /// True if the entries of `path` are queried from the system every time. That's the case for the roots, which
@@ -731,7 +941,7 @@ impl Disk {
         // An entry that its parent doesn't list doesn't exist, so no system call is needed.
         if let Directory::Listed(listing) = parent
             && let Some(found) = self.find_in(listing, split(path).name)
-            && !matches!(found, Some((_, true)))
+            && !matches!(found, Some((_, ExistsAtType::Directory)))
         {
             return Directory::Missing;
         }
@@ -746,44 +956,60 @@ impl Disk {
     fn in_memory_entries_of(&self, path: &[u8]) -> Option<&InMemory> {
         match self.in_memory.is_empty() {
             true => None,
-            false => self.in_memory.get(&*to_path(path, self.case_sensitive)),
+            false => self.in_memory.get(&*to_path(path, self.case_sensitivity)),
         }
     }
 
-    /// For a path that `already_read` adds, returns whether it's a directory.
-    fn find_in_memory(&self, path: &[u8]) -> Option<bool> {
+    /// For a path that `already_read` adds, returns its kind.
+    fn find_in_memory(&self, path: &[u8]) -> Option<ExistsAtType> {
         let Split { parent, name } = split(path);
         let names = self.in_memory_entries_of(parent)?;
         if name.is_empty() {
-            return Some(true);
+            return Some(ExistsAtType::Directory);
         }
         let has = |names: &[Vec<u8>]| {
             let mut names = names.iter();
-            names.any(|it| is_same_path(it, name, self.case_sensitive))
+            names.any(|it| is_same_path(it, name, self.case_sensitivity))
         };
         if has(&names.files) {
-            return Some(false);
+            return Some(ExistsAtType::File);
         }
-        has(&names.directories).then_some(true)
+        has(&names.directories).then_some(ExistsAtType::Directory)
     }
 
     /// Checks the in-memory entries first, then queries the system, which doesn't know about them.
-    fn query_is_directory(&self, path: &[u8]) -> Option<bool> {
+    fn query_kind(&self, path: &[u8]) -> Option<ExistsAtType> {
         self.find_in_memory(path)
-            .or_else(|| is_directory(Fd::cwd(), to_syscall_path(&with_root(path))?))
+            .or_else(|| kind_at(Fd::cwd(), to_syscall_path(&with_root(path))?))
     }
 
     /// `None`: the system has to be queried.
-    fn find(&self, path: &[u8]) -> Option<Option<(&[u8], bool)>> {
+    fn find(&self, path: &[u8]) -> Option<Option<(&[u8], ExistsAtType)>> {
         let Split { parent, name } = split(path);
         if name.is_empty() || Self::is_never_listed(parent) {
             return None;
         }
-        match self.directory_for_lookup(parent)? {
+        let directory = match self.directories.get_ref(parent).map(OnceLock::get) {
+            Some(Some(known)) => known,
+            // Another thread is reading it, which can take a thousand times as long as a query.
+            Some(None) if self.query_agrees_with_listing(path) => return None,
+            _ => self.directory_for_lookup(parent)?,
+        };
+        match directory {
             Directory::Missing => Some(None),
             Directory::Unreadable => None,
             Directory::Listed(listing) => self.find_in(listing, name),
         }
+    }
+
+    /// True if the system says the same about `path` as the listing of its directory would. A listing can also match
+    /// another spelling, and has entries that the system refuses to answer for.
+    fn query_agrees_with_listing(&self, path: &[u8]) -> bool {
+        self.case_sensitivity == CaseSensitivity::Sensitive
+            && to_syscall_path(path).is_some_and(|path| {
+                let error = bun_sys::stat(&Path::from(path)).err();
+                error.is_none_or(|error| error.get_errno() == bun_sys::E::ENOENT)
+            })
     }
 
     /// `Listing::find`. Returns `None` if the system has to be queried, which happens in three cases. The name is
@@ -791,11 +1017,15 @@ impl Disk {
     /// file system does, since a project can span several. Or the name has non-ASCII letters, which a file system folds
     /// and normalizes by its own rules: for APFS, U+017F is `s`, and a composed letter equals the decomposed one,
     /// case-sensitive or not. Or it may be a short name.
-    fn find_in<'a>(&self, listing: &'a Listing, name: &[u8]) -> Option<Option<(&'a [u8], bool)>> {
+    fn find_in<'a>(
+        &self,
+        listing: &'a Listing,
+        name: &[u8],
+    ) -> Option<Option<(&'a [u8], ExistsAtType)>> {
         match listing.look_up(name) {
-            Found::DifferentCase(_) if self.case_sensitive => None,
+            Found::DifferentCase(_) if self.case_sensitivity == CaseSensitivity::Sensitive => None,
             Found::Exact(entry) | Found::DifferentCase(entry) => {
-                Some(Some((listing.name(entry), entry.is_directory)))
+                Some(listing.kind(entry).map(|kind| (listing.name(entry), kind)))
             }
             Found::Nothing if !name.is_ascii() || looks_like_short_name(name) => None,
             Found::Nothing => Some(None),
@@ -814,7 +1044,7 @@ impl Disk {
 
     /// Returns `path` with every name in it spelled the way its directory lists it. Links aren't followed.
     pub fn with_on_disk_casing(&self, path: &[u8]) -> Vec<u8> {
-        if self.case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return path.to_vec();
         }
         // The names that can appear in a listing, last one first, and the prefix above them.
@@ -926,7 +1156,7 @@ fn list(path: &[u8]) -> Directory {
         };
         let name = entry.name.slice_u8();
         // The entry kind from the directory listing avoids a system call per file.
-        let is_link = match entry.kind {
+        let is_link = match entry.kind() {
             EntryKind::SymLink => true,
             EntryKind::Unknown => match bun_sys::lstatat(directory.fd(), entry.name.as_zstr()) {
                 Ok(found) => bun_sys::kind_from_mode(found.st_mode as _) == EntryKind::SymLink,
@@ -934,30 +1164,29 @@ fn list(path: &[u8]) -> Directory {
             },
             _ => false,
         };
-        let is_dir = match entry.kind {
-            EntryKind::Directory => true,
-            // A symlink has to be followed, unless the listing already tells what it points to. It may be dangling.
+        let kind = match entry.kind() {
+            EntryKind::Directory => Some(ExistsAtType::Directory),
+            // `Entry::kind_in` follows a symlink, unless the listing already tells what it points to. It may be dangling.
             EntryKind::SymLink | EntryKind::Unknown => {
-                let known = entry.link_is_directory();
-                match known.or_else(|| is_directory(directory.fd(), name)) {
-                    Some(is_dir) => is_dir,
-                    None => continue,
+                if listing.path.is_empty() {
+                    listing.path = native.into();
                 }
+                entry.kind_behind_link()
             }
-            EntryKind::File => false,
+            EntryKind::File => Some(ExistsAtType::File),
             // A FIFO, socket or device.
             _ => continue,
         };
-        listing.push(name, is_dir, is_link);
+        listing.push(name, kind, is_link);
     }
     Directory::Listed(listing.finish())
 }
 
-/// `isFileSystemCaseSensitive`, for the file system that holds `path`. True if an entry on it can no longer be found
+/// `isFileSystemCaseSensitive`, for the file system that holds `path`. `Sensitive` if an entry on it can no longer be found
 /// after swapping the case of its name. TypeScript tests its own file, which is in the project.
-fn is_file_system_case_sensitive(path: &[u8]) -> bool {
+fn file_system_case_sensitivity(path: &[u8]) -> CaseSensitivity {
     if cfg!(windows) {
-        return false;
+        return CaseSensitivity::Insensitive;
     }
     let swapped = |name: &[u8]| {
         let mut swapped = name.to_vec();
@@ -969,14 +1198,19 @@ fn is_file_system_case_sensitive(path: &[u8]) -> bool {
     // `[eval]` only exists in memory, so no spelling of its name is found.
     let exists_on_disk = |it: &&[u8]| to_syscall_path(it).is_some_and(bun_sys::exists);
     let Some(path) = ancestors(path).find(exists_on_disk) else {
-        return true;
+        return CaseSensitivity::Sensitive;
     };
     // A directory's entries are on its file system. Its own name isn't if it's that file system's mount point, like
     // `/app` in a container.
     if let Directory::Listed(listing) = list(path) {
-        let mut names = listing.entries.iter().map(|it| listing.name(it));
+        let existing = (listing.entries.iter()).filter(|it| listing.kind(it).is_some());
+        let mut names = existing.map(|it| listing.name(it));
         if let Some(other) = names.find_map(swapped) {
-            return !bun_sys::exists(to_native(&inside(path, &other)));
+            return if bun_sys::exists(to_native(&inside(path, &other))) {
+                CaseSensitivity::Insensitive
+            } else {
+                CaseSensitivity::Sensitive
+            };
         }
     }
     // Swaps only the last name, because the directories above it can be on another file system, like `/mnt` for
@@ -984,10 +1218,14 @@ fn is_file_system_case_sensitive(path: &[u8]) -> bool {
     for path in ancestors(path) {
         let Split { parent, name } = split(path);
         if let Some(other) = swapped(name) {
-            return !bun_sys::exists(to_native(&inside(parent, &other)));
+            return if bun_sys::exists(to_native(&inside(parent, &other))) {
+                CaseSensitivity::Insensitive
+            } else {
+                CaseSensitivity::Sensitive
+            };
         }
     }
-    true
+    CaseSensitivity::Sensitive
 }
 
 /// `jsonwire.ConsumeWhitespace`: returns the offset after the whitespace at `n` in `b`.
@@ -1157,24 +1395,23 @@ fn unmarshal_map(
     value: &mut Vec<(Vec<u8>, Json)>,
 ) -> Option<Json> {
     let properties = object.properties();
-    let existing_len = value.len();
-    for (i, property) in properties.iter().enumerate() {
+    let existing: FxHashMap<Vec<u8>, usize> = (value.iter().enumerate().rev())
+        .map(|(index, known)| (known.0.clone(), index))
+        .collect();
+    let mut seen = FxHashSet::default();
+    for property in properties {
         let name = property.key.slice();
         let text = match &property.value {
             JsonValue::String(text) => Some(text.slice()),
             JsonValue::Null => Some(&b""[..]),
             _ => None,
         };
-        let is_repeated =
-            has_duplicates && properties[..i].iter().any(|seen| seen.key.slice() == name);
+        let is_repeated = has_duplicates && !seen.insert(name);
         if !is_repeated {
-            match value[..existing_len]
-                .iter_mut()
-                .find(|known| known.0 == name)
-            {
-                Some(known) => {
+            match existing.get(name) {
+                Some(&known) => {
                     if let Some(text) = text {
-                        known.1 = Json::String(text.to_vec());
+                        value[known].1 = Json::String(text.to_vec());
                     }
                 }
                 None => {
@@ -1204,9 +1441,23 @@ struct Expected {
     value: Option<Json>,
 }
 
+/// `T` of `packagejson.Expected[T]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedType {
+    /// `string`
+    String,
+    /// `map[string]string`
+    Map,
+}
+
 impl Expected {
     /// `Expected.UnmarshalJSON`. `T` is `map[string]string` or `string`.
-    fn unmarshal_json(&mut self, data: &JsonValue, is_map: bool, has_duplicates: bool) {
+    fn unmarshal_json(
+        &mut self,
+        data: &JsonValue,
+        expected_type: ExpectedType,
+        has_duplicates: bool,
+    ) {
         let rejected = match data {
             JsonValue::Null => {
                 *self = Expected {
@@ -1216,11 +1467,11 @@ impl Expected {
                 };
                 return;
             }
-            JsonValue::String(text) if !is_map => {
+            JsonValue::String(text) if expected_type == ExpectedType::String => {
                 self.value = Some(Json::String(text.slice().to_vec()));
                 None
             }
-            JsonValue::Object(object) if is_map => {
+            JsonValue::Object(object) if expected_type == ExpectedType::Map => {
                 let value = self.value.take().and_then(Json::into_object);
                 let mut value = value.unwrap_or_default();
                 let rejected = unmarshal_map(object.get(), has_duplicates, &mut value);
@@ -1236,7 +1487,7 @@ impl Expected {
     }
 }
 
-/// `unmarshalJSONValueV2`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
+/// `unmarshalJSONValueFrom`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
 /// which grows in Go, is exhausted.
 fn unmarshal_json_value(value: &JsonValue, has_duplicates: bool) -> Option<Json> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -1259,12 +1510,13 @@ fn unmarshal_json_value(value: &JsonValue, has_duplicates: bool) -> Option<Json>
         JsonValue::Object(object) => {
             let properties = object.get().properties();
             let mut entries: Vec<(Vec<u8>, Json)> = Vec::with_capacity(properties.len());
+            let mut indices: FxHashMap<&[u8], usize> = FxHashMap::default();
             for property in properties {
                 let key = property.key.slice();
                 let value = unmarshal_json_value(&property.value, has_duplicates)?;
                 // `OrderedMap.Set`: the last value, at the first one's position.
-                let known = has_duplicates.then(|| entries.iter_mut().find(|it| it.0 == key));
-                match known.flatten() {
+                let known = has_duplicates.then(|| *indices.entry(key).or_insert(entries.len()));
+                match known.and_then(|it| entries.get_mut(it)) {
                     Some(known) => known.1 = value,
                     None => entries.push((key.to_vec(), value)),
                 }
@@ -1281,14 +1533,16 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
     let mut fields: Vec<(Vec<u8>, Json)> = Vec::new();
     for property in object.properties() {
         let (name, data) = (property.key.slice(), &property.value);
-        let is_map = match name {
-            b"name" | b"version" | b"type" | b"tsconfig" | b"main" | b"types" | b"typings" => false,
+        let expected_type = match name {
+            b"name" | b"version" | b"type" | b"tsconfig" | b"main" | b"types" | b"typings" => {
+                ExpectedType::String
+            }
             // Not in `Fields`: for `Resolver::resolve_as_require`.
-            b"module" | b"jsnext:main" => false,
+            b"module" | b"jsnext:main" => ExpectedType::String,
             b"dependencies"
             | b"devDependencies"
             | b"peerDependencies"
-            | b"optionalDependencies" => true,
+            | b"optionalDependencies" => ExpectedType::Map,
             b"typesVersions" | b"imports" | b"exports" => {
                 let value = unmarshal_json_value(data, has_duplicates)?;
                 let known = has_duplicates.then(|| fields.iter_mut().find(|it| it.0 == name));
@@ -1316,7 +1570,9 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
             expected.push((name, Expected::default()));
             expected.len() - 1
         });
-        expected[at].1.unmarshal_json(data, is_map, has_duplicates);
+        expected[at]
+            .1
+            .unmarshal_json(data, expected_type, has_duplicates);
     }
     for (name, field) in expected {
         let (first_value, value) = match field.valid {
@@ -1341,13 +1597,58 @@ fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"package.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     // The only warning is about a duplicate key.
-    unmarshal_fields(root.get(), log.warnings > 0)
+    unmarshal_fields(root.get(), log.warnings.get() > 0)
+}
+
+/// `Connection::receive` with this crate's JSON parser.
+pub fn receive_from_content_mapper(
+    connection: &Connection,
+    bytes: &[u8],
+) -> Result<Vec<u8>, CallError> {
+    connection.receive(bytes, &|text| {
+        parse_json_with(&Arena::new(), text, DuplicateNames::Rejected)
+    })
+}
+
+/// `json.AllowDuplicateNames`
+#[derive(Copy, Clone, PartialEq)]
+enum DuplicateNames {
+    Allowed,
+    Rejected,
+}
+
+/// `Host::parse_json`
+fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json> {
+    parse_json_with(arena, text, DuplicateNames::Allowed)
+}
+
+fn parse_json_with(arena: &Arena, text: &[u8], duplicate_names: DuplicateNames) -> Option<Json> {
+    use bun_parsers::json::ParsedJson;
+    if !is_valid(text) {
+        return None;
+    }
+    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
+    let _ast_scope = ast_memory_allocator.enter();
+    let source = bun_ast::Source::init_path_string(b"value.json".as_slice(), text);
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
+    let root = match parsed.root.data {
+        bun_ast::expr::Data::EObjectJSON(object) => JsonValue::Object(object),
+        bun_ast::expr::Data::EArrayJSON(array) => JsonValue::Array(array),
+        _ => return None,
+    };
+    // The only warning is about a duplicate key.
+    let has_duplicates = log.warnings.get() > 0;
+    if has_duplicates && duplicate_names == DuplicateNames::Rejected {
+        return None;
+    }
+    unmarshal_json_value(&root, has_duplicates)
 }
 
 /// Every member of a JSON object, such as a source map.
@@ -1359,13 +1660,13 @@ pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"object.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     let members = root.get().properties().iter().map(|property| {
-        let value = unmarshal_json_value(&property.value, log.warnings > 0)?;
+        let value = unmarshal_json_value(&property.value, log.warnings.get() > 0)?;
         Some((property.key.slice().to_vec(), value))
     });
     Some(Json::Object(members.collect::<Option<_>>()?))
@@ -1378,7 +1679,7 @@ pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
 pub(crate) struct UncachedDisk<'k> {
     /// `Host::extended_config`
     pub(crate) extended: Option<&'k bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>>,
-    pub(crate) is_case_sensitive: bool,
+    pub(crate) case_sensitivity: CaseSensitivity,
     /// If false, every directory looks empty, so a configuration file's `include` finds nothing.
     pub(crate) lists: bool,
 }
@@ -1388,13 +1689,13 @@ impl UncachedDisk<'_> {
     pub(crate) fn new(project: &[u8]) -> UncachedDisk<'static> {
         UncachedDisk {
             extended: None,
-            is_case_sensitive: is_file_system_case_sensitive(project),
+            case_sensitivity: file_system_case_sensitivity(project),
             lists: false,
         }
     }
 
-    fn is_directory(path: &[u8]) -> Option<bool> {
-        is_directory(Fd::cwd(), to_syscall_path(&with_root(path))?)
+    fn kind_at(path: &[u8]) -> Option<ExistsAtType> {
+        kind_at(Fd::cwd(), to_syscall_path(&with_root(path))?)
     }
 }
 
@@ -1411,10 +1712,10 @@ impl Host for UncachedDisk<'_> {
         }
     }
     fn is_file(&self, path: &[u8]) -> bool {
-        Self::is_directory(path) == Some(false)
+        Self::kind_at(path) == Some(ExistsAtType::File)
     }
     fn is_dir(&self, path: &[u8]) -> bool {
-        Self::is_directory(path) == Some(true)
+        Self::kind_at(path) == Some(ExistsAtType::Directory)
     }
     fn realpath(&self, path: &[u8]) -> Vec<u8> {
         Disk::query_real_path(path)
@@ -1429,8 +1730,8 @@ impl Host for UncachedDisk<'_> {
             _ => Vec::new(),
         }
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
     fn script_kind(&self, _: &[u8]) -> Option<ScriptKind> {
         None
@@ -1457,11 +1758,15 @@ impl Host for UncachedDisk<'_> {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            false,
             options.reads_as_bun_run,
         )
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         (0..count).for_each(work);
@@ -1491,9 +1796,9 @@ impl Host for Disk {
     }
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
         if !self.already_read.is_empty()
-            && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitive))
+            && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitivity))
         {
-            crate::did_read_source(text.len());
+            self.did_read(text.len());
             return Some(Cow::Owned(text.clone()));
         }
         if is_bundled(path) {
@@ -1508,11 +1813,11 @@ impl Host for Disk {
         // Config files and `package.json` are read as JSON, so they never keep the mark.
         let keeps_mark = self.keeps_byte_order_marks && ScriptKind::from_file_name(path).is_some();
         if name.is_empty() || Self::is_never_listed(parent) {
-            return read_at(path, keeps_mark).inspect(|text| crate::did_read_source(text.len()));
+            return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
-        let mut reader = self.take_reader(parent);
-        let mut buffer = self.idle_buffers.lock().pop().unwrap_or_default();
+        let idle = self.own_reader();
+        let mut reader = idle.lock().take().unwrap_or_default();
         // The second and later files read from a directory are opened relative to the directory. An absolute path makes
         // the kernel look up every directory on the way again, and all threads contend on the ones near the root. For a
         // single file, opening the directory costs that walk and more. On macOS it always does: opens wait for one lock.
@@ -1528,16 +1833,15 @@ impl Host for Disk {
                     .map(bun_sys::Dir::from_fd);
             }
             let handle = reader.handle.as_ref();
-            handle.map(|directory| read_file(directory.fd(), name, &mut buffer))
+            handle.map(|directory| read_file(directory.fd(), name, &mut reader.buffer))
         };
         let read = read.unwrap_or_else(|| {
             let path = to_native(without_trailing_slash(path));
-            read_file(Fd::cwd(), path, &mut buffer)
+            read_file(Fd::cwd(), path, &mut reader.buffer)
         });
-        self.return_reader(reader);
-        self.return_buffer(buffer);
+        *idle.lock() = Some(reader);
         read.map(|bytes| {
-            crate::did_read_source(bytes.len());
+            self.did_read(bytes.len());
             decoded(bytes, keeps_mark)
         })
     }
@@ -1552,7 +1856,7 @@ impl Host for Disk {
     }
     fn file_stamp(&self, path: &[u8]) -> Option<FileStamp> {
         let is_in_memory = !self.already_read.is_empty()
-            && (self.already_read).contains_key(&*to_path(path, self.case_sensitive));
+            && (self.already_read).contains_key(&*to_path(path, self.case_sensitivity));
         if is_in_memory || is_bundled(path) {
             return Some(FileStamp::IMMUTABLE);
         }
@@ -1563,8 +1867,8 @@ impl Host for Disk {
             return self.bundled(path).is_some();
         }
         match self.find(path) {
-            Some(found) => matches!(found, Some((_, false))),
-            None => self.query_is_directory(path) == Some(false),
+            Some(found) => matches!(found, Some((_, ExistsAtType::File))),
+            None => self.query_kind(path) == Some(ExistsAtType::File),
         }
     }
     fn is_dir(&self, path: &[u8]) -> bool {
@@ -1572,8 +1876,8 @@ impl Host for Disk {
             return path == BUNDLED_LIBS && self.bundled_libs.is_some();
         }
         match self.find(path) {
-            Some(found) => matches!(found, Some((_, true))),
-            None => self.query_is_directory(path) == Some(true),
+            Some(found) => matches!(found, Some((_, ExistsAtType::Directory))),
+            None => self.query_kind(path) == Some(ExistsAtType::Directory),
         }
     }
     fn realpath(&self, path: &[u8]) -> Vec<u8> {
@@ -1597,8 +1901,8 @@ impl Host for Disk {
             _ => (Vec::new(), Vec::new()),
         }
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
     fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>> {
         let scripts = self.scripts_of_page.as_ref().map(|of| of(page));
@@ -1611,7 +1915,7 @@ impl Host for Disk {
         if self.script_kinds.is_empty() && self.script_kinds_by_extension.is_empty() {
             return None;
         }
-        let key = to_path(path, self.case_sensitive);
+        let key = to_path(path, self.case_sensitivity);
         if let Some(found) = self.script_kinds.iter().find(|it| it.0 == *key) {
             return Some(found.1);
         }
@@ -1643,6 +1947,26 @@ impl Host for Disk {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            self.parses_as_before_typescript_7_1,
+            options.reads_as_bun_run,
+        )
+    }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &Interner<'s>,
+        options: ParseOptions,
+    ) -> Option<hir::File<'s>> {
+        bun_sema_parser::summarize_head(
+            arena,
+            path,
+            self.script_kind(path),
+            text,
+            atoms,
+            options.experimental_decorators,
+            options.module_detection == ModuleDetection::Force,
             options.reads_as_bun_run,
         )
     }
@@ -1667,6 +1991,15 @@ impl Host for Disk {
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
+    }
+    fn content_mapper_processes(&self) -> Option<&Processes> {
+        self.content_mapper_processes.as_ref()
+    }
+    fn registers_content_mappers(&self) -> bool {
+        self.registers_content_mappers
     }
     fn loaded(&self) {
         // With shares, the threads continue with the next program's files, so they keep the parser's caches.
@@ -1701,7 +2034,7 @@ impl Host for Disk {
         let shares = self.shares.lock().clone();
         match shares {
             Some(shares) => crate::for_each_with_share(&self.caches, &shares, count, run, work),
-            None => crate::for_each_parallel_in_runs(&self.caches, self.threads, count, run, work),
+            None => self.on_threads(count, run, work, &mut || ()),
         }
     }
     fn parallel_while(
@@ -1716,7 +2049,7 @@ impl Host for Disk {
             return meanwhile();
         }
         let run = chunk_len_for(count);
-        crate::for_each_parallel_while(&self.caches, self.threads, count, run, work, meanwhile);
+        self.on_threads(count, run, work, meanwhile);
     }
     fn run_regions_inline(&self, work: &mut dyn FnMut()) {
         crate::run_regions_inline_during(work);

@@ -6,7 +6,9 @@
 #include "config.h"
 #include "CallSite.h"
 
+#include "CallSitePrototype.h"
 #include "JavaScriptCore/CallData.h"
+#include "NodeVM.h"
 #include "helpers.h"
 #include "wtf/text/OrdinalNumber.h"
 
@@ -19,6 +21,24 @@ using namespace WebCore;
 namespace Zig {
 
 const JSC::ClassInfo CallSite::s_info = { "CallSite"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(CallSite) };
+
+static JSC_DECLARE_HOST_FUNCTION(callSiteConstructor);
+JSC_DEFINE_HOST_FUNCTION(callSiteConstructor, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    return JSC::throwVMError(globalObject, scope, "Not supported"_s);
+}
+
+void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer& init)
+{
+    auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
+    auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
+    auto* constructor = JSC::JSFunction::create(init.vm, init.global, 0, "CallSite"_s, callSiteConstructor, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic, callSiteConstructor);
+    constructor->putDirect(init.vm, init.vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    init.setPrototype(prototype);
+    init.setStructure(structure);
+    init.setConstructor(constructor);
+}
 
 static JSC::JSFunction* calleeFunction(JSC::JSCell* callee)
 {
@@ -72,7 +92,8 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
         m_flags |= static_cast<unsigned int>(Flags::IsStrict);
     }
     // Hiding a callee must not set IsStrict: that cascades to the callers, and JSC shows host frames that V8 omits.
-    if (isStrictFrame || !isUserFunction(callee)) {
+    // A context's call sites give only its own functions. Node hides fewer: those below the strict frames of lib/vm.js.
+    if (isStrictFrame || !isUserFunction(callee) || Bun::NodeVM::isOutsideOfContext(realm(), asObject(callee))) {
         m_function.set(vm, this, JSC::jsUndefined());
     } else {
         m_function.set(vm, this, callee);
@@ -126,8 +147,7 @@ void CallSite::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 JSC_DEFINE_HOST_FUNCTION(nativeFrameForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    JSC::JSFunction* function = uncheckedDowncast<JSC::JSFunction>(callFrame->argument(0));
-    return JSValue::encode(JSC::call(globalObject, function, JSC::ArgList(), "nativeFrameForTesting"_s));
+    return JSValue::encode(JSC::call(globalObject, callFrame->argument(0), JSC::ArgList(), "nativeFrameForTesting needs a function to call"_s));
 }
 
 JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)

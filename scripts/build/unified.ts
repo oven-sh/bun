@@ -35,12 +35,12 @@
  * fine-grained incremental during heavy single-file iteration.
  */
 
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { fileOverrides } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import { slash } from "./shell.ts";
 
 /**
@@ -56,14 +56,12 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunProcess.cpp",
   "src/jsc/bindings/JSBuffer.cpp",
   "src/jsc/bindings/napi.cpp",
-  "src/jsc/bindings/webcore/SerializedScriptValue.cpp",
   "packages/bun-usockets/src/crypto/openssl.cpp",
 
   // Defines malloc and operator new; nothing else belongs in that translation unit.
   "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
   // No longer heavy; kept standalone so webcore bundle composition stays put.
-  "src/jsc/bindings/webcore/HTTPParsers.cpp",
   "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
 
   // The ahead-of-time compiler's files: standalone, so that they move no other file into another bundle.
@@ -75,17 +73,12 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunSignalActions.cpp",
   "src/jsc/bindings/RemovedFeature.cpp",
 
-  // Duplicates static MIME-parsing helpers from JSMIMEParams.cpp verbatim;
-  // both end up in the same bundle. TODO: extract helpers to a shared header.
-  "src/jsc/bindings/webcore/JSMIMEType.cpp",
-
   // These instantiate JSDOMConvert templates with JSC::* types whose toJS()
   // overloads live in namespace WebCore — ADL can't find them, so they rely
   // on ordinary lookup at template definition time. That fails if an earlier
   // file in the bundle already parsed JSDOMConvertInterface.h /
   // JSDOMWrapperCache.h before the overload was visible.
   "src/jsc/bindings/webcore/JSDOMPromiseDeferred.cpp",
-  "src/jsc/bindings/webcore/JSMessageEventCustom.cpp",
   "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
   "src/jsc/bindings/sqlite/NodeSqlite.cpp",
 
@@ -238,9 +231,8 @@ export interface UnifiedSplit {
  * .cpp files should NOT be passed here — those are already large single TUs
  * and are added to the compile list separately in bun.ts.
  */
-export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
+export function generateUnifiedSources(graph: Graph, cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
   const outDir = resolve(cfg.buildDir, "unified");
-  mkdirSync(outDir, { recursive: true });
   const bundleSize = bundleSizeFor(cfg);
 
   // Files with active per-file flag overrides (flags.ts) can't share a TU
@@ -310,18 +302,17 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
       // across worktrees. slash(): clang accepts forward slashes everywhere;
       // native backslashes in `#include "C:\..."` are escape sequences.
       const body = chunk.map(f => `#include "${slash(relative(outDir, f))}"`).join("\n") + "\n";
-      writeIfChanged(out, body);
-      unified.push(out);
+      unified.push(graph.file(out, body));
       bundled.push(...chunk);
     }
   }
 
   // Prune stale bundles from previous configures (e.g. a directory shrank
-  // from 3 bundles to 1). They're not in the ninja graph so they wouldn't be
+  // from 3 bundles to 1). They're not in the graph so they wouldn't be
   // built, but leaving them confuses grep/clangd indexing.
   const live = new Set(unified.map(p => basename(p)));
-  for (const f of readdirSync(outDir)) {
-    if (f.endsWith(".cpp") && !live.has(f)) rmSync(resolve(outDir, f));
+  for (const f of existsSync(outDir) ? readdirSync(outDir) : []) {
+    if (f.endsWith(".cpp") && !live.has(f)) graph.remove(resolve(outDir, f));
   }
 
   return { unified, standalone, bundled };

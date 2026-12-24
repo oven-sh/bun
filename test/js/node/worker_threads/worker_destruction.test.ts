@@ -140,14 +140,21 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     const { parentPort, workerData } = require("worker_threads");
     const pipeName = suffix => "\\\\\\\\.\\\\pipe\\\\" + workerData + suffix;
     const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"];
-    const childPids = [];
+    // Handles for main.js to end the children with. Windows gives the pid of one that has ended to another process.
+    const childHandles = [];
+    const hold = child => {
+      const { OpenProcess } = require("bun:ffi").dlopen("kernel32.dll", {
+        OpenProcess: { args: ["u32", "i32", "u32"], returns: "i64" },
+      }).symbols;
+      childHandles.push(OpenProcess(1 /* PROCESS_TERMINATE */, 0, child.pid));
+    };
     // Workers ignore trackUnmanagedFds, so what fs.open() returned is closed by main.js.
     const unmanagedFds = [];
     const strongRefs = [];
     const payload = Buffer.alloc(4 << 20);
     const spawn = (cmd, options) => {
       const child = Bun.spawn(cmd, options);
-      childPids.push(child.pid);
+      hold(child);
       strongRefs.push(child);
       return child;
     };
@@ -205,7 +212,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ],
     [
       "subprocess with an extra stdio pipe",
-      `const child = require("child_process").spawn(idleCmd[0], idleCmd.slice(1), { stdio: ["ignore", "ignore", "ignore", "pipe"] }); childPids.push(child.pid); child.stdio[3].resume().write(payload)`,
+      `const child = require("child_process").spawn(idleCmd[0], idleCmd.slice(1), { stdio: ["ignore", "ignore", "ignore", "pipe"] }); hold(child); child.stdio[3].resume().write(payload)`,
     ],
     ["subprocess in a terminal", `spawn(idleCmd, { terminal: { data() {} } })`],
     ["killed subprocess", `spawn(idleCmd, { stdio: ["pipe", "pipe", "pipe"] }).kill()`],
@@ -235,24 +242,30 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ["process.exit()", "process.exit(7)", 7],
     ["an uncaught exception", "throw new Error('expected')", 1],
   ])("after %s", (_, exitScript, expectedExitCode) => {
-    test.each(resources)("%s", async (name, openScript) => {
-      using dir = tempDir("worker-handles", {
-        "worker.js": `
+    test.each(resources)(
+      "%s",
+      async (name, openScript) => {
+        using dir = tempDir("worker-handles", {
+          "worker.js": `
           ${prelude}
           (async () => {
             ${openScript};
-            parentPort.postMessage({ childPids, unmanagedFds });
+            parentPort.postMessage({ childHandles, unmanagedFds });
             setImmediate(() => { ${exitScript} });
             parentPort.on("message", () => {});
           })();
         `,
-        "main.js": `
+          "main.js": `
           const { Worker } = require("worker_threads");
           const { once } = require("events");
           const net = require("net");
           const ntdll = require("bun:ffi").dlopen("ntdll.dll", {
             NtQueryInformationProcess: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
             NtQueryObject: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+          }).symbols;
+          const kernel32 = require("bun:ffi").dlopen("kernel32.dll", {
+            TerminateProcess: { args: ["i64", "u32"], returns: "i32" },
+            CloseHandle: { args: ["i64"], returns: "i32" },
           }).symbols;
           const snapshot = Buffer.alloc(1 << 20);
           const info = Buffer.alloc(1024);
@@ -287,10 +300,13 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
               const worker = new Worker(__dirname + "/worker.js", { workerData: "bun-test-" + process.pid });
               worker.on("error", error => error.message === "expected" || console.error(error));
               const exited = new Promise(resolve => worker.once("exit", resolve));
-              const [{ childPids, unmanagedFds }] = await once(worker, "message");
+              const [{ childHandles, unmanagedFds }] = await once(worker, "message");
               if (${!exitScript}) worker.terminate();
               exitCodes.push(await exited);
-              for (const pid of childPids) try { process.kill(pid, "SIGKILL"); } catch {}
+              for (const handle of childHandles) {
+                kernel32.TerminateProcess(handle, 1);
+                kernel32.CloseHandle(handle);
+              }
               for (const fd of unmanagedFds) require("fs").closeSync(fd);
             };
             await round();
@@ -298,32 +314,34 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             const before = countHandles();
             for (let i = 0; i < 6; i++) await round();
             // Each of the two pool threads keeps a Thread and an Event from its first call to Winsock, and an Event
-            // from its first read. The collector of this thread starts when it is needed.
+            // from its first read. The threads of the engine start when they are needed, and end after 10 s without work.
             const allowed = { Thread: 3, Event: 4 };
             const leaks = () =>
               Object.entries(countHandles())
                 .map(([name, count]) => [name, count - (before[name] ?? 0)])
                 .filter(([name, growth]) => growth > (allowed[name] ?? 0));
             // Handles in use by another thread are closed when its task finishes.
-            for (const deadline = Date.now() + ${isCI ? 20_000 : 2000}; leaks().length && Date.now() < deadline; ) await Bun.sleep(5);
+            for (const deadline = Date.now() + 20_000; leaks().length && Date.now() < deadline; ) await Bun.sleep(5);
             console.log(JSON.stringify({ exitCodes: [...new Set(exitCodes)], counted: before.File > 0, leaks: leaks() }));
             server.close();
           })();
         `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), join(String(dir), "main.js")],
-        // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
-        cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
-        // Few threads that start on their own: they hold handles too.
-        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2", BUN_JSC_useConcurrentJIT: "0", BUN_JSC_numberOfGCMarkers: "1" },
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(JSON.parse(stdout)).toEqual({ exitCodes: [expectedExitCode], counted: true, leaks: [] });
-    });
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), join(String(dir), "main.js")],
+          // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
+          cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
+          // Fewer pool threads than rounds: they hold handles too.
+          env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect(JSON.parse(stdout)).toEqual({ exitCodes: [expectedExitCode], counted: true, leaks: [] });
+      },
+      isCI ? undefined : 30_000,
+    );
   });
 });

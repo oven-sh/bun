@@ -17,7 +17,7 @@ pub(crate) enum Completion {
     Owed,
     /// The bytes are lost. The error waits for the close, behind what the peer sent.
     Failed(SystemErrno),
-    /// The TLS layer's send of records it held met the peer's reset ahead of the poll. The close reports what the poll's would: a failed read, and a canceled write.
+    /// A send that the owner didn't make met the peer's reset ahead of the poll. The close reports what the poll's would: a failed read, and a canceled write.
     Reset,
 }
 
@@ -99,8 +99,18 @@ impl PendingWrites {
         if !self.is_lost() {
             self.completion = match errno {
                 SystemErrno::ECONNRESET => Completion::Reset,
+                SystemErrno::ECONNABORTED if cfg!(windows) => Completion::Reset,
                 _ => Completion::Failed(errno),
             };
+        }
+    }
+
+    /// `fail()` for another try at the queued bytes. Windows reports a socket that was reset as writable first.
+    pub(crate) fn fail_retry(&mut self, errno: SystemErrno) {
+        if cfg!(windows) {
+            self.fail_held_records(errno);
+        } else {
+            self.fail(errno);
         }
     }
 

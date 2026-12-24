@@ -1,10 +1,10 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{CompilerOption, is_strict_compiler_option_enabled};
-use bun_lint::types::utils::{get_constraint_info, is_possibly_truthy};
+use bun_lint::types::utils::{can_be_missing, get_constraint_info, is_possibly_truthy};
 use bun_lint::types::{Type, TypeFlags};
 use bun_lint::utils::ts_utils::{
-    is_conditional_test, is_missing_semicolon_before, is_strong_precedence_node,
+    is_conditional_test, is_missing_semicolon_before, is_only_tested, is_strong_precedence_node,
     is_weak_precedence_parent,
 };
 
@@ -54,7 +54,7 @@ fn is_boolean_type(expression_type: Type) -> bool {
 
 /// A union that has `null` or `undefined`, has `true`, `false` or `boolean`, and has nothing else. tsgolint skips the
 /// last condition, so `boolean | string | undefined` is a nullable boolean there.
-fn is_nullable_boolean(expression_type: Type, is_oxlint: bool) -> bool {
+fn is_nullable_boolean(expression_type: Type, tool: Tool) -> bool {
     if !expression_type.is_union() {
         return false;
     }
@@ -64,7 +64,7 @@ fn is_nullable_boolean(expression_type: Type, is_oxlint: bool) -> bool {
             has_nullable_type = true;
         } else if is_boolean_type(ty) {
             has_non_nullish_type = true;
-        } else if !is_oxlint {
+        } else if tool == Tool::Eslint {
             return false;
         }
     }
@@ -93,10 +93,10 @@ fn get_boolean_comparison(node: Expr<'_>) -> Option<BooleanComparison<'_>> {
         (None, Some(value)) => (value, right),
         (None, None) => return None,
     };
-    let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+    let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
     let expression_is_nullable_boolean = match is_boolean_type(constraint_type) {
         true => false,
-        false if is_nullable_boolean(constraint_type, expression.file().language().is_oxlint) => true,
+        false if is_nullable_boolean(constraint_type, expression.file().language().tool()) => true,
         false => return None,
     };
     Some(BooleanComparison {
@@ -224,7 +224,7 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     if is_nullable {
         // tsgolint also rewrites `boolean | string | undefined`, where `x === true` isn't `!!x`. A `void` member is
         // `undefined`, and an always-falsy member such as `0` is never `true`.
-        let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+        let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
         for member in constraint_type.types() {
             let is_boolean_or_nullish = is_boolean_type(member)
                 || member.has_flags(TypeFlags::UNDEFINED | TypeFlags::NULL | TypeFlags::VOID);
@@ -287,6 +287,14 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     Some(fixer.replace(mutated_node, [before.as_slice(), text, after.as_slice()].concat()))
 }
 
+/// `list[1]?.done !== false` is true if there's no `list[1]`, and the type of `list[1]` doesn't say that there may be none.
+/// The fix would be `list[1]?.done`.
+fn has_same_result_if_missing(node: Expr, comparison: BooleanComparison) -> bool {
+    comparison.expression_is_nullable_boolean
+        || !can_be_missing(comparison.expression)
+        || comparison.boolean_literal && (comparison.negated || is_only_tested(node))
+}
+
 impl NoUnnecessaryBooleanLiteralCompare {
     fn check<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let Some(comparison) = get_boolean_comparison(node) else {
@@ -301,10 +309,10 @@ impl NoUnnecessaryBooleanLiteralCompare {
             (false, _) if comparison.negated => NEGATED,
             (false, _) => DIRECT,
         };
-        let is_oxlint = cx.language().is_oxlint;
-        cx.report(node, message).fix(|fixer| match is_oxlint {
-            true => fix_as_tsgolint(fixer, node, comparison),
-            false => Some(fix(fixer, node, comparison)),
+        let tool = cx.language().tool();
+        cx.report(node, message).fix_where_safe(|| has_same_result_if_missing(node, comparison), |fixer| match tool {
+            Tool::Oxlint => fix_as_tsgolint(fixer, node, comparison),
+            Tool::Eslint => Some(fix(fixer, node, comparison)),
         });
     }
 }

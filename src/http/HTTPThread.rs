@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Instant;
@@ -106,7 +107,7 @@ pub struct HttpThread {
     /// `active_requests_count >= max_simultaneous_requests`. Kept in FIFO order
     /// and processed before `INBOX.tasks` on the next `drainEvents`. Owned by
     /// the HTTP thread; never accessed concurrently.
-    // `Box` is load-bearing: `schedule` and the result callback pass `Box<AsyncHTTP>`.
+    // `Box` is load-bearing: `INBOX.tasks` and `on_finish` pass `Box<AsyncHTTP>`.
     #[expect(clippy::vec_box)]
     deferred_tasks: Vec<Box<AsyncHttp<'static>>>,
     /// Set by `drainQueuedShutdowns` when a shutdown's `async_http_id` wasn't in
@@ -384,7 +385,7 @@ impl HttpThread {
         let now = self.timer_read();
         let config: *const SSLConfig = tls.get();
         if !custom_ssl_context_map().contains(&config) {
-            let _ = custom_ssl_context_map().put(
+            custom_ssl_context_map().put(
                 config,
                 SslContextCacheEntry {
                     tcp: None,
@@ -432,26 +433,19 @@ impl HttpThread {
     }
 
     /// Open the connection for `client` on `ctx`: unix path, HTTP proxy, or direct.
-    fn dial<const IS_SSL: bool>(ctx: &mut NewHttpContext<IS_SSL>, mut client: InFlightRequest) {
-        client.connected_url = client
-            .http_proxy
-            .clone()
-            .unwrap_or_else(|| client.url.clone());
+    fn dial<const IS_SSL: bool>(ctx: &mut NewHttpContext<IS_SSL>, client: InFlightRequest) {
         if !client.unix_socket_path.is_empty() {
             return ctx.connect_socket(client);
         }
-        if let Some(url) = &client.http_proxy {
-            if !url.href.is_empty() {
-                // https://github.com/oven-sh/bun/issues/11343
-                if url.protocol.is_empty() || url.has_http_like_protocol() {
-                    let port = url.get_port_auto();
-                    return ctx.connect(client, port);
-                }
-                return client.fail(crate::Error::UnsupportedProxyProtocol);
+        if let Some(url) = client.http_proxy() {
+            // https://github.com/oven-sh/bun/issues/11343
+            if url.protocol.is_empty() || url.has_http_like_protocol() {
+                let port = url.get_port_auto();
+                return ctx.connect(client, port);
             }
+            return client.fail(crate::Error::UnsupportedProxyProtocol);
         }
-        client.connected_url.hostname = client.url.hostname;
-        let port = client.url.get_port_auto();
+        let port = client.url.get().get_port_auto();
         ctx.connect(client, port);
     }
 
@@ -553,7 +547,9 @@ impl HttpThread {
                 {
                     https_context_mut(ctx).close_idle_sockets(pool_id);
                 }
-                h3::ClientContext::close_idle_sessions(pool_id);
+                if !crate::is_h3_removed() {
+                    h3::ClientContext::close_idle_sessions(pool_id);
+                }
             }
         }
     }
@@ -561,7 +557,7 @@ impl HttpThread {
     /// One resume per request. A resume can queue the next one, which waits for the next turn.
     fn drain_queued_receive_resumes(&mut self) {
         let mut queued = core::mem::take(&mut *INBOX.receive_resumes.lock());
-        queued.sort_unstable();
+        queued.sort_numbers();
         queued.dedup();
         for id in queued {
             if let Some(carrier) = self.carrier_of(id) {
@@ -595,7 +591,9 @@ impl HttpThread {
         // no-op and the request is never transmitted after a same-tick abort.
         self.drain_queued_cert_check_resumes();
         self.drain_queued_pool_closes();
-        h3::PendingConnect::drain_resolved();
+        if !crate::is_h3_removed() {
+            h3::PendingConnect::drain_resolved();
+        }
 
         let mut count: usize = 0;
         let mut active = ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed);
@@ -732,7 +730,7 @@ impl HttpThread {
 
     /// Called from [`crate::shutdown_for_exit`] on the HTTP thread once
     /// `SHUTDOWN_REQUESTED` is observed. Frees every request. The
-    /// result callback is not invoked (the JS thread is parked in
+    /// owner's `on_finish` is not called (the exiting thread is parked in
     /// `global_exit()` waiting on us and will not process the completion);
     /// only `release_at_shutdown` runs so the owner can drop the ref it
     /// took for the in-flight callback.
@@ -764,11 +762,11 @@ impl HttpThread {
         }
     }
 
-    /// Any thread. A request comes back through its last result callback.
-    pub fn schedule(requests: impl IntoIterator<Item = Box<AsyncHttp<'static>>>) {
+    /// Any thread. A request comes back through `RequestOwner::on_finish`.
+    pub fn schedule(requests: impl IntoIterator<Item = crate::ReadyRequest>) {
         let mut any = false;
         for http in requests {
-            INBOX.tasks.push(http);
+            INBOX.tasks.push(http.0);
             any = true;
         }
         if any {
@@ -906,7 +904,7 @@ mod _event_loop_draft {
         // (`dns::getaddrinfo` → `(*loop).internal_loop_data.get_parent()`)
         // panics with `Parent loop not set - pointer is null`, which aborts
         // the process — `bun install` SIGABRT on the first uncached lookup.
-        let loop_ = mini_event_loop::init_global(None);
+        let loop_ = mini_event_loop::init_global();
 
         #[cfg(windows)]
         {

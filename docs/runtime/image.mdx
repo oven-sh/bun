@@ -114,7 +114,8 @@ img.modulate({
 Calling a format method sets the encode target; without one, Bun reuses the source format.
 
 ```ts
-img.jpeg({ quality: 85 }); // 1–100, default 80
+img.jpeg({ quality: 85 }); // 1–100, default 80. With maxBytes, the highest quality to use
+img.jpeg({ quality: 90, maxBytes: 300_000 }); // lowers the quality to fit
 img.png({ compressionLevel: 6 }); // zlib level 0–9
 img.png({ palette: true, colors: 64, dither: true }); // indexed PNG
 img.webp({ quality: 80 });
@@ -122,6 +123,8 @@ img.webp({ lossless: true });
 img.heic({ quality: 80 }); // macOS / Windows only
 img.avif({ quality: 60 }); // macOS / Windows only
 ```
+
+With `maxBytes`, `jpeg()` tries `quality` first and then up to five lower qualities, decoding the source once. If none of them fits, you get the smallest, which is over `maxBytes`, so check the size if the limit is a hard one.
 
 `palette: true` quantizes to a ≤256-color palette and emits an indexed (color-type 3) PNG, optionally with Floyd–Steinberg `dither`. The indexed PNG is typically 3–5× smaller than truecolor for screenshots and UI assets.
 

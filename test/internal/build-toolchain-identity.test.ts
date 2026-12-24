@@ -2,7 +2,7 @@
 /**
  * The build directory's tool identity files (scripts/build/tools.ts).
  *
- * ninja names a tool by path, so a compiler replaced behind a stable path (a package manager's `current` link)
+ * A command names a tool by path, so a compiler replaced behind a stable path (a package manager's `current` link)
  * leaves every command line unchanged and the old compiler's objects in place. Each file records what one tool
  * says it is; an edge takes the files of the tools it runs as inputs.
  */
@@ -14,8 +14,8 @@ import { join } from "node:path";
 import { pins } from "../../scripts/build/ci-images/spec.ts";
 import { cc, cxx, link, nasm } from "../../scripts/build/compile.ts";
 import type { Config } from "../../scripts/build/config.ts";
-import { Ninja } from "../../scripts/build/ninja.ts";
-import { type IdentifiedTool, toolIdentity, toolIdentityFile, writeToolIdentities } from "../../scripts/build/tools.ts";
+import { Graph } from "../../scripts/build/graph.ts";
+import { type IdentifiedTool, toolIdentities, toolIdentity, toolIdentityFile } from "../../scripts/build/tools.ts";
 
 /** A stand-in tool: answers `--version` the way the real one does. */
 const tool = (...lines: string[]) => `#!/bin/sh\n${lines.map(l => `echo '${l}'`).join("\n")}\n`;
@@ -62,7 +62,13 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
   } as Config;
   const read = (name: "cc" | "cxx" | "hostCc" | "ld") => readFileSync(toolIdentityFile(cfg, name), "utf8");
 
-  writeToolIdentities(cfg);
+  const write = () => {
+    const n = new Graph({ buildDir: cfg.buildDir });
+    for (const identity of toolIdentities(cfg)) n.file(...identity);
+    n.writeFiles();
+  };
+
+  write();
   // Nothing of this machine in it: the same tool gives the same file anywhere.
   expect(read("cc")).toBe("clang version 21.1.8 (https://github.com/llvm/llvm-project 2078da43e25a)\n");
   expect(read("cxx")).toBe(read("cc"));
@@ -73,14 +79,14 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
 
   // Same tools: every file is left alone, so nothing that depends on one rebuilds.
   const written = (["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs);
-  writeToolIdentities(cfg);
+  write();
   expect((["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs)).toEqual(
     written,
   );
 
   rmSync(current);
   symlinkSync(join(root, "v23"), current, "dir");
-  writeToolIdentities(cfg);
+  write();
   expect(read("cc")).toBe("clang version 23.1.1 (https://github.com/llvm/llvm-project 6dfe1677ab8d)\n");
   // The linker was not replaced: its file is untouched, and what only it produced stays.
   expect(statSync(toolIdentityFile(cfg, "ld")).mtimeMs).toBe(written[3]);
@@ -99,31 +105,21 @@ test("an edge takes the identity of the tools it runs, and of no other", () => {
     nasm: "/fake/nasm",
     ld: "/fake/ld.lld",
   } as Config;
-  const n = new Ninja({ buildDir });
+  const n = new Graph({ buildDir });
   // Each rule's text names the variables its edges bind, which `n.rule()` checks.
-  n.rule("cc", { command: "clang $cflags -c $in -o $out" });
-  n.rule("cxx", { command: "clang++ $cxxflags -c $in -o $out" });
-  n.rule("nasm", { command: "nasm $nasmflags -o $out $in" });
-  n.rule("link", { command: "clang++ $in $lazy $ldflags -o $out" });
-  n.rule("mkdir_stamp", { command: "mkdir -p $dir && touch $out" });
+  n.rule("cc", { command: "clang $cflags -c $in -o $out", description: "" });
+  n.rule("cxx", { command: "clang++ $cxxflags -c $in -o $out", description: "" });
+  n.rule("nasm", { command: "nasm $nasmflags -o $out $in", description: "" });
+  n.rule("link", { command: "clang++ $in $lazy $ldflags -o $out", description: "" });
   cc(n, cfg, "a.c", { flags: [] });
   cxx(n, cfg, "b.cpp", { flags: [] });
   nasm(n, cfg, "c.asm", { flags: [] });
   link(n, cfg, "exe", ["obj/a.c.o"], { flags: [], libs: [] });
 
-  const statements = n
-    .toString()
-    .replace(/\$\n\s*/g, "")
-    .split("\n");
-  // As build.ninja spells them: relative to the build directory, with the host's separator.
-  const identity = (tool: IdentifiedTool) => n.rel(toolIdentityFile(cfg, tool));
+  const identity = (tool: IdentifiedTool) => toolIdentityFile(cfg, tool);
   const identityFiles = (["cc", "cxx", "hostCc", "nasm", "ld"] as const).map(identity);
-  const identitiesOf = (rule: string): string[] => {
-    const edge = statements.find(line => line.startsWith("build ") && line.includes(`: ${rule} `));
-    // build <outputs>: <rule> <inputs> | <implicit inputs> || <order-only inputs>
-    const implicitInputs = edge?.slice(edge.indexOf(": ")).split(" || ")[0]!.split(" | ")[1] ?? "";
-    return implicitInputs.split(" ").filter(path => identityFiles.includes(path));
-  };
+  const identitiesOf = (rule: string): string[] =>
+    n.edges.find(edge => edge.rule === rule)!.implicitInputs.filter(path => identityFiles.includes(path));
   expect(identitiesOf("cc")).toEqual([identity("cc")]);
   expect(identitiesOf("cxx")).toEqual([identity("cxx")]);
   expect(identitiesOf("nasm")).toEqual([identity("nasm")]);
@@ -142,13 +138,20 @@ test.skipIf(isWindows).concurrent.each([
   },
   // An explicit LLVM directory is its own pin.
   { clang: "23.1.2", env: { BUN_TOOLCHAIN_LLVM: "/somewhere" }, says: "accepted" },
-])("a CI machine's clang is compared with the pin: $clang $env", async ({ clang, env, says }) => {
+  {
+    clang: pins.llvm.version,
+    env: {},
+    noCmake: true,
+    says: `cmake is missing, and scripts/build/ci-images/spec.ts pins ${pins.cmake.version}`,
+  },
+])("a CI machine's tools are compared with the pins: $says $env", async ({ clang, env, noCmake, says }) => {
   using dir = tempDir("image-tools", {
     "bun": tool(pins.bun.version),
     "cmake": tool(`cmake version ${pins.cmake.version}`),
   });
   for (const name of ["bun", "cmake"]) chmodSync(join(String(dir), name), 0o755);
-  const toolchain = { bun: join(String(dir), "bun"), cmake: join(String(dir), "cmake"), clangVersion: clang };
+  const cmake = noCmake ? undefined : join(String(dir), "cmake");
+  const toolchain = { bun: join(String(dir), "bun"), cmake, clangVersion: clang };
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),

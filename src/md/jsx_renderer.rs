@@ -432,10 +432,8 @@ impl<'src> JsxRenderer<'src> {
                 self.write(b"<");
                 self.write(self.components_name);
                 self.write(b".a href=\"");
-                if detail.autolink_email {
-                    self.write(b"mailto:");
-                } else if detail.autolink_www {
-                    self.write(b"http://");
+                if let Some(kind) = detail.autolink {
+                    self.write(kind.href_prefix());
                 }
                 self.write_link_destination(detail.href);
                 self.write(b"\"");

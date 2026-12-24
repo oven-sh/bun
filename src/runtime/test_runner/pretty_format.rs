@@ -7,7 +7,7 @@ use bun_collections::HashMap;
 use bun_core::fmt as bun_fmt;
 use bun_core::scoped::SetForScope;
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::console_object::formatter::DateText;
+use bun_jsc::console_object::formatter::{DateStyle, DateText};
 use bun_jsc::{
     self as jsc, ComptimeStringMapExt as _, IndentScope, JSGlobalObject, JSObject,
     JSPropertyIterator, JSType, JSValue, JsClass as _, JsError, JsResult, StringJsc as _, VM,
@@ -1840,8 +1840,7 @@ impl<'a> Formatter<'a> {
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><magenta>"),
                             DateText {
                                 json: json.slice(),
-                                // As stored snapshots have it.
-                                if_invalid: "ul",
+                                style: DateStyle::TestRunner,
                                 max_object_len: matches!(self.purpose, Purpose::Message { .. }).then_some(MAX_MESSAGE_LEN),
                             },
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),

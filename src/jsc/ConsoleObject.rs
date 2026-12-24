@@ -1443,10 +1443,15 @@ pub mod formatter {
         }
     }
 
+    pub enum DateStyle {
+        Console,
+        TestRunner,
+    }
+
     /// What a Date prints as, given its JSON.
     pub struct DateText<'a> {
         pub json: &'a [u8],
-        pub if_invalid: &'static str,
+        pub style: DateStyle,
         pub max_object_len: Option<usize>,
     }
 
@@ -1456,7 +1461,11 @@ pub mod formatter {
                 ([b'"', text @ .., b'"'], _) if !text.is_empty() => {
                     write!(f, "{}", bstr::BStr::new(text))
                 }
-                (b"null", _) => f.write_str(self.if_invalid),
+                (b"null", _) => f.write_str(match self.style {
+                    DateStyle::Console => "Invalid Date",
+                    // As stored snapshots have it.
+                    DateStyle::TestRunner => "ul",
+                }),
                 (json, Some(max)) if json.len() > max => {
                     let start = strings::truncate_to_char_boundary(json, max);
                     write!(f, "Date({}...)", bstr::BStr::new(start))
@@ -4056,7 +4065,7 @@ pub mod formatter {
                     pfmt!("<r><magenta>", C),
                     DateText {
                         json: json.slice(),
-                        if_invalid: "Invalid Date",
+                        style: DateStyle::Console,
                         // It is text by now, so the limits of depth and items don't reach it.
                         max_object_len: Some(256),
                     },

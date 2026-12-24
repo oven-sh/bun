@@ -37,8 +37,8 @@ async function answer(path) {
   const [, name, value] = path.split("/");
   if (name === "bytes") return bytes(300000, +value);
   if (name === "fill") while (size() < +value) kept.push(bytes(1 << 20));
-  // A listener that is not referenced only counts for 100 ms after its last traffic.
-  if (name === "alone") await (served.unref(), Bun.sleep(300));
+  // A listener that is not referenced only counts for 100 ms after its last traffic. The next full collection sets the pace.
+  if (name === "alone") (await (served.unref(), Bun.sleep(300)), Bun.gc(true));
   if (name === "churn" || name === "alone") for (let n = 0; n < 4000; n++) recent[n % 8] = bytes(100000);
   if (name === "alone") served.ref();
   return String(name === "tables" ? growTables() : name === "reuse" ? await reuse(+value) : peak());

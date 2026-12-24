@@ -877,6 +877,8 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
+    // A collection here guesses at all of the array's cell. Its spare room has the elements of an earlier one, whose addresses are in use again.
+    if (UNLIKELY(bytes > MAX_SMALL) && !LEN(a) && !(EXTRA(a) & 3) && u64(DATA(a) - a) < 64) memset(DATA(a), 0, (EXTRA(a) >> 2) * size);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);

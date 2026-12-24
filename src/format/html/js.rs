@@ -550,10 +550,33 @@ pub(crate) fn write_program(
         in_html,
         Piece::Script(flavor),
         &mut |file, f| {
-            write_statements(file, f);
-            true
+            let mut placeholder = Placeholder(false);
+            if strings::contains(code, b"{{") {
+                walk(file, &mut placeholder);
+            }
+            if !placeholder.0 {
+                write_statements(file, f);
+            }
+            !placeholder.0
         },
     )
+}
+
+/// Finds `{{ a }}` in place of a statement or of a function's body: a tag of a template language that parses as a block.
+struct Placeholder(bool);
+
+impl<'a> Visitor<'a> for Placeholder {
+    fn enter(&mut self, node: Node<'a>) {
+        if let Node::Stmt(statement) = node
+            && statement.tag() == StmtTag::Block
+        {
+            let (text, span) = (statement.file().text(), statement.span());
+            self.0 |= text[..span.start as usize].ends_with(b"{")
+                && text[span.end as usize..].starts_with(b"}");
+        }
+    }
+
+    fn exit(&mut self, _: Node<'a>) {}
 }
 
 /// The wrapper that `formatAttributeValue` puts around the document.

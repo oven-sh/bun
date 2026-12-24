@@ -2413,6 +2413,17 @@ function f(a, b, c, d) {}
       expect(result.files).toEqual({ "a.mdx": text });
     });
 
+    test("a cell beyond the delimiter row doesn't take the alignment of another table in MDX", async () => {
+      const [short, aligned] = ["a|b|c\n-|-\n1|2|3\n", "x|y|z\n-|-|-:\n"];
+      const files = { "first.mdx": short + "\n" + aligned, "last.mdx": aligned + "\n" + short };
+      const result = await format(files, [], { reads: Object.keys(files) });
+      expect(Object.values(result.files).map(text => text!.match(/^\| -.*$/gm))).toEqual([
+        ["| --- | --- | --- |", "| --- | --- | --: |"],
+        ["| --- | --- | --: |", "| --- | --- | --- |"],
+      ]);
+      expect(result.exitCode).toBe(0);
+    });
+
     describe("an underlined MDX heading with several lines of text", () => {
       // `## text` ends at the first line break, so the heading keeps its underline as long as its text has one.
       // Prettier 3.9.9 reads all of these as a paragraph. It puts an empty line above `---`, which makes that a rule, and
@@ -5002,6 +5013,20 @@ function f(a, b, c, d) {}
     };
     const result = await format(files, [], { reads: Object.keys(files) });
     expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("leaves a script with a tag of a template language in place of a statement as it is", async () => {
+    const script = (code: string) => `<script>\n  ${code}\n</script>\n`;
+    const kept = {
+      "a.html": script("{{ analytics|safe }}"),
+      "b.html": script("a();\n  {{{ b }}}"),
+      "c.html": script("const a = () => {{ b }};"),
+      "d.html": script("function a() {{\n    b();\n  }}"),
+    };
+    const files = { ...kept, "e.html": script("a( `${{ b }}` )") };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...kept, "e.html": script("a(`${{ b }}`);") });
     expect(result.exitCode).toBe(0);
   });
 

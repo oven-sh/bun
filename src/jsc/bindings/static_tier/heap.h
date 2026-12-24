@@ -170,7 +170,9 @@ enum Sleep : u8 { AWAKE, DROWSY, DORMANT };
 NO_ROOT Sleep* page_sleep;
 NO_ROOT u64 sleeping_pages;
 INLINE B is_asleep(u64 address) { return UNLIKELY(sleeping_pages) && page_sleep[address / PAGE]; }
-RARE void doze(void), wake_freed_pages(u64 from, u64 to), print_dormancy(void);
+// As "live_bits", or 0. A cell that moves takes its bit along.
+NO_ROOT u64* recent_bits;
+RARE void note_recent_cells(void), doze(void), wake_freed_pages(u64 from, u64 to), print_dormancy(void);
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.

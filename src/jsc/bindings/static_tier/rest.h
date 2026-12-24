@@ -96,7 +96,7 @@ static f64 sys_until_rest(f64 now) {
 }
 static void sys_pause(void) { loop_turns++, check_sparing(), pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewAdmission(), shed_load(); }
 // The library then collects for itself, to find what it can release.
-static void sys_begin_rest(void) { is_resting = true; }
+static void sys_begin_rest(void) { if (is_resting = true; program.sleeps) note_recent_cells(); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);

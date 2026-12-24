@@ -281,3 +281,29 @@ test.skipIf(!hasTier || isASAN).each(["inference", "parts"])("a crowd waits for 
   const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
   expect(new Set(await Promise.all(Array.from({ length: 250 }, ask)))).toEqual(new Set(["3000"]));
 });
+
+test.skipIf(!hasTier || isASAN)("a server that has filled its heap has room to search for cycles", async () => {
+  using cwd = await build(
+    `const kept = [];
+    function fetch({ url }) {
+      if (url.endsWith("/count")) return new Response(String(kept.length > 600));
+      const rows = [];
+      for (let id = 0; id < 4000; id++) {
+        const row = [];
+        for (let n = 0; n < 60; n++) row.push(id + n + 0.5);
+        rows.push({ row, id });
+      }
+      return kept.push(rows), new Response("kept");
+    }
+    console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
+    "--without=parts",
+  );
+  const cmd = ["sh", "-c", "ulimit -d 2400000 && exec ./main"];
+  await using server = Bun.spawn(cmd, { cwd: String(cwd), env: bunEnv, stderr: "ignore" });
+  const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+  // A GET would be sent again after a reset.
+  const ask = (path: string) =>
+    fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
+  for (let n = 0; n < 2000 && (await ask("")) === "kept";) n++;
+  expect(await ask("count")).toBe("true");
+});

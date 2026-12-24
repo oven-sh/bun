@@ -82,6 +82,8 @@ class H2FrameParser {
   #hasNewWindows = false;
   #queuedFrames = 0;
   #queuedSize = 0;
+  #newestId = 0;
+  #notedId = 0;
   #isSendingQueues = false;
   /** Weak references to released streams that have unread data, and the length at which to look for dead ones. */
   #unread = [];
@@ -199,7 +201,12 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
-    this.#fromSocket(() => this.read(bytes));
+    (this.#fromSocket(() => this.read(bytes)), this.#noteBehind());
+  }
+  /** See admitsWindow in StaticAdmission.h. */
+  #noteBehind() {
+    const id = this.#queuedFrames && this.#isServer ? this.#newestId : 0;
+    if (id !== this.#notedId && this.#isDirect) $sys.noteBehind(this.#handle.channel.fd, (this.#notedId = id));
   }
   onDrain(errno) {
     if (errno) return this.#reject();
@@ -247,6 +254,7 @@ class H2FrameParser {
     if (this.#hasUntried) this.#catchUp();
     // The jobs of each callback run there, and its frames still go out together.
     if (!this.#isSendingQueues || !this.#isDirect) this.#flushAll();
+    this.#noteBehind();
   }
   /** One read may bring many requests. Their answers would pile up until the next turn, however fast the peer is. */
   #catchUp() {
@@ -510,7 +518,7 @@ class H2FrameParser {
   // Streams
 
   #add(id) {
-    const stream = new Stream(id);
+    const stream = new Stream((this.#newestId = id));
     return (this.#streams.set(id, stream), stream);
   }
   #announce(stream) {

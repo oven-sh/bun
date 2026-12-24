@@ -278,6 +278,7 @@ inline us_loop_t* serving;
 // The engine's, once that has listened.
 inline us_loop_t* servingInEngine;
 bool isClient(us_socket_t*);
+uint32_t lastStreamIfBehind(us_socket_t*);
 // Before it is closed, or something else may use it.
 inline int disownClient(int fd)
 {

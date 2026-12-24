@@ -212,6 +212,7 @@ void noteClient(int fd)
     if (!clients)
         clients = new BitVector;
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
+    Admission::noteBehind(fd, 0);
     turnHasTraffic = true;
 }
 // Roughly. The two loops may be the same.
@@ -231,15 +232,20 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
     if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
         return true;
+    if (Admission::admitsWindow(poll->state.fd, Network::lastStreamIfBehind(socket)))
+        return true;
     // It is not the client that is idle.
     socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2);
     return false;
 }
+using Admission::noteBehind;
 // Returns those of the events that are to be served now.
 static uint32_t admitted(int fd, uint32_t events)
 {
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
-    return mayWait && !Admission::admits(fd, false) ? events & ~POLLIN : events;
+    if (!mayWait || Admission::admits(fd, false))
+        return events;
+    return Admission::hasSession(fd) && Admission::admitsWindow(fd, Admission::sessionOf(fd).lastStream) ? events : events & ~POLLIN;
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
@@ -1533,7 +1539,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind) };
     return natives;
 }
 

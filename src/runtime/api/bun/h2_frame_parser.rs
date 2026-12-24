@@ -4026,6 +4026,14 @@ impl H2FrameParser {
         self.read_held_input()
     }
 
+    /// 0 unless data is queued.
+    pub(crate) fn last_stream_if_behind(&self) -> u32 {
+        match self.outbound_queue_size.get() {
+            0 => 0,
+            _ => self.engine.last_stream_id.get(),
+        }
+    }
+
     pub(crate) fn on_native_writable(&self) {
         // flush() re-enters JS (write callbacks, onStreamEnd, onWantTrailers);
         // that JS can destroy the session and drop the socket's ref, so the

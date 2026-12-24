@@ -798,6 +798,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.h2.read(|h2| h2.as_deref().map(bun_ptr::BackRef::new))
     }
 
+    pub(super) fn last_stream_if_behind(s: &SocketWithExt<SocketOwnerRef<Self, SSL>>) -> u32 {
+        let read = |this: &RefPtr<Self>| this.h2().map_or(0, |h2| h2.last_stream_if_behind());
+        // SAFETY: it runs no script and closes nothing.
+        unsafe { s.ext().with_owner(read) }.unwrap_or(0)
+    }
+
     pub(crate) fn detach_h2(&self) {
         if let Some(h2) = self.h2.take() {
             h2.on_native_close();

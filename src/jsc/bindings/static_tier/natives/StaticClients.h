@@ -3,8 +3,15 @@
 
 extern "C" bool uws_socket_ends_body_by_closing(us_socket_t*);
 extern "C" bool Bun__StaticTier__isOfHttpServer(uint8_t kind);
+extern "C" uint32_t uws_h2_last_stream_if_behind(us_socket_t*);
+extern "C" uint32_t Bun__socket_lastStreamIfBehind(us_socket_t*);
+extern "C" const unsigned char BUN_SOCKET_KIND_DYNAMIC;
 
-bool isClient(us_socket_t* socket) { return socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind); }
+// Bun.serve moves those to a group of their own. No other socket of that kind has a timeout.
+static bool isOfHttp2Server(us_socket_t* socket) { return socket->kind == BUN_SOCKET_KIND_DYNAMIC && socket->group->vtable->on_timeout; }
+bool isClient(us_socket_t* socket) { return socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || isOfHttp2Server(socket); }
+// For HTTP/2 in the engine. See Admission::admitsWindow.
+uint32_t lastStreamIfBehind(us_socket_t* socket) { return isOfHttp2Server(socket) ? uws_h2_last_stream_if_behind(socket) : Bun__socket_lastStreamIfBehind(socket); }
 
 struct Client {
     int fd;

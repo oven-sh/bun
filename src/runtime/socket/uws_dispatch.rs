@@ -273,6 +273,22 @@ us_dispatch_shims! {
         = vt.on_handshake(s, ok, err, core::ptr::null_mut()) or ();
 }
 
+/// For the static tier: the last stream of a session of node:http2 that has data queued, or else 0.
+///
+/// # Safety
+/// The socket is open.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__socket_lastStreamIfBehind(s: *const us_socket_t) -> u32 {
+    // SAFETY: the kind tells the type of the ext, as it does for events.
+    unsafe {
+        match (*s).kind() {
+            SocketKind::BunSocketTcp => TCPSocket::last_stream_if_behind(&*s.cast()),
+            SocketKind::BunSocketTls => TLSSocket::last_stream_if_behind(&*s.cast()),
+            _ => 0,
+        }
+    }
+}
+
 /// Ciphertext tap for `socket.upgradeTLS()` — fires on the `[raw, _]` half of
 /// the returned pair before decryption. Only `bun_socket_tls` ever sets the
 /// `ssl_raw_tap` bit, so this isn't part of the per-kind vtable.

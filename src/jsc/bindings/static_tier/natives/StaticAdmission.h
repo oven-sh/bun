@@ -150,6 +150,41 @@ static bool admits(int fd, bool isListener)
     return isExempt(fd, isListener) ? (credit += 1024 * !pausedAt, hasAdmitted = true) : (noteRefusal(fd, isListener), false);
 }
 
+// By descriptor, for HTTP/2.
+struct Session {
+    // If it is the tier's, the argument for admitsWindow.
+    uint32_t lastStream = 0;
+    uint32_t lastBeforePause = 0;
+    MonotonicTime pausedAt;
+};
+static Vector<Session>* sessions;
+static bool hasSession(int fd) { return sessions && std::cmp_less(fd, sessions->size()); }
+NEVER_INLINE static Session& sessionOf(int fd)
+{
+    if (!sessions)
+        sessions = new Vector<Session>;
+    while (!hasSession(fd))
+        sessions->append(Session());
+    return sessions->at(fd);
+}
+static void noteBehind(int fd, int lastStream)
+{
+    if (fd >= 0 && (lastStream || hasSession(fd)))
+        sessionOf(fd).lastStream = lastStream;
+}
+// The output of HTTP/2 only goes on after input. So a pause spares a client that has some waiting, until it asks for more.
+// The number of its last stream is 0 if none waits.
+NEVER_INLINE static bool admitsWindow(int fd, uint32_t lastStream)
+{
+    int unread = 0;
+    if (!lastStream || !pausedAt || ioctl(fd, FIONREAD, &unread) || unread >= 16 << 10)
+        return false;
+    auto& session = sessionOf(fd);
+    if (std::exchange(session.pausedAt, pausedAt) != pausedAt)
+        session.lastBeforePause = lastStream;
+    return lastStream == session.lastBeforePause && (hasAdmitted = true);
+}
+
 // The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.
 NEVER_INLINE static bool admitsRest(int fd, uint32_t turn)
 {

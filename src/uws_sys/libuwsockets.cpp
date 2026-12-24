@@ -688,6 +688,12 @@ extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
   return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
 }
 
+extern "C" uint32_t uws_h2_last_stream_if_behind(us_socket_t *socket)
+{
+  auto *connection = uWS::Http2Context::connection(socket);
+  return connection->writable.empty() ? 0 : connection->lastStreamId;
+}
+
 extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)
 {
   if (listener->accept_kind == US_SOCKET_KIND_UWS_HTTP_TLS)

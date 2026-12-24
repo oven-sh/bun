@@ -2188,6 +2188,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // without initializers are initialized to undefined.
         let mut next_numeric_value: Option<f64> = Some(0.0);
 
+        // The previous member, if its number is only known at run time. tsc knows
+        // it in "const base = 1; enum Foo { A = base, B }".
+        let mut computed_member: Option<&'a [u8]> = None;
+
         let mut value_exprs: BumpVec<'a, Expr> = BumpVec::with_capacity_in(values.len(), p.arena);
 
         let mut all_values_are_pure = true;
@@ -2209,6 +2213,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let name: &'a [u8] = value.name.slice();
 
             let mut has_string_value = false;
+            let previous_computed_member = computed_member.take();
             if let Some(enum_value) = value.value {
                 next_numeric_value = None;
 
@@ -2248,6 +2253,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => {
                         if visited.known_primitive() == js_ast::expr::PrimitiveType::String {
                             has_string_value = true;
+                        } else {
+                            computed_member = Some(name);
                         }
 
                         if !p.expr_can_be_removed_if_unused(&visited) {
@@ -2265,6 +2272,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 p.ref_to_ts_namespace_member
                     .insert(value.ref_, js_ast::ts::Data::EnumNumber(num));
+            } else if let Some(previous) = previous_computed_member {
+                // "Enum['Previous'] + 1"
+                let index = E::String::init_re_encode_utf8(previous, p.arena);
+                let left = E::Index {
+                    target: Expr::init_identifier(data.arg, value.loc),
+                    index: p.new_expr(index, value.loc),
+                    optional_chain: None,
+                    is_import_property_use: false,
+                };
+                let sum = E::Binary {
+                    op: js_ast::OpCode::BinAdd,
+                    left: p.new_expr(left, value.loc),
+                    right: p.new_expr(E::Number::new(1.0), value.loc),
+                };
+                value.value = Some(p.new_expr(sum, value.loc));
+                p.record_usage(data.arg);
+                computed_member = Some(name);
             } else {
                 value.value = Some(p.new_expr(E::Undefined {}, value.loc));
             }

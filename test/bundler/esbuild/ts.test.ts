@@ -2879,6 +2879,24 @@ describe("bundler", () => {
       ]);
     },
   });
+  for (const minifySyntax of [false, true]) {
+    itBundled("ts/EnumMemberAfterConstVariable" + (minifySyntax ? "MinifySyntax" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { imported } from "./other";
+          const base = 100;
+          namespace ns { export const value = 5; export enum Inner { X = 7 } }
+          enum A { Ok = base, Created, "a-b", Next = Created + 10, Last, Two = 2, Three }
+          enum B { X = imported, Y }
+          enum C { X = ns.value, Y, Z = ns.Inner.X, W }
+          console.log(A.Ok, A.Created, A["a-b"], A.Next, A.Last, A.Three, A[101], B.Y, C.Y, C.W);
+        `,
+        "/other.ts": `export const imported = -2;`,
+      },
+      minifySyntax,
+      run: { stdout: "100 101 102 111 112 3 Created -1 6 8" },
+    });
+  }
   itBundled("ts/EnumUseBeforeDeclare", {
     files: {
       "/entry.ts": /* ts */ `

@@ -211,12 +211,13 @@ impl FileLowering<'_, '_, '_, '_> {
                 None => match members.last().map(|previous| previous.1) {
                     None => EnumMemberValue::Number(0.0),
                     Some(EnumMemberValue::Number(number)) => EnumMemberValue::Number(number + 1.0),
-                    Some(EnumMemberValue::ComputedNumber(_) | EnumMemberValue::PreviousPlusOne) => {
-                        EnumMemberValue::PreviousPlusOne
-                    }
+                    Some(
+                        EnumMemberValue::Computed(_)
+                        | EnumMemberValue::ComputedNumber(_)
+                        | EnumMemberValue::PreviousPlusOne,
+                    ) => EnumMemberValue::PreviousPlusOne,
                     Some(
                         EnumMemberValue::String(_)
-                        | EnumMemberValue::Computed(_)
                         | EnumMemberValue::ComputedString(_)
                         | EnumMemberValue::Missing,
                     ) => EnumMemberValue::Missing,

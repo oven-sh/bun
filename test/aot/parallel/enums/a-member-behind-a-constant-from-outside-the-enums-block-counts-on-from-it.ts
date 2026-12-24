@@ -1,5 +1,5 @@
 // `bun run` writes a constant from outside the namespace or the function of an enum in place, so the member behind it counts on from that number; tsc and `bun check` give it that value as its type.
-// `bun build` without --minify-syntax leaves the constant to the run time and the member behind has no value. An executable held `undefined` there under the literal type 101.
+// `bun build` without --minify-syntax leaves the constant and the member behind it to the run time. An executable held `undefined` there under the literal type 101.
 const BASE = 100;
 const SHIFT = 4;
 namespace Http {

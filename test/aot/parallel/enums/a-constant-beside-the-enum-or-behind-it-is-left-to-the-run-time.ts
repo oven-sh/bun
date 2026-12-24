@@ -1,5 +1,5 @@
 // @ts-nocheck
-// The other side: what `bun run` does not write in place stays out of the count here too: a constant of the enum's own block, one that stands behind the enum, a let, a parameter, a constant of another kind of value.
+// The other side: what `bun run` does not write in place is counted on from at run time here too: a constant of the enum's own block, one that stands behind the enum, a let, a parameter, a constant of another kind of value.
 const show = (label: string, seen: any) =>
   console.log(
     label,

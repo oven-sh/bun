@@ -1,4 +1,4 @@
-// The member behind one whose value comes from another file's enum has no number in the object of the enum, so no file has one in place: the importer reads the object.
+// The member behind one whose value comes from another file's enum gets its number at run time, so no file has one in place: the importer reads the object.
 // RUN: lower
 // CHECK-LABEL: function {{*}}name="behind"
 // CHECK-NOT: Integer integer=3

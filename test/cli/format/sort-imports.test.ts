@@ -982,6 +982,42 @@ describe.concurrent("sortImports sources", () => {
     }
   });
 
+  test("with @ianvs's plugin, a name is imported with the attributes that it had", async () => {
+    const [z, uses] = [`import z from "z";`, "\nconsole.log(a as typeof b, z);\n"];
+    const macro = `import { a } from "./m" with { type: "macro" };`;
+    const pairs = [
+      [macro, `import { b } from "./m";`],
+      [macro, `import b from "./m";`],
+      [macro, `import type { b } from "./m";`],
+      [macro, `import { b } from "./m" with { type: "text" };`],
+    ];
+    // Which import the other one is merged into depends on the order.
+    const cases = pairs.flatMap(pair => [pair, pair.toReversed()]);
+    const files = Object.fromEntries(cases.map((lines, index) => [`${index}.ts`, [z, ...lines, uses].join("\n")]));
+    files["same.ts"] = [macro, `import { b } from './m' with { 'type': 'macro' };`, uses].join("\n");
+    files["mixed.ts"] = [`import { a, type b } from "./m" with { type: "macro" };`, uses].join("\n");
+    const config = (options: object) => ({
+      ".prettierrc": JSON.stringify({ plugins: ["@ianvs/prettier-plugin-sort-imports"], ...options }),
+    });
+    const [merges, splits] = await Promise.all([
+      format({ ...config({ importOrderTypeScriptVersion: "5.0.0" }), ...files }),
+      format({ ...config({ importOrder: ["<TYPES>", "<THIRD_PARTY_MODULES>"] }), ...files }),
+    ]);
+    const importsOf = (text: string) =>
+      text
+        .split("\n")
+        .filter(line => line.startsWith("import "))
+        .sort();
+    for (const result of [merges, splits]) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      const found = cases.map((_, index) => importsOf(result.files[`${index}.ts`]));
+      expect(found).toEqual(cases.map(lines => [z, ...lines].sort()));
+      expect(importsOf(result.files["same.ts"])).toEqual([`import { a, b } from "./m" with { type: "macro" };`]);
+      expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: result.files });
+    }
+    expect(importsOf(splits.files["mixed.ts"])).toEqual([`import type { b } from "./m";`, macro]);
+  });
+
   test("a Flow file is still a Flow file after its imports are sorted", async () => {
     const code = (imports: string) =>
       `// @flow\n${imports}export function f(x: ?number): %checks {\n  return !!x;\n}\n`;

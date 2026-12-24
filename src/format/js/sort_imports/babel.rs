@@ -107,7 +107,7 @@ pub(super) struct Declaration<'a> {
     pub(super) specifiers: (u32, u32),
     /// The module specifier, with its quotes.
     pub(super) source: Span,
-    /// A node that a plugin created has no attributes.
+    /// False for `with {}`, and for an `import type` that a plugin split off.
     pub(super) has_attributes: bool,
     pub(super) comments: Attached,
 }

@@ -116,7 +116,8 @@ function give(sink, holder, key) {
   else if (isOfBun(holder)) {
     // The engine's errors have "stack" and the like themselves.
     if (holder !== Error.prototype) throw NEEDS_ENGINE;
-  } else if (sink.object && holder !== sink.object && $isOfLibrary(value[0])) giveResult(sink, key, value[0]);
+  } else if (sink.object && (holder !== sink.object || $isOfSQLite?.(holder)) && $isOfLibrary(value[0]))
+    giveResult(sink, key, value[0]);
   else sink.addAccessor(key, value[0], value[1]);
 }
 

@@ -101,7 +101,7 @@ export const postsMessages = (text: ProgramText) =>
   text.hasSystem && text.own.has(/\b(Worker|BroadcastChannel)\b|"(node:)?v8"|"bun:jsc"/);
 /** See static_tier/gifts.h. */
 export const takesGifts = (text: ProgramText) =>
-  text.has(/"bun:sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||
+  text.has(/"(bun|node):sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||
   (text.has(/\.(json|bytes|arrayBuffer)\(\)/) &&
     text.has(/\b(fetch\(|new (Response|Request|Blob)\b|Bun\.s(erve|pawn|3))/)) ||
   giversOfBun(text).length > 0;

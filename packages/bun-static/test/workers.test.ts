@@ -22,8 +22,7 @@ async function build(name: string, directory: string, ...flags: string[]) {
   return [source, output];
 }
 
-/** "values" has a BigInt64Array that only the engine makes. */
-const needsEngine = (name: string) => /^(engine|values)/.test(name);
+const needsEngine = (name: string) => name.startsWith("engine");
 
 async function compareAll(source: string, output: string, variables = {}) {
   for (const name of (await run([bunExe(), source])).stdout.trim().split(" ")) {

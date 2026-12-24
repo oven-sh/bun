@@ -110,7 +110,7 @@ Object.setPrototypeOf(Handler.prototype, null);
 
 function crossing() {
   const [target, handler] = $prelude.slotsOfView(this);
-  const { buffer, byteOffset, length } = handler.words;
+  const [[buffer, byteOffset], { length }] = [$prelude.placeOfView(handler.words), handler.words];
   const isDetached = $prelude.isDetached(buffer);
   const twin = $prelude.engine("new", handler.C, ...(isDetached ? [] : [buffer, byteOffset, length / 2]));
   if (isDetached) twin.buffer.transfer();

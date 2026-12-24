@@ -258,6 +258,11 @@ Object.assign(SYSTEM, {
     const proxy = newProxy(target, handler);
     return ((proxy.$$words = $any(words)), (proxy.$$isSigned = isSigned), makeSlot(proxy, makeReal));
   },
+  /** Its buffer and its offset, whatever the program has done to their getters. */
+  placeOfView(view) {
+    const buffer = bufferOf(view);
+    return [buffer, buffer.$$detached ? 0 : $c_bytes_offset(viewOnly(view), buffer.$$bytes)];
+  },
   slotsOfView: o => [o.$$target, o.$$handler],
   addHiddenSlot: o => void (objectOnly(o).$$isUnusual = true),
   sortWords: (words, isSigned) => $c_typed_sort_words(viewOnly(words), isSigned ? 1 : 0),

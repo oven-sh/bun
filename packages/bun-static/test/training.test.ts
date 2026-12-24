@@ -41,6 +41,15 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
     expect("body_bun_sqlite" in (await slotsFor(`import { Database } from "bun:sqlite"; ${program}`))).toBe(hasModule);
   });
 
+  test.each([
+    ["", true],
+    ['require("node:diagnostics_channel").subscribe("sqlite.db.query", f);', false],
+    ["new Bun.ModuleGraph();", false],
+  ])("has node:sqlite unless the engine has to see its connections: %s", async (program, hasModule) => {
+    const names = Object.keys(await slotsFor(`import { DatabaseSync } from "node:sqlite"; ${program}`));
+    expect(names.some(name => /^body_+node_sqlite$/.test(name))).toBe(hasModule);
+  });
+
   test.skipIf(isASAN)("has a current profile", async () => {
     const cmd = [bunExe(), join(import.meta.dir, "../src/train.ts"), "--check"];
     await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });

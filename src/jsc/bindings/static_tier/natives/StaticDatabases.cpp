@@ -6,6 +6,9 @@
 #ifdef HAS_STATIC_TIER
 
 #include "BunString.h"
+#ifndef SQLITE_ENABLE_SESSION
+#define SQLITE_ENABLE_SESSION 1
+#endif
 #include "sqlite/sqlite3_local.h"
 #include "sqlite/sqlite3_error_codes.h"
 #include "sqlite/SqliteUserFunction.h"
@@ -24,6 +27,16 @@ struct Connection {
     // The program has the value of each running aggregate at one of these positions, which start at 1.
     uint32_t accumulators { 0 };
     Vector<uint32_t> freeAccumulators;
+    // One of node:sqlite is never "calling". During these calls, the program may do all but close it or use a statement that runs.
+    bool isReentrant { false };
+    uint32_t calls { 0 };
+    Vector<SqlitePtr<sqlite3_session>> sessions;
+};
+struct Calling : SetForScope<uint32_t> {
+    explicit Calling(Connection& connection)
+        : SetForScope(connection.calls, connection.calls + 1)
+    {
+    }
 };
 // Its statements may outlast it.
 using Database = std::shared_ptr<Connection>;
@@ -33,6 +46,7 @@ struct Statement {
     SqlitePtr<sqlite3_stmt> stmt;
     SqliteColumnNames names;
     Row row;
+    bool isRunning { false };
 };
 
 // Most calls are for the same one as the last.
@@ -44,12 +58,27 @@ static Statement* statementAt(int64_t id)
     return latest.second;
 }
 // The library has thrown an error before it gets to any of these assertions.
-static Statement& use(int64_t id)
+static Statement& existing(int64_t id)
 {
     auto* statement = statementAt(id);
-    RELEASE_ASSERT(statement && !statement->connection->isCalling);
+    RELEASE_ASSERT(statement);
     return *statement;
 }
+static Statement& use(int64_t id)
+{
+    auto& statement = existing(id);
+    RELEASE_ASSERT(!statement.connection->isCalling && !statement.isRunning);
+    return statement;
+}
+struct Running {
+    Statement& statement;
+    explicit Running(int64_t id)
+        : statement(use(id))
+    {
+        statement.isRunning = true;
+    }
+    ~Running() { statement.isRunning = false; }
+};
 static sqlite3_stmt* stmtAt(int64_t id) { return use(id).stmt.get(); }
 static const Database& connectionAt(int64_t id)
 {
@@ -94,7 +123,7 @@ static String nameOf(int code)
 static List sqliteFailure()
 {
     auto [code, message, offset] = std::exchange(Failure::last(), {});
-    return { message, nameOf(code), code, offset };
+    return { message, nameOf(code), code, offset, sqliteText(sqlite3_errstr(code)) };
 }
 
 // Values
@@ -205,7 +234,12 @@ enum class Occasion { Bind,
     Step,
     Inverse,
     Result,
-    End };
+    End,
+    // Only in node-sqlite.js.
+    Authorize,
+    Filter,
+    Conflict,
+    Progress };
 // False if there is no function, or if it has thrown.
 static bool tell(Occasion occasion, double subject, double accumulator)
 {
@@ -214,7 +248,8 @@ static bool tell(Occasion occasion, double subject, double accumulator)
 }
 static bool callProgram(Connection& connection, Call&& call, Occasion occasion, double subject, double accumulator = 0)
 {
-    SetForScope isCalling { connection.isCalling, true };
+    SetForScope isCalling { connection.isCalling, !connection.isReentrant };
+    Calling calling(connection);
     SetForScope innermost { innermostCall, &call };
     return tell(occasion, subject, accumulator);
 }
@@ -307,21 +342,25 @@ static void closeAll()
     if (gettid() != getpid())
         return;
     for (auto& [id, database] : Handles<Database>::all()) {
-        if (!(*database)->isCalling)
+        if (!(*database)->calls)
             Bun__sqliteCheckpointForTermination((*database)->db.get());
     }
     latest = {};
-    std::erase_if(Handles<Statement>::all(), [](auto& entry) { return !entry.second->connection->isCalling; });
-    std::erase_if(Handles<Database>::all(), [](auto& entry) { return !(*entry.second)->isCalling; });
+    std::erase_if(Handles<Statement>::all(), [](auto& entry) { return !entry.second->connection->calls; });
+    std::erase_if(Handles<Database>::all(), [](auto& entry) { return !(*entry.second)->calls; });
 }
-static int64_t adopt(SqlitePtr<sqlite3> db)
+static int64_t addConnection(SqlitePtr<sqlite3> db)
 {
     // Either tier may end the process.
     if (!std::exchange(Processes::closeDatabases, closeAll))
         Bun__atexit(closeAll);
+    return Handles<Database>::add(std::make_unique<Database>(std::make_shared<Connection>(std::move(db))));
+}
+static int64_t adopt(SqlitePtr<sqlite3> db)
+{
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, nullptr);
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
-    return Handles<Database>::add(std::make_unique<Database>(std::make_shared<Connection>(std::move(db))));
+    return addConnection(std::move(db));
 }
 static int64_t sqliteOpen(std::string path, int flags)
 {
@@ -349,6 +388,8 @@ static int64_t sqliteOpenImage(int flags)
 }
 static void sqliteClose(int64_t id)
 {
+    RELEASE_ASSERT(!connectionAt(id)->calls);
+    connectionAt(id)->sessions.clear();
     connectionAt(id)->db = nullptr;
     Handles<Database>::remove(id);
 }
@@ -358,7 +399,7 @@ static int64_t sqliteSerialize(int64_t id, std::string name)
     sqlite3_int64 size = -1;
     auto* bytes = sqlite3_serialize(dbAt(id), name.c_str(), &size, 0);
     if (!bytes && size)
-        return -1;
+        return fail(Failure::of(dbAt(id)));
     return stage(bytes, size), size;
 }
 static bool sqliteIsInTransaction(int64_t id) { return !sqlite3_get_autocommit(dbAt(id)); }
@@ -401,13 +442,14 @@ static int64_t sqlitePrepare(int64_t id, std::string sql, unsigned flags)
 static void sqliteFinalize(int64_t id)
 {
     // What this calls may add other statements to the table.
-    sqlite3_finalize(use(id).stmt.release());
+    sqlite3_finalize(Running(id).statement.stmt.release());
     latest = {};
     Handles<Statement>::remove(id);
 }
 bool reset(int64_t id)
 {
-    auto* stmt = stmtAt(id);
+    Running running(id);
+    auto* stmt = running.statement.stmt.get();
     return sqlite3_reset(stmt) == SQLITE_OK || (fail(Failure::of(sqlite3_db_handle(stmt))), false);
 }
 static int sqliteReset(int64_t id) { return reset(id) ? 0 : -1; }
@@ -427,7 +469,8 @@ static int endRun(sqlite3_stmt* stmt, int code, int64_t start = 0)
 }
 Step takeStep(int64_t id)
 {
-    auto& statement = use(id);
+    Running running(id);
+    auto& statement = running.statement;
     auto* stmt = statement.stmt.get();
     bool isFirst = !sqlite3_stmt_busy(stmt);
     if (int code = sqlite3_step(stmt); code != SQLITE_ROW)
@@ -508,6 +551,8 @@ static String sqliteExpand(int64_t id)
     return sqliteText(text.get());
 }
 
+#include "NodeDatabases.h"
+
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(sqliteFailure), STATIC_NATIVE(sqliteStage), STATIC_NATIVE(sqliteUnstage), STATIC_NATIVE(sqliteCopy),
@@ -517,7 +562,12 @@ std::span<const Native> all()
         STATIC_NATIVE(sqliteFinalize), STATIC_NATIVE(sqliteReset), STATIC_NATIVE(sqliteUnbind), STATIC_NATIVE(sqliteLastRowid),
         STATIC_NATIVE(sqliteRun), STATIC_NATIVE(sqliteRunText), STATIC_NATIVE(sqliteStatementSize), STATIC_NATIVE(sqliteRunCount), STATIC_NATIVE(sqliteIsOnRow),
         STATIC_NATIVE(sqliteIsReadOnly), STATIC_NATIVE(sqliteParameterCount), STATIC_NATIVE(sqliteParameterName), STATIC_NATIVE(sqliteColumnCount),
-        STATIC_NATIVE(sqliteColumns), STATIC_NATIVE(sqliteExpand) };
+        STATIC_NATIVE(sqliteColumns), STATIC_NATIVE(sqliteExpand),
+        STATIC_NATIVE(sqliteOpenForNode), STATIC_NATIVE(sqliteBeDefensive), STATIC_NATIVE(sqliteAllowExtensions), STATIC_NATIVE(sqliteLimit),
+        STATIC_NATIVE(sqliteLocation), STATIC_NATIVE(sqliteExecute), STATIC_NATIVE(sqliteAuthorize), STATIC_NATIVE(sqliteDeserialize),
+        STATIC_NATIVE(sqliteBackUp), STATIC_NATIVE(sqliteOpenSession), STATIC_NATIVE(sqliteCloseSession), STATIC_NATIVE(sqliteChangesOfSession),
+        STATIC_NATIVE(sqliteApplyChanges), STATIC_NATIVE(sqliteBindReal), STATIC_NATIVE(sqliteRefuseResult), STATIC_NATIVE(sqliteStepOnce),
+        STATIC_NATIVE(sqliteSource), STATIC_NATIVE(sqliteOrigins) };
     return natives;
 }
 

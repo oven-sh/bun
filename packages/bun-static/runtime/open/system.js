@@ -851,9 +851,9 @@ const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImm
 function runTasks() {
   "use shared";
   ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
-  if (SYSTEM_HOOKS.takeSignals?.() && hasMail && runMail() && engineLeads) return leaveTasks();
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
+    if (SYSTEM_HOOKS.takeSignals?.() && hasMail && runMail() && engineLeads) return leaveTasks();
     for (endOfBatch = endOfTasks(); tasksTaken < endOfBatch && !engineLeads; finishTurn()) runTask();
     if (engineLeads) return leaveTasks();
     if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;

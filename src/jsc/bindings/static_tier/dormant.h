@@ -14,14 +14,15 @@ class Dormancy {
   // Each may take two of the mappings that the system allows a process, and all may have to wake in one pause.
   static constexpr u64 MOST_PAGES = (128 << 20) / PAGE, LEAST_PAGES = (1 << 20) / PAGE;
   // In milliseconds: to wake a drowsy page, and to wake a dormant one and compress it again.
-  static constexpr f64 FAULT_COST = 0.005, PAGE_COST = 0.05;
+  static constexpr f64 FAULT_COST = 0.006, PAGE_COST = 0.025;
 
   // The compressed pages lie in bunks. Each of those closes its own gaps, which never takes long.
   static constexpr u64 BUNK = 256 << 10, BUNKS = MOST_PAGES * PAGE / BUNK, MOST_BYTES = PAGE * 3 / 4;
   struct Sleeper {
     // 0 once it is awake.
     u32 page;
-    u32 size;
+    u16 size;
+    B is_zstd;
     char bytes[];
     u32 extent(void) { return sizeof(Sleeper) + ((size + 3) & -4); }
   };
@@ -54,7 +55,7 @@ class Dormancy {
   u32 places[LOWER_PAGES];
   // As "live_bits": the cells that dormant pages may hold.
   alignas(MAX_SYSTEM_PAGE) u64 held[LOWER_PAGES * PAGE / 16 / 64];
-  alignas(MAX_SYSTEM_PAGE) char room[BUNKS * BUNK];
+  alignas(MAX_SYSTEM_PAGE) char room[BUNKS * BUNK + Echoes::PADDING];
 
   // Waking gets 1% of the program's work and 0.1% of the time that passes, as a rest does.
   static f64 earned(void) { return thread_time() / 100 + MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000; }
@@ -72,26 +73,35 @@ class Dormancy {
 
   B store(u64 n, P contents) {
     if (!contents[0] && !memcmp(contents, contents + 1, PAGE - 1)) return places[n] = 0, true;
-    char bytes[PAGE + 512];
-    u64 size = Bun__StaticCodec__compress({ contents, PAGE }, { bytes, sizeof bytes });
+    char bytes[Echoes::ROOM], frame[PAGE + 512];
+    u64 size = Echoes(state.pages[n].size).compress(contents, bytes);
+    // Prose has no echoes.
+    u64 other = size > PAGE / 2 ? Bun__StaticCodec__compress({ contents, PAGE }, { frame, sizeof frame }) : 0;
+    B is_zstd = other && other + PAGE / 8 < size;
+    if (is_zstd) memcpy(bytes, frame, size = other);
     while (next_bunk < BUNKS && bunks[next_bunk].end + sizeof(Sleeper) + size > BUNK) next_bunk++;
-    if (!size || size > MOST_BYTES || next_bunk == BUNKS) return false;
+    if (size > MOST_BYTES || next_bunk == BUNKS) return false;
     u32 place = next_bunk * BUNK + bunks[next_bunk].end;
-    auto* sleeper = new (room + place) Sleeper { (u32)n, (u32)size };
+    auto* sleeper = new (room + place) Sleeper { (u32)n, (u16)size, is_zstd };
     memcpy(sleeper->bytes, bytes, size), bunks[next_bunk].end += sleeper->extent(), stored += sleeper->extent();
     return places[n] = place + 1, true;
   }
   B expand(u64 n, P contents) {
     if (!places[n]) return false;
     auto* sleeper = (Sleeper*)(room + places[n] - 1);
-    if (!Bun__StaticCodec__expand({ sleeper->bytes, sleeper->size }, { contents, PAGE })) die("out of memory");
+    if (!sleeper->is_zstd) Echoes(state.pages[n].size).expand(sleeper->bytes, contents);
+    else if (!Bun__StaticCodec__expand({ sleeper->bytes, sleeper->size }, { contents, PAGE })) die("out of memory");
     return true;
   }
   void discard(u64 n) {
-    u32 first = (places[n] - 1) & -BUNK, to = first;
-    auto& [end, gaps] = bunks[first / BUNK];
+    u32 bunk = (places[n] - 1) / BUNK;
     auto* gone = (Sleeper*)(room + places[n] - 1);
-    if (gone->page = 0, stored -= gone->extent(); (gaps += gone->extent()) < end / 8) return;
+    // Smaller gaps can wait for the next rest.
+    if (gone->page = 0, stored -= gone->extent(); (bunks[bunk].gaps += gone->extent()) >= bunks[bunk].end / 2) close_gaps(bunk);
+  }
+  void close_gaps(u32 bunk) {
+    u32 first = bunk * BUNK, to = first;
+    auto& [end, gaps] = bunks[bunk];
     for (u32 at = first, extent; at < first + end; at += extent) {
       auto* sleeper = (Sleeper*)(room + at);
       if (extent = sleeper->extent(); sleeper->page) places[sleeper->page] = to + 1, memmove(room + to, sleeper, extent), to += extent;
@@ -234,7 +244,7 @@ class Dormancy {
     // The new ones may have replaced the others.
     if (is_resting && dormant > first_sleepers * 3 / 2 + LEAST_PAGES) return true;
     // This has been paid for in advance. At work, it may also make a new peak.
-    return until_review(is_resting ? 1 : 4) <= 0 && (paid_at -= dormant * PAGE_COST, true);
+    return until_review(is_resting ? 2 : 8) <= 0 && (paid_at -= dormant * PAGE_COST, true);
   }
 
 public:
@@ -300,10 +310,13 @@ public:
     B has_lost = lost > LEAST_PAGES + dormant / 16, wants_review = dormant && may_have_garbage;
     if (is_rest_wanted || !(has_lost || wants_review) || !is_possible()) return 1 << 30;
     // The time that it takes goes with all of the heap, and has to be earned too.
-    f64 now_earned = earned(), unpaid = std::max(has_lost ? paid_at - now_earned : until_review(1), last_rest + rest_cost - now_earned);
+    f64 now_earned = earned(), unpaid = std::max(has_lost ? paid_at - now_earned : until_review(2), last_rest + rest_cost - now_earned);
     return unpaid > 0 ? 1000 * unpaid + 1000 : (is_rest_wanted = true, 1);
   }
-  void end_rest(void) { lost = 0, last_rest = earned(); }
+  void end_rest(void) {
+    for (u32 n = 0; n < BUNKS; n++) if (bunks[n].gaps > bunks[n].end / 32) close_gaps(n);
+    lost = 0, last_rest = earned();
+  }
 
   // Before a full collection. Returns whether that is to leave dormant pages alone.
   B prepare(u32 reason) {

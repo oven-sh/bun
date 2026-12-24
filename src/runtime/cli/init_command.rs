@@ -291,13 +291,14 @@ impl InitCommand {
         let mut minimal = false;
         let mut auto_yes = false;
         let mut parse_flags = true;
-        let mut initialize_in_folder: Option<&ZStr> = None;
+        let mut cwd: Option<&[u8]> = None;
+        let mut initialize_in_folder: Option<&[u8]> = None;
 
         let mut template: Template = Template::Blank;
         let mut prev_flag_was_react = false;
         let mut ca_store_flags: Vec<&[u8]> = Vec::new();
-        for arg_ in init_args {
-            let arg = arg_.as_bytes();
+        let mut args = init_args.iter().map(|arg| arg.as_bytes());
+        while let Some(arg) = args.next() {
             if parse_flags && arg.first() == Some(&b'-') {
                 if arg == b"--help" || arg == b"-h" {
                     CLI::command::tag_print_help(CLI::Command::Tag::InitCommand, true);
@@ -310,6 +311,12 @@ impl InitCommand {
                     prev_flag_was_react = false;
                 } else if arg == b"--" {
                     parse_flags = false;
+                    prev_flag_was_react = false;
+                } else if arg == b"--cwd" {
+                    cwd = args.next();
+                    prev_flag_was_react = false;
+                } else if let Some(dir) = arg.strip_prefix(b"--cwd=") {
+                    cwd = Some(dir);
                     prev_flag_was_react = false;
                 } else if arg == b"--react" || arg == b"-r" {
                     template = Template::ReactBlank;
@@ -341,7 +348,7 @@ impl InitCommand {
                 }
             } else {
                 if initialize_in_folder.is_none() {
-                    initialize_in_folder = Some(arg_);
+                    initialize_in_folder = Some(arg);
                 } else {
                     // invalid positional; ignore
                 }
@@ -357,7 +364,8 @@ impl InitCommand {
             auto_yes = true;
         }
 
-        if let Some(ifdir) = initialize_in_folder {
+        let cwd = cwd.filter(|dir| !dir.is_empty());
+        for ifdir in [cwd, initialize_in_folder].into_iter().flatten() {
             if let Err(err) = bun_sys::Dir::cwd().make_path(ifdir) {
                 bun_core::pretty_errorln!(
                     "Failed to create directory {}: {}",

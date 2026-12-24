@@ -223,6 +223,32 @@ afterAll(() => {
   `);
   });
 
+  test.each([
+    { args: ["init", "-y", "-m", "--cwd=sub"], project: "sub" },
+    { args: ["init", "-y", "-m", "--cwd", "sub"], project: "sub" },
+    { args: ["--cwd=sub", "init", "-y", "-m"], project: "sub" },
+    { args: ["init", "-y", "-m", "--cwd=sub", "app"], project: "sub/app" },
+    { args: ["init", "-y", "-m", "--cwd", "sub", "app"], project: "sub/app" },
+    { args: ["init", "-y", "-m", "--cwd="], project: "." },
+    { args: ["--cwd", "init", "-y", "-m"], project: "init" },
+    { args: ["--cwd", "init", "init", "-y", "-m"], project: "init" },
+    { args: ["--silent", "init", "-y", "-m", "app"], project: "app" },
+    { args: ["--silent", "init", "-y", "-m", "init"], project: "init" },
+    { args: ["init", "-y", "-m"], options: "--smol", project: "." },
+  ])("bun $args with BUN_OPTIONS=$options writes to $project", async ({ args, options, project }) => {
+    await using temp = tempDir("bun-init-cwd", { "sub/.keep": "" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: temp,
+      stdio: ["ignore", "ignore", "ignore"],
+      env: { ...initEnv, BUN_OPTIONS: options },
+    });
+    const exitCode = await proc.exited;
+    const projects = [".", "app", "init", "sub", "sub/app", "sub/init"];
+    expect(projects.filter(dir => fs.existsSync(path.join(temp, dir, "tsconfig.json")))).toEqual([project]);
+    expect(exitCode).toBe(0);
+  });
+
   test("bun init error rather than overwriting file", async () => {
     await using temp = tempDir("bun-init-error-rather-than-overwriting-file", {
       "mydir": "don't delete me!!!",

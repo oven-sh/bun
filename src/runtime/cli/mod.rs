@@ -1365,7 +1365,14 @@ pub(crate) mod command {
     fn exec_init() -> CmdResult {
         // InitCommand parses its own argv (no Context).
         let argv = argv_zslice();
-        super::init_command::InitCommand::exec(&argv[2.min(argv.len())..])
+        let mut args = argv[1.min(argv.len())..].to_vec();
+        // Flags, typed or from `BUN_OPTIONS`, can precede the name of the command.
+        let is = |at: usize, text: &[u8]| args[at].as_bytes() == text;
+        let is_name = |&at: &usize| is(at, b"init") && (at == 0 || !is(at - 1, b"--cwd"));
+        if let Some(name) = (0..args.len()).find(is_name) {
+            args.remove(name);
+        }
+        super::init_command::InitCommand::exec(&args)
     }
 
     #[cold]

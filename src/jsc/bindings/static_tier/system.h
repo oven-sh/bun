@@ -412,7 +412,7 @@ static P url_as_given(P s) {
 struct EagerPurging {
   static constexpr int PURGE_DELAY = 15;
   long delay = 0;
-  EagerPurging(u64 length) { if (UNLIKELY(length > HUGE_TEXT) && is_much(9 * length)) consider_scavenger(), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
+  EagerPurging(u64 length) { if (UNLIKELY(length > HUGE_TEXT) && is_much(9 * length)) consider_scavenger(true), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
   ~EagerPurging() { if (UNLIKELY(delay)) mi_option_set(PURGE_DELAY, delay); }
 };
 RARE void run_parser(size_t length, const std::function<void()>& parse) {

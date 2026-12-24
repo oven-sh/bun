@@ -33,7 +33,7 @@ RARE void check_memory(i64 coming) {
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
-  if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
+  if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
@@ -52,10 +52,10 @@ RARE B has_memory_for(i64 bytes) {
   return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
 // Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
-RARE void consider_scavenger(void) {
+RARE void consider_scavenger(B takes_much) {
   NO_ROOT B has_it;
   if (has_it || !program.has_system || is_launching) return;
-  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && level.left < PLENTY) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && (takes_much ? level.left < PLENTY : !level.hasMoreThan(PLENTY))) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
 }
 RARE B is_much_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;

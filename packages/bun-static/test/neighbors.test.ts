@@ -45,19 +45,19 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
       ...machine(2000),
       ...files,
     });
-  const within = (root: object, swap: number) => ({
+  const within = (root: object, swap: number, total = 2000) => ({
     LD_PRELOAD: "./group.so",
     ROOT: String(root),
-    MACHINE_MB: "2000",
+    MACHINE_MB: String(total),
     SWAP_MB: String(swap),
   });
 
-  /** Whether a client has to wait by the time the server has 370 MB. The files change when it has 300. */
-  async function waits(files: Files, changes: Files = {}, swap = 0) {
+  /** Whether a client has to wait by the time the server has 70 MB more than "own". The files change when it has that. */
+  async function waits(files: Files, changes: Files = {}, swap = 0, total = 2000, own = 300) {
     using root = rootWith(files);
     await using proc = Bun.spawn(["./waiting", "serve", "0"], {
       cwd: String(directory),
-      env: { ...bunEnv, ...within(root, swap) },
+      env: { ...bunEnv, ...within(root, swap, total) },
     });
     const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
     async function ask(path: string) {
@@ -65,12 +65,12 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
       expect(await (await fetch("http://127.0.0.1:" + port + path)).text()).toBe("ok");
       return performance.now() - start >= PAUSE;
     }
-    for (const size of [100, 200, 300]) await ask("/fill/" + size);
+    for (let size = 100; size <= own; size += 100) await ask("/fill/" + size);
     for (const [name, text] of Object.entries(changes))
       (writeFileSync(root + "/next", text), renameSync(root + "/next", root + "/" + name));
     // The limits are read once a second.
     await Bun.sleep(1100);
-    return (await ask("/")) || (await ask("/fill/370"), await ask("/"));
+    return (await ask("/")) || (await ask("/fill/" + (own + 70)), await ask("/"));
   }
   const older = {
     "proc/self/cgroup": "4:memory:/of/the/host\n",
@@ -100,6 +100,19 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
   ];
   for (const [name, expected, ...rest] of CASES)
     test("clients wait for " + name + ": " + expected, async () => expect(await waits(...rest)).toBe(expected), 60_000);
+
+  test("clients do not wait while a quarter of what the others leave is free", async () => {
+    expect(await waits(machine(4000), machine(4000, anonymous(3720)), 0, 4000, 700)).toBe(false);
+  }, 60_000);
+
+  test("malloc only gets its thread if the others leave little", async () => {
+    await build("engine", "inference");
+    async function hasThread(used: number) {
+      using root = rootWith(machine(16000, anonymous(used)));
+      return (await run(["./engine", "threads"], within(root, 0, 16000))).join().includes("scavenger");
+    }
+    expect(await Promise.all([100, 14000, 15500].map(hasThread))).toEqual([false, false, true]);
+  }, 300_000);
 
   describe.each([
     ["nested", 330],

@@ -329,7 +329,7 @@ static bool holdsFrames(int fd, int streams, bool hasOpened)
 {
     return clients && clients->get(fd) && (noteStreams(fd, streams, hasOpened), Admission::framesWait(hasOpened)) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
 }
-static bool hasMuchMemory() { return Memory::level.left > 4l << 30; }
+static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
 // Returns those of the events that are to be served now.
 static uint32_t admitted(int fd, uint32_t events)
 {
@@ -394,7 +394,7 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
 static void watchMemory(us_loop_t* loop)
 {
     // A process that has never used much of its memory has little to free.
-    if ((Memory::level.reserve <= Memory::limit.bytes / 64 && !loop->data.quic_head) || Admission::pausedAt)
+    if ((Memory::level.reserve <= std::min(Memory::limit.bytes, Memory::limit.around.first) / 64 && !loop->data.quic_head) || Admission::pausedAt)
         return;
     // Each turn may just have had a look that does not collect.
     static uint64_t lastSecond;

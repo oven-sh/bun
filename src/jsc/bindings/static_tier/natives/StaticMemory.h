@@ -182,8 +182,10 @@ NEVER_INLINE Level measure(int64_t coming)
         std::tie(others, queued) = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
     own += swapped;
     auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
-    // A small process can do little about a group that others have filled.
-    level = { room - own, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > rivals, limit.bytes - room, queued, own };
+    // A small process can do little about a group that others have filled. And an eighth of a busy machine may be all that it ever has.
+    int64_t reserve = std::min({ limit.bytes / 8, (own + coming) / 2, std::max<int64_t>(limit.around.first / 8, 128 << 20) });
+    level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, queued, own };
+    level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));

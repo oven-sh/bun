@@ -222,6 +222,11 @@ struct Level {
     int64_t others { 0 }, queued { 0 }, own { 0 };
     // How much more it gets once nothing is left, but slowly, as from swap.
     int64_t beyond { 0 };
+    // How much more would be left if nothing ran outside of its group.
+    int64_t crowding { 0 };
+    bool isScarce() const { return left < std::clamp<int64_t>(own, 1ll << 30, 4ll << 30); }
+    // For precautions long before the limit. It is normal for a machine to be mostly in use.
+    bool hasMoreThan(int64_t bytes) const { return left + crowding > bytes && !isScarce(); }
     // What is left until the next limit. It is negative beyond all that are known.
     int64_t room() const { return left < 0 ? left + beyond : left; }
     // To the nearest limit, on either side.

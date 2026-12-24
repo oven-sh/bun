@@ -152,12 +152,15 @@ static B refuses_arguments(u64 count);
 // Long lists take no room on the stack, so a recursion that passes them on would fill the heap first. One of tail calls may end before that.
 // "in_use" counts the arguments of the running calls.
 static B do_lists_fill_heap(u64 in_use) {
-  static u32 earlier_top;
+  static u32 earlier_pages;
   // The next overflow must not get more room for the garbage of this one.
   static B has_filled;
-  if (in_use <= 8 * MAX_ARGUMENTS) return earlier_top = has_filled ? earlier_top : page_top, false;
-  B fills = page_top > std::max(earlier_top + (1ul << 30) / PAGE, FIRST_PAGE + (2ul << 30) / PAGE) || page_top - FIRST_PAGE > (last_page_limit() - FIRST_PAGE) * 3 / 4;
-  return has_filled |= fills, fills;
+  u64 pages = state.used_pages - enclosed_pages;
+  if (in_use <= 8 * MAX_ARGUMENTS) return earlier_pages = pages, false;
+  if (has_filled || pages > std::max(earlier_pages + (1ul << 30) / PAGE, (2ul << 30) / PAGE)) return has_filled = true;
+  // The top never falls, so it only says when to look.
+  u64 spare = std::min((last_page_limit() - FIRST_PAGE) / 4, (1ul << 30) / PAGE);
+  return has_filled = page_top + spare > last_page_limit() && (room_in_heap() < (i64)(spare * PAGE) || cannot_get_pages_for(spare * PAGE / 16));
 }
 // Closed code does not say when a call ends, so this counts those that are ever deeper.
 static B lists_fill_heap(i64 count) {

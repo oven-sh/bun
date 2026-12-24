@@ -478,6 +478,19 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent.each(MODES)(
+    "has room for long lists of arguments near its end, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("lists"), without, { BUN_STATIC_UPPER_HEAP: "always" });
+      for (const gigabytes of [19, 22.5])
+        expect(await run(cwd, ["./main", "8000"], { BUN_STATIC_UPPER_SEED: String(gigabytes * 2 ** 30) })).toBe(
+          "8000 RangeError",
+        );
+    },
+    600_000,
+  );
+
   test.concurrent(
     "has methods that are replaced",
     async () => {

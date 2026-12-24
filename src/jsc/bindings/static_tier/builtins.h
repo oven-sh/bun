@@ -279,7 +279,14 @@ SHORTCUT(array_push) {
   for (u32 n = 0, count = argument_count(); n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
-SHORTCUT(array_pop) { NEED(is_changeable(self)); return LEN(self) ? element_or_undefined(self, --LEN(self)) : 0; }
+SHORTCUT(array_pop) {
+  NEED(is_changeable(self));
+  if (!LEN(self)) return 0;
+  u64 n = --LEN(self);
+  V last = element_or_undefined(self, n);
+  // If a word on the stack points at the storage, all of that is searched.
+  return UNTYPED(V, DATA(V_P(self)) + 8 * n) = 0, last;
+}
 SHORTCUT(array_shift) {
   NEED(is_changeable(self) && LEN(self) - 1 < 16);
   V first = element_or_undefined(self, 0);

@@ -345,6 +345,6 @@ public:
     B has_moved = true;
     for (u8* stubs = code + size_of_copies; Area& area : areas) has_moved = has_moved && move(stubs, area.start, area.size), stubs += area.size;
     for (auto [start, end] : stretches) has_moved = has_moved && move(code, start, end - start), code += end - start;
-    return *(outcome = has_moved);
+    return Natives::Threads::afterCodeWasReplaced(), *(outcome = has_moved);
   }
 };

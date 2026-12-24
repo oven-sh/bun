@@ -1728,6 +1728,8 @@ function bridge(roots, units, open) {
     const value = d?.get ?? d?.value;
     if (o === process && /^_(events|maxListeners|exiting)/.test(String(key))) return true;
     if (!d || overwritten.get(o)?.has(key)) return false;
+    // node:worker_threads completes the class when it is loaded.
+    if (o === portMethods && (key === "close" || typeof key === "symbol") && isOwnFunction(value)) return true;
     const wasOwnGetter = former === Former.ACCESSOR && (isOwnFunction(old) || followingGetters.has(old));
     if (former === Former.LAZY || (wasOwnGetter && !replaced.get(o)?.has(key)))
       return typeof value === "function" ? isOwnFunction(value) : !isStatic(value) && (o !== globalThis || !!value);

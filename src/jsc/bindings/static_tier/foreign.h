@@ -141,12 +141,12 @@ OUTLINE u64 word_of_other(u8 type, V v, Texts* texts) {
 
 INLINE u64 word_of(u8 type, V v, Texts* texts) {
   if (LIKELY(V_is_number(v) && type < BUFFER)) return word_of_number(type, v);
-  return (type == POINTER || type == BUFFER) && is_attached_view(v) ? (u64)DATA(v) : word_of_other(type, v, texts);
+  return (type == POINTER || type == BUFFER) && is_attached_view(v) ? (u64)BYTES_OF(v) : word_of_other(type, v, texts);
 }
 
 OUTLINE V text_at(const char* at) {
   u64 size = strlen(at);
-  if (size > MAX_LENGTH) return too_long();
+  if (!str_fits(size, 0)) return too_long();
   return P_V(is_ascii((P)at, size) ? str_latin1(at, size) : str_of(String::fromUTF8WithLatin1Fallback(std::span(at, size))));
 }
 
@@ -175,7 +175,7 @@ INLINE V value_of(u8 type, u64 word) {
 
 // The other captures are the address, and a string with the type of the result and then those of the parameters.
 INLINE V call_function(SIX) {
-  u32 count = state.call;
+  u32 count = argument_count();
   const V first[] = { a, b, c, d }, *args = count > 4 ? state.arguments : first;
   const u8* types = (const u8*)DATA(CAPTURE(f, 2)) + 1;
   u32 wanted = LEN(CAPTURE(f, 2)) - 1;
@@ -377,9 +377,9 @@ enum { NEW_FUNCTION, NEW_PTR, NEW_READER, NEW_CSTRING, OPEN_ENTRY, CLOSE_ENTRY, 
 }
 
 ONLY_COUNTED(foreign_function, SIX) { return Foreign::call_function(f, self, a, b, c, d); }
-ONLY_COUNTED(foreign_ptr, SIX) { return Foreign::pointer_to(f, (u32)state.call ? a : 0, (u32)state.call > 1 ? b : 0); }
-ONLY_COUNTED(foreign_reader, SIX) { return Foreign::read_at(f, (u32)state.call ? a : 0, (u32)state.call > 1 ? b : 0); }
-ONLY_COUNTED(foreign_cstring, SIX) { return Foreign::string_at(f, (u32)state.call ? a : 0, (u32)state.call > 1 ? b : 0, (u32)state.call > 2 ? c : 0); }
+ONLY_COUNTED(foreign_ptr, SIX) { return Foreign::pointer_to(f, argument_count() ? a : 0, argument_count() > 1 ? b : 0); }
+ONLY_COUNTED(foreign_reader, SIX) { return Foreign::read_at(f, argument_count() ? a : 0, argument_count() > 1 ? b : 0); }
+ONLY_COUNTED(foreign_cstring, SIX) { return Foreign::string_at(f, argument_count() ? a : 0, argument_count() > 1 ? b : 0, argument_count() > 2 ? c : 0); }
 
 static V part_foreign(V step, V serve, V a, V b, V c) {
   using namespace Foreign;

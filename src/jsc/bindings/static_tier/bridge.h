@@ -469,6 +469,10 @@ NO_ROOT struct Outing {
 // Before the engine turns to the program.
 INLINE void get_attention(void) { if (UNLIKELY(outing) && outing->waits_alone) interrupt_outing(); }
 }
+// The engine's code runs for the program without a request, so that cannot be called meanwhile, even by the handler of a signal.
+NO_ROOT volatile B is_on_errand;
+// test/reentry.txt goes by the function that switches.
+#define RUN_ERRAND(...) do { is_on_errand = true; switchStack(&programStack, threadStack(), __VA_ARGS__); is_on_errand = false; } while (0)
 using namespace WebAssembly::Exported;
 #define HAS_WASM UNLIKELY(WebAssembly::world)
 extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue, size_t last = SIZE_MAX);
@@ -1877,7 +1881,7 @@ static B lacks_room_for(u64 count) {
   u64 used = state.stack_top - std::min<u64>(state.stack_top, (u64)currentStackPointer());
   if (count + std::min(used / 4, MAX_ARGUMENTS / 8 * 3) + used / 128 > MAX_ARGUMENTS) return true;
   u64 bytes = std::min<u64>(8 * count, 256 * KB);
-  return (u64)currentStackPointer() < STACK_BOTTOM + 8 * MB + bytes || (is_connected() && (P)engineStack < (P)BRIDGE.realm->vm().softStackLimit() + StaticTierGuard::roomForCall + bytes);
+  return (u64)currentStackPointer() < STACK_BOTTOM + 8 * MB + bytes || (is_connected() && (P)threadStack() < (P)BRIDGE.realm->vm().softStackLimit() + StaticTierGuard::roomForCall + bytes);
 }
 // Loading a file of the library or starting the engine cannot be tried again, so the stack must not run out on the way.
 static u32 setups;

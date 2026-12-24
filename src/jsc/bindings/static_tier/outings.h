@@ -130,7 +130,7 @@ RARE void exit_outside(int code) { go_outside([=] { quick_exit(code); }), quick_
 // Whether this is the handler of a signal, at a point where no other code of the program can run.
 INLINE B interrupts_program(void) {
   u64 here = (u64)currentStackPointer();
-  if (UNLIKELY(here < HEAP)) return true;
+  if (UNLIKELY(here < HEAP || is_on_errand)) return true;
   if (LIKELY(outing && outing->waits_alone)) return false;
   stack_t alternate;
   return !is_connected() || (here - stack_limit > 8 * MB && !sigaltstack(nullptr, &alternate) && alternate.ss_flags & SS_ONSTACK);

@@ -88,9 +88,9 @@ class Handler {
   defineProperty(target, key, d) {
     const at = indexIn(key);
     if (at === undefined) return ((this.isUsual = false), this.changeBoth(Reflect.defineProperty, target, key, d));
-    if (!this.includes(at) || "get" in d || "set" in d) return false;
+    if (!this.includes(at) || Object.hasOwn(d, "get") || Object.hasOwn(d, "set")) return false;
     if (d.writable === false || d.enumerable === false || d.configurable === false) return false;
-    return !("value" in d) || this.store(at, d.value);
+    return !Object.hasOwn(d, "value") || this.store(at, d.value);
   }
   deleteProperty(target, key) {
     this.updateTarget(target);

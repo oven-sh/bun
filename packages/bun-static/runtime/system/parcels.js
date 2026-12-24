@@ -9,7 +9,10 @@ const { closeHandle, sendDraft, takeNotices } = require("./mailbox");
 
 /** Those before FIRST_LEAF of parcels.h are made before their parts, which may lead back to them. */
 // prettier-ignore
-const Kind = { RECORD: 0, LIST: 1, MAP: 2, SET: 3, BIGINT: 8, DATE: 9, BUFFER: 10, SHARED: 11, VIEW: 12, PORT: 13, PATTERN: 14, ERROR: 15, BOXED: 16, SERIALIZED: 17 };
+const Kind = { RECORD: 0, LIST: 1, MAP: 2, SET: 3, BIGINT: 8, DATE: 9, BUFFER: 10, SHARED: 11, VIEW: 12, PORT: 13, PATTERN: 14, ERROR: 15, BOXED: 16, SERIALIZED: 17, OWN_PORT: 18 };
+
+/** It arrives as a view, which cannot be longer. */
+const MAX_BUFFER = 2 ** 31 - 1;
 
 const stateOf = x => require("./threadPorts").stateOf(x);
 const isPort = x => !!$hasPortBrand?.(x);
@@ -23,20 +26,22 @@ const isIterable = x => $isObject(x) && typeof x[Symbol.iterator] === "function"
 function readSequence(given) {
   if (!$isObject(given)) throw codedTypeError("ERR_INVALID_ARG_TYPE", "Value is not a sequence");
   if (!isIterable(given)) throw typeError();
-  const list = [];
-  for (const item of given)
-    if ($isObject(item)) list.push(item);
-    else throw typeError();
+  const list = $itemsForCaller(given, item => !$isObject(item));
+  if (list.length && !$isObject(list.at(-1))) throw typeError();
   return list;
+}
+
+function memberForCaller(x, key) {
+  return $isObject(x) && x[key];
 }
 
 function readIterable(given, name, errorForPrimitive) {
   function need(isFine) {
     if (!isFine) throw codedTypeError("ERR_INVALID_ARG_TYPE", `Optional ${name} argument must be an iterable`);
   }
-  const method = $isObject(given) && given[Symbol.iterator];
+  const method = memberForCaller(given, Symbol.iterator);
   const iterator = typeof method === "function" && method.call(given);
-  const next = $isObject(iterator) && iterator.next;
+  const next = memberForCaller(iterator, "next");
   need(typeof next === "function");
   for (const list = []; ;) {
     const result = next.call(iterator);
@@ -87,7 +92,8 @@ function markAsUntransferable(x) {
 }
 
 const isMarkedAsUntransferable = x => !!untransferable?.has(x);
-const isDetached = buffer => read(ArrayBuffer, "detached", buffer);
+const isDetached = buffer =>
+  $prelude.isHost(buffer) ? read(ArrayBuffer, "detached", buffer) : $prelude.isDetached(buffer);
 
 function checkPort(port) {
   if (stateOf(port).isGone) throw refusal("MessagePort in transfer list is already detached");
@@ -123,7 +129,8 @@ class Serialized {
 function factsOfView(x) {
   const words = $prelude.wordsOf(x);
   const [C, view] = [types.isDataView(x) ? DataView : Int8Array, words ?? x];
-  const name = words ? x[Symbol.toStringTag] : C === DataView ? "DataView" : read(C, Symbol.toStringTag, x);
+  const hasTag = words && (x instanceof BigInt64Array || x instanceof BigUint64Array);
+  const name = hasTag ? x[Symbol.toStringTag] : C === DataView ? "DataView" : read(C, Symbol.toStringTag, x);
   const buffer = read(C, "buffer", view);
   if (types.isArrayBuffer(buffer) && isDetached(buffer)) return [name, buffer];
   const length = read(C, C === DataView ? "byteLength" : "length", view);
@@ -131,26 +138,33 @@ function factsOfView(x) {
 }
 
 const BUILT_IN_TAG = /Iterator|WeakRef|FinalizationRegistry|DisposableStack|Module|\./;
+const isOddBuffer = x => types.isArrayBuffer(x) && !(x instanceof ArrayBuffer);
+
 class ThreadCopier extends Copier {
+  /** The engine cannot start over. */
+  calls = 1;
+
   special(x) {
     if (types.isSharedArrayBuffer(x)) {
       if ($prelude.placeOfShared(x)) return x;
       throw refusal("A static worker cannot share a buffer that can grow, is of WebAssembly or is larger than 512 MB.");
     }
-    if (!$prelude.isHost(x) && !$prelude.wordsOf(x))
+    if (!$prelude.isHost(x) && !$prelude.wordsOf(x) && !isOddBuffer($prelude.knownBufferOf(x)))
       return $prelude.isNative(x) && !isPort(x) ? new Serialized(x) : undefined;
     if (ArrayBuffer.isView(x)) {
       const [name, buffer, offset, length] = factsOfView(x);
-      if (!buffer.resizable) return new View([name, this.copy(buffer), offset, length]);
+      return buffer.resizable ? new Serialized(x) : new View([name, this.copy(buffer), offset, length]);
     }
     // It may hold what the engine knows nothing of.
+    if (types.isMap(x) || types.isSet(x)) return;
     const prototype = !types.isProxy(x) && Object.getPrototypeOf(x);
-    if (prototype === Array.prototype && Array.isArray(x)) return this.copyProperties(x, Array(x.length));
+    if (prototype === Array.prototype && Array.isArray(x)) return;
     const isRecord = prototype === Object.prototype && Object.prototype.toString.call(x) === "[object Object]";
     return isRecord ? this.copyProperties(x, {}) : new Serialized(x);
   }
 
   unknown(x) {
+    if (types.isArrayBuffer(x) && !isDetached(x)) return new Uint8Array(new Uint8Array(x)).buffer;
     const isTagged = Symbol.toStringTag in x && !BUILT_IN_TAG.test(Object.prototype.toString.call(x));
     return isTagged && Object.keys(x).length ? this.copyProperties(x, {}) : new Serialized(x);
   }
@@ -199,9 +213,13 @@ let handles, ports, isCopy;
 function partsOf(x) {
   if (typeof x === "bigint") return [Kind.BIGINT, x < 0n, (x < 0n ? -x : x).toString(16)];
   if (typeof x !== "object" || $prelude.partsOfProxy(x)) return;
-  if ($prelude.isNative(x)) return ports?.has(x) ? [Kind.PORT, ports.get(x)] : undefined;
+  if ($prelude.isNative(x)) return ports?.get(x);
+  if (types.isDataView(x) && !(x instanceof DataView)) return;
   if (ArrayBuffer.isView(x)) return [Kind.VIEW, ...factsOfView(x)];
-  if (types.isArrayBuffer(x)) return isDetached(x) ? undefined : [Kind.BUFFER, $prelude.contentsOf(x)];
+  if (types.isArrayBuffer(x)) {
+    if ($prelude.sizeOfBuffer(x) > MAX_BUFFER) throw refusal();
+    return isDetached(x) ? undefined : [Kind.BUFFER, $prelude.contentsOf(x)];
+  }
   if (types.isDate(x)) return [Kind.DATE, Date.prototype.getTime.call(x)];
   if (types.isRegExp(x))
     return isCopy || (Object.getPrototypeOf(x) === RegExp.prototype && Reflect.ownKeys(x).length === 1)
@@ -216,13 +234,14 @@ function partsOf(x) {
   return [Kind.SHARED, window.attachment, place.offset, $prelude.sizeOfBuffer(x)];
 }
 
-function write(x, listed, isOfCopier, extra) {
+function write(x, listed, isOfCopier, extra, portKind) {
   // A built-in that the program has replaced may post another message meanwhile.
   const [outerHandles, outerPorts, wasCopy] = [handles, ports, isCopy];
-  const own = extra ? [extra] : (listed?.map(port => stateOf(port).handle) ?? []);
+  const moved = portKind === Kind.PORT ? listed : undefined;
+  const own = extra ? [extra] : (moved?.map(port => stateOf(port).handle) ?? []);
   [handles, ports, isCopy] = [
     own,
-    listed?.length ? new Map(listed.map((port, n) => [port, n])) : undefined,
+    listed?.length ? new Map(listed.map((port, n) => [port, [portKind, n]])) : undefined,
     isOfCopier,
   ];
   try {
@@ -230,7 +249,7 @@ function write(x, listed, isOfCopier, extra) {
   } finally {
     [handles, ports, isCopy] = [outerHandles, outerPorts, wasCopy];
   }
-  listed?.forEach(port => stateOf(port).disentangle(port));
+  moved?.forEach(port => stateOf(port).disentangle(port));
   for (let n = 0; n < own.length; n++) $sys.attachToDraft(n, own[n]);
   // The blocks would go with their buffers.
   return ($sys.keepAlive(x), true);
@@ -239,17 +258,17 @@ function write(x, listed, isOfCopier, extra) {
 const { transfer } = ArrayBuffer.prototype;
 
 /** Makes the draft that the next "sendDraft" sends. A message without a list can take the bare handle of a port along. */
-function pack(x, list, extra) {
+function pack(x, list, extra, portKind = Kind.PORT) {
   if (list) checkList(list);
   const [listed, buffers] = [list?.filter(isPort), list?.filter(item => !isPort(item))];
-  if (hasMarks() || !write(x, listed, false, extra)) {
+  if (hasMarks() || !write(x, listed, false, extra, portKind)) {
     const copier = new ThreadCopier();
     listed?.forEach(port => copier.copies.set(port, port));
     buffers?.forEach(buffer => $prelude.isHost(buffer) || copier.copies.set(buffer, buffer));
     const copy = copier.copy(x);
     listed?.forEach(checkPort);
     if (buffers?.some(isDetached)) throw refusal("ArrayBuffer in transfer list was detached during serialization");
-    if (!write(copy, listed, true, extra)) throw new RangeError("Maximum call stack size exceeded.");
+    if (!write(copy, listed, true, extra, portKind)) throw new RangeError("Maximum call stack size exceeded.");
   }
   buffers?.forEach(buffer => transfer.call(buffer, 0));
 }
@@ -258,6 +277,8 @@ function pack(x, list, extra) {
 
 /** Of the message that is open, as far as they have been taken: ports, and windows of shared buffers. */
 let attachments;
+/** Those that structuredClone was told to transfer. As in Bun, each is its own copy. */
+let ownPorts;
 
 function attachment(n) {
   if (attachments[n]) return attachments[n];
@@ -312,6 +333,8 @@ function build(kind, parts, o) {
       return require("./sharedBuffers").bufferIn(attachment(parts[0]), parts[1], parts[2]);
     case Kind.PORT:
       return attachment(parts[0]);
+    case Kind.OWN_PORT:
+      return ownPorts[parts[0]];
     case Kind.PATTERN:
       return new RegExp(parts[0], parts[1]);
     case Kind.ERROR:
@@ -347,11 +370,13 @@ function unpackEvent(count) {
 
 /** For structuredClone, if it transfers a port. */
 function cloneThroughPipe(x, list) {
-  const [near, far] = (pack(x, list), $sys.newPorts());
+  const [near, far] = (pack(x, list, undefined, Kind.OWN_PORT), $sys.newPorts());
+  const outer = ownPorts;
   try {
+    ownPorts = list.filter(isPort);
     return (sendDraft(near), unpack($sys.openMessage(far, false)));
   } finally {
-    (closeHandle(near), closeHandle(far));
+    (closeHandle(near), closeHandle(far), (ownPorts = outer));
   }
 }
 

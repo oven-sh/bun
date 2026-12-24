@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
-
-const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+import { hasTier, targetsASAN } from "./tier";
 
 const spawn = (cmd: string[], variables = {}) =>
   Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env: { ...bunEnv, ...variables } });
@@ -16,7 +15,7 @@ async function run(cmd: string[], variables = {}) {
 }
 
 async function build(name: string, directory: string, ...flags: string[]) {
-  const [source, output] = [join(import.meta.dir, "static-workers", name), join(directory, "main")];
+  const [source, output] = [resolve(import.meta.dir, "static-workers", name), join(directory, "main")];
   const cli = join(import.meta.dir, "../cli.ts");
   expect((await run([bunExe(), cli, source, "-o", output, "--with=workers", ...flags])).stdout).toContain("is static");
   return [source, output];
@@ -66,6 +65,42 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     const { stdout, stderr } = await run([output], { BUN_STATIC_STATS: "1" });
     expect(stdout).toBe((await run([bunExe(), source])).stdout);
     expect(stderr).not.toContain("starting the engine");
+  });
+
+  // AddressSanitizer has its shadow there.
+  test
+    .skipIf(isASAN || targetsASAN)
+    .each([
+      { BUN_STATIC_LOWER_HEAP: "6" },
+      { BUN_STATIC_UPPER_HEAP: "always" },
+      { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" },
+    ])("go on in the upper heap %j", async variables => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = [join(import.meta.dir, "static-workers/upper.mjs"), `${directory}/main`];
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--with=workers"], variables);
+    for (const filler of ["main", "worker", "none"]) {
+      const { stdout, stderr } = await run([output, "30", filler], { BUN_STATIC_STATS: "1" });
+      expect(stdout).toBe((await run([bunExe(), source, "30", filler])).stdout);
+      expect(stderr).not.toContain("starting the engine");
+    }
+  });
+
+  test("clone as Bun does, whatever getters do", async () => {
+    const scene = JSON.stringify(join(import.meta.dir, "scenes/clones.mjs"));
+    using directory = tempDir("bun-static-workers", {
+      "worker.mjs": "",
+      "main.mjs": `import ${scene};
+        new Worker(new URL("./worker.mjs", import.meta.url));
+        const { port1 } = new MessageChannel();
+        console.log(structuredClone(port1, { transfer: [port1] }) === port1);
+        const { port1: near, port2: far } = new MessageChannel();
+        far.onmessage = ({ data }) => (console.log(data), far.close());
+        near.postMessage(new Uint8Array(Object.setPrototypeOf(Uint8Array.of(1, 2).buffer, null)));`,
+    });
+    const [source, output] = await build(`${directory}/main.mjs`, String(directory), "--check");
+    for (const way of ["clone", "transfer", "port"])
+      for (const oddity of "012")
+        expect((await run([output, way, oddity])).stdout).toBe((await run([bunExe(), source, way, oddity])).stdout);
   });
 
   test("bear with replaced built-ins", async () => {

@@ -340,6 +340,8 @@ void startZygote();
 void start(std::span<uint8_t> codeOfImage);
 void finish();
 void beforeDying(const char* message);
+// The copy is executable, which that of a worker that is to stop must not be.
+void afterCodeWasReplaced();
 pid_t parentOfProgram();
 void awaitSignalOfProgram(int number);
 void addUsageOfOthers(double& user, double& system);

@@ -145,7 +145,7 @@ class Worker extends EventTarget {
   /** The error comes in an array, or else not at all. */
   #fail(message, thrown) {
     const event = new ErrorEvent("error", thrown && this.#isOfNode ? { error: thrown[0] } : { message });
-    if (thrown && thrown[0] === undefined) Object.defineProperty(event, "error", { value: undefined });
+    if (thrown && thrown[0] === undefined) Object.defineProperty(event, "error", { __proto__: null, value: undefined });
     this.#dispatch(event);
   }
 

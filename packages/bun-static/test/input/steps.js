@@ -100,6 +100,17 @@ const steps = {
   feedBulk: () => writeSync(3, Buffer.alloc(50_000)),
   /** As a writer that wakes up after the first chunk has been read. */
   feedAfterChunk: () => process.stdin.once("data", () => setImmediate(() => (steps.feed(), steps.end())).unref()),
+  feedAtEachChunk: () => process.stdin.on("data", steps.feedBulk),
+  /** More than unref() waits for. */
+  feedMuch: () =>
+    new Promise(resolve => {
+      let count = 100;
+      const timer = setInterval(() => {}, 1000);
+      const next = () =>
+        count-- ? steps.feedBulk() : (clearInterval(timer), process.stdin.off("data", next), resolve());
+      (process.stdin.on("data", next), next());
+    }),
+  ignore: () => process.stdin.removeAllListeners("data"),
   count() {
     let length = 0;
     process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));

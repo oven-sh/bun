@@ -37,6 +37,7 @@ const kinds = {
 type Kind = keyof typeof kinds;
 const STREAMS: Kind[] = ["pipe", "socket", "terminal"];
 const ALL = Object.keys(kinds) as Kind[];
+const CUT_SHORT = "warn: exiting before the end of stdin, because unref() was called on it\n";
 
 function restOf(fd: number) {
   const room = Buffer.alloc(1000);
@@ -194,8 +195,22 @@ describe.skipIf(!hasTier)("stdin", () => {
         for (const engine of ["", "engine"]) {
           const script = `(${writer}) 2> /dev/null | timeout 30 "$0" ${engine} count ${unref}`;
           const result = await run(["sh", "-c", script, programOf("steps")], `${directory}`);
-          expect({ script, ...result }).toEqual({ script, stdout: "", stderr: "", exitCode: 0 });
+          // It depends on whether the writer has more by then.
+          const stderr = result.stderr && CUT_SHORT;
+          expect({ script, ...result }).toEqual({ script, stdout: "", stderr, exitCode: 0 });
         }
+    }
+  });
+  test.concurrent("it says so if it stops waiting after unref() although there is input", async () => {
+    for (const kind of ["pipe", "socket"] as const) {
+      for (const engine of [[], ["engine"]]) {
+        const steps = [...engine, "feedBulk", "count", "feedAtEachChunk", "unrefAtChunk"];
+        const result = await resultOf([programOf("steps"), ...steps], kind);
+        expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr: CUT_SHORT, exitCode: 0 });
+      }
+      for (const last of ["wait", "pause wait feedBulk", "ignore wait feedBulk", "feedBulk exit"])
+        await expectOutput(kind, `count unrefAtChunk feedMuch ${last}`, /^$/);
+      await expectOutput(kind, "count unrefAtChunk feedMuch end wait", /^5000000\n$/);
     }
   });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>

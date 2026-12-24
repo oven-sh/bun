@@ -49,12 +49,13 @@ class Grace {
   #budget = GRACE_BYTES;
   #hasInput;
   #isWanted;
+  #onSpent;
   #isInBulk = false;
   /** The bytes of this period. */
   #count = 0;
   #timer;
-  constructor(hasInput, isWanted) {
-    [this.#hasInput, this.#isWanted] = [hasInput, isWanted];
+  constructor(hasInput, isWanted, onSpent) {
+    [this.#hasInput, this.#isWanted, this.#onSpent] = [hasInput, isWanted, onSpent];
   }
   get isPossible() {
     return this.#isInBulk;
@@ -70,8 +71,14 @@ class Grace {
   letsGo() {
     return !!this.#timer?.hasRef() && !this.#isWanted() && (this.#timer.unref(), true);
   }
+  /** Whether input that is wanted is left. It blocks for up to a period, in case the writer has yet to wake up. */
+  leavesInput() {
+    if (!this.#isWanted()) return false;
+    for (let n = 0; n < GRACE_PERIOD && !this.#hasInput(); n++) Bun.sleepSync(1);
+    return this.#hasInput();
+  }
   #wait() {
-    if (this.#budget < BYTES_PER_PERIOD) return;
+    if (this.#budget < BYTES_PER_PERIOD) return void (this.#onSpent = void this.#onSpent?.());
     this.#budget -= BYTES_PER_PERIOD;
     this.#timer = setTimeout(() => {
       this.#isInBulk = this.#count >= BULK || this.#hasInput();
@@ -102,6 +109,7 @@ class FileReader {
   #grace = new Grace(
     () => $sys.inputEvents(this.#fd) > 0,
     () => this.hasListeners?.() ?? true,
+    () => process.once("beforeExit", () => this.#warnIfCutShort()),
   );
   /** A function, while process.stdin has the lock. That one reads even if nothing listens. */
   hasListeners;
@@ -247,6 +255,12 @@ class FileReader {
   #linger() {
     if (this.#isHeld || this.#isTerminal) return;
     this.#isArmed && this.#isAsked() ? this.#grace.update() : this.#grace.letsGo();
+  }
+  /** Bun may well have read all of it. */
+  #warnIfCutShort() {
+    if (this.#isHeld || !this.#isArmed || !this.#isAsked() || $prelude.hooks.isQuiet?.()) return;
+    if (this.#grace.leavesInput())
+      $prelude.printError("warn: exiting before the end of stdin, because unref() was called on it\n");
   }
   setFlowing(flows) {
     if (this.#successor) return this.#successor.setFlowing(flows);

@@ -10,21 +10,31 @@ const LIMITS = {
   margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220 },
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
   chunks: { chunks: 280, others: 0 },
+  crossings: { repeated: 750 },
+  documents: { returns: 0, controls: 0, wide: 0, scalars: 0, encodings: 0, attribute: 0, atoms: 0, gaps: 0 },
   gifts: { keys: 460, indices: 425, members: 0, records: 0, yaml: 0 },
   indices: { order: 0, copy: 250 },
   parsers: { tokens: 200, document: 200, pairs: 810, entries: 2500, semicolons: 0, normalForms: 0, ligatures: 200, merged: 250, values: 350, trailing: 0 },
   prefixes: { read: 450 },
+  rests: { runs: 0 },
   sharing: { lifetimes: 0 },
   trays: { changes: 0, columns: 270, kinds: 280, escaped: 470, listed: 250 },
 };
 /** Where only some kinds of programs have one. */
 const OWN_LIMITS: Record<string, Record<string, number>> = {
-  inference: { cookies: 145, json5: 300, copy: 210 },
+  inference: { cookies: 145, json5: 300, copy: 210, returns: 230, controls: 180, wide: 700 },
   parts: { text: 195, matches: 155, records: 370, copy: 340 },
   "parts,closed": { text: 195 },
 };
 /** Where a program is to stay within its limit although it could have this much. */
-const MEMORY: Record<string, number> = { pairs: 1000, entries: 3000, ligatures: 1000, values: 8000 };
+const MEMORY: Record<string, number> = {
+  pairs: 1000,
+  entries: 3000,
+  ligatures: 1000,
+  values: 8000,
+  repeated: 1000,
+  wide: 1000,
+};
 const sourceOf = (name: string) => join(import.meta.dir, "scarcity", name + ".mjs");
 
 describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun, --without %s", without => {

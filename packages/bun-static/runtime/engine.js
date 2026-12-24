@@ -2777,7 +2777,9 @@ function bridge(roots, units, open) {
       /** Undefined unless all items are flat, like the rows of a query. So nothing of the program runs. */
       textOfRows(list) {
         if (!isInert(list) || "toJSON" in list) return;
-        for (let n = 0; n < list.length; n++) if (!isFlat(dataAt(list, n))) return;
+        // To ask for the getter of each would make a string of its index.
+        const isPlain = binding.hasPlainElements(list);
+        for (let n = 0; n < list.length; n++) if (!isFlat(isPlain ? list[n] : dataAt(list, n))) return;
         return stringify(list);
       },
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),

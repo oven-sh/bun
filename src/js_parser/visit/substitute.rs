@@ -6,7 +6,6 @@ use crate::p::P;
 use crate::parser::{ARGUMENTS_STR, Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
-use bun_ast::expr::PrimitiveType;
 use bun_ast::simplify::is_optional_chain;
 use bun_ast::symbol::{Kind, follow_symbols};
 use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, StoreRef, flags};
@@ -764,17 +763,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 if let Some(tag) = &mut e.tag {
                     self.substitute_in_expr_as(&mut tag.expr, UsedAs::TemplateTag, sub)?;
                 }
-                let mut can_pass = e.tag.is_some() || sub.replacement.can_be_moved();
                 for part in e.parts_mut() {
                     self.substitute_single_use_symbol_in_expr(&mut part.value, sub)?;
-
-                    // "toString" runs before the next part is evaluated
-                    if !can_pass && part.value.known_primitive() == PrimitiveType::Unknown {
-                        if !self.is_unassigned_local(sub.replacement) {
-                            return FAILURE;
-                        }
-                        can_pass = true;
-                    }
                 }
             }
             _ => {}

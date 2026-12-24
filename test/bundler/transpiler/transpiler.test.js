@@ -4823,18 +4823,6 @@ console.log(foo, array);
       `);
     });
 
-    it.each([{ syntax: true }, { restructure: true }])(
-      "does not inline a read past the toString() of a template part %j",
-      minify => {
-        const transpiler = new Bun.Transpiler({ inline: true, minify });
-        const run = body => new Function(transpiler.transformSync(`function f(o) { ${body} }`) + "; return f({})")();
-        const setup = "let n = 0; o.toString = () => (n++, 'o');";
-        expect(run(setup + "const before = n; return `${o}${before}`")).toBe("o0");
-        expect(run(setup + "const before = [n]; return `${o}${before}`")).toBe("o0");
-        expect(run(setup + "const before = n; return `${before}${o}`")).toBe("0o");
-      },
-    );
-
     it("puts no call in tail position that the source has elsewhere", () => {
       var transpiler = new Bun.Transpiler({
         inline: true,

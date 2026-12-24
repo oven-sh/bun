@@ -1544,24 +1544,24 @@ static u64 key_if_new(JSObject* o) {
   auto found = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(table_key(id.asNumber())) : BRIDGE.wrappers.end();
   return found == BRIDGE.wrappers.end() || !found->value.is_new || found->value.object.get() != o || BRIDGE.anchored.contains(found->key) ? 0 : found->key;
 }
-static void take_for_collected(u64 key) {
+// Unless a collection or many others have come since it has arrived. Returns whether it did.
+static B take_for_collected(u64 key) {
   auto& entry = BRIDGE.wrappers.find(key)->value;
-  entry.object.clear(), BRIDGE.weight -= std::exchange(entry.weight, 0), BRIDGE.collected.append(key);
+  auto& held = BRIDGE.recently_sent;
+  for (u64 n = held.size(), left = 256; n-- && left--;) {
+    if (held[n].get() != entry.object.get()) continue;
+    held[n].swap(held.last()), held.removeLast();
+    return entry.object.clear(), BRIDGE.weight -= std::exchange(entry.weight, 0), BRIDGE.collected.append(key), true;
+  }
+  return false;
 }
-// Changes whenever static code has run.
 // Takes a value that has just arrived, and that no code has seen. If its wrapper was made for that, it counts as collected.
 BINDING(release) {
   JSObject* o = ARGUMENT(0).getObject();
-  u64 key = o && handler_of(o) ? key_if_new(o) : 0;
-  if (!key) return JSC::jsUndefined();
-  auto& held = BRIDGE.recently_sent;
-  for (u64 n = held.size(), left = 256; n-- && left--;) {
-    if (held[n].get() != o) continue;
-    held[n].swap(held.last()), held.removeLast(), take_for_collected(key);
-    break;
-  }
+  if (u64 key = o && handler_of(o) ? key_if_new(o) : 0) take_for_collected(key);
   return JSC::jsUndefined();
 }
+// Changes whenever static code has run.
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 // Asks for a call of `follow` behind the message that is being read.
 BINDING(followLater) { return BRIDGE.has_promises = true, JSC::jsUndefined(); }
@@ -1574,9 +1574,8 @@ BINDING(releaseBytes) {
   auto* buffer = wrapper ? wrapper->impl() : nullptr;
   if (!buffer || !buffer->isDetachable() || buffer->isWasmMemory() || (view ? view->byteLength() : buffer->byteLength()) < (STRESSING ? 1 : 16 << 10)) return JSC::jsUndefined();
   u64 outer = key_if_new(o), inner = key_if_new(wrapper);
-  if (!outer || !inner) return JSC::jsUndefined();
-  if (view) take_for_collected(outer);
-  return take_for_collected(inner), buffer->detach(realm->vm()), JSC::jsUndefined();
+  if (outer && inner && take_for_collected(outer) && (!view || take_for_collected(inner))) buffer->detach(realm->vm());
+  return JSC::jsUndefined();
 }
 BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }

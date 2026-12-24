@@ -76,3 +76,30 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     expect(+(await server.ask("/"))).toBeLessThan(330);
   }, 120_000);
 });
+
+describe.skipIf(!hasTier || isASAN)("brim, the wrappers of bodies", () => {
+  let directory: ReturnType<typeof tempDir>;
+  async function run(cmd: unknown[], env = {}) {
+    await using proc = Bun.spawn(cmd.map(String), {
+      cwd: String(directory),
+      env: { ...bunEnv, ...env },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return (expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 }), parseInt(stdout));
+  }
+  beforeAll(async () => {
+    directory = tempDir("bun-static-bodies", {});
+    const here = (path: string) => join(import.meta.dir, path);
+    await run([bunExe(), here("../cli.ts"), here("scarcity/bodies.mjs"), "-o", "bodies", "--without", "parts"]);
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  test.each([["do not pile up", [40000, 1000, 17000], 3000]])(
+    "%s",
+    async (_, counts, limit) => {
+      expect(await run(["./bodies", ...counts], { BUN_STATIC_MEMORY_MB: "1000" })).toBeLessThan(limit);
+    },
+    120_000,
+  );
+});

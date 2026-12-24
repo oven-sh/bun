@@ -121,6 +121,23 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     }
   }, 600_000);
 
+  test("those to values that code from the disk does not see", async () => {
+    using cwd = tempDir("bun-static-changes", {
+      "main.cjs": `process.versions.node = "1.0.0";
+        process.versions.electron = "1.0.0";
+        require("node:http").STATUS_CODES[200] = "Fine";
+        require(process.argv[2]);`,
+    });
+    await Bun.write(`${cwd}/other/plugin.cjs`, `require("node:http");`);
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, ...PARTS.split(" ")];
+    expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+    expect(await run(`${cwd}`, `${cwd}/main`, `${cwd}/other/plugin.cjs`)).toEqual({
+      stdout: "",
+      stderr: unseen("process", "node") + unseen("process", "electron") + unseen("http", "200"),
+      exitCode: 0,
+    });
+  }, 600_000);
+
   test.each([PARTS, OPEN, "--sealed"])(
     "those that static code does not see, %s",
     async flags => {

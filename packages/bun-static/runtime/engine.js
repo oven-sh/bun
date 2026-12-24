@@ -1613,9 +1613,20 @@ function bridge(roots, units, open) {
     if (Object(o) === o && !isProxy(o) && !places.has(o)) {
       (places.set(o, place), binding.followObject(o));
       const [name, path] = place;
+      // With moved code, this runs before static code can take a request.
+      if (staticModules === undefined) return;
       if (!isClassName(path) && !path.endsWith("prototype") && !followedBuiltins.has(o) && !twins.includes(o))
-        (unpaired.push([name, path, o]), pairAll());
+        (unpaired.push([name, path, o, path && listOfPrimitives(o)]), pairAll());
     }
+  }
+  /** It saves static code two requests for each of them. */
+  function listOfPrimitives(o) {
+    let list = "\n";
+    for (const key of Object.keys(o)) {
+      const value = ownValue(o, key);
+      if (typeof value === "string" || typeof value === "number") list += `${key} ${typeof value} ${value}\n`;
+    }
+    return list;
   }
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));

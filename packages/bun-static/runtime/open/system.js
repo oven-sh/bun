@@ -84,13 +84,13 @@ const namesOfOwnModules = () =>
 const FIRST_EXPORTS = Object.create(null);
 /** The last of the objects of Op.PAIR. Each has the one before. */
 let lastPair;
-function pairModule(name, path, real) {
+function pairModule(name, path, real, primitives) {
   "use shared";
   "use rare";
   // These keep their state in their members.
   if (["node:cluster", "node:domain", "node:module"].includes(name)) return;
   if (SYSTEM_MODULES[name] === undefined && path !== "versions") return;
-  lastPair = $any({ __proto__: null, name, path, real, told: $create(null), earlier: lastPair });
+  lastPair = $any({ __proto__: null, name, path, real, primitives, told: $create(null), earlier: lastPair });
   startPairs(false);
 }
 /** A module that has just been loaded has no changes yet, and may be about to get one of the engine's. */
@@ -118,6 +118,9 @@ function startPairs(isNew) {
 function tellOfMembers(o, pair) {
   for (const key of $c_dyn_keys(o, WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS)) {
     const d = heldMember(o, key);
+    const type = typeof d?.value;
+    const isListed = typeof key === "string" && (type === "string" || type === "number");
+    if (isListed && textOnly(pair.primitives).includes(`\n${key} ${type} ${d.value}\n`)) continue;
     if (isChangeOfProgram(pair, key, d)) tellOfMember(pair, key, d);
   }
   for (const key in pair.path === "versions" || pair.path === "STATUS_CODES" ? pair.real : pair.first)

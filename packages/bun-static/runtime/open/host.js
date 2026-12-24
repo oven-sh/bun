@@ -517,7 +517,7 @@ function serveObject(request, o, values) {
     case Op.ACCEPT:
       return acceptClasses(textOnly(name), textOnly(value));
     case Op.PAIR:
-      return pairModule(textOnly(name), textOnly(value), values[3]);
+      return pairModule(textOnly(name), textOnly(value), values[3], values[4]);
     case Op.JSON:
       return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
@@ -927,7 +927,7 @@ function reportLocked(key) {
 /** The built-in modules that are compiled with the program. */
 const OWN_MODULES = Object.create(null);
 const ownModule = name => OWN_MODULES[name];
-const pairModule = (name, path, real) => {};
+const pairModule = (name, path, real, primitives) => {};
 const namesOfOwnModules = () => ["", "node:events", ...Object.keys(OWN_MODULES)].join(" ");
 function ownVersionAt(module, path, standIn) {
   let o = ownModule(module) ?? standIn;

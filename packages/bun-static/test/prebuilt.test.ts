@@ -453,6 +453,44 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
   });
 
+  test("many calls of many methods of one name only hold up what they can change", async () => {
+    const changed = ["direct", "aliased", "held", "own", "result", "both", "shared", "itself"];
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `globalThis.kept = require("./others.js"); require("./owner.js").load(); console.log({ ...require("./reader.js") });`,
+      "others.js": `class Spec { constructor(n) { this.limits = { n }; } }
+        ${repeated(
+          600,
+          `export const spec# = new Spec(#); export class A# {
+          paint(box) { box.p#.x = 1; } mark(box) { box.p#.x = 1; } content() { return this.p#; }
+          go() { this.paint(spec#), spec#.content().x = 1; } }`,
+        )}`,
+      "owner.js": `
+        class Cell {}
+        class Box { constructor(inner = new Cell()) { this.inner = inner; } content() { return this.inner; } }
+        class Own extends Box { accept(painter) { painter.paint(this); } }
+        class Painter {
+          paint(box) { box.inner.color = process.env.COLOR; }
+          mark(box) { box.color = process.env.COLOR; }
+          content() { return shared; }
+        }
+        export const direct = new Box(), aliased = new Box(), held = new Cell(), own = new Own(), result = new Box();
+        export const both = new Box(new Box()), shared = new Cell(), itself = new Cell();
+        let alias, holder, painter;
+        export function load() {
+          alias = aliased, holder = { inner: held }, painter = new Painter();
+          painter.paint(direct), painter.paint(alias), painter.paint(holder), own.accept(painter), painter.mark(itself);
+          painter.paint(both.content());
+          result.content().color = painter.content().color = process.env.COLOR;
+        }`,
+      "reader.js": `import * as o from "./owner.js"; import * as others from "./others.js";
+        ${changed.map(name => `export const ${name}Text = JSON.stringify(o.${name});`).join("\n")}
+        export const limits = [${repeated(600, "others.spec#.limits.n", ",")}].join();`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(await left(directory)).not.toContainKey("limits");
+  });
+
   test("data that is only read, or cannot change, holds nothing up", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `require("./owner.js").use(x => x); console.log({ ...require("./reader.js") });`,

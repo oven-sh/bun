@@ -240,6 +240,8 @@ class StaleSteps {
   static constexpr u32 NEVER = -1, ANYONE = 1, CALLBACKS = 3, ANY_KEY = 1, RECEIVERS = 2, IF_RECORD = 3, ANY_ROW = 4, BELOW = 5, LOOSE = 6;
   // Like BELOW, LOOSE and RECEIVERS, these are kinds of shared nodes.
   static constexpr u32 HEIRS = 7, CLOSURES = 8;
+  // The low bits of a key that stands for several runs of keys. The others say where those are among the paths.
+  static constexpr u32 CHOICE = 7;
   // The first statement that is left and leads there. Its module is NO_MODULE if those of several do.
   struct Cause { u32 module, time; B operator==(const Cause&) const = default; };
   HashMap<u32, Cause> causes;
@@ -253,6 +255,8 @@ class StaleSteps {
   // How many more objects the paths may lead to by a key or from a root that stands for many.
   // Beyond that and a little for each path, all that is below those objects is taken to change.
   i64 allowance = (16 << 20) + 8 * b.edges.size();
+  // The same for the words of choices.
+  i64 allowance_of_choices = 64 << 20;
   // By object and kind. Their numbers are even, but are no addresses.
   HashMap<u64, u32> shared_nodes;
   // By frozen object, whether any data below it is not. Around a cycle that may be missed, but the edges to its holders still tell.
@@ -312,9 +316,22 @@ class StaleSteps {
     each_below(o, [&](V inner) { can = can || can_change(inner); });
     return thawed.set(o, can), can;
   }
+  void resolve_choice(const Prebuild::Path& path, u64 n) {
+    if (!closures.contains(path.at) && !has_state(b.variables.get(path.at).value)) return;
+    WTF::Vector<Key, 16> keys(path.keys.first(n));
+    u32 start = path.keys[n].word / 8, size = b.paths[start - 1];
+    if ((allowance_of_choices -= size) < 0) return keys.append(Key(BELOW)), resolve({ path.target, false, path.at, keys.span() });
+    u64 known = b.edges.size();
+    for (std::span<const Key> rest((Key*)&b.paths[start], size); rest.size(); rest = rest.subspan(1 + rest[0].word)) {
+      keys.shrink(n), keys.append(rest.subspan(1, rest[0].word)), keys.append(path.keys.subspan(n + 1));
+      resolve({ path.target, true, path.at, keys.span() });
+    }
+    auto added = b.edges.mutableSpan().subspan(known);
+    std::ranges::sort(added), b.edges.shrink(b.edges.size() - std::ranges::unique(added).size());
+  }
   void resolve(const Prebuild::Path& path) {
+    for (u64 n = 0; n < path.keys.size(); n++) if (path.keys[n].word % 8 == CHOICE) return resolve_choice(path, n);
     HashMap<u64, B> seen;
-    allowance += 256;
     if (auto found = closures.find(path.at); found != closures.end() && affords(path, found->value.size(), path.at, CLOSURES))
       for (u32 f : found->value) follow(path, f, 0, seen);
     auto [o, module, time, is_shared] = b.variables.get(path.at);
@@ -463,7 +480,7 @@ class StaleSteps {
   }
   void resolve_all(B of_callbacks) {
     for (auto rest = b.paths.span(); rest.size(); rest = rest.subspan(3 + rest[2]))
-      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) resolve({ target, !(rest[0] & 1), rest[1], { (Key*)rest.data() + 3, rest[2] } });
+      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) allowance += 256, resolve({ target, !(rest[0] & 1), rest[1], { (Key*)rest.data() + 3, rest[2] } });
   }
   WTF::Vector<Left> find_stale(void) {
     WTF::Vector<Left> found;

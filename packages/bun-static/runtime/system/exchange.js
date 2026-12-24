@@ -28,8 +28,6 @@ const [MAX_HEAD, MAX_FIELDS, MAX_UNREAD, MAX_CHUNK, MAX_INLINE_COMPRESSION, MAX_
 ];
 const [MAX_SLACK, MAX_INPUT, MAX_ENCODED, MAX_ROOM] = [2 ** 20, 2 ** 22, 2 ** 26, 2 ** 29 - 2 ** 16];
 const [EAGAIN, FINISH] = [-11, 4];
-/** The loop reads up to 2 MB of a connection while a timeout waits, and a few may wait in a row. */
-const MAX_CATCH_UP = 2 ** 24;
 const AGENT = `User-Agent: ${$data.userAgent}\r\n`;
 const HINT = "For more information, pass `verbose: true` in the second argument to fetch()";
 const MESSAGES = {
@@ -357,9 +355,6 @@ class Download {
   cancel(reason) {
     this.#exchange.fail(reason, true);
   }
-  noteWholeRead() {
-    this.#exchange.isReadWhole = true;
-  }
   /** A reader would first get what has arrived. */
   showFailure() {
     this.#exchange.lookAhead();
@@ -388,8 +383,6 @@ class Exchange {
   unread = [];
   unreadSize = 0;
   received = 0;
-  /** Whether the program sees nothing of the body before its end. */
-  isReadWhole = false;
   source;
   decoder;
   /** What was decoded before a reader asked for it. */
@@ -649,7 +642,6 @@ class Exchange {
             ? this.readData(bytes, at)
             : this.readUsualLine(bytes, at) || this.readLine(bytes, at);
     this.received += this.unreadSize - unreadSize;
-    if (this.isReadWhole && this.left > MAX_CATCH_UP && this.left < Infinity) link?.socket.dropSpareTurns();
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     if (this.source) this.deliver();
     // The body could not be decoded.

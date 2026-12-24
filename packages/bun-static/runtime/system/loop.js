@@ -7,7 +7,19 @@ const watches = [];
 let [lastRound, lastTurns] = [0, 0];
 /** How many watches wait for their task, and whether a timeout waits for those. Each then takes all the turns of a round. */
 let [arrivals, areLate] = [0, false];
-$prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0);
+/** While the engine leads: the descriptors that have had events since the poll of this turn, or have begun to wait. */
+const recent = [];
+/** Whether the batch may have more, and whether the poll of this turn has only gone on with an old one. */
+let [hasLeftovers, isPollStale] = [false, false];
+/** Unlike the arrivals, those need a poll for each read. */
+function othersHaveMore() {
+  while (recent.length) {
+    const watch = watches[recent.pop()];
+    if (watch && !watch.isOfThread && $sys.socketEvents(watch.fd, watch.events)) return true;
+  }
+  return false;
+}
+$prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0) && !isPollStale && !othersHaveMore();
 
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
@@ -23,11 +35,12 @@ class Watch {
   isOfThread = false;
   /** Those that wait for their task. */
   #arrived = 0;
-  /** How many more times that task may call back. */
-  spareTurns = 0;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
+  }
+  get events() {
+    return this.#events;
   }
   #change(events, isHeld) {
     const difference = (events && isHeld ? 1 : 0) - (this.#events && this.#isHeld ? 1 : 0);
@@ -42,21 +55,21 @@ class Watch {
     if (error && events) return error;
     while (watches.length <= this.fd) watches.push(undefined);
     watches[this.fd] = events ? this : undefined;
+    if (events && !this.isOfThread && $prelude.engineLeads()) recent.push(this.fd);
     return (this.#change(events, this.#isHeld), 0);
   }
   callInTask(events) {
-    // Another batch would only make the bursts larger, and more connections would end than their pool keeps.
-    if (this.#arrived || (this.round && this.round === polling.round)) this.turns = Infinity;
-    if (!this.#arrived) ($prelude.afterPoll(Watch.#call, this), arrivals++);
+    if (this.#arrived) this.turns = Infinity;
+    else ($prelude.afterPoll(Watch.#call, this), arrivals++);
     [this.#arrived, areLate] = [events, areLate || !!this.round];
   }
   static #call(watch) {
     let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
-    watch.spareTurns = areLate ? MAX_TURNS : 0;
+    let left = areLate ? MAX_TURNS : 0;
     [watch.#arrived, areLate] = [0, --arrivals > 0 && areLate];
     for (let isSlow = false; events;) {
       ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
-      if (--watch.spareTurns < 0 || !watch.#isSource) return;
+      if (!left-- || !watch.#isSource) return;
       // Without the jobs, the input that has piled up becomes one chunk, as in Bun.
       if (isSlow && events === READABLE && watch.#eventsByNow(POLLRDHUP) === READABLE) continue;
       const start = $prelude.clock(1);
@@ -93,11 +106,12 @@ const noteSent = () => void (hasSent = true);
 /** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
 let endedRound = -1;
 function serve(event, round) {
-  if (!(event >= 0)) return;
+  if (!(hasLeftovers = event >= 0)) return;
   const watch = watches[Math.floor(event / 65536)];
   if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   [lastRound, lastTurns] = [round, watch.turns];
+  if (!watch.isOfThread && $prelude.engineLeads()) recent.push(watch.fd);
   if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
   else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;
@@ -115,11 +129,16 @@ let isPollDue = false;
 $prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
   polling.hasImmediates = !!hasImmediates;
+  if (!round && !onlyOfBatch) for (isPollStale = hasLeftovers; recent.length;) recent.pop();
   if (!round) [hasSent, isPollDue, polling.round] = [hasSent && !!onlyOfBatch, false, 0];
   else if (round !== polling.round) {
     const event = $sys.nextEvent(0, true);
     if (event >= 0) return serve(event, round);
     isPollDue ? (isPollDue = false) : (polling.round = round);
+  } else if (arrivals) {
+    // Another batch may only make the burst larger, so that more connections end than their pool keeps.
+    const event = $sys.nextEvent(0, true);
+    if (event >= 0 || !othersHaveMore()) return serve(event, round);
   }
   onlyOfBatch ||= (hasSent && hasImmediates) || round === endedRound;
   const event = $sys.nextEvent(timeout, onlyOfBatch);

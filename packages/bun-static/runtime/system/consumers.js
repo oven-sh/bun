@@ -78,7 +78,6 @@ function consume(source, how) {
   if (source.isDisturbed) return refusal("ReadableStream has already been used");
   const whole = how !== "array" && how !== "json" && readFeed(source, how);
   if (whole) return whole;
-  if (how !== "array") source.feed?.noteWholeRead?.();
   if (how === "json") return converted(consume(source, "text"), $prelude.parseJSON);
   if (how === "blob") return upon(consume(source, "array"), joinBlob);
   if (how === "array") return chunksOf(source, how);

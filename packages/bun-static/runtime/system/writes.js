@@ -128,7 +128,7 @@ function writeStream(to, body) {
   return new Promise((resolve, reject) => {
     const { writerOf, StreamSink } = require("./sinks");
     const writer = withParents(to, () => writerOf(to.file, O_TRUNC, to.mode));
-    (source.feed?.extendToEnd?.(), source.feed?.noteWholeRead?.(), body.take());
+    (source.feed?.extendToEnd?.(), body.take());
     new StreamSink(writer, resolve, reject).take(source);
   });
 }

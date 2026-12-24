@@ -307,10 +307,6 @@ class Connection {
     if (!this.channel) for (const channel of this.#attempts) channel.watch?.expect(isExpected);
     this.hold((this.#isExpected = isExpected));
   }
-  /** A timeout that is due need not wait for more input. */
-  dropSpareTurns() {
-    if (this.#watch) this.#watch.spareTurns = 0;
-  }
   close(resets) {
     this.#isClosed = true;
     (this.#giveUp(), this.channel?.close(resets));

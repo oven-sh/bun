@@ -385,7 +385,7 @@ class ModuleLinker {
     if (this.#forms.has(target))
       return kind === "import" ? `__importForm(${n}, ${this.#gated(file, node)})` : `__loadForm(${n}, ${self()})`;
     // As Bun's printer has it. A computed name gives a namespace.
-    if (kind === "import" && name === "bun" && target.format === "host")
+    if (kind === "import" && !isDeferred && name === "bun" && target.format === "host")
       return "globalThis.Promise.resolve(globalThis.Bun)";
     if (kind === "import" && target.format === "host" && this.#patched.has(hostName(target))) {
       const host = this.#hostsLike(target)[0];

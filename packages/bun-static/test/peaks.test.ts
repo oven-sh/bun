@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import { readdirSync, truncateSync } from "node:fs";
 import { createServer } from "node:http";
-import { release } from "node:os";
+import { release, totalmem } from "node:os";
 import { join } from "node:path";
 import { unzipSync } from "node:zlib";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
@@ -69,6 +69,20 @@ console.log(await results[name](), peak() < 400);`,
       await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
       for (const name of ["bytes", "text", "output", "file", "marked", "others"])
         expect(await run(cwd, "./main", name), name).toBe("true true\n");
+    },
+    300_000,
+  );
+
+  test.skipIf(totalmem() < 2 ** 35)(
+    "a decoder takes steps for what no static buffer can hold",
+    async () => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `import { gunzipSync, gzipSync } from "node:zlib";
+const member = gzipSync(Buffer.alloc(process.argv.length * 5e6));
+console.log(gunzipSync(Buffer.concat(Array(220).fill(member))).length);`,
+      });
+      await build(cwd, "--without", "inference");
+      expect(await run(cwd, "./main")).toBe("2200000000\n");
     },
     300_000,
   );

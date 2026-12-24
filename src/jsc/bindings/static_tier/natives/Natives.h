@@ -225,6 +225,8 @@ struct Level {
 Level measure(int64_t coming = 0);
 // Memory of its own that the kernel lists as shared.
 inline int64_t sharedBytes;
+// Whether addresses or data have a limit. See lean.h.
+inline bool isLimited;
 // Whether it is time to measure again.
 bool isStale();
 // See pressure.h.

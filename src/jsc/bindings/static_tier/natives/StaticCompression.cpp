@@ -3,6 +3,8 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include <wtf/ApproximateTime.h>
+
 namespace Bun::StaticTier::Natives::Compression {
 
 struct Lent {
@@ -82,6 +84,8 @@ static Value codecChange(uint64_t id, int level, int strategy)
 {
     return withCodec(id, [&](void* codec) { return Bun__StaticCodec__change(codec, level, strategy).value(); });
 }
+extern "C" void mi_collect(bool) noexcept;
+static void releaseMemory() { mi_collect(true); }
 static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* owner)
 {
     // A short one may have far more room than it needs.
@@ -97,11 +101,18 @@ static Value codecWhole(uint64_t id, const Argument& given, size_t most)
     Lent input = given.text.length() ? Lent { given.text.span8().data(), given.text.length() } : lend(given.bytes);
     return withCodec(id, [&](void* codec) {
         Value result;
-        Bun__StaticCodec__whole(codec, input, std::min<size_t>(most, UINT32_MAX), &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
+        // A try that fails takes twice as much. Under a limit, the heap does not get the addresses that the output has had.
+        bool isLongGzip = given.bytes.size() > 18 && given.bytes[0] == 0x1f && given.bytes.back() >= 0x40;
+        most = std::min<size_t>(most, Memory::isLimited || isLongGzip ? 1 << 28 : 1 << 30);
+        auto start = ApproximateTime::now();
+        Bun__StaticCodec__whole(codec, input, most, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
             List pair { Value(), left };
             takeOutput(&pair[0], bytes, count, left, owner);
             *to = std::move(pair);
         });
+        // The steps do not use that memory again.
+        if (!result.held.index() && ApproximateTime::now() - start > 50_ms)
+            releaseMemory();
         return result;
     });
 }
@@ -127,9 +138,6 @@ static Value codecOneShot(bool isGzip, Bytes input, int level)
     return result;
 }
 static uint32_t codecChecksum(Bytes bytes, uint32_t start) { return Bun__StaticCodec__crc32(lend(bytes), start); }
-
-extern "C" void mi_collect(bool) noexcept;
-static void releaseMemory() { mi_collect(true); }
 
 std::span<const Native> all()
 {

@@ -89,6 +89,43 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([...WITH_PIPE, await late(), name])).toEqual(printed("0"));
   });
 
+  let builtLater: Promise<string> | undefined;
+  const later = () => (builtLater ??= build("later.mjs", flags));
+
+  test.each([
+    ["a change that has failed is not made again", "failed", "ENOENT,ENOENT,ENOENT,EEXIST,done a,b,c,d,dee"],
+    ["rm only removes a file in a later turn", "rm", "a missing"],
+    ["a larger file is read while the program computes", "large", "60000000"],
+    ["a write does not wait for reads that are held back", "behind", "500 new"],
+    ["those are made before their file is unlinked", "unlinked", "500"],
+    ["or their directory is removed", "removed", "500"],
+    ["or renamed", "renamed", "500"],
+  ])("%s", async (_, name, line) => {
+    expect(await run([await later(), name])).toEqual(printed(line));
+  });
+
+  test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("the loop does not copy large files", async () => {
+    expect(await run([await later(), "rooms"])).toEqual(printed("true"));
+  });
+
+  test("calls share the last descriptors", async () => {
+    expect(await run(["sh", "-c", 'ulimit -n 64 && exec "$0" descriptors', await later()])).toEqual(printed("300"));
+  });
+
+  test.skipIf(!canLimit)("with few threads, a child and its children get some", async () => {
+    expect(await run([...withThreads(10), await build("child.mjs", flags)])).toEqual(printed("0"));
+  });
+
+  test("random calls do what they do in Bun", async () => {
+    const output = await build("random.mjs", flags);
+    const belowPipe = ["sh", "-c", 'mkfifo pipe && mkdir below && cd below && exec "$@"', "sh"];
+    for (const text of ["1 1 200", "2 6 50 d", "3 200 5", "4 20 30 de"]) {
+      const given = text.split(" ");
+      const expected = await run([bunExe(), sourceOf("random.mjs"), ...given.slice(0, 3)]);
+      expect(await run([...belowPipe, output, ...given])).toEqual({ ...expected, exitCode: 0 });
+    }
+  });
+
   test("only a helper is bound to a core", async () => {
     for (let n = 0; n < 30; n++) expect(await run([await late(), "cores"])).toEqual(printed("0"));
   });

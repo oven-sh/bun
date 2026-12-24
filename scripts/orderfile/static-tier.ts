@@ -10,7 +10,8 @@
  *
  * It compiles and runs the package's benchmarks and test programs, which takes
  * some minutes. A name that a later build lacks is ignored, so a stale list only
- * costs resident pages.
+ * costs resident pages. On x64, use a processor with AVX-512 VBMI2: a few functions
+ * of the runtime are entered on no other.
  */
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";

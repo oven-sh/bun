@@ -610,6 +610,24 @@ export function clustersOf(startup: string[], later: string[], alone: string[][]
   ].map(names => names.filter(name => seen.size < seen.add(name).size));
 }
 
+/** The namespaces of simdutf and of Highway for current x64 processors, as they are mangled. */
+const PROCESSORS = [
+  ["7simdutf7haswell", "7simdutf7icelake"],
+  ["3bun6N_AVX2", "3bun6N_AVX3", "3bun9N_AVX3_DL", "3bun10N_AVX3_SPR", "3bun11N_AVX3_ZEN4"],
+];
+
+/**
+ * A trace only has the version of a function for the processor that it was made on.
+ * On any other, each of those would keep pages of its own resident.
+ */
+export function forEachProcessor(name: string): string[] {
+  for (const namespaces of PROCESSORS) {
+    const own = namespaces.find(namespace => name.includes(namespace));
+    if (own) return namespaces.map(other => name.replace(own, other));
+  }
+  return [name];
+}
+
 /** The list's names as `format` spells them. A Mach-O name with no underscore has no ELF spelling and stays as it is. */
 export function hintNames(list: HintList, format: ObjectFormat): string[] {
   if (list.format === format) return list.names;
@@ -1277,7 +1295,8 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     const notes: string[] = [];
     let clusters: string[][] = [];
     if (process.platform === "linux") {
-      const namesOf = (hints: string[]) => resolveHints(hints, [...symbols.values()].flat()).names;
+      const namesOf = (hints: string[]) =>
+        resolveHints(hints.flatMap(forEachProcessor), [...symbols.values()].flat()).names;
       const paragraphs = [STATIC_TIER_HINTS, STATIC_TIER_ENGINE_HINTS].map(path => readParagraphs(path).map(namesOf));
       const [alone, withEngine] = [paragraphs[0]!.flat(), paragraphs[1]!.flat()];
       clusters = clustersOf(order.slice(0, endOfStartup), order.slice(endOfStartup), paragraphs[0]!, withEngine);

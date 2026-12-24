@@ -23,6 +23,7 @@ import { slash } from "../../../../scripts/build/shell.ts";
 import {
   clustersOf,
   demangleRust,
+  forEachProcessor,
   gatherNames,
   generateOrderFile,
   hintNames,
@@ -453,6 +454,25 @@ describe("order file hints", () => {
     const paragraphs = readParagraphs(join(String(dir), "list.hints"));
     const clusters = clustersOf(["x", "f", "c", "a"], ["y", "g", "d"], paragraphs, ["f", "h", "g"]);
     expect(clusters.map(names => names.join(" "))).toEqual(["b a c", "f x", "d e", "g h y"]);
+  });
+
+  it("places a function for other processors than the one it was traced on", () => {
+    const [haswell, icelake, westmere] = ["7haswell", "7icelake", "8westmere"].map(
+      name => `_ZNK7simdutf${name}14implementation14validate_asciiEPKcm`,
+    );
+    const [avx2, zen4] = ["6N_AVX2", "11N_AVX3_ZEN4"].map(name => `_ZN3bun${name}15IndexOfCharImplEPKhmh`);
+    const current = [avx2, haswell, icelake, "main", westmere, zen4];
+    for (const traced of [
+      [haswell, "main", avx2],
+      [icelake, "main", zen4],
+    ])
+      expect(resolveHints(traced.flatMap(forEachProcessor), current).names).toEqual([
+        haswell,
+        icelake,
+        "main",
+        avx2,
+        zen4,
+      ]);
   });
 
   // Stands in for c++filt: what matters here is what happens to its output.

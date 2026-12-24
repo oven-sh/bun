@@ -4666,6 +4666,32 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([
+    ['{% include "a.html" with b=c %}'],
+    ["{# a comment that is too long #}"],
+    ['{{ a|default:"b c"|title }}'],
+    ['<%= a("b  c", d, e) %>'],
+    ["<%// a comment that is long\n  b(c, d, e, f) %>"],
+  ])("neither breaks nor joins lines in a tag of a template language in HTML: %j", async tag => {
+    const result = await format({ "a.html": `<p>one two ${tag} three</p>\n` }, ["--print-width=20"], {
+      reads: ["a.html"],
+    });
+    expect(result.files).toEqual({ "a.html": `<p>\n  one two\n  ${tag}\n  three\n</p>\n` });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("leaves a tag of a template language between attributes as it is, and measures the last line of a tag", async () => {
+    const files = {
+      "a.html": '<option value="1" {% if a == b %}selected{% endif %}>c</option>\n',
+      "b.html":
+        '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %} id="a"\n/>\n',
+      "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats MDX like Prettier, with and without an .oxfmtrc.json", async () => {
     const files = { "a.mdx": "import   A from 'a'\n\n#   b\n\n<A   c='d'/>\n" };
     const printed = 'import A from "a";\n\n# b\n\n<A c="d" />\n';

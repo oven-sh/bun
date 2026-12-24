@@ -4,8 +4,8 @@ use super::ast::{Attribute, Flags, Id, Kind, StartTagComment, Tree};
 use super::cursor::{Cursor, Target};
 use super::tag::Tags;
 use super::utilities::{
-    html_split, html_trim_preserve_indentation, is_pre_like, is_script_like_tag, is_text_like,
-    min_indentation, should_unquote_attribute_value, unescape_quote_entities,
+    html_trim_preserve_indentation, is_pre_like, is_script_like_tag, is_text_like, min_indentation,
+    should_unquote_attribute_value, unescape_quote_entities,
 };
 use super::writer::Writer;
 use super::{Options, Parser};
@@ -287,13 +287,14 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         }
         // The first and last parts of the `fill` include the borrowed markers. A single part isn't a `fill`: `cleanDoc`
         // unwraps it in a JavaScript template, where the part can be more than a string.
-        let is_fill = html_split(value).nth(1).is_some();
+        let words = || Words::new(value, self.options.parser == Parser::Html);
+        let is_fill = words().nth(1).is_some();
         if is_fill {
             self.out.start_fill();
             self.out.start_item();
         }
         self.out.built_text(|out| tags.opening_tag_prefix(id, out));
-        for (index, word) in html_split(value).enumerate() {
+        for (index, word) in words().enumerate() {
             if index > 0 {
                 self.out.end_item();
                 self.out.start_item();
@@ -301,7 +302,18 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 self.out.end_item();
                 self.out.start_item();
             }
-            self.out.text(word);
+            // What comes after the word has to fit on its last line.
+            match strings::last_index_of_char(word, b'\n').filter(|_| is_fill) {
+                Some(at) => {
+                    self.out.text(&word[..=at]);
+                    for _ in 0..2 {
+                        self.out.end_item();
+                        self.out.start_item();
+                    }
+                    self.out.text(&word[at + 1..]);
+                }
+                None => self.out.text(word),
+            }
         }
         self.out.built_text(|out| tags.closing_tag_suffix(id, out));
         if is_fill {
@@ -701,6 +713,8 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         } else {
             self.out.line();
         }
+        let end_of_attributes = attributes.last().map_or(0, |it| it.span.end);
+        let can_have_tags = options.parser == Parser::Html && comments.is_empty();
         // In source order.
         let (mut attributes, mut comments) =
             (attributes.iter().peekable(), comments.iter().peekable());
@@ -723,6 +737,12 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 }
             }
             match next {
+                // The words of `{% if a == b %}c{% endif %}` aren't attributes.
+                InStartTag::Attribute(attr) if can_have_tags && Words::is_tag_in(&attr.name) => {
+                    let rest = attr.span.start as usize..end_of_attributes as usize;
+                    self.out.text(&options.original_text[rest]);
+                    break;
+                }
                 InStartTag::Attribute(attr) if ignored.has(attr) => {
                     self.out.text(attr.span.of(options.original_text))
                 }
@@ -804,5 +824,72 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 self.out.token("\"");
             }
         }
+    }
+}
+
+/// Like `html_split`, but a tag of a template language is one word, as it's written: Django doesn't accept a line break
+/// in `{% a %}`, and `<% // a` needs the one that ends the comment.
+struct Words<'t> {
+    rest: Option<&'t [u8]>,
+    /// For each of [`Words::TAGS`], false once it's known not to be closed in `rest`.
+    may_be_closed: [bool; 4],
+    /// How much of the text is left after the last `{{ a }}` that isn't one word. No tag starts inside it.
+    after_interpolation: usize,
+}
+
+impl<'t> Words<'t> {
+    const TAGS: [(&'static [u8], &'static [u8]); 4] = [
+        (b"{%", b"%}"),
+        (b"{#", b"#}"),
+        (b"{{", b"}}"),
+        (b"<%", b"%>"),
+    ];
+
+    /// True if a tag starts in `text`.
+    fn is_tag_in(text: &[u8]) -> bool {
+        (Self::TAGS.iter()).any(|(opening, _)| strings::contains(text, opening))
+    }
+
+    fn new(text: &'t [u8], has_tags: bool) -> Self {
+        Words {
+            rest: Some(text),
+            may_be_closed: [has_tags; 4],
+            after_interpolation: usize::MAX,
+        }
+    }
+}
+
+fn has_whitespace_to_collapse(text: &[u8]) -> bool {
+    strings::contains_char(text, b'\n') || strings::contains(text, b"  ")
+}
+
+impl<'t> Iterator for Words<'t> {
+    type Item = &'t [u8];
+
+    fn next(&mut self) -> Option<&'t [u8]> {
+        let text = self.rest?;
+        let mut end = 0;
+        while let Some(&byte) = text.get(end).filter(|it| !it.is_ascii_whitespace()) {
+            end += 1;
+            if !matches!(byte, b'{' | b'<') || text.len() - end > self.after_interpolation {
+                continue;
+            }
+            let tag = (Self::TAGS.iter()).position(|it| text[end - 1..].starts_with(it.0));
+            if let Some(tag) = tag.filter(|it| self.may_be_closed[*it]) {
+                let (opening, closing) = Self::TAGS[tag];
+                let inside = &text[end + 1..];
+                match strings::index_of(inside, closing) {
+                    // An interpolation of a framework, where any whitespace is like one space.
+                    Some(len) if opening == b"{{" && has_whitespace_to_collapse(&inside[..len]) => {
+                        self.after_interpolation = inside.len() - len;
+                    }
+                    Some(len) => end += 1 + len + closing.len(),
+                    None => self.may_be_closed[tag] = false,
+                }
+            }
+        }
+        let (word, after) = text.split_at(end);
+        self.rest = (!after.is_empty()).then(|| after.trim_ascii_start());
+        Some(word)
     }
 }

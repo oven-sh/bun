@@ -64,16 +64,16 @@ console.log(count, peak() < 100);`,
   );
 
   test.each(["inference", "parts", "closed"])(
-    "the holes of long arrays stay below a limit, --without %s",
+    "the holes of long arrays stay far below a limit, --without %s",
     async without => {
       using cwd = tempDir("bun-static-peaks", {
         "main.mjs": `${PEAK}
 const pages = Array.from({ length: 200 }, (_, n) => [0.5, n]);
 for (const page of pages) page.length = parseInt("100000" + process.argv.length);
-console.log(pages.every((page, n) => page[1] === n && page.length === 1000002), peak() < 200);`,
+console.log(pages.every((page, n) => page[1] === n && page.length === 1000002), peak() < 100);`,
       });
       await build(cwd, "--without", without);
-      expect(await run(cwd, "env", "BUN_STATIC_MEMORY_MB=256", "./main")).toBe("true true\n");
+      expect(await run(cwd, "env", "BUN_STATIC_MEMORY_MB=512", "./main")).toBe("true true\n");
     },
     300_000,
   );

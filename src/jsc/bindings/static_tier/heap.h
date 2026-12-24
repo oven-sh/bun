@@ -621,16 +621,27 @@ NO_ROOT u64 gathered_length;
 // The latest array that was padded for that reason. Its storage may have been freed, so what is there is only a hint.
 NO_ROOT struct { P data; u64 length; } trusted_padding;
 INLINE void note_padding(P a, u64 length) { if (UNLIKELY(length > FREELY_PADDED) && length == trusted_padding.length) trusted_padding.data = DATA(a); }
+// How often such an array has stayed empty.
+NO_ROOT u32 wasted_paddings;
 UNSANITIZED RARE B was_padding_used(void) {
   auto [data, length] = trusted_padding;
-  for (u64 n = 1; data && n < 64; n++) if (V x = ((V*)data)[length * n / 64]; x && x != HOLE) return true;
-  return !data;
+  u32 holes = 0, elements = 0;
+  // A program may only mark the middle or the like.
+  for (u64 n = 1; data && n < 64; n++) if (V x = ((V*)data)[length * n / 64 + 1009]) x == HOLE ? holes++ : elements++;
+  return !data || elements > 1 || (wasted_paddings += !!holes, false);
 }
-// Holes may take about half of the memory that the process is allowed.
+// After each of those, eight times as many lengths in a row have to be meant as room.
+static void note_gathering(u64 length) {
+  NO_ROOT u32 streak, latest;
+  streak = postponements - std::exchange(latest, postponements) > 1 ? 1 : streak + 1;
+  if (streak >> 3 * std::min(wasted_paddings, 10u)) gathered_length = length, trusted_padding = {};
+}
+// Holes may take a small part of the memory that the process is allowed. It may need the rest later.
 INLINE B has_memory_to_pad(u64 length) {
-  NO_ROOT u64 granted;
+  NO_ROOT u64 granted, refused;
   u64 total = state.used_pages * PAGE + 16 * length;
-  return total <= std::max(granted, 32ul << 20) || (has_memory_for(total) && (granted = total));
+  if (total > std::max(granted, 32ul << 20) && total <= refused - 1) (has_memory_for(12 * total) ? granted : refused) = total;
+  return total <= std::max(granted, 32ul << 20);
 }
 constexpr u64 HOLES_PER_ELEMENT = 512;
 static void array_expect(u64 length) { expected_length = length; }
@@ -652,7 +663,7 @@ static B stays_far(u64 length, u64 dense, u64 count) {
   if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
   // Looking for room takes too long to do it for each element. Only in parts may this collect.
   if (!HAS_PARTS) return (page_top * PAGE + 9 * length > HEAP_END - PAGE && (dense + count) % 4096) || lacks_pages_for(9 * length);
-  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return gathered_length = length, trusted_padding = {}, false;
+  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return note_gathering(length), false;
   return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
 }
 INLINE B is_far_length(P a, u64 length) { return UNLIKELY(length > FREELY_PADDED) && is_far_long_length(a, length); }
@@ -722,6 +733,9 @@ INLINE u64 regained_capacity(P a, u64 wanted) {
   if (wanted < 4ul * known.length) return wanted;
   return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
 }
+// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
+static B may_refuse_growth;
+static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
 OUTLINE void array_move(P a, u64 count, u32 size) {
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
@@ -731,6 +745,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
+    if (bytes > MAX_SMALL && UNLIKELY(may_refuse_growth) && !has_room(bytes)) return (void)allow_refusal(false);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);

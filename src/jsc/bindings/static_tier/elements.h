@@ -82,6 +82,7 @@ template<typename T> OUTLINE void sort_many(T* items, u64 count) {
     return;
   }
   u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= 1 << 28 ? count : (1 << 18) / sizeof(T);
+  if (lacks_pages_for(room * sizeof(T))) room = std::min(room, (1 << 17) / sizeof(T));
   T* spare = (T*)alloc(room * sizeof(T));
   room == count ? sort_by_digits(items, spare, count) : sort_in_parts(items, count, { spare, room }, STRESSING ? stress.below(20) : 40);
   dealloc((P)spare);
@@ -111,9 +112,10 @@ static void text_order(P order, P list) {
     if (P s = R_P(item.text); wide) for (u64 n = 0; n < 4; n++) item.start = item.start << 16 | (n < LEN(s) ? str_code(s, n) : 0);
     else item.start = __builtin_bswap64(UNTYPED(u64, CHARS(s))) & (LEN(s) < 8 ? ~(~0ul >> 8 * LEN(s)) : ~0ul);
   auto is_before = [](const Item& a, const Item& b) { return a.start != b.start ? a.start < b.start : (str_compare(R_P(a.text), R_P(b.text)) ?: (i64)a.position - b.position) < 0; };
-  if (count >= 256) radix_sort(items, count, [](const Item& item) { return item.start; });
+  B by_digits = count >= 256 && !lacks_pages_for(count * sizeof(Item));
+  if (by_digits) radix_sort(items, count, [](const Item& item) { return item.start; });
   for (Item *from = items, *to; from < end; from = to) {
-    to = count < 256 ? end : std::find_if(from, end, [=](const Item& item) { return item.start != from->start; });
+    to = !by_digits ? end : std::find_if(from, end, [=](const Item& item) { return item.start != from->start; });
     if (!std::is_sorted(from, to, is_before)) std::sort(from, to, is_before);
   }
   for (u64 n = 0; n < count; n++) UNTYPED(u32, DATA(order) + 4 * n) = items[n].position;

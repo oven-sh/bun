@@ -324,7 +324,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(str_offset, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
   X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) \
-  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
+  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(allow_refusal, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_can_be_flat, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
   X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) \
   X(array_grow, writes) X(array_trim, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \

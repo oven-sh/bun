@@ -33,7 +33,8 @@ struct Bridge {
   // A number, or a string or buffer.
   struct Item { f64 number; P pointer; };
   struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
-  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round; };
+  // It is new until it has been looked up.
+  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round : 63, is_new : 1; };
   struct Weakened { u32 id; B is_isolated; JSObject* address; JSC::Weak<JSObject> object; };
 
   // Where objects of one structure have a key, in themselves or in their prototype. For a method, also what the program has in its place.
@@ -228,8 +229,8 @@ static JSValue static_id(JSObject* o) {
 }
 static JSObject* hold_wrapper(Bridge::Wrapper& entry) {
   JSObject* o = entry.object.get();
-  if (o && std::exchange(entry.round, BRIDGE.round) != BRIDGE.round) BRIDGE.recently_sent.constructAndAppend(BRIDGE.realm->vm(), o);
-  return o;
+  if (o && entry.round != BRIDGE.round) entry.round = BRIDGE.round, BRIDGE.recently_sent.constructAndAppend(BRIDGE.realm->vm(), o);
+  return entry.is_new = false, o;
 }
 // An addon has tied something to it, and would free that with it. So it stays until `mirror` finds that its object has no other owner.
 static void anchor_wrapper(JSObject* o) {
@@ -604,9 +605,10 @@ struct Message {
       if ((Tag)BRIDGE.outgoing[at].number != Tag::Record && (Tag)BRIDGE.outgoing[at].number != Tag::List) return value();
       JSObject* o = (Tag)number() == Tag::List ? (JSObject*)JSC::constructEmptyArray(realm, nullptr) : JSC::constructEmptyObject(realm);
       if (!o || (made.append(o), made.hasOverflowed())) die("out of memory");
-      // See PRINTED_ELEMENTS.
+      RETURN_IF_EXCEPTION(scope, {});
+      // See PRINTED_ELEMENTS. The wrapper also keeps those that are left out.
       f64 size = number();
-      if (size < 0) uncheckedDowncast<JSC::JSArray>(o)->setLength(realm, -size), size = 102;
+      if (size < 0) uncheckedDowncast<JSC::JSArray>(o)->setLength(realm, -size), BRIDGE.copied_bytes += 128 * (u64)-size, size = 102;
       return sizes.append(size), o;
     };
     next();
@@ -695,7 +697,7 @@ struct Message {
     JSC::Weak<JSObject> weak(o);
     auto& entry = BRIDGE.wrappers.add(table_key(id), Bridge::Wrapper {}).iterator->value;
     BRIDGE.weight += weight - entry.weight, BRIDGE.anchor_credit++;
-    return hold_wrapper(entry = { WTF::move(weak), weight, 0 });
+    return hold_wrapper(entry = { WTF::move(weak), weight, 0, false }), entry.is_new = true, o;
   }
 };
 // The first value is the name of the operation.
@@ -1288,6 +1290,21 @@ BINDING(addTask) { return Natives::Guest::addTask(realm, ARGUMENT(0), ARGUMENT(1
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
 BINDING(reportRejections) { return uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->handleRejectedPromises(), JSC::jsUndefined(); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
+// Takes a value that has just arrived, and that no code has seen. If its wrapper was made for that, it counts as collected.
+BINDING(release) {
+  JSObject* o = ARGUMENT(0).getObject();
+  JSValue id = o && handler_of(o) ? static_id(o) : JSC::jsUndefined();
+  auto found = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(table_key(id.asNumber())) : BRIDGE.wrappers.end();
+  if (found == BRIDGE.wrappers.end() || !found->value.is_new || found->value.object.get() != o || BRIDGE.anchored.contains(found->key)) return JSC::jsUndefined();
+  auto& held = BRIDGE.recently_sent;
+  for (u64 n = held.size(), left = 256; n-- && left--;) {
+    if (held[n].get() != o) continue;
+    held[n].swap(held.last()), held.removeLast();
+    found->value.object.clear(), BRIDGE.weight -= std::exchange(found->value.weight, 0), BRIDGE.collected.append(found->key);
+    break;
+  }
+  return JSC::jsUndefined();
+}
 // Changes whenever static code has run.
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 // Asks for a call of `follow` behind the message that is being read.
@@ -1478,7 +1495,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(reserveTimer) X(callForTimer) X(forgetChange)
+  X(observe) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(reserveTimer) X(callForTimer) X(forgetChange) X(release)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
 #undef X

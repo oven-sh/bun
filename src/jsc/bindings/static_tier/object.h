@@ -153,8 +153,8 @@ OUTLINE void tray_delete(TableRef*, Key), end_tray(TableRef*);
 // For the elements of an array.
 INLINE void need_table(TableRef* ref) { if (ref->table && is_tray(TABLE(ref))) end_tray(ref); }
 
-// "key_hash" with more bits above its 25, which a large index needs.
-INLINE u32 long_key_hash(Key key) { return key * 0x9e3779b1ul >> 7; }
+// "key_hash" with more bits above its 25, which a large index needs. Any more, and its words would pass for addresses.
+INLINE u32 long_key_hash(Key key) { return key * 0x9e3779b1ul >> 7 & (MAX_LENGTH - 1); }
 INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : long_key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
 // The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.

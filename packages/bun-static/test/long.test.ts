@@ -184,6 +184,15 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
     TIMEOUT,
   );
 
+  test.skipIf(IS_SANITIZED)(
+    "a closure on the stack does not keep one",
+    async () => {
+      using cwd = await build("dropped", "inference");
+      expect(await run(cwd, "./main")).toBe("-1 true\n-1 true\n-1 true");
+    },
+    TIMEOUT,
+  );
+
   test(
     "a server adds up a body and sends it back",
     async () => {

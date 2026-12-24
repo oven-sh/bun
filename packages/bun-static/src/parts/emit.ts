@@ -3516,8 +3516,8 @@ export class PartEmitter {
     const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length} 1`);
     const fill = () => {
       this.#store(this.#word((1 << 31) | TAG.function), slot, 0);
-      // Nothing but the collector reads its Body.
-      for (const offset of [4, 12]) this.#store(this.#int(0), slot, offset);
+      // Nothing but the collector reads its Body. In front of a zero, the header would pass for an address in a huge string. See "is_stray".
+      (this.#store(this.#int(8), slot, 4), this.#store(this.#int(0), slot, 12));
       this.#store(this.#op("Trunc", this.#address(`i${i.x}`)), slot, 20);
       captures.forEach((v, n) => this.#store(this.#as(v, "V"), slot, CAPTURES + 8 * n));
     };

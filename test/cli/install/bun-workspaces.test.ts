@@ -5585,7 +5585,7 @@ describe("the git and github dependencies that bun.lock has already resolved", (
     expect(downloads).toEqual([download, download]);
   });
 
-  test.concurrent.each(["add ../../two", "remove one"])(
+  test.concurrent.each(["add ../../two", "remove one", "update one"])(
     "stay on their commit after the branch moved: bun %s",
     async command => {
       let head = "aaaaaaa";

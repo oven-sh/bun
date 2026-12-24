@@ -1788,15 +1788,27 @@ impl Diff {
             return;
         }
         let from = pm.lockfile.packages.items_dependencies()[from_id];
-        if pm.to_update {
+        if pm.to_update
+            && (pm.update_requests.is_empty()
+                || pm.is_update_request(to.name_hash, pm.lockfile.str(&to.name)))
+        {
             return Self::keep_while_refreshing(pm, from_id, from, to.dependencies);
         }
         for to_i in to.dependencies.ids() {
             let lockfile = &*pm.lockfile;
             let buf = lockfile.buffers.string_bytes.as_slice();
             let to_dep = &lockfile.buffers.dependencies[to_i];
+            let is_updated = |locked: PackageID| {
+                pm.to_update
+                    && (pm.is_update_request(to_dep.name_hash, to_dep.name.slice(buf))
+                        || pm.is_update_request(
+                            lockfile.packages.items_name_hash()[locked],
+                            lockfile.packages.items_name()[locked].slice(buf),
+                        ))
+            };
             let kept = Self::locked_for(lockfile, from, to_dep, |from_dep, locked| {
-                lockfile.packages.items_resolution()[locked].tag != ResolutionTag::Folder
+                !is_updated(locked)
+                    && lockfile.packages.items_resolution()[locked].tag != ResolutionTag::Folder
                     && ((Dependency::eql(to_dep, from_dep, buf, buf)
                         && !Self::locked_version_is_out_of_range(
                             lockfile,
@@ -1810,6 +1822,9 @@ impl Diff {
             if let Some(locked) = kept {
                 pm.lockfile.buffers.resolutions[to_i] = locked.into();
             }
+        }
+        if pm.to_update {
+            Self::keep_while_refreshing(pm, from_id, from, to.dependencies);
         }
     }
 

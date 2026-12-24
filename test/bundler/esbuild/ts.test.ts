@@ -749,6 +749,25 @@ describe("bundler", () => {
       api.expectFile("/out.js").toBe("module.exports = 1;\n");
     },
   });
+  itBundled("ts/NestedNamespaceAboveItsEnum", {
+    files: {
+      "/entry.ts": /* ts */ `
+        namespace A {
+          export namespace B { export const y = 1 }
+          export enum B { X = 2 }
+          namespace C { export const y = 3 }
+          enum C { X = 4 }
+          enum D { X = 5 }
+          namespace D { export const y = 6 }
+          console.log(JSON.stringify([B, C, D]))
+        }
+      `,
+    },
+    run: ["/out.js", "/entry.ts"].map(file => ({
+      file,
+      stdout: '[{"2":"X","y":1,"X":2},{"4":"X","y":3,"X":4},{"5":"X","X":5,"y":6}]',
+    })),
+  });
   itBundled("ts/ImportEqualsEliminationTest", {
     files: {
       "/entry.ts": /* ts */ `

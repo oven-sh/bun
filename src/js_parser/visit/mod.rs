@@ -1448,12 +1448,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut preprocessed_enums: ListManaged<'a, &'a [Stmt]> = ListManaged::new_in(p.arena);
             if p.has_enum_stmts {
                 let old_next_child = p.current_scope.next_child;
+                // The "let" has to go with the namespace if that is above the enum that it merges with.
+                let mut left_to_namespaces: Vec<Ref> = Vec::new();
                 for stmt in stmts.iter_mut() {
-                    if matches!(stmt.data, StmtData::SEnum(_)) {
-                        let mut temp = ListManaged::new_in(p.arena);
-                        p.visit_and_append_stmt(&mut temp, stmt);
-                        preprocessed_enums.push(temp.into_bump_slice());
+                    match stmt.data {
+                        StmtData::SEnum(_) => {
+                            let mut temp = ListManaged::new_in(p.arena);
+                            p.visit_and_append_stmt(&mut temp, stmt);
+                            preprocessed_enums.push(temp.into_bump_slice());
+                        }
+                        StmtData::SNamespace(namespace) if !p.is_in_module_scope() => {
+                            let name =
+                                js_ast::symbol::follow_symbols(&p.symbols, namespace.name.ref_);
+                            if p.emitted_namespace_vars.insert(name, ()).is_none() {
+                                left_to_namespaces.push(name);
+                            }
+                        }
+                        _ => {}
                     }
+                }
+                for name in left_to_namespaces {
+                    p.emitted_namespace_vars.remove(&name);
                 }
                 p.current_scope.next_child = old_next_child;
             }

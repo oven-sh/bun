@@ -638,6 +638,8 @@ pub(crate) struct H2FrameParser {
     /// `inbound_tail` has bytes that wait for `read_held_input`, whose task is queued.
     holds_input: Cell<bool>,
     held_input_read_in_drain: Cell<u64>,
+    /// The size of `inbound_tail` while `us_socket_holds_frames` lets that wait, otherwise 0.
+    held_in_pause: Cell<usize>,
     /// `engine.receive()` is on the stack, so events go to `deferred`.
     receiving: Cell<bool>,
     deferred: JsCell<VecDeque<Deferred>>,
@@ -2246,6 +2248,7 @@ impl H2FrameParser {
 
     /// Feeds inbound bytes to the engine and keeps what follows the last complete frame for the next read.
     fn receive(&self, bytes: &[u8]) {
+        let has_held = self.held_in_pause.take() > 0;
         if self.draining.get() != Draining::No {
             return;
         }
@@ -2264,8 +2267,21 @@ impl H2FrameParser {
         }
         self.begin_batch();
         loop {
+            let mut held = 0;
+            if (has_held || self.outbound_queue_size.get() > 0) && self.holds_frames() {
+                if direct {
+                    owned.extend_from_slice(&bytes[pos..]);
+                    direct = false;
+                    pos = 0;
+                }
+                held = owned.len() - pos - self.engine.admit_in_pause(&mut owned[pos..]);
+            }
             let feed = {
-                let input: &[u8] = if direct { &bytes[pos..] } else { &owned[pos..] };
+                let input: &[u8] = if direct {
+                    &bytes[pos..]
+                } else {
+                    &owned[pos..owned.len() - held]
+                };
                 // The engine still calls some JS directly (streamStart, a JS transport's onWrite). Don't end it in a checkpoint.
                 let vm = self.global_this.bun_vm();
                 let _no_checkpoint = vm.enter_event_loop_scope_without_checkpoint();
@@ -2288,13 +2304,16 @@ impl H2FrameParser {
                 self.run_deferred();
                 break;
             }
-            if feed.end == FeedEnd::Drained && !pushed.is_empty() {
-                // The pushed bytes may complete a frame.
+            if feed.end == FeedEnd::Drained
+                && (!pushed.is_empty() || (held > 0 && feed.consumed > 0))
+            {
+                // The pushed bytes may complete a frame, and a pause admits one at a time.
                 continue;
             }
             let stopped = self.left_exception.get() || self.draining.get() != Draining::No;
             if feed.end == FeedEnd::Drained || stopped {
                 // The engine parsed every complete frame or has to stop. Keep the rest for the next read.
+                self.held_in_pause.set(held);
                 self.inbound_tail.set(if direct {
                     bytes[pos..].to_vec()
                 } else {
@@ -4026,13 +4045,21 @@ impl H2FrameParser {
         self.read_held_input()
     }
 
-    /// A number that changes when the peer opens a stream or sends data. 0 unless data is queued.
-    pub(crate) fn demand_if_behind(&self) -> u32 {
-        let mut copy = self.engine.recv_window.get();
-        match self.outbound_queue_size.get() {
-            0 => 0,
-            _ => (self.engine.last_stream_id.get() << 16) | (copy.take_update() & 65535),
+    /// Of the input that a pause holds back, or of the data that is queued.
+    pub(crate) fn waiting_bytes(&self, is_input: bool) -> usize {
+        match is_input {
+            true => self.held_in_pause.get(),
+            false => self.queued_data_size.get() as usize,
         }
+    }
+
+    fn holds_frames(&self) -> bool {
+        self.engine.role.get() == Role::Server
+            && match self.native_socket.get_if_heard() {
+                BunSocket::Tcp(socket) => socket.get().socket.get().holds_frames(),
+                BunSocket::Tls(socket) => socket.get().socket.get().holds_frames(),
+                BunSocket::None => false,
+            }
     }
 
     pub(crate) fn on_native_writable(&self) {
@@ -4193,6 +4220,7 @@ impl H2FrameParser {
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
             held_input_read_in_drain: Cell::new(u64::MAX),
+            held_in_pause: Cell::new(0),
             receiving: Cell::new(false),
             deferred: JsCell::new(VecDeque::new()),
             pending_push: Cell::new(0),

@@ -46,7 +46,7 @@ const flushing = [];
 let pass = 1;
 /** Since the last turn of the event loop. Streams of the program need no such turn to answer, so the third pass waits for one. */
 let passesInRow = 0;
-/** The sessions with frames that wait for the end of a pause. See admitsOwnSession in StaticAdmission.h. */
+/** The sessions with frames that wait for the end of a pause. See admitsWindow in StaticAdmission.h. */
 const postponing = new Set();
 const MAX_POSTPONED = 64 * 1024;
 

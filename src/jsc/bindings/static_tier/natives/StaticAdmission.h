@@ -158,10 +158,10 @@ static bool admits(int fd, bool isListener)
 
 // By descriptor, for HTTP/2.
 struct Session {
-    // If it is the tier's and has output waiting, how much more input is little beside that. Otherwise 0.
+    // If it is the tier's, the argument for admitsWindow.
     int share = 0;
-    uint32_t demandBeforePause = 0;
-    MonotonicTime pausedAt;
+    // If it is the engine's, when its held frames last had their turn.
+    MonotonicTime resumedAt;
 };
 static Vector<Session>* sessions;
 static bool hasSession(int fd) { return sessions && std::cmp_less(fd, sessions->size()); }
@@ -178,7 +178,7 @@ static void noteBehind(int fd, int share)
     if (fd >= 0 && (share || hasSession(fd)))
         sessionOf(fd).share = share;
 }
-// What a read asks for only shows afterwards. So all of those in one pause may take an eighth of what is left.
+// Beyond their shares, all reads of one pause may take an eighth of what is left.
 static bool hasRoomToSpare()
 {
     static MonotonicTime since;
@@ -190,24 +190,15 @@ static bool hasRoomToSpare()
         least = left - std::max<int64_t>(left / 8, 512 << 10);
     return left >= least;
 }
-// The output of HTTP/2 only goes on after input. So a pause spares a client that has some waiting, until it asks for more.
-// The second is a number that changes when it opens a stream or sends data. That is 0 if no output waits.
-NEVER_INLINE static bool admitsWindow(int fd, uint32_t demand)
+// The output of HTTP/2 only goes on after input. So a client that has some waiting is read in a pause, and its session holds back all but the windows.
+// The second is how much more input is little beside that output. It is 0 if none waits, or if too much has been held back.
+NEVER_INLINE static bool admitsWindow(int fd, int share)
 {
     int unread = 0;
-    if (!demand || !pausedAt || !hasRoomToSpare() || ioctl(fd, FIONREAD, &unread) || unread >= 16 << 10)
-        return false;
-    auto& session = sessionOf(fd);
-    if (std::exchange(session.pausedAt, pausedAt) != pausedAt)
-        session.demandBeforePause = demand;
-    return demand == session.demandBeforePause && (hasAdmitted = true);
-}
-// The tier's own sessions take the windows out of what they read in a pause, and hold back the rest.
-NEVER_INLINE static bool admitsOwnSession(int fd)
-{
-    int unread = 0, share = sessionOf(fd).share;
     return share && pausedAt && !ioctl(fd, FIONREAD, &unread) && (unread <= share || (unread < 16 << 10 && hasRoomToSpare())) && (hasAdmitted = true);
 }
+// As in sessions.js.
+static int shareOf(int64_t output, int64_t held) { return output && held < 64 << 10 ? std::max<int64_t>(std::min<int64_t>(output / 64, 64 << 10) - held, 1) : 0; }
 
 // The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.
 NEVER_INLINE static bool admitsRest(int fd, uint32_t turn)

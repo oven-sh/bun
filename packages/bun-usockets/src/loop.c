@@ -844,6 +844,10 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
     return 1;
 }
 
+int us_socket_holds_frames(struct us_socket_t *s) {
+    return !us_socket_is_closed(s) && !us_internal_admits(s->group->loop, &s->p, LIBUS_ABOUT_FRAMES);
+}
+
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:

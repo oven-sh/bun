@@ -222,6 +222,44 @@ static int64_t connectionCount()
     return (clients ? clients->bitCount() : 0) + std::max(polls(loopOfLodger), polls(Network::servingInEngine));
 }
 
+// It is not the client that is idle.
+static void putOffTimeout(us_socket_t* socket) { socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2); }
+// Whether a session of HTTP/2 in the engine may have frames that wait for the end of a pause. And one of those whose client has gone, or -1.
+static bool engineHoldsFrames;
+static int endingHolder = -1;
+static void noteHeldFrames(us_socket_t* socket)
+{
+    Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
+    engineHoldsFrames = Admission::hasHeldFrames = true;
+}
+// Before the engine waits. They take turns.
+NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
+{
+    auto holds = [](us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true); };
+    Vector<std::pair<MonotonicTime, us_socket_t*>> holders;
+    for (auto* group = loop->data.head; group; group = group->next)
+        for (auto* socket = group->head_sockets; socket; socket = socket->next)
+            if (holds(socket) && !us_socket_is_shut_down(socket))
+                holders.append({ Admission::sessionOf(socket->p.state.fd).resumedAt, socket });
+    std::ranges::sort(holders, {}, [](auto& holder) { return holder.first.secondsSinceEpoch().value(); });
+    int ending = std::exchange(endingHolder, -1);
+    auto turn = turns;
+    engineHoldsFrames = !holders.isEmpty();
+    // A handler that runs the loop may free the others.
+    for (size_t n = 0; n < holders.size() && turn == turns; n++) {
+        auto* socket = holders[n].second;
+        if (!holds(socket))
+            continue;
+        if (int fd = socket->p.state.fd; fd == ending || (isTheirTurn && !Admission::isOrGetsPaused())) {
+            char nothing = 0;
+            Admission::sessionOf(fd).resumedAt = MonotonicTime::now(), Admission::hasAdmitted = true;
+            us_dispatch_data(socket, &nothing, 0);
+        } else
+            noteHeldFrames(socket);
+    }
+    us_wakeup_loop(loop);
+}
+
 static int admitsPoll(us_poll_t* poll, int isBroken)
 {
     // Further batches would bring the same ones again.
@@ -229,17 +267,21 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return !Admission::hasRefused;
     int type = us_internal_poll_type(poll);
     auto* socket = reinterpret_cast<us_socket_t*>(poll);
+    if (isBroken == LIBUS_ABOUT_FRAMES) {
+        bool mayWait = type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
+        return !mayWait || !Admission::isOrGetsPaused() || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
+    }
+    // Those frames come before the end, for one client in each turn.
+    if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket) && bsd_peer_ended(poll->state.fd)) [[unlikely]]
+        return endingHolder = poll->state.fd, Admission::hasRefused = true, false;
     if (isBroken)
         return type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admitsRest(poll->state.fd, turns);
     if (type == POLL_TYPE_SEMI_SOCKET)
         return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
     if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
         return true;
-    if (Admission::admitsWindow(poll->state.fd, Network::demandIfBehind(socket)))
-        return true;
-    // It is not the client that is idle.
-    socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2);
-    return false;
+    int share = Admission::shareOf(Network::waitingBytes(socket, false), Network::waitingBytes(socket, true));
+    return Admission::admitsWindow(poll->state.fd, share) || (putOffTimeout(socket), false);
 }
 using Admission::noteBehind;
 // Whether a session of HTTP/2 is to hold back the requests and the data that it has read.
@@ -256,7 +298,7 @@ static uint32_t admitted(int fd, uint32_t events)
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
     if (!mayWait || Admission::admits(fd, false))
         return events;
-    return Admission::hasSession(fd) && Admission::admitsOwnSession(fd) ? events : events & ~POLLIN;
+    return Admission::hasSession(fd) && Admission::admitsWindow(fd, Admission::sessionOf(fd).share) ? events : events & ~POLLIN;
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
@@ -316,7 +358,13 @@ void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
     if (!std::exchange(loopOfEngine, uws_get_loop()))
-        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop), beginTick(loop); });
+        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
+            bool wasPaused = !!Admission::pausedAt;
+            lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
+            if (engineHoldsFrames) [[unlikely]]
+                resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
+            beginTick(loop);
+        });
 }
 
 bool isServing()

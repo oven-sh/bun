@@ -95,7 +95,8 @@ function moveListeners(target, real, usual, count = 0) {
 }
 function moveEntry(target, entry) {
   const { type, callback, capture, once, passive, resists, signal } = entry;
-  const options = { capture, once, passive, signal: undefined, $kResistStopPropagation: resists };
+  if (resists) return void engine("addResistingListener", target.$$real, type, callback, once);
+  const options = { capture, once, passive, signal: undefined };
   // Otherwise it is about to remove the listener.
   if (
     signal &&
@@ -246,6 +247,8 @@ provideClass(
         !(signal === undefined || isStaticSignal(signal))
       ) {
         if (options?.$kFollows && addAbortAlgorithm(this, callback)) return;
+        if (options?.$kResistStopPropagation)
+          return void engine("addResistingListener", this, type, callback, !!options.once);
         if (arguments.length < 2) return forward(EventTarget.prototype.addEventListener, this);
         return $unsupported("these arguments");
       }
@@ -276,6 +279,8 @@ provideClass(
     },
     dispatchEvent(event) {
       if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null) {
+        // What a listener throws is reported from here, and an overflow in that would end the process.
+        $needStack();
         event.$$event.isTrusted = false;
         const goesOn = dispatch(this, event);
         if (__mentions.vm) stopIfAsked();
@@ -414,6 +419,8 @@ function announceAbort(signal) {
 }
 function abortSignal(signal, reason) {
   if (signal.$$aborted) return;
+  // As in dispatchEvent.
+  if (signal.$$listeners.length) $needStack();
   [signal.$$aborted, signal.$$abortReason] = [true, reason];
   announceAbort(signal);
 }

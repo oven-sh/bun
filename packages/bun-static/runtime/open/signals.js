@@ -43,6 +43,7 @@ function listenersChanged(target) {
 function abortSignal(signal, reason) {
   "use shared";
   if (signal.$$aborted) return;
+  if (signal.$$listeners.length || signal.$$isSource) $needStack();
   (markAborted(signal, reason), announceAbort(signal));
   if (signal.$$isSource) announceDependents(signal);
 }

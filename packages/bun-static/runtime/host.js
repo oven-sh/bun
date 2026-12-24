@@ -115,6 +115,7 @@ function answer() {
 }
 function throwAnswer(reply) {
   "use shared";
+  if (__open && $c_host_is_stopping()) throw "Script execution was terminated";
   const error = $c_str_slice(reply, 0, $c_str_find(reply, " ", 0));
   const end = $c_str_find(reply, " ", error.length + 1);
   const code = $c_str_slice(reply, error.length + 1, end);

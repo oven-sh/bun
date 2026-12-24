@@ -79,6 +79,7 @@ function give(to, index, value, isSafe) {
   return !!isTaken;
 }
 function giveUnusual(to, index, value, isSafe) {
+  if (typeof value === "string") throw new RangeError("Out of memory");
   if (typeof value === "bigint") {
     if (!isSafe) return $sys.sqliteBind(to.id, index, BigInt.asIntN(64, value));
     if (to !== RESULT_OF_CALL) $sys.sqliteUnbind(to.id);

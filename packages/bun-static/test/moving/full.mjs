@@ -230,11 +230,11 @@ const cases = {
   },
   "encodings that are too long"() {
     const bytes = Buffer.alloc(1600 * MB);
+    for (const encoding of ["hex", "base64"])
+      assert.throws(() => bytes.toString(encoding), { code: "ERR_STRING_TOO_LONG" });
+    assert.throws(() => new StringDecoder("hex").write(bytes), { code: "ERR_STRING_TOO_LONG" });
     refuses(
-      () => bytes.toString("hex"),
-      () => bytes.toString("base64"),
       () => bytes.toBase64(),
-      () => new StringDecoder("hex").write(bytes),
       () => Bun.escapeHTML('"'.repeat(360 * MB)),
     );
   },

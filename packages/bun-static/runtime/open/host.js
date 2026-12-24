@@ -558,7 +558,7 @@ function serveObject(request, o, values) {
       return listDecorations(o);
   }
   // If the program deletes it, so must the copy.
-  if (__mentions.vm && isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
+  if (isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
   return !defineOwn(o, propertyKey(keyOnly(name)), descriptorAmong(values, 2));
 }
 function descriptorAmong(values, start) {

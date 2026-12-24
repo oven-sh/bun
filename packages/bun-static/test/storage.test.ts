@@ -233,6 +233,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  testOfLimits("SQLite refuses a text that is too long as UTF-8", () =>
+    expectOutput(
+      `import { Database } from "bun:sqlite";
+      const [db, text] = [new Database(":memory:"), "\\u3042".repeat(72e7 + process.argv.length)];
+      db.function("long", () => text);
+      for (const [sql, ...values] of [["select ?", text], ["select long()"]])
+        try {
+          db.query(sql).get(...values);
+        } catch (error) {
+          console.log(error.name, error.message);
+        }
+      console.log(db.query("select ?").values("short").join());`,
+      "RangeError Out of memory\nRangeError Out of memory\nshort\n",
+    ),
+  );
+
   testOfLimits("a Blob that only the engine has room for is written without a copy", async () => {
     await expectOutput(
       `const blob = new Blob([...Array(600).fill(Buffer.alloc(2 ** 20, "a")), "end"]);

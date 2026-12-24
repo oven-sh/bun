@@ -476,7 +476,7 @@ function bridge(roots, units, open) {
     }
   }
   const handedBack = new Set();
-  /** With several realms, the properties that a copy had when it last agreed with its object. */
+  /** Once the engine runs scripts, the properties that a copy had when it last agreed with its object. */
   const agreed = new WeakMap();
   function noteProperties(o) {
     const all = new Map();
@@ -491,7 +491,7 @@ function bridge(roots, units, open) {
     for (const [key, d] of now) {
       const old = before?.get(key);
       if (old && FIELDS.every(name => Object.is(old[name], d[name]))) continue;
-      // One from before the first context may be out of date.
+      // One from before the first script may be out of date.
       if (!before && decorations.get(o)?.includes(key) && request(Op.FLAGS, o, key) >= 0) continue;
       if (!old) decorations.getOrInsert(o, []).push(key);
       request(Op.DEFINE, o, key, ...Object.entries(d).flat());
@@ -796,7 +796,8 @@ function bridge(roots, units, open) {
   const decorations = new WeakMap();
   /** Gives a copy the prototype and the properties of its static object. */
   function decorate(o) {
-    if (hasRealms) giveProperties(o);
+    const mayDiffer = binding.hasOtherCode();
+    if (mayDiffer) giveProperties(o);
     const [known, items, keys] = [decorations.get(o), request(Op.DECORATIONS, o), []];
     reparentCopy(o, items[0]);
     for (let at = 1; at < items.length;) {
@@ -813,7 +814,7 @@ function bridge(roots, units, open) {
     for (let n = 0; known && n < known.length; n++)
       if (known[n] !== keys[n] && request(Op.FLAGS, o, known[n]) < 0) Reflect.deleteProperty(o, known[n]);
     if (known || keys.length) decorations.set(o, keys);
-    if (hasRealms) noteProperties(o);
+    if (mayDiffer) noteProperties(o);
     if (!closing.size || !closing.delete(o)) return;
     if (Object.hasOwn(o, "lastIndex") && request(Op.FLAGS, o, "lastIndex") & 2)
       Reflect.defineProperty(o, "lastIndex", { writable: false });
@@ -2227,6 +2228,10 @@ function bridge(roots, units, open) {
     adoptEvent: binding.adoptEvent,
     finishDispatch: binding.finishDispatch,
     addAbortAlgorithm: binding.addAbortAlgorithm,
+    addResistingListener(target, type, f, once) {
+      const add = firstAt(firstAt(globalThis, "EventTarget").prototype, "addEventListener");
+      Reflect.apply(add, target, [type, f, binding.resistingOptions(once)]);
+    },
     removeAbortAlgorithm: binding.removeAbortAlgorithm,
     fakeTimer(name, mayBeTraced) {
       const start = globalThis.setTimeout;

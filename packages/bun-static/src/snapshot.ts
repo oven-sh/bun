@@ -224,6 +224,7 @@ const SPELLINGS = {
   forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
   // Neither a call of that method nor prose.
   thenables: /(?<!\.)\bthen\b(?! \w)|\.then\s*[?|&]*=(?!=)/,
+  stringLimit: /ERR_STRING_TOO_LONG|MAX_STRING_LENGTH|kStringMaxLength|Cannot create a string longer/,
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,

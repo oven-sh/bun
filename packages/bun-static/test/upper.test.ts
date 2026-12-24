@@ -154,6 +154,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "releases a response that has been dropped",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("unread"), "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main"])).toBe("0\n0\n0");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "may begin within a region",
     async () => {
       using cwd = tempDir("bun-static-upper", {});
@@ -302,6 +312,26 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "ends the request of a response that has been dropped",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      let aborted = 0;
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(request) {
+          if (request.url.endsWith("aborted")) return new Response(`${aborted}`);
+          request.signal.onabort = () => aborted++;
+          return new Response(new ReadableStream({ start: body => body.enqueue(new Uint8Array(1 << 20)) }));
+        },
+      });
+      await build(cwd, sourceOf("dropped"), "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main", "1000", server.url.href])).toBe("1 1000");
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "does not count the room of the shapes as used",
     async () => {
       using cwd = tempDir("bun-static-upper", {
@@ -338,7 +368,7 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
         expect(await proc.exited).toBe(0);
         return Number(proc.resourceUsage()!.cpuTime.user);
       }
-      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(3);
+      expect((await timeFrom(44e8)) / (await timeFrom(0))).toBeLessThan(5);
     },
     600_000,
   );

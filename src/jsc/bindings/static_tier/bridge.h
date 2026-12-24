@@ -165,6 +165,8 @@ struct Bridge {
   HashCountedSet<P> shared;
   WTF::Vector<P> released_bytes;
   std::atomic<B> has_released_bytes { false };
+  // See share_among_threads.
+  HashMap<P, RefPtr<JSC::ArrayBuffer>> waitable;
   // See anchor_wrapper.
   HashMap<u64, JSC::Strong<JSObject>> anchored;
   WTF::Vector<u64> loosened;
@@ -413,7 +415,9 @@ OUTLINE void weigh_copy(i32 id) {
   u64 weight = WRAPPER_BYTES + std::exchange(BRIDGE.copied_bytes, 0);
   if (auto found = BRIDGE.wrappers.find(table_key(id)); found != BRIDGE.wrappers.end()) BRIDGE.weight += weight - std::exchange(found->value.weight, weight);
 }
+RARE void release_waitable(void);
 RARE void find_collected(void) {
+  if (BRIDGE.waitable.size()) release_waitable();
   BRIDGE.sentinel = JSC::Weak<JSObject>(JSC::constructEmptyObject(BRIDGE.realm));
   BRIDGE.collected.shrink(0);
   for (auto& [key, wrapper] : BRIDGE.wrappers) if (!wrapper.object) BRIDGE.collected.append(key);
@@ -492,10 +496,40 @@ static String share_text(P s) {
   return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
-static JSObject* share_bytes(P bytes, B is_shared) {
+static Ref<JSC::ArrayBuffer> buffer_around(P bytes) {
   note_shared(bytes);
-  auto buffer = JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
-  if (is_shared) buffer->makeShared();
+  return JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
+}
+// As the contents of a SharedArrayBuffer end, the engine forgets all that waits at their addresses. So there are never two for the same bytes,
+// and they outlast their wrappers while another thread has them or anything waits there.
+RARE Ref<JSC::ArrayBuffer> share_among_threads(P bytes) {
+  auto& kept = BRIDGE.waitable.add(bytes, nullptr).iterator->value;
+  if (!kept) (kept = buffer_around(bytes))->makeShared();
+  JSC::ArrayBufferContents contents;
+  return kept->shareWith(contents), JSC::ArrayBuffer::create(WTF::move(contents));
+}
+// The public methods only tell of one address at a time.
+WTF::Vector<P> awaited_addresses(void);
+template<auto lock, auto lists> struct Waiters {
+  friend WTF::Vector<P> awaited_addresses(void) {
+    auto& manager = JSC::WaiterListManager::singleton();
+    WTF::Vector<P> addresses;
+    for (Locker all(manager.*lock); auto& entry : manager.*lists)
+      if (Locker one(entry.value->lock); entry.value->size()) addresses.append((P)entry.key);
+    return std::ranges::sort(addresses), addresses;
+  }
+};
+template struct Waiters<&JSC::WaiterListManager::m_waiterListsLock, &JSC::WaiterListManager::m_waiterLists>;
+RARE void release_waitable(void) {
+  auto awaited = awaited_addresses();
+  BRIDGE.waitable.removeIf([&](auto& entry) {
+    auto* contents = UNTYPED(JSC::SharedArrayBufferContents*, (P)entry.value.get() + JSC::ArrayBuffer::offsetOfShared());
+    auto next = std::ranges::lower_bound(awaited, (P)entry.value->data());
+    return contents->hasOneRef() && (next == awaited.end() || *next >= (P)entry.value->data() + entry.value->byteLength());
+  });
+}
+static JSObject* share_bytes(P bytes, B is_shared) {
+  auto buffer = is_shared ? share_among_threads(bytes) : buffer_around(bytes);
   if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
   return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer));
@@ -531,7 +565,7 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
   if (BRIDGE.lent > lent) call_part(PART(Reclaim), { JSC::jsNumber(lent), JSC::jsNumber(BRIDGE.lent) });
   for (u64 n = loans, end = BRIDGE.loans.size(); scope.clearExceptionExceptTermination() && n < end; n++)
     if (JSObject* o = wrapper_at(BRIDGE.loans[n]); o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) call_part(PART(GiveBack), { o });
-    else if (o && BRIDGE.has_realms && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
+    else if (o && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
   BRIDGE.depth--, BRIDGE.lent = lent, BRIDGE.loans.shrink(loans);
 }
 // Returns whether it has been fired, and makes it valid again.
@@ -600,7 +634,7 @@ OUTLINE void update_original(JSObject* o) {
   using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
   // As in STATEFUL of engine.js.
   i32 kind = o->type() == JSC::JSDateType ? 1 : o->type() == JSC::RegExpObjectType ? 2 : o->type() <= JSC::LastJSCObjectType ? 0 : o->inherits<JSURL>() ? 3 : o->inherits<JSURLSearchParams>() ? 4 : 0;
-  B is_ahead = kind && may_be_ahead(o), has_properties = BRIDGE.has_realms && may_have_properties(o);
+  B is_ahead = kind && (kind == 1 || BRIDGE.has_realms) && may_be_ahead(o), has_properties = may_have_properties(o);
   if (!is_ahead && !has_properties) return;
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception()) return;
@@ -608,7 +642,9 @@ OUTLINE void update_original(JSObject* o) {
   scope.clearExceptionExceptTermination();
 }
 INLINE void hand_back(JSObject* o) {
-  if (auto type = o->type(); UNLIKELY(BRIDGE.runs_code) && (type == JSC::JSDateType || (BRIDGE.has_realms && type != JSC::FinalObjectType && type != JSC::ProxyObjectType))) update_original(o);
+  auto type = o->type();
+  if (LIKELY(!BRIDGE.may_tie) || type == JSC::FinalObjectType || type == JSC::ProxyObjectType) return;
+  if (type == JSC::JSDateType || BRIDGE.has_realms || o->structure()->didTransition()) update_original(o);
 }
 
 // `ptr` of bun:ffi keeps a buffer until its caller returns, or calls it from the same place again. To FFIPointerRoots, all static code is one such place.
@@ -770,7 +806,7 @@ struct Message {
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();
       if (!o) o = share_bytes(bytes, word == Word::Shared), weight += LEN(bytes);
-      if (UNLIKELY(BRIDGE.runs_code) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
       if (UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
@@ -782,7 +818,7 @@ struct Message {
         args.append(operand);
       }
       at++;
-      if (UNLIKELY(BRIDGE.has_realms) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
       if (known && word != Word::Other) return known;
       JSValue copy = call_part(PART(Copy), args);
       RETURN_IF_EXCEPTION(scope, {});
@@ -1091,8 +1127,12 @@ static void* serve(void) {
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
   // A script of node:vm has timed out. The static frames above it cannot be skipped, so each request throws until they have returned.
-  if (exception && !scope.clearExceptionExceptTermination())
-    return engineStack = waiting, start_message(), put(THROW_OP), put(Tag::String), put_text("Error  Script execution was terminated"_s), programStack;
+  if (exception && !scope.clearExceptionExceptTermination()) {
+    // Static code only looks at its stack limit, which the engine does not raise if it has ended a wait.
+    if (BRIDGE.has_realms && !is_stopping()) BRIDGE.realm->vm().notifyNeedTermination();
+    engineStack = waiting, start_message(), put(THROW_OP), put(Tag::String);
+    return put_text(is_question ? "Error  Script execution was terminated"_s : "Script execution was terminated"_s), programStack;
+  }
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;
@@ -1410,6 +1450,13 @@ BINDING(addAbortAlgorithm) {
   auto* signal = dynamicDowncast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0));
   return signal && !signal->isAborted() && ARGUMENT(1).isCallable() ? signal->addAbortAlgorithm(realm, ARGUMENT(1)) : JSC::jsUndefined();
 }
+// Takes whether the listener is for one event. See resistStopPropagation in Bun's internal/shared.
+BINDING(resistingOptions) {
+  auto& vm = realm->vm();
+  JSObject* options = JSC::constructEmptyObject(vm, realm->nullPrototypeObjectStructure());
+  options->putDirect(vm, JSC::Identifier::fromString(vm, "once"_s), ARGUMENT(0));
+  return options->putDirect(vm, WebCore::builtinNames(vm).kResistStopPropagationPrivateName(), JSC::jsBoolean(true)), options;
+}
 BINDING(removeAbortAlgorithm) { return downcast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0))->removeAbortAlgorithm(realm, ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
@@ -1629,12 +1676,16 @@ BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView
 // Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
-  if (!ARGUMENT(1).isObject()) anchor_tied();
-  if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
   auto weakened = std::exchange(BRIDGE.weakened, {});
-  for (auto& [id, is_isolated, object] : weakened) object = JSC::Weak(BRIDGE.hosts[id].get()), BRIDGE.hosts.clear(id);
   auto loosened = std::exchange(BRIDGE.loosened, {});
-  for (u64 key : loosened) BRIDGE.anchored.remove(key);
+  auto let_go = [&] __attribute__((noinline)) {
+    if (!ARGUMENT(1).isObject()) anchor_tied();
+    if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
+    for (auto& [id, is_isolated, object] : weakened) object = JSC::Weak(BRIDGE.hosts[id].get()), BRIDGE.hosts.clear(id);
+    for (u64 key : loosened) BRIDGE.anchored.remove(key);
+  };
+  // Or the last of those would show through the collector's frames, every time.
+  let_go(), scrub_stack();
   if (!ARGUMENT(0).isTrue()) vm.heap.collectSync();
   else if (ARGUMENT(2).isTrue()) vm.heap.collectSync(JSC::CollectionScope::Full);
   // A native object lets go of what it holds when it is swept.
@@ -1665,7 +1716,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(hasResolver) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
-  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
+  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X
   return binding;

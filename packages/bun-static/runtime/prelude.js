@@ -371,10 +371,16 @@ function needRoomForList(count) {
   "use rare";
   if ($c_exceeds_limit(count >>> 0)) throwTooLong();
 }
-function needRoomToDecode(bytes, from, to, encoding) {
+function needRoomToDecode(bytes, from, to, encoding, isStandard = false) {
   "use shared";
   "use rare";
-  if (!$c_bytes_text_fits(bytes, from, to, encodingOf(encoding))) throwTooLong();
+  const code = encodingOf(encoding);
+  if ($c_bytes_text_fits(bytes, from, to, code)) return;
+  // A closed program would have one more kind of error, wherever it decodes.
+  if ((__open || __mentions.stringLimit) && !isStandard)
+    if (to - from >= (code === 7 ? 2 ** 30 : code > 4 ? 3 * 2 ** 29 - 2 : 2 ** 31))
+      throw withCode(new Error("Cannot create a string longer than 2147483647 characters"), "ERR_STRING_TOO_LONG");
+  throwTooLong();
 }
 function fromUTF8(bytes, end) {
   if (bytes.length > HUGE && !$c_bytes_text_fits(bytes, 0, end, 0)) throwTooLong();
@@ -2843,9 +2849,13 @@ const rejectionOf = promise => promise.$$reason;
 const setRejection = (promise, reason) => void (promise.$$reason = reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
+/** A timeout of node:vm passes the handlers of the prelude too. */
+function passTimeout(reason) {
+  "use inline";
+  if (reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+}
 function rejectPromise(promise, reason) {
-  // A timeout of node:vm passes the handlers of the prelude too.
-  if (__open && reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+  if (__open) passTimeout(reason);
   if (__open) noteRejection(promise, reason);
   setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
@@ -2908,6 +2918,7 @@ function callAwaitedThen(promise, then, thenable, enter) {
   try {
     $call(then, thenable, value => void (done || ((done = true), resolveAwaited(promise, value, enter))), reject);
   } catch (error) {
+    if (__open) passTimeout(error);
     reject(error);
   }
 }
@@ -2955,6 +2966,7 @@ function execute(promise, executor) {
   try {
     executor(value => void (once() && resolvePromise(promise, value)), reject);
   } catch (error) {
+    if (__open) passTimeout(error);
     reject(error);
   }
 }

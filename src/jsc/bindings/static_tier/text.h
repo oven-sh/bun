@@ -35,7 +35,8 @@ INLINE P str_padded(u64 length, u32 wide, u64 padding) {
   return s;
 }
 INLINE P str_new(u64 length, u32 wide) { return str_padded(length, wide, 0); }
-INLINE B str_fits(u64 length, u64 wide) { return length < TOO_LONG && has_room(16 + (length << wide)); }
+// The engine counts the bytes of a string and of its header in 32 bits.
+INLINE B str_fits(u64 length, u64 wide) { return length < TOO_LONG && 24 + (length << wide) <= UINT32_MAX && has_room(16 + (length << wide)); }
 // Up to 16 Latin-1 characters move as one vector, whatever their number. Both the heap and the image end in padding.
 typedef u16 WideChunk __attribute__((vector_size(16), aligned(1), may_alias));
 typedef u8 HalfChunk __attribute__((vector_size(8), aligned(1), may_alias));
@@ -1121,7 +1122,11 @@ INLINE u64 encoded_size(P s) {
   }
   return LEN(s) + more / (2 * HIT_BITS);
 }
-static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : encoded_size(s); }
+OUTLINE u64 encoded_size_in_bulk(P s) {
+  if (!IS_WIDE(s)) return simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
+  return simdutf::validate_utf16((char16_t*)DATA(s), LEN(s)) ? simdutf::utf8_length_from_utf16((char16_t*)DATA(s), LEN(s)) : encoded_size(s);
+}
+static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : is_bulk(LEN(s)) ? encoded_size_in_bulk(s) : encoded_size(s); }
 // There are as many bytes as that gives.
 static void str_utf8_into(P s, P bytes) { stays_rope(s) ? encode_rope(BYTES_OF(bytes), LEN(bytes), s) : (void)encode_to(BYTES_OF(bytes), s); }
 // Returns NUL-terminated UTF-8 for `dealloc`.

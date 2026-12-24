@@ -49,6 +49,15 @@ describe.skipIf(!hasTier).each(["parts", "closed,parts", "inference"])("without 
     TIMEOUT,
   );
 
+  test.skipIf(IS_SANITIZED)(
+    "accents do not slow down a long text",
+    async () => {
+      using cwd = await build("accents", without);
+      expect((await run(cwd, "./main")).match(/true|false/g)).toEqual(["true", "true", "true", "true"]);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(IS_SANITIZED || without === "parts")(
     "shapes fit a limit on addresses",
     async () => {
@@ -84,6 +93,15 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
         using cwd = await build("language", without);
         await compare(cwd, "language", "narrow", longest, "index indexOf-from add-three concat matchAll fields");
         await compare(cwd, "language", "wide", 2 ** 30 + 99, "slice rope append wellFormed");
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "what is too long",
+      async () => {
+        using cwd = await build("refusals", without);
+        await compareOne(cwd, "refusals", [], true);
       },
       TIMEOUT,
     );
@@ -162,6 +180,24 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
       using cwd = await build("lengths", without);
       expect(await run(cwd, "./main", 0x30000000, 0x30800000, 4)).toBe("0");
       expect(await run(cwd, "./main", 0x5d800000, 0x7ff00000, 16)).toBe("0");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(IS_SANITIZED)(
+    "a closure on the stack does not keep one",
+    async () => {
+      using cwd = await build("dropped", "inference");
+      expect(await run(cwd, "./main")).toBe("-1 true\n-1 true\n-1 true");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a stream whose texts are too many bytes",
+    async () => {
+      using cwd = await build("expansion", "inference");
+      expect(await run(cwd, "./main")).toBe("RangeError: Out of memory");
     },
     TIMEOUT,
   );

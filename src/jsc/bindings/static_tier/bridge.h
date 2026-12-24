@@ -1434,6 +1434,33 @@ BINDING(expectForms) { return JSC::gcProtect(BRIDGE.step_in_form = JSC::asObject
 // Takes whether the form has ended.
 BINDING(copiesEntry) { return JSC::jsBoolean((BRIDGE.form_entries = ARGUMENT(0).isTrue() ? 0 : BRIDGE.form_entries + 1) <= BRIDGE.most_form_entries); }
 // Whether reading an element runs no code.
+// The listed names of a plain object with many elements, or else undefined. To name an element takes ten times its size.
+// So an index is a number, and a negative one stands for that many more in a row.
+BINDING(packKeys) {
+  auto& vm = realm->vm();
+  JSObject* o = ARGUMENT(0).getObject();
+  if (!o || o->type() != JSC::FinalObjectType || !JSC::hasIndexedProperties(o->indexingType()) || o->getPrototypeDirect() != realm->objectPrototype()) return JSC::jsUndefined();
+  auto* sparse = JSC::hasAnyArrayStorage(o->indexingType()) ? o->butterfly()->arrayStorage()->m_sparseMap.get() : nullptr;
+  u32 dense = std::min(o->getArrayLength(), o->getVectorLength());
+  if (dense + (sparse ? sparse->size() : 0) < 4096) return JSC::jsUndefined();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  WTF::Vector<u32> others;
+  if (sparse) for (auto& entry : *sparse) if (!(entry.attributes() & JSC::PropertyAttribute::DontEnum)) others.append(entry.index());
+  std::ranges::sort(others);
+  JSC::PropertyNameArrayBuilder names(vm, JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
+  o->getOwnNonIndexPropertyNames(realm, names, JSC::DontEnumPropertiesMode::Exclude);
+  RETURN_IF_EXCEPTION(scope, {});
+  auto* keys = JSC::constructEmptyArray(realm, nullptr);
+  auto add = [&](JSValue key) { if (!scope.exception()) keys->putDirectIndex(realm, keys->length(), key); };
+  i64 next = -1, more = 0;
+  auto end_row = [&] { if (more) add(JSC::jsNumber(-std::exchange(more, 0))); };
+  auto add_index = [&](u32 n) { std::exchange(next, n + 1l) == n ? (void)more++ : (end_row(), add(JSC::jsNumber(n))); };
+  for (u32 n = 0; n < dense; n++) if (o->canGetIndexQuickly(n)) add_index(n);
+  std::ranges::for_each(others, add_index), end_row();
+  for (auto& name : names) add(JSC::identifierToJSValue(vm, name));
+  RETURN_IF_EXCEPTION(scope, {});
+  return keys;
+}
 BINDING(hasPlainElements) { return JSC::jsBoolean(JSC::isJSArray(ARGUMENT(0)) && !JSC::asObject(ARGUMENT(0))->anyObjectInChainMayInterceptIndexedAccesses()); }
 BINDING(idOf) { return ARGUMENT(0).isObject() ? static_id(JSC::asObject(ARGUMENT(0))) : JSC::jsUndefined(); }
 BINDING(handlerOf) { return (ARGUMENT(0).isObject() ? handler_of(JSC::asObject(ARGUMENT(0))) : nullptr) ?: JSC::jsUndefined(); }
@@ -1755,7 +1782,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
-  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements)
+  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X

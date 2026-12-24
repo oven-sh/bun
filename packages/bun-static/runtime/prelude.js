@@ -1971,9 +1971,21 @@ function slotsOfTable(o, isMap) {
 
 // Objects and functions
 
+/** See packKeys in bridge.h. */
+function unpackNames(packed) {
+  "use dense";
+  const [out, count] = [[], numberOnly(packed.length)];
+  for (let i = 0, index = 0; i < count; i++) {
+    const key = packed[i];
+    if (typeof key !== "number") $push(out, `${key}`);
+    else if (key >= 0) pushText(out, `${(index = key)}`);
+    else for (let n = key; n < 0; n++) pushText(out, `${++index}`);
+  }
+  return out;
+}
 function keysOf(o, inherited) {
   "use dense";
-  if ($is(o, "remote")) return arrayFrom(engine(inherited ? "enumerate" : "keys", o), key => `${key}`);
+  if ($is(o, "remote")) return unpackNames(engine(inherited ? "enumerate" : "keys", o));
   const out = [];
   if (typeof o === "string") for (let i = 0; i < o.length; i++) pushText(out, `${i}`);
   else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && pushText(out, `${i}`);

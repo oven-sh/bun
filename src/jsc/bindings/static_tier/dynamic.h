@@ -693,7 +693,7 @@ OUTLINE void grow_slots(Body* b) {
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
   P slots = alloc_slots(b, capacity);
-  copy_bytes(slots, R_P(b->slots), 8ul * s->count);
+  UNLIKELY(s->count > 1 << 20) && b->room & 1 ? copy_for_good(slots, R_P(b->slots), 8ul * s->count) : (void)copy_bytes(slots, R_P(b->slots), 8ul * s->count);
   if (b->room & 1) dealloc(R_P(b->slots));
   set_slots(b, slots, capacity);
   forget_keys(s);
@@ -727,7 +727,9 @@ OUTLINE void grow_properties(Body* b) {
     s->ascends = n == live;
   }
   s->count = live, forget_tally(s), note_store(&s->properties);
-  dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = std::min(capacity, MAX_PROPERTIES))));
+  P moved = alloc_blank(8ul * (s->capacity = std::min(capacity, MAX_PROPERTIES)));
+  UNLIKELY(live > 1 << 20) ? copy_for_good(moved, R_P(s->properties), 8ul * live) : (void)memcpy(moved, PROPERTIES(s), 8ul * live);
+  dealloc_unless_image(std::exchange(s->properties, P_R(moved)));
   dealloc_unless_image(std::exchange(s->index, 0));
 }
 // For whatever goes through all properties, or else it would pass the deleted ones each time.
@@ -1288,13 +1290,13 @@ static P dyn_exotic(P o, B is_host) {
   HEADER(o) += is_host;
   return o;
 }
-enum { WITH_UNLISTED = 1, WITH_NAMES = 2, WITH_SYMBOLS = 4 };
+enum { WITH_UNLISTED = 1, WITH_NAMES = 2, WITH_SYMBOLS = 4, WITH_NUMBERS = 8 };
 OUTLINE P list_keys(P o, u32 mode) {
   Shape* s = shape_of(o);
   u64 elements = mode & WITH_NAMES && TAG(o) >= ARRAY_TAG ? LEN(o) : 0, present = 0;
   for (u64 n = 0; n < elements; n++) present += !is_list(o) || ELEMENT(o, n) != HOLE;
   P out = dyn_array(present + s->count + is_list(o));
-  if (TAG(o) < ARRAY_TAG && mode == WITH_NAMES) {
+  if (TAG(o) < ARRAY_TAG && (mode & ~WITH_NUMBERS) == WITH_NAMES) {
     // One walk does for a dictionary that has only names.
     P to = DATA(out);
     const Property *p = PROPERTIES(s), *end = p + s->count;
@@ -1322,7 +1324,9 @@ OUTLINE P list_keys(P o, u32 mode) {
     add([&](Key key) { return key != length && (key & 1 || TAG(R_P(key)) == STRING_TAG) && (!has_indices || key_position(key) == UINT32_MAX); });
   }
   if (mode & WITH_SYMBOLS) add([](Key key) { return !(key & 1) && TAG(R_P(key)) == SYMBOL_TAG; });
-  for (u64 n = 0; n < LEN(out); n++) ELEMENT(out, n) = key_value(ELEMENT(out, n));
+  u64 n = 0;
+  if (mode & WITH_NUMBERS) for (; n < LEN(out) && (V)ELEMENT(out, n) & 1 && key_position(ELEMENT(out, n)) < UINT32_MAX; n++) ELEMENT(out, n) = f64_V(key_position(ELEMENT(out, n)));
+  for (; n < LEN(out); n++) ELEMENT(out, n) = key_value(ELEMENT(out, n));
   if (UNLIKELY(s->count > 4 * LEN(out) + 64)) squeeze_properties(body_of(o));
   return out;
 }

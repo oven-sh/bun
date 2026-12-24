@@ -122,7 +122,7 @@ static B put_quietly(JSValue x) {
 #define EACH_VIEW X(Int8, i8) X(Uint8, u8) X(Int16, i16) X(Uint16, u16) X(Int32, i32) X(Uint32, u32) X(Float32, f32) X(Float64, f64)
 static B host_read_element(u64 id, u64 n) {
   JSObject* o = BRIDGE.hosts[id].get();
-  if (o && JSC::isJSArray(o)) return n < MAX_LENGTH && o->canGetIndexQuickly(n) && put_quietly(o->getIndexQuickly(n));
+  if (o && (JSC::isJSArray(o) || o->type() == JSC::FinalObjectType)) return n < MAX_LENGTH && o->canGetIndexQuickly(n) && put_quietly(o->getIndexQuickly(n));
   auto* view = view_at(id);
   switch (view && n < view->length() ? view->type() : JSC::ObjectType) {
 #define X(name, type) case JSC::name##ArrayType: return put_quietly(JSC::jsNumber(purify(((type*)view->vector())[n])));

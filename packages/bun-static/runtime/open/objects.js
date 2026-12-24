@@ -3,7 +3,8 @@
 
 // What `$state` says, as in dynamic.h.
 const [FIXED_LENGTH, IRREGULAR, CLOSED, EXOTIC, BUILTIN] = [1, 8, 16, 32, 64];
-const [WITH_UNLISTED, WITH_NAMES, WITH_SYMBOLS] = [1, 2, 4];
+/** With the last one, an index may be a number. */
+const [WITH_UNLISTED, WITH_NAMES, WITH_SYMBOLS, WITH_NUMBERS] = [1, 2, 4, 8];
 /** The engine has to hear of a change to it: a built-in, or a class that has a twin there. */
 const isWatched = o => ($state(o) & BUILTIN) !== 0;
 const isBuiltin = o => isWatched(o) && !$hasOwn(objectOnly(o), "$$twinIn") && !isOnlySealed(o);
@@ -385,10 +386,28 @@ function needRoomForIndices(o) {
   for (let i = 0; i < o.length; i++) if ($present(o, i)) count++;
   needRoomToGrow(48 * count);
 }
+/** See packKeys in bridge.h. */
+function remoteKeys(o, mode) {
+  "use shared";
+  const packed = objectOnly(engine("keysOf", o, mode & ~WITH_NUMBERS));
+  const [out, count] = [[], lengthOfList(packed)];
+  if (count > 2 ** 27) throw newStackOverflow();
+  for (let i = 0, index = 0; i < count; i++) {
+    const key = packed[i];
+    if (typeof key !== "number") {
+      $push(out, key);
+      continue;
+    }
+    if (-key > 4096 + out.length) (needRoomToCopy(-key, true), $reserve(out, (out.length - key + count - i) | 0));
+    for (const end = key < 0 ? index - key : (index = key) + 1; index < end; index++)
+      (needRoomForNext(out.length), $push(out, mode & WITH_NUMBERS ? index : `${index}`));
+  }
+  return out;
+}
 function listKeys(subject, mode) {
   "use shared";
   const o = toObject(subject);
-  if (isRemote(o)) return listOf(engine("keysOf", o, mode));
+  if (isRemote(o)) return remoteKeys(o, mode);
   if (!isExotic(o)) {
     if (mode & WITH_UNLISTED && (__mentions.listsHidden || __mentions.showsHidden)) ownStack(o);
     if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
@@ -554,9 +573,10 @@ function copyExcept(to, source, except) {
   if (!source) return;
   if (isLongAndFull(source) && !mayNameElement(except)) return copyByIndex(to, source, true);
   const from = toObject(source);
-  keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS)) {
+  keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS | WITH_NUMBERS)) {
     if (except)
-      for (const other of except) if ((typeof other === "string" ? other : propertyKey(other)) === key) continue keys;
+      for (const other of except)
+        if ((typeof other === "string" ? other : propertyKey(other)) === spelled(key)) continue keys;
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
 }
@@ -583,6 +603,7 @@ function copyByIndex(to, from, defines) {
     if (defines) $define(to, i, from[i]);
     else if (typeof from === "string" || isStillOwn(objectOnly(from), i)) to[i] = from[i];
 }
+const spelled = key => (typeof key === "number" ? `${key}` : key);
 function keysToCopy(o, mode, isList) {
   const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
   if ($is(o, "indexed") || isExotic(o)) needRoomToCopy(keys.length, isList);
@@ -642,7 +663,7 @@ function keysOf(subject, inherited) {
   const o = toObject(subject);
   if (inherited && $state(o) & (EXOTIC | BUILTIN)) {
     if (lastShrunkHost && $is(o, "host") && o.$$id === lastShrunkHost) lastShrunkHost = 0;
-    if (isRemote(o)) return listOf(engine("keysOf", o, 0));
+    if (isRemote(o)) return remoteKeys(o, 0);
     if (isExotic(o))
       return typeof subject === "string" ? keysOf(withListedCharacters(o.$$target), true) : keysOfProxy(o);
   }
@@ -808,9 +829,15 @@ function entriesOf(subject, withKeys) {
   if (known) return known;
   // Its keys would be in both heaps.
   if (!withKeys && $is(subject, "host")) return listOf(engine("valuesOf", subject));
-  const [o, out] = [toObject(subject), []];
-  for (const key of keysToCopy(o, WITH_NAMES, true))
-    if (isStillOwn(o, key)) (needRoomForNext(out.length), $push(out, withKeys ? [key, o[key]] : o[key]));
+  const o = toObject(subject);
+  // Each takes the place of a key.
+  const out = keysToCopy(o, withKeys ? WITH_NAMES : WITH_NAMES | WITH_NUMBERS, true);
+  let count = 0;
+  for (let i = 0; i < out.length; i++) {
+    const key = out[i];
+    if (isStillOwn(o, key)) (needRoomForNext(count), (out[count++] = withKeys ? [key, o[key]] : o[key]));
+  }
+  if (count < out.length) out.length = count;
   return out;
 }
 __native(Object, function (x) {
@@ -837,7 +864,7 @@ implement(Object, {
         continue;
       }
       const from = toObject(source);
-      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS, $is(to, "indexed")))
+      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS | WITH_NUMBERS, $is(to, "indexed")))
         if (isStillOwn(from, key)) to[key] = from[key];
     }
     return to;

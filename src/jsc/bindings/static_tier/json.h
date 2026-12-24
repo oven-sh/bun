@@ -599,9 +599,24 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
       if (!eat('"')) return HOLE;
       if (next && (next = follow(shape))) shape = next;
       else if (!push(stack, string())) return HOLE;
+      else if (UNLIKELY(LEN(stack) - bottom > (STRESSING ? 40 : 1 << 17)) && short_index(V_P(ELEMENT(stack, LEN(stack) - 1))) >= 0) return long_object(depth, shape, bottom);
       if (!eat(':') || !push(stack, value(depth + 1))) return HOLE;
     } while (eat(','));
-    if (!eat('}')) return HOLE;
+    return eat('}') ? gather(shape, bottom) : HOLE;
+  }
+  // The name of an index is not kept, so it should not wait on the stack. It starts behind a key.
+  [[gnu::noinline, gnu::cold]] V long_object(u32 depth, Shape* shape, u32 bottom) {
+    V out = eat(':') && push(stack, value(depth + 1)) ? gather(shape, bottom) : HOLE;
+    if (!push(stack, out)) return HOLE;
+    for (u64 count = 1; eat(','); count++, LEN(stack) -= 2) {
+      if (!eat('"') || !push(stack, string()) || !eat(':') || !push(stack, value(depth + 1))) return HOLE;
+      if (count % 8192 == 1 && !fits(64ul * SHAPE(BODY(out))->count)) return HOLE;
+      put_member(out, ELEMENT(stack, bottom + 1), ELEMENT(stack, bottom + 2));
+    }
+    return LEN(stack) = bottom, eat('}') ? out : HOLE;
+  }
+  // The stack has the values for the shape, and then pairs.
+  ALWAYS_INLINE V gather(Shape* shape, u32 bottom) {
     u32 others = bottom + shape->count;
     V out = new_object(P_R((P)shape), room_for_record(shape->count + (LEN(stack) - others) / 2 ?: 2), with());
     copy_bytes(R_P(BODY(out)->slots), DATA(stack) + 8ul * bottom, 8ul * shape->count);

@@ -1450,6 +1450,7 @@ function bridge(roots, units, open) {
   const isInert = o => !isProxy(o) && !isStatic(o);
   const dataAt = (o, key) => (__lookupGetter__.call(o, key) ? undefined : o[key]);
   const isLeaf = x => x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean";
+  const listedNames = Object.keys;
   /** Not with a date or a BigInt, whose toJSON only the program knows. */
   function isFlat(o) {
     if (typeof o !== "object" || !o) return isLeaf(o);
@@ -2382,8 +2383,10 @@ function bridge(roots, units, open) {
     /** A plain promise for one of another realm or class. */
     plainPromise: x =>
       isPromise(x) ? new Promise((...both) => Reflect.apply(Promise.prototype.then, x, both)) : undefined,
-    keys: Object.keys,
+    keys: o => binding.packKeys(o) ?? listedNames(o),
     enumerate(o) {
+      const packed = binding.packKeys(o);
+      if (packed && !listedNames(Object.prototype).length) return packed;
       const keys = [];
       for (const key in o) keys.push(key);
       return keys;
@@ -2875,14 +2878,15 @@ function bridge(roots, units, open) {
         }
       },
       valuesOf: Object.values,
-      keysOf: (o, mode) =>
-        !mode
-          ? OPERATIONS.enumerate(o)
-          : Reflect.ownKeys(o).filter(
-              key =>
-                mode & (typeof key === "string" ? 2 : 4) &&
-                (mode & 1 || Object.prototype.propertyIsEnumerable.call(o, key)),
-            ),
+      keysOf(o, mode) {
+        if (!mode) return OPERATIONS.enumerate(o);
+        const isWanted = key =>
+          mode & (typeof key === "string" ? 2 : 4) && (mode & 1 || Object.prototype.propertyIsEnumerable.call(o, key));
+        if ((mode & 3) !== 2 || !isInert(o)) return Reflect.ownKeys(o).filter(isWanted);
+        const keys = OPERATIONS.keys(o);
+        if (mode & 4) for (const key of Object.getOwnPropertySymbols(o)) if (isWanted(key)) keys.push(key);
+        return keys;
+      },
       changeInterface(o, key, given) {
         const method = ownValue(firstPrototypeOf(o), key);
         OPERATIONS.change(o, key, given);

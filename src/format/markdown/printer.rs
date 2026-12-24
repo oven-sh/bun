@@ -2120,9 +2120,12 @@ impl<'a> Printer<'a, '_> {
                 code,
                 width: (self.options.line_width.value() as usize).saturating_sub(self.indentation),
             })?;
-            return Some(lines_of(bun_core::strings::trim_js_whitespace_end(
-                &formatted,
-            )));
+            let lines = lines_of(bun_core::strings::trim_js_whitespace_end(&formatted));
+            // Prettier prints the lines of a template without the `>`, so they leave the quote.
+            return Some(match self.kind(node.parent) {
+                Some(Kind::Blockquote) => mark_as_root(lines),
+                _ => lines,
+            });
         }
         if node.kind != Kind::Code || node.second.is_null() {
             return None;
@@ -2397,6 +2400,11 @@ impl<'a> Printer<'a, '_> {
         let tab_width = self.options.indent_width.value() as usize;
         let children = self.print_children_with(id, |printer, child| {
             let kind = printer.kind(child)?;
+            // The lines of a template start in the column of the item's content. Prettier lets them leave the item.
+            let in_item = |doc| match kind {
+                Kind::Jsx => mark_as_root(doc),
+                _ => doc,
+            };
             // HTML goes in the column of the item's content, like indented code. In a task, Prettier indents its lines
             // after the first by four more columns each time.
             if kind == Kind::Html
@@ -2408,7 +2416,7 @@ impl<'a> Printer<'a, '_> {
             }
             if child == first && kind != Kind::List {
                 let doc = printer.indented(prefix.len(), |printer| printer.print(child));
-                return Some(align_with_spaces(prefix.len() as u32, doc));
+                return Some(in_item(align_with_spaces(prefix.len() as u32, doc)));
             }
             if is_indented_code(printer.original, printer.tree, child) {
                 return Some(printer.print(child));
@@ -2416,10 +2424,10 @@ impl<'a> Printer<'a, '_> {
             // Four or more would make it indented code.
             let alignment = tab_width.saturating_sub(list_prefix_len).min(3);
             let doc = printer.indented(alignment, |printer| printer.print(child));
-            Some(docs![
+            Some(in_item(docs![
                 spaces(alignment),
                 align_with_spaces(alignment as u32, doc)
-            ])
+            ]))
         });
         docs![prefix, children]
     }

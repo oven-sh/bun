@@ -2529,6 +2529,19 @@ describe.concurrent("bun fmt", () => {
     /** The rendered HTML, with every run of whitespace collapsed to one space. */
     const rendered = (text: string) => Bun.markdown.html(text).replace(/\s+/g, " ");
 
+    // Prettier prints the lines after the first in column 0: "Unexpected lazy line in expression in container".
+    test.each([
+      [[], "1. a\n\n   <A b={`c\n   d\n     e`} />\n", "1. a\n\n   <A\n     b={`c\n   d\n     e`}\n   />\n"],
+      [[], "- <A b={`c\n  d`} />\n", "- <A\n    b={`c\n  d`}\n  />\n"],
+      [[], "> <A b={`c\n> d`} />\n", "> <A\n>   b={`c\n> d`}\n> />\n"],
+      [[], "- > <A b={`c\n  > d`} />\n", "- > <A\n  >   b={`c\n  > d`}\n  > />\n"],
+      [[], "<A b={`c\n d`} />\n", "<A\n  b={`c\n d`}\n/>\n"],
+      [["--tab-width=4"], "- a\n\n  <A b={`c\n  d`} />\n", "- a\n\n    <A\n        b={`c\n  d`}\n    />\n"],
+    ])("the lines of a template in MDX stay in their list item or quote %j %j", async (flags, before, after) => {
+      const result = await format({ "a.mdx": before, "b.mdx": after }, flags, { reads: ["a.mdx", "b.mdx"] });
+      expect(result.files).toEqual({ "a.mdx": after, "b.mdx": after });
+    });
+
     describe("stars next to a space in MDX", () => {
       // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier's MDX parser pairs up any two stars,
       // so a product turns into emphasis, and real emphasis further on loses its partner. A star that's text is written

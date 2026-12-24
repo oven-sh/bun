@@ -75,6 +75,17 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     expect(await server.ask("/size")).toBeLessThan(80);
   }, 60_000);
 
+  test("does not meet a list that half of a word of the server points into", async () => {
+    // It depends on the addresses and the time. There are dozens of such words.
+    let misses = 0;
+    for (let n = 0; n < 20; n++) {
+      using server = await serve(512, ["./requests"]);
+      for (const _ of [1, 2]) await server.ask("/spread", Buffer.alloc(43e6, "a"));
+      misses += +((await server.ask("/peak")) > 600);
+    }
+    expect(misses).toBeLessThan(5);
+  }, 120_000);
+
   test("does not meet what has been answered after a timer", async () => {
     using server = await serve(400, ["./requests", "engine"]);
     const sizes = [];

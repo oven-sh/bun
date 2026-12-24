@@ -202,6 +202,8 @@ static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), en
 static u8 careful_switches;
 OUTLINE UNSANITIZED void scrub_stack(void);
 static void sys_wipe(void);
+// While a native calls back, where its frames and those of its callers begin.
+NO_ROOT P frames_of_callers;
 static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.

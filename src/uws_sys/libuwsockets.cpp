@@ -693,10 +693,10 @@ extern "C" bool uws_socket_is_h2(us_socket_t *socket)
   return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
 }
 
-extern "C" uint32_t uws_h2_last_stream_if_behind(us_socket_t *socket)
+extern "C" uint32_t uws_h2_demand_if_behind(us_socket_t *socket)
 {
   auto *connection = uWS::Http2Context::connection(socket);
-  return connection->writable.empty() ? 0 : connection->lastStreamId;
+  return connection->writable.empty() ? 0 : connection->lastStreamId << 16 | (connection->connUnackedReceive & 65535);
 }
 
 extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)

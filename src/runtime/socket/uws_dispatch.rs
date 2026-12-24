@@ -273,17 +273,17 @@ us_dispatch_shims! {
         = vt.on_handshake(s, ok, err, core::ptr::null_mut()) or ();
 }
 
-/// For the static tier: the last stream of a session of node:http2 that has data queued, or else 0.
+/// For the static tier: what the session of node:http2 on this socket says, or else 0.
 ///
 /// # Safety
 /// The socket is open.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__socket_lastStreamIfBehind(s: *const us_socket_t) -> u32 {
+unsafe extern "C" fn Bun__socket_demandIfBehind(s: *const us_socket_t) -> u32 {
     // SAFETY: the kind tells the type of the ext, as it does for events.
     unsafe {
         match (*s).kind() {
-            SocketKind::BunSocketTcp => TCPSocket::last_stream_if_behind(&*s.cast()),
-            SocketKind::BunSocketTls => TLSSocket::last_stream_if_behind(&*s.cast()),
+            SocketKind::BunSocketTcp => TCPSocket::demand_if_behind(&*s.cast()),
+            SocketKind::BunSocketTls => TLSSocket::demand_if_behind(&*s.cast()),
             _ => 0,
         }
     }

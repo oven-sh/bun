@@ -3,13 +3,13 @@
 
 extern "C" bool uws_socket_ends_body_by_closing(us_socket_t*);
 extern "C" bool Bun__StaticTier__isOfHttpServer(uint8_t kind);
-extern "C" uint32_t uws_h2_last_stream_if_behind(us_socket_t*);
-extern "C" uint32_t Bun__socket_lastStreamIfBehind(us_socket_t*);
+extern "C" uint32_t uws_h2_demand_if_behind(us_socket_t*);
+extern "C" uint32_t Bun__socket_demandIfBehind(us_socket_t*);
 extern "C" bool uws_socket_is_h2(us_socket_t*);
 
 bool isClient(us_socket_t* socket) { return socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket); }
 // For HTTP/2 in the engine. See Admission::admitsWindow.
-uint32_t lastStreamIfBehind(us_socket_t* socket) { return uws_socket_is_h2(socket) ? uws_h2_last_stream_if_behind(socket) : Bun__socket_lastStreamIfBehind(socket); }
+uint32_t demandIfBehind(us_socket_t* socket) { return uws_socket_is_h2(socket) ? uws_h2_demand_if_behind(socket) : Bun__socket_demandIfBehind(socket); }
 
 struct Client {
     int fd;

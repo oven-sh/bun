@@ -235,7 +235,7 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
     if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
         return true;
-    if (Admission::admitsWindow(poll->state.fd, Network::lastStreamIfBehind(socket)))
+    if (Admission::admitsWindow(poll->state.fd, Network::demandIfBehind(socket)))
         return true;
     // It is not the client that is idle.
     socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2);
@@ -251,7 +251,7 @@ static uint32_t admitted(int fd, uint32_t events)
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
     if (!mayWait || Admission::admits(fd, false))
         return events;
-    return Admission::hasSession(fd) && Admission::admitsWindow(fd, Admission::sessionOf(fd).lastStream) ? events : events & ~POLLIN;
+    return Admission::hasSession(fd) && Admission::admitsWindow(fd, Admission::sessionOf(fd).demand) ? events : events & ~POLLIN;
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }

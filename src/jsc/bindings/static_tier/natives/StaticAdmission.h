@@ -153,8 +153,8 @@ static bool admits(int fd, bool isListener)
 // By descriptor, for HTTP/2.
 struct Session {
     // If it is the tier's, the argument for admitsWindow.
-    uint32_t lastStream = 0;
-    uint32_t lastBeforePause = 0;
+    uint32_t demand = 0;
+    uint32_t demandBeforePause = 0;
     MonotonicTime pausedAt;
 };
 static Vector<Session>* sessions;
@@ -167,22 +167,34 @@ NEVER_INLINE static Session& sessionOf(int fd)
         sessions->append(Session());
     return sessions->at(fd);
 }
-static void noteBehind(int fd, int lastStream)
+static void noteBehind(int fd, int demand)
 {
-    if (fd >= 0 && (lastStream || hasSession(fd)))
-        sessionOf(fd).lastStream = lastStream;
+    if (fd >= 0 && (demand || hasSession(fd)))
+        sessionOf(fd).demand = demand;
+}
+// What a read asks for only shows afterwards. So all of those in one pause may take an eighth of what is left.
+static bool hasRoomToSpare()
+{
+    static MonotonicTime since;
+    static int64_t least;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    int64_t left = tightest().left;
+    if (std::exchange(since, pausedAt) != pausedAt)
+        least = left - std::max<int64_t>(left / 8, 512 << 10);
+    return left >= least;
 }
 // The output of HTTP/2 only goes on after input. So a pause spares a client that has some waiting, until it asks for more.
-// The number of its last stream is 0 if none waits.
-NEVER_INLINE static bool admitsWindow(int fd, uint32_t lastStream)
+// The second is a number that changes when it opens a stream or sends data. That is 0 if no output waits.
+NEVER_INLINE static bool admitsWindow(int fd, uint32_t demand)
 {
     int unread = 0;
-    if (!lastStream || !pausedAt || ioctl(fd, FIONREAD, &unread) || unread >= 16 << 10)
+    if (!demand || !pausedAt || !hasRoomToSpare() || ioctl(fd, FIONREAD, &unread) || unread >= 16 << 10)
         return false;
     auto& session = sessionOf(fd);
     if (std::exchange(session.pausedAt, pausedAt) != pausedAt)
-        session.lastBeforePause = lastStream;
-    return lastStream == session.lastBeforePause && (hasAdmitted = true);
+        session.demandBeforePause = demand;
+    return demand == session.demandBeforePause && (hasAdmitted = true);
 }
 
 // The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.

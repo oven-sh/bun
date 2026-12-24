@@ -84,8 +84,9 @@ class H2FrameParser {
   #hasNewWindows = false;
   #queuedFrames = 0;
   #queuedSize = 0;
-  #newestId = 0;
-  #notedId = 0;
+  /** It changes with each stream and each frame of data, and is odd. */
+  #demand = 1;
+  #notedDemand = 0;
   #isSendingQueues = false;
   /** Weak references to released streams that have unread data, and the length at which to look for dead ones. */
   #unread = [];
@@ -207,8 +208,9 @@ class H2FrameParser {
   }
   /** See admitsWindow in StaticAdmission.h. */
   #noteBehind() {
-    const id = this.#queuedFrames && this.#isServer ? this.#newestId : 0;
-    if (id !== this.#notedId && this.#isDirect) $sys.noteBehind(this.#handle.channel.fd, (this.#notedId = id));
+    const demand = this.#queuedFrames && this.#isServer ? this.#demand : 0;
+    if (demand !== this.#notedDemand && this.#isDirect)
+      $sys.noteBehind(this.#handle.channel.fd, (this.#notedDemand = demand));
   }
   onDrain(errno) {
     if (errno) return this.#reject();
@@ -527,7 +529,8 @@ class H2FrameParser {
   // Streams
 
   #add(id) {
-    const stream = new Stream((this.#newestId = id));
+    const stream = new Stream(id);
+    this.#demand = (this.#demand + 2) & 65535;
     return (this.#streams.set(id, stream), stream);
   }
   #announce(stream) {
@@ -708,6 +711,7 @@ class H2FrameParser {
         if (!stream?.isPromised) return this.#tell(handlers.streamHeaders, stream?.context, block, detail);
         return ((stream.isPromised = false), this.#tell(handlers.streamPush, id, block, detail));
       case ON_DATA:
+        this.#demand = (this.#demand + 2) & 65535;
         return this.#tell(handlers.streamData, stream?.context, x);
       case ON_END:
         if (!stream || this.isStreamClosed(id)) return;

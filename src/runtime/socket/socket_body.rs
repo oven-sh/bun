@@ -798,8 +798,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.h2.read(|h2| h2.as_deref().map(bun_ptr::BackRef::new))
     }
 
-    pub(super) fn last_stream_if_behind(s: &SocketWithExt<SocketOwnerRef<Self, SSL>>) -> u32 {
-        let read = |this: &RefPtr<Self>| this.h2().map_or(0, |h2| h2.last_stream_if_behind());
+    pub(super) fn demand_if_behind(s: &SocketWithExt<SocketOwnerRef<Self, SSL>>) -> u32 {
+        let read = |this: &RefPtr<Self>| this.h2().map_or(0, |h2| h2.demand_if_behind());
         // SAFETY: it runs no script and closes nothing.
         unsafe { s.ext().with_owner(read) }.unwrap_or(0)
     }

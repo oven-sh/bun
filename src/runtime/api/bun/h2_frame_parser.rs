@@ -4026,11 +4026,12 @@ impl H2FrameParser {
         self.read_held_input()
     }
 
-    /// 0 unless data is queued.
-    pub(crate) fn last_stream_if_behind(&self) -> u32 {
+    /// A number that changes when the peer opens a stream or sends data. 0 unless data is queued.
+    pub(crate) fn demand_if_behind(&self) -> u32 {
+        let mut copy = self.engine.recv_window.get();
         match self.outbound_queue_size.get() {
             0 => 0,
-            _ => self.engine.last_stream_id.get(),
+            _ => (self.engine.last_stream_id.get() << 16) | (copy.take_update() & 65535),
         }
     }
 

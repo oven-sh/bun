@@ -4853,6 +4853,26 @@ console.log(foo, array);
       check("let x = fn(); return [x]", "return [fn()];");
     });
 
+    it.each([{}, { syntax: true }, { restructure: true }])(
+      "keeps the this of a call in a with statement %j",
+      minify => {
+        const transpiler = new Bun.Transpiler({ loader: "js", inline: true, minify });
+        const run = body =>
+          new Function("scope", transpiler.transformSync(`function f() { with (scope) { ${body} } }`) + "; return f()")(
+            {
+              m() {
+                "use strict";
+                return typeof this;
+              },
+            },
+          );
+        expect(run("return [m(), (m)(), m?.(), m``]")).toEqual(Array(4).fill("object"));
+        expect(run("return [(0, m)(), (true ? m : 0)(), (null ?? m)(), (0, m)``]")).toEqual(Array(4).fill("undefined"));
+        expect(run("const a = m; return a()")).toBe("undefined");
+        expect(run("const a = m; return a``")).toBe("undefined");
+      },
+    );
+
     it("comma operator transforms", () => {
       const expectPrinted = (code, out) => {
         expect(parsed(code, true, true, transpilerMinifySyntax)).toBe(out);

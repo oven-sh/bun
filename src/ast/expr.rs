@@ -1128,7 +1128,12 @@ impl Expr {
 
     #[inline]
     pub fn has_value_for_this_in_call(&self) -> bool {
-        matches!(self.data, Data::EDot(_) | Data::EIndex(_))
+        match self.data {
+            Data::EDot(_) | Data::EIndex(_) => true,
+            // "with (a) b()" can be "a.b()"
+            Data::EIdentifier(id) => id.must_keep_due_to_with_stmt(),
+            _ => false,
+        }
     }
 
     /// The given "expr" argument should be the operand of a "!" prefix operator

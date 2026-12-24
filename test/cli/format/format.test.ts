@@ -2775,6 +2775,38 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // Each row is the file, the text, Bun's output (null if unchanged) and Prettier 3.9.9's output.
+  test.each([
+    ["a.scss", '@include log("#{$a} ...");\n', null, '@include log("#{$a}... ");\n'],
+    [
+      "a.scss",
+      '@include a($b:"Loading ...");\n',
+      '@include a($b: "Loading ...");\n',
+      '@include a($b: "Loading... ");\n',
+    ],
+    ["a.scss", '@debug "\\" $a ...";\n', "@debug '\" $a ...';\n", "@debug '\" $a... ';\n"],
+    ["a.scss", '@include a("$b ...", $c ...);\n', '@include a("$b ...", $c...);\n', '@include a("$b... ", $c...);\n'],
+    ["a.scss", '$a: "b !global" !default;\n', null, '$a: "b !default !global";\n'],
+    ["a.scss", '$a: "b!default";\n', null, '$a: "b !default";\n'],
+    ["a.css", 'a {\n  content: "b  !global";\n}\n', null, 'a {\n  content: "b !global";\n}\n'],
+    ["a.less", '@a: "b !default";\n', null, '@a: "b;\n'],
+    ["a.less", "@a: b !default;\n@c: d !global e;\n", null, "@a: b;\n@c: d;\n"],
+    // Prettier is right.
+    ["a.scss", "@include a($b /* it's */, $c ...);\n", "@include a($b /* it's */, $c...);\n", null],
+    ["a.scss", "$a: (\n  // it's\n  b: c,\n)   !default;\n", "$a: (\n  // it's\n  b: c\n) !default;\n", null],
+    ["a.scss", '$a: "b"!default;\n', '$a: "b" !default;\n', null],
+  ])(
+    "`...`, `!default` and `!global` in a string or a Less variable are text: %s %j",
+    async (file, before, changed, byPrettier) => {
+      const after = changed ?? before;
+      expect(after).not.toBe(byPrettier);
+      const result = await format({ [file]: before }, [], { reads: [file] });
+      expect(result.files).toEqual({ [file]: after });
+      expect(result.exitCode).toBe(0);
+      expect(await different({ [file]: after }, [])).toEqual([]);
+    },
+  );
+
   describe("an escaped space at the end of an at-rule's parameters", () => {
     // Prettier 3.9.9 prints `@extend .a\;`, where the backslash escapes the `;`.
     const names = ["extend", "include", "media", "supports", "container", "layer", "import", "custom"];

@@ -53,6 +53,12 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     expect(Math.min(...peaks.map(Number))).toBeLessThan(80);
   }, 600_000);
 
+  test("is not kept by half of a number in a caller's register", async () => {
+    await build(here("scarcity/registers.mjs"), "registers", "--without=inference");
+    const sizes = await Promise.all([1, 2, 3].map(() => run(["./registers", "43e6", "1.8e8"])));
+    expect(Math.min(...sizes.map(Number))).toBeLessThan(150);
+  }, 600_000);
+
   test("takes the memory that the engine's garbage had", async () => {
     await build(here("scarcity/refills.mjs"), "refills", "--sealed --without=inference");
     const shares = [];

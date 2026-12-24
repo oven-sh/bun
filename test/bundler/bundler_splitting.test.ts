@@ -5045,7 +5045,8 @@ describe("bundler", () => {
     },
     run: { file: "/out/main.js", runtime: "node", stdout: "deep\n" + pagesStdout + "\n1" },
   });
-  // early.js and util.js fold into page1's chunk, through which lazy.js then reaches the other two.
+  // early.js and util.js fold into the chunk of page1.js, a user entry point, which keeps its list. lazy.js imports
+  // that chunk, which evaluates the chunk of leaf.js first.
   itBundled("splitting/RedundantBareImport/ThroughEntryPointChunk", {
     files: {
       ...pagesSharingLeaf,
@@ -5062,8 +5063,7 @@ describe("bundler", () => {
     outdir: "/out",
     onAfterBundle(api) {
       expect(importedChunks(api, "page1.entry")).toEqual(["first+second", "bare leaf"]);
-      // A require() of page2 or page3 that the linker does not see can evaluate the chunk of leaf.js at any time.
-      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1", "bare leaf"]);
+      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1"]);
       launchHashedEntry(api, "page1");
     },
     run: { file: "/out/page1.js", runtime: "node", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\nlazy 3" },
@@ -5247,6 +5247,30 @@ describe("bundler", () => {
     expect(await buildChain(String(dir), "node", ["entry.js", "other.js"])).toBe(0);
     await loadsLast(String(dir), 20, nodeOrBun());
   });
+  // app.js is an import() target, and log.js folds into its chunk, which the chunk of every other target then
+  // imports. The walk of each list reads the list of that chunk.
+  test.concurrent("splitting/RedundantBareImport/ChainOfTargetsImportingTheChunkOfAnEntryPoint", async () => {
+    const files: Record<string, string> = {
+      "package.json": `{ "type": "module" }`,
+      "main.js": `await import("./app.js");`,
+      "log.js": `globalThis.order = []; export const log = what => globalThis.order.push(what);`,
+      "last.js": `await import("./out/main.js"); console.log((await globalThis.load[19]()).x, globalThis.order.join(" "));`,
+    };
+    let app = `import { log } from "./log.js"; log("app"); globalThis.load = [];\n`;
+    for (let i = 0; i < 20; i++) {
+      const before = i ? `import { x as y } from "./s${i - 1}.js"; export const x = y + 1;` : `export const x = 1;`;
+      files[`s${i}.js`] = `import { log } from "./log.js"; ${before} log(${i});`;
+      app += `globalThis.load.push(() => import("./s${i}.js"));\n`;
+    }
+    files["app.js"] = app;
+    using dir = tempDir("splitting-chain", files);
+    expect(await buildChain(String(dir), "node", ["main.js"])).toBe(0);
+    expect(await run([nodeOrBun(), "last.js"], String(dir), env)).toEqual({
+      stdout: `20 app ${Array.from({ length: 20 }, (_, i) => i).join(" ")}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
   // A browser finds the chunks to fetch in the imports. Bun evaluates an import() made inside a require() before
   // the require() returns, which can be while a chunk that the target imports is at its own imports.
   for (const target of ["browser", "bun"] as const) {
@@ -5299,11 +5323,16 @@ describe("bundler", () => {
   }
 
   // early.js and util.js fold into the chunk of page1.js, an import() target, and lazy.js imports them from it. A
-  // require() of a file that imports such a chunk evaluates it at once, so it keeps its list, and so does a chunk
-  // that imports it.
+  // require() of a file that imports such a chunk evaluates it at once, so it keeps its list. The walk of the list
+  // of lazy.js reads that list: the chunk of page1.js evaluates the chunk of leaf.js first. The chunk of size.js runs
+  // nothing, and the chunk of page1.js uses nothing of it: it is not in that list.
   itBundled("splitting/RedundantBareImport/KeptForEntryPointThatAnotherChunkImports", {
     files: {
       ...pagesSharingLeaf,
+      "/main.js": pagesSharingLeaf["/main.js"] + `await import("./page4.js");`,
+      "/second.js": `import { size } from "./size.js"; import { c } from "./leaf.js"; console.log("second"); export const b = c + size;`,
+      "/page4.js": `import { size } from "./size.js"; console.log(size);`,
+      "/size.js": `export const size = 1;`,
       "/page1.js": `import "./early.js"; ${page} import { util } from "./util.js"; console.log(util()); globalThis.lazy = () => import("./lazy.js");`,
       "/lazy.js": `import "./early.js"; import { util } from "./util.js"; import { a } from "./first.js"; console.log("lazy", util(), a);`,
       "/early.js": `console.log("early");`,
@@ -5316,9 +5345,9 @@ describe("bundler", () => {
     onAfterBundle(api) {
       expect(importedChunks(api, "page1")).toEqual(["first+second", "bare leaf"]);
       expect(importedChunks(api, "page2")).toEqual(["first+second"]);
-      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1", "bare leaf", "first+second"]);
+      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1", "first+second"]);
     },
-    run: { file: "/out/main.js", runtime: "node", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\n1 3\n2" },
+    run: { file: "/out/main.js", runtime: "node", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\n1 3\n2\n1" },
   });
 
   // hub.js imports 30 files. A chain of 10 files stands on it, and 5 more files import it. page.js imports the top of

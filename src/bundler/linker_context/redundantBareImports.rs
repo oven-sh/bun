@@ -16,7 +16,8 @@
 //! returns, while a chunk that the target imports can be at any of its own imports. So only a
 //! build for Node.js gets shorter lists, and a build with a file for Bun keeps every import.
 //! A `require()` in Node.js evaluates only what the file imports statically, so the chunk of
-//! an entry point that another chunk imports keeps its list too.
+//! an entry point that another chunk imports keeps its list too. A walk that gets to such a
+//! chunk reads that whole list.
 //!
 //! Which of two `import()`s that are pending at the same time gets evaluated first is not kept:
 //! a loader that takes one level of imports per turn finishes the shorter list sooner.
@@ -26,8 +27,10 @@
 //! bare imports that could go.
 
 use crate::mal_prelude::*;
+use bun_collections::AutoBitSet;
 use bun_sort::SortByNumber;
 
+use crate::linker_context::compute_cross_chunk_dependencies::chunks_to_import_bare;
 use crate::options::Side;
 use crate::{Chunk, LinkerContext, WrapKind, chunk};
 
@@ -105,7 +108,7 @@ struct Counts {
 
 #[derive(Clone, Copy)]
 enum Kept {
-    ImportedOrImportsEntryPoint,
+    Imported,
     MayAwait,
     NotEvaluatedInOrder,
     TooDeep,
@@ -117,7 +120,8 @@ enum Kept {
 pub(crate) struct RedundantBareImports {
     /// Per chunk. Empty if no list may get shorter.
     flags: Vec<u8>,
-    /// The `import` statements of each chunk that is not an entry point, in order.
+    /// The `import` statements of each chunk that another chunk can import, in order: not those
+    /// of the chunk of an entry point that no chunk imports.
     imports: Lists,
     // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
     seen: Vec<u32>,
@@ -154,10 +158,11 @@ impl RedundantBareImports {
                 != crate::EntryPoint::Kind::UserSpecified
     }
 
-    /// `evaluation_rank`: scratch, `u32::MAX` for every chunk.
+    /// `inert`: of `inert_chunks`. `evaluation_rank`: scratch, `u32::MAX` for every chunk.
     pub(crate) fn new(
         c: &LinkerContext,
         chunks: &[Chunk],
+        inert: &AutoBitSet,
         evaluation_rank: &mut [u32],
     ) -> RedundantBareImports {
         // A top-level `await` in `--banner` or `--footer` is in every chunk.
@@ -212,21 +217,31 @@ impl RedundantBareImports {
             }
         }
 
+        for chunk in chunks {
+            if let chunk::Content::Javascript(js) = &chunk.content {
+                for &other in js.imports_from_other_chunks.keys() {
+                    flags[other as usize] |= IMPORTED;
+                }
+            }
+        }
         let mut imports = Lists {
             starts: Vec::with_capacity(count + 1),
             targets: Vec::new(),
         };
-        for chunk in chunks {
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
             let start = imports.targets.len();
             imports.starts.push(start as u32);
             let chunk::Content::Javascript(js) = &chunk.content else {
                 continue;
             };
-            for &other in js.imports_from_other_chunks.keys() {
-                flags[other as usize] |= IMPORTED;
-            }
             if chunk.is_entry_point() {
-                continue;
+                if flags[chunk_index] & IMPORTED == 0 {
+                    continue;
+                }
+                // It keeps every bare import (`remove_from`).
+                let bare = chunks_to_import_bare(chunks, chunk_index);
+                let bare = bare.filter(|&other| !inert.is_set(other));
+                imports.targets.extend(bare.map(|other| other as u32));
             }
             imports
                 .targets
@@ -256,8 +271,7 @@ impl RedundantBareImports {
     ///
     /// A bare import stays when its chunk may be suspended at an `await`. The whole list stays
     /// where the entry point's chunk is imported by another chunk, which can then be at its own
-    /// imports when this list is evaluated, and where the list leads to the chunk of another
-    /// entry point, whose own list is not replayed here.
+    /// imports when this list is evaluated.
     ///
     /// `evaluation_rank`: scratch, `u32::MAX` for every chunk.
     pub(crate) fn remove_from(
@@ -274,7 +288,7 @@ impl RedundantBareImports {
         self.counts.entries += 1;
         self.counts.candidates += candidates.len() as u64;
         if self.flags[entry] & IMPORTED != 0 {
-            self.counts.kept[Kept::ImportedOrImportsEntryPoint as usize] += candidates.len() as u64;
+            self.counts.kept[Kept::Imported as usize] += candidates.len() as u64;
             return;
         }
 
@@ -421,12 +435,9 @@ impl RedundantBareImports {
         }
     }
 
-    /// Appends to `order` what an import of `root` evaluates. `Err` if that leads to the chunk
-    /// of an entry point, and once `visits` is past `stop_at`.
+    /// Appends to `order` what an import of `root` evaluates. `Err` once `visits` is past
+    /// `stop_at`.
     fn evaluate(&mut self, root: u32, epoch: u32, stop_at: u64) -> Result<(), Kept> {
-        if self.flags[root as usize] & ENTRY_POINT != 0 {
-            return Err(Kept::ImportedOrImportsEntryPoint);
-        }
         self.seen[root as usize] = epoch;
         self.position[root as usize] = NOT_EVALUATED;
         self.stack.clear();
@@ -441,9 +452,6 @@ impl RedundantBareImports {
                 continue;
             };
             self.counts.visits += 1;
-            if self.flags[other as usize] & ENTRY_POINT != 0 {
-                return Err(Kept::ImportedOrImportsEntryPoint);
-            }
             if self.seen[other as usize] != epoch {
                 self.seen[other as usize] = epoch;
                 self.position[other as usize] = NOT_EVALUATED;
@@ -521,7 +529,7 @@ impl RedundantBareImports {
             visits,
             already_evaluated,
             evaluated_by_next,
-            kept[Kept::ImportedOrImportsEntryPoint as usize],
+            kept[Kept::Imported as usize],
             kept[Kept::MayAwait as usize],
             kept[Kept::NotEvaluatedInOrder as usize],
             kept[Kept::TooDeep as usize],
@@ -535,7 +543,7 @@ impl RedundantBareImports {
         if self.flags.is_empty() {
             return;
         }
-        if !chunks[chunk_index].is_entry_point() {
+        if !chunks[chunk_index].is_entry_point() || self.flags[chunk_index] & IMPORTED != 0 {
             debug_assert_eq!(
                 emitted,
                 self.imports.of(chunk_index),

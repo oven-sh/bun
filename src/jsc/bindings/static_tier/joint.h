@@ -240,6 +240,7 @@ static u64 collect_jointly(B is_full, B at_once) {
   c.vm.heap.collectSync(is_full ? JSC::CollectionScope::Full : JSC::CollectionScope::Eden);
   RELEASE_ASSERT(turns == BRIDGE.turns);
   c.take_back();
+  if (BRIDGE.waitable.size()) release_waitable();
   // It is old now, and would be read by each young collection.
   if (c.other_edges) {
     JSC::MarkedArgumentBuffer entries;

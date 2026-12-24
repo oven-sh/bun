@@ -62,6 +62,7 @@
 #include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
+#include <JavaScriptCore/WaiterListManager.h>
 #include <JavaScriptCore/WeakInlines.h>
 #include <JavaScriptCore/YarrFlatProgram.h>
 #include <JavaScriptCore/YarrInterpreter.h>

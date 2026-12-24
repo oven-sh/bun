@@ -55,6 +55,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["origins", "--without inference --sealed"],
     ["no-calls", "--without closed,parts"],
     ["no-calls", "--without inference"],
+    ["waiters", "--without inference"],
+    ["waiters-realms", "--without inference"],
     ["kept-copies", "--without closed,parts --check"],
     ["kept-copies", "--without inference"],
     ["kept-copies", "--without inference --sealed"],

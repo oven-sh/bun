@@ -161,6 +161,8 @@ struct Bridge {
   HashCountedSet<P> shared;
   WTF::Vector<P> released_bytes;
   std::atomic<B> has_released_bytes { false };
+  // See share_among_threads.
+  HashMap<P, RefPtr<JSC::ArrayBuffer>> waitable;
   // See anchor_wrapper.
   HashMap<u64, JSC::Strong<JSObject>> anchored;
   WTF::Vector<u64> loosened;
@@ -417,7 +419,9 @@ OUTLINE void weigh_copy(i32 id) {
   u64 weight = WRAPPER_BYTES + std::exchange(BRIDGE.copied_bytes, 0);
   if (auto found = BRIDGE.wrappers.find(table_key(id)); found != BRIDGE.wrappers.end()) BRIDGE.weight += weight - std::exchange(found->value.weight, weight);
 }
+RARE void release_waitable(void);
 RARE void find_collected(void) {
+  if (BRIDGE.waitable.size()) release_waitable();
   BRIDGE.sentinel = JSC::Weak<JSObject>(JSC::constructEmptyObject(BRIDGE.realm));
   BRIDGE.collected.shrink(0);
   for (auto& [key, wrapper] : BRIDGE.wrappers) if (!wrapper.object) BRIDGE.collected.append(key);
@@ -496,10 +500,40 @@ static String share_text(P s) {
   return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
-static JSObject* share_bytes(P bytes, B is_shared) {
+static Ref<JSC::ArrayBuffer> buffer_around(P bytes) {
   note_shared(bytes);
-  auto buffer = JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
-  if (is_shared) buffer->makeShared();
+  return JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
+}
+// As the contents of a SharedArrayBuffer end, the engine forgets all that waits at their addresses. So there are never two for the same bytes,
+// and they outlast their wrappers while another thread has them or anything waits there.
+RARE Ref<JSC::ArrayBuffer> share_among_threads(P bytes) {
+  auto& kept = BRIDGE.waitable.add(bytes, nullptr).iterator->value;
+  if (!kept) (kept = buffer_around(bytes))->makeShared();
+  JSC::ArrayBufferContents contents;
+  return kept->shareWith(contents), JSC::ArrayBuffer::create(WTF::move(contents));
+}
+// The public methods only tell of one address at a time.
+WTF::Vector<P> awaited_addresses(void);
+template<auto lock, auto lists> struct Waiters {
+  friend WTF::Vector<P> awaited_addresses(void) {
+    auto& manager = JSC::WaiterListManager::singleton();
+    WTF::Vector<P> addresses;
+    for (Locker all(manager.*lock); auto& entry : manager.*lists)
+      if (Locker one(entry.value->lock); entry.value->size()) addresses.append((P)entry.key);
+    return std::ranges::sort(addresses), addresses;
+  }
+};
+template struct Waiters<&JSC::WaiterListManager::m_waiterListsLock, &JSC::WaiterListManager::m_waiterLists>;
+RARE void release_waitable(void) {
+  auto awaited = awaited_addresses();
+  BRIDGE.waitable.removeIf([&](auto& entry) {
+    auto* contents = UNTYPED(JSC::SharedArrayBufferContents*, (P)entry.value.get() + JSC::ArrayBuffer::offsetOfShared());
+    auto next = std::ranges::lower_bound(awaited, (P)entry.value->data());
+    return contents->hasOneRef() && (next == awaited.end() || *next >= (P)entry.value->data() + entry.value->byteLength());
+  });
+}
+static JSObject* share_bytes(P bytes, B is_shared) {
+  auto buffer = is_shared ? share_among_threads(bytes) : buffer_around(bytes);
   if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
   return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer));

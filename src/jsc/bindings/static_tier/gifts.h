@@ -166,7 +166,7 @@ struct GiftWriter {
   void clear_sent(void) {
     is_short = is_much(std::max(budget.bytes, engine_size()));
     if (budget.settle(); !is_short) return;
-    check_memory(0);
+    check_memory(0), is_frugal |= !is_prebuilding;
     for (Holder& holder : holders.mutableSpan().first(std::min<u64>(holders.size(), GIFT_LEVELS))) {
       JSObject* o = holder.list;
       if (!o || !holder.portions++ || JSC::isCopyOnWrite(o->indexingMode()) || JSC::hasAnyArrayStorage(o->indexingType())) continue;

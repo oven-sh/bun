@@ -131,11 +131,13 @@ static Value textDiff(uint32_t kind, StringView before, StringView after, bool i
     onThreadStack([&] { isDone = Bun__StaticTier__diff(kind, unitsOf(before), unitsOf(after), ignoresCase, ignoresSpaces, maxEdits, context, { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
-static Value dataTokens(size_t kind, std::string text)
+static Value dataTokens(size_t kind, const Argument& input)
 {
+    std::string copy;
+    Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = input.utf8());
     List out;
     bool isDone;
-    onThreadStack([&] { isDone = text.size() <= INT32_MAX && Bun__StaticTier__parseData(kind, unitsOf(text), { &out }); });
+    onThreadStack([&] { isDone = text.length <= INT32_MAX && Bun__StaticTier__parseData(kind, text, { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }

@@ -36,6 +36,8 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     ["escape", 1000, 240],
     ["slashes", 150, 150],
     ["form", 300, 240],
+    ["spaces", 150, 150],
+    ["sort", 220, 220],
     ["sums", 300, 290],
   ])("the peak of %s", async (name, limit, most) => expect(await peakOf(name, limit)).toBeLessThan(most), 60_000);
   test.each(["letters", "escapes", "paths", "forms"])("long %s are as in Bun", name => peakOf(name, 100), 60_000);
@@ -68,6 +70,12 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     },
     60_000,
   );
+
+  test("the short strings of a long list from the engine are shared", async () => {
+    using server = await serve("engine", 715);
+    await server.ask("/json", "[" + '"ab",'.repeat(2.66e7) + "0]");
+    expect(+(await server.ask("/peak"))).toBeLessThan(700);
+  }, 60_000);
 
   test("a large heap does not copy the answers that wait", async () => {
     using server = await serve("own", 1400);

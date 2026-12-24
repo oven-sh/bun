@@ -39,6 +39,11 @@ const cases = {
     for (const text of ["a+=%4", "%e2%82%ac", "%ff+", "abcd", "%%41"]) found.push(await cases.form(text, 2e6));
     return found.join();
   },
+  spaces: () => Bun.YAML.parse(" ".repeat(scaled(1e8))),
+  sort() {
+    const words = Array.from({ length: 1000 }, (_, n) => n.toString(36));
+    return Array.from({ length: scaled(5e6) }, (_, n) => words[(n * 7) % 1000]).sort()[scaled(2e6)];
+  },
   sums() {
     const [text, all] = [filled(400, "a").toString(), []];
     for (let n = 0; n < scaled(2e6); n++) all.push(text + n + (n % 9 ? n >> 8 : "€"));

@@ -672,6 +672,8 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     let mut entries: Vec<Entry> = Vec::with_capacity(root.property_count());
     // descriptor as yarn writes it ("name@npm:^1") -> entry
     let mut descriptor_to_entry: StringArrayHashMap<usize> = StringArrayHashMap::new();
+    // the same without the spaces in front of a comma, which yarn drops when it reads a key
+    let mut as_yarn_reads: Vec<(&[u8], usize)> = Vec::new();
     // locator without `::params` ("name@npm:1.2.3") -> entry
     let mut locator_to_entry: StringArrayHashMap<usize> = StringArrayHashMap::new();
     // workspace path in the lockfile -> entry
@@ -715,18 +717,18 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             reference,
             package_id: OptionalPackageID::NONE,
         });
-        // Yarn splits on `,` and the spaces around it, so a space at the end of the key is kept.
+        // Yarn joins with `, `, so a space in front of a comma belongs to the range.
         let descriptors: Vec<&[u8]> = strings::split(key, b",").collect();
         for (n, desc) in descriptors.iter().enumerate() {
             let mut desc: &[u8] = desc;
             if n > 0 {
                 desc = strings::trim_left(desc, b" ");
             }
-            if n + 1 < descriptors.len() {
-                desc = strings::trim_right(desc, b" ");
-            }
             if desc.is_empty() {
                 continue;
+            }
+            if n + 1 < descriptors.len() && desc.ends_with(b" ") {
+                as_yarn_reads.push((strings::trim_right(desc, b" "), idx));
             }
             let MapEntry::Vacant(e) = descriptor_to_entry.entry_ref(desc) else {
                 bail!(
@@ -738,6 +740,15 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             e.insert(idx);
         }
         locator_to_entry.put(&locator_key(name, reference), idx);
+    }
+    for (desc, idx) in as_yarn_reads {
+        if *descriptor_to_entry.entry_ref(desc).or_insert(idx) != idx {
+            bail!(
+                log,
+                "yarn.lock has more than one entry for \"{}\"",
+                shown(desc)
+            );
+        }
     }
 
     let Some(&root_entry) = lockfile_workspaces.get(b".") else {

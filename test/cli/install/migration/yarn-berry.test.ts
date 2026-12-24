@@ -304,6 +304,41 @@ describe("yarn berry migration", () => {
     },
   );
 
+  test.concurrent.each([
+    ["alone", {}, "no-deps@npm:^1.0.0 , no-deps@npm:~1.0.0"],
+    ["beside the same range", { "no-deps": "^1.0.0" }, "no-deps@npm:^1.0.0, no-deps@npm:^1.0.0 , no-deps@npm:~1.0.0"],
+  ])("a range that ends with a space, in front of a comma (%s)", async (_, dependencies, key) => {
+    const member = (name: string, range: string) => JSON.stringify({ name, dependencies: { "no-deps": range } });
+    const workspace = (name: string, path: string, range?: string) => ({
+      [`${name}@workspace:${path}`]: [
+        "version: 0.0.0-use.local",
+        `resolution: "${name}@workspace:${path}"`,
+        ...(range ? ["dependencies:", `  no-deps: "npm:${range}"`] : []),
+        "languageName: unknown",
+        "linkType: soft",
+      ],
+    });
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      files: {
+        "package.json": JSON.stringify({ name: "berry-space", workspaces: ["a", "b"], dependencies }),
+        "a/package.json": member("a", "^1.0.0 "),
+        "b/package.json": member("b", "~1.0.0"),
+        "yarn.lock": yarnLock({
+          ...workspace("a", "a", "^1.0.0 "),
+          ...workspace("b", "b", "~1.0.0"),
+          ...workspace("berry-space", ".", (dependencies as Record<string, string>)["no-deps"]),
+          [key]: ["version: 1.0.0", 'resolution: "no-deps@npm:1.0.0"', "languageName: node", "linkType: hard"],
+        }),
+      },
+    });
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(lockedVersions(await bunLockOf(dir))).toContain("no-deps@1.0.0");
+    await expectFrozenInstall(dir);
+  });
+
   // not concurrent: file snapshot matchers are unsupported in concurrent tests
   test("workspaces and workspace: ranges", async () => {
     const dir = await fixture("workspaces");
@@ -1632,6 +1667,17 @@ catalogs:
           "berry-reject@workspace:.": rootEntry([`  no-deps: "npm:^1.0.0"`]),
           ...noDeps100,
           "no-deps@npm:1.0.1, no-deps@npm:^1.0.0": [`resolution: "no-deps@npm:1.0.1"`],
+        }),
+      error: () => `error: yarn.lock has more than one entry for "no-deps@npm:^1.0.0"`,
+    },
+    {
+      name: "a descriptor in two entries, once with a space in front of the comma",
+      manifest: { dependencies: { "no-deps": "^1.0.0" } },
+      lock: () =>
+        yarnLock({
+          "berry-reject@workspace:.": rootEntry([`  no-deps: "npm:^1.0.0"`]),
+          ...noDeps100,
+          "no-deps@npm:^1.0.0 , no-deps@npm:~1.0.1": [`resolution: "no-deps@npm:1.0.1"`],
         }),
       error: () => `error: yarn.lock has more than one entry for "no-deps@npm:^1.0.0"`,
     },

@@ -16,6 +16,7 @@ function answer(path) {
   if (name === "bytes") return megabytes(+value);
   if (name === "fill") while (size() < +value) kept.push(megabytes(1));
   if (name === "keep") kept.push(megabytes(+value));
+  if (name === "count") return "<" + ++open + ">";
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);
   return "<" + (name === "peak" ? peak() : name === "open" ? open : sent) + ">";
@@ -23,7 +24,8 @@ function answer(path) {
 const listen = server => server.listen(0, hostname, () => console.log(server.address().port));
 
 if (kind === "serve") {
-  const fetch = request => new Response(answer(new URL(request.url).pathname));
+  const respond = request => new Response(answer(new URL(request.url).pathname));
+  const fetch = request => (request.method === "GET" ? respond(request) : request.text().then(() => respond(request)));
   console.log(Bun.serve({ port: 0, hostname, http2: true, idleTimeout: 100, fetch }).port);
 } else if (kind === "http3") {
   async function fetch(request) {
@@ -54,7 +56,9 @@ if (kind === "serve") {
     stream.on("error", () => {}).respond();
     (stream.write(body, () => (sent += count)), stream.end());
   }
-  listen(http2.createServer({ maxSessionMemory: 1000 }).on("stream", respond));
+  const receive = (stream, headers) =>
+    headers[":method"] === "GET" ? respond(stream, headers) : stream.resume().on("end", () => respond(stream, headers));
+  listen(http2.createServer({ maxSessionMemory: 1000 }).on("stream", receive));
 } else {
   function respond(request, response) {
     if (request.method === "GET") return response.end(answer(request.url));

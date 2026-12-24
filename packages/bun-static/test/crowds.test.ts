@@ -93,7 +93,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await server.fill(370);
       expect(await waits(() => server.ask("/"))).toBe(true);
     }, 60_000);
-    test("lets an answer go on during a pause, until its client asks for more", async () => {
+    test("lets an answer go on during a pause, but not what its client asks for next", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);
       const id = client.send("/bytes/1");
@@ -112,14 +112,50 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       using server = await start(kind);
       const socket = server.connect();
       const client = sessionOn(socket, 1000);
-      const id = client.send("/bytes/1/post");
+      const id = client.send("/whole/post");
+      await client.until(client.send("/bytes/1"), 1000);
+      await server.fill(370);
+      expect(await waits(() => (socket.write(frame(DATA, 1, id, [1])), client.until(id, 1)))).toBe(true);
+    }, 60_000);
+    async function startBehind() {
+      const server = await start(kind);
+      const socket = server.connect();
+      const client = sessionOn(socket, 1000);
+      const id = client.send("/bytes/1");
       await client.until(id, 1000);
       await server.fill(370);
-      async function talk() {
+      const answers: number[] = [];
+      async function keepAsking() {
         for (let size = 2000; size < 6000; size += 1000)
-          await (socket.write(frame(DATA, 0, id, [1])), client.allow(id, 1000), client.until(id, size));
+          await (answers.push(client.send("/count")), client.allow(id, 1000), client.until(id, size));
       }
-      expect(await waits(talk)).toBe(true);
+      return { ...server, socket, client, answers, keepAsking };
+    }
+    test("lets windows overtake the requests that wait", async () => {
+      using server = await startBehind();
+      expect(await waits(server.keepAsking)).toBe(false);
+      const answers = await Promise.all(server.answers.map(id => server.client.until(id, 1)));
+      expect(answers.join("")).toBe("<1><2><3><4>");
+    }, 60_000);
+    test.each(["end", "resetAndDestroy"] as const)(
+      "loses none of those requests to the client's %s()",
+      async method => {
+        using server = await startBehind();
+        await server.keepAsking();
+        await once(server.socket[method](), "close");
+        expect(await server.ask("/open")).toBe(4);
+      },
+      60_000,
+    );
+    test("takes only as many requests of one read as there is room for", async () => {
+      using server = await start(kind);
+      const client = sessionOn(server.connect(), 1000);
+      for (const size of [100, 200, 280]) await server.ask("/fill/" + size);
+      for (let id = 1, last = client.send(...Array(90).fill("/bytes/2")); id <= last; id += 2) {
+        await client.until(id, 1000);
+        await (client.allow(id, 2 * MB), client.until(id, 2 * MB));
+      }
+      expect(await server.ask("/peak")).toBeLessThanOrEqual(400);
     }, 60_000);
     test("does not let each of many clients ask for more", async () => {
       using server = await start(kind);

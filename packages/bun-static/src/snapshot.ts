@@ -224,6 +224,7 @@ const SPELLINGS = {
   forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
   // Neither a call of that method nor prose.
   thenables: /(?<!\.)\bthen\b(?! \w)|\.then\s*[?|&]*=(?!=)/,
+  stringLimit: /ERR_STRING_TOO_LONG|MAX_STRING_LENGTH|kStringMaxLength|Cannot create a string longer/,
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
@@ -233,7 +234,6 @@ const SPELLINGS = {
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
-  stringLimit: /ERR_STRING_TOO_LONG|MAX_STRING_LENGTH|kStringMaxLength|Cannot create a string longer/,
   context: /"(node:)?(async_hooks|domain)"/,
   leads: /\b__later\.leadsOf\b/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),

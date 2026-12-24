@@ -4,9 +4,14 @@ async function timePerField(count, read) {
   const headers = { "content-type": "application/x-www-form-urlencoded" };
   const form = await new Response(body, { headers }).formData();
   Bun.gc(true);
-  const start = process.cpuUsage().user;
+  const start = cpuTime();
   const found = read(form);
-  return found === count && form.has("_0") ? (process.cpuUsage().user - start) / count : NaN;
+  return found === count && form.has("_0") ? (cpuTime() - start) / count : NaN;
+}
+// The kernel divides the sum by its ticks, so either part may stand still for some milliseconds.
+function cpuTime() {
+  const { user, system } = process.cpuUsage();
+  return user + system;
 }
 function visit(form) {
   let count = 0;

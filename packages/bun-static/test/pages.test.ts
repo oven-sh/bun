@@ -347,6 +347,37 @@ console.log(rows.every(({ name }, n) => name === "row " + n));`,
     expect(await faultsWith(QUICK_DISK)).toBeLessThan(1.5 * (await faultsWith(SLOW_DISK)) + 32);
   });
 
+  test.each([false, true])(
+    "are only read in small pieces for a profile if there is much code (%p)",
+    async hasProfile => {
+      using cwd = tempDir("bun-static-pages", {
+        "main.mjs": `import { readFileSync } from "node:fs";
+const mappings = readFileSync("/proc/self/smaps", "latin1").matchAll(/\\/main$[^]*?^VmFlags:(.*)/gm);
+console.log(mappings.some(([, flags]) => / rr| dd/.test(flags)));`,
+      });
+      const env = ["env", "-u", "BUN_STATIC_MIN_PLANNED", "BUN_STATIC_LARGE_CODE=0"];
+      const command = [
+        ...env,
+        bunExe(),
+        join(import.meta.dir, "../cli.ts"),
+        "main.mjs",
+        "-o",
+        "main",
+        "--without=inference",
+      ];
+      if (hasProfile) {
+        expect(await run(cwd, ...command, "--record=profile")).toMatchObject({ exitCode: 0 });
+        expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+        command.push("--profile=profile");
+      }
+      expect(await run(cwd, ...command)).toMatchObject({ exitCode: 0 });
+      evict(join(cwd, "main"));
+      expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+      const stdout = `${evict(join(cwd, "main")) && hasProfile}\n`;
+      expect(await run(cwd, "env", STAYS_LOW, QUICK_DISK, "./main")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+  );
+
   test("are not read one by one in a long constant that the profile lacks", async () => {
     const pages = 1000;
     using cwd = tempDir("bun-static-pages", {

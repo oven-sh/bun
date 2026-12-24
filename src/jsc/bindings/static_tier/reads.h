@@ -56,15 +56,15 @@ static void advise_constants_of_bun(int advice) {
   }
 }
 // Before Bun has started up. "offset" is that of the image. With a plan, pages.h decides about the constants.
-static void begin_sparing(const char* path, u64 offset, B has_plan) {
+static void begin_sparing(const char* path, u64 offset, B has_plan, B has_small_reads) {
   // Each start reads the header. An earlier fault alone says little, since the count goes on from the program before an exec.
   u64 time = faults(true) ? time_to_read(path, offset + HEADER_OFFSET) : 0;
   if (!(sparing.is_cold = !!time)) return;
   const char* given = getenv("BUN_STATIC_MAX_READ_TIME");
   u64 limit = given ? strtoul(given, nullptr, 10) : MAX_READ_TIME;
   // One read may have been held up.
-  if (time > limit) time = time_to_read(path, offset + SEGMENT - 1) ?: time;
-  sparing.is_on = time <= limit;
+  if (has_small_reads && time > limit) time = time_to_read(path, offset + SEGMENT - 1) ?: time;
+  sparing.is_on = has_small_reads && time <= limit;
   sparing.max_faults = faults(true) + MAX_SMALL_READS, sparing.end = MonotonicTime::now() + MAX_START;
   // Only a release has clusters.
   if (!Bun__StaticTier__clusters.occasional[0].to) return;

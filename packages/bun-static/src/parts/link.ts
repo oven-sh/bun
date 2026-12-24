@@ -56,7 +56,7 @@ import {
   textsBeside,
   wronglyRemoved,
 } from "./profile";
-import { ColdReads } from "./reads";
+import { ColdReads, LARGE_CODE } from "./reads";
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
@@ -768,6 +768,7 @@ export class Linker {
     this.#readCodeSparingly(inferred, zones);
     this.#readDataSparingly(matchers, fields.atoms);
     coldReads.atOnce(fields.atoms, fields.pieces);
+    if (!this.#profile && code.length >= LARGE_CODE) coldReads.dropSmallReads();
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -995,7 +996,14 @@ export class Linker {
       if (column(n, GROUP) === SPARE) [places[n], turns[n]] = [BUILT, places[n - column(n, PIECE)]];
       else if (places[n] >= BUILT && described[n].from < endOfProfiled)
         ((places[n] = UNUSED), (turns[n] = (described[n].from / this.front.source.length) * UNUSED));
-    const order = sortedBy(places, sortedBy(turns, upTo(count)));
+    let order = upTo(count);
+    // Neighbors in the source tend to run together, but those of a long statement may have been compiled far apart.
+    for (const shift of this.#profile || !this.#savesPages ? [] : [0, 16])
+      order = sortedBy(
+        new Uint16Array(count).map((_, n) => described[n].from >>> shift),
+        order,
+      );
+    order = sortedBy(places, sortedBy(turns, order));
     /** By the number of a function of the runtime. */
     const offsets = Int32Array.from({ length: FUNCTIONS.size + 1 }, (_, n) => first.length + VENEER * (n - 1));
     if (FUNCTIONS.size >= FIRST_FUNCTION) throw new Error("The runtime has more functions than FIRST_FUNCTION allows");

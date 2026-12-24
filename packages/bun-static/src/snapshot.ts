@@ -222,6 +222,8 @@ const SPELLINGS = {
   gifts: takesGifts,
   makesStreams: /\bnew (Readable|Transform)Stream\(/,
   forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
+  // Neither a call of that method nor prose.
+  thenables: /(?<!\.)\bthen\b(?! \w)|\.then\s*[?|&]*=(?!=)/,
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,

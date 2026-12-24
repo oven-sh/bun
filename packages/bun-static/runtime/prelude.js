@@ -2920,7 +2920,8 @@ function passWaiter(promise, inner) {
 /** As `toPromise`, where the program does not get the result. */
 function toAwaited(value) {
   if (value instanceof Promise) return value;
-  if ($is(value, "host")) return toPromise(value);
+  // Inference would follow a second pair of resolving functions to all that might have a "then".
+  if (!__mentions.thenables || $is(value, "host")) return toPromise(value);
   const promise = newPromise();
   return (resolveAwaited(promise, value), promise);
 }

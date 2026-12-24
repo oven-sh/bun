@@ -30,7 +30,7 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
 
   // The system library has streams and forms of its own.
   describe.if(without !== "inference")("in the engine", () => {
-    test.concurrent.each(["order", "values", "context", "iterators", "copies"])(
+    test.concurrent.each(["order", "values", "context", "iterators", "copies", "calls"])(
       "%s as in Bun",
       async name => {
         const [expected] = await Promise.all([run([bunExe(), sourceOf(name)]), build(name, "--check")]);

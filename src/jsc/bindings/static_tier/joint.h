@@ -114,7 +114,7 @@ static i64 dyn_dead_handle(void) { return joint().dead_handles.size() ? joint().
 // Whether a new one could not take its place, even if it is no weak key.
 static B has_own_state(JSObject* o) {
   // Native code holds some callbacks weakly.
-  if (has_changed(o->structure()) || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return true;
+  if (has_changed(o->structure()) || o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return true;
   if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(o->type()) || o->type() == JSC::JSPromiseType) return false;
   if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
   return o->type() != JSC::JSDateType || may_be_ahead(o);

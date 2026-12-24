@@ -48,6 +48,7 @@ struct Hosts final : JSC::HeapObserver {
     u64 span = index.size() > 1 << 18 ? 2047 : 0;
     return ((u64)WTF::intHash((uint64_t)o & ~span) * (index.size() - span) >> 32) + ((u64)o & span);
   }
+  void prefetch(JSObject* o) const { __builtin_prefetch(index.begin() + home_of(o)); }
   u64 after(u64 at) const { return ++at == index.size() ? 0 : at; }
   // Where it is, or would go.
   u64 place_of(JSObject* o) const {

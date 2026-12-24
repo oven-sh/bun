@@ -48,7 +48,8 @@ struct Bridge {
 
   JSC::JSGlobalObject* realm { nullptr };
   JSObject* parts[(int)Part::Count];
-  JSC::Structure *handler_structure, *array_structure, *error_structure;
+  JSC::Structure *handler_structure, *array_structure, *error_structure, *function_structure = nullptr;
+  const JSC::ClassInfo* function_info;
   // The second is how many copies may have been changed by the requests that are running.
   u64 turns { 0 }, lent { 0 };
   WTF::Vector<char16_t, 32> first_zone;
@@ -395,6 +396,19 @@ static JSObject* wrapper_at(i32 id) {
   auto found = BRIDGE.wrappers.find(table_key(id));
   return found == BRIDGE.wrappers.end() ? nullptr : hold_wrapper(found->value);
 }
+// That of a callable proxy, but a call needs no trap, no list of arguments and no second entry into the engine.
+namespace Binding { static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES call_wrapper(JSC::JSGlobalObject*, JSC::CallFrame*); }
+RARE JSC::Structure* new_function_structure(JSC::Structure* usual) {
+  auto* info = new JSC::ClassInfo(*JSC::ProxyObject::info());
+  info->parentClass = JSC::ProxyObject::info();
+  info->methodTable.getCallData = [](JSC::JSCell* cell) {
+    auto data = JSC::ProxyObject::info()->methodTable.getCallData(cell);
+    if (LIKELY(!uncheckedDowncast<JSC::ProxyObject>(cell)->isRevoked())) data.native.function = Binding::call_wrapper;
+    return data;
+  };
+  BRIDGE.function_structure = JSC::Structure::create(usual->vm(), BRIDGE.realm, usual->storedPrototype(), usual->typeInfo(), BRIDGE.function_info = info, usual->indexingModeIncludingHistory());
+  return JSC::gcProtect(BRIDGE.function_structure), BRIDGE.function_structure;
+}
 static JSObject* new_wrapper(JSObject* target, i32 id, B is_error = false) {
   auto& vm = BRIDGE.realm->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
@@ -405,6 +419,7 @@ static JSObject* new_wrapper(JSObject* target, i32 id, B is_error = false) {
   handler->putDirectOffset(vm, 3, JSC::jsNumber(0));
   auto* proxy = JSC::ProxyObject::create(BRIDGE.realm, target, handler);
   RETURN_IF_EXCEPTION(scope, nullptr);
+  if (id >= 0 && !BRIDGE.is_tracing && proxy->isCallable()) proxy->setStructureIDDirectly((BRIDGE.function_structure ?: new_function_structure(proxy->structure()))->id());
   JSObject* wrapper = JSC::isJSArray(target) ? (JSObject*)StaticTierArray::create(vm, BRIDGE.array_structure, proxy) : proxy;
   if (is_error) wrapper = StaticTierError::create(vm, BRIDGE.error_structure, proxy);
   handler->putDirectOffset(vm, 1, wrapper);
@@ -1316,6 +1331,13 @@ BINDING(apply) {
   auto* args = downcast<JSC::JSArray>(ARGUMENT(2));
   if (UNLIKELY(BRIDGE.copies) && args->length() == 2) offer_copy(args->getIndexQuickly(0), args->getIndexQuickly(1));
   RELEASE_AND_RETURN(scope, make_request(realm, CALL_OP, 2 + args->length(), [&](u64 n) { return n > 1 ? args->getIndexQuickly(n - 2) : n ? ARGUMENT(1) : handler->getDirect(1); }));
+}
+// The same without the trap.
+static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES call_wrapper(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {
+  if (UNLIKELY(BRIDGE.crumbs) && ARGUMENT(0).isObject()) BRIDGE.hosts.prefetch(JSC::asObject(ARGUMENT(0)));
+  JSValue self = frame->thisValue().toThis(realm, JSC::ECMAMode::strict());
+  if (UNLIKELY(BRIDGE.copies) && frame->argumentCount() == 2) offer_copy(ARGUMENT(0), ARGUMENT(1));
+  return JSValue::encode(make_request(realm, CALL_OP, 2 + frame->argumentCount(), [&](u64 n) { return n > 1 ? frame->uncheckedArgument(n - 2) : n ? self : frame->jsCallee(); }));
 }
 // The part of a "then" whose realm its resolving functions have, as in the engine's realmForThenableJob. Null stands for the main one.
 static JSObject* origin_of(JSObject* f) {

@@ -7913,6 +7913,24 @@ try {
     },
   );
 
+  test("formats a Handlebars template whose name doesn't tell the language if it starts with HTML", async () => {
+    const kept = {
+      "a.cs.hbs": "using A;\n/// <summary>b</summary>\nclass {{c}} {}\n",
+      "b.scala.hbs": "object {{a}} {\n  val b = 1\n}\n",
+      "c.nix.hbs": "{{! a }}\nimport <nixpkgs> {\n  b = 1;\n}\n",
+      "d.svelte.hbs": "<p>a   b</p>",
+    };
+    const html = (text: string) => ({
+      "e.cs.hbs": `<p>${text}</p>`,
+      "f.de.hbs": `{{#if a}}\n  <p>${text}</p>\n{{/if}}`,
+      "g.partial.hbs": `{{{a}}}\n<p>${text}</p>`,
+    });
+    const files = { ...kept, ...html("a   b") };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...kept, ...html("a b") });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats YAML, GraphQL and Markdown", async () => {
     const result = await format(
       {

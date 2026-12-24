@@ -774,7 +774,7 @@ fn format(
             return finish(done, out, "Svelte");
         }
         Some(Kind::Handlebars)
-            if options.parser.is_none() && files::is_template_of_other_language(name) =>
+            if options.parser.is_none() && files::is_template_of_other_language(name, text) =>
         {
             return Ok((text.to_vec(), options.cursor_offset));
         }

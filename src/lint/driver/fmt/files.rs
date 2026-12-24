@@ -223,7 +223,7 @@ impl Kind {
 
 /// True if the name of a Handlebars template says that it doesn't generate HTML: `a.yaml.hbs`, `README.hbs`, `.env.hbs`.
 /// The printer fills the lines with its text, and the line breaks and the indentation would be lost.
-pub(crate) fn is_template_of_other_language(path: &[u8]) -> bool {
+pub(crate) fn is_template_of_other_language(path: &[u8], text: &[u8]) -> bool {
     let Some((generated, _)) = strings::rsplit_once_char(paths::basename(path), b'.') else {
         return false;
     };
@@ -241,6 +241,8 @@ pub(crate) fn is_template_of_other_language(path: &[u8]) -> bool {
         Some(Kind::Html(_) | Kind::Handlebars) => false,
         // `welcome.es.hbs` is in Spanish.
         Some(_) => extension != b"es",
+        // `a.cs.hbs` is C# or in Czech, and any other name can be a language that isn't listed.
+        None if !bun_format::html::starts_with_tag(text) => true,
         None => matches!(
             &extension.to_ascii_lowercase()[..],
             b"astro"
@@ -250,7 +252,6 @@ pub(crate) fn is_template_of_other_language(path: &[u8]) -> bool {
                 | b"cfg"
                 | b"conf"
                 | b"cpp"
-                | b"cs"
                 | b"csv"
                 | b"dart"
                 | b"env"

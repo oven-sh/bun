@@ -741,6 +741,18 @@ console.log(main(process.argv[2], +process.argv[3]), peak() < 150);`,
     300_000,
   );
 
+  test("the marks of long cells take no memory", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const before = peak();
+const all = [new Uint8Array(process.argv.length * 1e9)];
+for (let n = 0; n < 3; n++) Bun.gc(true);
+console.log(peak() - before + all[0][before]);`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main"))).toBeLessThan(20);
+  }, 300_000);
+
   test.each([[[]], [["--check"]]])("a weak entry that only the engine leads to keeps its context %j", async flags => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `import vm from "node:vm";

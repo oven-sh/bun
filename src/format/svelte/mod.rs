@@ -146,6 +146,7 @@ pub fn format(
         line_ending: options.line_ending.resolve(original),
         filepath: Some(options.filepath.clone().unwrap_or_else(|| path.into())),
         flavor: Flavor::Prettier,
+        sort_imports: (options.sort_imports.clone()).filter(|it| it.applies_to_embedded_code()),
         ..options.clone()
     };
     let svelte = options.svelte;

@@ -738,12 +738,13 @@ function takeChange(o, key, how, old, given) {
   settleMember(o, key);
   if (!isBuiltin(o) && (how & 3) !== Former.ACCESSOR && hasValue(given) && hasOnlyGetter(o, key)) return Taken.NOT;
   const isVariable = isGlobal && typeof key === "string" && !isNamedGlobal(key);
-  const d = isVariable ? given : memberAfter(o, key, how, old, given);
+  const d = isVariable || how & Change.IS_UNSEEN ? given : memberAfter(o, key, how, old, given);
   try {
     refuseIfSealed(o, key, d);
   } catch {
     return Taken.NOT;
   }
+  if (how & Change.IS_UNSEEN) return (engine("warnOfChange", key), Taken.NOT);
   if (isVariable) globalStores[key] = 0;
   try {
     ((takenHolder = o), (takenKey = key));

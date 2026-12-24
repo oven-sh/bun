@@ -77,7 +77,7 @@ static Changes::Member present_member(JSObject* o, const JSC::Identifier& key) {
 static Changes::Member present_element(JSObject* o, const JSC::Identifier& key, u32 index) {
   JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
   if (!JSObject::getOwnPropertySlotByIndex(o, BRIDGE.realm, index, slot)) return { key, {}, 0, true };
-  return { key, { o->vm(), slot.isAccessor() ? slot.getterSetter() : slot.getPureResult() }, slot.attributes(), true };
+  return { key, { o->vm(), slot.isAccessor() ? slot.getterSetter() : slot.getValue(BRIDGE.realm, index) }, slot.attributes(), true };
 }
 static B has_index(const Changes::Member& member) { return !!JSC::parseIndex(member.key); }
 static WTF::Vector<Changes::Member> present_members(JSObject* o) {

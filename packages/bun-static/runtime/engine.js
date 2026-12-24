@@ -1697,7 +1697,8 @@ function bridge(roots, units, open) {
       !methods.has(given)
     ) {
       // Each module of core-js wraps toString, only to disguise its own functions.
-      if (o !== Function.prototype || !("__core-js_shared__" in globalThis)) warnOfChange(key);
+      if (o !== Function.prototype || !("__core-js_shared__" in globalThis))
+        request(Op.CHANGED, o, key, Change.IS_UNSEEN, undefined, "value", given);
       return;
     }
     const place = twins.includes(o) ? undefined : places.get(o);

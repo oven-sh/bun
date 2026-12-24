@@ -114,8 +114,8 @@ const Op = {
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
 /** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
- * and the third for a new name of a built-in function, which either the engine or other code may have added. */
-const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16 };
+ * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
+const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
 /** What static code has made of it. After the last, each tier has its own value again. */
 const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
 const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";

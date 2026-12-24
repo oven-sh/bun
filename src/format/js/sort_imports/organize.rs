@@ -32,10 +32,8 @@ pub(super) struct Options {
     pub(super) skips_destructive_code_actions: bool,
     /// `organizeImportsTypeOrder`
     pub(super) type_order: Option<TypeOrder>,
-    /// The `tsconfig.json`'s `jsx` is `react` or `react-native`, so JSX uses the names in the next two fields.
-    pub(super) jsx_needs_import: bool,
-    /// The first name in `jsxFactory`, or `reactNamespace`, or `React`.
-    pub(super) jsx_namespace: Box<[u8]>,
+    /// The first name in `jsxFactory`, or `reactNamespace`, or `React` if `jsx` is `react` or `react-native`.
+    pub(super) jsx_namespace: Option<Box<[u8]>>,
     /// The first name in `jsxFragmentFactory`.
     pub(super) jsx_fragment_factory: Option<Box<[u8]>>,
 }
@@ -1686,12 +1684,11 @@ pub(super) fn preprocess<'a>(
                 })
         };
         // The plugin only keeps them if TypeScript compiles the JSX. Whatever does needs the names that are written down.
-        let is_needed = options.jsx_needs_import
-            || *options.jsx_namespace != *b"React"
-            || pragma_in(b"@jsxRuntime ", true).is_some_and(|it| it == b"classic");
+        let is_classic = pragma_in(b"@jsxRuntime ", true).is_some_and(|it| it == b"classic");
         let pragma = |name: &[u8]| pragma_in(name, false);
-        let namespace =
-            pragma(b"@jsx ").or_else(|| is_needed.then(|| options.jsx_namespace.to_vec()));
+        let namespace = pragma(b"@jsx ")
+            .or_else(|| options.jsx_namespace.as_deref().map(<[u8]>::to_vec))
+            .or_else(|| is_classic.then(|| b"React".to_vec()));
         let fragment_factory = pragma(b"@jsxFrag ")
             .or_else(|| options.jsx_fragment_factory.as_deref().map(<[u8]>::to_vec));
         // TypeScript reads block comments at the top of the file. Bun, esbuild and Babel read every comment.

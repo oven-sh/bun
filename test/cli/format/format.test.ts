@@ -5046,7 +5046,7 @@ function f(a, b, c, d) {}
     const files = {
       "a.html": '<option value="1" {% if a == b %}selected{% endif %}>c</option>\n',
       "b.html":
-        '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %} id="a"\n/>\n',
+        '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %}\n  id="a"\n/>\n',
       "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
       "d.mjml": `<mj-text {% if a == b %}align="left"{% endif %}>\n  ${"c".repeat(70)}\n  {% if d %}\n</mj-text>\n`,
     };
@@ -5082,7 +5082,7 @@ function f(a, b, c, d) {}
   test("leaves a tag of a template language that is a value without quotes in one piece", async () => {
     const kept = {
       "a.html": "<a href={{ a }}>b</a>\n",
-      "b.html": '<a class="a" href={% b %} id=c>d</a>\n',
+      "b.html": '<a class="a" href={% b %} id="c">d</a>\n',
       "c.html": "<a href={{a}}{{ b }}>c</a>\n",
     };
     const quoted = (quote: string) => ({
@@ -5090,6 +5090,7 @@ function f(a, b, c, d) {}
       "e.html": `<a href=${quote}{{a}}${quote}>b</a>\n`,
       "f.html": `<hr id="<%= a %>" width=${quote}1%${quote} />\n`,
       "g.html": `<a id="<%= a %>" width=${quote}1%${quote}>b</a>\n`,
+      "h.html": `<a {{a}} id=${quote}b${quote} {% c %}class="d  e"{% f  g %} id=${quote}h${quote}>i</a>\n`,
     });
     const files = { ...kept, ...quoted("") };
     const result = await format(files, [], { reads: Object.keys(files) });

@@ -96,13 +96,12 @@ fn split_dash(text: &[u8]) -> (bool, &[u8]) {
 
 /// Appends `. Default is `value``.
 fn push_default(out: &mut Vec<u8>, value: &[u8]) {
-    if !out.is_empty() {
-        out.extend_from_slice(if matches!(out.last(), Some(b'.' | b'!' | b'?')) {
-            b" "
-        } else {
-            b". "
-        });
-    }
+    out.extend_from_slice(match out.last() {
+        None => b"",
+        _ if fenced_lines_at_any_indent(out).last() == Some(&true) => b"\n\n",
+        Some(b'.' | b'!' | b'?') => b" ",
+        _ => b". ",
+    });
     out.extend_from_slice(b"Default is `");
     out.extend_from_slice(value);
     out.push(b'`');
@@ -371,18 +370,21 @@ impl JsdocFormatter<'_> {
             return;
         }
 
-        let default_value_for_desc = default_value.filter(|_| {
-            self.options.add_default_to_description
-                // The default of `@template [T=Value]` is syntax.
-                && normalized_kind != b"template"
-                // The old one is removed with all that follows it.
-                && !(fenced_lines_at_any_indent(desc_raw).iter())
-                    .skip(lines(strip_default_is_suffix(desc_raw)).count())
-                    .any(|is_fenced| *is_fenced)
-        });
-        let desc_raw = match default_value_for_desc {
-            Some(_) => strings::trim_unicode_whitespace(strip_default_is_suffix(desc_raw)),
-            None => desc_raw,
+        let len_as_written = desc_raw.len();
+        // The default of `@template [T=Value]` is syntax.
+        let (desc_raw, default_value_for_desc) = default_value
+            .filter(|_| self.options.add_default_to_description && normalized_kind != b"template")
+            .and_then(|value| Some((strip_default_is_suffix(desc_raw)?, Some(value))))
+            .unwrap_or((desc_raw, None));
+        // Text that starts below the tag only gets a default if it had one.
+        let below_tag = |text: &[u8]| {
+            let mut text = text.to_vec();
+            if let Some(value) = default_value_for_desc
+                && desc_raw.len() < len_as_written
+            {
+                push_default(&mut text, value);
+            }
+            text
         };
         if desc_raw.is_empty() && default_value.is_none() {
             self.content_lines.push(tag_line);
@@ -391,7 +393,7 @@ impl JsdocFormatter<'_> {
         if starts_with_blank_line(&desc_with_whitespace) && !desc_raw.is_empty() {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
-            self.push_wrapped_desc(desc_raw);
+            self.push_wrapped_desc(&below_tag(desc_raw));
             return;
         }
         let (first_line, rest_of_desc) = match strings::split_once_char(desc_raw, b'\n') {
@@ -405,7 +407,7 @@ impl JsdocFormatter<'_> {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
             self.push_wrapped_desc_after_blank_line(
-                desc_raw,
+                &below_tag(desc_raw),
                 Self::CONTINUATION_INDENT,
                 self.indented_width(),
             );
@@ -459,7 +461,7 @@ impl JsdocFormatter<'_> {
         // `@param {Type} name -` and the description on the next line.
         if has_dash && first_text.is_empty() && has_remaining {
             self.content_lines.push([&tag_line[..], b" -"].concat());
-            self.push_wrapped_desc(&remaining_desc);
+            self.push_wrapped_desc(&below_tag(&remaining_desc));
             return;
         }
         let mut full_desc = first_text.into_owned();
@@ -471,15 +473,7 @@ impl JsdocFormatter<'_> {
             full_desc.extend_from_slice(&remaining_desc);
         }
         if let Some(value) = default_value_for_desc {
-            // Added even if there's nothing before it.
-            full_desc.extend_from_slice(match full_desc.last() {
-                _ if fenced_lines_at_any_indent(&full_desc).last() == Some(&true) => b"\n\n",
-                Some(b'.' | b'!' | b'?') => b" ",
-                _ => b". ",
-            });
-            full_desc.extend_from_slice(b"Default is `");
-            full_desc.extend_from_slice(value);
-            full_desc.push(b'`');
+            push_default(&mut full_desc, value);
         }
         let first_word_width = strings::split_unicode_whitespace(&full_desc)
             .next()

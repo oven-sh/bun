@@ -946,6 +946,8 @@ describe.concurrent("sortImports sources", () => {
       "directive.tsx": 'import { a } from "a";\nexport const b = <c use:a />;\n',
       "setting/a.tsx": 'import { h } from "a";\nexport const b = <c />;\n',
       "setting/tsconfig.json": '{ "compilerOptions": { "jsx": "preserve", "jsxFactory": "h" } }\n',
+      "react/a.tsx": 'import React from "react";\nexport const b = <c />;\n',
+      "react/tsconfig.json": '{ "compilerOptions": { "jsx": "preserve", "reactNamespace": "React" } }\n',
     };
     const result = await format({
       ".prettierrc": '{ "plugins": ["prettier-plugin-organize-imports"] }\n',

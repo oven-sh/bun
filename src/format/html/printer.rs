@@ -746,9 +746,18 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             match next {
                 // The words of `{% if a == b %}c{% endif %}` aren't attributes.
                 InStartTag::Attribute(attr) if can_have_tags && Words::is_tag_in(attr) => {
-                    let rest = attr.span.start as usize..end_of_attributes as usize;
-                    self.out.text(&options.original_text[rest]);
-                    break;
+                    let text = &options.original_text[..end_of_attributes as usize];
+                    let mut end = attr.span.end;
+                    let mut end_of_tag = Words::end_of_last_tag(text, attr);
+                    while let Some(it) =
+                        attributes.next_if(|it| it.span.start < end_of_tag || it.span.start == end)
+                    {
+                        end = it.span.end;
+                        if end > end_of_tag {
+                            end_of_tag = Words::end_of_last_tag(text, it);
+                        }
+                    }
+                    self.out.text(&text[attr.span.start as usize..end as usize]);
                 }
                 InStartTag::Attribute(attr) if ignored.has(attr) => {
                     self.out.text(attr.span.of(options.original_text))
@@ -852,16 +861,28 @@ impl<'t> Words<'t> {
         (b"<%", b"%>"),
     ];
 
-    /// True if a tag starts in the name of `attr`, or in a value without quotes that ends before it does: `a={{ b }}`.
+    /// True if the name of `attr`, or a value without quotes, ends before a tag that starts in it does: `a={{ b }}`.
     fn is_tag_in(attr: &Attribute<'_>) -> bool {
         let len_with_quotes = attr.value_span.map(|it| it.len() as usize);
         let unquoted =
             (attr.value.filter(|it| Some(it.len()) == len_with_quotes)).unwrap_or_default();
         Self::TAGS.iter().any(|(opening, closing)| {
-            strings::contains(&attr.name, opening)
-                || strings::last_index_of(unquoted, opening)
-                    .is_some_and(|at| !strings::contains(&unquoted[at..], closing))
+            [&attr.name[..], unquoted].iter().any(|text| {
+                strings::last_index_of(text, opening)
+                    .is_some_and(|at| !strings::contains(&text[at..], closing))
+            })
         })
+    }
+
+    /// Where the last tag that starts in `attr` ends. The end of `text` if it isn't closed.
+    fn end_of_last_tag(text: &[u8], attr: &Attribute<'_>) -> u32 {
+        let ends = Self::TAGS.iter().filter_map(|(opening, closing)| {
+            let at =
+                attr.span.start as usize + strings::last_index_of(attr.span.of(text), opening)?;
+            let len = strings::index_of(&text[at..], closing);
+            Some(len.map_or(text.len(), |len| at + len + closing.len()))
+        });
+        ends.max().unwrap_or(0) as u32
     }
 
     fn new(text: &'t [u8], has_tags: bool) -> Self {

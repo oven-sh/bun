@@ -6,7 +6,7 @@ use super::markdown::{TextOf, any_line_outside_fences, format_description, may_h
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
 use super::tag_formatters::parsed_keeping_code;
-use super::text::{lines, trim_end_matches};
+use super::text::{lines, trim_end_matches, trim_start_matches};
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
 use bun_core::strings;
@@ -632,36 +632,37 @@ pub(super) fn format_default_value(value: &[u8], quote_style: QuoteStyle) -> Cow
     Cow::Owned(result)
 }
 
-/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`.
-pub(super) fn strip_default_is_suffix(desc: &[u8]) -> &[u8] {
-    let before = |pos: usize| {
-        let before = strings::trim_unicode_whitespace_end(&desc[..pos]);
-        strings::trim_unicode_whitespace_end(before.strip_suffix(b".").unwrap_or(before))
-    };
-    if let Some(pos) = strings::index_of(desc, b"Default is ") {
-        return before(pos);
+/// Returns `desc` without the "Default is .." at its end, which is regenerated from `[name=value]`. `None` if more
+/// text follows the value.
+pub(super) fn strip_default_is_suffix(desc: &[u8]) -> Option<&[u8]> {
+    let mut before = desc;
+    while let Some(pos) = strings::last_index_of(before, b"Default") {
+        before = &desc[..pos];
+        // The two words can be on two lines.
+        let value = match &desc[pos + b"Default".len()..] {
+            [space, rest @ ..] if space.is_ascii_whitespace() => {
+                rest.trim_ascii_start().strip_prefix(b"is")
+            }
+            _ => None,
+        };
+        let Some(value) = value.filter(|it| it.first().is_none_or(u8::is_ascii_whitespace)) else {
+            continue;
+        };
+        let value = value.trim_ascii();
+        let is_last = match value.strip_suffix(b".").unwrap_or(value) {
+            code @ [b'`', .., b'`'] => {
+                let is_fence = |c| c == '`';
+                let code = trim_end_matches(trim_start_matches(code, is_fence), is_fence);
+                !strings::contains_char(code, b'`')
+            }
+            word => !(word.iter()).any(|it| it.is_ascii_whitespace() || *it == b'`'),
+        };
+        let before = strings::trim_unicode_whitespace_end(before);
+        return is_last.then(|| {
+            strings::trim_unicode_whitespace_end(before.strip_suffix(b".").unwrap_or(before))
+        });
     }
-    let trimmed = strings::trim_unicode_whitespace_end(desc);
-    if trimmed.ends_with(b"Default is") {
-        return before(trimmed.len() - b"Default is".len());
-    }
-    // The two words can be on two lines.
-    let is_space = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r' | b'\t');
-    let mut from = 0;
-    while let Some(at) = strings::index_of(&desc[from..], b"Default") {
-        let pos = from + at;
-        let after = &desc[pos + 7..];
-        let spaces = after.iter().take_while(|&&byte| is_space(byte)).count();
-        if spaces > 0
-            && after[spaces..]
-                .strip_prefix(b"is")
-                .is_some_and(|rest| rest.first().is_some_and(|&byte| is_space(byte)))
-        {
-            return before(pos);
-        }
-        from = pos + 7;
-    }
-    desc
+    Some(desc)
 }
 
 /// Formats the comment `doc` of `file`. Returns `None` if it should stay as it is. `available_width` is the line width

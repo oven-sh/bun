@@ -970,12 +970,16 @@ impl<'a> Serializer<'a> {
             _ => format_embedded_js(value, width, self.format_options),
         }
         .map_or(Cow::Borrowed(value), Cow::Owned);
-        let (before, rest) =
-            (self.source.split_at_checked(code.start as usize)).unwrap_or_default();
+        let rest = self.source.get(code.start as usize..).unwrap_or_default();
+        let before = self.tree.kind(code.previous);
         // Without the fence, the next run would take the code for text, or such lines for list items.
         let needs_fence = || {
             matches!(rest.first(), Some(b'`' | b'~'))
-                && (self.text_of == TextOf::Tag || before.trim_ascii().is_empty())
+                && (self.text_of == TextOf::Tag
+                    || matches!(
+                        before,
+                        None | Some(Kind::List | Kind::ThematicBreak | Kind::Code)
+                    ))
                 || matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
                 || matches!(
                     normalize_legacy_ordered_list_markers(&formatted),

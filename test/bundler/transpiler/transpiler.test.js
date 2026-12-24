@@ -5027,6 +5027,13 @@ console.log(foo, array);
       expectPrinted("x + 'a' + 'b'", 'x + "ab"');
       expectPrinted("x + 'a' + 'bc'", 'x + "abc"');
       expectPrinted("x + 'ab' + 'c'", 'x + "abc"');
+      // x is converted to a primitive before y is called
+      expectPrinted("x + 'a' + `b${y()}`", 'x + "a" + `b${y()}`');
+      expectPrinted("x + `${y()}` + `${y()}`", "x + `${y()}` + `${y()}`");
+      expectPrinted("x + '' + typeof y()", 'x + "" + typeof y()');
+      expectPrinted("x + z + 'a' + `b${y()}`", "x + z + `ab${y()}`");
+      expectPrinted("typeof x + 'a' + `b${y()}`", "typeof x + `ab${y()}`");
+      expectPrinted("x + `${y()}` + 'a' + 1", "x + `${y()}a1`");
       expectPrinted("'a' + 1", '"a1"');
       expectPrinted("x * 'a' + 'b'", 'x * "a" + "b"');
 

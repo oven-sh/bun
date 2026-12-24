@@ -867,6 +867,7 @@ impl OverrideMap {
                         return Ok(());
                     }
                 };
+                warn_name_pattern(ctx, child_key_loc, target.name);
                 self.put_rule(
                     ctx,
                     Some(&parent),
@@ -943,6 +944,7 @@ impl OverrideMap {
                 None => return,
             },
         };
+        warn_name_pattern(ctx, key_loc, target.name);
         self.put_rule(ctx, parent.as_ref(), &target, key_loc, value, value_loc)
     }
 
@@ -1119,11 +1121,32 @@ fn warn_selector_error(
     }
 }
 
+/// Yarn 1 and pnpm read `*` as a pattern, and pnpm reads `:prod`, `:optional` and `:peer`. The rule
+/// is kept, so the lockfile stays as it is.
+fn warn_name_pattern(ctx: &ParseContext<'_, '_>, key_loc: bun_ast::Loc, name: &[u8]) {
+    if bun_core::strings::contains_char(name, b'*')
+        || [b":prod".as_slice(), b":optional", b":peer"]
+            .iter()
+            .any(|end| name.ends_with(end))
+    {
+        ctx.log.add_warning_fmt(
+            Some(ctx.source),
+            key_loc,
+            format_args!(
+                "Bun does not support patterns or dependency types in \"{}\", so \"{}\" matches no package",
+                ctx.field.json_name(),
+                bun_core::fmt::escape_control_chars(name)
+            ),
+        );
+    }
+}
+
 fn parse_parent(
     ctx: &mut ParseContext<'_, '_>,
     key_loc: bun_ast::Loc,
     selector: &PackageSelector<'_>,
 ) -> Option<Dependency> {
+    warn_name_pattern(ctx, key_loc, selector.name);
     let name_hash = SemverBuilder::string_hash(selector.name);
     let name = ctx.builder.append::<SemverString>(selector.name);
     let version = parse_range(

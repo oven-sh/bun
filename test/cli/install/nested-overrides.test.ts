@@ -423,6 +423,25 @@ describe.concurrent("syntax", () => {
     });
 
     test.each([
+      { field: "resolutions", rules: { "one-*/no-deps": "2.0.0" }, name: "one-*" },
+      { field: "resolutions", rules: { "@scope/**/no-deps": "2.0.0" }, name: "@scope/**" },
+      { field: "overrides", rules: { "no-*": "2.0.0" }, name: "no-*" },
+      { field: "overrides", rules: { "no-deps:prod": "2.0.0" }, name: "no-deps:prod" },
+      { field: "overrides", rules: { "one-dep>no-deps:peer": "2.0.0" }, name: "no-deps:peer" },
+      { field: "overrides", rules: { "one-dep": { "no-deps:optional": "2.0.0" } }, name: "no-deps:optional" },
+      { field: "overrides", rules: { "no-*": { ".": "2.0.0" } }, name: "no-*" },
+    ])("pattern or dependency type %j", async ({ field, rules, name }) => {
+      const dir = await project({ dependencies: { "one-dep": "1.0.0" }, [field]: rules });
+      const { err, exitCode } = await install(dir);
+      expect(diagnostics(err)).toEqual([
+        `warn: Bun does not support patterns or dependency types in "${field}", so "${name}" matches no package`,
+      ]);
+      expect(exitCode).toBe(0);
+      expect(await versionSeenBy(dir, "one-dep", "no-deps")).toBe("1.0.1");
+      expect(await lock(dir)).toContain(`"${name}"`);
+    });
+
+    test.each([
       { rules: { overrides: { "one-dep>": "2.0.0" } }, warning: "Missing overridden package name" },
       { rules: { overrides: { "": "2.0.0" } }, warning: "Missing overridden package name" },
       { rules: { overrides: { "one-dep": { "": "2.0.0" } } }, warning: "Missing overridden package name" },

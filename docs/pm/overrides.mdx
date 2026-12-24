@@ -173,4 +173,5 @@ Two more selectors match a dependency by how it is declared, like Yarn's `"resol
 
 - Bun supports only one parent level. It ignores `a>b>c`, `a/b/c`, and deeper object nesting with a warning.
 - Bun does not support pnpm's `"pkg@"` (empty selector) and `"-"` (remove dependency) forms, and skips them with a warning.
+- Bun does not support `*` in a package name (`"@scope/*"`, `"@scope/**/foo"`) or pnpm's `:prod`, `:optional` and `:peer` suffixes after a name. It warns, and the rule matches no package. After a version range (`"foo@^1:peer"`) the suffix is ignored, and the rule applies to every kind of dependency.
 - Bun writes a lockfile containing nested or version-scoped rules as `lockfileVersion` 3, which older versions of Bun cannot read.

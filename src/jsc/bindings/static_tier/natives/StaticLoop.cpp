@@ -105,6 +105,10 @@ void describe()
     }
 }
 
+namespace Loop {
+static int64_t connectionCount();
+}
+
 #include "StaticMemory.h"
 #include "StaticAdmission.h"
 
@@ -209,6 +213,12 @@ void noteClient(int fd)
         clients = new BitVector;
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
     turnHasTraffic = true;
+}
+// Roughly. The two loops may be the same.
+static int64_t connectionCount()
+{
+    auto polls = [](us_loop_t* loop) { return loop ? loop->num_polls : 0; };
+    return (clients ? clients->bitCount() : 0) + std::max(polls(loopOfLodger), polls(Network::servingInEngine));
 }
 
 static int admitsPoll(us_poll_t* poll)

@@ -93,6 +93,7 @@ static int64_t ownBytes()
     int64_t resident = Report::take(at);
     return (resident - Report::take(at)) * pageSize() + sharedBytes;
 }
+NEVER_INLINE static int64_t kernelBytes() { return Report(limit.group, "/memory.kmem.usage_in_bytes").number(); }
 // What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
 static std::pair<int64_t, int64_t> otherBytes(int64_t own)
 {
@@ -105,8 +106,12 @@ static std::pair<int64_t, int64_t> otherBytes(int64_t own)
     int64_t mapped = limit.isUnified ? use.number("anon ", listed) + use.number("\nshmem ", listed) : use.number("\ntotal_rss ", listed) + use.number("\ntotal_shmem ", listed);
     int64_t queued = use.number("\nsock ");
     int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + use.number("\nslab_unreclaimable ") + queued : use.number("\ntotal_unevictable "));
+    // What the kernel has for each connection is listed along with caches that it could drop.
+    int64_t sockets = 0;
+    if (int64_t count = Loop::connectionCount(); count > 256)
+        sockets = limit.isUnified ? std::min(use.number("\nslab_reclaimable "), 1024 * count) : std::min(kernelBytes(), 1600 * count);
     // The tables of pages are not listed everywhere.
-    return { std::max<int64_t>(all - own, 0) + all / 400, queued };
+    return { std::max<int64_t>(all - own, 0) + sockets + all / 400, queued };
 }
 // Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
 static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").number("\nVmSwap:\t") << 10 : 0; }

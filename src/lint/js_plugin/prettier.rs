@@ -19,6 +19,8 @@ const MESSAGE: u8 = b'7';
 pub enum Unformatted {
     /// The project has no `prettier`.
     NotInstalled,
+    /// The other bytes would come back as U+FFFD.
+    NotUtf8,
     /// With `looksAtStdin`: the `error.message` of the error that `prettier.format` threw.
     Message(Vec<u8>),
     /// The thrown error, formatted like `handleError` in Prettier's CLI.

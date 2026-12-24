@@ -118,6 +118,9 @@ impl<'e> Prettier<'e> {
         config: Option<&[u8]>,
         text: &[u8],
     ) -> Result<Vec<u8>, Unformatted> {
+        if !bun_core::strings::is_valid_utf8(text) {
+            return Err(Unformatted::NotUtf8);
+        }
         let mut how = self.run.clone();
         let or_null = |it: Option<&[u8]>| it.map_or(Json::Null, |it| Json::String(it.to_vec()));
         how.push((b"path".to_vec(), or_null(path)));
@@ -139,6 +142,7 @@ impl<'e> Prettier<'e> {
 pub(crate) fn describe(why: Unformatted) -> Vec<u8> {
     match why {
         Unformatted::NotInstalled => b"prettier is not installed".to_vec(),
+        Unformatted::NotUtf8 => b"This file is not UTF-8".to_vec(),
         Unformatted::Message(why) | Unformatted::Thrown(why) => why,
     }
 }

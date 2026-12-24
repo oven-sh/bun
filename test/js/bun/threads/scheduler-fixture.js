@@ -338,31 +338,44 @@ const cases = {
   },
 
   async "a Thread ends without the others, and closes only its own"() {
-    const [isServing, hasEnded] = [barrier(2), barrier(2)];
-    const state = { lostURL: "" };
-    await together(
-      async () => {
-        const database = new Database(":memory:");
-        const timer = new Promise(resolve => setTimeout(resolve, 1));
-        using server = Bun.serve({ port: 0, fetch: () => new Response("up") });
-        isServing();
-        hasEnded();
-        await timer;
-        assert.deepStrictEqual(database.query("select 1 as one").get(), { one: 1 });
-        assert.strictEqual(await (await fetch(server.url)).text(), "up");
-        await assert.rejects(fetch(state.lostURL));
-      },
-      () => {
-        isServing();
-        new Thread(() => {
-          const server = Bun.serve({ port: 0, fetch: () => new Response("lost") });
-          server.unref();
-          setInterval(() => {}, 1).unref();
-          state.lostURL = server.url.href;
-        }).join();
-        hasEnded();
-      },
-    );
+    const token = crypto.randomUUID();
+    // A server that can no longer call its handler sends the 503.
+    const mayBeOurs = outcome => outcome.includes(token) || outcome === `503 ""`;
+    const outcomes = [];
+    // Another process can take the port once it is closed.
+    while (outcomes.length < 5) {
+      const [isServing, hasEnded] = [barrier(2), barrier(2)];
+      const state = { lostURL: "", outcome: "" };
+      await together(
+        async () => {
+          const database = new Database(":memory:");
+          const timer = new Promise(resolve => setTimeout(resolve, 1));
+          using server = Bun.serve({ port: 0, fetch: () => new Response(`up ${token}`) });
+          isServing();
+          hasEnded();
+          await timer;
+          assert.deepStrictEqual(database.query("select 1 as one").get(), { one: 1 });
+          assert.strictEqual(await (await fetch(server.url)).text(), `up ${token}`);
+          state.outcome = await fetch(state.lostURL)
+            .then(async response => `${response.status} "${await response.text()}"`)
+            .catch(error => `error: ${error.code ?? error}`);
+        },
+        () => {
+          isServing();
+          new Thread(() => {
+            const server = Bun.serve({ port: 0, fetch: () => new Response(`lost ${token}`) });
+            server.unref();
+            setInterval(() => {}, 1).unref();
+            state.lostURL = server.url.href;
+          }).join();
+          hasEnded();
+        },
+      );
+      if (state.outcome === "error: ECONNREFUSED") return;
+      outcomes.push(`${state.lostURL} ${state.outcome}`);
+      assert(!mayBeOurs(state.outcome), `The port is still open: ${outcomes.at(-1)}`);
+    }
+    assert.fail(`No connection was refused:\n${outcomes.join("\n")}`);
   },
 
   async "a Thread clears the timer of another"() {

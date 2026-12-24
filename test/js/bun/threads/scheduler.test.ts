@@ -78,7 +78,7 @@ function testCases(command: () => string[], takesAnyOption = true) {
   const passesWith = (env: object) => async (name: string) =>
     expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 
-  // It expects a port to stay closed, which the server of a concurrent case could take.
+  // It fetches from a closed port, and would hang if a concurrent case took that and never answered.
   const testClosing = (env: object) => {
     const names = ["a Thread ends without the others, and closes only its own"];
     test.serial.each(names)("eight carriers: %s", passesWith({ ...eightCarriers, ...env }));

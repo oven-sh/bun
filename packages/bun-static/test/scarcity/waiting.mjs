@@ -40,7 +40,8 @@ if (kind === "serve") {
 } else if (kind === "http2") {
   const respond = async ({ url, stream: { session } }, response) =>
     response.end(await answer(url, () => session.setTimeout(timeout / 2, () => session.destroy())));
-  listen(http2.createServer(respond));
+  // If it filled the memory during the read, the pause would begin before the next request.
+  listen(http2.createServer((request, response) => setImmediate(respond, request, response)));
 } else {
   const options = { keepAliveTimeout: 0, keepAliveTimeoutBuffer: 0, connectionsCheckingInterval: 20 };
   const server = http.createServer(options, async (request, response) => {

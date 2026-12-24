@@ -2896,6 +2896,22 @@ describe("bundler", () => {
       minifySyntax,
       run: { stdout: "100 101 102 111 112 3 Created -1 6 8" },
     });
+    itBundled("ts/EnumMemberAfterValueThatIsNoNumber" + (minifySyntax ? "MinifySyntax" : ""), {
+      files: {
+        "/entry.ts": /* ts */ `
+          enum Big { A = 1n as any, B, C }
+          enum Unique { A = Symbol() as any, B, C }
+          function after(value: any) {
+            enum E { A = value, B, C }
+            return [E.B, E.C];
+          }
+          const values = [1n, Symbol(), "30", null, true, { valueOf() { throw 1 } }];
+          console.log([Big.B, Big.C, Unique.B, Unique.C, ...values.flatMap(after)].every(it => it === undefined), after(1).join());
+        `,
+      },
+      minifySyntax,
+      run: [{ stdout: "true 2,3" }, { file: "/entry.ts", stdout: "true 2,3" }],
+    });
   }
   itBundled("ts/EnumUseBeforeDeclare", {
     files: {

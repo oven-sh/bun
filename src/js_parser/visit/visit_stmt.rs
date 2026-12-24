@@ -2146,6 +2146,47 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// "typeof Enum['Previous'] === 'number' ? Enum['Previous'] + 1 : void 0"
+    fn number_after_enum_member(
+        &mut self,
+        arg: Ref,
+        previous: &'a [u8],
+        loc: bun_ast::Loc,
+    ) -> Expr {
+        let [tested, counted] = [(); 2].map(|()| {
+            self.record_usage(arg);
+            let index = E::String::init_re_encode_utf8(previous, self.arena);
+            let read = E::Index {
+                target: Expr::init_identifier(arg, loc),
+                index: self.new_expr(index, loc),
+                optional_chain: None,
+                is_import_property_use: false,
+            };
+            self.new_expr(read, loc)
+        });
+        let type_of = E::Unary {
+            op: js_ast::OpCode::UnTypeof,
+            value: tested,
+            flags: E::UnaryFlags::empty(),
+        };
+        let is_number = E::Binary {
+            op: js_ast::OpCode::BinStrictEq,
+            left: self.new_expr(type_of, loc),
+            right: self.new_expr(E::String::init(b"number"), loc),
+        };
+        let sum = E::Binary {
+            op: js_ast::OpCode::BinAdd,
+            left: counted,
+            right: self.new_expr(E::Number::new(1.0), loc),
+        };
+        let choice = E::If {
+            test: self.new_expr(is_number, loc),
+            yes: self.new_expr(sum, loc),
+            no: self.new_expr(E::Undefined {}, loc),
+        };
+        self.new_expr(choice, loc)
+    }
+
     fn s_enum(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -2188,7 +2229,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // without initializers are initialized to undefined.
         let mut next_numeric_value: Option<f64> = Some(0.0);
 
-        // The previous member, if its number is only known at run time. tsc knows
+        // The previous member, if its value is only known at run time. tsc knows
         // it in "const base = 1; enum Foo { A = base, B }".
         let mut computed_member: Option<&'a [u8]> = None;
 
@@ -2273,21 +2314,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.ref_to_ts_namespace_member
                     .insert(value.ref_, js_ast::ts::Data::EnumNumber(num));
             } else if let Some(previous) = previous_computed_member {
-                // "Enum['Previous'] + 1"
-                let index = E::String::init_re_encode_utf8(previous, p.arena);
-                let left = E::Index {
-                    target: Expr::init_identifier(data.arg, value.loc),
-                    index: p.new_expr(index, value.loc),
-                    optional_chain: None,
-                    is_import_property_use: false,
-                };
-                let sum = E::Binary {
-                    op: js_ast::OpCode::BinAdd,
-                    left: p.new_expr(left, value.loc),
-                    right: p.new_expr(E::Number::new(1.0), value.loc),
-                };
-                value.value = Some(p.new_expr(sum, value.loc));
-                p.record_usage(data.arg);
+                value.value = Some(p.number_after_enum_member(data.arg, previous, value.loc));
                 computed_member = Some(name);
             } else {
                 value.value = Some(p.new_expr(E::Undefined {}, value.loc));

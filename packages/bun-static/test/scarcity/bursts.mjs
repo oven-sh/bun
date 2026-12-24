@@ -40,6 +40,10 @@ const cases = {
     return found.join();
   },
   spaces: () => Bun.YAML.parse(" ".repeat(scaled(1e8))),
+  gunzip() {
+    const packed = Bun.gzipSync(filled(1e6, "abc"));
+    return Bun.gunzipSync(Buffer.concat(Array(80).fill(packed))).length;
+  },
   sort() {
     const words = Array.from({ length: 1000 }, (_, n) => n.toString(36));
     return Array.from({ length: scaled(5e6) }, (_, n) => words[(n * 7) % 1000]).sort()[scaled(2e6)];

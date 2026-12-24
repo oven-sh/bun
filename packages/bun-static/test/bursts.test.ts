@@ -31,6 +31,7 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     return (expect(found).toBe(expected), +peak);
   }
   test.each([
+    ["gunzip", 300, 300],
     ["urls", 300, 135],
     ["upper", 400, 258],
     ["escape", 1000, 240],

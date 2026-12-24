@@ -49,6 +49,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["named.mjs", `${DISK} ${OPEN}`],
     ["untouched.cjs", `${DISK} ${PARTS}`],
     ["agent.cjs", `${DISK} ${OPEN}`],
+    ["derived.cjs", PARTS],
     ["polyfills.cjs", PARTS],
     ["polyfills.cjs", OPEN],
     ["restored.cjs", PARTS],

@@ -1565,6 +1565,8 @@ const SYSTEM = {
   /** For a module that is also a member of another, as `fs.promises`. */
   keepExports: module => keepExports(objectOnly(module)),
   syncExports,
+  /** Returns the original of a member of a module that the library does not replace. Only a changed one starts the engine. */
+  unlessReplaced: (f, path) => (isBuiltin(f) ? f : engine("original", path)),
   sizeOfBuffers: () => 32768 * $c_dyn_buffer_pages(),
   isImported: id => !!IS_IMPORTED[textOnly(id)],
   /** Imports then see its present members. */

@@ -625,7 +625,8 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
  * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
 /* With epoll, two loops of one thread can have a doorman, which is the same for both. It is asked before a poll is read or accepts.
- * If it returns 0, the next tick finds that poll ready again. It must not change any poll. */
+ * If it returns 0, the next tick finds that poll ready again. It must not change any poll.
+ * With no poll, it is asked whether a tick is to go on after a full batch. */
 struct us_poll_t;
 void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */

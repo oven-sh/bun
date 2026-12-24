@@ -402,7 +402,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
  * (src/unix/linux.c and kqueue.c). */
 static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     int drain_count = 48;
-    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0) {
+    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0 && us_internal_admits(loop, NULL, 0)) {
 #ifdef LIBUS_USE_EPOLL
         static const struct timespec zero = {0, 0};
         loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero);

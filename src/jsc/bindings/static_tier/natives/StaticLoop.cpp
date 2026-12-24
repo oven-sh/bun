@@ -224,6 +224,9 @@ static int64_t connectionCount()
 
 static int admitsPoll(us_poll_t* poll, int isBroken)
 {
+    // Further batches would bring the same ones again.
+    if (!poll)
+        return !Admission::hasRefused;
     int type = us_internal_poll_type(poll);
     auto* socket = reinterpret_cast<us_socket_t*>(poll);
     if (isBroken)

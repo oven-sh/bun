@@ -4,10 +4,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { bunEnv, bunExe, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { isWhole, seal } from "../src/dist";
 import { plant } from "./plant";
-import { hasTier } from "./tier";
+import { hasTier, targetsASAN } from "./tier";
 
 const PACKAGE = join(import.meta.dir, "..");
 
@@ -94,6 +94,30 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     const variables = { BUN_STATIC_DIST: "none", BUN_STATIC_VERIFY: "1", BUN_STATIC_AUDIT: "1" };
     expect(await build(cwd, [...flags, "--profile=profile"], variables)).toMatchObject({ image });
   });
+
+  // AddressSanitizer has its shadow there.
+  test.skipIf(isASAN || targetsASAN).each([[[]], [["--sealed"]]])(
+    "such a build goes on in the upper heap %j",
+    async flags => {
+      using cwd = tempDir("bun-static-dist", {
+        "main.mjs": `
+          import ${JSON.stringify(join(import.meta.dir, "upper/mixed.mjs"))};
+          import { readFileSync } from "node:fs";
+          const list = new Int32Array(1000);
+          for (let n = 0; n < 2000; n++) Atomics.add(list, n % 1000, n);
+          const ends = readFileSync("/proc/self/maps", "latin1").split("\\n").map(line => parseInt(line.split("-")[1], 16));
+          console.log(Atomics.load(list, 999), ends.some(end => end > 2 ** 32 + 2 ** 20 && end < 24 * 2 ** 30));`,
+      });
+      const { stdout } = await run(cwd, [bunExe(), join(import.meta.dir, "upper/mixed.mjs"), "5"]);
+      const cmd = [bunExe(), join(PACKAGE, "cli.ts"), "main.mjs", "-o", "main", ...flags];
+      for (const flag of ["--record=profile", "--profile=profile"])
+        for (const room of ["0.01", "3"]) {
+          const variables = { BUN_STATIC_STATS: "1", BUN_STATIC_LOWER_HEAP: room, BUN_STATIC_ACT_LARGE: "1" };
+          expect((await run(cwd, [...cmd, flag], variables)).stderr).toContain("linked the prelude");
+          expect(await run(cwd, ["./main", "5"])).toEqual({ stdout: stdout + "2998 true\n", stderr: "", exitCode: 0 });
+        }
+    },
+  );
 
   const WITH_LIBRARY = {
     "files, and the name of the program": `

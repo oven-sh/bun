@@ -753,6 +753,21 @@ console.log(peak() - before + all[0][before]);`,
     expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main"))).toBeLessThan(20);
   }, 300_000);
 
+  test("blank buffers outside the heap stay untouched when they are replaced", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const all = Array.from({ length: 360 }, () => new Uint8Array(2 ** 23));
+for (const bytes of all.slice(-8)) bytes[100_001] = bytes[bytes.length - 1] = 1;
+const before = peak();
+all.fill(all[0], -48);
+Bun.gc(true);
+for (let n = 312; n < 360; n++) all[n] = new Uint8Array(2 ** 23);
+console.log(peak() - before < 150, all.slice(-48).some(bytes => bytes.includes(1)));`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main")).toBe("true false\n");
+  }, 300_000);
+
   test.each([[[]], [["--check"]]])("a weak entry that only the engine leads to keeps its context %j", async flags => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `import vm from "node:vm";

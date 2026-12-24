@@ -43,6 +43,7 @@ struct Holes {
   }
 };
 
+OUTLINE void clear_sparingly(u64* from, u64* to);
 // Positions count from "base". It is mapped as it grows, so that a limit on addresses only counts what is used.
 struct Outside {
   static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 128 << 10, RUN = 1 << 20;
@@ -132,7 +133,9 @@ struct Outside {
   // Or 0.
   u64 take(u64 size, B zeroed) {
     if (run.to - run.from < size && !start_run(size, zeroed)) return 0;
-    if (zeroed && !is_run_clean) memset(base + run.from, 0, size);
+    // Neither the last buffer nor this one may ever touch its pages.
+    if (u64* at = (u64*)(base + run.from); zeroed && !is_run_clean)
+      UNLIKELY(size >= 256 << 10) && !(at[0] | at[9] | at[size / 16]) ? clear_sparingly(at, at + size / 8) : (void)memset(at, 0, size);
     return (run.from += size) - size;
   }
   [[gnu::noinline]] B start_run(u64 size, B zeroed) {

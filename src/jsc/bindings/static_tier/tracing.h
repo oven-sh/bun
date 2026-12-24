@@ -525,11 +525,10 @@ struct Marker {
       for (P at = DATA(p), end = at + (u64)LEN(p) * o.element_size; at < end; at += o.element_size) add(follow<moves>(at, step));
     for (u32 offset : o.tables)
       if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) {
-        set(P_R((P)t)), set(t->index), work += 8 * t->length;
-        // The table of a dead object of the image may be all zeros. See mortal.h.
-        if (is_tray(t) && t->index) {
+        set(P_R((P)t)), set(keys_of(t)->index), work += 8 * keys_of(t)->length;
+        if (is_tray(t)) {
           Table* keys = keys_of(t);
-          set(keys->index), work += 8 * keys->length;
+          set(P_R((P)keys));
           for (u32 n = 0; n < keys->length; n++) add(keys->entries[n].key & 1 ? 0 : +keys->entries[n].key), add(((Tray*)t)->values[n]);
         }
         EACH_ENTRY(e, t) add(e->key & 1 ? 0 : +e->key), add(e->value);
@@ -678,14 +677,15 @@ struct Marker {
   // Its edges are addresses, and its usual paths have no sites, which would all be jumps by now.
   [[gnu::noinline]] Address* flush_upper(Address* end) {
     Address* first = (Address*)edges;
-    if (STRESSING || reason & FOR_OWNERS) {
+    if (STRESSING) {
       for (Address v : std::span(first, end))
-        STRESSING && v >= first_own() && (cell_at(v) != v || !HEADER(v)) ? report_misuse("a live object holds a free one", R_P(v), stress.holder) : mark_loosely(v);
+        v >= first_own() && (cell_at(v) != v || !HEADER(v)) ? report_misuse("a live object holds a free one", R_P(v), stress.holder) : mark_loosely(v);
       return first;
     }
     u32* out = top;
-    for (u64 *bits = live_bits, shift = 3 + HAS_PARTS; Address v : std::span(first, end)) {
+    for (u64 *bits = live_bits, *lone = reason & FOR_OWNERS ? lone_bits : nullptr, shift = 3 + HAS_PARTS; Address v : std::span(first, end)) {
       u64 n = v >> shift, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
+      if (lone) lone[n / 64] = (lone[n / 64] & ~(1ul << n % 64)) | (was ^ now);
       *out = v >> 32 ? upper_word(v) : v, out += (was != now) & leads_on[PAGE_OF(v)->bin];
     }
     return top = out, first;
@@ -726,6 +726,21 @@ struct Marker {
       Address slots = b->slots.tested(), count = ((Shape*)R_P(widen(b->shape.word)))->count;
       room & 1 ? (set_loosely(slots), add_later(slots, count)) : add_all(slots, count);
     };
+    // In place of a count. The keys of many trays are the same.
+    constexpr u64 OF_TABLE = ~0ul;
+    u32 known_keys[8] {};
+    auto add_table = [&](Address at) __attribute__((always_inline)) {
+      Table* t = (set_loosely(at), (Table*)R_P(at));
+      if (u32 keys = t->capacity; keys >= HEAP) {
+        t = (Table*)R_P(widen(keys)), add_all(at + sizeof(Tray), t->length), values += t->length;
+        if (LIKELY(std::exchange(known_keys[keys * 0x9e3779b1 >> 29], keys) == keys)) return;
+        set_loosely(widen(keys));
+      }
+      set_loosely(widen(t->index.word)), values += 2 * t->length;
+#pragma nounroll
+      for (P e = (P)t->entries, end = e + t->length * sizeof(Entry); e < end; e += sizeof(Entry))
+        if (u32 key = UNTYPED(u32, e)) add(key & 1 ? 0 : widen(key)), add(((Entry*)e)->value), make_room();
+    };
     for (; top != mark_stack || upper_lists.size(); out = flush_upper(out)) {
       if (UNLIKELY(upper_lists.size()) && (top < mark_stack + ROUND || upper_lists.size() > 4 * ROUND)) add_upper_lists();
       u64 length = std::min<u64>(top - mark_stack, ROUND);
@@ -745,7 +760,9 @@ struct Marker {
 #pragma nounroll
           for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields)) add_field(o, step);
           if (!outline.has_storage) continue;
-          if (outline.tables[0] | outline.tables[1] || outline.is_typed || EXTRA(p) & SHIFTED) { add_storage<true>(p, nullptr); continue; }
+          if (outline.is_typed || (outline.element_size && EXTRA(p) & SHIFTED)) { add_storage<true>(p, nullptr); continue; }
+          for (u32 offset : outline.tables) if (u32 word = offset ? UNTYPED(u32, p + offset) : 0) add_later(widen(word), OF_TABLE);
+          if (!outline.element_size) continue;
           Address data = ((Sequence*)p)->tested_data(), end = data + (u64)LEN(p) * outline.element_size;
           if (values += (u64)LEN(p) * outline.element_steps; EXTRA(p) & OWNS_DATA) set_loosely(data);
           for (auto step : std::span((Outline::Step*)R_P(outline.steps) + outline.fields, outline.element_steps))
@@ -769,7 +786,7 @@ struct Marker {
         } else if (tag == CELL_TAG) add_all(o + 8, LEN(p));
         else if (tag - I8_TAG <= BYTES_TAG - I8_TAG) set_loosely(bytes_kept_by(p)), add_body((Body*)(p + 16));
       }
-      for (auto [at, count] : std::span(later, std::exchange(end_of_later, later))) add_all(at, count), make_room();
+      for (auto [at, count] : std::span(later, std::exchange(end_of_later, later))) count == OF_TABLE ? add_table(at) : add_all(at, count), make_room();
     }
     work += 4 * values;
   }

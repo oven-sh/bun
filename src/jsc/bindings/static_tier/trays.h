@@ -30,8 +30,10 @@ static Table* keys_after(Table* from, Key key) {
   return step->to = P_R((P)to), note_store(&step->to), to;
 }
 INLINE u64 size_of_tray(u64 count) { return sizeof(Tray) + 8 * count; }
+// A store reads all of what would be the header of a table.
+INLINE Tray* new_tray(u64 count) { return (Tray*)alloc(std::max<u64>(size_of_tray(count), sizeof(Table))); }
 INLINE void set_in_tray(Tray* tray, u64 n, V value) { tray->values[n] = value, note_card((P)tray + size_of_tray(n)); }
-INLINE void set_tray(TableRef* ref, Tray* tray, Table* keys) { tray->length = tray->capacity = 0, tray->keys = P_R((P)keys), note_card((P)tray + 8), note_store(ref), ref->table = P_R((P)tray); }
+INLINE void set_tray(TableRef* ref, Tray* tray, Table* keys) { tray->length = 0, tray->keys = P_R((P)keys), note_card((P)tray + 4), note_store(ref), ref->table = P_R((P)tray); }
 // Makes it a table like any other, with room for one more.
 OUTLINE void end_tray(TableRef* ref) {
   Table *tray = TABLE(ref), *keys = keys_of(tray), *t = (Table*)alloc(sizeof(Table) + (keys->length + 1) * sizeof(Entry));
@@ -44,7 +46,7 @@ OUTLINE B make_tray(TableRef* ref) {
   Table *t = TABLE(ref), *keys = nullptr;
   EACH_ENTRY(e, t) if (e->key & 1 || !(keys = keys_after(keys, e->key))) return false;
   if (!keys || keys->length != t->length) return false;
-  Tray* tray = (Tray*)alloc(size_of_tray(t->length));
+  Tray* tray = new_tray(t->length);
   for (u32 n = 0; n < t->length; n++) set_in_tray(tray, n, t->entries[n].value);
   return table_dealloc(t), set_tray(ref, tray, keys), true;
 }
@@ -58,7 +60,7 @@ OUTLINE u32 tray_set(TableRef* ref, Key key, u32 hint, V value) {
   if (Entry* e = table_find(keys, key)) return set_in_tray(tray, state.table_hints[hint] = e - keys->entries, value), 0;
   if (!(keys = keys_after(keys, key))) return tray ? end_tray(ref) : void(), table_set_any(ref, key, hint, value);
   if (!tray || FENCING || PAGE_OF(tray)->size < size_of_tray(count + 1)) {
-    Tray* old = std::exchange(tray, (Tray*)alloc(size_of_tray(count + 1)));
+    Tray* old = std::exchange(tray, new_tray(count + 1));
     if (old) copy_bytes((P)tray, (P)old, size_of_tray(count)), dealloc((P)old);
   }
   return set_in_tray(tray, state.table_hints[hint] = count, value), set_tray(ref, tray, keys), 0;

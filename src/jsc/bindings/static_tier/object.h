@@ -141,10 +141,12 @@ typedef struct TableRef { R table; } TableRef;
       if (e->key)
 
 // In place of a table, an object may have a tray of values, whose keys are in a table that never changes. See trays.h.
-// The usual reads and stores take it for a table that is both empty and full.
-typedef struct __attribute__((packed, aligned(4), may_alias)) Tray { u32 length, capacity; R keys; V values[]; } Tray;
-INLINE B is_tray(Table* t) { return UNLIKELY(!t->capacity); }
-INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(t->index) : t; }
+// The usual reads and stores take it for an empty table, with more room than any has.
+typedef struct __attribute__((packed, aligned(4), may_alias)) Tray { u32 length; R keys; V values[]; } Tray;
+static_assert(2 * MAX_LENGTH <= HEAP);
+INLINE B is_tray(Table* t) { return UNLIKELY(t->capacity >= HEAP); }
+INLINE B has_free_entry(Table* t) { return t->capacity - t->length - 1 < (u32)HEAP - 1; }
+INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(((Tray*)t)->keys) : t; }
 // Takes an entry of its keys.
 INLINE V entry_value(Table* t, Entry* e) { return is_tray(t) ? ((Tray*)t)->values[e - keys_of(t)->entries] : e->value; }
 INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(Key(e->key), entry_value(t, e)); }
@@ -265,7 +267,7 @@ OUTLINE V table_get_any(Table* t, Key key, u32 hint) {
   return e ? e->value : HOLE;
 }
 OUTLINE V tray_get(Table* tray, Key key, u32 hint) {
-  Table* keys = (Table*)R_P(tray->index);
+  Table* keys = (Table*)R_P(((Tray*)tray)->keys);
   Entry* e = table_find(keys, key);
   return e ? ((Tray*)tray)->values[state.table_hints[hint] = e - keys->entries] : HOLE;
 }
@@ -345,7 +347,7 @@ INLINE u32 table_set(TableRef* ref, Key key, u32 hint, V value) {
   }
   if (t->seen & key_bit(key)) {
     if (u32 n = state.table_hints[hint]; n < t->length && t->entries[n].key == key) return entry_set(t->entries + n, value), 0;
-  } else if (t->length != t->capacity && !t->index) return table_append(t, key, hint, value), 0;
+  } else if (has_free_entry(t) && !t->index) return table_append(t, key, hint, value), 0;
   return table_set_any(ref, key, hint, value);
 }
 // For generated code, whose keys are not on the heap.
@@ -428,7 +430,7 @@ static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
 static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (!*far && !is_far_index(index, LEN(a))) return far_pad(a, rep, index + 1), far_store(a, rep, index, value);
   // "stray_at" cannot make an index.
-  if (Table* t = TABLE(ref); *far && index >= *far && index < 1 << 30 && value != HOLE && t && t->index && t->length < t->capacity)
+  if (Table* t = TABLE(ref); *far && index >= *far && index < 1 << 30 && value != HOLE && t && t->index && has_free_entry(t))
     table_append(t, 2 * index + 1, 0, value), index_insert(t, t->entries + t->length - 1);
   else stray_set(ref, f64_V(index), value);
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);

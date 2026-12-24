@@ -254,9 +254,9 @@ public:
         for (u64 n = 0; outline.element_steps && n < LEN(o); n++)
           for (P at = DATA(o) + n * outline.element_size; auto step : steps.last(outline.element_steps)) on.value(at + step.offset, follow(at, step));
       for (u32 offset : outline.tables)
-        if (Table* t = offset ? TABLE((TableRef*)(o + offset)) : 0; t && on.storage(o + offset, 4, 4, false) && on.storage(o + offset, sizeof *t + t->length * sizeof(Entry), sizeof *t + t->capacity * sizeof(Entry), (u64)t >= HEAP)) {
-          if (is_tray(t) && t->index) {
-            if (!on.storage((P)&t->index, sizeof *t, sizeof *t, false) || !on.storage(o + offset, size_of_tray(keys_of(t)->length), size_of_tray(keys_of(t)->length), false)) continue;
+        if (Table* t = offset ? TABLE((TableRef*)(o + offset)) : 0; t && on.storage(o + offset, 4, 4, false) && on.storage(o + offset, sizeof *t + t->length * sizeof(Entry), sizeof *t + (is_tray(t) ? 0 : t->capacity) * sizeof(Entry), (u64)t >= HEAP)) {
+          if (is_tray(t)) {
+            if (!on.storage((P)&((Tray*)t)->keys, sizeof *t, sizeof *t, false) || !on.storage(o + offset, size_of_tray(keys_of(t)->length), size_of_tray(keys_of(t)->length), false)) continue;
             for (u32 n = 0; n < keys_of(t)->length; n++) on.value((P)t + size_of_tray(n), ((Tray*)t)->values[n]);
             continue;
           }

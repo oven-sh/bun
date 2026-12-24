@@ -116,6 +116,8 @@ FAIL oxfmt graphql/graphql/comment-after-opening-delimiter.graphql { printWidth:
 FAIL oxfmt graphql/graphql/comment-after-opening-delimiter.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 100 }
+FAIL prettier graphql/graphql/string-escapes.graphql { printWidth: 80 }
+FAIL prettier graphql/graphql/string-escapes.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 100 }
 FAIL prettier js/comments/arrow.js { printWidth: 80 }

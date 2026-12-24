@@ -448,7 +448,7 @@ impl<'t> Builder<'t, '_, '_> {
         if !bun_core::strings::contains_char(raw, b'\\') {
             return self.source(span);
         }
-        // Of the decoded characters, only three are escaped again.
+        // Of the decoded characters, Prettier escapes three again. A raw `\r` would end the line as well.
         let mut value = Vec::with_capacity(raw.len());
         value.push(b'"');
         let mut rest = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
@@ -459,6 +459,7 @@ impl<'t> Builder<'t, '_, '_> {
                 '"' => value.extend_from_slice(b"\\\""),
                 '\\' => value.extend_from_slice(b"\\\\"),
                 '\n' => value.extend_from_slice(b"\\n"),
+                '\r' => value.extend_from_slice(b"\\r"),
                 _ => value.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes()),
             }
             rest = rest.get(at + len..).unwrap_or_default();

@@ -3258,6 +3258,21 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test.each([".prettierrc", ".oxfmtrc.json"])(
+    "a carriage return in a GraphQL string stays escaped (%s)",
+    async config => {
+      // Prettier 3.9.9 prints the character itself, which ends the line before the string is closed.
+      const files = {
+        "a.graphql": String.raw`{ a(b: "\r\n", c: "\u000D") }` + "\n",
+        "b.js": 'gql`{ a(b: "\\\\r") }`;\n',
+      };
+      const result = await format({ [config]: "{}\n", ...files }, [], { reads: Object.keys(files) });
+      expect(result.files["a.graphql"]).toBe(String.raw`{${"\n"}  a(b: "\r\n", c: "\r")${"\n"}}` + "\n");
+      expect(result.files["b.js"]).toBe('gql`\n  {\n    a(b: "\\\\r")\n  }\n`;\n');
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
   // `Bun.YAML.parse` skips the space and reads `|2`, `>2`, `|-` and `|2-`. Prettier 3.9.9 and oxfmt 0.72 reject these
   // too.
   test.each([

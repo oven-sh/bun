@@ -163,6 +163,8 @@ struct Session {
     // If it is the engine's, since when its held frames have waited for their turn, and how many bytes that still lasts.
     MonotonicTime heldSince;
     int64_t owed = 0;
+    // Whether the end of its input waits for them.
+    bool hasEnded = false;
 };
 static Vector<Session>* sessions;
 static bool hasSession(int fd) { return sessions && std::cmp_less(fd, sessions->size()); }

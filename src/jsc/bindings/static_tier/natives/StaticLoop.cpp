@@ -224,9 +224,8 @@ static int64_t connectionCount()
 
 // It is not the client that is idle.
 static void putOffTimeout(us_socket_t* socket) { socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2); }
-// Whether a session of HTTP/2 in the engine may have frames that wait for the end of a pause. And one of those whose client has gone, or -1.
+// Whether a session of HTTP/2 in the engine may have frames that wait for the end of a pause.
 static bool engineHoldsFrames;
-static int endingHolder = -1;
 static void noteHeldFrames(us_socket_t* socket)
 {
     Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
@@ -256,7 +255,7 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
                 holders.append({ since ? since : since = MonotonicTime::now(), socket });
             }
     std::ranges::sort(holders, {}, [](auto& holder) { return holder.first.secondsSinceEpoch().value(); });
-    int ending = std::exchange(endingHolder, -1);
+    int ends = 0;
     auto turn = turns;
     engineHoldsFrames = !holders.isEmpty();
     // A handler that runs the loop may free the others.
@@ -264,7 +263,9 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
         auto* socket = holders[n].second;
         if (!holds(socket))
             continue;
-        if (int fd = socket->p.state.fd; fd == ending || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
+        int fd = socket->p.state.fd;
+        bool isEnding = std::exchange(Admission::sessionOf(fd).hasEnded, false) && (!ends++ || (ends <= 64 && !Admission::isOrGetsPaused()));
+        if (isEnding || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
             int64_t before = Network::waitingBytes(socket, true);
             offerFrames(socket);
             int64_t left = turn == turns && holds(socket) ? Network::waitingBytes(socket, true) : 0;
@@ -291,9 +292,9 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return !mayWait || !Admission::framesWait(isBroken > LIBUS_ABOUT_FRAMES) || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
     }
     if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket)) [[unlikely]] {
-        // Those frames come before the end, for one client in each turn.
+        // Those frames come before the end. In a pause, that is for one client in each turn.
         if (bsd_peer_ended(poll->state.fd))
-            return endingHolder = poll->state.fd, Admission::hasRefused = true, false;
+            return Admission::sessionOf(poll->state.fd).hasEnded = Admission::hasRefused = true, false;
         if (Admission::shareOf(0, Network::waitingBytes(socket, true)) < 0)
             return noteHeldFrames(socket), false;
     }

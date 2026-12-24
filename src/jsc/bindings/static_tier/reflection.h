@@ -194,7 +194,7 @@ constexpr auto part_define_property = define_property<false>, part_reflect_defin
 
 // Where "dyn_close" has led from a shared shape.
 static struct { R from, to; } closed_shapes[32];
-INLINE auto& closed_shape(R from) { return closed_shapes[from * 0x9e3779b1 >> 27]; }
+INLINE auto& closed_shape(R from) { return closed_shapes[from * SHAPE_FACTOR >> 27]; }
 OUTLINE V close_first(V o, u32 flags, R from) {
   B is_shared = !(shape_of(V_P(o))->flags & UNIQUE) && body_of(V_P(o))->shape < UPPER;
   dyn_close(V_P(o), flags);

@@ -2,8 +2,9 @@
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { join } from "node:path";
-import { locksEnvironment } from "./hardened";
+import "./hardened";
 import { hasHardenedMalloc } from "./hardened-malloc";
+import { without } from "./harness/capabilities";
 import { test } from "./supported";
 
 // With --hardened-malloc=on, bytes that use up their domain leave room for strings.
@@ -78,7 +79,7 @@ describe.skipIf(!isLinux || isASAN || isDebug)("decoded texts that do not fit", 
 });
 
 // An executable with a locked environment does not start with BUN_JSC_useGC set.
-test.skipIf(locksEnvironment)("short decoded texts count towards the next collection", async () => {
+test.skipIf(!without("locked environment"))("short decoded texts count towards the next collection", async () => {
   using dir = tempDir("aot-short-decoded-texts", {
     "short.mjs": `const decoder = new TextDecoder(), bytes = new Uint8Array(250).fill(97);
 const before = process.memoryUsage().external;

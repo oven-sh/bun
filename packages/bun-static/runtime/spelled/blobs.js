@@ -57,8 +57,9 @@ function readLongText(path) {
   "use shared";
   const size = $c_sys_status_field(SIZE_FIELD);
   if (size < 2 ** 20 || size >= TOO_LONG) return;
-  const text = withFile(path, 0, "open", fd => $c_sys_file_text(fd, size | 0));
-  if (text && text.charCodeAt(0) < 0xfeff) return text;
+  const first = $typed("Buffer", 1);
+  const isPlain = fd => $c_sys_transfer(0, fd, first, 0, 1, 0) === 1 && first[0] < 0xef;
+  return withFile(path, 0, "open", fd => (isPlain(fd) ? $c_sys_file_text(fd, size | 0) : undefined));
 }
 /** Undefined unless the kernel has all of it in memory. */
 function readCached(path) {

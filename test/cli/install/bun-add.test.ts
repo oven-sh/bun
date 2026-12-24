@@ -4300,6 +4300,31 @@ describe("a spec without a name that resolves to a dependency package.json alrea
   );
 
   test.concurrent.each([
+    [["./packages/pkga"], "dependencies", {}],
+    [["file:./packages/pkga"], "dependencies", {}],
+    [["-d", "./packages/pkga"], "devDependencies", {}],
+    [["./other"], "dependencies", {}],
+    [["./packages/pkga"], "dependencies", { dependencies: { pkga: "workspace:*" } }],
+  ])("bun add %j links the workspace of that name", async (args, group, declared) => {
+    using dir = tempDir("bun-add-declared-name", {
+      "package.json": JSON.stringify({ name: "app", workspaces: ["packages/*"], ...declared }),
+      "packages/pkga/package.json": manifest("1.0.0"),
+      "other/package.json": manifest("2.0.0"),
+    });
+    const project = String(dir);
+    await ok(project, "install");
+
+    await ok(project, "add", ...args);
+    const after = await settled(project);
+    expect(JSON.parse(after.packageJson)).toEqual({
+      name: "app",
+      workspaces: ["packages/*"],
+      [group]: { pkga: "workspace:*" },
+    });
+    expect(after.installed).toBe("1.0.0");
+  });
+
+  test.concurrent.each([
     ["./a-v1", "./a-v2"],
     ["./a-v1", "pkga@./a-v2"],
     ["pkga@./a-v2", "./a-v1"],

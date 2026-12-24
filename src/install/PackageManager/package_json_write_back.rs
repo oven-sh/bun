@@ -165,6 +165,11 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 continue;
             }
 
+            let is_folder = rows[positional].version.tag() == crate::dependency::Tag::Folder;
+            let member = range.clone().find(|&i| {
+                is_folder && rows[i].behavior.is_workspace() && rows[i].name.slice(buf) == name
+            });
+
             let mut takes_spec: Vec<DependencyID> = Vec::new();
             let mut folded = false;
             for i in range.clone() {
@@ -214,6 +219,12 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 }
             }
 
+            // As when package.json is parsed, the workspace wins over the folder.
+            if let Some(member) = member {
+                let value = lockfile.buffers.dependencies[member].version.value.clone();
+                lockfile.buffers.dependencies[positional].version.value = value;
+                lockfile.buffers.resolutions[positional] = lockfile.buffers.resolutions[member];
+            }
             for declared in takes_spec {
                 let version = lockfile.buffers.dependencies[positional].version.clone();
                 lockfile.buffers.dependencies[declared].version = version;

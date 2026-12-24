@@ -4,6 +4,8 @@
 static u64 pages_at_rest;
 // The last move has saved much until it ran out of credit, so another rest is worth its time. See cold.h.
 static B has_more_to_compress;
+// And nearly all strings were equal to others, so that merging saves more than sleep would. It has to change their holders, which must not be dormant.
+static B has_more_to_merge;
 // See dormant.h.
 NO_ROOT B is_rest_wanted, is_resting;
 OUTLINE f64 go_on_dozing(f64 now);
@@ -96,7 +98,7 @@ static f64 sys_until_rest(f64 now) {
 }
 static void sys_pause(void) { loop_turns++, check_sparing(), pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewAdmission(), shed_load(); }
 // The library then collects for itself, to find what it can release.
-static void sys_begin_rest(void) { is_resting = true; }
+static void sys_begin_rest(void) { if (is_resting = true; program.sleeps) note_recent_cells(); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);

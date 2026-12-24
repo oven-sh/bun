@@ -62,6 +62,7 @@ class Mover {
     u32 bin = bin_for(R_P(from), page), size = cell_size(bin), to = take_hole(bin);
     copy_bytes(R_P(to), R_P(from), size), point_at_itself(R_P(to), from, page);
     for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, to, has_bit(bits, from));
+    if (UNLIKELY(recent_bits) && !upper_size) put_bit(recent_bits, to, has_bit(recent_bits, from));
     // It may hold young cells.
     for (u64 at = from & -CARD; at < from + size; at += CARD) if (*card_of(at) || (card_ages[from / PAGE] && earlier_cards[at / CARD])) note_stores(R_P(to), size);
     leave(from, to);
@@ -239,6 +240,7 @@ public:
     u64 used = state.used_pages;
     for (u32 n : chosen | std::views::reverse) each_movable(n, [&](P p) { move(P_R(p), state.pages[n]); });
     has_more_to_compress |= i64_min(sparse_credit, text_credit) <= 0 && used + chosen.size() > state.used_pages + (2 << 20) / PAGE;
+    has_more_to_merge = text_credit <= 0 && used + chosen.size() > state.used_pages + (18 << 20) / PAGE;
   }
   void run(void) {
     // Caches have the addresses of their slots.

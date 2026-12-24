@@ -567,6 +567,7 @@ BEGIN_UNSANITIZED
 #include "doubts.h"
 #include "fences.h"
 #include "dangling.h"
+#include "echoes.h"
 #include "dormant.h"
 END_UNSANITIZED
 #include "joint.h"

@@ -6,7 +6,9 @@
 //
 // The invariant: a page that is asleep has not changed since a rest, so it only has old cells, and those only hold old ones.
 // A full collection takes the cells of dormant pages for alive, and what they hold for roots. It may read such a page, but never has to.
-// A review is a full collection that is told nothing of this. It wakes what it reads, so the pages that it frees are never expanded.
+// A review is a full collection that is told nothing of this. It wakes what it reads and the neighbors, so most pages that it frees are never expanded.
+//
+// Someone at a terminal would wait for each page that the next key wakes. So there, the warmest stay awake: those that the latest work or earlier keys have used.
 //
 // All pages wake before an upper heap starts, and none sleeps after that. So each word here is an address.
 
@@ -14,19 +16,35 @@ class Dormancy {
   // Each may take two of the mappings that the system allows a process, and all may have to wake in one pause.
   static constexpr u64 MOST_PAGES = (128 << 20) / PAGE, LEAST_PAGES = (1 << 20) / PAGE;
   // In milliseconds: to wake a drowsy page, and to wake a dormant one and compress it again.
-  static constexpr f64 FAULT_COST = 0.005, PAGE_COST = 0.05;
+  static constexpr f64 FAULT_COST = 0.006, PAGE_COST = 0.025;
+
+  // Out of 16 pages, how many may stay awake for their warmth.
+  static constexpr u64 WARM_SHARE = 6;
+  static constexpr u64 MOST_REVIEWED_FOR_KEYS = (24 << 20) / PAGE;
+  // What a page gets for each recent cell, for each other cell that such a one holds, and at most for both. Then what it has once a key has woken it.
+  static constexpr u8 RECENT_WARMTH = 4, HELD_WARMTH = 1, MOST_GUESSED = 127, KEY_WARMTH = 255;
 
   // The compressed pages lie in bunks. Each of those closes its own gaps, which never takes long.
   static constexpr u64 BUNK = 256 << 10, BUNKS = MOST_PAGES * PAGE / BUNK, MOST_BYTES = PAGE * 3 / 4;
   struct Sleeper {
     // 0 once it is awake.
     u32 page;
-    u32 size;
+    u16 size;
+    B is_zstd;
     char bytes[];
     u32 extent(void) { return sizeof(Sleeper) + ((size + 3) & -4); }
   };
 
   pthread_t thread = pthread_self();
+  // Since Linux 6.13, a page can be made a guard. That splits no mapping, which is a third of the time that it takes to wake it. An emulator may only pretend to.
+  static constexpr int GUARD_INSTALL = 102, GUARD_REMOVE = 103;
+  B has_guards = !(STRESSING && stress.seed & 2) && guards_work();
+  static B guards_work(void) {
+    void* page = mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return false;
+    B work = !madvise(page, PAGE, GUARD_INSTALL) && !can_read((u64)page) && !madvise(page, PAGE, GUARD_REMOVE) && can_read((u64)page);
+    return munmap(page, PAGE), work;
+  }
   u64 dormant = 0, stored = 0;
   // The dormant pages that have woken since "held" was exact, and the pages that the next rest would put to sleep again.
   u64 stale = 0, lost = 0;
@@ -43,6 +61,11 @@ class Dormancy {
   u64 doubted_pages = 0;
   // Whether a full collection has had to take dormant cells for alive, and whether the last one has kept too much for their sake.
   B may_have_garbage = false, is_doubtful = false;
+  // Whether this rest has woken pages only to look at them. They have been drowsy for long enough before.
+  B has_reviewed = false;
+  B owes_review = false;
+  // The last key before the last rest, at which warmth has faded.
+  MonotonicTime faded_at;
   i64 stress_credit = 4000;
 
   // These are left as the zeros of a new mapping, and take no memory until they are used.
@@ -50,16 +73,24 @@ class Dormancy {
   Sleep stages[PAGE_LIMIT + 1], all_awake[PAGE_LIMIT + 1];
   // It has bytes that are reached without a look at the page, and may be handed to the system or to another thread.
   B is_exposed[LOWER_PAGES];
+  u8 warmth[LOWER_PAGES];
+  B is_warm[LOWER_PAGES];
   // Of each dormant page: where its Sleeper is in "room", plus 1. One that has only zeros has none.
   u32 places[LOWER_PAGES];
   // As "live_bits": the cells that dormant pages may hold.
   alignas(MAX_SYSTEM_PAGE) u64 held[LOWER_PAGES * PAGE / 16 / 64];
-  alignas(MAX_SYSTEM_PAGE) char room[BUNKS * BUNK];
+  // Likewise, during a rest: the cells that have lately been made or written to, and those that these hold.
+  alignas(MAX_SYSTEM_PAGE) u64 recent[sizeof held / 8];
+  alignas(MAX_SYSTEM_PAGE) u64 held_by_recent[sizeof held / 8];
+  alignas(MAX_SYSTEM_PAGE) char room[BUNKS * BUNK + Echoes::PADDING];
 
   // Waking gets 1% of the program's work and 0.1% of the time that passes, as a rest does.
   static f64 earned(void) { return thread_time() / 100 + MonotonicTime::now().secondsSinceEpoch().milliseconds() / 1000; }
   i64 saved_bytes(void) { return dormant * PAGE - stored; }
   static B protect(u64 from, u64 to, int access) { return !mprotect(PAGE_START(from), (to - from) * PAGE, access); }
+  // Of dormant pages. The first gives their memory back.
+  B hide(u64 from, u64 to) { return !madvise(PAGE_START(from), (to - from) * PAGE, has_guards ? GUARD_INSTALL : MADV_DONTNEED) || !has_guards; }
+  void show(u64 from, u64 to) { if (has_guards && madvise(PAGE_START(from), (to - from) * PAGE, GUARD_REMOVE)) die("out of memory"); }
   void each_run(Sleep stage, auto visit) {
     for (u64 n = first_own() / PAGE, from; (from = n) < page_top; n++) {
       while (stages[n] == stage) n++;
@@ -72,26 +103,36 @@ class Dormancy {
 
   B store(u64 n, P contents) {
     if (!contents[0] && !memcmp(contents, contents + 1, PAGE - 1)) return places[n] = 0, true;
-    char bytes[PAGE + 512];
-    u64 size = Bun__StaticCodec__compress({ contents, PAGE }, { bytes, sizeof bytes });
+    char bytes[Echoes::ROOM], frame[PAGE + 512];
+    u64 size = Echoes(state.pages[n].size).compress(contents, bytes);
+    // Text repeats itself at any distance, which only zstd finds. That takes far longer to expand.
+    B is_text = state.pages[n].size && state.pages[n].bin < BINS;
+    u64 other = size > (is_text ? PAGE / 8 : PAGE * 3 / 8) ? Bun__StaticCodec__compress({ contents, PAGE }, { frame, sizeof frame }) : 0;
+    B is_zstd = other && other + PAGE / 16 < size;
+    if (is_zstd) memcpy(bytes, frame, size = other);
     while (next_bunk < BUNKS && bunks[next_bunk].end + sizeof(Sleeper) + size > BUNK) next_bunk++;
-    if (!size || size > MOST_BYTES || next_bunk == BUNKS) return false;
+    if (size > MOST_BYTES || next_bunk == BUNKS) return false;
     u32 place = next_bunk * BUNK + bunks[next_bunk].end;
-    auto* sleeper = new (room + place) Sleeper { (u32)n, (u32)size };
+    auto* sleeper = new (room + place) Sleeper { (u32)n, (u16)size, is_zstd };
     memcpy(sleeper->bytes, bytes, size), bunks[next_bunk].end += sleeper->extent(), stored += sleeper->extent();
     return places[n] = place + 1, true;
   }
   B expand(u64 n, P contents) {
     if (!places[n]) return false;
     auto* sleeper = (Sleeper*)(room + places[n] - 1);
-    if (!Bun__StaticCodec__expand({ sleeper->bytes, sleeper->size }, { contents, PAGE })) die("out of memory");
+    if (!sleeper->is_zstd) Echoes(state.pages[n].size).expand(sleeper->bytes, contents);
+    else if (!Bun__StaticCodec__expand({ sleeper->bytes, sleeper->size }, { contents, PAGE })) die("out of memory");
     return true;
   }
   void discard(u64 n) {
-    u32 first = (places[n] - 1) & -BUNK, to = first;
-    auto& [end, gaps] = bunks[first / BUNK];
+    u32 bunk = (places[n] - 1) / BUNK;
     auto* gone = (Sleeper*)(room + places[n] - 1);
-    if (gone->page = 0, stored -= gone->extent(); (gaps += gone->extent()) < end / 8) return;
+    // Smaller gaps can wait for the next rest.
+    if (gone->page = 0, stored -= gone->extent(); (bunks[bunk].gaps += gone->extent()) >= bunks[bunk].end / 2) close_gaps(bunk);
+  }
+  void close_gaps(u32 bunk) {
+    u32 first = bunk * BUNK, to = first;
+    auto& [end, gaps] = bunks[bunk];
     for (u32 at = first, extent; at < first + end; at += extent) {
       auto* sleeper = (Sleeper*)(room + at);
       if (extent = sleeper->extent(); sleeper->page) places[sleeper->page] = to + 1, memmove(room + to, sleeper, extent), to += extent;
@@ -120,10 +161,8 @@ class Dormancy {
       if (has_objects(page) && is_indexed(p) && EXTRA(p) == (OWNS_DATA | SHIFTED)) reach(((Sequence*)p)->data_word - 1);
     }
   }
-  void forget_held(void) {
-    u64 size = page_top * WORDS_OF_PAGE * sizeof *held;
-    if (stale = 0; madvise(held, size, MADV_DONTNEED)) memset(held, 0, size);
-  }
+  static void clear(u64* bits) { if (u64 size = std::min(page_top * WORDS_OF_PAGE * sizeof *bits, sizeof held); madvise(bits, size, MADV_DONTNEED)) memset(bits, 0, size); }
+  void forget_held(void) { stale = 0, clear(held); }
   void renew_held(void) {
     alignas(16) char contents[PAGE];
     forget_held(), paid_at += dormant * PAGE_COST / 3, stress_credit -= dormant;
@@ -134,12 +173,14 @@ class Dormancy {
 
   // The contents of "freed" are not needed.
   void wake(u64 from, u64 to, u64 freed = 0) {
+    auto has = [&](Sleep stage) { return std::find(stages + from, stages + to, stage) < stages + to; };
     // A process that has no mappings left can still change whole ones.
-    if (!protect(from, to, PROT_READ | PROT_WRITE)) {
+    if ((!has_guards || has(DROWSY)) && !protect(from, to, PROT_READ | PROT_WRITE)) {
       while (stages[from - 1]) from--;
       while (stages[to]) to++;
       if (!protect(from, to, PROT_READ | PROT_WRITE)) die("out of memory");
     }
+    if (has(DORMANT)) show(from, to);
     for (u64 n = from; n < to; n++) {
       if (sleeping_pages--; std::exchange(stages[n], AWAKE) == DROWSY) continue;
       if (places[n] && n != freed) madvise(PAGE_START(n), PAGE, POPULATE_WRITE), expand(n, PAGE_START(n));
@@ -149,6 +190,35 @@ class Dormancy {
     Natives::Memory::dormantBytes = saved_bytes();
   }
   void wake_drowsy(void) { if (sleeping_pages > dormant) each_run(DROWSY, [&](u64 from, u64 to) { lost += to - from, wake(from, to); }); }
+
+  // Warmth. It is only a guess, and nothing but time depends on it.
+
+  static B is_answering(void) { return typed_at && MonotonicTime::now() < typed_at + 50_ms; }
+  void warm_up(u64 n, u8 more) { warmth[n] = std::max<u32>(warmth[n], std::min<u32>(warmth[n] + more, MOST_GUESSED)); }
+  void spread_warmth(void) {
+    // It lasts through any wait.
+    B fades = std::exchange(faded_at, typed_at) != typed_at;
+    for (u64 n = first_own() / PAGE; n < page_top; n++) warmth[n] = page_state[n] == USED ? warmth[n] >> fades : 0;
+    auto spread = [&, low = first_own(), end = page_top * PAGE](Address cell, Address at, u64 size) {
+      if (!has_bit(recent, cell) || !has_bit(live_bits, cell)) return;
+      if (warm_up(at / PAGE, RECENT_WARMTH); has_no_references(*PAGE_OF(cell)) || PAGE_OF(cell)->has_only_numbers) return;
+      for (Address word : std::span((u32*)R_P(at), size / 4))
+        if (word >= low && word < end && page_state[word / PAGE] == USED)
+          if (Address other = start_of_cell(word); !has_bit(recent, other) && !has_bit(held_by_recent, other)) put_bit(held_by_recent, other, true), warm_up(word / PAGE, HELD_WARMTH);
+    };
+    Mover::each_page([&](u64 n, Page& page) {
+      if (!stages[n] && !is_span(page)) page.size ? each_cell(n, [&](P p, B) { spread(P_R(p), P_R(p), page.size); }) : spread(page.head * PAGE, n * PAGE, PAGE);
+    });
+  }
+  // Takes the number of pages that may sleep, and returns how many of them stay awake.
+  u64 keep_warmest(u64 count) {
+    u32 counts[256] {};
+    for (u64 n = first_own() / PAGE; n < page_top; n++) counts[warmth[n]] += may_sleep(n);
+    u64 left = (dormant + count) * WARM_SHARE / 16, least = 255, kept = 0;
+    while (least > 1 && counts[least] < left) left -= counts[least--];
+    for (u64 n = first_own() / PAGE; n < page_top; n++) kept += is_warm[n] = may_sleep(n) && (warmth[n] > least || (warmth[n] == least && left && left--));
+    return kept;
+  }
 
   // Falling asleep
 
@@ -177,7 +247,7 @@ class Dormancy {
   }
   B may_sleep(u64 n) {
     Page& page = state.pages[n];
-    if (stages[n] || page_state[n] != USED) return false;
+    if (stages[n] || is_warm[n] || page_state[n] != USED) return false;
     if (!page.size) {
       Page& head = state.pages[page.head];
       if (is_exposed[page.head] || has_no_references(head) || head.has_only_numbers || !has_bit(live_bits, page.head * PAGE)) return false;
@@ -186,9 +256,9 @@ class Dormancy {
     return std::ranges::none_of(std::span(card_of(n * PAGE), PAGE / CARD), std::identity());
   }
   void compress(u64 from, u64 to) {
-    if (!protect(from, to, PROT_READ)) return wake(from, to);
+    if (!protect(from, to, PROT_READ | has_guards * PROT_WRITE)) return wake(from, to);
     alignas(16) char contents[PAGE];
-    if (!dormant) dormant_since = earned(), may_have_garbage = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
+    if (!dormant) dormant_since = earned(), may_have_garbage = owes_review = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
     for (u64 n = from; n < to; n++) {
       memcpy(contents, PAGE_START(n), PAGE);
       if (Page& page = state.pages[n]; page.size) {
@@ -198,12 +268,12 @@ class Dormancy {
       if (store(n, contents)) hold(n, contents), stages[n] = DORMANT, most_dormant = std::max(most_dormant, ++dormant), compressed++;
     }
     Natives::Memory::dormantBytes = saved_bytes();
-    if (!protect(from, to, PROT_NONE)) return wake(from, to);
+    if (!has_guards && !protect(from, to, PROT_NONE)) return wake(from, to);
     // This splits a huge page. Otherwise the system would only take its parts back once it is short of memory.
     if (std::exchange(last_split, from / PER_HUGE_PAGE) != from / PER_HUGE_PAGE) madvise(PAGE_START(from), PAGE, DEACTIVATE);
     for (u64 n = from, first; (first = n) < to; n++) {
       while (n < to && stages[n] == DORMANT) n++;
-      if (n > first) madvise(PAGE_START(first), (n - first) * PAGE, MADV_DONTNEED);
+      if (n > first && !hide(first, n)) wake(first, n);
       if (n < to && stages[n]) wake(n, n + 1), paid_at += PAGE_COST;
     }
   }
@@ -230,11 +300,19 @@ class Dormancy {
     // The program or the runtime may look at what these have found. What a rest would release can wait.
     if (reason & (COMPLETELY | SHELVING) || (reason & (FOR_OWNERS | ON_REQUEST) && !is_resting) || question || symbol_search || is_pressed || is_crowded()) return true;
     if (STRESSING) return !stress.below(16);
+    // The program has been at work among them, so the others may well have died. Taking those for alive would let the heap grow by as much again.
+    if (most_dormant - dormant > most_dormant / (is_resting ? 2 : 4)) return true;
+    // Work among warm pages wakes few others. Unless a review adds little to this pause, and no key waits for it, it is left to the next rest.
+    if (!is_resting && typed_at != faded_at) {
+      if (dormant < std::min<u64>(pages_in_use() / 2, MOST_REVIEWED_FOR_KEYS) && !is_answering()) return true;
+      owes_review = true;
+    }
+    if (is_resting && owes_review && paid_at + dormant * (PAGE_COST + FAULT_COST) <= earned()) return true;
     if (was_doubtful && !is_held_stale()) return doubted_pages = pages_in_use(), true;
     // The new ones may have replaced the others.
     if (is_resting && dormant > first_sleepers * 3 / 2 + LEAST_PAGES) return true;
     // This has been paid for in advance. At work, it may also make a new peak.
-    return until_review(is_resting ? 1 : 4) <= 0 && (paid_at -= dormant * PAGE_COST, true);
+    return until_review(is_resting ? 2 : 8) <= 0 && (paid_at -= dormant * PAGE_COST, true);
   }
 
 public:
@@ -257,20 +335,43 @@ public:
   B take_fault(u64 address) {
     if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;
-    return wake(address / PAGE, address / PAGE + 1), paid_at += FAULT_COST, errno = error, true;
+    u64 from = address / PAGE, to = from + 1;
+    if (!is_collecting && !is_resting && is_answering()) warmth[from] = KEY_WARMTH;
+    // A review is likely to read the neighbors too, and a fault takes longer than to expand a page.
+    if (constexpr u64 GROUP = 16; page_sleep != stages) {
+      while (from % GROUP && stages[from - 1]) from--;
+      while (to % GROUP && stages[to]) to++;
+    }
+    return wake(from, to), paid_at += FAULT_COST, errno = error, true;
   }
   void wake_all(void) { wake_drowsy(), each_run(DORMANT, [&](u64 from, u64 to) { wake(from, to); }); }
   void free(u64 from, u64 to) {
     for (u64 n = from; n < to; n++) if (is_exposed[n] = false; stages[n]) wake(n, n + 1, n);
   }
 
+  static B takes_keys(void) { return typed_at || (STRESSING && stress.seed % 2); }
+  // Before the collections of a rest, which leave no ages or cards.
+  void note_recent(void) {
+    recent_bits = recent;
+    Mover::each_page([&](u64 n, Page& page) {
+      if (stages[n] || is_span(page)) return;
+      for (u64 at = n * WORDS_OF_PAGE; at < (n + 1) * WORDS_OF_PAGE; at++) {
+        recent[at] = ~(are_ages_forgotten ? live_bits[at] : live_bits[at] & older_bits[at] & ripe_bits[at]);
+        for (u64 bits = UNTYPED(u64, CARDS + 8 * at) | UNTYPED(u64, earlier_cards + 8 * at); bits; bits &= bits - 1)
+          put_bit(recent, start_of_cell((64 * at + __builtin_ctzl(bits)) * GRANULE + GRANULE / 2), true);
+      }
+    });
+  }
   // Right after a collection that has made all cells old.
   void doze(void) {
+    f64 delay = std::exchange(has_reviewed, false) ? 0 : 1100;
     sigset_t blocked;
     if (pthread_sigmask(SIG_BLOCK, nullptr, &blocked) || sigismember(&blocked, SIGSEGV)) return;
     find_exposed();
     u64 count = 0, first = first_own() / PAGE;
+    if (takes_keys()) std::fill(is_warm + first, is_warm + page_top, false);
     for (u64 n = first; n < page_top; n++) count += may_sleep(n);
+    if (takes_keys()) count -= keep_warmest(count);
     if (dormant + count < LEAST_PAGES && !STRESSING) return;
     // No more is saved up than it takes to wake all of them once, and a little.
     if (f64 now = earned(); (paid_at = std::max(paid_at, now - 100 - (dormant + count) * (PAGE_COST + FAULT_COST))) > now && !STRESSING) return (void)(lost = count);
@@ -284,7 +385,7 @@ public:
       std::fill(join_delays + from / PER_HUGE_PAGE, join_delays + (n - 1) / PER_HUGE_PAGE + 1, 16);
       if (!is_protected) return wake_drowsy();
     }
-    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + 1100;
+    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + delay;
     if (STRESSING) stress_credit -= 16 + 3 * count, compress(stress.below(4) ? count : stress.below(count + 1));
   }
   // While the loop has nothing else to do. Returns the milliseconds until it should ask again.
@@ -300,10 +401,15 @@ public:
     B has_lost = lost > LEAST_PAGES + dormant / 16, wants_review = dormant && may_have_garbage;
     if (is_rest_wanted || !(has_lost || wants_review) || !is_possible()) return 1 << 30;
     // The time that it takes goes with all of the heap, and has to be earned too.
-    f64 now_earned = earned(), unpaid = std::max(has_lost ? paid_at - now_earned : until_review(1), last_rest + rest_cost - now_earned);
+    f64 now_earned = earned(), unpaid = std::max(has_lost ? paid_at - now_earned : until_review(2), last_rest + rest_cost - now_earned);
     return unpaid > 0 ? 1000 * unpaid + 1000 : (is_rest_wanted = true, 1);
   }
-  void end_rest(void) { lost = 0, last_rest = earned(); }
+  void end_rest(void) {
+    for (u32 n = 0; n < BUNKS; n++) if (bunks[n].gaps > bunks[n].end / 32) close_gaps(n);
+    if (recent_bits && is_possible()) spread_warmth();
+    if (std::exchange(recent_bits, nullptr)) clear(recent), clear(held_by_recent);
+    lost = 0, last_rest = earned();
+  }
 
   // Before a full collection. Returns whether that is to leave dormant pages alone.
   B prepare(u32 reason) {
@@ -316,7 +422,7 @@ public:
   Usage sweep(Marker& m) {
     B is_review = std::exchange(page_sleep, stages) != stages;
     Usage usage = sweep_pages(m);
-    if (is_review) wake_all();
+    if (is_review) wake_all(), has_reviewed = is_resting;
     // Pages that compressed strings have left were no garbage.
     if (i64 before = std::exchange(doubted_pages, 0)) trusted = has_more_to_compress || (before - (i64)pages_in_use()) * (i64)PAGE < only_held / 4 ? only_held + only_held / 2 : 0;
     return usage;
@@ -348,35 +454,41 @@ public:
   void with_all_shown(auto read) {
     if ((stress_credit -= sleeping_pages) < 0) return wake_all(), read();
     auto set = [&](Sleep stage, int access) { each_run(stage, [&](u64 from, u64 to) { if (!protect(from, to, access)) die("out of memory"); }); };
+    each_run(DORMANT, [&](u64 from, u64 to) { show(from, to); });
     set(DORMANT, PROT_READ | PROT_WRITE), each_page(DORMANT, [&](u64 n) { expand(n, PAGE_START(n)); });
     set(DORMANT, PROT_READ), set(DROWSY, PROT_READ);
     u64 count = std::exchange(sleeping_pages, 0);
     read(), sleeping_pages = count;
-    set(DORMANT, PROT_NONE), set(DROWSY, PROT_NONE);
-    each_run(DORMANT, [&](u64 from, u64 to) { madvise(PAGE_START(from), (to - from) * PAGE, MADV_DONTNEED); });
+    set(DORMANT, has_guards ? PROT_READ | PROT_WRITE : PROT_NONE), set(DROWSY, PROT_NONE);
+    each_run(DORMANT, [&](u64 from, u64 to) { if (!hide(from, to)) die("out of memory"); });
   }
 };
 NO_ROOT Dormancy* dormancy;
 
 static bool wake_at_fault(void*& address, void*) { return dormancy && dormancy->take_fault((u64)address); }
+RARE B start_dormancy(void) {
+  if (!Dormancy::is_possible()) return false;
+  if (dormancy) return true;
+  u64 size = sizeof(Dormancy) + alignof(Dormancy);
+  void* room = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (room == MAP_FAILED) return false;
+  madvise(room, size, MADV_NOHUGEPAGE), dormancy = new (std::align(alignof(Dormancy), sizeof(Dormancy), room, size)) Dormancy;
+  // That of webassembly.h takes its place, and calls it.
+  if (!HAS_WASM) Bun::handleAccessFaultsFirstWith(wake_at_fault);
+  return true;
+}
+RARE void note_recent_cells(void) { if (Dormancy::takes_keys() && start_dormancy()) dormancy->note_recent(); }
 RARE void doze(void) {
   if (is_rest_wanted = false; dormancy) dormancy->end_rest();
-  if (!are_ages_forgotten || !Dormancy::is_possible()) return;
-  if (!dormancy) {
-    u64 size = sizeof(Dormancy) + alignof(Dormancy);
-    void* room = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (room == MAP_FAILED) return;
-    madvise(room, size, MADV_NOHUGEPAGE), dormancy = new (std::align(alignof(Dormancy), sizeof(Dormancy), room, size)) Dormancy;
-    // That of webassembly.h takes its place, and calls it.
-    if (!HAS_WASM) Bun::handleAccessFaultsFirstWith(wake_at_fault);
-  }
-  if (!STRESSING || dormancy->has_stress_credit()) dormancy->doze();
+  // Another rest follows.
+  if (has_more_to_compress && has_more_to_merge) return;
+  if (are_ages_forgotten && start_dormancy() && (!STRESSING || dormancy->has_stress_credit())) dormancy->doze();
 }
 // It has its own credit, so that other stress gets no less.
 RARE void provoke_sleep(void) {
   if (!Dormancy::is_possible() || (dormancy && !dormancy->has_stress_credit()) || collections % 4) return;
   i64 credit = stress.credit;
-  collect(FULLY | TIGHTLY), doze(), stress.credit = credit;
+  note_recent_cells(), collect(FULLY | TIGHTLY), doze(), stress.credit = credit;
 }
 OUTLINE f64 go_on_dozing(f64 now) { return dormancy->go_on(now); }
 RARE void wake_all_pages(void) { if (int error = errno; sleeping_pages) dormancy->wake_all(), errno = error; }

@@ -3,17 +3,11 @@ import assert from "node:assert";
 import { execFileSync } from "node:child_process";
 import { closeSync, openSync, promises, readFileSync, readSync, writeSync } from "node:fs";
 import { createGzip, gunzipSync } from "node:zlib";
+import { drowsy, inaccessible, pause } from "./inaccessible.mjs";
 import { below, digest, thing } from "./things.mjs";
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 const resident = () => /RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
-/** In megabytes, of the low addresses. */
-function inaccessible() {
-  let bytes = 0;
-  for (const [, from, to] of readFileSync("/proc/self/maps", "latin1").matchAll(/^(\w{8})-(\w{8}) ---p/gm))
-    bytes += parseInt(to, 16) - parseInt(from, 16);
-  return bytes / 2 ** 20;
-}
 const atFirst = inaccessible();
 const asleep = () => inaccessible() - atFirst;
 
@@ -24,15 +18,16 @@ async function sleep() {
   rows ??= Array.from({ length: 150_000 }, (_, n) => row(n));
   // Work pays for a rest.
   for (const end = performance.now() + 500; performance.now() < end;);
-  while (asleep() < 15) await wait(100);
-  for (const before = resident(); resident() > before - 0.6 * asleep();) await wait(100);
+  while (asleep() < 15) await pause();
+  // Some may have been compressed since the last look.
+  for (const before = resident() + asleep() - drowsy(); resident() > before - 0.6 * asleep();) await pause();
   await wait(500);
 }
 async function sleepAgain() {
   const before = asleep();
   globalThis.more = Array.from({ length: 50_000 }, (_, n) => row(n));
   for (const end = performance.now() + 5000; performance.now() < end;);
-  while (asleep() < before + 4) await wait(100);
+  while (asleep() < before + 4) await pause();
 }
 /** Enough of it gets old for some full collections. */
 function churn() {

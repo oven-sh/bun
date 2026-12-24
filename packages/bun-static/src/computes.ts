@@ -19,7 +19,7 @@ const MANY_DYNAMIC_SITES = 2000;
 const MANY_OWN_DYNAMIC_SITES = 50;
 /** About that many cost in parts what a closed server pays for the engine on each request. */
 const MAX_CONSTANT_TURNS = 2000;
-/** About that many cost in parts what a closed program pays for a row that comes from the engine. */
+/** About that many cost in parts what a closed program pays the engine for a query or a row. */
 const MAX_OPERATIONS_FOR_ROW = 500;
 const READS_ARGUMENTS = /(?: of | < |while \()[\w$.]*\barg[sv]\d*(?:\.slice\(\d\)|\.length(?: > 0)?)?[;)]/;
 const STARTS_CHILD = /\b(exec|execFile|spawn|fork)(Sync|Async)?\d*\(/;
@@ -108,6 +108,11 @@ function isBranch(n: Node, source: string) {
 }
 
 const makesObject = ({ node }: Instr) => /^(Object|Array|New)Expression/.test(node?.type);
+/** That takes longer in parts, where small numbers take more room. */
+const maySearchList = ({ node }: Instr) =>
+  node?.callee &&
+  /^(indexOf|lastIndexOf|includes)$/.test(nameOfMember(node)) &&
+  typeof node.arguments[0]?.value !== "string";
 function isMethodOfData({ property, computed }: Node) {
   const types = [String, Number, Array, Buffer, DataView, Date, Map, Set];
   return computed || (property && property.name !== "write" && types.some(type => property.name in type.prototype));
@@ -251,17 +256,21 @@ export class Trips {
     if (all.some(n => isFunction(n) && !compiled.has(n.start))) return false;
 
     const makesTrip = this.#testForTrips(this.#travelers());
+    const trips = new Set(this.#own.filter(this.#callsEngine).map(i => i.node));
+    // It would take up to three times the memory in parts. The parameters of a query are not kept.
+    const mayKeepObject = (i: Instr) => makesObject(i) && !trips.has(i.node.parent);
     const isLight = (place: string) => {
       const inside = instrs.get(place);
       if (!inside) return false;
       const n = outward(inside[0].node).find(n => placeOf(n) === place)!;
-      if (isLoop(n) && inside.some(i => makesTrip(i) && this.#isRegular(i, n))) return true;
       const list = n.right ?? (REPEATS.test(nameOfMember(n)) && n.callee.object);
-      if (!list || !(this.#givesRows(list) || this.#givesColumns(list))) return false;
-      const body = this.#own.filter(({ node }) => node === n || (node.start >= list.end && node.end <= n.end));
-      // What it keeps of each row would take three times the memory in parts.
+      const hasTrip = isLoop(n) && inside.some(i => makesTrip(i) && this.#isRegular(i, n));
+      if (!hasTrip && !(list && (this.#givesRows(list) || this.#givesColumns(list)))) return false;
+      const start = list ? list.end : n.start;
+      const body = this.#own.filter(({ node }) => node === n || (node.start >= start && node.end <= n.end));
       const called = [...this.#below(body.flatMap(this.#callees))].filter(f => !f.fn.prelude);
-      if (isLoop(n) && [...body, ...called.flatMap(f => f.instrs())].some(makesObject)) return false;
+      const turn = [...body, ...called.flatMap(f => f.instrs())];
+      if (turn.some(maySearchList) || (isLoop(n) && turn.some(mayKeepObject))) return false;
       return this.#countOperations(body) <= MAX_OPERATIONS_FOR_ROW;
     };
     const work = all.filter(repeatsWork);

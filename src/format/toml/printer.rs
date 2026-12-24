@@ -291,7 +291,13 @@ impl Printer<'_> {
 
     /// `Options::newlines`
     fn write_newlines(&self, count: usize, out: &mut Vec<u8>) {
-        for _ in 0..count.min(MAX_EMPTY_LINES + 1) {
+        // Bun's layout also counts the line breaks that are already there.
+        let lines = out.rchunks(self.newline.len());
+        let written = match self.flat {
+            Some(_) => lines.take_while(|it| *it == self.newline).count(),
+            None => 0,
+        };
+        for _ in 0..count.min((MAX_EMPTY_LINES + 1).saturating_sub(written)) {
             out.extend_from_slice(self.newline);
         }
     }
@@ -692,9 +698,11 @@ impl Printer<'_> {
                 }
                 // Bun's layout has no empty lines after the opening bracket.
                 Kind::LineBreaks if self.flat.is_some() && previous == Kind::Open => {
-                    if is_multiline {
+                    if is_multiline && out.last() == Some(&open) {
                         out.extend_from_slice(self.newline);
                     }
+                    // A line of spaces splits the line breaks into several elements.
+                    continue;
                 }
                 Kind::LineBreaks if is_multiline => {
                     let count = self.line_breaks(element);
@@ -706,8 +714,10 @@ impl Printer<'_> {
                 }
                 Kind::Comment => {
                     let comment = (element.start, element.end);
+                    // oxc-toml drops the comment before a comma if there is one after it too.
+                    let is_taken = self.flat.is_some() && comment_after_last.is_some();
                     // It follows the last value on the same line.
-                    if values != 0 && previous != Kind::LineBreaks {
+                    if values != 0 && previous != Kind::LineBreaks && !is_taken {
                         comment_after_last = Some(comment);
                     } else {
                         if add_values(&mut values, &mut comment_after_last, out) {

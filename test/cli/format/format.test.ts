@@ -894,6 +894,20 @@ describe.concurrent("bun fmt", () => {
     }
   });
 
+  test.each([
+    ["a comment on both sides of a comma", "a = [1 # x\n, # y\n2]\n", "a = [\n  1, # x\n  # y\n  2,\n]\n"],
+    ["the same in an inline table", "a = {b = 1 # x\n, # y\nc = 2}\n", "a = {\n  b = 1, # x\n  # y\n  c = 2,\n}\n"],
+    ["a line of spaces after the bracket", "a = [\n  \n  1, # x\n]\n", "a = [\n  1, # x\n]\n"],
+    ["empty lines around a comma", "a = [1\n\n,\n\n2 # x\n]\n", "a = [\n  1,\n\n\n  2, # x\n]\n"],
+  ])("TOML: %s", async (_, input, expected) => {
+    const result = await format({ "a.toml": input, "b.toml": expected }, [], {
+      env: formatsAll,
+      reads: ["a.toml", "b.toml"],
+    });
+    expect(result.files).toEqual({ "a.toml": expected, "b.toml": expected });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("a TOML syntax error uses Bun's parser message and is only a warning, because oxfmt skips such a file", async () => {
     const files = { "a.toml": 'a = 1\nb = "c\n', ".oxfmtrc.json": "{}\n" };
     const warning = [

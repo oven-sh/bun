@@ -375,8 +375,10 @@ impl JsdocFormatter<'_> {
             self.options.add_default_to_description
                 // The default of `@template [T=Value]` is syntax.
                 && normalized_kind != b"template"
-                // It would be written behind the closing fence.
-                && !fenced_lines_at_any_indent(desc_raw).contains(&true)
+                // The old one is removed with all that follows it.
+                && !(fenced_lines_at_any_indent(desc_raw).iter())
+                    .skip(lines(strip_default_is_suffix(desc_raw)).count())
+                    .any(|is_fenced| *is_fenced)
         });
         let desc_raw = match default_value_for_desc {
             Some(_) => strings::trim_unicode_whitespace(strip_default_is_suffix(desc_raw)),
@@ -470,10 +472,10 @@ impl JsdocFormatter<'_> {
         }
         if let Some(value) = default_value_for_desc {
             // Added even if there's nothing before it.
-            full_desc.extend_from_slice(if matches!(full_desc.last(), Some(b'.' | b'!' | b'?')) {
-                b" "
-            } else {
-                b". "
+            full_desc.extend_from_slice(match full_desc.last() {
+                _ if fenced_lines_at_any_indent(&full_desc).last() == Some(&true) => b"\n\n",
+                Some(b'.' | b'!' | b'?') => b" ",
+                _ => b". ",
             });
             full_desc.extend_from_slice(b"Default is `");
             full_desc.extend_from_slice(value);

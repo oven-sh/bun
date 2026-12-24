@@ -612,6 +612,40 @@ export function add(a, b) {}
     expect((await format({ "a.js": file(before) }, ["--jsdoc", "."])).files["a.js"]).toBe(file(after));
   });
 
+  test.each([
+    [
+      ["A", "CODE"],
+      ["A", "CODE", "", "Default is `2`"],
+    ],
+    [
+      ["A", "CODE", "", "Default is `1`"],
+      ["A", "CODE", "", "Default is `2`"],
+    ],
+    [
+      ["A", "CODE", "", "B. Default is `1`"],
+      ["A", "CODE", "", "B. Default is `2`"],
+    ],
+    [
+      ["A. Default is `2`", "CODE"],
+      ["A. Default is `2`", "CODE"],
+    ],
+  ])("writes the default of a parameter without touching fenced code: %j", async (before, after) => {
+    const file = ([first, ...rest]: string[]) => {
+      const lines = rest.flatMap(it => (it === "CODE" ? ["", "```py", "f()", "```"] : it));
+      return `/**\n * @param [a=2] ${first}\n${lines.map(it => ` *   ${it}`.trimEnd() + "\n").join("")} */\nf();\n`;
+    };
+    expect((await format({ "a.js": file(before) }, ["--jsdoc", "."])).files["a.js"]).toBe(file(after));
+  });
+
+  test.each([
+    ["@todo A", "", "  ```", "  if a:", "      b   c", "  ```"],
+    ["@returns {T}", "  ```", "  if a:", "      b   c", "  ```"],
+    ["```", "if a:", "    b   c", "```"],
+  ])("keeps a fence without a language where indented code would be read as text: %s", async (...lines) => {
+    const text = `/**\n${lines.map(it => ` * ${it}`.trimEnd() + "\n").join("")} */\nf();\n`;
+    expect((await format({ "a.js": text }, ["--jsdoc", "."])).files["a.js"]).toBe(text);
+  });
+
   test("keeps the ** at the start of a line without a * in front of it", async () => {
     const { files } = await format({ "a.js": "/**\nA\n\n**(B)** c\n*/\nf();\n" }, ["--jsdoc", "."]);
     expect(files["a.js"]).toBe("/**\n * A\n *\n * **(B)** c\n */\nf();\n");

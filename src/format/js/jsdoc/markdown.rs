@@ -367,6 +367,7 @@ struct Serializer<'a> {
     capitalize: bool,
     description_with_dot: bool,
     prefer_code_fences: bool,
+    text_of: TextOf,
     wrapping: LineWrappingStyle,
     format_options: &'a FormatOptions,
     stack: &'a Stack,
@@ -969,9 +970,13 @@ impl<'a> Serializer<'a> {
             _ => format_embedded_js(value, width, self.format_options),
         }
         .map_or(Cow::Borrowed(value), Cow::Owned);
-        // Without the fence, the next run would take such lines for list items.
+        let (before, rest) =
+            (self.source.split_at_checked(code.start as usize)).unwrap_or_default();
+        // Without the fence, the next run would take the code for text, or such lines for list items.
         let needs_fence = || {
-            matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
+            matches!(rest.first(), Some(b'`' | b'~'))
+                && (self.text_of == TextOf::Tag || before.trim_ascii().is_empty())
+                || matches!(convert_star_list_markers(&formatted), Cow::Owned(_))
                 || matches!(
                     normalize_legacy_ordered_list_markers(&formatted),
                     Cow::Owned(_)
@@ -980,8 +985,7 @@ impl<'a> Serializer<'a> {
         if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences || needs_fence() {
             // As written: the node has the escapes resolved.
             let info = lang
-                .and_then(|_| self.source.get(code.start as usize..))
-                .and_then(|rest| strings::split(rest, b"\n").next())
+                .and_then(|_| strings::split(rest, b"\n").next())
                 .map_or(&[][..], |line| {
                     let is_fence = |c| line.first().is_some_and(|&it| c == char::from(it));
                     strings::trim_unicode_whitespace(trim_start_matches(line, is_fence))
@@ -1043,12 +1047,18 @@ fn is_block_kind(kind: Kind) -> bool {
     )
 }
 
+#[derive(Copy, Clone, PartialEq)]
+pub(super) enum TextOf {
+    Comment,
+    Tag,
+}
+
 /// Wraps `text` into lines of at most `max_width` columns. The first line gets `tag_string_length` fewer.
 pub(super) fn format_description(
     text: &[u8],
     max_width: usize,
     tag_string_length: usize,
-    capitalize: bool,
+    text_of: TextOf,
     format_options: &FormatOptions,
     stack: &Stack,
 ) -> Vec<u8> {
@@ -1056,6 +1066,8 @@ pub(super) fn format_description(
         return Vec::new();
     }
     let jsdoc_options = format_options.jsdoc.as_ref();
+    let capitalize =
+        text_of == TextOf::Comment && jsdoc_options.is_some_and(|it| it.capitalize_descriptions);
     let description_with_dot = jsdoc_options.is_some_and(|it| it.description_with_dot);
     let wrapping = jsdoc_options.map_or(LineWrappingStyle::Greedy, |it| it.line_wrapping_style);
 
@@ -1100,6 +1112,7 @@ pub(super) fn format_description(
         capitalize,
         description_with_dot,
         prefer_code_fences: jsdoc_options.is_some_and(|it| it.prefer_code_fences),
+        text_of,
         wrapping,
         format_options,
         stack,

@@ -2,7 +2,7 @@
 
 use super::imports::process_import_tags;
 use super::line_buffer::LineBuffer;
-use super::markdown::{any_line_outside_fences, format_description, may_have_fence};
+use super::markdown::{TextOf, any_line_outside_fences, format_description, may_have_fence};
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
 use super::tag_formatters::parsed_keeping_code;
@@ -123,7 +123,7 @@ impl JsdocFormatter<'_> {
                 &merged_description,
                 self.wrap_width,
                 0,
-                self.options.capitalize_descriptions,
+                TextOf::Comment,
                 self.format_options,
                 self.stack,
             );
@@ -323,7 +323,7 @@ impl JsdocFormatter<'_> {
             text,
             max_width,
             tag_string_length,
-            false,
+            TextOf::Tag,
             self.format_options,
             self.stack,
         )

@@ -209,6 +209,7 @@ for (const [name, field] of Object.entries({
   "a text in lower case": `read(id + "я&" + rest).split("&")[0].toLowerCase().slice(0, -1)`,
   "a parameter": `new URLSearchParams(read("a=" + id + "&b=" + rest)).get("a")`,
   "a component": `decodeURIComponent(read(id + "&" + rest).split("&")[0])`,
+  "an encoded component": `encodeURIComponent(read(id + "&" + rest).split("&")[0])`,
   "a clone": `structuredClone(read(id + "&" + rest).split("&")[0])`,
 }))
   check(

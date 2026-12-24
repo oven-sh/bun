@@ -1257,7 +1257,7 @@ template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
   auto is_kept = [&](u32 c) { return c < 128 && uri_kinds[c] & kept; };
   auto code_at = [data = CHARS(s), wide = IS_WIDE(s)](u64 n) -> u32 { return UNLIKELY(wide) ? ((u16*)data)[n] : (u8)data[n]; };
   while (n < length && is_kept(code_at(n))) n++;
-  if (n == length) return s;
+  if (n == length) return without_owner(s);
   // A long result is measured, and then written in its place.
   P whole = 0;
   if (u64 size = n; !is_short && length > 1 << 18 && (length >= MAX_LENGTH / 2 || !has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {

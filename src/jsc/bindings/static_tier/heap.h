@@ -434,8 +434,8 @@ RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);
   return provide_up_to(state.shapes_end, end + SEGMENT) || (makes_room_beside_heap(end + 2 * SEGMENT - state.shapes_end), provide_up_to(state.shapes_end, end + SEGMENT));
 }
-// What may yet grow in place does not start an upper heap.
-RARE B exceeds_limit(u64 elements) { return (last_heap_end() < HEAP_END || upper_size || cannot_get_pages_for(8 * elements)) && !has_room(8 * elements); }
+// What may yet grow in place does not start an upper heap. Without a limit on the process, a lower heap just tries.
+RARE B exceeds_limit(u64 elements) { return (last_heap_end() < HEAP_END || upper_size || (lean.is_on && cannot_get_pages_for(8 * elements))) && !has_room(8 * elements); }
 // Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
 RARE u64 affordable_room(u64 bytes, u64 wanted) {
   while (wanted > bytes / 32 && lacks_pages_for(bytes + wanted + wanted / 4)) wanted /= 2;

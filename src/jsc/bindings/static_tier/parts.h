@@ -897,6 +897,8 @@ OUTLINE V get_by_heap_text(V v, V name, SPARE) {
   TAIL get_by_recent_text(v, name, 0, 0, 0, 0);
 }
 OUTLINE V get_computed_rarely(V v, V name, SPARE) {
+  // As in "table[text[n]]" at the end of the text.
+  if (name < HOLE && V_is_ref(v)) name = P_V(to_string(name));
   // What the first memo of a row lacks.
   if (V found = is_tagged(v, FUNCTION_TAG, BYTES_TAG) && name - IMAGE < CODE - IMAGE && name != parts.length_key ? recall(quick_body(v), name) : HOLE; found != HOLE) return found;
   if (V found = get_quickly(v, name); LIKELY(found != HOLE)) return found;
@@ -1001,11 +1003,13 @@ static V part_get_computed(V v, V name, SPARE) {
   TAIL get_numbered(v, name, 0, 0, 0, 0);
 }
 // It notes the usual tag of what is indexed in place of a position, or 0 for a name. The kind only says whether there has ever been no such element.
+// In place of the changes there is a bit for each tag of a list or a typed array that has had an index, and one for all else.
 static void note_index(u64 pc, V v, V name, Key key, V value = HOLE) {
   Facts* facts = facts_at(pc, key);
   if (!facts || !V_is_ref(v)) return;
   note_field(0, v, name < HEAP && is_text(name) ? name : 0, value);
   facts->position = vote(facts, 1 + V_is_number(name) * SHORT_TAG(v)) ? facts->usual : ~0u;
+  facts->changes |= V_is_number(name) && is_tagged(v, ARRAY_TAG, BYTES_TAG) ? 2 << (SHORT_TAG(v) - ARRAY_TAG) : 1;
   u64 n = V_i64(name);
   B is_inside = (is_text(v) || is_tagged(v, ARRAY_TAG, BYTES_TAG)) && i64_V(n) == name && n < LEN(v);
   if (!is_inside || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && ELEMENT(v, n) == HOLE)) facts->kinds |= OF_OTHER;
@@ -1722,6 +1726,11 @@ template<u32 op> OUTLINE V compare_texts(V a, V b) {
 }
 INLINE B is_bigint(V v) { return is_tagged(v, BIGINT_TAG, ZERO_TAG); }
 template<u32 op> OUTLINE V operate_bigints(V a, V b);
+// Each is a number, a boolean, null or undefined, like an element that is missing.
+OUTLINE V as_numbers(V a, V b, V (*operate)(V, V)) {
+  auto number_of = [](V v) { return V_is_number(v) ? v : v ? i64_V(v == 3) : f64_V(NAN); };
+  return operate(number_of(a), number_of(b));
+}
 template<u32 op> static V operate(V a, V b) {
   if (op >= INCREMENT) b = i64_V(op == NEGATE || op == INVERT ? -1 : 1);
   if (LIKELY(V_is_number(a) && V_is_number(b))) return on_numbers<op>(V_f64(a), V_f64(b));
@@ -1734,6 +1743,7 @@ template<u32 op> static V operate(V a, V b) {
   if (op == ADD && (V_is_number(b) ? is_text(a) : V_is_number(a) && is_text(b))) TAIL add_numeral(a, b);
   if constexpr (op >= LT && op <= GE) if (is_text(a) && is_text(b)) TAIL compare_texts<op>(a, b);
   if (is_bigint(a)) TAIL operate_bigints<op>(a, b);
+  if ((a < HOLE || V_is_number(a)) && (b < HOLE || V_is_number(b))) return as_numbers(a, b, operate<op>);
   TAIL counted<operate_counted<op>>(a, b);
 }
 constexpr auto part_add = operate<ADD>, part_sub = operate<SUB>, part_mul = operate<MUL>, part_div = operate<DIV>, part_mod = operate<MOD>, part_pow = operate<POW>,

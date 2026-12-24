@@ -91,14 +91,14 @@ struct PatternGraph {
     for (u32 n = 0; n < std::min(least, MAX_ROUNDS) && !is_refused; n++) if (u32 before = count; add_round(), count == before) break;
     if (least > MAX_ROUNDS) return jump(DOUBT);
     // Until the end is known, each fork has the one before.
-    u32 fork = 0, rest = most >= MAX_LENGTH ? 1 : most - least, entry = rest > 2 && !is_in_look ? add(JUMP) : 0, outside = limited_loops;
+    u32 fork = 0, rest = most >= RE_UNBOUNDED ? 1 : most - least, entry = rest > 2 && !is_in_look ? add(JUMP) : 0, outside = limited_loops;
     B is_limited = false;
     for (u32 n = 0; n < rest && n <= MAX_ROUNDS && !is_refused && !is_limited; n++) {
       fork = add(FORK, fork);
       n == MAX_ROUNDS ? jump(DOUBT) : may_be_empty ? add(ENTER), add_round(), (void)add(LEAVE) : add_round();
       is_limited = entry && (rest >= 16 || rest * (count - entry) > 256);
     }
-    if (most >= MAX_LENGTH || is_limited) jump(fork);
+    if (most >= RE_UNBOUNDED || is_limited) jump(fork);
     while (fork && !is_refused)
       if (PatternStep& step = steps[fork]; fork = std::exchange(step.other, count), is_lazy) std::swap(step.next, step.other);
     // A search only remembers where the innermost one has begun.

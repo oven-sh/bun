@@ -64,6 +64,19 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
     expect(Object.keys(await left(directory)).filter(name => name !== "<statement>")).toEqual([]);
   });
+  test("a direct eval in another file leaves no namespace", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import("./user.js").then(user => console.log(user.show(process.env.TZ.length + " + 1")));`,
+      "user.js": `import * as all from "./all.js"; import { evaluate } from "./evaluate.js";
+        const names = Object.keys(all);
+        export const show = text => [names, evaluate(text)].join();`,
+      "all.js": "export const a = [1], b = [2];",
+      "evaluate.js": "export const evaluate = text => eval(text);",
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(Object.keys(await left(directory))).toEqual(["<statement>"]);
+  });
   test("syncBuiltinESMExports only leaves the declarations that use a named import", async () => {
     const files = Array.from({ length: 30 }, (_, n) => [
       `m${n}.js`,

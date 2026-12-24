@@ -120,7 +120,7 @@ void merge(Block* b, Ways ways, Loop* loop) {
   Version* version = knows_nothing ? new Version(versions[0], ways) : meeting_of(b, ways);
   const List<Cell*> cells = version->changed;
   List<Known*> merged;
-  while (merged.size() < cells.size()) merged.push(new Known(version, nullptr, nullptr));
+  while (merged.size() < cells.size()) merged.push(new Known(version, nullptr));
   bool compares = ways.size() <= MAX_COMPARED_WAYS || ((b->is_within_hunches() || b->is_dense) && i64(ways.size()) * cells.size() <= MAX_COMPARED);
   // With what each has on each way.
   List<std::pair<Cell*, List<Value*>>> converted;
@@ -133,7 +133,7 @@ void merge(Block* b, Ways ways, Loop* loop) {
   for (auto [cell, numbers] : converted)
     for (int n = 0; comparer && n < numbers.size(); n++) enter(ways[n]), recheck_bare(numbers[n], cell);
   begin(version);
-  for (int n = 0; n < cells.size(); n++) merged[n]->earlier = std::exchange(cells[n]->known, merged[n]);
+  for (int n = 0; n < cells.size(); n++) add_known(cells[n], merged[n]);
   for (auto [cell, numbers] : converted) {
     if (numbers.empty()) continue;
     Cell* bare = bare_cell(numbers[0]->kind);

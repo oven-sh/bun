@@ -12,11 +12,15 @@ async function run(cwd: string, cmd: string[], env = {}) {
   return { stdout, stderr, exitCode };
 }
 /** Compares the program with Bun, and returns how many collections it has needed. */
-async function collectionsOf(source: string, isProfiled: boolean, flags: string[], without = "inference") {
+async function collectionsOf(source: string, isProfiled: boolean, flags: string[], without = "inference", env = {}) {
   using cwd = tempDir("bun-static-stretches", { "main.mjs": source });
   const build = async (...more: string[]) => {
     const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without];
-    const built = await run(cwd, [...command, ...flags, ...more], { BUN_STATIC_VERIFY: "1", BUN_STATIC_AUDIT: "1" });
+    const built = await run(cwd, [...command, ...flags, ...more], {
+      BUN_STATIC_VERIFY: "1",
+      BUN_STATIC_AUDIT: "1",
+      ...env,
+    });
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
   };
   if (isProfiled) (await build("--record", "profile"), await run(cwd, ["./main", "training"]));
@@ -309,6 +313,30 @@ describe.concurrent.skipIf(!hasTier).each([
     try { if (!process.argv[2]) vm.runInThisContext("spin(Infinity)", { timeout: 50 }); } catch (error) { console.log(error.code); }
     console.log(spin(process.argv[2] ? 1e4 : 3e6));`;
     await collectionsOf(source, isProfiled, flags);
+  });
+  test("so does one that code from disk has set", async () => {
+    const source = `import { writeFileSync } from "node:fs";
+    ${VECTOR}
+    function endless(end) { let v = new Vector(0, 0); for (;;) if ((v = v.plus(new Vector(1, 1))).x >= end) return v.x; }
+    for (let n = 0; n < 1000; n++) endless(10);
+    const path = process.cwd() + "/limit.cjs";
+    writeFileSync(path, 'require("mv".split("").reverse().join(""))["runInThis" + "Context"]("endless(Infinity)", { timeout: 50 })');
+    globalThis.endless = endless;
+    try { if (!process.argv[2]) require(path); } catch (error) { console.log(error.code); }`;
+    await collectionsOf(source, isProfiled, [...flags, "--allow-code-from-disk"]);
+  });
+  test.each([
+    ["fields", "v.x + v.y", 5],
+    ["getters, methods and parents", "v.norm + new Heir(n, v instanceof Heir).times(2).y", Infinity],
+  ])("the %s of classes in the upper heap", async (_, sum, most) => {
+    const source = `function define() {
+      ${VECTOR}
+      class Heir extends Vector {}
+      return n => { const v = new Vector(n, 1); return ${sum}; };
+    }
+    const f = process.argv.length && define();`;
+    const env = { BUN_STATIC_UPPER_HEAP: "always" };
+    expect(await collectionsOf(looping(source), isProfiled, flags, "inference,ownership", env)).toBeLessThan(most);
   });
   test.skipIf(isASAN)("random programs", async () => {
     const mode: Mode = { flags, profile: isProfiled ? "fresh" : undefined };

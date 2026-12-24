@@ -102,17 +102,17 @@ class Dormancy {
   void hold(u64 n, P contents) {
     Page& page = state.pages[n];
     if (page.size && has_no_references(page)) return;
-    auto reach = [&, low = first_own(), size = page_top * PAGE - first_own()](R word) {
+    auto reach = [&, low = first_own(), size = page_top * PAGE - first_own()](Address word) {
       if (word - low >= size || (word / PAGE == n && page.size) || page_state[word / PAGE] != USED) return;
-      R cell = start_of_cell(word);
+      Address cell = start_of_cell(word);
       if (has_bit(live_bits, cell)) put_bit(held, cell, true);
     };
     for (u32 cell = 0, size = page.size ?: PAGE; cell + size <= PAGE; cell += size) {
       if (page.size && !has_bit(live_bits, n * PAGE + cell)) continue;
       P p = contents + cell;
-      for (u32 at = 0; at < size; at += 4) reach(UNTYPED(R, p + at));
+      for (u32 at = 0; at < size; at += 4) reach(UNTYPED(u32, p + at));
       // Its data starts where its storage ends.
-      if (has_objects(page) && is_indexed(p) && EXTRA(p) == (OWNS_DATA | SHIFTED)) reach(P_R(DATA(p)) - 1);
+      if (has_objects(page) && is_indexed(p) && EXTRA(p) == (OWNS_DATA | SHIFTED)) reach(((Sequence*)p)->data_word - 1);
     }
   }
   void forget_held(void) {
@@ -151,7 +151,10 @@ class Dormancy {
     is_exposed[start_of_cell(address) / PAGE] = true;
   }
   // It may only look like the start of an object.
-  void expose_bytes(P p) { if (TAG(p) == STRING_TAG ? EXTRA(p) & VIEW && !is_rope(p) : has_only_numbers(p)) expose((u64)DATA(p)); }
+  void expose_bytes(P p) {
+    if (is_typed(p)) expose((u64)BYTES_OF(p));
+    else if (TAG(p) == STRING_TAG ? EXTRA(p) & VIEW && !is_rope(p) : has_only_numbers(p)) expose((u64)DATA(p));
+  }
   void find_exposed(void) {
     // What a dormant page exposes cannot be found again.
     if (!dormant) std::fill(is_exposed + first_own() / PAGE, is_exposed + page_top, false);

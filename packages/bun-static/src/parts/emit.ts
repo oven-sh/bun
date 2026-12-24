@@ -383,6 +383,15 @@ const [FIRST_VIEW, CLAMPED, BUFFER] = [22, 24, 31];
 const tagOf = (view: number) => (((FIRST_VIEW + view) | 8) === BUFFER ? BUFFER : FIRST_VIEW + view);
 /** Without a profile, the kinds of arrays that one access has ways for, and the ways of all accesses in a function. */
 const [MAX_TAGS, MAX_WAYS] = [6, 256];
+/** The common tags and the rare ones, if an access has had several. See "note_index" of parts.h. */
+function recordedTags({ changes: bits = 0, position: usual }: Partial<Facts> = {}) {
+  const alike = (tag = 0) => ((tag | 8) === BUFFER ? BUFFER : tag);
+  const seen = [TAG.array, ...VIEWS.keys().map(Number)].filter(tag => (bits >> (tag - TAG.array + 1)) & 1);
+  const tags = [...new Set((usual === undefined ? seen : [usual, ...seen]).map(alike))];
+  if (tags.length < 2 || (usual === undefined ? bits & 1 : !seen.includes(usual))) return [[], []];
+  const common = usual === undefined ? MAX_TAGS : 1;
+  return [tags.slice(0, common), tags.slice(common)];
+}
 /** From so many on, the cases of a switch are not tried in turn. */
 const MIN_CASES = 6;
 /** The shortcut that a method of this name is taken for, if no profile knows better. */
@@ -399,7 +408,7 @@ const MANY_READS = 50;
 /** A use of a key tests for so many declared structs. */
 const MAX_HEADERS = 4;
 export const NEVER_THROWS =
-  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard|reads_quietly|indexes_quietly|getter_at)$/;
+  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|packed_like|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard|reads_quietly|indexes_quietly|getter_at)$/;
 const STUBS = new Map(
   [...FUNCTIONS].map(([name, { index }]) => [
     name.replace(/^part_/, ""),
@@ -442,8 +451,9 @@ const HARMLESS_STUBS = stubsLike(
 );
 /** The most steps of all stretches of one function, and without a profile for each of its instructions. */
 const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
-/** How many runs leave a stretch out once it has failed. */
-const PAUSE = 63;
+/** A stretch that has failed is left out for 63 runs. They are counted in the upper half of a variable, in steps that make it a number. */
+const TICK = BOX / 2 ** 32;
+const PAUSE = 63 * TICK;
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
@@ -906,6 +916,9 @@ export class PartEmitter {
     );
     for (let n = first; !isRoot && n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
+  #pollsAt(head: Block) {
+    return this.around.polls && (this.around.stops || !head.isCounted);
+  }
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
     if (b.isRemoved) return this.#trap();
@@ -914,8 +927,7 @@ export class PartEmitter {
     const { storage } = this.#body;
     // The test below may throw.
     if (storage?.opens.has(b)) this.#noteTop(WHOLE);
-    if (this.around.polls && isLoopHead(b) && (this.around.stops || !b.isCounted))
-      ((this.#instr = b.instrs[0]), this.#poll());
+    if (this.#pollsAt(b) && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
     if (storage?.loops.has(b)) this.#putBack(b.id);
     const bargains =
       !this.#body.call && this.around.hasBargains?.[b.id]
@@ -1049,7 +1061,8 @@ export class PartEmitter {
   get #mayHaveStretches() {
     const { records, without, profile } = this.around;
     const { resume, lowering } = this.flow;
-    if (this.#body.call || resume || lowering.part.isSystem || records || DOUBTS || CENSUS) return false;
+    if (this.#body.call || resume || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS)
+      return false;
     return !without.includes("stretches") && (!!profile || this.#isInLoop || this.#isBusy(this.#block));
   }
   #tryStretch(position: number) {
@@ -1089,10 +1102,14 @@ export class PartEmitter {
     const ownerOf = (classes: number[], key: string) =>
       classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
-      otherFunction,
+      otherFunction(id, maxSize) {
+        const flow = otherFunction(id, maxSize);
+        // All of a stretch has the frames of its start, so the library would read as the program does.
+        return flow?.lowering.reader ? undefined : flow;
+      },
       sourceOf,
       factsOf,
-      mayLoop: !this.around.stops,
+      mayLoop: head => !this.#pollsAt(head),
       allows: (i, isOuter) =>
         !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
       hasValue: r =>
@@ -1147,7 +1164,7 @@ export class PartEmitter {
   /** A read that misses its cache takes longer than in the usual code, so each one lengthens the pause. */
   #countMiss() {
     const [{ counter }, place] = [this.#stretch!, this.#places.ofKey("%pause")];
-    const pause = this.#op("Add", this.#placed(place, this.#load(counter, 4, "w")), this.#word(1));
+    const pause = this.#op("Add", this.#placed(place, this.#load(counter, 4, "w")), this.#word(TICK));
     this.#store(pause, counter, 4, CONTENTS, place);
     this.#assume(this.#op("Below", pause, this.#word(PAUSE)));
   }
@@ -1165,7 +1182,6 @@ export class PartEmitter {
     const values = new Map<Term, Value>();
     const valueOf = (v: Term): Value =>
       v instanceof Constant ? { type: v.type, rep: "V", constant: v.x } : values.get(v)!;
-    // That is the upper half of a variable, which so is a number or undefined.
     const counter = this.#address(`g%pause ${this.flow.code.id} ${(this.#instr as IrInstr).index}`);
     const place = this.#places.ofKey("%pause");
     const pause = this.#placed(place, this.#load(counter, 4, "w"));
@@ -1228,7 +1244,7 @@ export class PartEmitter {
       this.#line(`Block ${label}`);
       // The usual code has to stay as fast as it is without a stretch.
       if (label === failure) this.#weigh(0);
-      const left = label === failure ? this.#word(PAUSE) : this.#op("Sub", pause, this.#word(1));
+      const left = label === failure ? this.#word(PAUSE) : this.#op("Sub", pause, this.#word(TICK));
       this.#store(left, counter, 4, CONTENTS, place);
       this.#line(`Jump ${usual}`);
     }
@@ -1327,22 +1343,28 @@ export class PartEmitter {
       case "lookup": {
         const isQuiet = () => (this.#countMiss(), this.#test("reads_quietly", a, constantOf(x)));
         const body = a.constant instanceof Link && a.constant.name === "pArray.prototype" ? 16 : 4;
-        return this.#permitting(isQuiet, () => found(this.#getAt(a, this.#siteOfStep(0, x), body)));
+        const site = this.#siteOfStep(0, x);
+        const slowly = () => {
+          // This makes it take the new answer. By chance, that would be after hundreds of misses, each with its pause.
+          this.#line(`Store8 ${this.#word(255)} ${this.#state("site_misses")} 0 ${CONTENTS}`);
+          return this.#stub("get_at", a, site);
+        };
+        return this.#permitting(isQuiet, () => found(this.#getAt(a, site, body, slowly)));
       }
       case "getter": {
         const site = this.#siteOfStep(1, x);
-        const quickly = (need: Need) => this.#load(this.#field(this.#bySite(a, site, 4, need), 8), 0);
+        const quickly = (need: Need) => this.#load(this.#pointer("Data", this.#bySite(a, site, 4, need), 8), 0);
         return found(this.#either("i", quickly, () => (this.#countMiss(), this.#stub("getter_at", a, site))));
       }
       case "prototype": {
-        const line = this.#op("ZShr", this.#loadFixed(this.#as(a, "V"), 4, "i"), this.#word(32));
-        return (need(this.#op("Trunc", line)), found(line));
+        const line = this.#fixedPointer("Cell", this.#as(a, "V"), 8);
+        return (this.claims?.halves.add(line), need(this.#not(this.#is(line, 0))), found(line));
       }
       case "record":
         return (this.#needReference(a, need, TAGS["%record"]), { ...a, type });
       case "addable": {
         const site = this.#siteOfStep(2, x);
-        const isKnown = this.#op("Equal", this.#loadFixed(site, 4), this.#op("Trunc", this.#as(a, "V")));
+        const isKnown = this.#op("Equal", this.#fixedPointer("Cell", site, 4), this.#as(a, "V"));
         return void this.#either(
           "v",
           need => need(isKnown),
@@ -2383,6 +2405,7 @@ export class PartEmitter {
       operands.get(r)!.every(([b, i, operand]) => {
         const kinds =
           this.#body.counts?.[b.id] && i.node?.quote && profile!.factsOf(i, keyOfOperand(b, i, operand))?.kinds;
+        if (this.around.forecast?.isBoolean(this.flow, i, operand)) return false;
         return !kinds || within(commonKinds(kinds), bits === REFERENCE ? SEEN.reference : SEEN.number);
       });
     const hunches = [...regs].filter(hunch => pays(hunch) && wasSo(hunch));
@@ -2492,6 +2515,17 @@ export class PartEmitter {
     if (!isInteger) need(this.#op("Equal", this.#as({ type: INT, rep: "I", line: n }, "V"), this.#as(v, "V")));
     return n;
   }
+  /** Programs count on it that a missing element has no bits. */
+  #mayBeSmall(v: Value, r: Reg) {
+    if (v.line === undefined || !(v.type & (OTHER | BOOL))) return false;
+    return v.seen ? v.seen & SEEN.small : !this.around.profile && this.#usesIn(this.#block)?.isRow(r);
+  }
+  #bitsOfAny(v: Value, need: Need) {
+    const x = this.#as(v, "V");
+    const ofNumber = (need: Need) => (process.arch === "x64" || need(this.#isNumber(v)), this.#bitsOf(v, need));
+    const ofSmall = () => (need(this.#below(x, 4)), this.#is(x, 3));
+    return this.#mostly("w", ofNumber, ofSmall);
+  }
   /** The low 32 of a number. */
   #bitsOf(v: Value, need: Need) {
     if (within(v.type, INTEGER)) return this.#op("Trunc", this.#as(v, "I"));
@@ -2553,19 +2587,62 @@ export class PartEmitter {
         rep,
       );
     }
-    if (
-      !(a.type & NUMBER && b.type & NUMBER) ||
-      !(pays || (areIntegers && (operation || (i.x === "**" && b.constant === 2))))
-    )
-      return slowly();
-    if (i.op === "binary" && !within(type, INTEGER)) [a, b] = [this.#operand(i, 0, a), this.#operand(i, 1, b)];
-    const quickly = (need: (condition: Line) => void): Value => {
+    const isPredicted = (n: number) => i.op === "binary" && this.around.forecast?.isBoolean(this.flow, i, i.args[n]);
+    const areFlags = [a, b].map(
+      (v, n) =>
+        v.line !== undefined &&
+        v.type & BOOL &&
+        (within(v.type, BOOL | OTHER) || seems(v, SEEN.boolean) || isPredicted(n)),
+    );
+    const isNumeric = (v: Value, n: number) => areFlags[n] || (v.type & NUMBER && !seems(v, ~SEEN.number));
+    const hasFlag = this.#isHot && i.x !== "%" && areFlags.some(Boolean) && [a, b].every(isNumeric);
+    const numberOf = (v: Value, need: Need): Value => {
+      if (v.type !== BOOL) need(this.#is(this.#op("BitOr", this.#as(v, "V"), this.#int(1)), 3));
+      return { type: INT, rep: "I", line: this.#op("ZExt32", this.#as(v, "B")) };
+    };
+    const mayCompute =
+      a.type & NUMBER &&
+      b.type & NUMBER &&
+      (pays || (areIntegers && (operation || (i.x === "**" && b.constant === 2))));
+    if (!mayCompute && !hasFlag) return slowly();
+    if (i.op === "binary" && !within(type, INTEGER))
+      [a, b] = [a, b].map((v, n) => (areFlags[n] ? v : this.#operand(i, n, v)));
+    const quickly = (need: Need): Value => {
+      const way = (need: Need, converts: (v: Value) => boolean) =>
+        compute(
+          [a, b].map((v, n) => (hasFlag && areFlags[n] && converts(v) ? numberOf(v, need) : v)),
+          need,
+        );
+      if (!hasFlag || ![a, b].some((v, n) => areFlags[n] && v.type & NUMBER)) return way(need, () => true);
+      // What seems a boolean may be a number after all. Only a profile puts that second.
+      const rep = isTest ? "B" : isBitwise ? "I" : "D";
+      const ofFlags = (need: Need) =>
+        this.#as(
+          way(need, () => true),
+          rep,
+        );
+      const ofNumbers = (need: Need) =>
+        this.#as(
+          way(need, v => !(v.type & NUMBER)),
+          rep,
+        );
+      const [first, second] = this.around.profile ? [ofFlags, ofNumbers] : [ofNumbers, ofFlags];
+      return this.#made(
+        this.around.profile
+          ? this.#mostly(KINDS[rep], first, () => second(need))
+          : this.#cases(KINDS[rep], first, () => second(need)),
+        rep,
+      );
+    };
+    const compute = ([a, b]: Value[], need: Need): Value => {
+      const small = isBitwise ? [a, b].filter((v, n) => this.#mayBeSmall(v, i.args[n])) : [];
       for (const v of [a, b])
-        if (!within(v.type, NUMBER) && !(isBitwise && process.arch === "x64")) need(this.#isNumber(v));
+        if (!within(v.type, NUMBER) && !small.includes(v) && !(isBitwise && process.arch === "x64"))
+          need(this.#isNumber(v));
       const rep = areIntegers && (isTest || within(type, INTEGER)) ? "I" : "D";
       if (i.x === "**") return this.#made(power(this.#writer, a, b), "D");
       if (!isBitwise) return this.#made(this.#op(operation, this.#as(a, rep), this.#as(b, rep)), isTest ? "B" : rep);
-      const [x, y] = [a, b].map(v => this.#bitsOf(v, need));
+      const [x, y] = [a, b].map(v => (small.includes(v) ? this.#bitsOfAny(v, need) : this.#bitsOf(v, need)));
       return this.#made(this.#op(i.x === ">>>" ? "ZExt32" : "SExt32", this.#op(operation, x, y)), "I");
     };
     if (areIntegers || (!isBitwise && within(a.type | b.type, NUMBER))) return quickly(() => {});
@@ -3033,6 +3110,10 @@ export class PartEmitter {
     if ((tag | 8) !== BUFFER) return this.#hasTag(o, [tag, tag]);
     return this.#op("Equal", this.#op("BitOr", this.#tag(o), this.#word(8)), this.#word(BUFFER));
   }
+  /** Where no tag is predicted to be the usual one, the others are not rare. */
+  #mayDetour(first: number[], others: number[]) {
+    if (others.length && !first.length) this.#hints.detours.push(this.#currentLabel);
+  }
   /** The tags that an access has ways for if there is no profile. "r" has the element. */
   #likelyTags(i: RegInstr, r: Reg, index: Value) {
     const numbers = this.#usesIn(this.#block);
@@ -3062,7 +3143,25 @@ export class PartEmitter {
   }
   /** The tags that are predicted, if any, and the others that its slow path has ways for. */
   #forecastTags(i: RegInstr, r: Reg, index: Value) {
-    const { isArray, views = [] } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    if (this.around.profile) {
+      const facts = this.#factsOf(i, "");
+      const [first, others] = recordedTags(facts);
+      if (!first.length || facts!.position !== undefined) return [first, others];
+      // What has had several kinds may get any.
+      const likely = this.#likelyTags(i, r, index) ?? [TAG.array];
+      return [[...new Set([...likely, ...first])], others.filter(tag => !likely.includes(tag))];
+    }
+    const { isArray, views = [], someViews } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    if (someViews) {
+      const likely = this.#likelyTags(i, r, index);
+      return [
+        [],
+        someViews
+          .map(tagOf)
+          .filter(tag => !likely?.includes(tag))
+          .slice(0, MAX_TAGS),
+      ];
+    }
     const first = [...(isArray ? [TAG.array] : []), ...views.map(tagOf)].slice(0, MAX_TAGS);
     const likely = first.length && this.#hedges ? (this.#likelyTags(i, r, index) ?? [TAG.array]) : [];
     const others = likely.filter(tag => !first.includes(tag));
@@ -3160,7 +3259,9 @@ export class PartEmitter {
       );
     // It may add an element.
     const mayGrow = facts ? this.#numbers && facts.kinds : this.#numbers?.fills.has(i);
-    const otherwise = others.length ? () => this.#either("v", toTags(others), slowly) : slowly;
+    const otherwise = others.length
+      ? () => (this.#mayDetour(first, others), this.#either("v", toTags(others), slowly))
+      : slowly;
     const append = (need: Need) => {
       const list = this.#as(object, "V");
       if (facts) this.#hints.detours.push(this.#currentLabel);
@@ -3435,7 +3536,22 @@ export class PartEmitter {
     const f = () => this.#value(i.args[0]);
     if (this.around.records) return (this.#stub("noting_instance_made", made, f(), this.#int(MADE)), made);
     const struct = guessedAs(this.around.profile!.factsOf(i, MADE));
-    return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
+    if (!struct) return made;
+    const declaration = () => this.#address(`D${struct.number}`);
+    const slowly = () => this.#stub("pack", made, f(), declaration());
+    if (this.#count < VERY_HOT || made.unmade) return this.#made(slowly());
+    const quickly = (need: Need) => {
+      const [shape] = struct.names.map((key, n) => this.#shape(struct.id, n, CLAIMS_WRITES, key));
+      this.#needShape(made, shape, need);
+      const slots = this.#pointer("Slots", this.#as(made, "V"), 12, LAYOUTS);
+      const values = struct.fields.map((_, n): Value => ({ type: ANY, rep: "V", line: this.#load(slots, 8 * n) }));
+      struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
+      const o = this.#stub("packed_like", made, f(), declaration());
+      need(this.#not(this.#is(o, 0)));
+      this.claims?.packed.set(o, struct);
+      return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+    };
+    return this.#made(this.#either("i", quickly, slowly));
   }
 
   /** The registers that have undefined in place of a function, since its calls have no use for it. */
@@ -3500,13 +3616,13 @@ export class PartEmitter {
   }
   #getComputed(i: RegInstr, object: Value, index: Value): Line {
     const o = this.#as(object, "V");
-    const slowly = () => {
+    const byStub = () => {
       const site = this.#siteOfSymbol(i, object, index);
       if (!site) return this.#stub("get_computed", o, index);
       const cached = (need: Need) => (need(this.#isKeyOf(site, index)), this.#bySite(object, site, 4, need));
       return this.#either("i", cached, () => this.#stub("get_by_symbol", o, index, site));
     };
-    if (!this.#isWarm || !(index.type & NUMBER)) return slowly();
+    if (!this.#isWarm || !(index.type & NUMBER)) return byStub();
     const facts = this.#factsOf(i, "");
     const tag = facts?.position;
     if (facts?.kinds) this.#mayFail = i;
@@ -3521,11 +3637,12 @@ export class PartEmitter {
       tags.length ? this.#either("i", need => ofTags(tags, need), otherwise) : otherwise();
     if (tag === STRING_TAG) {
       const others = !this.#hedges ? [] : this.#block.isTight ? [TAG.array, BUFFER] : [TAG.array];
-      const otherwise = () => (others.length && this.#hints.detours.push(this.#currentLabel), tryTags(others, slowly));
+      const otherwise = () => (others.length && this.#hints.detours.push(this.#currentLabel), tryTags(others, byStub));
       return this.#either("i", ofString, otherwise);
     }
     const [first, others] = this.#forecastTags(i, i.dst, index);
-    if (first.length) return tryTags(first, () => tryTags(others, slowly));
+    const slowly = () => (this.#mayDetour(first, others), tryTags(others, byStub));
+    if (first.length) return tryTags(first, slowly);
     if (tag === undefined && this.#usesIn(this.#block)?.isContainer(i.dst)) return tryTags([TAG.array], slowly);
     const tags = VIEWS.has(`${tag}`) ? [tag!] : tag === undefined && this.#likelyTags(i, i.dst, index);
     const mayBeText = tag === undefined && this.#block.isTight && !this.#numbers?.isNumber(i.dst);

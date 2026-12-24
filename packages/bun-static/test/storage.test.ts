@@ -57,6 +57,8 @@ const testOfCache = test.skipIf(
 const IN_TMPFS = `const inTmpfs = "/dev/shm/bun-static-" + process.pid + Math.random();
   fs.rmSync("file", { force: true }), fs.writeFileSync(inTmpfs, ""), fs.symlinkSync(inTmpfs, "file");
   process.on("exit", () => fs.unlinkSync(inTmpfs));`;
+/** A program that spells this gets the engine's node:sqlite. */
+const FOR_MODULE_OF_ENGINE = "globalThis.Graph = Bun.ModuleGraph;";
 /** After this, a server counts without a client. That of the engine only ages from the next turn. */
 const AGE = "await Bun.sleep(1), await Bun.sleep(1050);";
 const READS_ON_LOOP = `import fs from "node:fs";
@@ -180,6 +182,8 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ["bun:sqlite", "Database", ""],
     ["node:sqlite", "DatabaseSync", ""],
     ["node:sqlite", "DatabaseSync", "Bun.gc(true), await Bun.sleep(1);"],
+    ["node:sqlite", "DatabaseSync", FOR_MODULE_OF_ENGINE],
+    ["node:sqlite", "DatabaseSync", `${FOR_MODULE_OF_ENGINE} Bun.gc(true), await Bun.sleep(1);`],
   ])("so does one that waits in the engine, with %s %s %s", async (module, name, aging) => {
     await expectOutput(
       `import { ${name} as Database } from "${module}";
@@ -201,9 +205,10 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
-  test("and so does a dropped connection of node:sqlite", async () => {
+  test.each(["", FOR_MODULE_OF_ENGINE])("and so does a dropped connection of node:sqlite %s", async start => {
     await expectOutput(
       `import { DatabaseSync } from "node:sqlite";
+      ${start}
       await Bun.$\`true\`;
       const db = new DatabaseSync("data");
       db.exec("create table t (a)");

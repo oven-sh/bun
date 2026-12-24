@@ -29,6 +29,8 @@ pub(crate) struct Printer<'t, 'a> {
     pub(crate) last_group_id: u32,
     /// Number of keys that enclose the node being printed.
     pub(crate) key_depth: u32,
+    /// True once a `{{ a }}` has been printed.
+    pub(crate) has_placeholder: bool,
     /// Offset of the first non-whitespace character in the text.
     pub(crate) start_of_content: u32,
     /// The output doc.
@@ -1072,6 +1074,15 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     /// `printFlowMapping` and `printFlowSequence`
     fn print_flow_mapping(&mut self, node: &'t Node<'a>, is_last_descendant: bool) {
         let is_mapping = node.kind == Kind::FlowMapping;
+        // `{{ a }}` is a placeholder of Helm, Jinja or Mustache, and `{ { a } }` isn't.
+        let source = self.source(node);
+        if source.starts_with(b"{{")
+            && source.ends_with(b"}}")
+            && node.position.start.line == node.position.end.line
+        {
+            self.has_placeholder = true;
+            return self.out.text(source);
+        }
         let bracket_spacing = match is_mapping && !node.children.is_empty() && self.bracket_spacing
         {
             true => Line::Space,

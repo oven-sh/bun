@@ -294,9 +294,15 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 }
             }
             EmbeddedParser::Script(ScriptLanguage::TypeScript) => program(Syntax::TypeScript, self),
-            EmbeddedParser::Yaml => self.write_printed_text(self.printed_text(|options, out| {
-                crate::yaml::format(code, options, &mut Default::default(), out)
-            })),
+            EmbeddedParser::Yaml => {
+                let printed = self.printed_text(|options, out| {
+                    crate::yaml::format(code, options, &mut Default::default(), out)
+                });
+                // A template comes back as it is, with the indentation that it has in the file.
+                self.write_printed_text(
+                    printed.filter(|it| !(it[..] == *code && strings::contains(code, b"{{"))),
+                )
+            }
             EmbeddedParser::Markdown(markdown::Parser::Markdown) => {
                 let printed = self.printed_text(|options, out| {
                     markdown::format(code, options, &mut Default::default(), out)

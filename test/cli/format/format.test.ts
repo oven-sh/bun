@@ -7576,6 +7576,28 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([{}, { ".oxfmtrc.json": "{}\n" }])("leaves a template for YAML as it is: %j", async config => {
+    const kept = {
+      "a.yaml": "a:   {{ .Release.Name }}\nb: [{{c}}, {{{ d }}}]\n{{ e }}: f\n",
+      // The number is the column that the text is indented to.
+      "b.yaml": "a:\n- b: {{ toYaml .c | nindent 4 }}\n",
+      "c.md": "---\na: {{ b }}\n---\n\n~~~yaml\nc: {{ d }}\n~~~\n".replaceAll("~", "\x60"),
+    };
+    const result = await format({ ...config, ...kept, "d.yaml": 'a: {b: {c}}\nd:   "{{ e }}"\n' }, [], {
+      reads: [...Object.keys(kept), "d.yaml"],
+    });
+    expect(result.files).toEqual({ ...kept, "d.yaml": 'a: { b: { c } }\nd: "{{ e }}"\n' });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("a template for YAML in a script of HTML is stable", async () => {
+    const html = '<div><script lang="yaml">\n  a: {{ b }}\n  c: d\n</script></div>\n';
+    const first = await format({ "a.html": html }, [], { reads: ["a.html"] });
+    const second = await format(first.files, [], { reads: ["a.html"] });
+    expect(first.files["a.html"]).toContain("a: {{ b }}");
+    expect(second.files).toEqual(first.files);
+  });
+
   test("formats CSS and SCSS", async () => {
     const result = await format({ "a.css": "a{color:red}\n", "b.scss": "a{b{color:RED}}\n" }, [], {
       reads: ["a.css", "b.scss"],

@@ -569,7 +569,7 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
   if (BRIDGE.lent > lent) call_part(PART(Reclaim), { JSC::jsNumber(lent), JSC::jsNumber(BRIDGE.lent) });
   for (u64 n = loans, end = BRIDGE.loans.size(); scope.clearExceptionExceptTermination() && n < end; n++)
     if (JSObject* o = wrapper_at(BRIDGE.loans[n]); o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) call_part(PART(GiveBack), { o });
-    else if (o && BRIDGE.has_realms && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
+    else if (o && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
   BRIDGE.depth--, BRIDGE.lent = lent, BRIDGE.loans.shrink(loans);
 }
 // Returns whether it has been fired, and makes it valid again.
@@ -638,7 +638,7 @@ OUTLINE void update_original(JSObject* o) {
   using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
   // As in STATEFUL of engine.js.
   i32 kind = o->type() == JSC::JSDateType ? 1 : o->type() == JSC::RegExpObjectType ? 2 : o->type() <= JSC::LastJSCObjectType ? 0 : o->inherits<JSURL>() ? 3 : o->inherits<JSURLSearchParams>() ? 4 : 0;
-  B is_ahead = kind && may_be_ahead(o), has_properties = BRIDGE.has_realms && may_have_properties(o);
+  B is_ahead = kind && (kind == 1 || BRIDGE.has_realms) && may_be_ahead(o), has_properties = may_have_properties(o);
   if (!is_ahead && !has_properties) return;
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception()) return;
@@ -646,7 +646,9 @@ OUTLINE void update_original(JSObject* o) {
   scope.clearExceptionExceptTermination();
 }
 INLINE void hand_back(JSObject* o) {
-  if (auto type = o->type(); UNLIKELY(BRIDGE.runs_code) && (type == JSC::JSDateType || (BRIDGE.has_realms && type != JSC::FinalObjectType && type != JSC::ProxyObjectType))) update_original(o);
+  auto type = o->type();
+  if (LIKELY(!BRIDGE.may_tie) || type == JSC::FinalObjectType || type == JSC::ProxyObjectType) return;
+  if (type == JSC::JSDateType || BRIDGE.has_realms || o->structure()->didTransition()) update_original(o);
 }
 
 // `ptr` of bun:ffi keeps a buffer until its caller returns, or calls it from the same place again. To FFIPointerRoots, all static code is one such place.
@@ -808,7 +810,7 @@ struct Message {
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();
       if (!o) o = share_bytes(bytes, word == Word::Shared), weight += LEN(bytes);
-      if (UNLIKELY(BRIDGE.runs_code) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
       if (UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
@@ -820,7 +822,7 @@ struct Message {
         args.append(operand);
       }
       at++;
-      if (UNLIKELY(BRIDGE.has_realms) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
       if (known && word != Word::Other) return known;
       JSValue copy = call_part(PART(Copy), args);
       RETURN_IF_EXCEPTION(scope, {});

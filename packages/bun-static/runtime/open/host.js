@@ -524,7 +524,7 @@ function serveObject(request, o, values) {
       return listDecorations(o);
   }
   // If the program deletes it, so must the copy.
-  if (__mentions.vm && isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
+  if (isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
   const d = $create(null);
   for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
   return !defineOwn(o, propertyKey(keyOnly(name)), d);

@@ -63,7 +63,7 @@ Conversely, the build does not always recognize a program that mostly computes, 
 
 Where the tiers meet:
 
-- The engine gets a copy of a date, a pattern or a URL. Its changes come back only in a program that is not closed, and mostly at the end of the call that it got the copy in. Without `node:vm`, properties that it adds to those, to a promise or to a buffer are lost.
+- The engine gets a copy of a date, a pattern or a URL. Its changes come back only in a program that is not closed, and mostly at the end of the call that it got the copy in. So do the properties that it adds to those, to a promise or to a buffer.
 - Each tier has its own `process.argv`. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.

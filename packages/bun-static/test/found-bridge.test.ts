@@ -60,6 +60,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["kept-copies", "--without closed,parts --check"],
     ["kept-copies", "--without inference"],
     ["kept-copies", "--without inference --sealed"],
+    ["added-properties", "--without closed,parts --check"],
+    ["added-properties", "--without inference"],
     ["keys", "--without closed --check"],
     ["keys", "--without inference --check"],
     ["edges", "--without closed --check"],

@@ -406,15 +406,15 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
 }
+INLINE u64 search_pages(u64 start, u64 count) {
+  for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
+  return start;
+}
 // The lowest room for so many pages.
 static u64 find_pages(u64 count) {
-  auto search = [](u64 start, u64 count) {
-    for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
-    return start;
-  };
   u64 least = std::min(count, std::size(first_fits));
-  u64 start = first_fits[least - 1] = search(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
-  return count > least ? search(start, count) : start;
+  u64 start = first_fits[least - 1] = search_pages(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
+  return count > least ? search_pages(start, count) : start;
 }
 RARE B finds_no_pages_for(u64 bytes) {
   u64 count = std::max((bytes + PAGE - 1) >> PAGE_BITS, 1ul), start = find_pages(count);
@@ -460,10 +460,22 @@ static B is_nearly_full(void) {
   auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
   return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short()) && !extend_heap(2 * spare);
 }
+// Two small integers on the stack read as an address near a multiple of 4 GB, and may be there for good. A long list there would keep all that it holds.
+// If these pages include some of those, it returns the first one behind them. Going there must not waste too many addresses.
+INLINE u64 past_pairs(u64 from, u64 to) {
+  u64 round = (to + 7) * PAGE & -UPPER, behind = (round + (1 << 20)) / PAGE;
+  return UNLIKELY(round > UPPER) && from < behind && to - from > 16 && from * PAGE + (512 << 20) > round ? behind : 0;
+}
+RARE u64 avoid_pairs(u64 start, u64 count) {
+  u64 other = search_pages(past_pairs(start, start + count), count), end = other + count + 1;
+  if (end > page_top && may_be_unmapped(end * PAGE)) extend_heap((end - page_top) * PAGE);
+  return may_be_unmapped(end * PAGE) ? start : other;
+}
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();
   if (UNLIKELY(lacks_pages_for(bytes))) extend_heap(bytes);
   u64 count = (bytes + PAGE - 1) >> PAGE_BITS, start = find_pages(count);
+  if (past_pairs(start, start + count)) start = avoid_pairs(start, count);
   claim_pages(start, start, start + count, zeroed);
   return PAGE_START(start);
 }
@@ -616,6 +628,7 @@ static B grow_in_place(P p, u64 bytes) {
   Page* page = PAGE_OF(p);
   if (page->size || page->head < first_own_page) return false;
   u64 from = page->head + page->count, to = page->head + (bytes >> PAGE_BITS);
+  if (past_pairs(page->head, to) && !past_pairs(page->head, from)) return false;
   for (u64 n = from; n < to; n++)
     if (n >= PAGE_LIMIT || page_state[n] == USED) return false;
   if ((FENCING && to <= from) || (may_be_unmapped(to * PAGE) && !(could_map_pages(from, to + 1) && map_pages(from, to + 1)))) return false;

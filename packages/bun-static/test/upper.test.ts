@@ -293,6 +293,19 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
   );
 
   test.concurrent(
+    "does not keep a list for lying across a multiple of 4 GB",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("across"), "inference", { BUN_STATIC_UPPER_HEAP: "always" });
+      for (const gigabytes of [8, 12, 16, 20])
+        expect(await run(cwd, ["./main"], { BUN_STATIC_UPPER_SEED: String(gigabytes * 2 ** 30 - 2e7) })).toBe(
+          "8000000 true",
+        );
+    },
+    600_000,
+  );
+
+  test.concurrent(
     "has the elements of an array that was sparse",
     async () => {
       using cwd = tempDir("bun-static-upper", {});

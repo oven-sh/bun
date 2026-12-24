@@ -7863,6 +7863,25 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test("keeps the only text of a JSX element if it's a space that JSX doesn't trim", async () => {
+    const spaces = ["\u00a0", "\u2003", "\u3000", "\u200b", "\ufeff", "\u2028", "\u00a0 \u00a0"];
+    const code = (text: (space: string) => string) => spaces.map(it => `a = <b>${text(it)}</b>;\n`).join("");
+    const files = {
+      "both.jsx": code(it => `\n  ${it}\n`),
+      "before.tsx": code(it => `\n${it}`),
+      "after.jsx": code(it => `${it}\n`),
+      "none.jsx": code(() => "\n \t\r\n"),
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({
+      "both.jsx": code(it => it),
+      "before.tsx": code(it => it),
+      "after.jsx": code(it => it),
+      "none.jsx": code(() => ""),
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("12,000 nested labels don't take quadratic time", async () => {
     const count = isDebug || isASAN ? 1_000 : 12_000;
     const code = `${Array.from({ length: count }, (_, i) => `l${i}`).join(": ")}:;\n`;

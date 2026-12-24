@@ -7917,6 +7917,21 @@ try {
     expect(result.exitCode).toBe(2);
   });
 
+  test("writes one trailing comma after arrow functions in each other with comments after their arrows", async () => {
+    const files = {
+      "a.js": "f((a) =>\n// a\n(b) =>\n// b\n{ c(); });\n",
+      "b.js": "f(x, (a) =>\n/* a */\n(b) =>\n/* b */\n({ c }));\n",
+      "c.js": "f((a) =>\n// a\n(b) => (c) =>\n// c\n{ d(); });\n",
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({
+      "a.js": "f((a) =>\n  // a\n  (b) =>\n    // b\n    {\n      c();\n    },\n);\n",
+      "b.js": "f(x, (a) =>\n  /* a */\n  (b) =>\n    /* b */\n    ({ c }),\n);\n",
+      "c.js": "f((a) =>\n  // a\n  (b) => (c) =>\n    // c\n    {\n      d();\n    },\n);\n",
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("100,000 comments on a line of JSON don't take quadratic time", async () => {
     const comments = Buffer.alloc(400_000, "/**/").toString();
     const result = await format({ "a.json": `${comments}1\n`, "b.json": `[1${comments}, 2]\n` }, [], {

@@ -3,7 +3,7 @@
 use super::embedded::{format_embedded_js, format_embedded_language, is_js_ts_lang};
 use super::line_buffer::LineBuffer;
 use super::markers::{ListMarker, list_marker};
-use super::normalize::{append_trailing_dot, capitalize_first};
+use super::normalize::{append_trailing_dot, capitalize_first, touches_word};
 use super::text::{lines, parse_index, push_number, push_spaces, trim_start_matches};
 use super::wrap::{format_table_block, wrap_paragraph, wrap_plain_paragraphs};
 use crate::markdown::ast::{Kind, Node, NodeId, ReferenceType, Tree};
@@ -366,6 +366,9 @@ impl<'a> Serializer<'a> {
         };
         match node.kind {
             Kind::Text | Kind::Html => out.extend_from_slice(self.str(node.value)),
+            Kind::Emphasis if touches_word(self.source, node.start as usize, node.end as usize) => {
+                wrapped(b"*", out);
+            }
             Kind::Emphasis => wrapped(b"_", out),
             Kind::Strong => wrapped(b"**", out),
             Kind::Delete => wrapped(b"~~", out),

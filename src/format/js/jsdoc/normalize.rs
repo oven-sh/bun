@@ -48,7 +48,7 @@ fn find_emphasis_end(bytes: &[u8], opener: usize) -> Option<usize> {
             }
             continue;
         }
-        if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'*') {
+        if bytes[j] == b'\\' || (bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'*')) {
             j += 2;
             continue;
         }
@@ -60,6 +60,12 @@ fn find_emphasis_end(bytes: &[u8], opener: usize) -> Option<usize> {
     None
 }
 
+/// True if a letter or a digit touches `text[start..end]`. An underscore there neither starts nor ends emphasis.
+pub(super) fn touches_word(text: &[u8], start: usize, end: usize) -> bool {
+    let is_word = |it: Option<(char, usize)>| it.is_some_and(|(it, _)| it.is_alphanumeric());
+    is_word(text.get(..start).and_then(last_char)) || is_word(text.get(end..).and_then(first_char))
+}
+
 /// `__text__` becomes `**text**`, `*text*` becomes `_text_`.
 pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
     if !strings::contains(text, b"__") && !strings::contains_char(text, b'*') {
@@ -69,15 +75,30 @@ pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
     let len = bytes.len();
     let mut has_changed = false;
     let mut in_code = false;
+    let mut opener = None;
     let mut i = 0;
     while i < len {
         if bytes[i] == b'`' {
             in_code = !in_code;
-        } else if !in_code && bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_') {
-            bytes[i] = b'*';
-            bytes[i + 1] = b'*';
-            has_changed = true;
+        } else if !in_code && bytes[i] == b'\\' {
             i += 1;
+        } else if !in_code && bytes[i] == b'_' {
+            let end = i + text[i..].iter().take_while(|&&byte| byte == b'_').count();
+            let is_text = |byte: Option<&u8>| byte.is_some_and(|byte| !byte.is_ascii_whitespace());
+            match opener {
+                _ if end - i != 2 => {}
+                Some(at) if is_text(text[..i].last()) && !touches_word(&text[i..], 0, 2) => {
+                    bytes[at..at + 2].fill(b'*');
+                    bytes[i..end].fill(b'*');
+                    has_changed = true;
+                    opener = None;
+                }
+                _ if is_text(text.get(end)) && !touches_word(&text[..end], i, end) => {
+                    opener = Some(i);
+                }
+                _ => {}
+            }
+            i = end - 1;
         }
         i += 1;
     }
@@ -90,7 +111,7 @@ pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
             continue;
         }
         if in_code || bytes[i] != b'*' {
-            i += 1;
+            i += 1 + usize::from(!in_code && bytes[i] == b'\\');
             continue;
         }
         if bytes.get(i + 1) == Some(&b'*') {
@@ -103,9 +124,11 @@ pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
             .is_some_and(|next| !next.is_ascii_whitespace())
             && let Some(closer) = find_emphasis_end(&bytes, i)
         {
-            bytes[i] = b'_';
-            bytes[closer] = b'_';
-            has_changed = true;
+            if !touches_word(text, i, closer + 1) {
+                bytes[i] = b'_';
+                bytes[closer] = b'_';
+                has_changed = true;
+            }
             i = closer;
         }
         i += 1;

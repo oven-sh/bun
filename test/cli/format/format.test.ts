@@ -1803,6 +1803,24 @@ describe.concurrent("bun fmt", () => {
   });
 
   // Prettier 3.9.9 prints `yield // comment⏎(a as any).b;`, and so on, which yields nothing.
+  test("the jsdoc option leaves stars and underscores that are in a word or escaped", async () => {
+    const comment = (em: string, strong: string) => String.raw`/**
+ * Takes a*b*c and 2*3*4, é*b* and *a*b, with ${em}emphasis${em} and ${strong}more${strong}.
+ *
+ * @param a Takes a*b*c and 2*3*4, é*b* and *a*b
+ * @param b Names like foo__bar__baz, tail__, block__element and __proto
+ * @param c The \*d\*, \__e\__ and ${em}f\*g${em}
+ * @param d With ${em}emphasis${em}, (${em}here${em}), ${strong}more${strong} and (${strong}there${strong})
+ * @returns Takes a*b*c and foo__bar__baz, and so much more text that it takes
+ *   two lines, with ${em}emphasis${em} and ${strong}more${strong}
+ */
+function f(a, b, c, d) {}
+`;
+    const result = await format({ "a.js": comment("*", "__") }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(comment("_", "**"));
+    expect(result.exitCode).toBe(0);
+  });
+
   test("keeps `yield` and its value together when the leftmost operand follows a comment", async () => {
     // What follows `yield (⏎// comment⏎a as any⏎)`, and what's printed after the comment.
     const shapes = [

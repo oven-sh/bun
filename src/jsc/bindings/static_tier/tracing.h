@@ -521,7 +521,8 @@ struct Marker {
     for (u32 offset : o.tables)
       if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) {
         set(P_R((P)t)), set(t->index), work += 8 * t->length;
-        if (is_tray(t)) {
+        // The table of a dead object of the image may be all zeros. See mortal.h.
+        if (is_tray(t) && t->index) {
           Table* keys = keys_of(t);
           set(keys->index), work += 8 * keys->length;
           for (u32 n = 0; n < keys->length; n++) add(keys->entries[n].key & 1 ? 0 : +keys->entries[n].key), add(((Tray*)t)->values[n]);

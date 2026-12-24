@@ -883,7 +883,8 @@ impl Loader {
                         self.default_files_loaded.insert(env_file);
                         return Ok(());
                     }
-                    E::EBUSY | E::EACCES => {
+                    // EPERM: a sandbox on macOS, an access control list on Windows.
+                    E::EBUSY | E::EACCES | E::EPERM | E::ELOOP | E::ENOTDIR | E::ENAMETOOLONG => {
                         if !self.quiet {
                             bun_core::pretty_errorln!(
                                 "<r><red>error<r><d>:<r> could not load {}: {}",

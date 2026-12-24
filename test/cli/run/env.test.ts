@@ -813,6 +813,22 @@ describe.concurrent(".env that is not a regular file", () => {
     expect(script.stdout).toBe("1");
     expect(script.exitCode).toBe(0);
   });
+
+  // As a file without read permission: reported by `bun install`, and no reason to stop.
+  test.skipIf(isWindows).each([
+    ["ELOOP", ".env"],
+    ["ENOTDIR", "index.ts/env"],
+    ["ENAMETOOLONG", Buffer.alloc(300, "x").toString()],
+  ])("symlink that fails with %s", async (code, target) => {
+    using dir = tempDir("dotenv-bad-link", files);
+    fs.symlinkSync(target, path.join(String(dir), ".env"));
+
+    const install = await run(String(dir), "install");
+    expect(install.stderr).toMatch(new RegExp(`could not load \\.env: .* \\(${code}\\)`));
+    expect(install.exitCode).toBe(0);
+
+    expect(await run(String(dir), "index.ts")).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
+  });
 });
 
 // An explicit `--env-file` is read whatever kind of file it is, as in Node.

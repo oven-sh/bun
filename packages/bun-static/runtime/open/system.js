@@ -968,9 +968,11 @@ function restInEngine(isTimer) {
   if (mayRestSoon && !isTimer) return;
   const delay = $c_sys_until_rest($c_sys_clock(1));
   if ((mayRestSoon = delay < 2 ** 30 && !(isTimer && !delay)))
-    afterInBackground(() => restInEngine(true), delay, false);
+    restTimer = afterInBackground(() => restInEngine(true), delay, false);
   else if (!delay) rest();
 }
+/** The program must not notice it, so no input is taken before it. */
+let restTimer;
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
 let hasPosted = false;
@@ -1138,6 +1140,7 @@ function takeArrivalsForEngine(step) {
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
 function fireForEngine(spare) {
   if (!timeouts.length) return;
+  if ($at(timeouts, 0) === restTimer) return void $at(timeouts, 0).$$fire();
   const first = $at(timeouts, 0).$$due;
   if (!hasDueTimeout()) stepsLeft = STEPS_BEFORE_TIMEOUTS;
   if (stepsLeft > 0) {

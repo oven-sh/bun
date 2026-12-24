@@ -170,13 +170,18 @@ const cases = {
     for (let n = 0; n < 5; n++) (await sleep(), Bun.gc(true));
     controller.abort();
   },
-  "input that arrives in the last event, which starts the engine"() {
+  "input that arrives in the last event, which starts the engine"(duration = 0) {
     let peer;
     const server = createServer(socket => ((peer = socket.setNoDelay().unref()).write("first"), server.unref()));
     server.listen(0, "127.0.0.1", () => {
       const socket = connect(server.address().port, "127.0.0.1");
       socket.once("data", () => (socket.unref(), show(), peer.on("data", log), socket.write("second"), log("last")));
+      socket.once("data", () => Bun.sleepSync(duration));
     });
+  },
+  "the same when the heap is due to rest"() {
+    globalThis.kept = Array.from({ length: 3e5 }, (_, n) => ({ n }));
+    this["input that arrives in the last event, which starts the engine"](1200);
   },
   async "the immediate of a task comes before any input"() {
     const server = createServer().listen(0, "127.0.0.1");

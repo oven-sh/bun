@@ -1042,6 +1042,34 @@ describe.concurrent("sortImports sources", () => {
     expect(importsOf(splits.files["mixed.ts"])).toEqual([`import type { b } from "./m";`, macro]);
   });
 
+  test("prettier-plugin-organize-imports only merges exports that one declaration can hold", async () => {
+    const kept = [
+      [`export * as m from "./m";`, `export { a } from "./m";`],
+      [`export * as m from "./m";`, `export * as n from "./m";`],
+      [`export type * as m from "./m";`, `export type { A } from "./m";`],
+      [`export { default as a } from "./m";`, `export { default as b } from "./m" with { type: "text" };`],
+      [
+        `export type * from "m" with { "resolution-mode": "import" };`,
+        `export type * from "m" with { "resolution-mode": "require" };`,
+      ],
+    ].flatMap(pair => [pair, pair.toReversed()]);
+    const cases = [
+      ...kept.map(lines => [lines, lines]),
+      [[`export type * from "./m";`, `export * from "./m";`], [`export * from "./m";`]],
+      [[`export * from "./m";`, `export type * from "./m";`], [`export * from "./m";`]],
+      [
+        [`export { b } from "./m";`, `export * as m from "./m";`, `export { a } from "./m";`],
+        [`export { a, b } from "./m";`, `export * as m from "./m";`],
+      ],
+    ];
+    const texts = (side: number) =>
+      Object.fromEntries(cases.map((it, index) => [`${index}.ts`, `${it[side].join("\n")}\n`]));
+    const config = { ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }\n` };
+    const result = await format({ ...config, ...texts(0) });
+    expect(result).toMatchObject({ stderr: "", exitCode: 0, files: { ...config, ...texts(1) } });
+    expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: result.files });
+  });
+
   test("a Flow file is still a Flow file after its imports are sorted", async () => {
     const code = (imports: string) =>
       `// @flow\n${imports}export function f(x: ?number): %checks {\n  return !!x;\n}\n`;

@@ -1346,33 +1346,59 @@ impl<'a> Organizer<'a, '_> {
         let type_order = self.options.type_order.unwrap_or(TypeOrder::Last);
         let mut new: Vec<(Declaration<'a>, Vec<u8>)> = Vec::with_capacity(old.len());
         let mut is_same = true;
+        let is_of_types = |it: &Declaration| {
+            matches!(
+                it.statement.kind(),
+                StmtKind::ExportStar {
+                    type_only: true,
+                    ..
+                }
+            )
+        };
         for group in self.sorted_by_module(old) {
             // `coalesceExportsWorker`
-            let is_star = |it: &&Declaration| {
-                matches!(
-                    it.statement.kind(),
-                    StmtKind::ExportStar { alias: None, .. }
-                )
-            };
-            new.extend(
-                group
-                    .iter()
-                    .find(is_star)
-                    .map(|it| (*it, self.source_text_of(it))),
-            );
-            is_same &= group.iter().filter(is_star).count() <= 1;
+            let mut stars: Vec<(Vec<u8>, &Declaration)> = Vec::new();
+            for it in &group {
+                let StmtKind::ExportStar {
+                    alias: None,
+                    type_only,
+                    ..
+                } = it.statement.kind()
+                else {
+                    continue;
+                };
+                let key = self.attributes_key(it);
+                match stars.iter_mut().find(|other| other.0 == key) {
+                    // TypeScript keeps the first, even an `export type *`, which drops the values.
+                    Some(other) if !type_only && is_of_types(other.1) => other.1 = it,
+                    Some(_) => {}
+                    None => stars.push((key, it)),
+                }
+            }
+            new.extend((stars.iter()).map(|it| (*it.1, self.source_text_of(it.1))));
+            // TypeScript also merges `export * as a` and exports with other attributes into the first, which drops them.
+            let mut mergeable: Vec<(_, Vec<&Declaration>)> = Vec::new();
             for is_type_only in [false, true] {
-                let same_kind: Vec<&Declaration> = (group.iter())
-                    .filter(|it| match it.statement.kind() {
-                        StmtKind::ExportNamed(export) => export.is_type_only() == is_type_only,
+                for it in &group {
+                    let alias = match it.statement.kind() {
+                        StmtKind::ExportNamed(export) if export.is_type_only() == is_type_only => {
+                            None
+                        }
                         StmtKind::ExportStar {
-                            alias: Some(_),
+                            alias: Some(alias),
                             type_only,
                             ..
-                        } => type_only == is_type_only,
-                        _ => false,
-                    })
-                    .collect();
+                        } if type_only == is_type_only => Some(alias.bytes()),
+                        _ => continue,
+                    };
+                    let key = (is_type_only, alias, self.attributes_key(it));
+                    match mergeable.iter_mut().find(|other| other.0 == key) {
+                        Some(other) => other.1.push(it),
+                        None => mergeable.push((key, vec![it])),
+                    }
+                }
+            }
+            for (_, same_kind) in mergeable {
                 let Some(&first) = same_kind.first() else {
                     continue;
                 };

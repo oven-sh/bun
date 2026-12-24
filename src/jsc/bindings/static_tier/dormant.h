@@ -37,7 +37,13 @@ class Dormancy {
   pthread_t thread = pthread_self();
   // Since Linux 6.13, a page can be made a guard. That splits no mapping, which is a third of the time that it takes to wake it. An emulator may only pretend to.
   static constexpr int GUARD_INSTALL = 102, GUARD_REMOVE = 103;
-  B has_guards = !(STRESSING && stress.seed & 2) && !madvise(room, PAGE, GUARD_INSTALL) && !can_read((u64)room) && !madvise(room, PAGE, GUARD_REMOVE);
+  B has_guards = !(STRESSING && stress.seed & 2) && guards_work();
+  static B guards_work(void) {
+    void* page = mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return false;
+    B work = !madvise(page, PAGE, GUARD_INSTALL) && !can_read((u64)page) && !madvise(page, PAGE, GUARD_REMOVE) && can_read((u64)page);
+    return munmap(page, PAGE), work;
+  }
   u64 dormant = 0, stored = 0;
   // The dormant pages that have woken since "held" was exact, and the pages that the next rest would put to sleep again.
   u64 stale = 0, lost = 0;

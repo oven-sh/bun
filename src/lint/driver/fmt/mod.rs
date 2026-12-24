@@ -796,8 +796,7 @@ fn format(
         Some(Kind::Html(_))
             if options.parser.is_none()
                 && (name.last_chunk::<4>()).is_some_and(|it| it.eq_ignore_ascii_case(b".inc"))
-                && (!text.trim_ascii_start().starts_with(b"<")
-                    || strings::contains(text, b"<?")) =>
+                && (!bun_format::html::starts_with_tag(text) || strings::contains(text, b"<?")) =>
         {
             return Ok((text.to_vec(), options.cursor_offset));
         }

@@ -4929,6 +4929,20 @@ function f(a, b, c, d) {}
     expect(result.exitCode).toBe(0);
   });
 
+  test("formats an .inc file with HTML behind a byte order mark or the tags of a template language", async () => {
+    const before = ["\uFEFF", "{% if a %}\n", "{{ a }}\n", "{# a #} {% b %}\n"];
+    const kept = {
+      "a.inc": "{%MainUnit a.pas}\n/// <summary>b</summary>\nprocedure c;\n",
+      "b.inc": "{% macro a() %}\nSELECT b -- c\nWHERE d < e\n{% endmacro %}\n",
+      "c.inc": "#include <a.h>\n// <b>c</b>\nint d;\n",
+    };
+    const html = (text: string) => Object.fromEntries(before.map((it, index) => [`${index}.inc`, it + text]));
+    const files = { ...kept, ...html("<p>a   b</p>") };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...kept, ...html("<p>a b</p>\n") });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats HTML and Vue in Markdown code blocks", async () => {
     const result = await format(
       {

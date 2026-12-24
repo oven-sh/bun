@@ -96,6 +96,20 @@ pub fn parser_for_path(path: &[u8]) -> Option<Parser> {
         .map(|(_, parser)| *parser)
 }
 
+/// True if `text` starts with a `<`, or has only tags of a template language before it.
+pub fn starts_with_tag(text: &[u8]) -> bool {
+    let mut rest = strings::without_utf8_bom(text).trim_ascii_start();
+    while !rest.starts_with(b"<") {
+        let tag = (printer::Words::TAGS.iter()).find(|it| rest.starts_with(it.0));
+        let Some((_, after)) = tag.and_then(|it| strings::split_once(rest, it.1)) else {
+            return false;
+        };
+        // `{{{ a }}}`
+        rest = after.strip_prefix(b"}").unwrap_or(after).trim_ascii_start();
+    }
+    true
+}
+
 /// Allocations for formatting a text, reused for the next one.
 #[derive(Default)]
 pub struct Scratch {

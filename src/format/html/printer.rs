@@ -836,7 +836,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
 
 /// Like `html_split`, but a tag of a template language is one word, as it's written: Django doesn't accept a line break
 /// in `{% a %}`, and `<% // a` needs the one that ends the comment.
-struct Words<'t> {
+pub(super) struct Words<'t> {
     rest: Option<&'t [u8]>,
     /// For each of [`Words::TAGS`], false once it's known not to be closed in `rest`.
     may_be_closed: [bool; 4],
@@ -845,7 +845,7 @@ struct Words<'t> {
 }
 
 impl<'t> Words<'t> {
-    const TAGS: [(&'static [u8], &'static [u8]); 4] = [
+    pub(super) const TAGS: [(&'static [u8], &'static [u8]); 4] = [
         (b"{%", b"%}"),
         (b"{#", b"#}"),
         (b"{{", b"}}"),

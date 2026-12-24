@@ -384,6 +384,8 @@ function bridge(roots, units, open) {
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
+    // It has settled, and comes back ahead of the job that would tell.
+    if (kind === "promise" && o) unsubscribed.push({ promise: o, isEarly: true });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -791,6 +793,8 @@ function bridge(roots, units, open) {
         return (unpaired.push(place), binding.followLater());
       }
   }
+  /** By a copy that has settled early, the promise that has its earlier reactions until their turn. */
+  const takenReactions = new WeakMap();
   function follow() {
     if (unpaired.length) pairAll();
     for (let deferred; (deferred = unsubscribed.shift());) {
@@ -2415,12 +2419,17 @@ function bridge(roots, units, open) {
       (Array.isArray(o) ? method === Array.prototype.values : method === Uint8Array.prototype.values && isPlainView(o))
         ? o
         : method,
-    /** A job that calls this stands for the reactions, so they take its place in the queue. */
-    settle(deferred, handled, fulfilled, value, isJob) {
-      const others = binding.microtasks();
-      if (handled && !fulfilled) OPERATIONS.handle(deferred.promise);
-      fulfilled ? binding.fulfill(deferred.promise, value) : deferred.reject(value);
-      if (isJob) binding.overtake(others);
+    /** A job that calls this stands for the reactions, and gives the id and how many jobs have run ahead of their microtasks. See reactions.h. */
+    settle(deferred, handled, fulfilled, value, id, early) {
+      const { promise } = deferred;
+      if (handled && !fulfilled) OPERATIONS.handle(promise);
+      if (id) {
+        const owner = takenReactions.get(promise) ?? promise;
+        return binding.settleInTurn(owner, fulfilled, value, id, early + earlyJobs, runJob);
+      }
+      const owner = Object.hasOwn(deferred, "isEarly") && binding.takeReactions(promise);
+      if (owner) takenReactions.set(promise, owner);
+      binding.settle(promise, fulfilled, value);
     },
     run(unit, id, callee, self, ...args) {
       let f = instances.get(id);

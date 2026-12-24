@@ -1516,6 +1516,9 @@ const SYSTEM = {
   endMaking: () => void making--,
   engineLeads: () => engineLeads,
   mostListBytes: () => mostListBytes(),
+  /** Static code only learns of that when the buffer crosses again. */
+  engineHasDetached: buffer =>
+    exposesObjects && exposedIds.has(buffer) && $c_host_has_detached(exposedIds.get(buffer) | 0),
   engineHas: o => $is(o, "host") || (exposesObjects && exposedIds.has(o)),
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
   /** For an object that has crossed. See OwnProperties in interfaces.js. */

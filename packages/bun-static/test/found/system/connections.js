@@ -191,6 +191,25 @@ const CASES = {
     );
     log(buffers.map(buffer => [buffer.transfer().byteLength, buffer.detached]));
   },
+  async transferInEngine() {
+    const { runInThisContext } = require("node:vm");
+    const keep = runInThisContext("bytes => void (globalThis.kept = bytes.buffer)");
+    const transfer = runInThisContext("() => void kept.transfer()");
+    for (const isBefore of [true, false]) {
+      const responses = [];
+      const server = http.createServer((_, response) => {
+        if (responses.push(response) === 6) {
+          const bytes = new Uint8Array(4096);
+          (keep(bytes), isBefore && transfer(), response.write(bytes), isBefore || transfer());
+        }
+        if (responses.length === 8) for (const one of responses) one.end("last");
+      });
+      const request = last => `GET / HTTP/1.1\r\nHost: a\r\n${last}\r\n`;
+      const client = net.connect(await listen(server), host);
+      client.write(request("").repeat(7) + request("Connection: close\r\n"));
+      log((await client.toArray()).join("").match(/last/g).length);
+    }
+  },
   async renegotiation() {
     const answer = async peer => (await peer.renegotiate(), peer.write("done"));
     const port = await listen(

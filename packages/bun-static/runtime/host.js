@@ -209,7 +209,7 @@ function sender(objects, ids, writes) {
       sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
     else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
     else if (o instanceof Date) sendCopy("date", o.$$time);
-    else if (o instanceof Promise) sendCopy("promise");
+    else if (o instanceof Promise) sendCopy("promise", o.$$state !== PENDING);
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
     else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
@@ -951,7 +951,7 @@ function serveThen(o, name) {
   // Unless the program subscribes too, a rejection is for the engine's promise to report.
   if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
   const handled = o.$$handled === true || 1;
-  const isJob = o.$$state === PENDING;
+  const [isJob, id] = [o.$$state === PENDING, exposedIds.get(o) | 0];
   const settleCopy = () =>
     engine(
       "settle",
@@ -959,14 +959,23 @@ function serveThen(o, name) {
       o.$$handled === true,
       o.$$state === FULFILLED,
       o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
-      isJob,
+      isJob ? id : 0,
+      earlyJobs,
     );
   const tell =
     __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
   if (HAS_LEADS) noteLead(o, o);
-  if (isJob) subscribe(o, tell);
+  if (isJob) (subscribe(o, tell), (sharesPromises = true), $c_host_share_promise(exposedIds, id));
   o.$$handled = handled;
   return void (isJob || tell());
+}
+/** Whether the engine has got a copy of a pending promise. */
+let sharesPromises = false;
+/** See reactions.h. */
+function noteReaction(promise) {
+  "use shared";
+  const id = exposedIds.get(promise);
+  if (id !== undefined) $c_host_note_reaction(id | 0);
 }
 /** The engine's copy of each is rejected in turn. It hears of a handler that comes before it reports that. */
 function giveRejections(list) {

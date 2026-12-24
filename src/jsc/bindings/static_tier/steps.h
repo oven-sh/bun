@@ -643,11 +643,22 @@ RARE void squeeze_rejection_contexts(void) {
   }
   squeezed_contexts = LEN(list);
 }
+// In parts, `exposedIds` of host.js once the engine has got a pending promise.
+static V ids_of_promises;
+// The job that settles its copy has just been added to the promise of this id. See reactions.h.
+static void host_share_promise(P ids, u64 id) {
+  if (HAS_PARTS && P_V(ids) < HEAP && begins_like(P_V(ids), shapes.tables[MAP_TABLE])) ids_of_promises = P_V(ids);
+  BRIDGE.static_reactions.remove(table_key(id));
+}
+OUTLINE void note_reaction(V promise) {
+  if (V id = dyn_table(TABLE_GET, 0, ids_of_promises, promise, 0)) host_note_reaction(V_i64(id));
+}
 static void subscribe(V promise, V reaction) {
   if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
   if (V others = FIELD(promise, PROMISE_REACTION)) {
     // As "addReaction" of the prelude.
+    if (UNLIKELY(ids_of_promises)) note_reaction(promise);
     B has_several = has_several_reactions(promise);
     if (LIKELY((has_several ? +ELEMENT(others, LEN(others) - 1) : others) != parts.helpers[LEAD_MARK]))
       return (void)(has_several ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));

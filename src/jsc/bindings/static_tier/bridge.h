@@ -57,6 +57,9 @@ struct Bridge {
   WTF::Vector<i32> loans;
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
+  // By the key of a pending promise, the reactions that static code has added since the engine has had a copy. Each run came behind one of the copy's.
+  struct Run { u64 behind, length; };
+  HashMap<u64, WTF::Vector<Run, 1>> static_reactions;
   B runs_code { false }, keeps_wrappers { false };
   // Whether native code may know where the bytes of a view are.
   B has_addresses { false };
@@ -395,6 +398,15 @@ RARE void anchor_tied(void) {
 static JSObject* wrapper_at(i32 id) {
   auto found = BRIDGE.wrappers.find(table_key(id));
   return found == BRIDGE.wrappers.end() ? nullptr : hold_wrapper(found->value);
+}
+// For a look at it, which does not keep it.
+static JSObject* peek_at_wrapper(i32 id) {
+  auto found = BRIDGE.wrappers.find(table_key(id));
+  return found == BRIDGE.wrappers.end() ? nullptr : found->value.object.get();
+}
+static JSC::JSPromise* pending_promise(JSObject* o) {
+  auto* promise = o ? dynamicDowncast<JSC::JSPromise>(o) : nullptr;
+  return promise && promise->status() == JSC::JSPromise::Status::Pending ? promise : nullptr;
 }
 // That of a callable proxy, but a call needs no trap, no list of arguments and no second entry into the engine.
 namespace Binding { static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES call_wrapper(JSC::JSGlobalObject*, JSC::CallFrame*); }
@@ -842,7 +854,7 @@ struct Message {
       }
       at++;
       if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
-      if (known && word != Word::Other) return known;
+      if (known && word != Word::Other && !(word == Word::Promise && args.at(3).isTrue() && pending_promise(known))) return known;
       JSValue copy = call_part(PART(Copy), args);
       RETURN_IF_EXCEPTION(scope, {});
       if (!(o = copy.getObject())) return copy;
@@ -1210,6 +1222,7 @@ static JSValue await_reply(void* (*start)()) {
 
 #define BINDING(name) static JSValue name([[maybe_unused]] JSC::JSGlobalObject* realm, [[maybe_unused]] JSC::CallFrame* frame)
 #define ARGUMENT(n) frame->argument(n)
+#include "reactions.h"
 namespace Binding {
 // Takes the parts, the first limit of the weight, and whether engine.js has to see every request.
 BINDING(connect) {
@@ -1705,18 +1718,21 @@ BINDING(askPlugins) {
   RELEASE_AND_RETURN(scope, JSValue::decode(Bun__StaticTier__askPlugins(realm, &asked, &importer, kind)));
 }
 BINDING(microtasks) { return JSC::jsNumber(realm->microtaskQueue().size()); }
-// Moves the microtasks that follow the first so many to the front. The queue has no method for that.
-BINDING(overtake) {
-  using Tasks = Deque<JSC::QueuedTask>;
-  auto& queue = realm->microtaskQueue();
-  auto& tasks = *(Tasks*)((P)&queue + queue.offsetOfStart() - Tasks::offsetOfStart());
-  for (size_t n = ARGUMENT(0).asNumber(); n < tasks.size(); n++) tasks.prepend(tasks.takeLast());
-  // A collection in progress would skip the first ones.
-  return queue.beginMarking(), JSC::jsUndefined();
+BINDING(settle) { return settle_copy(downcast<JSC::JSPromise>(ARGUMENT(0)), ARGUMENT(1).isTrue(), ARGUMENT(2)), JSC::jsUndefined(); }
+// The same from the job of the static promise. It also takes the id of that, and the last two operands of `overtake`.
+BINDING(settleInTurn) {
+  auto* copy = pending_promise(ARGUMENT(0).getObject());
+  if (!copy) return JSC::jsUndefined();
+  auto places = places_of_reactions(copy, ARGUMENT(3).asNumber());
+  size_t others = realm->microtaskQueue().size();
+  settle_copy(copy, ARGUMENT(1).isTrue(), ARGUMENT(2));
+  return overtake(realm->microtaskQueue(), others, places.span(), ARGUMENT(4).asNumber(), ARGUMENT(5)), JSC::jsUndefined();
 }
-// Resolving would look for `then` once more.
-BINDING(fulfill) { return downcast<JSC::JSPromise>(ARGUMENT(0))->fulfill(realm->vm(), ARGUMENT(1)), JSC::jsUndefined(); }
-// Likewise, `then` would read the promise's `constructor`.
+BINDING(takeReactions) {
+  auto* copy = pending_promise(ARGUMENT(0).getObject());
+  return copy ? take_reactions(copy) : JSC::jsUndefined();
+}
+// `then` would read the promise's `constructor`.
 BINDING(handle) { return downcast<JSC::JSPromise>(ARGUMENT(0))->performPromiseThen(realm->vm(), realm, ARGUMENT(1), ARGUMENT(1), JSC::jsUndefined()), JSC::jsUndefined(); }
 // A transfer only copies a pinned buffer.
 BINDING(pinBuffer) {
@@ -1785,8 +1801,8 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   auto& vm = realm->vm();
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
-  X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
+  X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
+  X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
@@ -1840,7 +1856,7 @@ static i64 host_collected(void) {
     if (BRIDGE.releases_left-- <= 0) return BRIDGE.releases_left = 16, 0;
     u64 key = BRIDGE.collected.takeLast();
     if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && !found->value.object)
-      return BRIDGE.weight -= found->value.weight, BRIDGE.wrappers.remove(found), (i32)(key - 1);
+      return BRIDGE.weight -= found->value.weight, BRIDGE.wrappers.remove(found), BRIDGE.static_reactions.remove(key), (i32)(key - 1);
   }
   return 0;
 }
@@ -1964,6 +1980,12 @@ static i64 host_masks(u64 id) {
 }
 static void host_enter(u64 id) { if (is_connected()) BRIDGE.realm->m_asyncContextData->putInternalField(BRIDGE.realm->vm(), 0, BRIDGE.hosts[id].get() ?: JSC::jsUndefined()); }
 
+// Whether code in the engine has detached the static buffer of this id.
+static B host_has_detached(u64 id) {
+  JSObject* o = peek_at_wrapper(id);
+  auto* buffer = o ? dynamicDowncast<JSC::JSArrayBuffer>(o) : nullptr;
+  return buffer && buffer->impl()->isDetached();
+}
 static B host_is_promise(u64 id) { return BRIDGE.hosts[id] && BRIDGE.hosts[id]->structure() == BRIDGE.realm->promiseStructure(); }
 
 // Or a hole.

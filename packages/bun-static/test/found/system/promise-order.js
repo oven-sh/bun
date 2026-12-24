@@ -4,6 +4,7 @@ import { runInThisContext } from "node:vm";
 const other = runInThisContext(`({
   then: (p, log, n) => void p.then(() => log(n), () => log(n)),
   await: (p, log, n) => void (async () => { try { await p; } catch {} log(n); await 0; log(n + "+"); })(),
+  race: (a, b, log, n) => void Promise.race([a, b]).then(x => log(n + "=" + x), x => log(n + "!" + x)),
   job: (log, n) => queueMicrotask(() => log(n)),
   around: (f, log, n) => { queueMicrotask(() => log(n + "<")); f(); queueMicrotask(() => log(n + ">")); },
   result: (f, log, n) => void f().then(() => log(n), () => log(n)),
@@ -16,20 +17,19 @@ async function play(seed) {
   const out = [];
   const log = x => void out.push(x);
   const all = [0, 1, 2, 3].map(() => Promise.withResolvers());
-  const crossed = new Set();
   let ids = 0;
   function make(depth) {
     const steps = Array.from({ length: depth ? below(3) : 8 }, () => {
       const [k, one, id] = [below(depth > 2 ? 6 : 12), all[below(4)], ids++];
       const inner = k > 5 ? make(depth + 1) : () => {};
       const f = () => (log("s" + id), inner());
-      const once = () => !crossed.has(one) && crossed.add(one);
       switch (k) {
         case 0:
-          return () => once() && other.then(one.promise, log, "t" + id);
+          return () => other.then(one.promise, log, "t" + id);
         case 1:
-          return () => once() && other.await(one.promise, log, "a" + id);
+          return () => other.await(one.promise, log, "a" + id);
         case 2:
+          return () => other.race(one.promise, all[id % 4].promise, log, "m" + id);
         case 3:
           return () => one.resolve(id);
         case 4:

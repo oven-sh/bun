@@ -2879,7 +2879,7 @@ function subscribe(promise, reaction) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else $push((promise.$$others ??= []), reaction);
+  else ($push((promise.$$others ??= []), reaction), sharesPromises && noteReaction(promise));
 }
 const rejectionOf = promise => promise.$$reason;
 const setRejection = (promise, reason) => void (promise.$$reason = reason);

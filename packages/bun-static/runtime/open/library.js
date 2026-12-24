@@ -305,7 +305,7 @@ function subscribe(promise, given) {
         takeRejectionContext(rejections.pop());
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else addReaction(promise, reaction);
+  else (addReaction(promise, reaction), sharesPromises && noteReaction(promise));
 }
 const addReaction = (promise, reaction) => void $push((promise.$$others ??= []), reaction);
 function resolvePromise(promise, given) {

@@ -74,7 +74,10 @@ class Borrowed {
 const hasBuffer = data => data instanceof Borrowed && typeof data.chunk !== "string";
 /** Bun copies from a resizable buffer and from the memory of WebAssembly. A view of the engine's may be either, and has no size here. */
 const isForBorrowing = chunk =>
-  (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 && !$prelude.followWasmBytes(chunk);
+  (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 &&
+  !$prelude.followWasmBytes(chunk) &&
+  // Pinning would empty it, although its length has been counted.
+  !$prelude.engineHasDetached($prelude.knownBufferOf(chunk));
 function dataOf(chunk, encoding, borrows) {
   if (chunk == null) return "";
   if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
@@ -419,7 +422,7 @@ class NodeHTTPResponse {
       if (!(data instanceof Borrowed)) continue;
       part[1] = dataOf(data.chunk, data.encoding);
       if (hasBuffer(data)) require("./attached").releaseViews(data);
-      // Code in the engine can still detach a buffer, which then no longer fits its framing.
+      // Pinning keeps its length. Any other would not fit its framing.
       if (part[1].length !== data.length) return false;
     }
     if (!connection.startResponse(this, this.#isLast)) return false;

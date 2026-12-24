@@ -48,6 +48,7 @@
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/JSWeakObjectRef.h>

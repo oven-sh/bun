@@ -4,8 +4,8 @@ import { getPriority, setPriority } from "node:os";
 import { join } from "node:path";
 import { HOME } from "./home";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
-import { tableOfSites } from "./words";
 import type { PackedSource } from "./source";
+import { tableOfSites } from "./words";
 
 export const seedOfInspector = () => parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0;
 

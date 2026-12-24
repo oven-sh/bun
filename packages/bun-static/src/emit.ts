@@ -101,6 +101,7 @@ import {
   hashOfBits,
   hasText,
   HEADER,
+  IN_LINE,
   increase,
   INDICES,
   isInteger,
@@ -142,7 +143,6 @@ import {
   unbox,
   zero,
   type Place,
-  IN_LINE,
 } from "./primitives";
 import { IS_FOR_STRESS, RUNTIME, sanitized } from "./runtime";
 import { HIDDEN } from "./scope";

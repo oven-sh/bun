@@ -16,8 +16,8 @@ import {
   isFunction,
   isInField,
   lasting,
-  needsCell,
   loaderCall,
+  needsCell,
   originalNames,
   privateMembers,
 } from "./scope";

@@ -54,8 +54,8 @@ import { captureKey, DENSE, FRAME_KEYS, hasDirective, IDLE_SLOTS, isIdleKey, Low
 import type { Ownership } from "../ownership";
 import { targets, written } from "../plan";
 import {
-  convert,
   bytesOf,
+  convert,
   DATA,
   EXTRA,
   HEADER,
@@ -74,8 +74,8 @@ import {
   store,
   toInt32,
   unbox,
-  type Place,
   wordFor,
+  type Place,
 } from "../primitives";
 import { RUNTIME } from "../runtime";
 import { isHidden, type Key } from "../snapshot";

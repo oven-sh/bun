@@ -6,11 +6,11 @@ import { isConstructor } from "./open/lower";
 import { lastUpTo, lineStarts, type Origin, type Origins } from "./origins";
 import { ACTIONS, CALLBACK, frameName, NEW, NOWHERE, placeAt, positionOf } from "./places";
 import { RUNTIME } from "./runtime";
-import { isSite } from "./words";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
 import { LiveTable, packLive, readUnlinked, zigzag, type Unlinked } from "./stale";
 import type { SystemLibrary } from "./system";
+import { isSite } from "./words";
 
 /** As in frames.h. */
 export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, ACCESSOR, DERIVED, RESUMES, TRACKED] = [

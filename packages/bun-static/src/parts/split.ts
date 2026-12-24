@@ -1,7 +1,7 @@
 // Cuts a function's machine code into pieces, so that the blocks which few runs need are not on the pages of those which all need.
 
-import { isSite } from "../words";
 import { moveRows } from "../stale";
+import { isSite } from "../words";
 import { ARM64 } from "./arm64";
 import { CALLEE, END, FIXUP, HANDLER, NOTE, type Piece } from "./assemble";
 import { BUILT, NOT_TAKEN, SELDOM, SPARE, UNUSED } from "./groups";

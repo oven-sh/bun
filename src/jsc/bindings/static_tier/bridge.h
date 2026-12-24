@@ -225,6 +225,7 @@ RARE P str_of_spent(String&& given) {
   return copy_for_good(DATA(s), from, text.sizeInBytes()), s;
 }
 INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
+INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.most_form_entries) || sure_page_limit() > state.used_pages + 2 * LOWER_PAGES; }
 RARE P twin_of(const String&);
 // Of a string that something else keeps.
 INLINE P str_of_kept(StringImpl& text) { return (is_much(text.length() << !text.is8Bit()) ? twin_of(&text) : nullptr) ?: str_of(text); }
@@ -1434,10 +1435,10 @@ BINDING(give) {
 BINDING(isTree) { return JSC::jsBoolean(is_tree(ARGUMENT(0))); }
 BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()); }
 BINDING(advance) { return advance_stream(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
-// Takes the "next" of a form's iterators, and how many entries may cross as copies.
+// Takes the "next" of a form's iterators, and how many entries may cross as copies if the heap cannot grow by much.
 BINDING(expectForms) { return JSC::gcProtect(BRIDGE.step_in_form = JSC::asObject(ARGUMENT(0))), BRIDGE.most_form_entries = ARGUMENT(1).asNumber(), JSC::jsUndefined(); }
 // Takes whether the form has ended.
-BINDING(copiesEntry) { return JSC::jsBoolean((BRIDGE.form_entries = ARGUMENT(0).isTrue() ? 0 : BRIDGE.form_entries + 1) <= BRIDGE.most_form_entries); }
+BINDING(copiesEntry) { return BRIDGE.form_entries = ARGUMENT(0).isTrue() ? 0 : BRIDGE.form_entries + 1, JSC::jsBoolean(copies_form_entry()); }
 // Whether reading an element runs no code.
 // The listed names of a plain object with many elements, or else undefined. To name an element takes ten times its size.
 // So an index is a number, and a negative one stands for that many more in a row.

@@ -163,7 +163,7 @@ static Stepped step_in_form(JSObject* iterator) {
   JSValue item = item_of_step(step);
   start_message(), BRIDGE.form_entries = item ? BRIDGE.form_entries + 1 : 0;
   if (!item || (!JSC::isJSArray(item) && !crosses_plainly(item))) return put_value(step), Stepped::Result;
-  if (JSC::isJSArray(item) && BRIDGE.form_entries <= BRIDGE.most_form_entries)
+  if (JSC::isJSArray(item) && copies_form_entry())
     if (JSValue key = JSC::asObject(item)->getIndexQuickly(0), value = JSC::asObject(item)->getIndexQuickly(1); crosses_plainly(key) && crosses_plainly(value))
       return GiftWriter::start(Gift::List), put(2), put_value(key), put_value(value), Stepped::Item;
   return put_value(item), Stepped::Item;

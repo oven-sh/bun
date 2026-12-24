@@ -2,6 +2,7 @@
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { join } from "node:path";
+import { locksEnvironment } from "./hardened";
 import { hasHardenedMalloc } from "./hardened-malloc";
 import { test } from "./supported";
 
@@ -74,4 +75,34 @@ describe.skipIf(!isLinux || isASAN || isDebug)("decoded texts that do not fit", 
     ]);
     expect(compiled).toEqual(plain);
   });
+});
+
+// An executable with a locked environment does not start with BUN_JSC_useGC set.
+test.skipIf(locksEnvironment)("short decoded texts count towards the next collection", async () => {
+  using dir = tempDir("aot-short-decoded-texts", {
+    "short.mjs": `const decoder = new TextDecoder(), bytes = new Uint8Array(250).fill(97);
+const before = process.memoryUsage().external;
+let size = 0;
+while (size < 1024 * 1024) size += decoder.decode(bytes).length;
+console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
+`,
+  });
+  const executable = join(String(dir), "short");
+  await using built = Bun.spawn({
+    cmd: [bunExe(), "build", "--compile", "--aot", "./short.mjs", "--outfile", executable],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [problems, builtWith] = await Promise.all([built.stderr.text(), built.exited]);
+  expect({ errors: problems.split("\n").filter(line => line.startsWith("error")), builtWith }).toEqual({
+    errors: [],
+    builtWith: 0,
+  });
+
+  // A collection resets the count.
+  await using started = Bun.spawn({ cmd: [executable], env: { ...bunEnv, BUN_JSC_useGC: "0" }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([started.stdout.text(), started.stderr.text(), started.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0.25\n", stderr: "", exitCode: 0 });
 });

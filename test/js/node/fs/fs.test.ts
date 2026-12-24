@@ -11011,3 +11011,47 @@ it.each([
   expect(readSync(handle.fd, buffer, 0, length, 0)).toBe(expected);
   expect((await promisify(fs.read)(handle.fd, buffer, 0, length, 0)).bytesRead).toBe(expected);
 });
+
+describe("the share of a short result's bytes that counts towards the next collection", () => {
+  async function expectShare(call: string, share: number) {
+    using dir = tempDir("fs-short-result", {});
+    const fixture = `
+      const fs = require("node:fs");
+      const buffer = Buffer.alloc(240, "a");
+      const name = buffer.toString().slice(fs.realpathSync.native(".").length);
+      fs.writeFileSync(name, buffer);
+      const canonical = fs.realpathSync.native(name);
+      const loop = Buffer.alloc(240, "b").toString();
+      if (process.platform !== "win32") for (const link of ["link", loop]) fs.symlinkSync(loop, link);
+      const read = () => fs.${call};
+      await read();
+      const before = process.memoryUsage().external;
+      let size = 0;
+      while (size < 1024 * 1024) size += (await read()).length;
+      console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
+    `;
+    // A collection resets the count.
+    const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], cwd: String(dir), env, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${share}\n`, stderr: "", exitCode: 0 });
+  }
+
+  it.concurrent.each([
+    [`readFileSync(name, "utf8")`, 0.25],
+    [`readFileSync(name, { encoding: "utf8", buffer })`, 0.25],
+    [`promises.readFile(name, "utf8")`, 0.25],
+  ])("%s", expectShare);
+
+  // A path that is not ASCII becomes a 16-bit string of more than 256 bytes, which counts in full.
+  it.concurrent.skipIf(/[^ -~]/.test(fs.realpathSync.native(os.tmpdir()))).each([
+    [`realpathSync.native(name)`, 0.25],
+    [`realpathSync.native(canonical)`, 0],
+  ])("%s", expectShare);
+
+  // Creating a symlink needs a privilege on Windows.
+  it.concurrent.skipIf(isWindows).each([
+    [`readlinkSync("link")`, 0.25],
+    [`readlinkSync(loop)`, 0],
+  ])("%s", expectShare);
+});

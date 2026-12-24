@@ -1460,6 +1460,29 @@ describe("bundler", () => {
       });
     }
 
+    for (const minifySyntax of [false, true]) {
+      const stdout = "Object,Object,Object,Object,Users\nObject,Object,Users";
+      itBundled(`decorator_metadata/ImportEqualsOfType${minifySyntax ? "Minified" : ""}`, {
+        files: entry(`
+          import Timeout = NodeJS.Timeout;
+          import Multer = Express.Multer;
+          import File = Multer.File;
+          namespace Values { export class Users {} export namespace Types { export type Deep = 1 } }
+          import Deep = Values.Types.Deep;
+          import Kept = Values.Users;
+          import Outer = Ambient.Outer;
+          class A { @dec method(a: Timeout, b: File, c: Multer.Other, d: Deep, e: Kept) {} }
+          namespace N {
+            import Inner = Outer.Inner;
+            import Again = Values.Users;
+            export class B { @dec method(a: Inner, b: Timeout, c: Again) {} }
+          }
+        `),
+        minifySyntax,
+        run: [{ stdout }, { file: "/entry.ts", setCwd: true, stdout }],
+      });
+    }
+
     itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
       files: {
         ...entry(`

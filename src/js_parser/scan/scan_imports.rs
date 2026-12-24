@@ -97,10 +97,63 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 released.extend(used.remove(&root));
             }
         }
-        for local in locals {
+        for local in locals.iter_mut() {
             local.decls.retain(|decl| {
                 name_and_root_of_alias(decl).is_none_or(|(name, _)| !self.is_unused_alias(name))
             });
+        }
+        if !self.metadata_use_counts.is_empty() {
+            self.guard_aliases_of_possible_types(locals, &used);
+        }
+    }
+
+    /// An alias that `emitDecoratorMetadata` reads may name a type, which has no value:
+    /// "import a = b.c.d" => "const a = typeof b === 'undefined' ? undefined : b.c?.d"
+    #[cold]
+    fn guard_aliases_of_possible_types(
+        &mut self,
+        locals: &mut [js_ast::StoreRef<S::Local>],
+        roots: &HashMap<Ref, Ref>,
+    ) {
+        use js_ast::{E, ExprData, OptionalChain, symbol::Kind};
+
+        // What it starts with can be an alias too, also one of a scope that is scanned later.
+        let decls = locals.iter().flat_map(|local| local.decls.iter());
+        for (name, mut root) in decls.filter_map(name_and_root_of_alias) {
+            while self.metadata_use_counts.contains(&name)
+                && self.symbols[root.inner_index() as usize].kind == Kind::Constant
+                && self.metadata_use_counts.insert(root, 1).is_none()
+                && let Some(&next) = roots.get(&root)
+            {
+                root = next;
+            }
+        }
+
+        for local in locals {
+            for decl in local.decls.slice_mut() {
+                let (Some((name, root)), Some(no)) = (name_and_root_of_alias(decl), decl.value)
+                else {
+                    continue;
+                };
+                if !self.metadata_use_counts.contains(&name) {
+                    continue;
+                }
+                let root_kind = self.symbols[root.inner_index() as usize].kind;
+                let mut target = no;
+                while let ExprData::EDot(mut dot) = target.data {
+                    target = dot.target;
+                    if !dot.is_import_property_use
+                        && (root_kind == Kind::Constant || matches!(target.data, ExprData::EDot(_)))
+                    {
+                        dot.optional_chain = Some(OptionalChain::Start);
+                    }
+                }
+                if root_kind == Kind::Unbound {
+                    let test = self.check_if_defined_helper(target);
+                    let yes = self.new_expr(E::Undefined {}, no.loc);
+                    decl.value = Some(self.new_expr(E::If { test, yes, no }, no.loc));
+                }
+            }
         }
     }
 

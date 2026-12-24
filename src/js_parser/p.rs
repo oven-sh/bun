@@ -240,6 +240,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) symbols: ListManaged<'a, js_ast::Symbol<'a>>,
     pub(crate) ts_use_counts: List<'a, u32>,
     /// How many of the `ts_use_counts` of an import item come from `emitDecoratorMetadata`.
+    /// It also has the constants that are read there.
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     /// What the types that `emitDecoratorMetadata` reads were bound to in the parse pass.
     pub(crate) is_named_by_metadata_type: SymbolSet,
@@ -6925,7 +6926,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
         // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
-        if self.options.bundle && self.is_import_item.contains(ref_) {
+        if (self.options.bundle && self.is_import_item.contains(ref_))
+            // "import a = b.c" declares a constant.
+            || self.symbols[ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
+        {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }

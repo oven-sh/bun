@@ -1213,6 +1213,25 @@ describe.concurrent("catalogs", () => {
     await expectInSync(dir, ["", PKG1]);
   });
 
+  test.each([[[]], [["-r"]]])(
+    "bun update %j does not widen the range of a peer that is bound to another major",
+    async args => {
+      const workspaces = {
+        packages: ["packages/*"],
+        catalog: { "no-deps": "^2.0.0" },
+        catalogs: { peers: { "no-deps": "^1.0.0" } },
+      };
+      const pkg1 = {
+        devDependencies: { "no-deps": "catalog:" },
+        peerDependencies: { "no-deps": "catalog:peers", alias: "npm:no-deps@^1.0.0" },
+      };
+      const dir = await setup(MONOREPO(pkg1, { workspaces }));
+      await run(dir, "update", ...args);
+      expect((await pkg(dir)).workspaces).toStrictEqual(workspaces);
+      expect((await pkg(dir, PKG1)).peerDependencies.alias).toStartWith("npm:no-deps@^1.");
+    },
+  );
+
   test("bun update --latest keeps the = prefix of a catalog entry", async () => {
     const dir = await setup(CATALOG_REPO({ "no-deps": "=1.0.0" }));
     const [pkgBefore, lockBefore] = await Promise.all([pkgText(dir), lockText(dir)]);

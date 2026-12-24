@@ -471,6 +471,10 @@ pub(crate) fn edit_update_entries(
                                 .satisfies(resolved, string_buf, string_buf)
                         })
                 });
+            // A peer can be bound to a version that it doesn't allow.
+            if is_peer && !allowed && !update_to_latest {
+                continue;
+            }
             let Some(new_version) = updated_version_literal(
                 &entry.original_version_literal,
                 resolved,
@@ -820,10 +824,9 @@ fn resolve_catalog_literals(
             continue;
         };
 
-        let resolution = &package_resolutions[package_id];
-        if resolution.tag != resolution::Tag::Npm {
+        let resolution::Kind::Npm(npm) = package_resolutions[package_id].kind() else {
             continue;
-        }
+        };
 
         if !update_to_latest {
             // plain `bun update` does not move an exact pin (matches direct-dep behavior)
@@ -831,7 +834,12 @@ fn resolve_catalog_literals(
                 .resolve_catalog_dependency(dep)
                 .unwrap_or_else(|| dep.version.clone());
             if let Some(npm_version) = resolved_version.try_npm() {
-                if npm_version.version.is_exact() {
+                let (range, resolved) = (&npm_version.version, npm.version);
+                // A peer can be bound to a version that it doesn't allow.
+                if range.is_exact()
+                    || (dep.behavior.is_peer()
+                        && !range.satisfies(resolved, string_buf, string_buf))
+                {
                     continue;
                 }
             }
@@ -853,7 +861,7 @@ fn resolve_catalog_literals(
             });
         if let Some(new_literal) = updated_version_literal(
             &infos[index].original_version_literal,
-            resolution.npm().version,
+            npm.version,
             string_buf,
             exact_versions,
             update_to_latest,

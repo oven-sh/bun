@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { tempDir } from "harness";
+import { join } from "node:path";
 import * as CJSArrayLike from "./cjs-defineProperty-arraylike.cjs";
 import * as CJS from "./cjs-defineProperty-fixture.cjs";
 import * as Self from "./esm-defineProperty.test.ts";
@@ -18,6 +20,34 @@ test("shows __esModule if it was exported", () => {
   __esModule: true,
 }`);
   expect(Object.getOwnPropertyNames(Self)).toContain("__esModule");
+});
+
+test.each([
+  ["a Proxy", `new Proxy(target, {})`],
+  ["a Proxy with a get trap", `new Proxy({ ok: 1, throws: 2 }, { get: (_, key) => target[key] })`],
+  ["the global object of a node:vm context", `require("node:vm").runInNewContext("this", target)`],
+])("an export of %s whose read throws is undefined", async (_, exported) => {
+  using dir = tempDir("cjs-export-read-throws", {
+    "a.cjs": `
+      const target = { ok: 1, get throws() { throw new Error("read"); } };
+      module.exports = ${exported};
+    `,
+  });
+  const namespace = await import(join(String(dir), "a.cjs"));
+  expect([namespace.ok, "throws" in namespace, namespace.throws]).toEqual([1, true, undefined]);
+  expect(namespace.default.ok).toBe(1);
+  expect(() => namespace.default.throws).toThrow("read");
+});
+
+test("a default export of a node:vm context whose read throws is undefined", async () => {
+  using dir = tempDir("cjs-default-read-throws", {
+    "a.cjs": `
+      const target = { __esModule: true, ok: 1, get default() { throw new Error("read"); } };
+      module.exports = require("node:vm").runInNewContext("this", target);
+    `,
+  });
+  const namespace = await import(join(String(dir), "a.cjs"));
+  expect(namespace.ok).toBe(1);
 });
 
 test("arraylike", () => {

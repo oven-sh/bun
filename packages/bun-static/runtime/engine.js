@@ -239,11 +239,16 @@ function bridge(roots, units, open) {
   let markAsUncloneable;
   /** What static code has marked so. The serializer only sees their copies. */
   const uncloneables = new WeakSet();
+  /** The texts of the scripts that have yet to run in this realm. Others have their own built-ins. */
+  const scriptTexts = new WeakMap();
+  let Script, runScript;
   function loaded(name, module) {
     if (name.includes(":")) loadedRoots.add(name);
     if (open && /^(node:)?vm$/.test(name))
       for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
         (addEvaluator(module[key]), (hasVM = true));
+    if (open && /^(node:)?vm$/.test(name))
+      SPECIAL.add((runScript ??= (Script ??= module.Script).prototype.runInThisContext));
     if (open && /^(node:)?worker_threads$/.test(name))
       for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
@@ -1578,14 +1583,15 @@ function bridge(roots, units, open) {
     /\b(?:(?:[A-Z]\w{2,8}\d)?Array|String|Number|Boolean|BigInt|Object|Function|Date|RegExp|(?:Weak)?(?:Map|Set)|Promise|Math|JSON|Reflect|Symbol)(?:\.prototype(?!\.\w+\.)|\.\w+\s*[|?]*=[^=]|\s*,\s*["'{]|\[)/;
   /** Whether a text has seemed to change a built-in by its name. The seal silently refuses a change to one that static code has passed. */
   let textChangesBuiltin = false;
-  function expectTexts(...texts) {
+  const expectTexts = (...texts) => expectSources(texts, true);
+  function expectSources(texts, runsHere) {
     if (texts.length) nameAll();
     for (const text of texts)
       if (typeof text === "string") {
         // That is how text is kept from the global variables.
         if (tamed.size && /\bwith\s*\(/.test(text)) refuseTaming();
         textChangesBuiltin ||= CHANGES_BUILTIN.test(text);
-        expectCode(false, text);
+        expectCode(false, runsHere ? text : undefined);
       }
   }
   let unseen;
@@ -1634,7 +1640,7 @@ function bridge(roots, units, open) {
   const isClassName = key => (isCapital(key[0]) && key !== key.toUpperCase() && !key.includes("_")) || key === "ECDH";
   /** The members of modules, besides classes, that have members which a program may change. */
   const HOLDERS = new Set(
-    "promises types win32 posix strict scheduler finished realpath realpathSync startupSnapshot constants STATUS_CODES METHODS builtinModules signals errno inspect promisify asyncWrapProviders prototype".split(
+    "promises types win32 posix strict scheduler finished realpath realpathSync startupSnapshot constants STATUS_CODES METHODS signals errno inspect promisify asyncWrapProviders prototype".split(
       " ",
     ),
   );
@@ -1664,7 +1670,9 @@ function bridge(roots, units, open) {
       const changed = Reflect.ownKeys(holder).filter(key => {
         const d = Reflect.getOwnPropertyDescriptor(holder, key);
         const f = ownValue(d, "value") ?? ownValue(d, "get");
-        return overwritten.get(holder)?.delete(key) || (typeof f === "function" && !isOwnFunction(f) && !isStatic(f));
+        // Sealing alone has every member count as overwritten.
+        if (overwritten.get(holder)?.delete(key) && !Object.isSealed(holder)) return true;
+        return typeof f === "function" && !isOwnFunction(f) && !isStatic(f);
       });
       followPlace(holder, name, holder === o ? key : key + ".prototype", root);
       const own = changed.length && request(Op.OWN_VERSION, process, ...places.get(holder));
@@ -1688,35 +1696,71 @@ function bridge(roots, units, open) {
   const isPlain = x => Object(x) !== x && typeof x !== "symbol";
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
+  const isQuiet = () => ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings");
   function warnOfMissed(key, owner) {
-    if (ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings")) return;
+    if (isQuiet()) return;
     warnOnce(
       `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${owner}`,
     );
   }
   /** For each proxy that warns: the function behind it, and whether that is inherited. */
   const unpatched = new WeakMap();
+  // A new member may be half of a patch: a mark that it has been made, or the original of a function that it replaces.
+  // Other code's copy of that patch would then skip itself. So a module has no new members while it lacks another change.
+
+  /** By module, or by global class: the names of the changes that it lacks, and by name the new members. */
+  const patches = new Map();
+  const patchAt = name => patches.getOrInsertComputed(name, () => ({ lacked: new Set(), added: new Map() }));
+  const patchOf = (name, path) =>
+    patchAt(
+      name === "node:process" || /^(globalThis|crypto|[A-Z]\w+)$/.test(name) ? path.split(".")[0] : name.split("/")[0],
+    );
+  function isHeldBack([name, path], key) {
+    const [{ lacked, added }, member] = [patchOf(name, path), `${name} ${path} ${String(key)}`];
+    return lacked.has(member) || (lacked.size > 0 && added.has(member));
+  }
+  function putMember(o, key, d) {
+    try {
+      return d ? Reflect.defineProperty(o, key, { __proto__: null, ...d }) : Reflect.deleteProperty(o, key);
+    } catch {
+      // AOT has locked it.
+      return false;
+    } finally {
+      binding.forgetChange(o, key);
+    }
+  }
+  function putAddition({ o, key, owner }, given) {
+    missed.get(o)?.delete(key);
+    entryOf(additions, o, new Set())[given ? "add" : "delete"](key);
+    if (!given) overwritten.get(o)?.delete(key);
+    if (!putMember(o, key, given)) missChange(o, key, given, owner);
+  }
+  function lackChange({ lacked, added }, name, isLacked, isEarlier) {
+    const wasWhole = !lacked.size;
+    lacked[isLacked ? "add" : "delete"](name);
+    if (wasWhole === !lacked.size) return;
+    for (const it of added.values()) {
+      const { o, key, given } = it;
+      if (!isLacked) Object.hasOwn(o, key) || putAddition(it, given);
+      if (!isLacked || overwritten.get(o)?.has(key)) continue;
+      // Other code may have come to rely on an older one.
+      if (isEarlier || it.textCount === textCount || !hasSign(typeof key === "symbol" ? IMPLICIT_SIGNS : [key || "["]))
+        (putAddition(it, undefined), missChange(o, key, given, it.owner));
+    }
+  }
   /**
    * The program changes the system library's version of an object. The engine takes a new member or a plain value.
-   * It keeps its own functions and objects, whose classes and state are others, and warns.
+   * It keeps its own functions and objects, whose classes and state are others, and warns. An earlier change has come before the pair.
    */
-  function takeMember(id, key, given, kind) {
+  function takeMember(id, key, given, kind, isEarlier) {
     const [[o, name, path], owner] = [pairs[id], nameOfPair(id)];
     if (isMirrored(owner.replace("node:", "").replace("http.Agent", "_http_agent.Agent"), key)) return;
     // graceful-fs puts these behind accessors, only to open a file again when there are too many.
     if (name === "node:fs" && /(Read|Write)Stream$/.test(String(key)) && given?.set) return;
     // One that other code loads would not wrap the engine's `close`.
     if (key === Symbol.for("graceful-fs.queue")) return;
-    function put(d) {
-      try {
-        return d ? Reflect.defineProperty(o, key, { __proto__: null, ...d }) : Reflect.deleteProperty(o, key);
-      } catch {
-        // AOT has locked it.
-        return false;
-      } finally {
-        binding.forgetChange(o, key);
-      }
-    }
+    const put = d => putMember(o, key, d);
+    const [patch, member] = [patchOf(name, path), `${name} ${path} ${String(key)}`];
     let [holder, d] = [o];
     while (holder && !isProxy(holder) && !(d = Reflect.getOwnPropertyDescriptor(holder, key)))
       holder = Reflect.getPrototypeOf(holder);
@@ -1726,11 +1770,18 @@ function bridge(roots, units, open) {
     const value = given && ownValue(given, "value");
     if (!d || additions.get(o)?.has(key)) {
       // Such a function takes the library's instances only.
-      if (kind === Member.OF_LIBRARY && path.endsWith(".prototype")) return missChange(o, key, given, owner);
-      missed.get(o)?.delete(key);
-      entryOf(additions, o, new Set())[given ? "add" : "delete"](key);
-      if (!given) overwritten.get(o)?.delete(key);
-      return void (put(given) || missChange(o, key, given, owner));
+      const isLacked = !!given && kind !== Member.CHANGED && path.endsWith(".prototype");
+      if (isLacked || !given) patch.added.delete(member);
+      lackChange(patch, member, isLacked, isEarlier);
+      if (isLacked) return missChange(o, key, given, owner);
+      const it = { o, key, given, owner, textCount: isEarlier ? -1 : textCount };
+      if (given && keyOf(key) === key && (!d || patch.added.has(member))) {
+        // That has the texts counted.
+        if (!d && !hasNewMisses) binding.pollAfter(2);
+        patch.added.set(member, it);
+        if (!d && patch.lacked.size) return missChange(o, key, given, owner);
+      }
+      return putAddition(it, given);
     }
     if (field === "value" && isPlain(own) && (!given || (Object.hasOwn(given, "value") && isPlain(value))))
       return void (put(given && !isInherited ? { value } : given) || warnOfMissed(key, owner));
@@ -1742,14 +1793,22 @@ function bridge(roots, units, open) {
       typeof first === "function" &&
       put({ value: first })
     )
-      return void overwritten.get(o).delete(key);
+      return (overwritten.get(o).delete(key), lackChange(patch, member, false));
     const isSame =
       kind === Member.ORIGINAL || (given ? own !== undefined && Object.is(ownValue(given, field), own) : isInherited);
+    lackChange(patch, member, !isSame, isEarlier);
     // Nothing would call it.
     if (!isSame && typeof own === "function" && given && Object.hasOwn(given, "value") && typeof value !== "function")
       return field === "value" ? warnOfMissed(key, owner) : missChange(o, key, given, owner);
     if (unpatched.has(held)) return void (isSame && put(isInherited ? undefined : { [field]: own }));
     if (isSame) return void missed.get(o)?.delete(key);
+    // Bun's modules take another course unless these are their own, so no proxy may stand for them.
+    if (
+      path.endsWith("prototype") &&
+      /^(_|(open|write|assignSocket|addRequest|createConnection|createSocket)$)/.test(String(key))
+    )
+      return missChange(o, key, given, owner, IMPLICIT_SIGNS);
+    if (path === "Assert.prototype") return missChange(o, key, given, owner);
     // These are compared by identity.
     if (typeof own !== "function" || isClassName(String(key)) || key === "constructor")
       return path.endsWith("prototype") ? missChange(o, key, given, owner) : warnOfMissed(key, owner);
@@ -1770,11 +1829,11 @@ function bridge(roots, units, open) {
 
   /** By object and key: the descriptor, the name of the object, and whether the texts so far have been searched. */
   const missed = new Map();
-  /** Those that no text so far has. */
-  const absentWords = new Set();
-  let [hasText, hasUnknownText, hasNewMisses] = [false, false, false];
-  function missChange(o, key, given, owner) {
-    entryOf(missed, o, new Map()).set(key, { given, owner, isSearched: false, signs: undefined });
+  /** By word, whether a text so far has it. */
+  const knownWords = new Map();
+  let [textCount, hasUnknownText, hasNewMisses] = [0, false, false];
+  function missChange(o, key, given, owner, signs) {
+    entryOf(missed, o, new Map()).set(key, { given, owner, isSearched: false, signs });
     if (((hasNewMisses = true), overwritten)) binding.pollAfter(2);
   }
   /** The language looks these up by itself, as it does symbols. */
@@ -1796,8 +1855,8 @@ function bridge(roots, units, open) {
   function hasSign(words, text) {
     if (hasUnknownText) return words.length > 0;
     if (text !== undefined) return words.some(word => binding.hasWord(word, text));
-    if (absentWords.size > 256) absentWords.clear();
-    return words.some(word => !absentWords.has(word) && (binding.hasWord(word, undefined) || !absentWords.add(word)));
+    if (knownWords.size > 256) knownWords.clear();
+    return words.some(word => knownWords.getOrInsertComputed(word, () => binding.hasWord(word, undefined)));
   }
   /** Those of core-js do what the engine's do. */
   function isPolyfill(key, given) {
@@ -1817,8 +1876,10 @@ function bridge(roots, units, open) {
   let switchesToWait = 1;
   /** Takes a text that is about to run, or null for what other code has evaluated. Nothing tells of that, so it is searched ever more rarely. */
   function searchMissed(text) {
-    if (typeof text === "string") ((hasText = true), absentWords.clear());
-    if (!missed.size || !hasText || !(hasNewMisses || text !== undefined)) return;
+    if (typeof text === "string" && ++textCount)
+      for (const [word, isFound] of knownWords) knownWords.set(word, isFound || binding.hasWord(word, text));
+    if (text === null && hasNewMisses) text = undefined;
+    if (!missed.size || !textCount || !(hasNewMisses || text !== undefined)) return;
     ((hasNewMisses = false), binding.pollAfter(0));
     for (const [o, members] of missed) {
       for (const [key, it] of members) {
@@ -1846,10 +1907,17 @@ function bridge(roots, units, open) {
     };
   /** By object and key, what is to be done once there is other code. */
   const laterChanges = new Map();
-  function changeLater(o, key, change) {
+  function changeLater(o, key, given, change) {
     const changes = entryOf(entryOf(laterChanges, o, new Map()), key, []);
-    // The last few may only be of its attributes.
-    if (changes.push(change) > 4) changes.shift();
+    if (changes.push({ given, change }) < 32) return;
+    // Those behind it only change its attributes.
+    const at = changes.findLastIndex(
+      ({ given }) => !given || Object.hasOwn(given, "value") || Object.hasOwn(given, "get"),
+    );
+    laterChanges.get(o).set(
+      key,
+      changes.filter((_, n) => n === at || n > Math.max(at, 24)),
+    );
   }
   /** These keep what they are given in variables of their module. "joinCopies" has those of the network. */
   const SETTERS = [
@@ -1991,23 +2059,26 @@ function bridge(roots, units, open) {
   const poll = () => (pollSettings(), searchMissed(null));
   const expectCode = (keepsWrappers, text) => (binding.expectCode(keepsWrappers), expectChanges(text));
   /** The seal only refuses a change silently if evaluated text has been given the built-in. */
-  const expectModuleText = text => ((textChangesBuiltin = true), expectChanges(text));
+  function expectModuleText(text) {
+    ((textChangesBuiltin = true), expectChanges(text));
+    // AOT has locked the engine's already, so only the text tells of this. It has to be a statement at the top of the file.
+    const freezes =
+      text.includes("ze(Object.prototype)") && /^( {2})?Object\.freeze\(Object\.prototype\);$/m.test(text);
+    if (open && freezes) warnOfFreezing(Object.prototype);
+  }
   let [hasVM, expectsScripts] = [false, false];
   const expectScripts = () => void (expectsScripts ||= (request(Op.SHARE, process, true), true));
   function expectChanges(text) {
     if (open && !overwritten) {
       (nameAll(), (staticModules = request(Op.SHARE, process)), followAll());
       for (const members of laterChanges.values())
-        for (const changes of members.values()) for (const change of changes) change();
+        for (const changes of members.values()) for (const { change } of changes) change();
       (laterChanges.clear(), unpaired.push([""]), pairAll());
     }
     if (hasVM) expectScripts();
     if (!open) return;
     searchMissed(text);
     if (text?.includes("STATUS_CODES") || text?.includes("METHODS")) binding.expectElements();
-    // AOT has locked the engine's already, so nothing tells whether this runs.
-    if (text?.includes("freeze(Object.prototype)") && !unlessThrown(Op.RESTRICT, Object.prototype))
-      warnOnce("statically compiled code does not see that other code freezes Object.prototype");
   }
   /** By path, those that system/process.js calls. The engine's code may replace them with functions that call that file's. */
   const processMethods = new Map();
@@ -2137,7 +2208,12 @@ function bridge(roots, units, open) {
     let d = Reflect.getOwnPropertyDescriptor(o, key);
     const isKept =
       former && d?.configurable === false && Object.is(former === Former.LAZY ? null : old, d.get ?? d.value);
-    if (isKept && Object.isSealed(o) && (d.writable !== false || Object.isFrozen(o))) return passState(o, "");
+    // Otherwise it would be taken for a replacement, which these do not take.
+    const isFixed = () =>
+      o === globalThis ||
+      needsRealReceiver(o, key) ||
+      (places.get(o)?.[1].endsWith(".prototype") && !twins.includes(o));
+    if (isKept && isFixed() && Object.isSealed(o)) return passState(o, "");
     if (old === INHERITED) {
       if (!hasNativeValue(o, key) || nativeValues[key] === o[key]) return;
       d = { value: o[key], writable: true, configurable: true };
@@ -2167,6 +2243,8 @@ function bridge(roots, units, open) {
       return;
     }
     const place = twins.includes(o) ? undefined : places.get(o);
+    // Each has its own copy of a patch.
+    if (place && former === Former.ABSENT && typeof given === "function" && isHeldBack(place, key)) return;
     const own = place && unlessThrown(Op.OWN_VERSION, process, ...place);
     // That request may have made it a twin.
     const isKnown = !place || followedBuiltins.has(o) || twins.includes(o);
@@ -2190,6 +2268,9 @@ function bridge(roots, units, open) {
     if (former === Former.ABSENT && first === undefined) entryOf(additions, o, new Set()).add(key);
     const wasAdded = !d && additions.get(o)?.delete(key);
     const taken = tell(holder);
+    // Nothing else tells of the length of a list.
+    if (!d && Array.isArray(o) && o !== Array.prototype)
+      request(Op.CHANGED, holder, "length", Former.DATA, undefined, "value", o.length, "writable", true);
     const isOver = taken !== Taken.AS_GIVEN || wasAdded || (!d && first === Former.ABSENT);
     isOver ? earlier.delete(key) : entryOf(earlier, key, former);
     if (o === globalThis && taken === Taken.NOT) binding.followGlobal(key, false);
@@ -2198,12 +2279,21 @@ function bridge(roots, units, open) {
       (timerReplacements.add(d.value), SPECIAL.add(d.value));
     if (holder !== o && first === undefined) unlessThrown(Op.ACCEPT, process, place[0].split("/")[0], key);
   }
+  function warnOfFreezing(o) {
+    if (!isQuiet() && !(o && unlessThrown(Op.RESTRICT, o)))
+      warnOnce("statically compiled code does not see that other code has frozen or sealed a built-in");
+  }
   /** An object has got another prototype, or without a key, can no longer be extended. */
   function passState(o, key) {
+    // Asking for the library's version would make that.
+    if (!key && places.has(o) && !twins.includes(o) && !followedBuiltins.has(o)) return warnOfFreezing();
     const own = places.has(o) && !twins.includes(o) && unlessThrown(Op.OWN_VERSION, process, ...places.get(o));
     const holder = own || ((followedBuiltins.has(o) || twins.includes(o)) && o);
     if (!holder) return;
-    if (!key) return void request(Op.RESTRICT, holder, Object.isSealed(o), Object.isFrozen(o));
+    if (!key && (o === Math || o === JSON || o === Reflect))
+      return void request(Op.RESTRICT, holder, Object.isSealed(o), Object.isFrozen(o));
+    // The system library sets up its modules and their subclasses later than Bun does, and would fail to.
+    if (!key) return warnOfFreezing(holder);
     // Bun links the prototypes of `process` and of its streams late.
     if (o === processPrototype || isOwnFunction(Reflect.getPrototypeOf(o))) return;
     // Only the engine has instances of such a class.
@@ -2259,6 +2349,7 @@ function bridge(roots, units, open) {
     f = adapted.get(f) ?? f;
     if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
+    if (f === runScript && scriptTexts.has(self)) (expectChanges(scriptTexts.get(self)), scriptTexts.delete(self));
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
@@ -2605,8 +2696,9 @@ function bridge(roots, units, open) {
     new(F, ...args) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
-      if (EVALUATORS.has(F)) expectTexts(...args);
+      if (EVALUATORS.has(F)) expectSources(args, F !== Script);
       const made = new F(...withBodies(F, args));
+      if (F === Script && typeof args[0] === "string") scriptTexts.set(made, args[0]);
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
       return made;
     },
@@ -2731,7 +2823,6 @@ function bridge(roots, units, open) {
     /** Apart from these members, which programs often replace. The last is for the package "colors". */
     const FOR_OTHER_CODE = new Map([
       [globalThis, ["Promise"]],
-      [JSON, ["parse", "stringify"]],
       [String.prototype, ["bold"]],
     ]);
     /** Comes behind a change that the engine has not made. */
@@ -2741,8 +2832,9 @@ function bridge(roots, units, open) {
       // Only its attributes change. Or a package disguises the functions that it has wrapped, as Sentry and zone.js do.
       if ((given && d && !field) || (o === Function.prototype && key === "toString")) return;
       const isFirst = () => [ownValue(d, field), replaced.get(o).get(key) ?? o].some(x => Object.is(x, given[field]));
-      if (isOriginal || (given ? d && isFirst() : !d)) missed.get(o)?.delete(key);
-      else missChange(o, key, given);
+      const isSame = isOriginal || (given ? d && isFirst() : !d);
+      isSame ? missed.get(o)?.delete(key) : missChange(o, key, given);
+      lackChange(patchAt(nameOfHolder(o).split(".")[0]), String(key), !isSame);
     }
     const { bind } = Function.prototype;
     let evaluate;
@@ -2922,7 +3014,12 @@ function bridge(roots, units, open) {
       listOfMembers,
       followVersion: withoutSearch(followVersion),
       isInPair: withoutSearch((id, key) => key in pairs[id][0]),
-      memberOfPair: (id, key) => pairs[id][0][key],
+      hasInPair(id, key, value) {
+        const [o, , path] = pairs[id];
+        // The getters of a prototype take an instance.
+        if (path.endsWith("prototype") && Reflect.apply(__lookupGetter__, o, [key])) return false;
+        return [o[key]].includes(value);
+      },
       missPrototype: id => warnOfMissed("__proto__", nameOfPair(id)),
       warnOfSealed: key => void (textChangesBuiltin && warnOfChange(key)),
       contextSteps: made => contextSteps.get(made.context),
@@ -3233,14 +3330,14 @@ function bridge(roots, units, open) {
             warnOnce("an API that has already copied a sparse array does not see a new element of Array.prototype");
         }
         if (FOR_OTHER_CODE.get(o)?.includes(key)) {
-          if (!overwritten) return changeLater(o, key, () => OPERATIONS.changeMember(o, key, given));
+          if (!overwritten) return changeLater(o, key, given, () => OPERATIONS.changeMember(o, key, given));
           if (given && isPolyfill(key, given)) given = { ...given, value: firstAt(o, key) };
         } else if (
           o === Object.prototype ||
           (!isSetting && kept.has(o === globalThis ? (replaced.get(o).get(key) ?? 0) : isOriginal() && o))
         ) {
           // Reading a descriptor takes requests, and other code may never come.
-          if (!overwritten) return changeLater(o, key, () => keepMember(o, key, given, isOfLibrary));
+          if (!overwritten) return changeLater(o, key, given, () => keepMember(o, key, given, isOfLibrary));
           // Other code may have replaced it too.
           const first = firstValues.get(o)?.get(key);
           const value = given && ownValue(given, "value");
@@ -3280,7 +3377,7 @@ function bridge(roots, units, open) {
         }
         if (isMade) (overwritten ? missed : laterChanges).get(o)?.delete(key);
         else if (overwritten) keepMember(o, key, given, isOfLibrary);
-        else changeLater(o, key, () => keepMember(o, key, given, isOfLibrary));
+        else changeLater(o, key, given, () => keepMember(o, key, given, isOfLibrary));
         if (o === globalThis && key === "fetch") mirrored[0].last.set(key, ownMember(o, key));
         // A program may go through ever new names.
         const isGone = !given && !isStatic(o) && additions.get(o)?.size > 256 && additions.get(o).delete(key);

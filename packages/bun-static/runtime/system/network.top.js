@@ -5,7 +5,10 @@ function $newForAll(C, options) {
 /** Makes members of a module that get their values when they are first read. */
 function $lazyMembers(exports, keys, valueOf) {
   for (const key of keys) {
+    // It has the value if the module has been sealed, so that the accessor stays.
+    let kept;
     function set(value) {
+      if (this === exports && !Object.isFrozen(exports)) kept = { value };
       Reflect.defineProperty(this, key, {
         __proto__: null,
         value,
@@ -15,7 +18,7 @@ function $lazyMembers(exports, keys, valueOf) {
       });
       return value;
     }
-    const get = $prelude.makerOfMember(() => set.call(exports, valueOf(key)));
+    const get = $prelude.makerOfMember(() => set.call(exports, (kept ??= { value: valueOf(key) }).value));
     Object.defineProperty(exports, key, { __proto__: null, get, set });
   }
 }
@@ -89,7 +92,8 @@ function $classOfServers(key, Ours) {
   function value(o) {
     return test.call(this, o) || (this === Real && o instanceof Ours);
   }
-  return Object.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true });
+  // Other code may have frozen it.
+  return (Reflect.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true }), Real);
 }
 /** What a constructor returns for arguments that only the engine's takes. The members of subclasses are copied. */
 function $madeByEngine(key, args, target, Ours) {

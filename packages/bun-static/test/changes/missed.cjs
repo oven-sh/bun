@@ -6,6 +6,7 @@ const o = {
   toJSON: Date.prototype,
   valueOf: Boolean.prototype,
   hypot: Math,
+  parse: JSON,
   extra: Object.prototype,
   sort: URLSearchParams.prototype,
   WeakSet: globalThis,

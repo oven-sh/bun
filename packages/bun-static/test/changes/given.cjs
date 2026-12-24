@@ -7,7 +7,6 @@ const querystring = require("node:querystring");
 const tty = require("node:tty");
 const util = require("node:util");
 
-const { parse } = JSON;
 function change(n) {
   fs.added = () => n;
   fs.promises.added = { n };
@@ -22,7 +21,6 @@ function change(n) {
       return this.constructor.name + n;
     };
   }
-  JSON.parse = text => parse(text) + n;
   globalThis.Promise = class extends Promise {
     static added = n;
   };
@@ -37,12 +35,10 @@ const TEXTS = [
   "[require('net').Socket, require('bun:sqlite').Database, Response, Intl.NumberFormat].map(C => C.added + new C().added?.())",
   "require('tty').WriteStream.prototype.added()",
   "new Bun.Glob('*').added()",
-  "JSON.parse('10')",
   "Promise.added",
 ];
 const show = () => console.log(TEXTS.map(text => require(process.argv[2])(text)).join(" "));
 (change(1), show());
 (change(2), show());
 (delete fs.added, delete net.Socket.prototype.added, delete http.STATUS_CODES[499], http.METHODS.pop());
-JSON.parse = parse;
 show();

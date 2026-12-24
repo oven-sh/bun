@@ -18,6 +18,7 @@ async function run(cwd: string, ...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+const UNFROZEN = "warn: statically compiled code does not see that other code has frozen or sealed a built-in\n";
 const unseen = (name: string, key: string) =>
   `warn: code that is not statically compiled does not see what the program has done to "${key}" of ${name}\n`;
 
@@ -50,6 +51,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["untouched.cjs", `${DISK} ${PARTS}`],
     ["agent.cjs", `${DISK} ${OPEN}`],
     ["derived.cjs", PARTS],
+    ["harmless.cjs", `${DISK} ${PARTS}`],
     ["polyfills.cjs", PARTS],
     ["polyfills.cjs", OPEN],
     ["restored.cjs", PARTS],
@@ -132,7 +134,9 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       const expected = await run(`${cwd}`, bunExe(), entry, plugin, name, key, form);
       expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
       const stderr =
-        key === "WriteStream" || /graceful|restored|uncalled/.test(form) ? "" : unseen("node:" + name, key);
+        (key === "WriteStream" || /graceful|restored|uncalled/.test(form) ? "" : unseen("node:" + name, key)) +
+        // These two also freeze the module.
+        (key === "ReadStream" || key === "createServer" ? UNFROZEN : "");
       expect(await run(`${cwd}`, `${cwd}/main`, plugin, name, key, form)).toEqual({ ...expected, stderr });
     }
   }, 600_000);
@@ -173,6 +177,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         ["Array.prototype", "flat", "[].flat()"],
         ["Date.prototype", "toJSON", "JSON.stringify(new Date())"],
         ["Math", "hypot", "Math.hypot()"],
+        ["JSON", "parse", "JSON.parse('1')"],
         ["Boolean.prototype", "valueOf", "+new Boolean()"],
         ["Object.prototype", "extra", "({}).extra"],
         ["URLSearchParams.prototype", "sort", "new URLSearchParams().sort()"],
@@ -201,6 +206,38 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     },
     600_000,
   );
+
+  test("a patch that both have is made in both", async () => {
+    using cwd = tempDir("bun-static-changes", { "run.cjs": "module.exports = text => eval(text);" });
+    const entry = join(import.meta.dir, "changes/guarded.cjs");
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", DISK, ...PARTS.split(" ")];
+    expect(await run(`${cwd}`, ...build, "--check")).toMatchObject({ exitCode: 0 });
+    for (const patch of ["markFirst", "markLast", "markOfModule", "original", "method", "open"])
+      for (const when of ["early", "late"]) {
+        const result = await run(`${cwd}`, "./main", `${cwd}/run.cjs`, patch, when);
+        expect(result, `${patch} ${when}`).toMatchObject({ stdout: "patched patched\n", exitCode: 0 });
+      }
+    const stderr = unseen("Math", "hypot");
+    expect(await run(`${cwd}`, "./main")).toEqual({ stdout: "", stderr, exitCode: 0 });
+  }, 600_000);
+
+  test("the system library still loads once other code has frozen its classes", async () => {
+    using cwd = tempDir("bun-static-changes", {
+      "main.cjs": `const { Readable } = require("node:stream");
+        require(process.argv[2]);
+        console.log(require("node:zlib").createGzip() instanceof Readable, require("node:https").createServer().listening);`,
+    });
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, ...PARTS.split(" ")];
+    expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+    await Bun.write(
+      `${cwd}/plugin.cjs`,
+      `require("https").createServer(), require("zlib");
+      [require("stream").Transform.prototype, require("net").Socket.prototype, require("tls")].forEach(o => Object.freeze(o));
+      Object.seal(require("fs").Stats.prototype);`,
+    );
+    const stderr = UNFROZEN;
+    expect(await run(`${cwd}`, "./main", `${cwd}/plugin.cjs`)).toEqual({ stdout: "true false\n", stderr, exitCode: 0 });
+  }, 600_000);
 
   test("those of code from the disk that a sealed program does not see", async () => {
     using cwd = tempDir("bun-static-changes", { "main.cjs": "require(process.argv[2]);" });

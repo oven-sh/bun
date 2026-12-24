@@ -19,13 +19,14 @@ Object.defineProperty(require("node:fs"), queue, { get: () => [] });
 run("queue => require('fs')[queue] || Object.defineProperty(require('fs'), queue, { get: () => [] })")(queue);
 
 const file = process.argv[2] + ".cjs";
-require("node:fs").writeFileSync(file, "Object.assign(require('http').STATUS_CODES, { 200: 'Fine', 499: 'Gone' })");
+require("node:fs").writeFileSync(
+  file,
+  "Object.assign(require('http').STATUS_CODES, { 200: 'Fine', 499: 'Gone' }), require('http').METHODS.splice(3)",
+);
 require(file);
-console.log(http.STATUS_CODES[200], http.STATUS_CODES[499]);
+console.log(http.STATUS_CODES[200], http.STATUS_CODES[499], [...http.METHODS]);
 
-run("Object.freeze(Set.prototype), Object.freeze(globalThis), 0");
-console.log(Object.isFrozen(Set.prototype), Object.isFrozen(globalThis));
-run("Object.freeze(Math), Object.seal(require('querystring')), Object.preventExtensions(require('fs'))");
-for (const o of [Math, require("node:querystring"), require("node:fs")])
+run("Object.freeze(Math), Object.seal(JSON), Object.preventExtensions(Reflect)");
+for (const o of [Math, JSON, Reflect])
   console.log(Object.isFrozen(o), Object.isSealed(o), Reflect.set(o, "added", 1), o.added);
-console.log(Math.max(1, 2), typeof require("node:fs").ReadStream, require("node:fs").existsSync(file));
+console.log(Math.max(1, 2));

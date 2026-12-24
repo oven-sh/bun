@@ -97,7 +97,7 @@ function pairModule(name, path, id, standIn) {
   "use rare";
   hasOtherCode = true;
   // These keep their state in their members.
-  if (["node:cluster", "node:domain"].includes(name) || (name === "node:module" && path !== "builtinModules")) return;
+  if (["node:cluster", "node:domain", "node:module"].includes(name)) return;
   startPair($any({ __proto__: null, name, path, id, standIn, first: $create(null), told: $create(null) }), false);
 }
 /** What has just been made has no changes yet, and may be about to get one of the engine's. */
@@ -189,11 +189,12 @@ function tellOfMembers(o, pair) {
     const isPlain = hasValue(d) && Object(d.value) !== d.value && typeof d.value !== "symbol";
     const line = isPlain ? `${typeof d.value} ${d.value}\n` : "";
     const isListed = typeof key === "string" && listed.includes(`\n${key} ${line}`);
-    if (isListed ? isOfProgram(d.value ?? d.get ?? d.set) : isChangeOfProgram(pair, key, d)) tellOfMember(pair, key, d);
+    if (isListed ? isOfProgram(d.value ?? d.get ?? d.set) : isChangeOfProgram(pair, key, d))
+      tellOfMember(pair, key, d, true);
   }
   const methods = listed.split("\n").filter(line => line.endsWith(" function"));
   for (const key of pair.path ? methods.map(line => line.split(" ")[0]) : Object.keys(pair.first))
-    if (!(key in o) && engine("isInPair", pair.id, key)) tellOfMember(pair, key, undefined);
+    if (!(key in o) && engine("isInPair", pair.id, key)) tellOfMember(pair, key, undefined, true);
 }
 function isOfProgram(f) {
   if (typeof f !== "function" || $is(f, "host")) return false;
@@ -218,10 +219,10 @@ function isChangeOfProgram({ name, first, id }, key, d) {
     typeof d.value !== "symbol" &&
     key !== "name" &&
     key !== "length" &&
-    !sameValueZero(d.value, engine("memberOfPair", id, key))
+    !engine("hasInPair", id, key, d.value)
   );
 }
-function tellOfMember(pair, key, d) {
+function tellOfMember(pair, key, d, isEarlier) {
   "use shared";
   "use rare";
   const x = d && (d.value ?? d.get);
@@ -233,7 +234,7 @@ function tellOfMember(pair, key, d) {
       : was !== undefined
         ? x === was
         : isOwn && key in pair.told;
-  d || key in pair.first ? (pair.told[key] ??= $create(null)) : delete pair.told[key];
+  d || key in pair.first || was !== undefined ? (pair.told[key] ??= $create(null)) : delete pair.told[key];
   // Merely loading graceful-fs wraps `close`, to serve its own queue. One that other code loads does so for itself.
   const isHarmless =
     isOfProgram(x) &&
@@ -242,7 +243,7 @@ function tellOfMember(pair, key, d) {
     heldMember(objectOnly(x), Symbol.for("graceful-fs.previous"))?.value === pair.first[key];
   const isOriginal = isHarmless || (isFirst && !isOfProgram(x));
   const kind = isOriginal ? Member.ORIGINAL : isOwn ? Member.OF_LIBRARY : Member.CHANGED;
-  engine("takeMember", pair.id, key, d && fromDescriptor(d), kind);
+  engine("takeMember", pair.id, key, d && fromDescriptor(d), kind, isEarlier);
 }
 function reparentVersion(o, proto) {
   "use rare";
@@ -266,7 +267,7 @@ function changePaired(o, key, given) {
     }
     pair.told[key] = { __proto__: null, was: old && (old.value ?? old.get) };
   }
-  if (!isTaken) tellOfMember(pair, key, d);
+  if (!isTaken) tellOfMember(pair, key, d, false);
   else if (!d) delete pair.told[key];
 }
 function takeStream(key, stream) {

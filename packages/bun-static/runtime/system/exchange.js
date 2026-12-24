@@ -336,9 +336,12 @@ function sweep() {
   sweeper = neglected.length ? inBackground(sweep, time) : undefined;
 }
 
-/** Those that have no response yet, and those that wait for their turn. */
+/** Those whose response or body is awaited, and those that wait for their turn. */
 let waiting = 0;
 const queued = [];
+function startQueued() {
+  while (queued.length && waiting < MAX_WAITING) queued.shift().hear("turn");
+}
 
 const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3, 4, 5, 6];
 /** The feed of the stream of a response. */
@@ -526,12 +529,20 @@ class Exchange {
   }
   turn() {
     if (waiting >= MAX_WAITING) return queued.push(this);
-    (waiting++, (this.hasTurn = true));
-    this.connect(true);
+    (this.takeTurn(), this.connect(true));
+  }
+  takeTurn() {
+    if (!this.hasTurn) (waiting++, (this.hasTurn = true));
   }
   endTurn() {
     if (this.hasTurn) (waiting--, (this.hasTurn = false));
-    while (queued.length && waiting < MAX_WAITING) queued.shift().hear("turn");
+    startQueued();
+  }
+  /** Only the program can move this on. If it reads at once, no other starts. */
+  offerTurn() {
+    if (!this.hasTurn) return;
+    (waiting--, (this.hasTurn = false));
+    if (queued.length) $prelude.soon(startQueued);
   }
   connect(mayReuse) {
     const [{ url, unix, proxies, pool }, { keepsAlive }] = [this.plan, this];
@@ -679,7 +690,7 @@ class Exchange {
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
-    link.allow(0);
+    (link.allow(0), this.offerTurn());
   }
   /** Whether nothing waits for the body. */
   get isNeglected() {
@@ -808,7 +819,7 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => this.hold(false);
+    this.source.onRelease = () => (this.hold(false), this.offerTurn());
     this.source.onWaitForEnd = () => {
       if (this.failure) this.endSoon();
       if (this.link?.dozer) this.wake();
@@ -825,7 +836,7 @@ class Exchange {
         !!this.firstURL,
       ),
     );
-    this.endTurn();
+    if (this.stage !== DONE) this.offerTurn();
     if (status === 101 && this.streams) this.startUpload();
   }
   follow(status, location, isClean) {
@@ -958,6 +969,10 @@ class Exchange {
     if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
     return this.coding ? this.decode(bytes) : bytes;
   }
+  /** Any other body may be a stream of events, which no request should wait for. */
+  get shouldEnd() {
+    return this.source.isConsumed || (!this.isChunked && this.left < Infinity);
+  }
   get hasDecoded() {
     return !!(this.firstPiece || this.decoder?.hasMore);
   }
@@ -990,6 +1005,7 @@ class Exchange {
     }
     if (link?.missed) this.wake();
     else if (this.link && this.isPaused) this.resume();
+    if (this.link?.user === this && source.lock && this.shouldEnd) this.takeTurn();
   }
   endSoon() {
     react(SETTLED, () => this.deliver());

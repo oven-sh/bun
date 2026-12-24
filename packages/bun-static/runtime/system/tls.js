@@ -370,6 +370,7 @@ class SecureHandle extends Handle {
     if (isSession && !this.#isServer) this.finishEvent();
   }
   onFailure(error) {
+    if (this.reader?.readRest() && !this.isOpen) return;
     this.handlers.error(this, error);
   }
   #owesFailure(errno) {

@@ -2688,6 +2688,11 @@ static struct us_socket_t *ssl_dispatch_read(struct us_socket_t *s, char *output
   return us_dispatch_data(s, output, read);
 }
 
+/* See LIBUS_INPUT_ENDS. Returns whether the socket is left. */
+static int ssl_finish_input(struct us_socket_t *s) {
+  return us_internal_admits(s->group->loop, &s->p, LIBUS_INPUT_ENDS) ? 1 : !ssl_gone(s);
+}
+
 /* The flight that SSL_read sealed stays held across the report, so what the owner writes there leaves with it. NULL once `s` is gone. */
 static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                          int retry_parked_write) {
@@ -2725,6 +2730,7 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
     s = ssl_dispatch_read(s, output, read);
     if (!s || ssl_gone(s)) return NULL;
   }
+  if (!ssl_finish_input(s)) return NULL;
   s->ssl_fatal_error = 1;
   if (has_reason) {
     us_dispatch_handshake(s, 0, us_ssl_protocol_error(reason));
@@ -2868,6 +2874,7 @@ restart:
             s = ssl_dispatch_read(s, output, read);
             if (!s || ssl_gone(s)) return NULL;
           }
+          if (!ssl_finish_input(s)) return NULL;
           /* close_notify only closed the PEER's write side; when it rides in
            * the same flight as its Finished, the loop tail below is never
            * reached and a parked write would be destroyed with the socket. */

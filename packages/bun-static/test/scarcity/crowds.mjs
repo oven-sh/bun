@@ -7,6 +7,7 @@ import tls from "node:tls";
 import { peak } from "./peak.mjs";
 
 const [kind, hostname] = [process.argv[2], "127.0.0.1"];
+const keys = process.env.KEYS ? JSON.parse(process.env.KEYS) : undefined;
 const kept = [];
 const megabytes = count => new Uint8Array(count << 20).fill(1);
 const size = () => parseInt(readFileSync("/proc/" + process.pid + "/status", "utf8").split("RssAnon:")[1]) >> 10;
@@ -30,13 +31,13 @@ const listen = server => server.listen(0, hostname, () => console.log(server.add
 if (kind === "serve") {
   const respond = request => new Response(answer(new URL(request.url).pathname));
   const fetch = request => (request.method === "GET" ? respond(request) : request.text().then(() => respond(request)));
-  console.log(Bun.serve({ port: 0, hostname, http2: true, idleTimeout: 100, fetch }).port);
+  console.log(Bun.serve({ port: 0, hostname, http2: true, tls: keys, idleTimeout: 100, fetch }).port);
 } else if (kind === "http3") {
   async function fetch(request) {
     if (request.method === "GET") return new Response(answer(new URL(request.url).pathname));
     return (open++, new Response("<" + (await request.blob()).size + ">"));
   }
-  console.log(Bun.serve({ port: 0, hostname, http3: true, tls: JSON.parse(process.env.KEYS), fetch }).port);
+  console.log(Bun.serve({ port: 0, hostname, http3: true, tls: keys, fetch }).port);
 } else if (kind === "tls") {
   let failures = 0;
   // All clients go on with their handshakes while this waits for its standard input.
@@ -45,7 +46,7 @@ if (kind === "serve") {
     if (++open === +process.argv[3]) setTimeout(() => setImmediate(() => setImmediate(() => setImmediate(stall))), 1);
     else if (open > +process.argv[3]) console.log(failures);
   }
-  const server = tls.createServer(JSON.parse(process.env.KEYS));
+  const server = tls.createServer(keys);
   listen(server.on("connection", accept).on("tlsClientError", () => failures++));
 } else if (kind === "download") {
   async function download() {
@@ -72,7 +73,7 @@ if (kind === "serve") {
   }
   const receive = (stream, headers) =>
     headers[":method"] === "GET" ? respond(stream, headers) : stream.resume().on("end", () => respond(stream, headers));
-  const server = http2.createServer({ maxSessionMemory: 1000 });
+  const server = keys ? http2.createSecureServer(keys) : http2.createServer({ maxSessionMemory: 1000 });
   listen(server.on("connection", socket => (lastSocket = socket)).on("stream", receive));
 } else {
   function respond(request, response) {

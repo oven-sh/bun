@@ -4,6 +4,8 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
+import { Duplex } from "node:stream";
+import { connect as connectTLS } from "node:tls";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -53,6 +55,13 @@ function sessionOn(socket: net.Socket, window: number) {
   return { allow, send, until, ask };
 }
 
+/** Its end() does not end the socket. */
+function secure(below: net.Socket) {
+  const socket = new Duplex({ read() {}, write: (chunk, _, done) => void below.write(chunk, () => done()) });
+  below.on("data", chunk => socket.push(chunk));
+  return connectTLS({ socket, servername: "localhost", ca: tls.cert, ALPNProtocols: ["h2"] }).on("error", () => {});
+}
+
 describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])("crowds, --without %s", without => {
   let directory: ReturnType<typeof tempDir>;
   async function run(...cmd: string[]) {
@@ -79,12 +88,13 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       const options = { ...more, protocol: "http3", tls: { ca: tls.cert } } as const;
       return parseInt((await (await fetch("https://127.0.0.1:" + port + path, options)).text()).slice(1));
     }
+    const wrap = (socket: net.Socket) => ("KEYS" in env ? secure(socket) : socket);
     const ask =
-      kind === "http3" ? askByQuic : kind === "http" ? askOn.bind(null, connect()) : sessionOn(connect(), MB).ask;
+      kind === "http3" ? askByQuic : kind === "http" ? askOn.bind(null, connect()) : sessionOn(wrap(connect()), MB).ask;
     async function fill(size: number) {
       for (const step of [100, 200, 280, 335, size]) await ask("/fill/" + step);
     }
-    return { proc, connect, ask, askByQuic, fill, [Symbol.dispose]: () => proc.kill(9) };
+    return { proc, connect, wrap, ask, askByQuic, fill, [Symbol.dispose]: () => proc.kill(9) };
   }
 
   describe.each(["http2", "serve"])("HTTP/2 of %s", kind => {
@@ -117,9 +127,10 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await server.fill(370);
       expect(await waits(() => (socket.write(frame(DATA, 1, id, [1])), client.until(id, 1)))).toBe(true);
     }, 60_000);
-    async function startBehind() {
-      const server = await start(kind);
-      const socket = server.connect();
+    async function startBehind(env?: object) {
+      const server = await start(kind, env);
+      const below = server.connect();
+      const socket = server.wrap(below);
       const client = sessionOn(socket, 1000);
       const id = client.send("/bytes/1");
       await client.until(id, 1000);
@@ -129,7 +140,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         for (let size = 2000; size < 6000; size += 1000)
           await (answers.push(client.send("/count")), client.allow(id, 1000), client.until(id, size));
       }
-      return { ...server, socket, client, answers, keepAsking };
+      return { ...server, below, socket, client, answers, keepAsking };
     }
     test("lets windows overtake the requests that wait", async () => {
       using server = await startBehind();
@@ -145,6 +156,17 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         await once(server.socket[method](), "close");
         // After a reset, the first answer may end the session.
         expect(await server.ask("/open")).toBeGreaterThanOrEqual(method === "end" ? 4 : 1);
+      },
+      60_000,
+    );
+    test.each(["end", "failure"])(
+      "loses none of them to the %s of TLS",
+      async how => {
+        using server = await startBehind({ BUN_STATIC_MEMORY_MB: "400", KEYS: JSON.stringify(tls) });
+        await server.keepAsking();
+        how === "end" ? server.socket.end() : server.below.write("\x17\x03\x03\0\x20" + "a".repeat(32));
+        await once(server.below, "data");
+        expect(await server.ask("/open")).toBe(4);
       },
       60_000,
     );

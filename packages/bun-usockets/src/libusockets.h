@@ -631,6 +631,8 @@ struct us_poll_t;
 void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
 /* The doorman gets this in the place of is_broken, for us_socket_holds_frames, plus has_opened. */
 #define LIBUS_ABOUT_FRAMES 2
+/* And this when TLS has read its last data. It then delivers those frames, which may close the socket. */
+#define LIBUS_INPUT_ENDS 4
 /* Whether HTTP/2 is to hold back the requests and the data that it has read. If so, it gets empty data later.
  * has_opened is 1 if the peer has opened a stream since the last call, otherwise 0. */
 int us_socket_holds_frames(struct us_socket_t *s, int has_opened);

@@ -4,6 +4,8 @@
 static u64 pages_at_rest;
 // The last move has saved much until it ran out of credit, so another rest is worth its time. See cold.h.
 static B has_more_to_compress;
+// And nearly all strings were equal to others, so that merging saves more than sleep would. It has to change their holders, which must not be dormant.
+static B has_more_to_merge;
 // See dormant.h.
 NO_ROOT B is_rest_wanted, is_resting;
 OUTLINE f64 go_on_dozing(f64 now);

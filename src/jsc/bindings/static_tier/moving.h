@@ -240,6 +240,7 @@ public:
     u64 used = state.used_pages;
     for (u32 n : chosen | std::views::reverse) each_movable(n, [&](P p) { move(P_R(p), state.pages[n]); });
     has_more_to_compress |= i64_min(sparse_credit, text_credit) <= 0 && used + chosen.size() > state.used_pages + (2 << 20) / PAGE;
+    has_more_to_merge = text_credit <= 0 && used + chosen.size() > state.used_pages + (18 << 20) / PAGE;
   }
   void run(void) {
     // Caches have the addresses of their slots.

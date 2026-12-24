@@ -480,6 +480,8 @@ RARE B start_dormancy(void) {
 RARE void note_recent_cells(void) { if (Dormancy::takes_keys() && start_dormancy()) dormancy->note_recent(); }
 RARE void doze(void) {
   if (is_rest_wanted = false; dormancy) dormancy->end_rest();
+  // Another rest follows.
+  if (has_more_to_compress && has_more_to_merge) return;
   if (are_ages_forgotten && start_dormancy() && (!STRESSING || dormancy->has_stress_credit())) dormancy->doze();
 }
 // It has its own credit, so that other stress gets no less.

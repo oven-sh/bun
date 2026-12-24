@@ -175,7 +175,7 @@ NEVER_INLINE Level measure(int64_t coming)
     own += swapped;
     auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
     // A small process can do little about a group that others have filled.
-    level = { room - own, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > rivals, limit.bytes - room, queued };
+    level = { room - own, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > rivals, limit.bytes - room, queued, own };
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));

@@ -394,7 +394,11 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
 static void watchMemory(us_loop_t* loop)
 {
     // A process that has never used much of its memory has little to free.
-    if ((Memory::level.reserve > Memory::limit.bytes / 64 || loop->data.quic_head) && !Admission::pausedAt && Memory::isStale())
+    if ((Memory::level.reserve <= Memory::limit.bytes / 64 && !loop->data.quic_head) || Admission::pausedAt)
+        return;
+    // Each turn may just have had a look that does not collect.
+    static uint64_t lastSecond;
+    if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
 void followEngine()

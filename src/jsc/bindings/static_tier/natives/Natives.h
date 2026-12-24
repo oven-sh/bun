@@ -218,8 +218,8 @@ struct Level {
     int64_t left, reserve;
     // Whether this process ends if nothing is left.
     bool isFatal;
-    // Of what is used: the part that is not this process's, and the part of that in the buffers of sockets.
-    int64_t others { 0 }, queued { 0 };
+    // Of what is used: the part that is not this process's, the part of that in the buffers of sockets, and this process's.
+    int64_t others { 0 }, queued { 0 }, own { 0 };
     // How much more it gets once nothing is left, but slowly, as from swap.
     int64_t beyond { 0 };
     // What is left until the next limit. It is negative beyond all that are known.

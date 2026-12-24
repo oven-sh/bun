@@ -21,12 +21,15 @@ static MemoryLevel give_back(i64 coming) {
 // The latest one, and how many bytes have been asked about since.
 NO_ROOT MemoryLevel known_level;
 NO_ROOT i64 asked_bytes;
+// The least that the process has had since it has last collected for being idle.
+NO_ROOT i64 least_own;
 constexpr i64 PLENTY = 8l << 30;
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
+  least_own = i64_min(least_own, level.own);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
@@ -102,6 +105,7 @@ RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
+  least_own = i64_min(least_own, level.own);
   is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
@@ -164,6 +168,18 @@ RARE void relieve_for_clients(void) {
   if (lean.is_on) makes_room_beside_heap(2 * level_under_limit().reserve);
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
+// Without rest.h, garbage stays for as long as a program waits. Another process could take the memory, or the limit be lowered, faster than it would notice.
+// So it collects once if it has taken a quarter of what was left, and then mostly waits.
+static B is_idle_after_growth(void) {
+  NO_ROOT f64 spent;
+  NO_ROOT MonotonicTime since;
+  if (program.has_system || !known_level.reserve || known_level.left < 0 || known_level.own - least_own < i64_max(known_level.left / 3, known_level.reserve)) return since = {}, false;
+  auto now = MonotonicTime::now();
+  if (since && now < since + 1.5_s) return false;
+  auto from = std::exchange(since, now);
+  f64 before = std::exchange(spent, thread_time());
+  return from && spent - before < (now - from).milliseconds() / 50 && (least_own = known_level.own);
+}
 // Between two turns of the engine. The next allocation may be far off.
-RARE void check_and_collect(void) { if (check_memory(0); is_pressed && !has_finished) relieve_for_clients(); }
+RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
 static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, run_parser };

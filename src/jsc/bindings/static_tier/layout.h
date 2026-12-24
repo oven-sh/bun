@@ -268,7 +268,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(iterator_symbol, "pSymbol.iterator") X(match_symbol, "pSymbol.match") X(replace_symbol, "pSymbol.replace") X(utf8_text, "sutf8") X(bound_text, "sbound ") X(length_key, "slength") \
   X(name_key, "sname") X(last_index_key, "slastIndex") X(get_key, "sget") X(set_key, "sset") X(value_key, "svalue") X(writable_key, "swritable") \
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \
-  X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") \
+  X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(words_key, "h$$words") X(is_signed_key, "h$$isSigned") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") \
   X(map_keys, "k$$values") X(set_keys, "k$$keys") X(weak_map_keys, "k$$weakMap") X(weak_set_keys, "k$$weakSet") X(cursor_keys, "k$$map $$table $$cursor") \
   X(generator_keys, "k$$frame $$ended $$running") X(promise_keys, "k$$state $$handled $$first $$value") \
   X(async_generator_keys, "k$$frame $$requests $$phase $$promise $$mode $$given") X(regexp_keys, "k$$pattern $$lastIndex $$program $$traits") \
@@ -343,7 +343,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_foreseen, writes) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
   X(dyn_array, writes) X(dyn_list, writes) X(dyn_flags, writes) X(dyn_own, writes) \
   X(dyn_put, writes) X(dyn_put_accessor, writes) X(dyn_remove, writes) X(dyn_close, writes) X(dyn_prototype, writes) X(dyn_set_prototype, writes) \
-  X(dyn_exotic, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_is_stopping, writes) X(host_stops_loop, writes) X(host_allow_timeouts, writes) X(host_cancel_stop, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \
+  X(dyn_exotic, writes) X(dyn_big_view, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_is_stopping, writes) X(host_stops_loop, writes) X(host_allow_timeouts, writes) X(host_cancel_stop, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \
   X(dyn_instanceof, writes) X(dyn_instanceof_at, writes) X(typed_get, reads) X(array_append, writes) X(array_find_integer, reads) X(re_back, reads) \
   X(bytes_move_within, writes) X(wasm_fill, writes) X(dyn_instance, writes) X(dyn_set_at, writes) X(dyn_offer, writes) X(dyn_drop_unheld, writes) X(dyn_used_pages, reads) X(dyn_buffer_pages, reads) X(dyn_private_fields, writes) X(dyn_offer_at, writes) X(dyn_define_at, writes) X(dyn_set, writes) X(dyn_delete, writes) \
   X(dyn_member, writes) X(dyn_spread, writes) X(dyn_assign, writes) X(dyn_entries, writes) X(dyn_define_plainly, writes) X(dyn_operate, writes) X(dyn_add, writes) X(dyn_is_constructor, reads) X(dyn_state, reads) \
@@ -366,7 +366,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
   X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
-  X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
+  X(typed_sort, writes) X(typed_sort_words, writes) X(typed_find_words, reads) X(typed_reverse_words, writes) X(typed_join_words, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
   X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 

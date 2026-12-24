@@ -120,7 +120,7 @@ class Copier {
     return (this.copies.set(x, copy), copy);
   }
   #object(x) {
-    if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
+    if (uncloneable?.has(x) || $isOfSQLite?.(x) || $prelude.partsOfProxy(x)) throw refusal();
     const special = this.special(x) ?? ($prelude.isNative(x) && this.#native(x));
     if (special) return this.#keep(x, special);
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));

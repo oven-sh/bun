@@ -1,11 +1,11 @@
 // clang-format off
-// The rows and the parameters of SQLite, for runtime/system/sqlite.js.
+// The rows and the parameters of SQLite, for sqlite.js and node-sqlite.js in runtime/system.
 
 namespace Databases = Natives::Databases;
 // As in sqlite.js.
-enum { WITH_BIGINTS = 1, AS_BYTES = 2, WITHOUT_HUGE = 4, AS_LIST = 8, ONE_ROW = 16 };
+enum { WITH_BIGINTS = 1, AS_BYTES = 2, WITHOUT_HUGE = 4, AS_LIST = 8, ONE_ROW = 16, ONLY_EXACT = 32 };
 
-// Undefined if it is too large for this heap.
+// Undefined if it is too large for this heap, or ONLY_EXACT for a number.
 static V value_of_column(const Databases::Column& c, u64 how) {
   using Type = Databases::Column::Type;
   if (c.type == Type::Null) return 1;
@@ -14,7 +14,7 @@ static V value_of_column(const Databases::Column& c, u64 how) {
     V bytes = new_bytes(U8_TAG, parts.bytes_prototype, c.size);
     return copy_bytes(DATA(bytes), c.type <= Type::Float ? (P)&c.integer : (P)c.bytes, c.size), bytes;
   }
-  if (c.type == Type::Integer) return how & WITH_BIGINTS ? new_bigint(c.integer) : i64_V(c.integer);
+  if (c.type == Type::Integer) return how & WITH_BIGINTS ? new_bigint(c.integer) : UNLIKELY(fabs((f64)c.integer) >= 0x1p53) && how & ONLY_EXACT ? 0 : i64_V(c.integer);
   if (c.type == Type::Float) return f64_V(purify(c.real));
   return !c.size ? P_V(EMPTY) : str_fits(c.size, WIDE) ? P_V(str_decode(c.bytes, c.size)) : 0;
 }

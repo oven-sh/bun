@@ -131,6 +131,25 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
   test("beside the engine", async () =>
     agrees({ "main.js": await Bun.file(join(import.meta.dir, "parts/engine.js")).text() }));
 
+  test.each(["views", "imports"])("%s start the engine only for what is unusual", async name => {
+    using directory = tempDir("bun-static-parts", {
+      "main.js": await Bun.file(join(import.meta.dir, `parts/${name}.js`)).text(),
+      "copier.cjs": `
+        var define = Object.defineProperty;
+        var describe = Object.getOwnPropertyDescriptor;
+        var namesOf = Object.getOwnPropertyNames;
+        module.exports = (from, to = {}, desc) => {
+          for (let key of namesOf(from))
+            define(to, key, { get: () => from[key], enumerable: !(desc = describe(from, key)) || desc.enumerable });
+          return to;
+        };`,
+    });
+    await build(directory, "--without", "inference", "--check");
+    for (const args of [[], ["unusual"]])
+      expect(await run(`${directory}/main`, ...args)).toEqual(await run(bunExe(), `${directory}/main.js`, ...args));
+    expect((await run("env", "BUN_STATIC_STATS=1", `${directory}/main`)).stderr).not.toContain("starting the engine");
+  });
+
   test("a count that overflows is no leak", async () => {
     using directory = tempDir("bun-static-parts", { "main.js": `console.log(Array(3e5).fill({}).length);` });
     await build(directory, "--without", "inference", "--check");

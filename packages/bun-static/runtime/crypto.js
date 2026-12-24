@@ -102,6 +102,8 @@ function getRandomValues(view) {
     view.byteLength <= 65536
   )
     randomized(bytesOf(view));
+  else if (__open && hasBigInts(view) && viewOnly(view.$$words).byteLength <= 65536)
+    randomized(bytesOf(viewOnly(view.$$words)));
   else fallBack(crypto.getRandomValues, crypto, view);
   return view;
 }

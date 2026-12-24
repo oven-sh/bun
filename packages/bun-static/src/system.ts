@@ -21,7 +21,7 @@ import {
 import type { PartOptions } from "./parts/front";
 import type { Precompiled } from "./parts/precompiled";
 import { symbolsIn } from "./parts/symbols";
-import { matchesInCode } from "./skim";
+import { findInCode, matchesInCode } from "./skim";
 import { applyEdits, type Edit } from "./sloppy";
 import { ProgramText } from "./text";
 
@@ -129,9 +129,19 @@ const COPIES_EXPORT = new RegExp(
   `\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS.map(after => after.source).join("|")})`,
   "g",
 );
+/** The same where the bundler has made one pattern of their variables. It is as long as what takes its place. */
+const COPIER_IN_PATTERN =
+  /\bgetOwnPropertyDescriptor: ([\w$]+)(?=[\w$,: ]* \} = Object[;,][^]{0,3000}?get: \(.{0,80},\s+enumerable: !\([\w$]+ = \1\()/g;
 /** With `cuts`, nothing of the program moves. */
 export function withSystemLibrary(program: string, system: SystemLibrary, cuts?: number[]) {
   const helper = `${SYSTEM_PREFIX}describeExport`;
+  const inPatterns = cuts ? matchesInCode(program, cuts, COPIER_IN_PATTERN) : findInCode(program, COPIER_IN_PATTERN);
+  const defaults = Array.from(inPatterns, ({ 0: { length }, 1: name, index }): Edit => [
+    index,
+    index + length,
+    `0:${name}=${helper}`,
+  ]);
+  if (defaults.length) program = applyEdits(program, defaults);
   if (!cuts) return system.source + replaceInCode(program, COPIES_EXPORT, () => helper);
   const edits = Array.from(matchesInCode(program, cuts, COPIES_EXPORT), ({ 0: { length }, index }): Edit => [
     index,

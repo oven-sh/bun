@@ -101,6 +101,13 @@ static void typed_sort(P view, u64 format) {
     else sort_in(items, [=] { sort_many(items, count); });
   });
 }
+// Of an Int32Array whose pairs are BigInts.
+static void typed_sort_words(P view, u64 is_signed) {
+  if (TAG(view) != I32_TAG) return;
+  std::span items((u64*)DATA(view), LEN(view) / 2);
+  auto flip = [&] { for (u64& x : items) x ^= is_signed << 63; };
+  flip(), sort_many(items.data(), items.size()), flip();
+}
 // Fills an Int32Array with the positions of as many strings, in their order.
 static void text_order(P order, P list) {
   struct Item { u64 start; R text; u32 position; } few[32];
@@ -156,6 +163,24 @@ static i64 typed_find(P view, u64 format, f64 x, i64 from, i64 step) {
     if (sizeof(T) > 1) return find_element(items, LEN(view), from, step, [=](T item) { return item == wanted; });
     return step > 0 ? find_byte((u8*)items, from, LEN(view), wanted, false) : find_byte((u8*)items, 0, from + 1, wanted, true);
   });
+}
+// These three are for the same arrays as typed_sort_words.
+static i64 typed_find_words(P view, u64 low, u64 high, i64 from, i64 step) {
+  u64 wanted = high << 32 | (u32)low;
+  return TAG(view) != I32_TAG ? -1 : find_element((u64*)DATA(view), LEN(view) / 2, from, step, [=](u64 item) { return item == wanted; });
+}
+static void typed_reverse_words(P view) {
+  if (TAG(view) == I32_TAG) std::ranges::reverse(std::span((u64*)DATA(view), LEN(view) / 2));
+}
+static P typed_join_words(P view, u64 is_signed) {
+  if (TAG(view) != I32_TAG || LEN(view) < 2) return EMPTY;
+  WTF::Vector<u8, 256> text;
+  for (u64 x : std::span((u64*)DATA(view), LEN(view) / 2)) {
+    char digits[21], *end = (is_signed ? std::to_chars(digits, digits + 20, (i64)x) : std::to_chars(digits, digits + 20, x)).ptr;
+    *end++ = ',';
+    text.append(std::span((const u8*)digits, end - digits));
+  }
+  return str_decode(text.span().data(), text.size() - 1);
 }
 // For a value that equals nothing with other bits.
 static i64 dyn_find(P list, V x, i64 from, i64 step) {

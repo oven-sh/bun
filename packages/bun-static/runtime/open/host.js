@@ -687,9 +687,14 @@ function shareEnvironment() {
         : ((variables[name] = value), true),
   };
 }
+let willShareEnvironment = false;
 addMembers("node:worker_threads", {
   get SHARE_ENV() {
-    return ($runtimeOnly(), shareEnvironment(), Symbol.for("nodejs.worker_threads.SHARE_ENV"));
+    $runtimeOnly();
+    // Only a worker of the engine can share them, and many programs that import this start none.
+    if (engineLeads) shareEnvironment();
+    else if (!willShareEnvironment) $push(changes, $any(["call", shareEnvironment, undefined]));
+    return ((willShareEnvironment = true), Symbol.for("nodejs.worker_threads.SHARE_ENV"));
   },
 });
 HOST["process.loadEnvFile"] = function loadEnvFile(path) {

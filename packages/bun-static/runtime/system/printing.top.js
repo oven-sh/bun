@@ -18,3 +18,6 @@ var $loggedTextOf;
 function $printToConsole(name, fd, values) {
   require("./messages").print(name, fd, values);
 }
+
+/** Set by node-sqlite.js, whose objects have native getters themselves. */
+var $isOfSQLite;

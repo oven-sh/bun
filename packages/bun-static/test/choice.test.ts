@@ -48,6 +48,8 @@ const DIE = "[1, 2, 3, 4, 5, 6]";
 const rolling = (dice: number) => `let rolls = 0; ${`for (const eyes of ${DIE}) `.repeat(dice)} rolls += eyes * n;`;
 const sweeping = (step: string) => `const seen = new Map([[n, { at: n }]]);
 setInterval(() => { for (const [key, entry] of seen) { ${step} if (Date.now() - entry.at > 9) seen.delete(key); } }, 9).unref();`;
+const QUERY = `import { Database } from "bun:sqlite"; const query = new Database().prepare("select 1 as x union select 2");`;
+const ROWS = `${QUERY} for (const row of query.all())`;
 const CLOSED = /^\d+ functions;/;
 const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
 const LONG_TEXT = `console.log("${"x".repeat(100_000)}".slice(-n));`;
@@ -223,6 +225,20 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       [],
       /in parts.*would start the engine/,
     ],
+    ...Object.entries({
+      "rows": `${ROWS} console.log(row.x * n);`,
+      "rows of node:sqlite": `import { DatabaseSync } from "node:sqlite";
+        for (const row of new DatabaseSync(":memory:").prepare("select 1 as x").iterate()) console.log(row.x);`,
+      "rows in a constant": `${QUERY} const rows = query.all(); for (const row of rows) console.log(row.x);`,
+      "rows of many queries": `${QUERY} for (let k = 0; k < n; k++) for (const row of query.all()) console.log(row.x);`,
+      "rows and one that passes parameters": `${ROWS} console.log(row.x); for (let k = 0; k < n; k++) query.run({ k });`,
+      "columns": `const quote = x => \`"\${x}"\`; ${ROWS} console.log(Object.values(row).map(quote).join());`,
+    }).map(([what, source]): [string, string, string[], RegExp] => [
+      `with fixed layouts and a loop over ${what} has it too`,
+      source,
+      [],
+      /in parts.*would start the engine/,
+    ]),
     [
       "with fixed layouts and a loop over its arguments has it too",
       `${CHILD} for (const word of process.argv) console.log(word === "-v");`,
@@ -332,6 +348,23 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       "entries that a timer changes": sweeping("entry.at *= n;") + answering("seen.size"),
       "what only the engine has": answering("new Bun.Transpiler().transformSync(body.code)"),
     }).map(([what, source]): [string, string, string[]] => [`that answers with ${what}`, source, []]),
+    ...Object.entries({
+      "has another loop": `${ROWS} console.log(row.x); for (let k = 0; k < n; k++) console.log(k);`,
+      "has a loop for each": `${STEPS + ROWS} console.log(step(x => x));`,
+      "searches for each": `${ROWS} console.log(process.argv.some(word => word === row.x));`,
+      "recurs for each": `const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)); ${ROWS} console.log(f(n));`,
+      "calls much for each": `const f = x => x * x + n, g = x => f(f(f(f(f(x))))), h = x => g(g(g(g(g(x)))));
+        ${ROWS} console.log(h(h(h(h(h(n))))));`,
+      "keeps a record for each": `const all = []; ${ROWS} all.push({ x: +row.x }); console.log(all.length);`,
+      "calls much for each query": `const f = x => x * x + n, g = x => f(f(f(f(f(x))))), h = x => g(g(g(g(g(x)))));
+        ${ROWS} console.log(row.x); for (let k = 0; k < n; k++) query.run(), console.log(h(h(h(h(h(k))))));`,
+      "keeps a record for each query": `const all = []; ${ROWS} console.log(row.x);
+        for (let k = 0; k < n; k++) query.run(), console.log(all.push({ k }));`,
+      "looks for each in a list": `const seen = []; ${ROWS} if (!seen.includes(row.x | 0)) console.log(seen.push(row.x | 0));`,
+      "goes over them again": `${QUERY} const rows = query.all();
+        for (let k = 0; k < n; k++) { query.get(); for (const row of rows) console.log(row.x); }`,
+      "replaces with a function": `${ROWS} console.log("ab".repeat(n).replace(/a/g, (_, at) => at * n));`,
+    }).map(([what, source]): [string, string, string[]] => [`that reads rows and ${what}`, source, []]),
     ["that may answer with a certificate", answering("body").replace("port: 0", "$&, cert: process.argv[9]"), []],
     ["that answers and asks for it", answering("body"), ["--without", "parts"]],
     ["that may serve", `if (n > 9) ${serving("n")}`, []],
@@ -352,6 +385,18 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     ["that asks for it", CHILD, ["--without", "parts"]],
   ])("with fixed layouts stays closed: one %s", async (_, source, flags) => {
     expect((await compare("main.mjs", source, ...flags)).out).toMatch(CLOSED);
+  });
+
+  test.each([
+    "let x = 0; for (let k = 0; k < 9; k++) x += k;",
+    "const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)), x = f(9);",
+  ])("that reads rows and computes during the build stays closed: %s", async source => {
+    using directory = scratch();
+    const path = directory.file("table.mjs");
+    await Bun.write(path, `${source} export default x;`);
+    expect((await compare("main.mjs", `import x from ${JSON.stringify(path)}; ${ROWS} console.log(x);`)).out).toMatch(
+      CLOSED,
+    );
   });
 
   test("with rules stays closed", async () => {

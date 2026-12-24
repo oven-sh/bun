@@ -1,4 +1,9 @@
+import { constants } from "node:sqlite";
 import type { Area } from "../../src/system";
+
+// Code from the disk may also trace its queries.
+export const unshared = ["node:sqlite"];
+export const data = { sqliteConstants: constants };
 
 export const patches: Area["patches"] = {
   "bun:sqlite": [

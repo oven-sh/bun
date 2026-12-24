@@ -158,3 +158,49 @@ SHORTCUT(reflect_construct) {
   for (u32 n = 0; n < LEN(b); n++) NEED(ELEMENT(b, n) != HOLE);
   TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, target, d);
 }
+
+static V new_bigint(i128);
+INLINE P words_in(V bigint);
+// A BigInt64Array or BigUint64Array of runtime/system/views.js. It has no words if it is none, or if its handler has to do everything.
+struct BigView { V target; P words; B is_signed; };
+INLINE BigView big_view(V v) {
+  Body* b = (Body*)(v + 4);
+  if (TAG(V_P(v)) != OBJECT_TAG || !(SHAPE(b)->flags & EXOTIC) || SHAPE(b)->count < 4 || PROPERTIES(SHAPE(b))[2].key != parts.words_key) return {};
+  if (!SLOT(b, 3) || !has_tag(SLOT(b, 2), I32_TAG, I32_TAG)) return {};
+  return { SLOT(b, 0), V_P(SLOT(b, 2)), SLOT(b, 3) == boolean(true) };
+}
+// Of a list of what its slots have.
+static P dyn_big_view(P list) {
+  static R shape;
+  if (!shape) {
+    Shape* s = proxy_shape();
+    for (Key key : { parts.words_key, parts.is_signed_key, parts.make_real_key }) if (s) s = transition(s, key, 0);
+    if (!(shape = P_R((P)s))) return list;
+  }
+  return V_P(new_object(shape, 5, [=](P at) { memcpy(at, DATA(list), 5 * sizeof(V)); }, 0));
+}
+static V big_view_length(V v) {
+  BigView view = big_view(v);
+  return view.words && !shape_of(V_P(view.target))->count ? i64_V(LEN(view.words) / 2) : HOLE;
+}
+OUTLINE V get_exotic_element(V v, V name, u64 n, V, V, V) {
+  BigView view = big_view(v);
+  if (!view.words) TAIL get_by_integer(v, name, n, 0, 0, 0);
+  if (n >= LEN(view.words) / 2) return 0;
+  u64 word = UNTYPED(u64, DATA(view.words) + 8 * n);
+  return new_bigint(view.is_signed ? (i128)(i64)word : (i128)word);
+}
+static V big_view_member(P o, Key key) {
+  BigView view = big_view(P_V(o));
+  if (!view.words) return HOLE;
+  if (key & 1) return get_exotic_element(P_V(o), 0, (i32)key >> 1, 0, 0, 0);
+  if (key == parts.length_key) return big_view_length(P_V(o));
+  // No number starts with a small letter.
+  B is_name = is_atom(key) && key != parts.last_index_key && is_text(key) && LEN(V_P(key)) && str_code(V_P(key), 0) >= 'a';
+  return is_name ? dyn_get_above(view.target, key, P_V(o)) : HOLE;
+}
+static B set_exotic_element(V v, u64 n, V value) {
+  BigView view = big_view(v);
+  if (!view.words || n >= LEN(view.words) / 2 || !is_bigint(value)) return false;
+  return UNTYPED(u64, DATA(view.words) + 8 * n) = big_word(words_in(value), 0), true;
+}

@@ -19,6 +19,8 @@ const MANY_DYNAMIC_SITES = 2000;
 const MANY_OWN_DYNAMIC_SITES = 50;
 /** About that many cost in parts what a closed server pays for the engine on each request. */
 const MAX_CONSTANT_TURNS = 2000;
+/** About that many cost in parts what a closed program pays the engine for a query or a row. */
+const MAX_OPERATIONS_FOR_ROW = 500;
 const READS_ARGUMENTS = /(?: of | < |while \()[\w$.]*\barg[sv]\d*(?:\.slice\(\d\)|\.length(?: > 0)?)?[;)]/;
 const STARTS_CHILD = /\b(exec|execFile|spawn|fork)(Sync|Async)?\d*\(/;
 
@@ -83,6 +85,9 @@ const LISTENS = /\b(serve|createServer|Bun\.listen)\d*$/;
 const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
 /** Bun's own servers also take it outside of `tls`. */
 const CERTIFICATE = /\bcert(File)? *[:,}\n]/;
+const LOADS_SQLITE = /"(bun|node):sqlite"/;
+const READS_ROWS = /^(all|iterate)$/;
+const KEEPS_ROWS = /^(map|filter|slice|sort|toSorted|reverse|entries)$/;
 const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
 /** Other than `++`, `--` and sums of strings. */
 const isArithmetic = ({ node, type }: Instr) =>
@@ -102,6 +107,12 @@ function isBranch(n: Node, source: string) {
   return type === "LogicalExpression" ? n === right : type === "SwitchCase" || type === "CatchClause";
 }
 
+const makesObject = ({ node }: Instr) => /^(Object|Array|New)Expression/.test(node?.type);
+/** That takes longer in parts, where small numbers take more room. */
+const maySearchList = ({ node }: Instr) =>
+  node?.callee &&
+  /^(indexOf|lastIndexOf|includes)$/.test(nameOfMember(node)) &&
+  typeof node.arguments[0]?.value !== "string";
 function isMethodOfData({ property, computed }: Node) {
   const types = [String, Number, Array, Buffer, DataView, Date, Map, Set];
   return computed || (property && property.name !== "write" && types.some(type => property.name in type.prototype));
@@ -131,6 +142,15 @@ function repeatsWork(n: Node) {
   return REPEATS.test(name) && !isChore(n.callee.object, n.arguments[0]?.body);
 }
 const workIn = (n: Node) => [...reachedFrom([n], children)].filter(repeatsWork);
+/** What a constant starts with, if it gets a new value at least as often as this use of it runs. */
+function freshValueOf(use: Node) {
+  for (const n of outward(use)) {
+    if (isLoop(n) && !(n.right?.start <= use.start && use.end <= n.right.end)) return;
+    for (const { kind, declarations = [] } of Array.isArray(n.body) ? n.body : [])
+      for (const { id, init } of declarations)
+        if (id.name === use.name) return kind === "const" && init.end <= use.start ? init : undefined;
+  }
+}
 function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
   const all = new Set(first);
   for (const f of all) for (const other of next(f)) all.add(other);
@@ -196,10 +216,12 @@ export class Trips {
     if (CERTIFICATE.test(this.#source) && !this.#textOf(server.node.callee).includes("createServer")) return;
     const sent = new Set(sentClasses(this.plan, "exposed"));
     if (!workIn(parse(this.#source)).every(n => this.#searches(n, sent))) return;
-
-    const { modules, members } = library();
+    if (this.#isServedBy(library())) return server;
+  }
+  /** Whether nothing recurs, and the library has each API of the engine that is used. */
+  #isServedBy({ modules, members }: SystemLibrary) {
     const provided = new Set([...modules, ...members]);
-    if (!writtenIn(this.plan).some(i => this.#recurs(i) || this.#usesOtherThan(provided, i))) return server;
+    return !writtenIn(this.plan).some(i => this.#recurs(i) || this.#usesOtherThan(provided, i));
   }
   #writtenCallees = (i: Instr) => this.#callees(i).filter(f => !f.fn.prelude);
   /** Not just by way of the engine, which is inferred to call any handler. */
@@ -222,6 +244,75 @@ export class Trips {
     );
   }
 
+  /** Whether a program uses SQLite, and repeats nothing more often than it has queries and rows, not even in a package or during the build. */
+  onlyQueries(library: () => SystemLibrary) {
+    if (!LOADS_SQLITE.test(this.#source)) return false;
+    const all = [...reachedFrom([parse(this.#source)], children)];
+    const placeOf = ({ type, start, end }: Node) => `${type} ${start} ${end}`;
+    const instrs = new Map<string, Instr[]>();
+    for (const i of this.#own) for (const n of outward(i.node)) instrs.getOrInsert(placeOf(n), []).push(i);
+    // Any other may have recurred during the build.
+    const compiled = new Set(this.#own.map(i => this.plan.owner.get(i)!.fn.node.start));
+    if (all.some(n => isFunction(n) && !compiled.has(n.start))) return false;
+
+    const makesTrip = this.#testForTrips(this.#travelers());
+    const trips = new Set(this.#own.filter(this.#callsEngine).map(i => i.node));
+    // It would take up to three times the memory in parts. The parameters of a query are not kept.
+    const mayKeepObject = (i: Instr) => makesObject(i) && !trips.has(i.node.parent);
+    const isLight = (place: string) => {
+      const inside = instrs.get(place);
+      if (!inside) return false;
+      const n = outward(inside[0].node).find(n => placeOf(n) === place)!;
+      const list = n.right ?? (REPEATS.test(nameOfMember(n)) && n.callee.object);
+      const hasTrip = isLoop(n) && inside.some(i => makesTrip(i) && this.#isRegular(i, n));
+      if (!hasTrip && !(list && (this.#givesRows(list) || this.#givesColumns(list)))) return false;
+      const start = list ? list.end : n.start;
+      const body = this.#own.filter(({ node }) => node === n || (node.start >= start && node.end <= n.end));
+      const called = [...this.#below(body.flatMap(this.#callees))].filter(f => !f.fn.prelude);
+      const turn = [...body, ...called.flatMap(f => f.instrs())];
+      if (turn.some(maySearchList) || (isLoop(n) && turn.some(mayKeepObject))) return false;
+      return this.#countOperations(body) <= MAX_OPERATIONS_FOR_ROW;
+    };
+    const work = all.filter(repeatsWork);
+    if (!work.map(placeOf).every(isLight)) return false;
+    // Other built-ins, like `replace`, have callbacks too.
+    const given = work.flatMap(n => n.arguments?.[0] ?? []);
+    const isGiven = ({ fn }: Instance) => given.some(n => n.start === fn.node.start || (n.name && n.name === fn.name));
+    const callbacks = this.plan.instances
+      .filter(f => f.fn.prelude)
+      .flatMap(f => f.instrs().flatMap(this.#writtenCallees));
+    return callbacks.every(f => isGiven(f) || f.fn.node.async || !isFunction(f.fn.node)) && this.#isServedBy(library());
+  }
+  #givesRows(n?: Node): boolean {
+    if (n?.type === "Identifier") return this.#givesRows(freshValueOf(n));
+    const name = n?.callee ? nameOfMember(n) : "";
+    if (KEEPS_ROWS.test(name)) return this.#givesRows(n.callee.object);
+    return READS_ROWS.test(name) && this.#own.some(i => i.node === n && this.#callsEngine(i));
+  }
+  /** Whether it is `Object.values(row)` or the like, right inside of the loop that has that row. */
+  #givesColumns(n: Node) {
+    if (n.callee?.object?.name !== "Object" || !/^(keys|values|entries)$/.test(nameOfMember(n))) return false;
+    const loop = outward(n).find(around => isLoop(around) && around.right !== n);
+    const row = loop?.left?.declarations?.[0].id.name;
+    return !!row && row === n.arguments[0]?.name && this.#givesRows(loop.right);
+  }
+  #sizes = new Map<Instance, number>();
+  /** Of the program's own, with those of a function once for each call of it. */
+  #countOperations(instrs: Instr[]): number {
+    let count = 0;
+    for (const i of instrs) {
+      const sizes = targets(i).map(f => {
+        if (!this.#sizes.has(f)) this.#sizes.set(f, 0).set(f, this.#countOperations(f.instrs()));
+        return this.#sizes.get(f)!;
+      });
+      // A built-in takes one of its ways to a callback.
+      count = this.plan.owner.get(i)!.fn.prelude ? Math.max(count, ...sizes) : count + 1 + Math.max(0, ...sizes);
+    }
+    return count;
+  }
+
+  #testForTrips = (travelers: Set<Instance>) => (i: Instr) =>
+    this.#callsEngine(i) || this.#callees(i).some(f => travelers.has(f));
   /** The functions in which the program seems to make a trip on each call. */
   #travelers() {
     const [direct, callers] = [[] as Instance[], new Map<Instance, Instance[]>()];
@@ -236,7 +327,7 @@ export class Trips {
   /** Whether a loop, a recursion or the callback of a method like `map` mostly runs without a trip, and so may take long. */
   leaveRoomToCompute() {
     const travelers = this.#travelers();
-    const makesTrip = (i: Instr) => this.#callsEngine(i) || this.#callees(i).some(f => travelers.has(f));
+    const makesTrip = this.#testForTrips(travelers);
     const loops = new Map<Node, Instr[]>();
     for (const i of this.#own) for (const n of outward(i.node).filter(isLoop)) loops.getOrInsert(n, []).push(i);
     for (const [loop, instrs] of loops) {

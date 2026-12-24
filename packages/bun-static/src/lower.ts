@@ -218,6 +218,8 @@ const copiedBy = (n: Node): number =>
   (n.copied ??= (1 + exitsIn(n.block) + (n.handler ? exitsIn(n.handler) : 0)) * loweredSize(n.finalizer));
 const loweredSize = (n: Node): number =>
   1 + sum(n, loweredSize) + (n.finalizer && !sharesFinalizer(n) ? copiedBy(n) : 0);
+/** See runtime/system/utilities.top.js. */
+const outlastsStop = (finalizer?: Node) => finalizer?.body[0]?.expression?.name === "__system_evenIfStopped";
 /** Otherwise each way out gets a copy of it, and of the finalizers in it. */
 const sharesFinalizer = (n: Node) =>
   copiedBy(n) > MAX_NESTED_FINALIZER &&
@@ -594,7 +596,7 @@ export class Lowering {
     this.block = done;
     return result;
   }
-  try(guarded: boolean, body: () => void, onError: (error: Reg) => void) {
+  try(guarded: boolean, body: () => void, onError: (error: Reg) => void, finalizer?: Node) {
     const outer = this.handling;
     const handler = this.newBlock();
     const done = this.newBlock();
@@ -603,7 +605,7 @@ export class Lowering {
     this.handling = outer;
     this.jump(done);
     this.block = handler;
-    onError(this.emit("catch"));
+    onError(this.emit("catch", [], outlastsStop(finalizer) || undefined));
     this.fallInto(done);
   }
   within(control: Partial<Control>, body: () => void) {
@@ -637,11 +639,16 @@ export class Lowering {
       ways.push(this.block);
     };
     this.controls.push({ cleanup, ...this.handling });
-    this.try(true, body, value => {
-      this.controls.pop();
-      cleanup({ value });
-      this.end("throw", [carried]);
-    });
+    this.try(
+      true,
+      body,
+      value => {
+        this.controls.pop();
+        cleanup({ value });
+        this.end("throw", [carried]);
+      },
+      finalizer,
+    );
     cleanup({});
     const done = ways.pop()!;
     this.block = start;
@@ -1911,11 +1918,16 @@ export class Lowering {
         if (sharesFinalizer(n)) return this.#withSharedFinalizer(n.finalizer, n.handler ? caught : block);
         const cleanup = () => this.statement(n.finalizer);
         this.controls.push({ cleanup, ...this.handling });
-        this.try(true, n.handler ? caught : block, error => {
-          this.controls.pop();
-          cleanup();
-          this.end("throw", [error]);
-        });
+        this.try(
+          true,
+          n.handler ? caught : block,
+          error => {
+            this.controls.pop();
+            cleanup();
+            this.end("throw", [error]);
+          },
+          n.finalizer,
+        );
         return cleanup();
       }
     }

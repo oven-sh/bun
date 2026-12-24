@@ -56,8 +56,9 @@ A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one o
 
 Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine. Reading a small `Bun.file` only does while a server listens (in its first second or after `unref()`, only just after traffic), and not if the kernel can give it without a wait.
 
-What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
+What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite`, `node:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
+So is one that uses SQLite, unless its loops only make queries or do a little with each row, and one that uses `bun:ffi` or a `BigInt64Array` beside other loops.
 The same goes for a server. One that is not in parts listens in the engine, with about twice the memory, and does not [reset clients](DESIGN.md#a-full-heap) as its heap fills.
 Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
@@ -195,10 +196,15 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
+### Databases
+
+In parts, `bun:sqlite` and `node:sqlite` need no engine. A program gets the engine's `node:sqlite` if it spells the channel `sqlite.db.query` or `ModuleGraph`, or may load code from disk. One that computes the name of that channel gets no messages.
+`console.log` names no class for `db.limits` or an iterator.
+
 ### Native libraries
 
 In parts, `bun:ffi` needs no engine: `dlopen`, `linkSymbols`, `CFunction`, `JSCallback`, `ptr`, `read` and `CString`. Calls and callbacks go straight to and from the library, and no code is made for them.
-`toArrayBuffer` and `toBuffer` start the engine, since a buffer of the static heap cannot have its bytes elsewhere. So do invalid options, the types of Node-API, more than 1024 open callbacks, and `new BigUint64Array(1)`, unlike `new BigUint64Array(new ArrayBuffer(8))`. The other calls stay direct even then.
+`toArrayBuffer` and `toBuffer` start the engine, since a buffer of the static heap cannot have its bytes elsewhere. So do invalid options, the types of Node-API, and more than 1024 open callbacks. The other calls stay direct even then.
 If a callback handles a signal that arrives outside of a library's call, it runs as a task, and gets an empty `ucontext_t`.
 A program that spells `Bun.FFI` gets the engine's module, and so does any with `--without ffi`.
 
@@ -717,6 +723,7 @@ Known bugs:
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
 - A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
+- In parts, a typed array of BigInts is in the heap, like other typed arrays and the rows of SQLite, and counts toward its limit. Static code does not see a named property that the engine adds to one. When it refuses to be frozen, or to have an element defined or deleted, or its `length` set, the error speaks of a proxy.
   `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced. `__defineGetter__` sees the fields of a descriptor in `Object.prototype`.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.

@@ -941,7 +941,8 @@ const HOST = {
       source = localBytes(source);
       if (isEmptied(source)) throw new RangeError("Buffer is detached");
       if ($is(source, "typed") && isBytes(source)) return resized(source, source.length);
-      if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
+      if ($is(source, "host") || (__open && !$is(source, "indexed") && hasWords(source)))
+        return forward(Buffer.from, Buffer, source, ...rest);
       if (typeof primitiveIn(source) === "string") source = primitiveIn(source);
       if (typeof source === "string") return bufferOfText(source, rest[0]);
       if (!$is(source, "object")) return refuse("Buffer", "from", source);

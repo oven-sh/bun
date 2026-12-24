@@ -225,6 +225,15 @@ export class OpenLowering extends Lowering {
     )
       this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
   }
+  override refuseReceiver(native: Function) {
+    if (this.code.root.receiver === "%typed" && this.given)
+      this.if(this.helper("hasWords", this.receiver), () =>
+        this.end("ret", [
+          this.helperWith("callOnWords", [this.const(native), this.const(native.name), this.receiver], this.given!),
+        ]),
+      );
+    super.refuseReceiver(native);
+  }
   get #detaches(): boolean {
     return this.snapshot.realm.__mentions.transfer;
   }

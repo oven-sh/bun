@@ -116,39 +116,43 @@ fn needs_markdown_parsing(text: &[u8]) -> bool {
 /// Prefix of the placeholder that replaces a `{@link ...}` while the text is parsed. It looks like a word.
 const PLACEHOLDER_PREFIX: &[u8] = b"\x02JDLNK";
 
-/// The character and the length of the code fence that `line` starts with, and what follows it.
-fn code_fence(line: &[u8]) -> Option<(u8, usize, &[u8])> {
-    let line = strings::trim_unicode_whitespace(line);
-    let marker = *line.first().filter(|byte| matches!(byte, b'`' | b'~'))?;
-    let len = line.iter().take_while(|&&byte| byte == marker).count();
-    let info = &line[len..];
-    (len >= 3 && (marker == b'~' || !strings::contains_char(info, b'`')))
-        .then_some((marker, len, info))
+/// For each line of `text`, true if it's in a fenced code block, below the opening fence.
+fn fenced_lines(text: &[u8]) -> impl Iterator<Item = bool> {
+    let mut tree = Tree::default();
+    if strings::contains(text, b"```") || strings::contains(text, b"~~~") {
+        crate::markdown::parse_plain(text, &mut tree);
+    }
+    let mut blocks = tree.nodes;
+    blocks.retain(|it| {
+        // Indented by four spaces, a fence starts other kinds of code.
+        matches!(it.kind, Kind::Code | Kind::InlineCode)
+            && matches!(
+                text[it.start as usize..].trim_ascii_start(),
+                [b'`', b'`', b'`', ..] | [b'~', b'~', b'~', ..]
+            )
+    });
+    let mut next_line = 0;
+    strings::split(text, b"\n").map(move |line| {
+        let start = next_line;
+        next_line += line.len() as u32 + 1;
+        let opened = &blocks[..blocks.partition_point(|it| it.start < start)];
+        opened.last().is_some_and(|it| start < it.end)
+    })
 }
 
-/// Rewrites `text` line by line, except for fenced code. `change` appends a line's replacement and returns true, or
-/// returns false to keep the line.
+/// Rewrites `text` line by line. `change` appends a line's replacement and returns true, or returns false to keep the
+/// line.
 fn map_lines<'a>(
     text: &'a [u8],
     mut change: impl FnMut(usize, &'a [u8], &mut Vec<u8>) -> bool,
 ) -> Bytes<'a> {
     let mut result = Vec::with_capacity(text.len());
     let mut has_changed = false;
-    let mut open_fence = None;
     for (index, line) in lines(text).enumerate() {
         if index > 0 {
             result.push(b'\n');
         }
-        match (open_fence, code_fence(line)) {
-            (None, Some((marker, len, _))) => open_fence = Some((marker, len)),
-            (Some((opening, opening_len)), Some((marker, len, [])))
-                if marker == opening && len >= opening_len =>
-            {
-                open_fence = None;
-            }
-            _ => {}
-        }
-        match open_fence.is_none() && change(index, line, &mut result) {
+        match change(index, line, &mut result) {
             true => has_changed = true,
             false => result.extend_from_slice(line),
         }
@@ -162,12 +166,7 @@ fn map_lines<'a>(
 
 /// True if `test` holds for a line of `text` outside fenced code.
 pub(super) fn any_line_outside_fences(text: &[u8], test: impl Fn(&[u8]) -> bool) -> bool {
-    let mut found = false;
-    map_lines(text, |_, line, _| {
-        found |= test(line);
-        false
-    });
-    found
+    (lines(text).zip(fenced_lines(text))).any(|(line, is_fenced)| !is_fenced && test(line))
 }
 
 /// `1- foo` becomes `1. foo`.
@@ -211,6 +210,19 @@ fn convert_star_list_markers(text: &[u8]) -> Bytes<'_> {
         out.extend_from_slice(after_star);
         true
     })
+}
+
+/// Both of the above, except in fenced code.
+fn normalize_list_markers(text: &[u8]) -> Bytes<'_> {
+    let ordered = normalize_legacy_ordered_list_markers(text);
+    let changed = convert_star_list_markers(&ordered);
+    if *changed == *text {
+        return Cow::Borrowed(text);
+    }
+    // A fence behind `1- ` only opens a block in the changed text.
+    let lines = (lines(text).zip(lines(&changed)).zip(fenced_lines(&changed)))
+        .map(|((written, changed), is_fenced)| if is_fenced { written } else { changed });
+    Cow::Owned(super::text::join(lines, b"\n"))
 }
 
 /// Replaces each `{@link ...}` with a placeholder of the same length. Also returns the links that were replaced.
@@ -803,6 +815,10 @@ impl<'a> Serializer<'a> {
                             }
                         } else if !line.is_empty() {
                             push_spaces(out, indent);
+                            // A paragraph comes indented.
+                            if kind != Some(Kind::Paragraph) {
+                                push_spaces(out, marker_width);
+                            }
                             out.extend_from_slice(line);
                         }
                     }
@@ -888,8 +904,10 @@ impl<'a> Serializer<'a> {
             let info = lang
                 .and_then(|_| self.source.get(code.start as usize..))
                 .and_then(|rest| strings::split(rest, b"\n").next())
-                .and_then(code_fence)
-                .map_or(&[][..], |it| strings::trim_unicode_whitespace(it.2));
+                .map_or(&[][..], |line| {
+                    let is_fence = |c| line.first().is_some_and(|&it| c == char::from(it));
+                    strings::trim_unicode_whitespace(trim_start_matches(line, is_fence))
+                });
             let unit = match strings::contains_char(info, b'`') {
                 true => b'~',
                 false => b'`',
@@ -988,8 +1006,7 @@ pub(super) fn format_description(
         return out;
     }
 
-    let text = normalize_legacy_ordered_list_markers(text);
-    let text = convert_star_list_markers(&text);
+    let text = normalize_list_markers(text);
     let (protected, placeholders) = protect_jsdoc_links(&text);
     let mut tree = Tree::default();
     let Some(root) = crate::markdown::parse_plain(&protected, &mut tree) else {

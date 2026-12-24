@@ -521,6 +521,9 @@ export function add(a, b) {}
     ["the backslashes behind the language", ["```sh /\\/ho.*\\./", "cd /home.", "```"]],
     ["a fence inside the code", ["````md", "```js", "a(  1 )", "```", "", "*More*", "````"]],
     ["a backtick behind the language", ["~~~txt a`b", "* a", "~~~"]],
+    ["its lines behind the marker of a list item", ["- ```txt", "  * a", "  1- b", "  ```"]],
+    ["its lines in a quote in a list item", ["- > ```txt", "  > * a", "  > ```"]],
+    ["its lines in a list item in a quote", ["> - ```txt", ">   * a", ">   ```"]],
   ])("a fenced block keeps %s", async (_, block) => {
     const file = (item: string) => {
       const lines = ["Text.", "", ...block, "", item].map(it => ` * ${it}`.trimEnd());
@@ -531,6 +534,29 @@ export function add(a, b) {}
       format({ "a.ts": file("1. Item") }, ["--jsdoc", "."]),
     ]);
     expect([first.files["a.ts"], second.files["a.ts"]]).toEqual([file("1. Item"), file("1. Item")]);
+  });
+
+  test.each([
+    [
+      ["* ```txt", "  * a", "  ```", "* b"],
+      ["- ```txt", "  * a", "  ```", "- B"],
+    ],
+    [
+      ["1- ```txt", "   * a", "   ```", "2- b"],
+      ["1. ```txt", "   * a", "   ```", "2. B"],
+    ],
+    [
+      ["- ```txt", "  * a", "", "1- b"],
+      ["- ```txt", "  * a", "  ```", "", "1. B"],
+    ],
+    [
+      ["Text.", "", "    ~~~txt", "    * a b", "    ~~~"],
+      ["Text.", "", "```", "~~~txt", "* a b", "~~~", "```"],
+    ],
+  ])("only changes the markers of list items around a fenced block: %j", async (before, after) => {
+    const file = (lines: string[]) =>
+      ["/**", ...lines.map(it => ` * ${it}`.trimEnd()), " */", "export const a = 1;", ""].join("\n");
+    expect((await format({ "a.ts": file(before) }, ["--jsdoc", "."])).files["a.ts"]).toBe(file(after));
   });
 
   test.each([

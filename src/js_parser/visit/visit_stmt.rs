@@ -78,7 +78,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(*stmt);
             }
 
-            StmtData::SEnum(mut sr) => {
+            StmtData::SEnum(mut sr) if TYPESCRIPT => {
                 Self::s_enum(p, stmts, stmt, &mut *sr, was_after_after_const_local_prefix)
             }
             StmtData::SLocal(mut sr) => {
@@ -109,7 +109,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             StmtData::SForOf(mut sr) => Self::s_for_of(p, stmts, stmt, &mut *sr),
             StmtData::STry(mut sr) => Self::s_try(p, stmts, stmt, &mut *sr),
             StmtData::SSwitch(mut sr) => Self::s_switch(p, stmts, stmt, &mut *sr),
-            StmtData::SNamespace(mut sr) => Self::s_namespace(p, stmts, stmt, &mut *sr),
+            StmtData::SNamespace(mut sr) if TYPESCRIPT => {
+                Self::s_namespace(p, stmts, stmt, &mut *sr)
+            }
+            StmtData::SEnum(_) | StmtData::SNamespace(_) => unreachable!(),
 
             // Only used by the bundler for lazy export ASTs.
             StmtData::SLazyExport(_) => unreachable!(),

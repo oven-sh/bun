@@ -1116,7 +1116,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let loc = key.loc;
 
         let mut values = Self::merge_parameter_decorators(p, prop.ts_decorators, args_of(prop));
-        if p.options.features.emit_decorator_metadata {
+        if TYPESCRIPT && p.options.features.emit_decorator_metadata {
             p.emit_decorator_metadata_for_prop(prop, &mut values, loc);
         }
 
@@ -1182,7 +1182,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if values.is_empty() {
             return;
         }
-        if p.options.features.emit_decorator_metadata && self.ctor.is_some() {
+        if TYPESCRIPT && p.options.features.emit_decorator_metadata && self.ctor.is_some() {
             values.push(p.param_types_metadata(&args, loc));
         }
 

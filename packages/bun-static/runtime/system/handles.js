@@ -46,6 +46,7 @@ class Handle {
     }
   }
   onEnd() {
+    if (this.reader?.readRest() && !this.isOpen) return;
     this.tell(this.handlers.end);
   }
   onDrain(errno) {
@@ -53,6 +54,7 @@ class Handle {
     this.reader?.onDrain(errno);
   }
   onClose(errno) {
+    if (errno) this.reader?.readRest();
     const { isOpen, channel } = this;
     [this.channel, this.isOpen] = [undefined, false];
     this.reader?.onClose();

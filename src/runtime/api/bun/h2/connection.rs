@@ -476,6 +476,14 @@ impl Connection {
 
     // ---- Inbound --------------------------------------------------------
 
+    /// See `frame::admit_in_pause`. A DATA frame that has begun goes on.
+    pub(crate) fn admit_in_pause(&self, input: &mut [u8]) -> usize {
+        match self.data_in_flight.get() {
+            Some(data) => input.len().min(data.payload_remaining as usize),
+            None => frame::admit_in_pause(input, self.last_peer_id.get()),
+        }
+    }
+
     /// Feed received bytes. Processes every complete frame and returns `consumed` = the offset of
     /// the first incomplete frame (the caller keeps `bytes[consumed..]` and re-presents it prepended
     /// to the next chunk — the engine holds no reassembly buffer).

@@ -187,6 +187,40 @@ pub fn next_frame(input: &[u8], max_frame_size: u32) -> Result<NextFrame<'_>, Fr
     })
 }
 
+/// For a server that holds back HEADERS and DATA, but goes on sending: how many bytes of `input` it may parse now.
+/// That is one frame at most. Windows for the streams up to `last_peer_id` are moved ahead of what is held back.
+#[cold]
+pub fn admit_in_pause(input: &mut [u8], last_peer_id: u32) -> usize {
+    fn first_of(input: &[u8]) -> Option<(FrameHeader, usize)> {
+        let header = FrameHeader::parse(input.first_chunk()?);
+        let size = FRAME_HEADER_SIZE + header.length as usize;
+        (size <= input.len()).then_some((header, size))
+    }
+    let kind = input.get(3).and_then(|&kind| FrameType::from_u8(kind));
+    if matches!(kind, Some(FrameType::Headers | FrameType::Data)) {
+        let (mut at, mut moved, mut held) = (0, 0, Vec::new());
+        while let Some((header, size)) = first_of(&input[at..]) {
+            let is_known = header.stream_id <= last_peer_id || header.stream_id.is_multiple_of(2);
+            match FrameType::from_u8(header.frame_type) {
+                // These change what a window behind them means.
+                Some(FrameType::Settings) if header.length > 0 => break,
+                Some(FrameType::Headers) if !header.has(flags::END_HEADERS) => break,
+                Some(FrameType::WindowUpdate) if is_known => {
+                    input.copy_within(at..at + size, moved);
+                    moved += size;
+                }
+                _ => held.extend_from_slice(&input[at..at + size]),
+            }
+            at += size;
+        }
+        if moved == 0 {
+            return 0;
+        }
+        input[moved..at].copy_from_slice(&held);
+    }
+    first_of(input).map_or(input.len(), |(_, size)| size)
+}
+
 /// What a connection keeps of its read buffer after the first `parsed` bytes. A mostly spent buffer is dropped for a copy of the rest. A mostly unparsed one is kept, so a frame that comes in many reads isn't copied at each.
 pub fn unparsed_rest(mut buffer: Vec<u8>, parsed: usize) -> Vec<u8> {
     if (buffer.len() - parsed) * 2 < buffer.capacity() {

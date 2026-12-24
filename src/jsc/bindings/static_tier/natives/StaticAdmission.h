@@ -32,6 +32,8 @@ static struct {
     uint64_t bytes;
 } leader;
 static bool hasRefused, hasAdmitted;
+// Frames that are held back have no event, so they would always come last. After every other pause, they get a turn for themselves.
+static bool hasHeldFrames, framesGoFirst, wentFirst;
 // Each event earns 1 KB, and each new high of this process's memory is paid for. While some is left, clients are not what fills it.
 static int64_t credit, lowest;
 static void charge(Memory::Level level)
@@ -59,7 +61,7 @@ NEVER_INLINE static bool isExempt(int fd, bool isListener)
     // The end of a connection frees memory.
     if (ioctl(fd, FIONREAD, &value) || !value)
         return true;
-    if (pausedAt)
+    if (pausedAt || framesGoFirst)
         return false;
     auto now = MonotonicTime::now();
     if (now > narrowUntil)
@@ -126,34 +128,38 @@ static void reviewTurn()
     usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
 }
 
+ALWAYS_INLINE static bool isOrGetsPaused()
+{
+    if (pausedAt)
+        return true;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    auto level = tightest();
+    charge(level);
+    threshold = std::min(level.reserve, std::max(threshold, level.left > 2 * lastResort(level) ? level.left / 2 : 0));
+    if (ceiling) [[unlikely]] {
+        if (uint64_t now = us_internal_coarse_ms(); now > ceilingEnds)
+            ceiling = 0;
+        else if (threshold = std::min(threshold, ceiling); level.left < level.reserve)
+            ceilingEnds = now + 60000;
+    }
+    if (threshold && level.left < threshold) [[unlikely]]
+        pausedAt = MonotonicTime::now(), reliefIsDue = {}, lastPause = { threshold, level.queued, 0, 0 };
+    return !!pausedAt;
+}
 // Whether to read from a client now, or to accept one. It does not collect.
 static bool admits(int fd, bool isListener)
 {
     isServer = hasHadEvent = true;
-    if (!pausedAt) {
-        if (Memory::isStale())
-            Memory::runtime->check();
-        auto level = tightest();
-        charge(level);
-        threshold = std::min(level.reserve, std::max(threshold, level.left > 2 * lastResort(level) ? level.left / 2 : 0));
-        if (ceiling) [[unlikely]] {
-            if (uint64_t now = us_internal_coarse_ms(); now > ceilingEnds)
-                ceiling = 0;
-            else if (threshold = std::min(threshold, ceiling); level.left < level.reserve)
-                ceilingEnds = now + 60000;
-        }
-        if (threshold && level.left < threshold) [[unlikely]]
-            pausedAt = MonotonicTime::now(), reliefIsDue = {}, lastPause = { threshold, level.queued, 0, 0 };
-        else if (!narrowUntil) [[likely]]
-            return credit += 1024, true;
-    }
+    if (!isOrGetsPaused() && !narrowUntil && !framesGoFirst) [[likely]]
+        return credit += 1024, true;
     return isExempt(fd, isListener) ? (credit += 1024 * !pausedAt, hasAdmitted = true) : (noteRefusal(fd, isListener), false);
 }
 
 // By descriptor, for HTTP/2.
 struct Session {
-    // If it is the tier's, the argument for admitsWindow.
-    uint32_t demand = 0;
+    // If it is the tier's and has output waiting, how much more input is little beside that. Otherwise 0.
+    int share = 0;
     uint32_t demandBeforePause = 0;
     MonotonicTime pausedAt;
 };
@@ -167,10 +173,10 @@ NEVER_INLINE static Session& sessionOf(int fd)
         sessions->append(Session());
     return sessions->at(fd);
 }
-static void noteBehind(int fd, int demand)
+static void noteBehind(int fd, int share)
 {
-    if (fd >= 0 && (demand || hasSession(fd)))
-        sessionOf(fd).demand = demand;
+    if (fd >= 0 && (share || hasSession(fd)))
+        sessionOf(fd).share = share;
 }
 // What a read asks for only shows afterwards. So all of those in one pause may take an eighth of what is left.
 static bool hasRoomToSpare()
@@ -195,6 +201,12 @@ NEVER_INLINE static bool admitsWindow(int fd, uint32_t demand)
     if (std::exchange(session.pausedAt, pausedAt) != pausedAt)
         session.demandBeforePause = demand;
     return demand == session.demandBeforePause && (hasAdmitted = true);
+}
+// The tier's own sessions take the windows out of what they read in a pause, and hold back the rest.
+NEVER_INLINE static bool admitsOwnSession(int fd)
+{
+    int unread = 0, share = sessionOf(fd).share;
+    return share && pausedAt && !ioctl(fd, FIONREAD, &unread) && (unread <= share || (unread < 16 << 10 && hasRoomToSpare())) && (hasAdmitted = true);
 }
 
 // The rest of a broken connection is read at once, but the program may only hear of the end after the batch. So each turn takes a few.
@@ -247,12 +259,13 @@ NEVER_INLINE static void reviewPause()
         int64_t least = std::min(std::min<int64_t>(level.reserve / 4, 16 << 20) + (crowd << 20), std::max<int64_t>(level.reserve / 2, 64 << 20));
         ceiling = std::max({ before / 4 * 3, 2 * (before - lastPause.deepest), least }), ceilingEnds = us_internal_coarse_ms() + 60000;
     }
+    framesGoFirst = wentFirst = std::exchange(hasHeldFrames, false) && !wentFirst;
     pausedAt = {};
 }
 // Between two batches of events. It may collect.
 static void beforeWait()
 {
-    if (!hasRefused && !pausedAt) [[likely]]
+    if (framesGoFirst = false; !hasRefused && !pausedAt) [[likely]]
         return;
     if (pausedAt)
         reviewPause();

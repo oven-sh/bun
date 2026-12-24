@@ -375,10 +375,12 @@ struct Marker {
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet.
-  u64 max_places = state.used_pages * PAGE / 16;
+  u64 max_places = upper_size ? 1 : state.used_pages * PAGE / 16;
   u32 *places = reason & MOVING ? (u32*)Scratch::malloc(max_places * sizeof(u32)) : 0, *end_of_places = places;
   u64* pin_bits = reason & MOVING ? new_bits() : 0;
   List<u32> hashed_tables, views;
+  // For upper_moving.h, the words of those that it has read.
+  List<u32> objects;
   // ALL_IDLE while it empties the idle slots of frames, for how many more frames it will, and what those had.
   u32 idle_limit = 0, idle_frames = 0;
   struct Idle { Address place, value; };
@@ -392,7 +394,7 @@ struct Marker {
   u64* new_bits(void) {
     u64 size = (page_top * PAGE - low) / GRANULE / 8, skipped = low / GRANULE / 64;
     // The collection that is to make room must not be what uses it up.
-    return has_little_memory && size > 1 << 20 ? (u64*)Scratch::blank(size) - skipped : cleared((u64*)Scratch::malloc(size) - skipped);
+    return (has_little_memory || upper_size) && size > 1 << 20 ? (u64*)Scratch::blank(size) - skipped : cleared((u64*)Scratch::malloc(size) - skipped);
   }
 
   B is_young(void) { return !(reason & FULLY); }
@@ -422,7 +424,7 @@ struct Marker {
     return *end_of_places = place, end_of_places += PAGE_OF(p)->is_loose, p;
   }
   void mark_at(P at) {
-    if (V v = UNTYPED(V, at); is_inside(v)) mark_loosely(reason & MOVING ? list_place(P_R(at), false) : v);
+    if (V v = UNTYPED(V, at); is_inside(v)) mark_loosely(reason & MOVING && !upper_size ? list_place(P_R(at), false) : v);
   }
   // For the pointer to the slots or the elements of an object.
   void list_storage(P o, u32& at, B owns_it) {
@@ -673,7 +675,7 @@ struct Marker {
     }
   }
 
-  // The same with an upper heap, whose addresses do not fit into those vectors. Nothing moves then, and there are no slices.
+  // The same with an upper heap, whose addresses do not fit into those vectors. There are no slices then.
   // Its edges are addresses, and its usual paths have no sites, which would all be jumps by now.
   [[gnu::noinline]] Address* flush_upper(Address* end) {
     Address* first = (Address*)edges;
@@ -746,7 +748,7 @@ struct Marker {
       u64 length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
       auto fetch = [&](u64 n) { __builtin_prefetch(R_P(batch[n])), __builtin_prefetch(R_P(batch[n]) + 56); };
-      std::transform(top, top + length, batch, widen);
+      if (std::transform(top, top + length, batch, widen); reason & MOVING) objects.append(std::span(top, length));
       for (u64 n = 0; n < std::min(length, AHEAD); n++) fetch(n);
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
@@ -803,7 +805,7 @@ struct Marker {
     return (u64)at - IMAGE < program.data_size || (u64)at - HEAP < HEAP_END - HEAP || is_stray(page.head * PAGE, UNTYPED(u32, at), at);
   }
   template<typename Visit> [[gnu::noinline]] void each_upper_word(P at, P end, Visit& visit) {
-    auto consider = [&](Address address) { if (is_inside(address)) work += 8, visit(address, at); };
+    auto consider = [&](Address address) { if (is_inside(address)) work += 8, pin(address), visit(address, at); };
     for (work += end - at; at < end; at += 4) consider(UNTYPED(u32, at)), each_upper_reading(at, consider);
   }
   // The next place with an address of outside.h, or else the end. The last one may reach past that.
@@ -1221,6 +1223,7 @@ static void sweep_build(void) {
 }
 #include "cold.h"
 #include "moving.h"
+#include "upper_moving.h"
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
 static void review_survivors(B again) {
   for (u64 n = first_own() / PAGE; n < page_top; n++)
@@ -1436,6 +1439,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   // What waits for calls on files would be marked again and again, while their results die at once.
   if (i64 least = i64_min(Natives::Loop::pacedJobs * 8192l, i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
+  if (HAS_PARTS && upper_size && !m.is_young()) is_move_overdue = !(m.reason & MOVING) && is_upper_move_due();
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
   if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);
@@ -1471,7 +1475,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
   Survivors old = !m.is_young() ? Survivors {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
-  if (reason & MOVING) Mover::loosen_pages(reason);
+  if (reason & MOVING) upper_size ? UpperMover::loosen_pages() : Mover::loosen_pages(reason);
   auto& [debt, gain] = sifting[m.is_young()];
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
@@ -1505,7 +1509,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (shelf.length) sweep_shelf(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
-  if (reason & MOVING) Mover(m).run();
+  if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
   if (HAS_WASM) follow_wasm_tables();
   if (STRESSING) verify_marks(m);
   if (reason & SHELVING) reason &= ~MOVING;
@@ -1567,6 +1571,16 @@ OUTLINE void collect(u32 reason) {
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
 }
+// Returns whether it has.
+RARE B move_in_upper_heap(u32 reason, B is_provoked) {
+  if (!program.moves || page_top * PAGE <= UPPER || is_prebuilding || doubts || program.inspects) return false;
+  if (!is_provoked && !((is_move_overdue || reason & TIGHTLY) && is_upper_move_due() && !lacks_room_beside_heap(2 * marked_inside()))) return false;
+  if (STRESSING) std::swap(stress.credit, stress.moving_credit);
+  forget_method_copies(), collect(reason | FULLY | MOVING), pages_after_upper_move = state.used_pages - enclosed_pages;
+  if (STRESSING) std::swap(stress.credit, stress.moving_credit);
+  else purge();
+  return true;
+}
 OUTLINE void collect_between_jobs(u32 reason) {
   if (INSPECTS(PAUSES)) TAIL Fast::inspect_pause(reason);
   if (is_touring && !reason) continue_tour();
@@ -1575,6 +1589,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!reason && !is_provoked && grace && until_collection >= 0 && !is_shelving_due) return;
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
+  if (UNLIKELY(upper_size) && move_in_upper_heap(reason, is_provoked)) return;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
   u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + 2 * state.used_pages * PAGE / FINER_HALF + shunned_count) * PAGE;
   B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);

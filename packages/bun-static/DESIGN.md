@@ -332,7 +332,7 @@ Those of the system may have up to 64 KB, as on some kernels for ARM64, and one 
 
 ### The upper heap
 
-A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). Nothing moves, and no object changes its size.
+A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). A step moves nothing, and no object changes its size.
 A register, a `P` and a `V` always have the address. Only words of 32 bits in memory have other forms, which no lower address has (`references.h`):
 
 | Word                          | Below 4 GB  | Above                                                                                                                         |
@@ -347,7 +347,7 @@ A register, a `P` and a `V` always have the address. Only words of 32 bits in me
 - **The stubs of generated code** follow it. Where that leaves them without room or out of reach, those for its first part come in front of it, at the end of the room for symbols. If that is not enough, equal sites on ARM64 call one routine.
 - **No code is ever writable.** A copy of its pages is patched, made executable and moved over them with `mremap`. Where `mprotect` may not do that, the copy is a `memfd`, or without a free descriptor a System V segment. If none is allowed, the step is refused.
 - **Conservative scans** try each reading of a word (`each_upper_reading`). Many ordinary numbers have one, so small cells keep away from the pages that those point at (`is_shunned`), below 4 GB too.
-- **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
+- **From the first step on,** there are no tours, and no new shelving or compression. So garbage alone does not start it (`plan_room`). In parts, cells then only move once two thirds of the used pages are holes (`upper_moving.h`).
 - **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
 
 ### Under a limit

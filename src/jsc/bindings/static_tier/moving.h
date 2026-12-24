@@ -17,6 +17,7 @@ static B is_between_jobs(void) {
 
 static void list_stale_words(Marker&, const u64* left_bits);
 class Mover {
+  friend class UpperMover;
   Marker& m;
   // Of each size: the pages that take cells, and how far the first of them has been filled.
   struct { u32 page, offset; } targets[ALL_BINS] {};
@@ -239,12 +240,14 @@ public:
     for (u32 n : chosen | std::views::reverse) each_movable(n, [&](P p) { move(P_R(p), state.pages[n]); });
     has_more_to_compress |= i64_min(sparse_credit, text_credit) <= 0 && used + chosen.size() > state.used_pages + (2 << 20) / PAGE;
   }
-  void run(void) {
+  static void prepare(Marker& m) {
     // Caches have the addresses of their slots.
-    for (auto& bodies : unique_bodies) for (u32 b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
+    for (auto& bodies : unique_bodies) for (Address b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
     Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
-
     if (state.cold_key) state.cold_key = 0;
+  }
+  void run(void) {
+    prepare(m);
     List<Kept> kept = m.reason & SHELVING ? shelve_cells() : (move_cells(), List<Kept>());
     for (u32& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
     for (u32* at = m.places; at < m.end_of_places; at++) {
@@ -256,6 +259,9 @@ public:
     for (u32 t : m.hashed_tables) if (t) index_again(t);
     for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);
     if (STRESSING) list_stale_words(m, left_bits);
+    finish(m, left_bits);
+  }
+  static void finish(Marker& m, const u64* left_bits) {
     each_page([&](u64 n, Page& page) {
       for (u64 at = n * WORDS_OF_PAGE; page.is_loose && (page.size || page.head == n) && at < (n + 1) * WORDS_OF_PAGE; at++) live_bits[at] &= ~left_bits[at];
       page.is_loose = false;

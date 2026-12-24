@@ -400,6 +400,38 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "moves cells unnoticed",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      const source = join(import.meta.dir, "moving/holders.mjs");
+      await run(cwd, [bunExe(), CLI, source, "-o", "main", "--without=inference", "--check"], {
+        BUN_STATIC_UPPER_HEAP: "soon",
+      });
+      for (const args of [[], ["engine"]])
+        for (const seed of ["1", "6"])
+          expect(await run(cwd, ["./main", ...args], { BUN_STATIC_UPPER_SEED: seed, BUN_STATIC_STRESS: seed })).toBe(
+            await run(cwd, [bunExe(), source, ...args]),
+          );
+    },
+    600_000,
+  );
+
+  test.concurrent(
+    "moves what is left of a burst",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("burst"), "inference", { BUN_STATIC_LOWER_HEAP: "6" });
+      expect(await run(cwd, ["./main", "6e5"])).toBe("true true");
+      await run(cwd, [bunExe(), CLI, sourceOf("burst"), "-o", "main", "--without=inference", "--check"], {
+        BUN_STATIC_LOWER_HEAP: "1",
+      });
+      for (const BUN_STATIC_STRESS of ["2x100", "3x100"])
+        expect(await run(cwd, ["./main", "3000"], { BUN_STATIC_STRESS })).toStartWith("true");
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "has symbols, without %s",
     async without => {

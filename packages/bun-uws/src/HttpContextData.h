@@ -89,10 +89,12 @@ private:
         bool upgradeBodyEnded = false;
         /* Bun.serve: that piece completes a Content-Length. */
         bool isAtEndOfBody = false;
+        /* Bun.serve: the bytes from the latest match to the end of the read, so that the requests ahead of it don't search again. */
+        size_t bytesFromMatch = std::string_view::npos;
 
         /* npos if the latest request doesn't seem to end in this read. Chunks aren't parsed for this, so it frames nothing.
          * `request` is nullptr once its handler has returned. */
-        size_t bytesBehindRequest(HttpRequest *request) const {
+        size_t bytesBehindRequest(HttpRequest *request) {
             constexpr size_t npos = std::string_view::npos;
             const std::string_view rest = request ? request->getBytesAfterHead() : std::string_view(position, endOfRead);
             if (!request && isAtEndOfBody) {
@@ -106,8 +108,14 @@ private:
             if (rest.starts_with(lastChunk)) {
                 return rest.size() - lastChunk.size();
             }
-            const size_t at = rest.find(end);
-            return at == npos ? npos : rest.size() - at - end.size();
+            if (bytesFromMatch > rest.size()) {
+                const size_t at = rest.find(end);
+                if (at == npos) {
+                    return npos;
+                }
+                bytesFromMatch = rest.size() - at;
+            }
+            return bytesFromMatch - end.size();
         }
     };
     /* nullptr outside a parse. */

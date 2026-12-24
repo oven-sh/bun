@@ -119,6 +119,8 @@ function readObjectTables(
             ? "L" + sections[section]!.name
             : "";
       else target = "G" + stringAt(strings, symbols.readUInt32LE(index * 24));
+      // The end of an ignored section may have the address of the next one.
+      if (target.startsWith("G__stop_") && ignoredOutputs.test(target.slice("G__stop_".length))) target = "";
       targets[index] = target;
     }
     return target;

@@ -53,6 +53,19 @@ test.skipIf(!canLink)("the symbols with which AArch64 marks code and data name n
   expect(read.named.filter(([name]) => name.startsWith("$"))).toEqual([]);
 });
 
+test.skipIf(!canLink)("the end of an ignored section is no reference to whatever follows it", async () => {
+  using dir = tempDir("trim-elf-section-end", {
+    "ends.c": `extern const char __stop_static_tier_sites[], __stop_other[];
+      long distance(void) { return __stop_other - __stop_static_tier_sites; }`,
+  });
+  const folder = String(dir);
+  const compiled = await run([tools.clang!, "-O1", "-ffunction-sections", "-c", "ends.c", "-o", "ends.o"], folder);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  const read = readElfObject(join(folder, "ends.o"), new Set([".text.distance"]), new ArchiveCache());
+  if (typeof read === "string") throw new Error(`ends.o was not read: ${read}`);
+  expect(read.references.get(".text.distance")).toEqual(new Set(["G__stop_other"]));
+});
+
 const symbolBytes = 24;
 
 function removeMapLines(map: string, section: string) {

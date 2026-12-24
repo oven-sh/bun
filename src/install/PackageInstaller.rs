@@ -101,6 +101,10 @@ pub struct PackageInstaller<'a> {
     pub(crate) trees: IdVec<tree::Id, TreeContext>,
 
     pub(crate) seen_bin_links: StringHashMap<()>,
+
+    /// The `file:` folders in the `node_modules` of a workspace that this install has placed, or
+    /// whose scripts it runs. Each dependency on a workspace can have its own tree of that directory.
+    pub(crate) placed_in_workspaces: ArrayHashMap<(PackageID, DependencyID), ()>,
 }
 
 use bun_core::UnwrapOrOom;
@@ -1608,6 +1612,25 @@ impl PackageInstaller<'_> {
             return;
         }
 
+        let place_in_workspace = (resolution.tag == resolution::Tag::Folder)
+            .then(|| {
+                manager
+                    .lockfile
+                    .workspace_of_tree(self.node_modules.tree_id)
+            })
+            .flatten()
+            .map(|workspace| (workspace, dependency_id));
+        if place_in_workspace.is_some_and(|place| self.placed_in_workspaces.contains(&place)) {
+            if log_level.show_progress() {
+                manager.progress.complete_one(NodeId::Install);
+            }
+            return self.increment_tree_install_count(
+                manager,
+                is_pending_package_install,
+                log_level,
+            );
+        }
+
         self.destination_dir_subpath.set(alias.slice(string_buf!()));
         let destination_dir_subpath: &ZStr = &self.destination_dir_subpath;
 
@@ -1727,7 +1750,7 @@ impl PackageInstaller<'_> {
                 let is_transitive = !is_workspace
                     && !manager
                         .lockfile
-                        .is_workspace_tree_id(self.node_modules.tree_id);
+                        .is_importer_tree_id(self.node_modules.tree_id);
                 if folder.len() >= self.folder_path_buf.len() {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
@@ -1986,6 +2009,10 @@ impl PackageInstaller<'_> {
                 return;
             }
 
+            if let Some(place) = place_in_workspace {
+                self.placed_in_workspaces.put(place, ());
+            }
+
             // creating this directory now, right before installing package
             let destination_fd = match Self::open_tree_dir(
                 &manager.lockfile,
@@ -2034,7 +2061,7 @@ impl PackageInstaller<'_> {
                         || (resolution.tag == resolution::Tag::Folder
                             && !manager
                                 .lockfile
-                                .is_workspace_tree_id(self.node_modules.tree_id))
+                                .is_importer_tree_id(self.node_modules.tree_id))
                     {
                         // This is a transitive folder dependency. It is not hoisted.
                         //
@@ -2241,6 +2268,9 @@ impl PackageInstaller<'_> {
                     });
 
             if resolution.tag != resolution::Tag::Root && is_trusted {
+                if let Some(place) = place_in_workspace {
+                    self.placed_in_workspaces.put(place, ());
+                }
                 self.enqueue_lifecycle_scripts_for_trusted(
                     manager,
                     log_level,

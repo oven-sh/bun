@@ -1112,6 +1112,41 @@ test.concurrent("bun add of an alias for a workspace writes a specifier that lin
   expect(await file(join(packageDir, "node_modules", "alias", "package.json")).json()).toEqual(workspace);
 });
 
+// Both ways give `packages/no-deps/node_modules` a second tree.
+test.concurrent.each([
+  ["a second name", { alias: "workspace:packages/no-deps", dep: "file:./other" }, {}],
+  ["a sibling, with its name taken in the root", { "no-deps": "1.0.0" }, { "no-deps": "workspace:*" }],
+])("hoisted: a workspace that is also reached through %s keeps its file: dependency", async (_, root, sibling) => {
+  const packageJson = { name: "app", workspaces: ["packages/*"], dependencies: root };
+  using dir = tempDir("workspace-two-trees", {
+    "package.json": JSON.stringify(packageJson),
+    "bunfig.toml": Bun.TOML.stringify({ install: { registry: verdaccio.url, linker: "hoisted" } }),
+    "packages/a/package.json": JSON.stringify({ name: "a", dependencies: sibling }),
+    "packages/no-deps/package.json": JSON.stringify({ name: "no-deps", dependencies: { dep: "file:../../held" } }),
+    // Fails when it runs twice in one copy.
+    "held/package.json": JSON.stringify({ name: "held", scripts: { postinstall: "mkdir built" } }),
+    "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+  });
+
+  for (const [step, args] of [[], [], [], ["--force"], ["--backend=copyfile"], ["--backend=copyfile"]].entries()) {
+    if (step === 1) {
+      await write(join(String(dir), "package.json"), JSON.stringify({ ...packageJson, trustedDependencies: ["dep"] }));
+    }
+    await using proc = spawn({
+      cmd: [bunExe(), "install", ...args],
+      cwd: String(dir),
+      env: { ...baseEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache") },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(err).not.toContain("error:");
+    expect((await file(join(String(dir), "packages/no-deps/node_modules/dep/package.json")).json()).name).toBe("held");
+    expect(await exists(join(String(dir), "packages/no-deps/node_modules/dep/built"))).toBe(step > 0);
+    expect(exitCode).toBe(0);
+  }
+});
+
 test.concurrent("successfully installs workspace when path already exists in node_modules", async () => {
   using ctx = await setupTest();
   const { packageDir, env } = ctx;

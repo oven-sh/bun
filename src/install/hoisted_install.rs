@@ -304,6 +304,7 @@ pub(crate) fn install_hoisted_packages(
                 },
                 trusted_dependencies_from_update_requests: trusted_deps,
                 seen_bin_links: StringHashMap::<()>::default(),
+                placed_in_workspaces: Default::default(),
                 destination_dir_subpath: bun_paths::Path::new(),
                 folder_path_buf: bun_paths::PathBuffer::ZEROED,
                 pending_lifecycle_scripts: Vec::new(),

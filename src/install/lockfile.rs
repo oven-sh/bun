@@ -1162,14 +1162,6 @@ impl Lockfile {
             .any(|(dep_id, &target)| target == id && self.is_trusted_folder_dependency(dep_id))
     }
 
-    /// Does this tree id belong to a workspace (including workspace root)?
-    /// TODO(dylan-conway) fix!
-    pub(crate) fn is_workspace_tree_id(&self, id: tree::Id) -> bool {
-        self.tree_owner(id).is_none_or(|owner| {
-            (self.buffers.dependencies[owner.dependency_id].behavior).is_workspace()
-        })
-    }
-
     /// The folder dependencies of a `file:` folder are relative to the project root, not to the
     /// package.
     pub(crate) fn is_folder_tree_id(&self, id: tree::Id) -> bool {
@@ -1184,6 +1176,13 @@ impl Lockfile {
 
     fn tree_owner(&self, id: tree::Id) -> Option<tree::Owner> {
         self.buffers.trees.get(id)?.owner
+    }
+
+    /// The workspace whose `node_modules` tree `id` is.
+    pub(crate) fn workspace_of_tree(&self, id: tree::Id) -> Option<PackageID> {
+        let package_id = self.buffers.resolutions[self.tree_owner(id)?.dependency_id].get()?;
+        (self.packages.items_resolution()[package_id].tag == ResolutionTag::Workspace)
+            .then_some(package_id)
     }
 
     fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {

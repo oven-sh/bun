@@ -21,6 +21,11 @@ class FileStream {
     const [source, { reader }] = [this.#source, this];
     reader.start();
     reader.onClose = () => later(() => later(this.#close));
+    reader.offer = chunk => {
+      if (!source.lock?.requests.length) return false;
+      (source.enqueue(chunk), this.#noteReads());
+      return ((source.pullsAgain = false), true);
+    };
     source.onPull = () => this.#pull();
     source.onCancel = () => (reader.cancel(), DONE);
     source.onCancel.statusOfFile = () => reader.statusOfFile();

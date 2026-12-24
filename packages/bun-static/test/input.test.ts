@@ -165,6 +165,13 @@ describe.skipIf(!hasTier)("stdin", () => {
       for (const count of ["count", "countOneByOne"])
         await expectOutput(kind, `feedBulk ${count} unrefAtChunk feedAfterChunk`, /^50007\n$/);
   });
+  test.concurrent("only process.stdin gets Buffers", () =>
+    compare(
+      ["pipe", "socket", "terminal"],
+      "listenKinds wait feed wait feed wait pause wait readKind wait feed wait release resume wait feed wait end",
+      "listenKinds wait feed wait feed pause wait readKind wait end",
+    ),
+  );
   test.concurrent("unref() leaves the rest to others if nothing listens", async () => {
     await compare(
       ["pipe", "socket"],

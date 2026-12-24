@@ -19,6 +19,7 @@ async function print(chunks) {
 const TYPE_AND_READ = "echo theirs >&3; sleep 0.3; echo child: $(timeout --foreground 2 head -n 1)";
 const shell = (start, script) => start("sh", ["-c", script], { stdio: [0, 1, 2, 3] });
 const afterTicks = (count, f) => (count ? process.nextTick(afterTicks, count - 1, f) : f());
+const describe = chunk => log(chunk.constructor.name, shown(chunk), chunk.byteOffset, chunk.buffer.byteLength);
 const onKeys = chunk => log("keys", shown(chunk));
 function onReadable() {
   for (let chunk; (chunk = process.stdin.read());) onKeys(chunk);
@@ -31,6 +32,7 @@ const readers = {
     return new Function("x", "/* bun:jsc */ return Bun.write('/dev/null', x)")(slice);
   },
   read: async () => shown((await (reader ??= stream().getReader()).read()).value),
+  readKind: async () => describe((await (reader ??= stream().getReader()).read()).value),
   cancel: () => (reader ?? stream()).cancel(),
   chunks: () => print(stream()),
   iterate: () => print(process.stdin),
@@ -60,6 +62,7 @@ const steps = {
   release: () => (reader = reader.releaseLock()),
   locked: () => log(stream().locked),
   listen: () => process.stdin.on("data", chunk => log("data", shown(chunk))).on("end", () => log("end")),
+  listenKinds: () => process.stdin.on("data", describe),
   errors: () => process.stdin.on("error", report("error")),
   first: () => new Promise(resolve => process.stdin.once("data", resolve)),
   async ask() {

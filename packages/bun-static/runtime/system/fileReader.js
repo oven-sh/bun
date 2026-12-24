@@ -126,7 +126,7 @@ class FileReader {
   /** Whether a read of its stream waits. Otherwise it only reads ahead. */
   #isAwaited = false;
   #isRival = false;
-  #wasShort = true;
+  #lastCount = 0;
   /** While it delivers all that there was. A stream pulls again at once, and need not ask the kernel. */
   #isDrained = false;
   #hasFailed = false;
@@ -141,6 +141,8 @@ class FileReader {
   /** The handle of the engine's stream, once that has taken over. */
   #successor;
   onClose;
+  /** Gives a chunk to a read of the stream and returns true, if one waits. */
+  offer;
   /** Takes a FileFeed. */
   constructor(feed) {
     this.#feed = feed;
@@ -328,11 +330,11 @@ class FileReader {
   }
   /** Reading ahead must not take input that another stream has been asked for. */
   #givesWay() {
-    if (rivals.length <= +this.#isRival || this.#feed.target !== 0) return false;
+    if (rivals.length <= (this.#isRival ? 1 : 0) || this.#feed.target !== 0) return false;
     return !this.#isAsked() && rivals.some(other => other.#isAsked());
   }
   /** Bytes, or else END or an errno. */
-  #readOnce(most, isReady) {
+  #readOnce(most, isReady, wantsBuffer) {
     if (!this.#limit) return END;
     if (this.#givesWay()) return EAGAIN;
     const [fd, isFile] = [this.#fd, this.#type === FILE];
@@ -342,31 +344,33 @@ class FileReader {
     let wanted = queued < 0 ? most : queued;
     if (!isFile && wanted && (wanted = this.#budget.share(wanted)) <= 0) return EAGAIN;
     // The count of a terminal lacks the ^D that may end a line.
-    wanted = Math.min(wanted ? wanted + this.#isTerminal : most, most, this.#limit, SCRATCH);
+    wanted = Math.min(!wanted ? most : this.#isTerminal ? wanted + 1 : wanted, most, this.#limit, SCRATCH);
     const room = (queued >= SHORT_READ && $sys.roomFor(wanted)) || (scratch ??= new Uint8Array(SCRATCH));
     const count = $sys.readInput(fd, room, wanted, isFile ? this.#at : -1, this.#type === SOCKET);
     if (count <= 0) return ((this.#hasFailed = count !== END && count !== EAGAIN), count);
     this.#limit -= count;
-    this.#wasShort = count < SHORT_READ;
+    this.#lastCount = count;
     if (isFile) [this.#at, this.#chunkSize] = [this.#at + count, USUAL_PIPE];
     else (this.#budget.charge(count), this.#grace.charge(count));
     if (room !== scratch && count === wanted) return room;
-    const bytes = $sys.copyOfBytes(room, 0, count) ?? room.slice(0, count);
+    const copy = wantsBuffer ? $sys.copyAsBuffer(room, 0, count) : $sys.copyOfBytes(room, 0, count);
+    const bytes = copy ?? room.slice(0, count);
     if (count > USUAL_PIPE) $sys.discardBytes(room, 0, count);
     return bytes;
   }
   /** How much there is to read, or less than zero. Devices do not tell, nor do the files of the kernel and those that grow. */
   #queued(isReady) {
-    if (this.#type === FILE) return this.#size || this.#wasShort ? this.#size - this.#at : Infinity;
-    // A copy of a few bytes costs less than the question.
-    return isReady && this.#wasShort ? -1 : $sys.queuedInput(this.#fd);
+    if (this.#type === FILE) return this.#size || this.#lastCount < SHORT_READ ? this.#size - this.#at : Infinity;
+    // A copy of no more than that costs less than the question. The next read of a socket may be far longer.
+    const limit = this.#type === PIPE ? USUAL_PIPE : SHORT_READ;
+    return isReady && this.#lastCount <= limit ? -1 : $sys.queuedInput(this.#fd);
   }
   /** As "read_into". It only waits for an event if there was nothing. */
   #readForPull(size) {
     this.#isPaused = false;
     if (this.#hasFailed) return;
     for (;;) {
-      const result = this.#readOnce(size < HIGH_WATER_MARK && this.#type !== FILE ? USUAL_PIPE : size, false);
+      const result = this.#readOnce(size < HIGH_WATER_MARK && this.#type !== FILE ? USUAL_PIPE : size, false, false);
       if (typeof result === "number") return void this.#stop(result);
       if (!this.#limit) this.#end();
       const bytes = this.#withoutSkipped(result);
@@ -397,9 +401,11 @@ class FileReader {
     const isPipe = this.#type === PIPE;
     for (let isReady = events > 0; ;) {
       const most = this.#type === FILE ? this.#chunkSize : SCRATCH;
+      // It goes straight to process.stdin, which would have to make a Buffer of it.
+      const wantsBuffer = isInEvent && this.#isAwaited && !!this.#pending && !!this.hasListeners;
       let bytes, reason;
       do {
-        const result = this.#readOnce(most - (bytes?.length ?? 0), isReady);
+        const result = this.#readOnce(most - (bytes?.length ?? 0), isReady, wantsBuffer);
         isReady = isPipe;
         if (typeof result === "number") reason = result;
         else [bytes, reason] = [bytes ? joinOwned([bytes, result]) : result, this.#limit ? undefined : END];
@@ -427,10 +433,17 @@ class FileReader {
     }
     // The pieces of a paste are better shown together. Outside of raw mode, each line is one.
     if (this.#isTerminal && bytes.length < 256 && bytes[bytes.length - 1] !== 10) $prelude.noteKeys();
-    this.#takePending().resolve(this.#fitted(bytes));
+    if (!isInEvent || !this.#bypassesPull(bytes)) this.#takePending().resolve(this.#fitted(bytes));
     // The program may pause it, or pull again, before it goes on.
     if (isInEvent) $prelude.runJobs();
     return true;
+  }
+  /** If a read takes the chunk, the stream would pull again at once, only to wait. The pull that waits stands for that one. */
+  #bypassesPull(bytes) {
+    if (!this.#isDrained || this.isDone || this.#view || !this.offer(bytes)) return false;
+    if (this.#isTerminal) $prelude.askForKeys();
+    this.#isDrained = false;
+    return (this.#stop(EAGAIN), true);
   }
 }
 

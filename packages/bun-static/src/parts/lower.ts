@@ -96,6 +96,7 @@ const OF_RUNTIME: Record<string, string> = {
   context: "context",
   setContext: "set_context",
   copyOfBytes: "copy_of_bytes",
+  copyAsBuffer: "copy_as_buffer",
   discardBytes: "discard_bytes",
   freeBytes: "free_bytes",
   encodePiece: "encode_piece",

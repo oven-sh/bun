@@ -9,14 +9,16 @@ static V new_bytes(u32 tag, R prototype, u64 count) {
   return array_typed(bytes, count, 1, false), P_V(bytes);
 }
 INLINE B is_bytes(V v) { return V_is_ref(v) && (SHORT_TAG(v) == U8_TAG || SHORT_TAG(v) == BUFFER_TAG); }
-// These two make a Uint8Array, or give undefined.
-static V part_copy_of_bytes(V bytes, V start, V end) {
+INLINE V copy_of_range(u32 tag, R prototype, V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end)) return 0;
   i64 to = clamped(end, LEN(bytes), 0), from = clamped(start, to, 0);
   if (!has_room_for_bytes(to - from)) return 0;
-  V copy = new_bytes(U8_TAG, parts.bytes_prototype, to - from);
+  V copy = new_bytes(tag, prototype, to - from);
   return memcpy(BYTES_OF(copy), BYTES_OF(bytes) + from, to - from), keep(bytes), copy;
 }
+static V part_copy_as_buffer(V bytes, V start, V end) { return copy_of_range(BUFFER_TAG, parts.buffer_prototype, bytes, start, end); }
+// These two make a Uint8Array, or give undefined.
+static V part_copy_of_bytes(V bytes, V start, V end) { return copy_of_range(U8_TAG, parts.bytes_prototype, bytes, start, end); }
 // Bytes, or the UTF-8 of a short text.
 INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? str_utf8(V_P(v)) : nullptr; }
 static V part_join_bytes(V list) {

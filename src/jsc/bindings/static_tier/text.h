@@ -183,6 +183,8 @@ struct Growth {
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);
   }
 };
+// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
+static B is_frugal;
 #include "ropes.h"
 // From 17 to 24 characters.
 INLINE P str_of_two_chunks(P data, u64 length) {
@@ -191,8 +193,6 @@ INLINE P str_of_two_chunks(P data, u64 length) {
   P s = str_in(bin_of(40), length);
   return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
 }
-// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
-static B is_frugal;
 // A text may be taking memory without new pages. See "lasting_room".
 NO_ROOT B has_lasting_room;
 OUTLINE P shared_short_text(P data, u64 length);

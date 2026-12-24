@@ -251,6 +251,9 @@ OUTLINE P rope_of(u64 count, P* parts, u64 longest) {
   };
   collect_before_rope(LEN(parts[longest]) << IS_WIDE(parts[longest]));
   P main = unowned(parts[longest]), sum = main;
+  // Two short pieces at the end fit in one cell, and need only one rope.
+  if (UNLIKELY(is_frugal) && count == 2 && !longest && is_sum(main) && LEN(parts[1]) && LEN(main) - ROPE(main)->split + LEN(parts[1]) <= 16)
+    if (P left = R_P(ROPE(main)->left), ends[] = { R_P(ROPE(main)->right), parts[1] }; LEN(left) == ROPE(main)->split && LEN(left) + LEN(*ends) == LEN(main)) return join(left, piece_of(2, ends));
   if (P front = longest ? piece_of(longest, parts) : EMPTY; LEN(front)) sum = join(front, sum);
   if (P back = ++longest < count ? piece_of(count - longest, parts + longest) : EMPTY; LEN(back)) sum = join(sum, back);
   // The result is new in any case.

@@ -313,11 +313,18 @@ function isGuardedGlobal(o, key) {
   const d = describe(o, key);
   return !!d && !d.writable;
 }
+/** Against the specification, the engine lets the heir of a string's wrapper shadow a character. */
+const isCharacterOf = (o, key) =>
+  $hasOwn(o, "$$primitive") && isArrayIndex(key) && +textOnly(key) < textOnly(o.$$primitive).length;
 function setProperty(start, key, value, receiver) {
   "use shared";
   for (let o = start; o && o !== REMOTE; o = $prototypeOf(o)) {
     if ($is(o, "host") || isLent(o, key)) return inEngine("set", o, key, value, receiver) ? "" : READ_ONLY_TEXT;
-    if (isExotic(o)) return storeInProxy(o, key, value, receiver);
+    if (isExotic(o)) {
+      if (o === start || start !== receiver || !isCharacterOf(o, key)) return storeInProxy(o, key, value, receiver);
+      o = objectOnly(o.$$target);
+      continue;
+    }
     if (hasLastIndex(o, key)) {
       if (hasFixedIndex(o)) return READ_ONLY_TEXT;
       break;
@@ -328,8 +335,10 @@ function setProperty(start, key, value, receiver) {
     if (flags < 0 && o === receiver && isGuardedGlobal(o, key))
       return inEngine("set", o, key, value, o) ? "" : READ_ONLY_TEXT;
     if (flags < 0) continue;
-    if (flags & READ_ONLY)
+    if (flags & READ_ONLY) {
+      if (o !== start && start === receiver && isCharacterOf(o, key)) continue;
       return key === "length" && $is(start, "array") ? "Array length is not writable" : READ_ONLY_TEXT;
+    }
     if (!(flags & ACCESSOR)) break;
     const set = $c_dyn_own(o, key)[1];
     // Such a getter stands for data that the build cannot know.

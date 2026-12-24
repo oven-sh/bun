@@ -201,3 +201,11 @@ for (const [make, ...uses] of [
     for (const o of [real, Object.create(real), real])
       check("an heir is no " + real.constructor.name, () => typeof use(o));
   }
+for (const x of ["ab", "ab".repeat(20), 12345678])
+  for (const key of [one, 7, "length"])
+    for (const store of [o => (o[key] = 5), o => Reflect.set(o, key, 5, o), o => Reflect.set(o, key, 5, {})])
+      for (const heirOf of [o => o, Object.create, o => Object.create(Object.create(o, { 1: {} }))])
+        check("an heir may shadow the character of a string", () => {
+          const o = heirOf(Object.defineProperty(Object(x), 7, {}));
+          return [store(o), o[key]].join();
+        });

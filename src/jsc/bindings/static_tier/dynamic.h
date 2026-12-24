@@ -1281,7 +1281,10 @@ static P dyn_blank_handle(void) { return dyn_object(REALM->empty_shape, 0, 1); }
 static P dyn_exotic(P o, B is_host) {
   Body* b = body_of(o);
   LAYOUT(b) = REALM->empty_shape;
-  add_shape_flags(b, EXOTIC ^ DECOY);
+  // Most handles take the same step.
+  static struct { R from, to; } latest;
+  if (R from = b->shape; from == latest.from) b->shape = latest.to;
+  else if (add_shape_flags(b, EXOTIC ^ DECOY); !(SHAPE(b)->flags & UNIQUE) && !HAS_PARTS && !is_prebuilding) latest = { from, b->shape };
   HEADER(o) += is_host;
   return o;
 }

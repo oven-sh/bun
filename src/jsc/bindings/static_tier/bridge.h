@@ -915,7 +915,8 @@ INLINE Word next_word(void) { return constant(BRIDGE.outgoing[BRIDGE.start].poin
 
 // To the program
 
-template<typename Number> INLINE void put(Number number) { BRIDGE.incoming.append(Bridge::Item { (f64)number, nullptr }); }
+// An item on the stack would be read as a whole right after its halves are written, which stalls.
+template<typename Number> INLINE void put(Number number) { BRIDGE.incoming.constructAndAppend((f64)number, nullptr); }
 // Empty for an object, a symbol or a BigInt.
 INLINE JSValue engine_primitive(V x) {
   if (V_is_number(x)) return JSC::jsNumber(JSC::purifyNaN(V_f64(x)));
@@ -1274,7 +1275,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   for (u64 n = 0; n < count; n++) {
     JSValue x = value_at(n);
     if (n && x.isObject()) hand_back(JSC::asObject(x));
-    if (JSObject* o = x.getObject(); o && o != BRIDGE.gift) prepare_object(o);
+    if (JSObject* o = x.getObject(); o && o != BRIDGE.gift && o->type() != JSC::ProxyObjectType && (o->type() != JSC::Uint8ArrayType || o->butterfly())) prepare_object(o);
     if (!x.isCell() || x.isObject()) continue;
     room += room_to_cross(x);
     if (UNLIKELY(x.isSymbol()) && room < UPPER_END) prepare_symbol(JSC::asSymbol(x));

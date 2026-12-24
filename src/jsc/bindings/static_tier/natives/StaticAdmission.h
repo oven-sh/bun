@@ -147,6 +147,16 @@ ALWAYS_INLINE static bool isOrGetsPaused()
         pausedAt = MonotonicTime::now(), reliefIsDue = {}, lastPause = { threshold, level.queued, 0, 0 };
     return !!pausedAt;
 }
+// Whether anybody may have to wait. This begins no pause.
+static bool isShort()
+{
+    if (pausedAt || narrowUntil || framesGoFirst)
+        return true;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    auto level = tightest();
+    return level.left < level.reserve;
+}
 // Whether to read from a client now, or to accept one. It does not collect.
 static bool admits(int fd, bool isListener)
 {

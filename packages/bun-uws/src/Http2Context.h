@@ -1202,6 +1202,8 @@ inline bool Http2Connection::parse(const char *data, size_t length) {
         if (!handleFrame(type, flags, streamId, h + http2::FRAME_HEADER_SIZE, flen) || closed || us_socket_is_shut_down(s)) return false;
         consumed += http2::FRAME_HEADER_SIZE + flen;
     }
+    /* The last request counts too. */
+    if (notedId != lastStreamId) us_socket_holds_frames(s, 1);
 
     if (buffered) {
         in.erase(consumed);

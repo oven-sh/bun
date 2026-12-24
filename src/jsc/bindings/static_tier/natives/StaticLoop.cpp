@@ -226,8 +226,11 @@ static int64_t connectionCount()
 static void putOffTimeout(us_socket_t* socket) { socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2); }
 // Whether a session of HTTP/2 in the engine may have frames that wait for the end of a pause.
 static bool engineHoldsFrames;
+// A session has no held frames while it parses them. This one has had some in this turn.
+static us_socket_t* lastHolder;
 static void noteHeldFrames(us_socket_t* socket)
 {
+    lastHolder = socket;
     Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
     engineHoldsFrames = Admission::hasHeldFrames = true;
 }
@@ -263,7 +266,7 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
         if (isEnding || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
             char nothing = 0;
             int64_t before = Network::waitingBytes(socket, true);
-            Admission::hasAdmitted = true, us_dispatch_data(socket, &nothing, 0);
+            Admission::hasAdmitted = true, lastHolder = socket, us_dispatch_data(socket, &nothing, 0);
             int64_t left = turn == turns && holds(socket) ? Network::waitingBytes(socket, true) : 0;
             auto& session = Admission::sessionOf(fd);
             if ((session.owed = std::min(session.owed ?: before, before) - (before - left)) <= 0)
@@ -272,6 +275,15 @@ NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
             noteHeldFrames(socket);
     }
     us_wakeup_loop(loop);
+}
+
+extern "C" bool uws_socket_is_h2(us_socket_t*);
+extern "C" bool uws_h2_fills_memory(us_socket_t*, uint64_t largeInput);
+constexpr int largeInput = 32 << 10;
+// Requests that have waited come faster afterwards, and slow handlers then take more than they would have. So a session of Bun.serve that keeps up goes on.
+static bool goesOnAnyway(us_socket_t* socket)
+{
+    return uws_socket_is_h2(socket) && socket != lastHolder && (Admission::isShort() || (Admission::pacedFrom && Admission::isPaced(MonotonicTime::now()))) && !uws_h2_fills_memory(socket, largeInput);
 }
 
 static int admitsPoll(us_poll_t* poll, int isBroken)
@@ -285,11 +297,14 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         if (isBroken == LIBUS_INPUT_ENDS)
             return finishing = socket, !engineHoldsFrames || !holds(socket);
         bool mayWait = socket != finishing && type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
+        if (mayWait && goesOnAnyway(socket))
+            return Admission::countRequests(isBroken > LIBUS_ABOUT_FRAMES), true;
         if (mayWait && Admission::passesPlaces())
             Admission::noteStreams(poll->state.fd, Network::openStreams(socket), isBroken > LIBUS_ABOUT_FRAMES);
         return !mayWait || !Admission::framesWait(isBroken > LIBUS_ABOUT_FRAMES) || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
     }
     if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket)) [[unlikely]] {
+        lastHolder = socket;
         // Those frames come before the end. In a pause, that is for one client in each turn.
         if (bsd_peer_ended(poll->state.fd))
             return Admission::sessionOf(poll->state.fd).hasEnded = Admission::hasRefused = true, false;
@@ -300,6 +315,8 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
         return type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admitsRest(poll->state.fd, turns);
     if (type == POLL_TYPE_SEMI_SOCKET)
         return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
+    if (int unread = 0; type == POLL_TYPE_SOCKET && goesOnAnyway(socket) && !ioctl(poll->state.fd, FIONREAD, &unread) && unread < largeInput)
+        return Admission::hasHadEvent = Admission::hasAdmitted = true;
     if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
         return true;
     int share = Admission::shareOf(Network::waitingBytes(socket, false), Network::waitingBytes(socket, true));
@@ -386,7 +403,7 @@ void followEngine()
     if (!std::exchange(loopOfEngine, uws_get_loop()))
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
-            finishing = nullptr;
+            finishing = lastHolder = nullptr;
             lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));

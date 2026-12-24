@@ -698,6 +698,21 @@ extern "C" uint32_t uws_h2_open_streams(us_socket_t *socket)
   return (uint32_t) uWS::Http2Context::connection(socket)->streams.size();
 }
 
+// Whether it has that much of unfinished bodies, or all of its complete requests wait to send their answers.
+extern "C" bool uws_h2_fills_memory(us_socket_t *socket, uint64_t largeInput)
+{
+  auto *connection = uWS::Http2Context::connection(socket);
+  uint64_t received = 0;
+  bool isBehind = !connection->writable.empty();
+  for (auto &stream : connection->streams) {
+    if (!stream->remoteClosed)
+      received += stream->receivedBodyBytes;
+    else if (!stream->wantsWrite)
+      isBehind = false;
+  }
+  return isBehind || received >= largeInput;
+}
+
 extern "C" size_t uws_h2_waiting_bytes(us_socket_t *socket, bool isInput)
 {
   auto *connection = uWS::Http2Context::connection(socket);

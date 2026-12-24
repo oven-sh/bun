@@ -98,11 +98,29 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
   }
 
   describe.each(["http2", "serve"])("HTTP/2 of %s", kind => {
-    test("lets requests wait", async () => {
-      using server = await start(kind);
-      await server.fill(370);
-      expect(await waits(() => server.ask("/"))).toBe(true);
-    }, 60_000);
+    test(
+      kind === "serve" ? "goes on with a client that keeps up" : "lets requests wait",
+      async () => {
+        using server = await start(kind);
+        await server.fill(370);
+        expect(await waits(() => server.ask("/"))).toBe(kind !== "serve");
+      },
+      60_000,
+    );
+    test.each([1, 4])(
+      "lets an upload wait, with %d of 4 frames to come",
+      async left => {
+        using server = await start(kind);
+        const socket = server.connect();
+        const client = sessionOn(socket, 1000);
+        const id = client.send("/whole/post");
+        const frames = [0, 0, 0, 1].map(flags => frame(DATA, flags, id, Array(12000).fill(1)));
+        await (socket.write(Buffer.concat(frames.slice(0, -left))), client.ask("/"));
+        await server.fill(370);
+        expect(await waits(() => (socket.write(Buffer.concat(frames.slice(-left))), client.until(id, 1)))).toBe(true);
+      },
+      60_000,
+    );
     test("lets an answer go on during a pause, but not what its client asks for next", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);
@@ -127,20 +145,25 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await server.fill(370);
       expect(await waits(() => (socket.write(frame(DATA, 1, id, [1])), client.until(id, 1)))).toBe(true);
     }, 60_000);
-    async function startBehind(env?: object) {
+    async function startBehind(env?: object, filled = 370) {
       const server = await start(kind, env);
       const below = server.connect();
       const socket = server.wrap(below);
       const client = sessionOn(socket, 1000);
       const id = client.send("/bytes/1");
       await client.until(id, 1000);
-      await server.fill(370);
+      await server.fill(filled);
       const answers: number[] = [];
       async function keepAsking() {
         for (let size = 2000; size < 6000; size += 1000)
           await (answers.push(client.send("/count")), client.allow(id, 1000), client.until(id, size));
       }
-      return { ...server, below, socket, client, answers, keepAsking };
+      /** Another client may overtake them by a few turns. */
+      async function countBegun() {
+        for (let n = 0; n < 5; n++) await server.ask("/");
+        return server.ask("/open");
+      }
+      return { ...server, below, socket, client, answers, keepAsking, countBegun };
     }
     test("lets windows overtake the requests that wait", async () => {
       using server = await startBehind();
@@ -155,7 +178,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         await server.keepAsking();
         await once(server.socket[method](), "close");
         // After a reset, the first answer may end the session.
-        expect(await server.ask("/open")).toBeGreaterThanOrEqual(method === "end" ? 4 : 1);
+        expect(await server.countBegun()).toBeGreaterThanOrEqual(method === "end" ? 4 : 1);
       },
       60_000,
     );
@@ -166,7 +189,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         await server.keepAsking();
         how === "end" ? server.socket.end() : server.below.write("\x17\x03\x03\0\x20" + "a".repeat(32));
         await once(server.below, "data");
-        expect(await server.ask("/open")).toBe(4);
+        expect(await server.countBegun()).toBe(4);
       },
       60_000,
     );
@@ -183,15 +206,14 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       expect(await server.ask("/overlaps")).toBe(0);
     }, 60_000);
     test("does not begin all at once what has piled up in a pause", async () => {
-      using server = await start(kind);
-      await server.fill(370);
-      expect(await server.ask(...Array(60).fill("/together"))).toBeLessThan(30);
+      using server = await startBehind();
+      expect(await server.client.ask(...Array(60).fill("/together"))).toBeLessThan(30);
     }, 60_000);
     test("does not pace requests that are soon answered and take little", async () => {
-      using server = await start(kind);
-      await (await server.fill(360), server.ask("/"));
+      using server = await startBehind(undefined, 360);
+      await server.client.ask("/");
       const before = performance.now();
-      for (let n = 0; n < 50; n++) await server.ask(...Array(30).fill("/"));
+      for (let n = 0; n < 50; n++) await server.client.ask(...Array(30).fill("/"));
       // At the pace, they take two seconds.
       expect(performance.now() - before).toBeLessThan(1600);
     }, 60_000);

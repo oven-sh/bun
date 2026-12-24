@@ -122,7 +122,7 @@ static B has_own_state(JSObject* o) {
 struct JointCollection {
   using Entry = decltype(Bridge::wrappers)::KeyValuePairType;
   // In place of the round of a wrapper that this may take.
-  static constexpr u64 UNTIED = 0, TIED = UINT64_MAX;
+  static constexpr u64 UNTIED = 0, TIED = INT64_MAX;
   // Of a handler. It has a number at any other time.
   static constexpr JSC::PropertyOffset EDGES = 3;
   Joint& j = joint();

@@ -766,7 +766,7 @@ static B stays_far(u64 length, u64 dense, u64 count) {
   if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
   // Looking for room takes too long to do it for each element. Only in parts may this collect.
   if (!HAS_PARTS) return (page_top * PAGE + 9 * length > heap_end() - PAGE && (dense + count) % 4096) || cannot_get_pages_for(9 * length);
-  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return gathered_length = length, trusted_padding = {}, false;
+  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return note_gathering(length), false;
   return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
 }
 INLINE B is_far_length(P a, u64 length) { return UNLIKELY(length > FREELY_PADDED) && is_far_long_length(a, length); }
@@ -862,6 +862,7 @@ static B may_refuse_growth;
 static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
 OUTLINE void array_move(P a, u64 count, u32 size);
 RARE void try_array_move(P a, u64 count, u32 size) {
+  if (count <= MAX_LENGTH && array_stretch(a, count * size, count * size)) return void(EXTRA(a) = count << 2 | OWNS_DATA);
   if (may_refuse_growth = false; count <= MAX_LENGTH && has_room(count * size)) array_move(a, count, size), may_refuse_growth = true;
 }
 OUTLINE void array_move(P a, u64 count, u32 size) {
@@ -875,7 +876,6 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
-    if (bytes > MAX_SMALL && UNLIKELY(may_refuse_growth) && !has_room(bytes)) return (void)allow_refusal(false);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);

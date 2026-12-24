@@ -44,9 +44,9 @@ constexpr u32 REMNANT_SHIFT = 64;
 INLINE B is_remnant(const Page& page) { return page.next >= REMNANT_SHIFT * page.size; }
 static u32 remnant_pages;
 // For any address in a span. It is 0 if a page of that cell has been freed. No later span can look the same, since it would have had this page too.
-OUTLINE R cell_in_span(R p) {
+OUTLINE Address cell_in_span(Address p) {
   Page& page = *PAGE_OF(p);
-  R cell = start_of_cell(p);
+  Address cell = start_of_cell(p);
   for (u64 n = cell / PAGE; is_remnant(page) && n * PAGE < cell + page.size; n++)
     if (Page& other = state.pages[n]; page_state[n] != USED || !is_span(other) || other.size != page.size || n * PAGE - other.next != (p & -PAGE) - page.next) return 0;
   return cell;
@@ -81,6 +81,8 @@ static P new_span(u32 size, B zeroed) {
   if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3))) return 0;
   // Purging gives no addresses back.
   if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
+  // Ordinary cells fit between the remnants, and their survivors keep less.
+  if (remnant_pages && !STRESSING && (remnant_pages > state.used_pages / 16 || (has_many_free_pages() && find_pages(count) + count > page_top))) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, zeroed);

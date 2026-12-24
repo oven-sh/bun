@@ -123,7 +123,7 @@ OUTLINE V sort_long_list(SIX) {
 }
 OUTLINE V sort_by_function(SIX) {
   NEED(is_changeable(self) && can_call(a) && is_dense_for_sorting(self));
-  NEED(LEN(self) < 1 << 20 || !exceeds_limit(2ul * LEN(self)));
+  if (UNLIKELY(LEN(self) >> 15)) TAIL sort_long_list(f, self, a, b, c, d);
   TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
 }
 SHORTCUT(to_sorted) {

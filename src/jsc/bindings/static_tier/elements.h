@@ -84,6 +84,7 @@ template<typename T> OUTLINE void sort_many(T* items, u64 count, u64 most_copied
     return;
   }
   u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= (lean.is_on ? std::min(most_copied, 8ul << 20) : most_copied) ? count : (1 << 18) / sizeof(T);
+  if (lacks_pages_for(room * sizeof(T)) && !goes_outside(room * sizeof(T))) room = std::min(room, (1 << 17) / sizeof(T));
   T* spare = (T*)alloc_spare(room * sizeof(T));
   room == count ? sort_by_digits(items, spare, count) : sort_in_parts(items, count, { spare, room }, STRESSING ? stress.below(20) : 40);
   dealloc_bytes((P)spare);

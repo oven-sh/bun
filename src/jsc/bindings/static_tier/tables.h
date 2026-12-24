@@ -154,14 +154,13 @@ RARE B cannot_grow(V t, u64 width) {
   u64 room = std::bit_ceil(TABLE_SIZE(t) * 3ul / 2 + 1);
   return is_at_its_end(t) || (room > room_in(t, width) && exceeds_limit((room << width) + room));
 }
-OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
+// Stray words often hit the storage of a long table, and the gaps that it leaves are too short for the next. So it grows in place or is freed at once.
+template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
   u64 width = width_of(kind), room = std::bit_ceil(std::clamp(wanted, 4ul, MAX_TABLE_ROOM));
   V old = FIELD(o, 0);
   if (old && is_at_its_end(old)) die("out of memory: too many entries");
   // A cache gets here over and over. An iterator only needs the serial numbers of the old table, so that may hand over its storage.
-  B reuses = old >= HEAP + program.heap_size && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
-  // The largest would find no room beside the one before.
-  if (reuses && room != room_in(old, width)) reuses = room >= MAX_TABLE_ROOM / 4 && room == 2 * room_in(old, width) && grow_in_place(DATA(old), (8 * room << width) + 8 * room);
+  B reuses = old >= HEAP + program.heap_size && room == room_in(old, width) && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
   if (!reuses) collect_before((8 * room << width) + 8 * room);
   // This may collect, so it comes before two tables have one storage.
   V serials = old ? SERIALS(old) : R(0);
@@ -171,6 +170,9 @@ OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   }
   V t = empty_table(kind, room <= MAX_UNINDEXED ? room << width : 0);
   if (room > MAX_UNINDEXED) {
+    // It may be long until the entries reach the old index.
+    if (is_long && room > room_in(old, width) && (reuses = grow_in_place(DATA(old), (8 * room << width) + 8 * room)))
+      advise((u64)index_in(old), (u64)index_in(old) + 8ul * room_in(old, width), MADV_DONTNEED);
     point_data(t, reuses ? DATA(old) : alloc((8 * room << width) + 8 * room));
     EXTRA(t) = room << width << 2 | OWNS_DATA, TABLE_WIDTH(t) = width;
     memset(index_in(t), 0, 8 * room);
@@ -178,7 +180,8 @@ OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   if (serials) SERIALS(t) = serials;
   for (u32 n = 0; old && n < LEN(old); n += 1 + width)
     if (V key = ELEMENT(old, n), value = ELEMENT(old, n + width); key != HOLE) ELEMENT(old, n) = ELEMENT(old, n + width) = 0, width ? append_entry(t, key, value, 1) : append_entry(t, key, 0, 0);
-  if (reuses) LEN(old) = EXTRA(old) = 0, point_data(old, old + 40);
+  if (is_long && !reuses) array_free(V_P(old));
+  if (reuses || is_long) LEN(old) = EXTRA(old) = 0, point_data(old, old + 40);
   return set_field(o, 0, t), t;
 }
 OUTLINE V rebuild_long_table(V o, u32 kind, u64 wanted) { return replace_table<true>(o, kind, wanted); }

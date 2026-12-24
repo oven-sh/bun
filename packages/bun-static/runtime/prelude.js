@@ -908,9 +908,7 @@ function sortList(list, compare) {
   if ($is(list, "typed") && length > 2 ** 28 && compare !== undefined) return sortLongView(list, compare);
   const from = [];
   const isSparse = $isSparse(list);
-  if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);
-  if (!isSparse && length > HUGE) needRoomForList(length);
-  if (!isSparse) $reserve(from, length);
+  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -966,7 +964,7 @@ function orderOfTexts(list) {
   if (list.length > HUGE / 8) needRoom(4 * list.length);
   const order = $typed("Int32Array", list.length);
   // What comes last needs more than the list of texts.
-  if (list.length > HUGE / 16) needRoom($min(16 * list.length, 2 ** 32 - 1));
+  if (list.length > HUGE / 16) needRoom(16 * list.length);
   if ($holdsStrings(list)) return ($c_text_order(order, list), order);
   const texts = [];
   $reserve(texts, list.length);

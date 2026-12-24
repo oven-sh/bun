@@ -97,7 +97,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       using cwd = tempDir("bun-static-moving", {});
       await build(cwd, "unread.mjs", "--without", without);
       for (const name of ["parse", "revive", "matches", "escape", "fitting"])
-        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+        expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
     });
 
   for (const without of ["parts", "closed,parts", "inference"])
@@ -105,7 +105,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       using cwd = tempDir("bun-static-moving", {});
       await build(cwd, "sorts.mjs", "--without", without);
       for (const name of ["default", "texts", "difference", "function", "typed", "typed-function"])
-        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+        expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
     });
 
   test.skipIf(isASAN)("looks for dead handles less often if that takes long", async () => {
@@ -118,7 +118,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "outgrown.mjs", "--without", "inference");
     for (const name of (await run(cwd, ["./main"])).trim().split(","))
-      expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+      expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
   });
 
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {

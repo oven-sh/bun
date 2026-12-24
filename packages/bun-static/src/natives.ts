@@ -200,7 +200,6 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_utf8: native("s", STRING),
   has_room_for_bytes: native("i", T.make(T.BOOL)),
   has_room: native("i", T.make(T.BOOL)),
-  allow_refusal: native("i", T.make(T.BOOL)),
   has_free_kilobytes: native("i", T.make(T.BOOL)),
   dyn_trace_tables: native("i", T.INT32),
   dyn_name_loose: native("i", T.INT32),

@@ -38,7 +38,8 @@ struct Bridge {
   // A number, or a string or buffer.
   struct Item { f64 number; P pointer; };
   struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
-  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round; };
+  // It is new until it has been looked up.
+  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round : 63, is_new : 1; };
   struct Weakened { u32 id; B is_isolated; JSC::Weak<JSObject> object; };
 
   // Where objects of one structure have a key, in themselves or in their prototype. For a method, also what the program has in its place.
@@ -807,7 +808,7 @@ struct Message {
     auto& entry = BRIDGE.wrappers.add(table_key(id), Bridge::Wrapper {}).iterator->value;
     BRIDGE.weight += weight - entry.weight, BRIDGE.anchor_credit++;
     if (UNLIKELY(BRIDGE.joint)) BRIDGE.young_wrappers.append(id);
-    return hold_wrapper(entry = { WTF::move(weak), weight, 0 });
+    return hold_wrapper(entry = { WTF::move(weak), weight, 0, false }), entry.is_new = true, o;
   }
 };
 // The first value is the name of the operation.
@@ -1483,6 +1484,7 @@ BINDING(addTask) { return Natives::Guest::addTask(realm, ARGUMENT(0), ARGUMENT(1
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
 BINDING(isInTurn) { return JSC::jsBoolean(Natives::Guest::isInTurn); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
+// Changes whenever static code has run.
 // Takes a value that has just arrived, and that no code has seen. If its wrapper was made for that, it counts as collected.
 BINDING(release) {
   JSObject* o = ARGUMENT(0).getObject();
@@ -1498,7 +1500,6 @@ BINDING(release) {
   }
   return JSC::jsUndefined();
 }
-// Changes whenever static code has run.
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 // Asks for a call of `follow` behind the message that is being read.
 BINDING(followLater) { return BRIDGE.has_promises = true, JSC::jsUndefined(); }
@@ -1678,7 +1679,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
-  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys)
+  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X
   return binding;
 }

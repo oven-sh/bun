@@ -491,7 +491,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   [[gnu::noinline]] static V read_in_frame(V source) {
     V stack = new_list(28), result = JSONReader { source, stack }.whole();
     // A stale word could keep it.
-    if (UNLIKELY(EXTRA(stack) >> 2 > 1 << 20)) array_free(V_P(stack)), LEN(stack) = EXTRA(stack) = 0, set_data(V_P(stack), V_P(stack) + 32);
+    if (UNLIKELY(EXTRA(stack) >> 2 > 1 << 20)) discard_list(stack);
     return result;
   }
   // Much of the reader's frames is never written. What earlier calls have left there would keep the last document alive while this one grows.

@@ -650,21 +650,23 @@ static void host_share_promise(P ids, u64 id) {
   if (HAS_PARTS && P_V(ids) < HEAP && begins_like(P_V(ids), shapes.tables[MAP_TABLE])) ids_of_promises = P_V(ids);
   BRIDGE.static_reactions.remove(table_key(id));
 }
-OUTLINE void note_reaction(V promise) {
+// As "addReaction" of the prelude.
+INLINE void append_reaction(V promise, V reaction, V others) {
+  B has_several = has_several_reactions(promise);
+  if (LIKELY((has_several ? +ELEMENT(others, LEN(others) - 1) : others) != parts.helpers[LEAD_MARK]))
+    return (void)(has_several ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+  has_several ? (void)(ELEMENT(others, LEN(others) - 1) = reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
+  queue_job(parts.helpers[ANNOUNCE_LEAD]);
+}
+OUTLINE void note_and_append_reaction(V promise, V reaction, V others) {
   if (V id = dyn_table(TABLE_GET, 0, ids_of_promises, promise, 0)) host_note_reaction(V_i64(id));
+  append_reaction(promise, reaction, others);
 }
 static void subscribe(V promise, V reaction) {
   if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
-  if (V others = FIELD(promise, PROMISE_REACTION)) {
-    // As "addReaction" of the prelude.
-    if (UNLIKELY(ids_of_promises)) note_reaction(promise);
-    B has_several = has_several_reactions(promise);
-    if (LIKELY((has_several ? +ELEMENT(others, LEN(others) - 1) : others) != parts.helpers[LEAD_MARK]))
-      return (void)(has_several ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
-    has_several ? (void)(ELEMENT(others, LEN(others) - 1) = reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
-    return queue_job(parts.helpers[ANNOUNCE_LEAD]);
-  }
+  if (V others = FIELD(promise, PROMISE_REACTION))
+    return UNLIKELY(ids_of_promises) ? note_and_append_reaction(promise, reaction, others) : append_reaction(promise, reaction, others);
   for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
   for (P list = R_P(parts.rejection_contexts); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 2), PROMISE_IS_HANDLED) == 3; LEN(list) -= 2)
     ELEMENT(list, LEN(list) - 1) = 0, ELEMENT(list, LEN(list) - 2) = 0;

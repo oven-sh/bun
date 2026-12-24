@@ -68,9 +68,14 @@ async function main(name) {
   }
   if (name === "rooms") {
     writeFileSync("large", Buffer.alloc(2e6, "a"));
-    for (let round = 0; round < 10; round++)
-      await times(100, n => (n & 1 ? codeOf(readFile("large")) : codeOf(readFile("large", "utf8"))));
-    return "" + (timeOf("thread-self") < timeOf("self") / 4);
+    // These are ticks of 10 ms, and the first rounds also make the heap grow.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const [own, all] = [timeOf("thread-self"), timeOf("self")];
+      while (timeOf("self") < all + 100)
+        await times(100, n => (n & 1 ? codeOf(readFile("large")) : codeOf(readFile("large", "utf8"))));
+      if (timeOf("thread-self") - own < (timeOf("self") - all) / 4) return "true";
+    }
+    return "false";
   }
   // Only three descriptors are left.
   const held = [];

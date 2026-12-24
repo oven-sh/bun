@@ -360,8 +360,9 @@ MAKER(array_new) {
   u64 length = V_i64(a);
   NEED((state.call == 1 || state.call == (f << 32 | 1)) && length <= 1024 && i64_V(length) == a && !state.list_flags);
   V list = length <= 4 ? new_list<home>(4) : new_list<home>(length);
+  // Across two cache lines, this loop takes twice as long.
 #pragma clang loop unroll(disable) vectorize(disable)
-  for (u64 n = 0; n < length; n++) ELEMENT(list, n) = HOLE;
+  [[clang::code_align(32)]] for (u64 n = 0; n < length; n++) ELEMENT(list, n) = HOLE;
   return LEN(list) = length, list;
 }
 MAKER(filled) {

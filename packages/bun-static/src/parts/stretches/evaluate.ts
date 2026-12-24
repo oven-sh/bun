@@ -206,8 +206,8 @@ export class Evaluator {
       case "ge":
         return this.#arithmetic(i.op, args, BOOL);
       case "binary":
-        // That is how a transpiler converts the key of a field.
-        if (i.x === "+" && a.type === STRING && b instanceof Constant && b.x === "") return a;
+        // That is how a transpiler converts the key of a field. Any other string may be owned, and then it has to be copied.
+        if (i.x === "+" && a instanceof Constant && a.type === STRING && b instanceof Constant && b.x === "") return a;
         return this.#arithmetic(i.x, args, BITWISE.has(i.x) ? INT : within(this.#type, INTEGER) ? this.#type : NUMBER);
       case "instanceof":
         return this.#instanceOf(a, real(b));

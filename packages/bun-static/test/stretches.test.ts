@@ -253,6 +253,20 @@ describe.concurrent.skipIf(!hasTier).each([
     }`;
     await collectionsOf(source, isProfiled, flags, without);
   });
+  test("the conversion of an owned string outlives it", async () => {
+    const source = `class Tag { constructor(name, n) { this.name = name + ""; this.n = n; } }
+    const kept = [], words = ["alpha", "beta", "gamma", "delta", "omega"];
+    function loop() {
+      for (let n = 0; n < 1e5; n++) {
+        const id = \`row-\${words[n % 5]}\`;
+        const name = new Tag(id, n).name;
+        kept[n % 5] = name;
+      }
+    }
+    loop();
+    console.log(kept.join());`;
+    await collectionsOf(source, isProfiled, flags);
+  });
   test("a getter is read from objects of several shapes, and changes", async () => {
     const source = `class Base { x = 1; get place() { return { x: this.x }; } }
     const all = [..."abcdef"].map(key => new (class extends Base { [key] = 1; })());

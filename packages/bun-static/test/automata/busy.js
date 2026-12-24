@@ -69,6 +69,18 @@ const CASES = {
       if (n >= rounds - 3) note(pattern.test(file));
     }
   },
+  // Each round keeps a quarter of a megabyte, so old and new patterns meet old and new texts while the heap grows.
+  growing(rounds) {
+    const [patterns, lines, kept] = [[], [], []];
+    for (let n = 0; n < rounds; n++) {
+      kept.push(some(32, () => (word(8).repeat(1000) + n).toUpperCase()));
+      if (patterns.length <= (8 * n) / rounds)
+        patterns.push(new RegExp("(.*)(\\w+)" + word(2) + pick(["(\\w*)$", "(\\p{L}*)$"]), "u"));
+      lines.push(some(8, () => word()).join(pick([" ", "→"])));
+      for (const line of some(50, () => pick(lines))) note(patterns.map(pattern => pattern.exec(line)));
+    }
+    note(kept.map(texts => pick(texts).slice(-12)));
+  },
   // A search forgets where such a match has started.
   long(rounds) {
     for (let n = 0; n < 10 * rounds; n++) {

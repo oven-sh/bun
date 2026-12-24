@@ -1,9 +1,11 @@
 // See static_tier/races.h. With --check, each pattern gets clues and an automaton right away, and a search that differs from backtracking ends the program.
 
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isASAN } from "../../../test/harness";
 import { run, scratch } from "./fuzzers/parts/batch";
-import { hasTier } from "./tier";
+import { hasTier, targetsASAN } from "./tier";
 
 const MODES = {
   closed: [],
@@ -17,12 +19,13 @@ const TIMEOUT = 600_000;
 async function withProgram(
   name: string,
   flags: string[],
-  use: (compare: (...args: string[]) => Promise<Record<string, number>>) => Promise<void>,
+  use: (compare: (...args: string[]) => Promise<Record<string, number>>, exe: string) => Promise<void>,
+  variables = {},
 ) {
   using directory = scratch();
   const [source, exe] = [join(import.meta.dir, "automata", name), directory.file("exe")];
   const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, ...flags];
-  expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
+  expect(await run(command, variables, 600)).toMatchObject({ code: 0 });
   await use(async (...args) => {
     const [actual, expected] = await Promise.all([
       run([exe, ...args], { BUN_STATIC_STATS: "patterns" }, 600),
@@ -33,7 +36,7 @@ async function withProgram(
     const [, automata = 0, clues = 0, shortened = 0] =
       /^automata: (\d+)\nclues: (\d+)\nshortened: (\d+)$/m.exec(actual.errors) ?? [];
     return { automata: +automata, clues: +clues, shortened: +shortened };
-  });
+  }, exe);
 }
 
 describe.skipIf(!hasTier).concurrent.each(Object.entries(MODES))("%s", (_, flags) => {
@@ -59,6 +62,57 @@ describe.skipIf(!hasTier).concurrent.each(Object.entries(MODES))("%s", (_, flags
         const { shortened } = await compare("mixed", rounds);
         if (!check.length && !process.env.BUN_STATIC_STRESS) expect(shortened).toBeGreaterThan(0);
         for (const name of ["passing", "crowded", "states", "nested", "long"]) await compare(name, rounds);
+      }),
+    TIMEOUT,
+  );
+});
+
+// AddressSanitizer has its shadow where the heap would go on, and needs mappings of its own.
+describe.skipIf(!hasTier || isASAN || targetsASAN).concurrent.each(["closed", "parts"] as const)("%s", mode => {
+  test.each([
+    { BUN_STATIC_UPPER_HEAP: "always" },
+    { BUN_STATIC_UPPER_HEAP: "soon", BUN_STATIC_ACT_LARGE: "1" },
+    { BUN_STATIC_LOWER_HEAP: "16" },
+  ])(
+    "patterns and texts may be above 4 GB %j",
+    variables =>
+      withProgram(
+        "busy.js",
+        MODES[mode],
+        async compare => {
+          expect((await compare("growing", "150")).automata).toBeGreaterThan(0);
+          expect((await compare("rules", "150")).clues).toBeGreaterThan(0);
+          for (const name of ["ambiguous", "passing"]) await compare(name, "50");
+        },
+        variables,
+      ),
+    TIMEOUT,
+  );
+
+  test.each([
+    ["a high bound counts in a long text", "bounds"],
+    ["a search goes from an automaton to backtracking and on to Yarr", "origin"],
+  ])(
+    "%s",
+    (_, name) =>
+      withProgram("limits.mjs", [...MODES[mode], "--check"], async compare =>
+        expect((await compare(name)).automata).toBeGreaterThan(0),
+      ),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("prlimit"))(
+    "a search does without an automaton for which there is no room",
+    () =>
+      withProgram("limits.mjs", MODES[mode], async (_, exe) => {
+        await using child = Bun.spawn([exe, "addresses"], { stdin: "pipe" });
+        const reader = child.stdout.getReader();
+        await reader.read();
+        const kilobytes = +/VmSize:\s*(\d+)/.exec(readFileSync(`/proc/${child.pid}/status`, "utf8"))![1];
+        const limit = ["prlimit", `--pid=${child.pid}`, `--as=${1024 * (kilobytes + 1024)}`];
+        expect(await run(limit)).toMatchObject({ code: 0 });
+        await child.stdin.end();
+        expect([new TextDecoder().decode((await reader.read()).value), await child.exited]).toEqual(["200\n", 0]);
       }),
     TIMEOUT,
   );

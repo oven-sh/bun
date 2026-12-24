@@ -8,14 +8,20 @@
 // All automata share one mapping, in blocks. A Spot is an address there, and counts its units.
 typedef u16 Spot;
 constexpr u64 ADDRESS_UNIT = 32, AUTOMATA_SIZE = ADDRESS_UNIT << 16, AUTOMATON_BLOCK = 1024, MAX_AUTOMATON = AUTOMATA_SIZE / 4;
-static P automata_room;
+NO_ROOT P automata_room;
 template<typename T> INLINE T* at_address(u64 address) { return (T*)(automata_room + ADDRESS_UNIT * address); }
 INLINE Spot address_of(const void* p) { return ((P)p - automata_room) / ADDRESS_UNIT; }
 // The first blocks have the automaton of each.
 INLINE std::span<Spot> owners_of_blocks(void) { return { at_address<Spot>(0), AUTOMATA_SIZE / AUTOMATON_BLOCK }; }
+// Null unless there is plenty. A search can do without.
+static P map_spare_room(u64 size) {
+  if (UNLIKELY(lean.is_on) && (look_unless_recent(10_ms), growth.left < 16 * size)) return 0;
+  P room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  return room == MAP_FAILED ? nullptr : (madvise(room, size, MADV_NOHUGEPAGE), room);
+}
 // They are cleared. Null if there is no room. Without an owner, they are for a new automaton.
 static P take_blocks(u64 size, Spot owner) {
-  if (!automata_room) automata_room = map_room(AUTOMATA_SIZE);
+  if (!automata_room && !(automata_room = map_spare_room(AUTOMATA_SIZE))) return 0;
   auto owners = owners_of_blocks();
   auto first = std::search_n(owners.begin() + owners.size_bytes() / AUTOMATON_BLOCK, owners.end(), size / AUTOMATON_BLOCK, 0);
   if (first == owners.end()) return 0;
@@ -47,9 +53,9 @@ struct Automaton {
   B is_unicode, is_anchored;
   // It goes down by the characters that are read.
   i64 until_race;
-  // A search that has read so many is left to backtracking.
+  // A search that has read so many is left to backtracking. It never gets to a bound as high as RE_UNBOUNDED, which a graph leaves out.
   i64 reach;
-  static constexpr i64 SHORT_REACH = 256, FULL_REACH = 1l << 40;
+  static constexpr i64 SHORT_REACH = 256, FULL_REACH = RE_UNBOUNDED / 2;
   // The first states of a search and of a sticky one, by the letter in front.
   Spot starts[2];
   // The sieve is used while this is positive. It goes by how far that gets.

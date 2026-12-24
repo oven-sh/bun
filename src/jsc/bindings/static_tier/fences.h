@@ -40,7 +40,7 @@ static u32 move_fence(P cell) {
 static void review_fences(Marker& m) {
   std::erase_if(*fences, [&](auto& entry) {
     check_fence(entry.first, entry.second);
-    return entry.first - HEAP < HEAP_END - HEAP && (m.reason & MOVING || m.is_dead(start_of_cell(entry.first)) || !stress.below(4));
+    return entry.first - HEAP < heap_end() - HEAP && (m.reason & MOVING || m.is_dead(start_of_cell(entry.first)) || !stress.below(4));
   });
 }
 // The stack of text.h has little more room than was reserved, and starts anew whenever it is empty.

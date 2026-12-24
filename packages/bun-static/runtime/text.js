@@ -293,7 +293,7 @@ function splitterOf(decoder, method) {
 function isHugeView(x, { encoding }) {
   if (!$is(x, "typed")) return $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) >>> 0 >= 2 ** 29;
   const growth = encoding === "hex" ? 2 : encoding === "base64" || encoding === "base64url" ? 4 / 3 : 1;
-  return (x.length + 4) * growth > MAX_BYTES;
+  return (x.length * x.$$size + 4) * growth > MAX_BYTES;
 }
 function isAttachedView(x) {
   if ($is(x, "typed")) return !isEmptied(x);
@@ -347,7 +347,7 @@ provideClass(
       if (typeof data === "string") return data;
       if (!isAttachedView(data))
         return __open ? engine("new", decoderClass()).write(data) : refuse("string decoder", "write", data);
-      if (__open && isHugeView(data, state)) realOf(this);
+      if (__open && isHugeView(data, state)) $call(makeRealDecoder, this);
       return __open && state.other
         ? textOnly(state.other.write(data))
         : decodeNext(state, borrowedBytes(data), 0, false);
@@ -357,7 +357,7 @@ provideClass(
       if (__open && $is(this, "host")) return forward(end, this, ...args);
       const [state, data] = [splitterOf(this, "end"), args[0]];
       if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
-      if (__open && isHugeView(data, state)) realOf(this);
+      if (__open && isHugeView(data, state)) $call(makeRealDecoder, this);
       if (__open && state.other) return textOnly(state.other.end(...args));
       return decodeNext(state, borrowedBytes(args.length ? viewToDecode(args[0]) : ""), 0, true);
     },
@@ -368,7 +368,7 @@ provideClass(
       needArguments(args.length, 2);
       const [view, offset] = [viewToDecode(args[0]), +args[1] | 0];
       if (offset < 0 || !isAttachedView(view)) return "";
-      if (__open && isHugeView(view, state)) realOf(this);
+      if (__open && isHugeView(view, state)) $call(makeRealDecoder, this);
       if (__open && state.other) return textOnly(state.other.text(view, offset));
       return decodeNext(state, bytesOf(view), offset, false);
     },

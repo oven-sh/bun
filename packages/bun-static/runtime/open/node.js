@@ -223,17 +223,26 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
   );
 };
 const isBareNamespace = o => false;
+/** See "__exoticParts" in loader.js. The program's own proxy has a frozen namespace for its target. */
+function isLoadersProxy(handler, target) {
+  if (!$is(handler, "object") || isExotic(handler) || $c_dyn_flags(handler, "ownKeys") < 0) return false;
+  const names = Object.keys(target);
+  return !names.length || $c_dyn_flags(target, names[0]) === PERMANENT;
+}
 /** See "__namespace" in loader.js, and EXPORT_HELPER in src/loader.ts. */
 function isNamespace(x) {
   "use shared";
   const o = isProxy(x) ? x.$$target : x;
   if (!$is(o, "object") || isExotic(o) || (o !== x && !($state(o) & CLOSED))) return false;
-  if (($c_dyn_flags(o, Symbol.toStringTag) | READ_ONLY) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
+  const flags = $c_dyn_flags(o, Symbol.toStringTag);
+  if ((flags | READ_ONLY) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
   if ($c_dyn_own(o, Symbol.toStringTag) !== "Module") return false;
+  if (o !== x && !(flags & READ_ONLY && isLoadersProxy(x.$$handler, o))) return false;
   const above = $prototypeOf(o);
-  if (!above) return isBareNamespace(o);
+  if (!above) return (flags & READ_ONLY) !== 0 && isBareNamespace(o);
   return (
-    !$prototypeOf(above) && ($c_dyn_flags(above, "__esModule") >= ACCESSOR || $c_dyn_flags(above, CUSTOM_INSPECT) >= 0)
+    !$prototypeOf(above) &&
+    ($c_dyn_flags(above, "__esModule") >= ACCESSOR || (o === x && $c_dyn_flags(above, CUSTOM_INSPECT) >= 0))
   );
 }
 HOST["node:util.types"].isProxy = function test(x) {

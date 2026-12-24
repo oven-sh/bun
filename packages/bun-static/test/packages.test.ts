@@ -248,7 +248,9 @@ const CHANGE = `${ATTEMPT} const change = o => console.log(attempt(() => (o.x = 
 agrees("a namespace cannot be changed, and prints its values", {
   "main.mjs": `${CHANGE} import * as a from "p/a.mjs"; import { types } from "node:util";
     for (const o of [a, await import("p/b.mjs"), await import("p/c.cjs")]) change(o);
-    console.log(a, types.isModuleNamespaceObject(a));`,
+    console.log(a, types.isModuleNamespaceObject(a));
+    const tagged = Object.defineProperty(Object.create(null), Symbol.toStringTag, { value: "Module", writable: true });
+    for (const other of [new Proxy(a, {}), tagged]) console.log(types.isProxy(other), types.isModuleNamespaceObject(other));`,
   "p/a.mjs": `export let x = 1;`,
   "p/b.mjs": `export let x = 1;`,
   "p/c.cjs": `module.exports = { x: 1 };`,

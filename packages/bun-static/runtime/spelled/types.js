@@ -17,7 +17,8 @@ const tests = {
   WeakMap: x => (__open ? (!$is(x, "remote") ? isWeakMap(x) : undefined) : x instanceof WeakMap),
   WeakSet: x => (__open ? (!$is(x, "remote") ? isWeakSet(x) : undefined) : x instanceof WeakSet),
   ModuleNamespaceObject: x =>
-    (__open && isNamespace(x)) || (hasTag(x, "Module") && (typeof x[CUSTOM_INSPECT] === "function" || undefined)),
+    (__open && isNamespace(x)) ||
+    (!(__open && isProxy(x)) && hasTag(x, "Module") && (typeof x[CUSTOM_INSPECT] === "function" || undefined)),
   AsyncFunction: x =>
     typeof x === "function" &&
     ((__open

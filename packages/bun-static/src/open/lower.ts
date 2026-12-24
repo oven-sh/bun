@@ -232,7 +232,7 @@ export class OpenLowering extends Lowering {
           this.helperWith("callOnWords", [this.const(native), this.const(native.name), this.receiver], this.given!),
         ]),
       );
-    super.refuseReceiver(native);
+    return super.refuseReceiver(native);
   }
   get #detaches(): boolean {
     return this.snapshot.realm.__mentions.transfer;

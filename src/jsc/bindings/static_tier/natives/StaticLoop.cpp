@@ -239,6 +239,7 @@ static int admitsPoll(us_poll_t* poll, int isBroken)
     return false;
 }
 using Admission::noteBehind;
+static bool hasMuchMemory() { return Memory::level.left > 4l << 30; }
 // Returns those of the events that are to be served now.
 static uint32_t admitted(int fd, uint32_t events)
 {
@@ -1541,7 +1542,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }
 

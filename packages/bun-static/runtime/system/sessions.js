@@ -24,6 +24,8 @@ const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
 const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
+/** Whole frames, and a multiple of 32 bytes, since other offsets are slow to copy from. */
+const MAX_PIECE = 16 * MAX_DATA;
 
 const clamped = x => Math.min(Math.max(Math.trunc(x) || 0, 0), 2 ** 32 - 1);
 const latin1 = text => Buffer.from(text, "latin1");
@@ -378,8 +380,9 @@ class H2FrameParser {
     const { Backlog, isCrowded } = require("./backlogs");
     const isOutside = from < bytes.length && isCrowded(bytes);
     if (isOutside) (stream.backlog ??= new Backlog()).add(bytes, from);
-    // A single copy would stay whole until its last frame has gone.
-    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from, 4 * MAX_DATA);
+    // A single copy is quicker, but stays whole until its last frame has gone.
+    const most = bytes.length > MAX_PIECE && !$sys.hasMuchMemory() ? MAX_PIECE : 0;
+    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from, most);
     for (const piece of pieces) {
       do {
         if (!frame || (frame.size === MAX_DATA && at < piece.length))

@@ -994,6 +994,8 @@ OUTLINE B array_advance(P a, u64 from, u64 count, u64 size) {
   P data = DATA(a);
   note_stores(memcpy(data + length * size, data + from * size, bytes), bytes);
   if (from) note_stores(memmove(data + bytes, data, from * size), from * size);
+  // The collector may search all of the storage.
+  memset(data, 0, bytes);
   return set_data(a, data + bytes), EXTRA(a) = (EXTRA(a) - (count << 2)) | SHIFTED, true;
 }
 // Moves the elements from `middle` on in front of those from `from` on.

@@ -423,15 +423,18 @@ MAKER(array_splice) {
   const V* given = state.arguments;
   if (added) release_region(), array_reserve(V_P(self), from + added + rest, 8);
   V out = added ? new_list(count) : new_list<home>(count);
-  P at = DATA(self) + 8 * from;
+  P at = DATA(self) + 8 * from, vacated = at + 8 * (added + rest);
   store_all(DATA(out), at, LEN(out) = count);
   // Moving the front makes a long array creep through room that it has never touched.
   if (added < count && moved > 128 + 2 * from && LEN(self) < 1 << 14 && EXTRA(self) & OWNS_DATA) {
     u64 gap = count - added;
-    note_stores(memmove(DATA(self) + 8 * gap, DATA(self), 8 * from), 8 * from);
+    note_stores(memmove(DATA(self) + 8 * gap, DATA(self), 8 * from), 8 * from), vacated = DATA(self);
     set_data(V_P(self), DATA(self) + 8 * gap), EXTRA(self) = (EXTRA(self) - (gap << 2)) | SHIFTED, at += 8 * gap, moved = 0;
   }
   if (moved) memmove(at + 8 * added, at + 8 * count, 8 * moved);
+  // As in "array_pop".
+  if (count == added + 1) UNTYPED(V, vacated) = 0;
+  else if (count > added) memset(vacated, 0, 8 * (count - added));
   if (added > 2) copy_bytes(at, (P)(given + 2), 8 * added);
   else if (added) UNTYPED(V, at + 8 * (added - 1)) = d, UNTYPED(V, at) = c;
   return note_stores(at, 8 * (added + moved)), LEN(self) = from + added + rest, out;

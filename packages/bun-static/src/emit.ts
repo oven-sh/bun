@@ -1265,10 +1265,15 @@ export class Emitter {
   }
   #truncate(array: Value, c: Class) {
     const drop = this.giveUp(this.#loadElement(array, c, OTHER), true);
+    const place = this.#element(array, c, OTHER);
+    // The collector may search all the storage of an array that the stack points to.
+    const clear = this.plan.isTraced(c.elements.type) && /^[RV]$/.test(place.rep) && store(place, zero(place.rep));
+    const eachLost = (...steps: Code[]) => loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), ...steps);
     return when(inBounds(array), [
       set(OTHER, lengthOf(array.code)),
       store(LENGTH(array.code), INDEX),
-      drop !== NOTHING && when(this.#holdsUnique(c), loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), drop)),
+      drop !== NOTHING && when(this.#holdsUnique(c), eachLost(drop, clear)),
+      clear && eachLost(clear),
     ]);
   }
   /** For a new length. Built-ins mostly fill the room again, but this may give it up. */

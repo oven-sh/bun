@@ -693,6 +693,54 @@ console.log(JSON.stringify([peak(), kept.map(sandbox => vm.runInContext(code, sa
     expect(peak).toBeLessThan(400);
   });
 
+  test("what a new length has cut off is freed", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const bytes = Buffer.alloc(1e6, "x");
+function main(count) {
+  const all = [];
+  for (let n = 0; n < count; n++) all.push("");
+  let total = 0;
+  while (all.length > 10) {
+    for (let k = 1; k < 4; k++) all[all.length - k] = bytes.toString("latin1");
+    all.length -= 4;
+    all.push(bytes.toString("latin1"));
+    total += all[all.length - 1].length;
+  }
+  return total;
+}
+console.log(main(+process.argv[2]), peak() < 150);`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
+    expect(await run(cwd, "./main", "600")).toBe("197000000 true\n");
+  }, 300_000);
+
+  test.each(["inference", "closed,parts"])(
+    "what splice has cut off is freed, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, count) {
+  const [bytes, jobs] = [Buffer.alloc(6e8 / count, "x"), []];
+  for (let n = 0; n < count; n++) jobs.push({ text: "", jobs });
+  let total = 0;
+  while (jobs.length) {
+    const at = name === "first" ? 0 : jobs.length - 1;
+    total += (jobs[at].text = bytes.toString("latin1")).length;
+    jobs.splice(at, 1);
+  }
+  return total;
+}
+console.log(main(process.argv[2], +process.argv[3]), peak() < 150);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      for (const name of ["last", "first"])
+        for (const count of ["400", "20000"])
+          expect([name, count, await run(cwd, "./main", name, count)]).toEqual([name, count, "600000000 true\n"]);
+    },
+    300_000,
+  );
+
   test.each([[[]], [["--check"]]])("a weak entry that only the engine leads to keeps its context %j", async flags => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `import vm from "node:vm";

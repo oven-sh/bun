@@ -1721,6 +1721,44 @@ describe("bundler", () => {
       });
     }
 
+    for (const format of ["esm", "cjs"] as const) {
+      for (const minifySyntax of [false, true]) {
+        itBundled(`jsx/FastRefreshDefaultFunctionIsADeclaration-${format}${minifySyntax ? "-minify" : ""}`, {
+          files: {
+            "/index.tsx": /* js */ `
+              import "./globals";
+              import Named, { early } from "./named";
+              import useHook, { Uses } from "./hook";
+              import Anonymous from "./anonymous";
+              console.log(Named(), early === Named, useHook(), Uses(), Anonymous());
+            `,
+            "/globals.ts": /* js */ `
+              globalThis.$RefreshSig$ = () => fn => void (fn && console.log("signed", typeof fn));
+              globalThis.$RefreshReg$ = (fn, id) => console.log("registered", typeof fn, id);
+              globalThis.useThing = () => 1;
+            `,
+            "/named.tsx": `declare function useThing(): number; export const early = Named; export default function Named() { return useThing(); }`,
+            "/hook.tsx": `declare function useThing(): number; export default function useHook() { return useThing(); } export const Uses = useHook.bind(null);`,
+            "/anonymous.tsx": `declare function useThing(): number; export default function () { return useThing(); }`,
+          },
+          backend: "cli",
+          format,
+          minifySyntax,
+          reactFastRefresh: true,
+          run: {
+            stdout: `
+              signed function
+              registered function named.tsx:default
+              signed function
+              signed function
+              registered function anonymous.tsx:default
+              1 true 1 1 1
+            `,
+          },
+        });
+      }
+    }
+
     // Like react-refresh's Babel plugin, so that a component keeps its state when its module runs again.
     itBundled("jsx/FastRefreshRegistersWrappedComponents", {
       files: {

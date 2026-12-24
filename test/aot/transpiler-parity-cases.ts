@@ -106,6 +106,10 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli/index.tsx": preservedJsx,
     "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli-splitting/index.tsx": preservedJsx,
     [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
+    [`${fastRefresh} > jsx/FastRefreshDefaultFunctionIsADeclaration-esm`]:
+      "The executable is built without React Fast Refresh",
+    [`${fastRefresh} > jsx/FastRefreshDefaultFunctionIsADeclaration-esm-minify`]:
+      "The executable is built without React Fast Refresh",
     [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
       "TS2488: `make` does not return a list on every path",
   },

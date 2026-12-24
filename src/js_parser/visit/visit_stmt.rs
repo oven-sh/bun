@@ -613,26 +613,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             data.default_name = p.create_default_name(stmt.loc);
                         }
 
-                        // Capture the original function name before any `mem::take` below resets
-                        // `func.func` to its default; the name is needed for the
-                        // react_fast_refresh temp-var emission that follows.
-                        let func_name = func.func.name;
-
-                        if let HookCalls::Seen(hook) = hook_calls {
-                            let signature_cb = hook.signature_cb;
-                            stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-
-                            let func_expr = p.new_expr(
-                                E::Function {
-                                    func: core::mem::take(&mut func.func),
-                                },
-                                stmt.loc,
-                            );
-                            data.value = js_ast::StmtOrExpr::Expr(
-                                p.get_react_refresh_hook_signal_init(&hook, func_expr),
-                            );
-                        }
-
                         if let Some(entry) = replacement {
                             if let ReplaceableExport::Replace(replace_expr) = *entry {
                                 data.value = js_ast::StmtOrExpr::Expr(replace_expr);
@@ -649,106 +629,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
 
-                        if p.options.features.react_fast_refresh
-                            && (ReactRefresh::is_componentish_name(name)
-                                || name == js_ast::ClauseItem::DEFAULT_ALIAS)
-                        {
-                            // If server components or react refresh had wrapped the value (convert to .expr)
-                            // then a temporary variable must be emitted.
-                            //
-                            // > export default _s(function App() { ... }, "...")
-                            // > $RefreshReg(App, "App.tsx:default")
-                            //
-                            // > const default_export = _s(function App() { ... }, "...")
-                            // > export default default_export;
-                            // > $RefreshReg(default_export, "App.tsx:default")
-                            let ref_ = if let js_ast::StmtOrExpr::Expr(e) = data.value {
-                                'emit_temp_var: {
-                                    let ref_to_use = 'brk: {
-                                        if let Some(loc_ref) = func_name {
-                                            // Input:
-                                            //
-                                            //  export default function Foo() {}
-                                            //
-                                            // Output:
-                                            //
-                                            //  const Foo = _s(function Foo() {})
-                                            //  export default Foo;
-                                            if let Some(r) = loc_ref.ref_.to_nullable() {
-                                                break 'brk r;
-                                            }
-                                        }
-
-                                        let temp_id = p.generate_temp_ref(Some(b"default_export"));
-                                        VecExt::append(&mut p.current_scope.generated, temp_id);
-                                        break 'brk temp_id;
-                                    };
-
-                                    stmts.push(Stmt::alloc(
-                                        S::Local {
-                                            kind: S::Kind::KConst,
-                                            decls: G::DeclList::from_slice(&[G::Decl {
-                                                binding: Binding::alloc(
-                                                    p.arena,
-                                                    B::Identifier { r#ref: ref_to_use },
-                                                    stmt.loc,
-                                                ),
-                                                value: Some(e),
-                                            }]),
-                                            ..Default::default()
-                                        },
-                                        stmt.loc,
-                                    ));
-
-                                    data.value = js_ast::StmtOrExpr::Expr(Expr::init_identifier(
-                                        ref_to_use, stmt.loc,
-                                    ));
-
-                                    break 'emit_temp_var ref_to_use;
-                                }
-                            } else {
-                                data.default_name.ref_
-                            };
-
-                            if p.options.features.server_components.wraps_exports() {
-                                let inner = if let js_ast::StmtOrExpr::Expr(e) = data.value {
-                                    e
-                                } else {
-                                    p.new_expr(
-                                        E::Function {
-                                            func: core::mem::take(&mut func.func),
-                                        },
-                                        stmt.loc,
-                                    )
-                                };
-                                data.value = js_ast::StmtOrExpr::Expr(
-                                    p.wrap_value_for_server_component_reference(inner, b"default"),
-                                );
-                            }
-
-                            stmts.push(*stmt);
-                            p.emit_react_refresh_register(
-                                stmts,
-                                name,
-                                ref_,
-                                ReactRefreshExportKind::Default,
+                        if p.options.features.server_components.wraps_exports() {
+                            let func_expr = p.new_expr(
+                                E::Function {
+                                    func: core::mem::take(&mut func.func),
+                                },
+                                stmt.loc,
                             );
-                        } else {
-                            if p.options.features.server_components.wraps_exports() {
-                                let func_expr = p.new_expr(
-                                    E::Function {
-                                        func: core::mem::take(&mut func.func),
-                                    },
-                                    stmt.loc,
-                                );
-                                data.value = js_ast::StmtOrExpr::Expr(
-                                    p.wrap_value_for_server_component_reference(
-                                        func_expr, b"default",
-                                    ),
+                            data.value = js_ast::StmtOrExpr::Expr(
+                                p.wrap_value_for_server_component_reference(func_expr, b"default"),
+                            );
+                        }
+
+                        stmts.push(*stmt);
+
+                        if p.options.features.react_fast_refresh {
+                            let ref_ = data.default_name.ref_;
+                            if let HookCalls::Seen(hook) = hook_calls {
+                                Self::sign_function_declaration(p, stmts, &hook, ref_);
+                            }
+                            if ReactRefresh::is_componentish_name(name)
+                                || name == js_ast::ClauseItem::DEFAULT_ALIAS
+                            {
+                                p.emit_react_refresh_register(
+                                    stmts,
+                                    name,
+                                    ref_,
+                                    ReactRefreshExportKind::Default,
                                 );
                             }
-
-                            stmts.push(*stmt);
                         }
 
                         restore_dead!();
@@ -826,6 +735,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.push(*stmt);
         restore_dead!();
         record_on_exit!();
+    }
+
+    /// `var _s = $RefreshSig$(); _s(name, "<hash>");`
+    fn sign_function_declaration(
+        p: &mut Self,
+        stmts: &mut StmtList<'a>,
+        hook: &crate::HookContext,
+        name: Ref,
+    ) {
+        let loc = bun_ast::Loc::EMPTY;
+        stmts.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+        p.record_usage(name);
+        let value = p.get_react_refresh_hook_signal_init(hook, Expr::init_identifier(name, loc));
+        stmts.push(p.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            loc,
+        ));
     }
 
     fn s_function(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Function) {
@@ -941,19 +870,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.react_fast_refresh {
             if let HookCalls::Seen(hook) = hook_calls {
-                let signature_cb = hook.signature_cb;
-                stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-                let init = p.get_react_refresh_hook_signal_init(
-                    &hook,
-                    Expr::init_identifier(name_ref, bun_ast::Loc::EMPTY),
-                );
-                stmts.push(p.s(
-                    S::SExpr {
-                        value: init,
-                        ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                ));
+                Self::sign_function_declaration(p, stmts, &hook, name_ref);
             }
 
             if p.is_in_module_scope() {

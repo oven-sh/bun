@@ -112,7 +112,7 @@ ON_LANES u32* add_eight(u32* out, u32 first, u32 second, Lanes counts, u32 lane,
 ON_LANES u32* add_lists(Marker& m, u32* out, Round& round, u64 length, Bounds bounds) {
   u32 *full = m.edges + Marker::MAX_EDGES, *starts = round.starts, *counts = round.counts;
   for (u64 left; length; length = left) {
-    *(Lanes*)(starts + length) = Lanes {} + P_R(EMPTY), *(Lanes*)(counts + length) = Lanes {};
+    *(Lanes*)(starts + length) = Lanes {} + (u32)P_R(EMPTY), *(Lanes*)(counts + length) = Lanes {};
     for (u64 n = left = 0; n < length; n += LANE_COUNT) {
       Lanes start = *(Lanes*)(starts + n), count = *(Lanes*)(counts + n);
 #pragma unroll
@@ -143,7 +143,7 @@ WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
     u32 set = lanes_where(wanted);
     append_lanes(round.starts + lists, start, set), append_lanes(round.counts + lists, holder, set), lists += std::popcount(set);
   };
-  *(Lanes*)end = Lanes {} + P_R(EMPTY);
+  *(Lanes*)end = Lanes {} + (u32)P_R(EMPTY);
   const u32* first = (u32*)R_P(*m.top);
   u32 differ = 0;
   for (u32* at = m.top + LANE_COUNT; at < std::min(m.top + AHEAD, end); at += LANE_COUNT) fetch_heads(at);
@@ -166,7 +166,7 @@ WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
     add(leaves, slots, has_slots_too & ((room & 1) != 0)), add_list(slots, is_array ? w[4] : w[1], has_slots_too);
     add(out, w[4], is_rope), add(out, w[5], is_rope), others = append_lanes(others, objects, lanes_where(is_other));
   }
-  for (u64 n = 0; UNLIKELY(sleeping_pages) && n < lists; n++) if (is_cell_asleep(round.starts[n])) round.starts[n] = round.counts[n] = P_R(EMPTY);
+  for (u64 n = 0; UNLIKELY(sleeping_pages) && n < lists; n++) if (is_cell_asleep(round.starts[n])) round.starts[n] = round.counts[n] = (u32)P_R(EMPTY);
 #pragma clang loop vectorize(disable) unroll_count(4)
   for (u32& count : std::span(round.counts, lists)) all_values += count = UNTYPED(u32, R_P(count) + 4);
 #pragma nounroll

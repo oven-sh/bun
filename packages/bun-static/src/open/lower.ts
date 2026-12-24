@@ -394,8 +394,9 @@ export class OpenLowering extends Lowering {
     if (this.#inRecord(id.v) && id.v.kind !== "const")
       return (this.checkReady(id), this.#store(id.v, captureKey(id.v), value));
     if (id.v) return super.write(id, value);
-    if (!this.fn.isSloppy) this.read(id);
-    return this.emit("set", [this.const(this.snapshot.realm), this.const(id.name), value]);
+    if (!this.isSloppy) this.read(id);
+    const operands = [this.const(this.snapshot.realm), this.const(id.name), value];
+    return this.fn.isSloppy && !this.isSloppy ? this.helper("storeStrictly", ...operands) : this.emit("set", operands);
   }
   override parameters(args: Args, named?: Reg[]) {
     this.#stopIfAsked();
@@ -563,7 +564,7 @@ export class OpenLowering extends Lowering {
     const parent = this.native("dyn_prototype", this.read(n.object.home));
     return {
       read: () => (this.emit("nonnull", [parent]), this.native("dyn_get_for", parent, key, self)),
-      write: (value: Reg) => this.helper(this.fn.isSloppy ? "storeQuietlyFor" : "storeFor", parent, key, value, self),
+      write: (value: Reg) => this.helper(this.isSloppy ? "storeQuietlyFor" : "storeFor", parent, key, value, self),
     };
   }
   #propertyKey(m: Node) {
@@ -588,6 +589,7 @@ export class OpenLowering extends Lowering {
     const implied = (name: string, value: Reg) => this.initialize(n.implied.vars.get(name), value);
     if (n.nameScope) this.enter(n.nameScope);
     this.enter(n.implied);
+    this.classDepth++;
     const parent = n.superClass && this.expr(n.superClass);
     const above = n.superClass
       ? this.helper("prototypeToExtend", parent)
@@ -600,6 +602,7 @@ export class OpenLowering extends Lowering {
     const keys = members.map(m =>
       m.static && m.computed ? this.helper("staticKey", this.#propertyKey(m)) : m.key && this.#propertyKey(m),
     );
+    this.classDepth--;
     members.forEach((m, at) => m.savedKey && this.initialize(m.savedKey.v, keys[at]));
     const made = this.closure(n.ctor.node);
     this.helper("linkClass", made, prototype, parent ?? this.const(null));
@@ -932,7 +935,10 @@ export class OpenLowering extends Lowering {
           const operands = [this.optional(argument, this.expr(argument.object)), this.key(argument)];
           if (argument.property.name === "stack" && !argument.computed) this.helper("ownStack", operands[0]);
           this.emit("nonnull", [operands[0]]);
-          if (this.fn.isSloppy) return this.unmapping(n, operands, () => this.helper("deleteQuietly", ...operands));
+          if (this.fn.isSloppy)
+            return this.unmapping(n, operands, () =>
+              this.helper(this.isSloppy ? "deleteQuietly" : "deleteStrictly", ...operands),
+            );
           this.emit("delete", operands);
         }
         return this.const(true);

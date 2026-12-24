@@ -902,9 +902,14 @@ export class Lowering {
       () => this.read(id),
     );
   }
+  /** The heritage and the keys of a class are strict code in any function. */
+  classDepth = 0;
+  get isSloppy() {
+    return this.fn.isSloppy && !this.classDepth;
+  }
   writeName(id: Node, value: Reg) {
     const isFixed = id.v ? id.v.kind === "self" : /^(undefined|NaN|Infinity)$/.test(id.name);
-    if (!isFixed || !this.fn.isSloppy) this.write(id, value);
+    if (!isFixed || !this.isSloppy) this.write(id, value);
     if (!id.mapping || this.global(id.v)) return;
     const regs = this.lists.get(id.mapping.list.v);
     if (!regs) this.#ifMapped(id.mapping, (list, index) => this.emit("set", [list, index, value]));
@@ -1039,6 +1044,7 @@ export class Lowering {
       read: () => this.get(object, key, pair),
       write: value => {
         this.emit("nonnull", [object]);
+        if (this.fn.isSloppy && !this.isSloppy) return void this.helper("storeStrictly", object, key, value);
         // Across a suspension, the converted key would not be saved.
         if (this.suspensions.length === suspensions) pair.store = nextSite;
         this.emit("set", [object, key, value]);

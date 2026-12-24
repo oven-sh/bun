@@ -487,6 +487,8 @@ function linkClass(C, prototype, parent) {
 /** Inference takes it for a symbol, and the runtime for the key of an internal slot. */
 const newPrivateName = () => $c_symbol_hide(newSymbol(undefined, ""));
 const deleteQuietly = (o, key) => deleteProperty(toObject(o), propertyKey(key));
+const deleteStrictly = (o, key) => delete o[key];
+const storeStrictly = (o, key, value) => void (o[key] = value);
 const addCallee = (list, f) => $c_dyn_put(objectOnly(list), "callee", f, UNLISTED);
 const staticKey = key =>
   key === "prototype" ? throwTypeError("Attempting to change configurable attribute of unconfigurable property.") : key;

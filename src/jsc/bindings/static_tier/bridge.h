@@ -62,7 +62,6 @@ struct Bridge {
   struct Changes* changes { nullptr };
   // See callForTimer.
   u64 timer_depth { ~0ul };
-  JSValue timer_argument;
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -1326,19 +1325,22 @@ static void note_source(void) {
 // See changes.h. A key is a string or a symbol.
 BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(followGetter) { return CHANGES.getter.set(realm->vm(), JSC::asObject(ARGUMENT(0))), CHANGES.call = JSC::getCallData(ARGUMENT(0)), JSC::jsUndefined(); }
-BINDING(reserveTimer) { return JSC::jsNumber(Bun__Timer__reserveId(ARGUMENT(0).asNumber())); }
-// Calls a function. Each tier has its own timers and numbers for them, so what that does with timers is passed on to static code.
-// Behind it is the first argument that static code has given. Any other number is the engine's, unless it has been reserved.
-BINDING(callForTimer) {
+// As in loop.js.
+constexpr int FIRST_ENGINE_TIMER = 1 << 30;
+// Each tier has its own timers. From now on their numbers differ, and each tier can clear the other's.
+BINDING(shareTimers) {
+  Bun__Timer__reserveId(FIRST_ENGINE_TIMER), Bun::staticTierPassesTimers = true;
   passTimer = [](JSC::CallFrame* frame, ASCIILiteral name, JSC::EncodedJSValue* result) {
-    if (BRIDGE.timer_depth != BRIDGE.depth) return false;
+    JSValue id = frame->argument(0);
+    B is_for_static = BRIDGE.timer_depth == BRIDGE.depth, clears_number = name[0] == 'c' && (id.isNumber() || id.isString());
+    if (!is_for_static && (!clears_number || (id.isNumber() && (id.asNumber() < 1 || id.asNumber() >= FIRST_ENGINE_TIMER)))) return false;
     // The reply may make a timer for a static one.
     SetForScope passes(BRIDGE.timer_depth, ~0ul);
-    if (JSValue id = frame->argument(0); name[0] == 'c' && (id.isNumber() || id.isString())) {
+    if (clears_number) {
       auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
       double number = id.toNumber(BRIDGE.realm);
       RETURN_IF_EXCEPTION(scope, (*result = {}, true));
-      JSValue is_static = call_part(PART(Request), { JSC::jsNumber(PASS_TIMER_OP), BRIDGE.realm->globalThis(), JSC::jsNumber(JSC::purifyNaN(number)), BRIDGE.timer_argument });
+      JSValue is_static = call_part(PART(Request), { JSC::jsNumber(PASS_TIMER_OP), BRIDGE.realm->globalThis(), JSC::jsNumber(JSC::purifyNaN(number)) });
       RETURN_IF_EXCEPTION(scope, (*result = {}, true));
       if (!is_static.isTrue()) return false;
     }
@@ -1347,8 +1349,11 @@ BINDING(callForTimer) {
     for (u32 n = 0; n < frame->argumentCount(); n++) values.append(frame->uncheckedArgument(n));
     return *result = JSValue::encode(call_part(PART(Request), values)), true;
   };
+  return JSC::jsUndefined();
+}
+// Calls a function for static code. What that does with timers is passed on to static code.
+BINDING(callForTimer) {
   SetForScope passes(BRIDGE.timer_depth, BRIDGE.depth);
-  SetForScope argument(BRIDGE.timer_argument, ARGUMENT(1));
   return call_part(JSC::asObject(ARGUMENT(0)), {});
 }
 // Whether an object holds a value for the key, which a lazy member does once it has been read. Without one, whether a script has declared it with let, const or class.
@@ -1496,7 +1501,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(hasResolver) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(reserveTimer) X(callForTimer) X(forgetChange) X(release)
+  X(observe) X(hasResolver) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(release)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
 #undef X

@@ -40,7 +40,7 @@ import { CODE_FILE, forkedBy, otherSpellings, seemsToFork } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
 import { Inference } from "./infer";
-import { evaluates, withCompiledModules } from "./library";
+import { runsText, withCompiledModules } from "./library";
 import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
 import { OF_ENVIRONMENT } from "./modules/file";
 import { resolveName } from "./modules/graph";
@@ -447,11 +447,11 @@ export async function compileProgram(entry: string, signatures: string, options:
     bundle.source.length > MIN_DYNAMIC_SOURCE &&
     hasMuchDynamicCode(plan) &&
     !mostlyComputes(plan, false);
-  // A program that computes needs its constants. If text replaces one, that is an error, as with AOT.
+  // A program that computes needs its constants. If text replaces one, there is a warning.
   const planForInput = (runsNothing?: boolean) => {
     const plan = planOpen(flat, signatures, options, runsNothing);
     const { own } = plan.inference.snapshot.text;
-    return evaluates(own) && own.has(READS_INPUT) && !USES_NO_HEAP.test(flat) && !mostlyComputes(plan, false)
+    return runsText(own) && own.has(READS_INPUT) && !USES_NO_HEAP.test(flat) && !mostlyComputes(plan, false)
       ? planOpen(flat + "\n" + FOLDS_NO_METHOD, signatures, options, runsNothing)
       : plan;
   };

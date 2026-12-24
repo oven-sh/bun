@@ -42,8 +42,9 @@ struct Changes {
     Checks checks;
     WTF::Vector<JSC::Strong<JSC::JSCell>> held;
     WTF::Bag<JSC::ChainedWatchpoint> watchpoints;
+    B began_with_elements { false }, has_gained_elements { false };
   };
-  struct Change { JSC::Strong<JSObject> object; Member was; B is_tried { false }; };
+  struct Change { JSC::Strong<JSObject> object; Member was; B is_tried { false }; u32 failures { 0 }; };
   std::optional<JSC::InlineWatchpointSet> alarm { std::in_place, JSC::IsWatched };
   // Those of all the objects.
   Checks checks;
@@ -73,13 +74,22 @@ static Changes::Member present_member(JSObject* o, const JSC::Identifier& key) {
   if (!value) return { key, {}, 0, o != BRIDGE.realm || (o->hasNonReifiedStaticProperties() && o->findPropertyHashEntry(key)) };
   return { key, { vm, value }, attributes, true };
 }
+static Changes::Member present_element(JSObject* o, const JSC::Identifier& key, u32 index) {
+  JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+  if (!JSObject::getOwnPropertySlotByIndex(o, BRIDGE.realm, index, slot)) return { key, {}, 0, true };
+  return { key, { o->vm(), slot.isAccessor() ? slot.getterSetter() : slot.getPureResult() }, slot.attributes(), true };
+}
+static B has_index(const Changes::Member& member) { return !!JSC::parseIndex(member.key); }
 static WTF::Vector<Changes::Member> present_members(JSObject* o) {
   JSC::PropertyNameArrayBuilder keys(o->vm(), JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
   o->methodTable()->getOwnPropertyNames(o, BRIDGE.realm, keys, JSC::DontEnumPropertiesMode::Include);
   scope.clearExceptionExceptTermination();
   WTF::Vector<Changes::Member> members;
-  for (auto& key : keys) if (!JSC::parseIndex(key) && !o->structure()->isImmutableProperty(key.impl())) members.append(present_member(o, key));
+  for (auto& key : keys) {
+    if (auto index = JSC::parseIndex(key)) members.append(present_element(o, key, *index)), scope.clearExceptionExceptTermination();
+    else if (!o->structure()->isImmutableProperty(key.impl())) members.append(present_member(o, key));
+  }
   members.shrinkToFit();
   return members;
 }
@@ -111,6 +121,9 @@ static void guard_properties(Changes::Followed& f, JSObject* holder) {
 }
 static void guard_followed(Changes::Followed& f) {
   f.checks = {}, f.held.clear(), f.watchpoints.clear();
+  // Only the first element causes a transition. From then on, a form that never holds has all members compared.
+  f.has_gained_elements |= !f.began_with_elements && JSC::hasIndexedProperties(f.object->indexingType()) && std::ranges::any_of(f.members, has_index);
+  if (f.has_gained_elements) f.checks.forms.append({ f.object.get(), nullptr, 0, 0 });
   auto* compiled = as_compiled(f.object.get());
   if (!compiled) return guard_properties(f, f.object.get());
   // The collector changes the first. The one behind the layout may point to the other properties.
@@ -168,7 +181,15 @@ static void count_switch(void) {
   CHANGES.patience *= 2;
   BRIDGE.realm->convertToDictionary(BRIDGE.realm->vm());
 }
-// What a full stack or a timeout keeps from being told waits for the next switch.
+// engine.js only lets a full stack and a timeout through. With this much room, the former is an endless recursion.
+static B is_worth_retrying(Changes::Change& change) {
+  auto& vm = change.object->vm();
+  B has_room = (P)__builtin_frame_address(0) - (P)vm.softStackLimit() > 512 << 10;
+  if (!has_room || ++change.failures < 4) return true;
+  fprintf(stderr, "warn: statically compiled code does not see a change that other code has made to a built-in\n");
+  return false;
+}
+// What a full stack or a timeout keeps from being told waits for the next switch, and holds up no other change.
 static void tell_changes(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception() || (count_switch(), find_changes(), CHANGES.is_telling)) return;
@@ -179,15 +200,19 @@ static void tell_changes(void) {
   KeepLastMatch kept { BRIDGE.realm };
   CHANGES.is_telling = true, BRIDGE.depth++;
   JSObject* gift = std::exchange(BRIDGE.gift, nullptr);
+  WTF::Vector<Changes::Change> postponed;
   for (; !CHANGES.untold.isEmpty(); CHANGES.untold.removeFirst()) {
-    auto& [o, was, is_tried] = CHANGES.untold.first();
+    auto& [o, was, is_tried, failures] = CHANGES.untold.first();
     JSValue old = was.value.get();
     // As Former and Change in protocol.js.
     int former = !was.is_present ? 0 : !old || old.isCustomGetterSetter() ? 1 : old.isGetterSetter() ? 2 : 3;
     JSValue shown = former == 3 ? old : former == 2 && !uncheckedDowncast<JSC::GetterSetter>(old.asCell())->isGetterNull() ? uncheckedDowncast<JSC::GetterSetter>(old.asCell())->getter() : JSC::jsUndefined();
     call_part(PART(TellChange), { o.get(), JSC::identifierToJSValue(o->vm(), was.key), JSC::jsNumber(former + 8 * std::exchange(is_tried, true)), shown });
-    if (scope.exception()) break;
+    if (!scope.exception()) continue;
+    if (!scope.clearExceptionExceptTermination()) break;
+    if (is_worth_retrying(CHANGES.untold.first())) postponed.append(WTF::move(CHANGES.untold.first()));
   }
+  while (!postponed.isEmpty()) CHANGES.untold.prepend(postponed.takeLast());
   if (polls && !scope.exception()) call_part(PART(PollSettings), {});
   if (polls && !scope.exception()) CHANGES.setting = setting.asNumber();
   scope.clearExceptionExceptTermination();
@@ -214,6 +239,7 @@ static void follow_object(JSObject* o) {
   find_changes();
   CHANGES.followed.append({ { o->vm(), o }, present_members(o), {}, {}, {} });
   auto& f = CHANGES.followed.last();
+  f.began_with_elements = std::ranges::any_of(f.members, has_index);
   guard_followed(f), CHANGES.checks.add(f.checks);
 }
 // The global object is the first to be followed. Returns how many of its members are.

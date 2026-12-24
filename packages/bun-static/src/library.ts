@@ -61,6 +61,8 @@ export const evaluates = (text: ProgramText) =>
   text.has(
     /(?<![\w$.])(eval[()]|__evalIn|extends Function\b|Function(\((?!"return this")|\.apply\([^,)]*,))|[^=!]= (Function|eval)[,;]/,
   );
+/** The same, or a script of node:vm that has the program's built-ins. */
+export const runsText = (text: ProgramText) => evaluates(text) || text.has(/\b(runInThisContext|compileFunction)\b/);
 /** Whether it gets hold of a constructor of functions, other than to look at it. */
 export const mayEvaluate = (text: ProgramText) =>
   evaluates(text) ||

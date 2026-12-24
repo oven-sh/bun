@@ -7,6 +7,7 @@
 
 #include "BunStaticTierArray.h"
 #include "BunStaticTierGuard.h"
+#include "BunStaticTierLikeness.h"
 #include "RemovableFeatures.h"
 #include "BunSignalActions.h"
 #include "BunString.h"

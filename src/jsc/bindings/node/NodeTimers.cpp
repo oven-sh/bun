@@ -175,7 +175,7 @@ static ALWAYS_INLINE bool isFakedForCompiledCode(JSGlobalObject* globalObject, F
 JSC_DEFINE_HOST_FUNCTION(functionSetTimeout,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "setTimeout"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "setTimeout"_s, &result)) [[unlikely]]
         return result;
     return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetTimeout) ? Bun__FakeTimers__setTimeout : Bun__Timer__setTimeout, "setTimeout requires 1 argument (a function)"_s, "setTimeout expects a function"_s);
 }
@@ -183,7 +183,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSetTimeout,
 JSC_DEFINE_HOST_FUNCTION(functionSetInterval,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "setInterval"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "setInterval"_s, &result)) [[unlikely]]
         return result;
     return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetInterval) ? Bun__FakeTimers__setInterval : Bun__Timer__setInterval, "setInterval requires 1 argument (a function)"_s, "setInterval expects a function"_s);
 }
@@ -192,7 +192,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSetInterval,
 JSC_DEFINE_HOST_FUNCTION(functionSetImmediate,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "setImmediate"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "setImmediate"_s, &result)) [[unlikely]]
         return result;
     return scheduleImmediate(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetImmediate) ? Bun__FakeTimers__setImmediate : Bun__Timer__setImmediate);
 }
@@ -200,7 +200,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSetImmediate,
 JSC_DEFINE_HOST_FUNCTION(functionClearImmediate,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "clearImmediate"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "clearImmediate"_s, &result)) [[unlikely]]
         return result;
     noteCallerForDebugger(JSC::getVM(globalObject), callFrame);
     return Bun__Timer__clearImmediate(globalObject, JSC::JSValue::encode(callFrame->argument(0)));
@@ -209,7 +209,7 @@ JSC_DEFINE_HOST_FUNCTION(functionClearImmediate,
 JSC_DEFINE_HOST_FUNCTION(functionClearInterval,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "clearInterval"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "clearInterval"_s, &result)) [[unlikely]]
         return result;
     noteCallerForDebugger(JSC::getVM(globalObject), callFrame);
     return Bun__Timer__clearInterval(globalObject, JSC::JSValue::encode(callFrame->argument(0)));
@@ -218,7 +218,7 @@ JSC_DEFINE_HOST_FUNCTION(functionClearInterval,
 JSC_DEFINE_HOST_FUNCTION(functionClearTimeout,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    if (EncodedJSValue result; Bun__StaticTier__passTimer(callFrame, "clearTimeout"_s, &result)) [[unlikely]]
+    if (EncodedJSValue result; passTimerToStaticTier(callFrame, "clearTimeout"_s, &result)) [[unlikely]]
         return result;
     noteCallerForDebugger(JSC::getVM(globalObject), callFrame);
     return Bun__Timer__clearTimeout(globalObject, JSC::JSValue::encode(callFrame->argument(0)));

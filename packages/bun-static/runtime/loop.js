@@ -359,8 +359,6 @@ const TimerIs = {
   UNNUMBERED: 16384,
   /** As `is_housekeeping`. Not even a top-level await waits for it. */
   BACKGROUND: 32768,
-  /** The engine's code has started it, and no timer of the engine has its number. */
-  RESERVED: 65536,
 };
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>
@@ -708,9 +706,13 @@ const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $ha
 function isOfOtherGraph(timer) {
   return false;
 }
+/** Once it runs code other than its own, the engine numbers its timers from here. See shareTimers in bridge.h. */
+const FIRST_ENGINE_TIMER = 2 ** 30;
+const namesEngineTimer = x =>
+  (typeof x === "number" || typeof x === "string") && +x >= FIRST_ENGINE_TIMER && !numberedTimers.has(+x);
 function clearTimer(clear, x, isImmediate) {
   if (!x) return;
-  if ($is(x, "host"))
+  if ($is(x, "host") || (__open && engineLeads && namesEngineTimer(x)))
     return void ((__mentions.tracedTimers && startFakeTimer(clear.name, x)) || forward(clear, undefined, x));
   if (typeof x === "number" || (typeof x === "string" && `${+x}` === x))
     clearNumbered(numberedTimers.get(+x) ?? idleTimer(+x));

@@ -47,6 +47,15 @@ extern "C" void Bun__StaticTier__noteGraph();
 // Runs static code's version of the current function for timers, if that code has called a replacement of it. Returns whether it has.
 extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame*, WTF::ASCIILiteral name, JSC::EncodedJSValue* result);
 
+namespace Bun {
+// Spares most programs that call.
+inline std::atomic<bool> staticTierPassesTimers;
+inline bool passTimerToStaticTier(JSC::CallFrame* frame, WTF::ASCIILiteral name, JSC::EncodedJSValue* result)
+{
+    return staticTierPassesTimers.load(std::memory_order_relaxed) && Bun__StaticTier__passTimer(frame, name, result);
+}
+}
+
 // Puts the frames of static code in the place of the bridge's, in a list of CallSite objects.
 extern "C" void Bun__StaticTier__addCallSites(JSC::JSObject* error, JSC::MarkedArgumentBuffer*);
 extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject* error);

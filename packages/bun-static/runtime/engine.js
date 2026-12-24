@@ -6,7 +6,10 @@ function bridge(roots, units, open) {
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect, weight } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
-  const { fetch, performance, structuredClone } = globalThis;
+  const { Function, Promise, fetch, performance, structuredClone } = globalThis;
+  const [{ reject, withResolvers }, functionText] = [Promise, Function.prototype.toString];
+  const newResolvers = () => Reflect.apply(withResolvers, Promise, []);
+  const textOfFunction = f => Reflect.apply(functionText, f, []);
   const { getBuiltinModule } = process;
   /** What a date or a URL was when it was last sent. */
   const times = new WeakMap();
@@ -187,6 +190,7 @@ function bridge(roots, units, open) {
         return how === "get" ? Reflect.get(holder, key, this) : Reflect.set(holder, key, value, this);
       },
     };
+    if (open) accessedMembers.set(f, { o, key });
     return isTracing ? Object.defineProperty(f, "name", { value: `${how} ${String(key)}` }) : f;
   }
   let httpBinding, subscriber;
@@ -247,6 +251,8 @@ function bridge(roots, units, open) {
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
     return module;
   }
+  /** What each function that stands for an accessor of static code reads or writes. */
+  const accessedMembers = new Map();
   /** Follows a path of snapshot.ts. */
   function builtin(path) {
     if (shared.has(path)) return shared.get(path);
@@ -385,7 +391,7 @@ function bridge(roots, units, open) {
     }
     if (kind === "bound") return newWrapper(binding.blankBeside(a, b), id);
     if (kind === "twin") return addTwin(memberAt(a, b));
-    if (kind === "promise") return unsubscribed[unsubscribed.push(Promise.withResolvers()) - 1].promise;
+    if (kind === "promise") return unsubscribed[unsubscribed.push(newResolvers()) - 1].promise;
     if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...JSON.parse(b)), c && (timers.get(a)._idleStart -= c));
     if (kind === "timer") return timers.get(a) ?? setTimeout(() => {}).close();
     o = newWrapper(Object.defineProperties(newTarget(true), { name: { value: a }, length: { value: b } }), id);
@@ -736,7 +742,7 @@ function bridge(roots, units, open) {
         return request(Op.METHOD, this, "get", key);
       });
   function sourceText() {
-    return isWrapper(this) ? request(Op.SOURCE, this) : Function.prototype.toString.call(this);
+    return isWrapper(this) ? request(Op.SOURCE, this) : textOfFunction(this);
   }
   function accessorOf(holder, key, isSetter) {
     if (!isShown(holder)) return request(Op.ACCESSOR, holder, keyOf(key), isSetter);
@@ -1534,7 +1540,11 @@ function bridge(roots, units, open) {
   function pollSettings() {
     for (const setting of polled) {
       const { module, name, key, value } = setting;
-      if (value !== (setting.value = module[key])) request(Op.REPEAT, module, name, key, false, setting.value);
+      try {
+        if (value !== (setting.value = module[key])) request(Op.REPEAT, module, name, key, false, setting.value);
+      } catch {
+        warnOfChange(key);
+      }
     }
   }
   const expectCode = keepsWrappers => (binding.expectCode(keepsWrappers), expectChanges());
@@ -1557,6 +1567,7 @@ function bridge(roots, units, open) {
     nativeValues = {};
     for (const [key, o] of NATIVE_SETTERS) nativeValues[key] = key === "title" ? o.title : ownValue(o, key);
     overwritten = new Map();
+    binding.shareTimers();
     binding.followObject(globalThis);
     shared.forEach(followBuiltin);
     for (const o of [...twins, ...mirrors.keys()]) binding.followObject(o);
@@ -1583,7 +1594,7 @@ function bridge(roots, units, open) {
     typeof f === "function" &&
     !isProxy(f) &&
     binding.originOf(f) === f &&
-    /^function [^{]*\{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(f));
+    /^function [^{]*\{\s*\[native code\]\s*\}$/.test(textOfFunction(f));
   /** Whether the engine has only made a member of its own, which static code has its version of. */
   function isOwnChange(o, key, former, old, d) {
     const value = d?.get ?? d?.value;
@@ -1614,16 +1625,40 @@ function bridge(roots, units, open) {
       if (Object.hasOwn(o, key)) return !COMMON_CLASSES.test(ownValue(o, "constructor")?.name);
     return false;
   }
+  const warnOfChange = key => warnOfUnseen(`what other code has done to "${String(key)}" of a built-in`);
+  const isOverflow = error =>
+    Object(error) === error && ownValue(error, "message") === "Maximum call stack size exceeded.";
+  /** Whether a built-in has that function elsewhere. */
+  function isAlias(o, key, f) {
+    const name = typeof f === "function" && ownValue(f, "name");
+    const hasIt = other => (other !== o || name !== key) && ownValue(other, name) === f;
+    return typeof name === "string" && [globalThis, types, ...followedBuiltins, ...followedModules].some(hasIt);
+  }
+  /** The engine's versions of these take no static objects, so neither does a replacement that calls them. */
+  const needsRealReceiver = (o, key) =>
+    o === Function.prototype
+      ? key === "toString"
+      : COLLECTIONS.includes(o) && methods.has(firstValues.get(o)?.get(key));
   /** It may run a getter of the program's. Only a full stack is worth another try. */
   function unlessThrown(...args) {
     try {
       return request(...args);
     } catch (error) {
-      if (error?.message === "Maximum call stack size exceeded.") throw error;
+      if (isOverflow(error)) throw error;
+    }
+  }
+  /** The change may be to getOrInsert, which AOT does not lock. */
+  const entryOf = (map, key, first) => (map.has(key) || map.set(key, first), map.get(key));
+  function tellChange(o, key, how, old) {
+    try {
+      passChange(o, key, how, old);
+    } catch (error) {
+      if (isOverflow(error)) throw error;
+      warnOfChange(key);
     }
   }
   /** For a member with a native setter, the old value is INHERITED. */
-  function tellChange(o, key, how, old) {
+  function passChange(o, key, how, old) {
     const former = how & 3;
     if (o === env) return typeof key === "string" && request(Op.CHANGED_VARIABLE, key, ownValue(env, key));
     if (!overwritten || mirrors.get(o)?.(key)) return;
@@ -1635,12 +1670,28 @@ function bridge(roots, units, open) {
       d = { value: o[key], writable: true, configurable: true };
       [old, nativeValues[key]] = [nativeValues[key], d.value];
     }
-    if (isOwnChange(o, key, former, old, d)) return void (o === process && STREAMS.includes(key) && shareStream(key));
-    const earlier = overwritten.getOrInsert(o, new Map());
+    if (isOwnChange(o, key, former, old, d)) {
+      if (o === process && STREAMS.includes(key)) shareStream(key);
+      if (former !== Former.ABSENT || !isAlias(o, key, d?.value)) return;
+      how |= Change.IS_ALIAS;
+    }
+    const earlier = entryOf(overwritten, o, new Map());
     const first = earlier.get(key);
-    if (former === Former.DATA && isOwnFunction(old)) firstValues.getOrInsert(o, new Map()).getOrInsert(key, old);
+    if (former === Former.DATA && isOwnFunction(old)) entryOf(entryOf(firstValues, o, new Map()), key, old);
     if (first === Former.LAZY && isOwnFunction(d?.value) && ownValue(d.value, "name") === key)
       how |= Change.IS_ORIGINAL;
+    const given = d?.get ?? d?.value;
+    if (
+      needsRealReceiver(o, key) &&
+      typeof given === "function" &&
+      !isStatic(given) &&
+      given !== functionText &&
+      !methods.has(given)
+    ) {
+      // Each module of core-js wraps toString, only to disguise its own functions.
+      if (o !== Function.prototype || !("__core-js_shared__" in globalThis)) warnOfChange(key);
+      return;
+    }
     const place = twins.includes(o) ? undefined : places.get(o);
     const own = place && unlessThrown(Op.OWN_VERSION, process, ...place);
     // That request may have made it a twin.
@@ -1660,13 +1711,13 @@ function bridge(roots, units, open) {
         process.emitWarning(
           name + " was replaced by code outside of this executable, and its own code goes on using the original",
         );
-      return void earlier.getOrInsert(key, former);
+      return void entryOf(earlier, key, former);
     }
-    if (former === Former.ABSENT && first === undefined) additions.getOrInsert(o, new Set()).add(key);
+    if (former === Former.ABSENT && first === undefined) entryOf(additions, o, new Set()).add(key);
     const wasAdded = !d && additions.get(o)?.delete(key);
     const taken = tell(holder);
     const isOver = taken !== Taken.AS_GIVEN || wasAdded || (!d && first === Former.ABSENT);
-    isOver ? earlier.delete(key) : earlier.getOrInsert(key, former);
+    isOver ? earlier.delete(key) : entryOf(earlier, key, former);
     if (o === globalThis && taken === Taken.NOT) binding.followGlobal(key, false);
     if (isOver || typeof d?.value !== "function" || typeof key !== "string") return;
     if (TIMER_NAMES.split(" ").includes(key) && !isWrapper(d.value) && !isOwnFunction(d.value))
@@ -1721,7 +1772,7 @@ function bridge(roots, units, open) {
   const withBodies = (F, args) => (F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args);
   function call(f, self, ...args) {
     f = adapted.get(f) ?? f;
-    if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args), args[0]);
+    if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
@@ -1847,6 +1898,8 @@ function bridge(roots, units, open) {
   const firstAt = (o, key) => firstValues.get(o)?.get(key) ?? o[key];
   /** For each accessor of a prototype that the program has replaced, an object that still has it. */
   const firstAccessors = new WeakMap();
+  /** The descriptors that the engine had where static code has replaced an accessor. */
+  const firstMembers = new WeakMap();
   const processPrototype = Reflect.getPrototypeOf(process);
   const additions = new WeakMap();
   const callOriginal = (o, name, args) =>
@@ -1939,7 +1992,7 @@ function bridge(roots, units, open) {
   /** A script's class may have the same name. */
   function isOfHost(F, name) {
     if (typeof F !== "function" || !(F instanceof Function) || F.name !== name) return false;
-    if (Function.prototype.toString.call(F).includes("[native code]")) return true;
+    if (textOfFunction(F).includes("[native code]")) return true;
     // That of node:worker_threads has its text, and the program may have replaced the export.
     return typeof F.prototype?.getHeapSnapshot === "function" || isOfHost(Object.getPrototypeOf(F), name);
   }
@@ -2102,7 +2155,7 @@ function bridge(roots, units, open) {
       const stack = Error.isError(error) && (ownValue(error, "stack") ?? "");
       if (typeof stack === "string" && !stack.includes("\n")) withFrames(error, frames);
     },
-    reject: (reason, number) => void rejections.set(number, Promise.reject(reason)),
+    reject: (reason, number) => void rejections.set(number, Reflect.apply(reject, Promise, [reason])),
     handle(x) {
       const promise = rejections.get(x) ?? x;
       if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
@@ -2351,8 +2404,7 @@ function bridge(roots, units, open) {
     addMirrored("globalThis", globalThis, ["fetch"]);
 
     Object.assign(OPERATIONS, open.operations, {
-      reserveTimer: binding.reserveTimer,
-      warnOfUnseen,
+      warnOfChange,
       contextSteps: made => contextSteps.get(made.context),
       followContext: (context, f) => void (contextSteps ?? recordContexts(), contextFollowers.set(context, f)),
       construct(target, F, ...args) {
@@ -2647,6 +2699,11 @@ function bridge(roots, units, open) {
         if (!isOriginal()) additions.getOrInsert(o, new Set()).add(key);
         else if (!isSetting) nameAll();
         if (o === globalThis) endForwarder(Reflect.getOwnPropertyDescriptor(o, key)?.get, () => given?.value);
+        if (old === undefined && o !== globalThis && !isStatic(o) && !firstMembers.get(o)?.has(key))
+          firstMembers.getOrInsert(o, new Map()).set(key, Reflect.getOwnPropertyDescriptor(o, key));
+        // Here, that accessor would read itself.
+        const accessed = accessedMembers.get(given?.get);
+        if (accessed?.o === o && accessed.key === key) given = firstMembers.get(o)?.get(key);
         // What is put back in a twin is static code's version.
         if (isStatic(o) && isStatic(given?.value) && given.value === replaced.get(o).get(key))
           given = { ...given, value: firstValues.get(o).get(key) };
@@ -2849,8 +2906,8 @@ function bridge(roots, units, open) {
   /** What the entry awaits. */
   let topLevel;
   OPERATIONS.endTopLevel = () => topLevel?.resolve();
-  OPERATIONS.failTopLevel = error => (topLevel ??= Promise.withResolvers()).reject(error);
+  OPERATIONS.failTopLevel = error => (topLevel ??= newResolvers()).reject(error);
   const isWaiting = binding.run();
-  if (isWaiting) topLevel ??= Promise.withResolvers();
+  if (isWaiting) topLevel ??= newResolvers();
   return topLevel?.promise;
 }

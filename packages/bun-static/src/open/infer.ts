@@ -19,7 +19,7 @@ import {
   type Instance,
   type Step,
 } from "../infer";
-import { evaluates, mayEvaluate, MIRRORED } from "../library";
+import { mayEvaluate, MIRRORED, runsText } from "../library";
 import { FOLDS_NO_METHOD, READS_DISK } from "../loader";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
@@ -126,7 +126,7 @@ export class OpenInference extends Inference {
     const { realm } = snapshot;
     this.isCoarse = coarse || snapshot.source.length > FINE_SOURCE;
     this.#iterators = new Set(snapshot.prelude("UNNAMED_PROTOTYPES"));
-    if (snapshot.isSmall && !snapshot.parts && evaluates(snapshot.text.own))
+    if (snapshot.isSmall && !snapshot.parts && runsText(snapshot.text.own))
       this.#changedByText = new Set(
         snapshot.smallSource
           .matchAll(/\b(?:(?:require|getBuiltinModule)\([^()]+\)|(\w+))(?:\.prototype)?\.(\w+) *=[^=]/g)

@@ -448,7 +448,7 @@ function serveObject(request, o, values) {
     case Op.STREAM:
       return takeStream(textOnly(name), value);
     case Op.PASS_TIMER:
-      if (typeof name === "number") return namesStaticTimer(name, value);
+      if (typeof name === "number") return !!(numberedTimers.get(name) ?? idleTimer(name));
       return callTimerFunction(textOnly(name), ...argumentsAmong(values));
     case Op.ACCEPT:
       return acceptClasses(textOnly(name), textOnly(value));
@@ -732,6 +732,7 @@ function takeChange(o, key, how, old, given) {
   "use rare";
   const isGlobal = isBuiltin(o) && o.$$path === '["globalThis"]';
   if (isExotic(o) || (isGlobal && $c_dyn_flags(o, key) < 0 && !isNamedGlobal(String(key)))) return Taken.NOT;
+  if (how & Change.IS_ALIAS && $c_dyn_flags(o, key) >= 0) return Taken.BACK;
   if (isLocked(o, key)) return (reportLocked(key), Taken.NOT);
   settleMember(o, key);
   if (!isBuiltin(o) && (how & 3) !== Former.ACCESSOR && hasValue(given) && hasOnlyGetter(o, key)) return Taken.NOT;
@@ -740,7 +741,6 @@ function takeChange(o, key, how, old, given) {
   try {
     refuseIfSealed(o, key, d);
   } catch {
-    if (!isGlobal) engine("warnOfUnseen", `what other code has done to "${String(key)}" of a built-in`);
     return Taken.NOT;
   }
   if (isVariable) globalStores[key] = 0;
@@ -784,16 +784,7 @@ function isFormerMember(d, former, old, isOriginal) {
 function callTimerFunction(name, ...args) {
   "use shared";
   "use rare";
-  const starts = name === "setTimeout" || name === "setInterval";
-  const number = starts ? numberOnly(engine("reserveTimer", timerCount + 1)) : 0;
-  if (number && number <= freshNumbers) timerCount = (number - 1) | 0;
-  const timer = $call(TIMER_FUNCTIONS[name] ?? engine("original", name), undefined, ...args);
-  if (starts && isOwnTimer(timer)) markTimer(timer, TimerIs.RESERVED, true);
-  return timer;
-}
-function namesStaticTimer(number, given) {
-  const timer = numberedTimers.get(number) ?? idleTimer(number);
-  return !!timer && (timerHas(timer, TimerIs.RESERVED) || given === timer || given === number || given === `${number}`);
+  return $call(TIMER_FUNCTIONS[name] ?? engine("original", name), undefined, ...args);
 }
 const TIMER_FUNCTIONS = Object.fromEntries(TIMER_NAMES.split(" ").map(name => [name, HOST[name]]));
 /** The engine takes a built-in that it is sent for its own object. */
@@ -830,8 +821,7 @@ function reportLocked(key) {
   // Fake timers are stored regardless. See startFakeTimer.
   const faked = ` ${TIMER_NAMES} now performance hrtime nextTick queueMicrotask `;
   if (__mentions.testRunner && faked.includes(` ${String(key)} `)) return;
-  const message = `Cannot change ${String(key)} of a built-in object, because that is read-only in a compiled executable`;
-  engine("call", engine("original", "reportError"), undefined, new TypeError(message));
+  engine("warnOfChange", key);
 }
 /** The built-in modules that are compiled with the program. */
 const OWN_MODULES = Object.create(null);

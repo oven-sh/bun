@@ -33,6 +33,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["reach.cjs", `${DISK} ${PARTS}`],
     ["reach.cjs", `${DISK} ${PARTS} --without system`],
     ["reach.cjs", `${DISK} ${OPEN}`],
+    ["polyfills.cjs", PARTS],
+    ["polyfills.cjs", OPEN],
     ["scripts.mjs", PARTS],
     ["scripts.mjs", OPEN],
     ["imports.mjs", `${DISK} ${PARTS}`],
@@ -64,6 +66,33 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags.split(" "), ...more];
         expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
         expect(await run(`${cwd}`, `${cwd}/main`, plugin)).toEqual(expected);
+      }
+    },
+    600_000,
+  );
+
+  test.each([PARTS, OPEN])(
+    "those that static code does not see, %s",
+    async flags => {
+      using cwd = tempDir("bun-static-changes", {});
+      const entry = join(import.meta.dir, "changes/unseen.cjs");
+      const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags.split(" "), "--check"];
+      expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+      const wrap = (member: string) =>
+        `{ const f = ${member}; ${member} = function (...args) { return f.apply(this, args) } }`;
+      const ofSocket = wrap("process.getBuiltinModule('net').Socket.prototype.setTimeout");
+      const texts = ["Function.prototype.toString", "Set.prototype.union", "Map.prototype.getOrInsert"].map(wrap);
+      if (flags === OPEN) texts.push(wrap("String.prototype.trim"));
+      else
+        texts.push(
+          "process.emitWarning = () => { throw new Error('refused') };" + ofSocket,
+          "process.emitWarning = function again() { return 1 + again() };" + ofSocket,
+        );
+      for (const text of texts) {
+        const expected = await run(`${cwd}`, bunExe(), entry, text);
+        expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+        const stderr = expect.stringMatching(/^warn: statically compiled code does not see .*\n$/);
+        expect(await run(`${cwd}`, `${cwd}/main`, text), text).toEqual({ ...expected, stderr });
       }
     },
     600_000,

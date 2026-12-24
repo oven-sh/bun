@@ -12,17 +12,23 @@ static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - p
 // Neither this heap nor malloc can use what the other has freed.
 static MemoryLevel give_back(i64 coming) {
   int error = errno;
+  if (outside) outside->purge();
   refilled_pages = 0, purge(), purge_spans(), mi_collect(true), errno = error;
   return Natives::Memory::measure(coming);
 }
+// The latest one, and how many bytes have been asked about since.
+NO_ROOT MemoryLevel known_level;
+NO_ROOT i64 asked_bytes;
+constexpr i64 PLENTY = 8l << 30;
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
-  auto level = Natives::Memory::measure(coming);
+  auto level = known_level = Natives::Memory::measure(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
   has_little_memory = level.reserve && level.left < 256 << 20;
+  if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_engine_pressed = is_connected();
@@ -32,11 +38,32 @@ RARE void check_memory(i64 coming) {
   }
   plan_check(level.left - coming);
 }
+// For code that takes memory elsewhere, and cannot collect meanwhile.
+RARE void expect_memory(i64 coming) { if (check_memory(coming); is_pressed) collect(AMID_OBJECT); }
 // For what has a slower way that takes less.
 RARE B has_memory_for(i64 bytes) {
   if (is_prebuilding || has_finished) return true;
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+}
+// Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
+RARE void consider_scavenger(void) {
+  NO_ROOT B has_it;
+  if (has_it || !program.has_system || is_launching) return;
+  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && level.left < PLENTY) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+}
+RARE B is_much_memory(i64 bytes) {
+  if (is_prebuilding || has_finished) return false;
+  if (STRESSING && stress.seed) return stress.below(2);
+  if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
+  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+}
+// For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
+RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
+  if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
+  u64 most = std::min<u64>(i64_max(known_level.left + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
+  if (length < MAX_LENGTH && lacks_pages_for(3 * (length + most) << wide)) most = std::min(most, MAX_LENGTH - 1 - length);
+  return most > room && !lacks_pages_for(3 * (length + most) << wide) ? (has_lasting_room = true, most) : room;
 }
 // From storage that is about to be freed. If memory is short, the bytes are never there twice.
 RARE void copy_for_good(P to, P from, u64 bytes) {
@@ -48,26 +75,63 @@ RARE void copy_for_good(P to, P from, u64 bytes) {
   }
   errno = error;
 }
+// On the engine's stack, for static code that takes long to send its next message. It runs no code of either side.
+RARE void collect_engine(void) {
+  auto& vm = BRIDGE.realm->vm();
+  if (!vm.currentThreadIsHoldingAPILock() || !vm.heap.hasAccess() || vm.heap.isDeferred() || vm.heap.currentThreadIsDoingGCWork()) return;
+  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
+  vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+  if (twins) free_spent_texts();
+  mi_on_thread_idle();
+  auto level = give_back(0);
+  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+}
+// After a collection of the program's heap.
+RARE void collect_engine_too(void) {
+  // A message that is being read may point at the engine's bytes.
+  NO_ROOT u64 last_turn;
+  if (!is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
+    switchStack(&programStack, engineStack, [] { return collect_engine(), programStack; });
+}
 // After the collection.
 RARE void end_pressure(void) {
+  if (is_engine_pressed) collect_engine_too();
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
   is_pressed = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
+}
+// See hosts.h.
+RARE void park_hosts(void) {
+  Hosts& hosts = BRIDGE.hosts;
+  auto* global = defaultGlobalObject(BRIDGE.realm);
+  u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11), count = 0;
+  if (hosts.indexed < least || BRIDGE.has_realms || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
+  if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
+  hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
+  if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
+  for (auto slot : hosts.slots)
+    if (u64 form = slot.has_object() ? hosts.form_of(slot.object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
+  // The identity of a weak key matters.
+  JSC::MarkedArgumentBuffer keys;
+  if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;
+  hosts.park(count, i64_max(known_level.left / 2, 4 << 20));
 }
 // On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
 RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
   u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
-  call_part(PART(Relieve), {});
+  park_hosts(), call_part(PART(Relieve), {});
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
+  if (twins) free_spent_texts();
   end_pressure();
 }
 
+RARE MemoryLevel level_under_limit(void);
 // In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
-  i64 free = (PAGE_LIMIT - std::max(first_own_page, FIRST_PAGE) - state.used_pages) * PAGE;
-  return { free - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+  if (UNLIKELY(lean.is_on)) if (auto level = level_under_limit(); last_heap_end() < HEAP_END || level.left < level.reserve) return level;
+  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
 }
 // While clients wait.
 RARE void relieve_for_clients(void) {
@@ -76,6 +140,7 @@ RARE void relieve_for_clients(void) {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
     if (!scope.exception()) relieve_both(), scope.clearExceptionExceptTermination();
   }
+  if (lean.is_on) makes_room_beside_heap(2 * level_under_limit().reserve);
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
 static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients };

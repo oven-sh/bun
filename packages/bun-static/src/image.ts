@@ -4,8 +4,10 @@ import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
 import { RUNTIME } from "./runtime";
 import { NeedsRunTime, type Key } from "./snapshot";
+import { BOX } from "./words";
 
-const { IMAGE, SEGMENT } = RUNTIME;
+const { IMAGE, SEGMENT, SHAPES, MAX_IMAGE_SHAPES, MAX_SYSTEM_PAGE } = RUNTIME;
+const WORDS_OF_SHAPE = 9;
 const IMAGE_LIMIT = RUNTIME.WIDE_UNITS - IMAGE;
 const IMMORTAL = 0x80000000;
 /** In hoisting.ts, one test of an address is good for loads at offsets up to this. */
@@ -51,6 +53,7 @@ export class Address {
 export interface SavedImage {
   bytes: Uint8Array;
   kinds: Uint8Array;
+  sharedShapes: Uint32Array;
   strings: Map<string, number>;
   objects: Image["objects"];
 }
@@ -64,12 +67,17 @@ export class Image {
   /** Two bits for each word. */
   #kinds = new Uint8Array(IMAGE_LIMIT / 16);
   #size = 0;
+  /** They end the data, but are mapped at SHAPES. */
+  #shapes = new Uint32Array(MAX_IMAGE_SHAPES / 4);
+  #shapeWords = 0;
   #addresses = new Map<unknown, number>();
   #pending: unknown[] = [];
   #last: [at: number, value: string][] = [];
   /** By address, the second word of each `ImagePiece`. */
   #pieces = new Map<number, number>();
   #hasPieces = false;
+  /** In a program that sees deaths, the values of the fields that the image lacks. */
+  #unread?: Set<any>;
   #lastBytes = 0;
   #endsWithObject = false;
   #isFinished = false;
@@ -81,12 +89,13 @@ export class Image {
     if ("bytes" in from) {
       this.#buffer.set(from.bytes, this.reserve(from.bytes.length) - IMAGE);
       this.#kinds.set(from.kinds);
+      this.#shapes.set(from.sharedShapes);
+      this.#shapeWords = from.sharedShapes.length;
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
       const { snapshot } = (this.plan = from).inference;
-      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
-      // or to what native code has the address of.
-      this.#hasPieces = !snapshot.parts && !snapshot.text.has(SEES_DEATHS);
+      this.#hasPieces = !snapshot.parts;
+      if (this.#hasPieces && snapshot.text.has(SEES_DEATHS)) this.#unread = new Set();
     }
     // runtime.h finds these by position.
     for (let code = 0; code < 256; code++) this.address(String.fromCharCode(code));
@@ -97,6 +106,7 @@ export class Image {
     return {
       bytes: this.slice(IMAGE),
       kinds: this.kinds(this.#size),
+      sharedShapes: this.#shapes.slice(0, this.#shapeWords),
       strings: new Map(this.#addresses.entries().filter(([value]) => typeof value === "string") as Iterable<any>),
       objects: this.objects.map(([{ kind }, at]) => [{ kind }, at]),
     };
@@ -115,6 +125,24 @@ export class Image {
     if (this.#size > IMAGE_LIMIT - 2 * SEGMENT) throw new NeedsRunTime("this much data");
     this.#endsWithObject = false;
     return IMAGE + at;
+  }
+  addShape(words: ArrayLike<number>): number {
+    // ARM64 has other instructions for an address as round as the first, and parts/relocations.ts could not change those.
+    const at = (this.#shapeWords ||= WORDS_OF_SHAPE);
+    if ((this.#shapeWords += words.length) > this.#shapes.length) throw new NeedsRunTime("this much data");
+    return (this.#shapes.set(words, at), SHAPES + 4 * at);
+  }
+  /** The words of the shared shape that has this address in it. */
+  shapeAt(address: number) {
+    const at = WORDS_OF_SHAPE * Math.floor((address - SHAPES) / 4 / WORDS_OF_SHAPE);
+    return this.#shapes.subarray(at, at + WORDS_OF_SHAPE);
+  }
+  #placeShapes(): Record<string, number> {
+    // The linker goes on with the image of the prelude.
+    if (!this.#shapeWords || this.plan?.inference.snapshot.parts) return {};
+    this.reserve(-this.#size & (MAX_SYSTEM_PAGE - 1));
+    const at = this.numbers(this.#shapes.subarray(0, this.#shapeWords));
+    return { shapes: at - IMAGE, shapes_size: (4 * this.#shapeWords + MAX_SYSTEM_PAGE - 1) & -MAX_SYSTEM_PAGE };
   }
   /** Reserves what mortal.h may clear once no word in use points into it. */
   protected piece(bytes: number, kind = STORAGE): number {
@@ -242,7 +270,7 @@ export class Image {
       case "V":
         if (typeof value !== "number") return this.words(at, this.storedAddress(value));
         view.setFloat64(offset, value, true);
-        return this.words(at + 4, view.getUint32(offset + 4, true) + 1);
+        return this.words(at + 4, view.getUint32(offset + 4, true) + BOX / 2 ** 32);
       case "N":
       case "i64":
         return view.setBigInt64(offset, code < 0 ? BigInt(value) : -(2n ** 63n) + BigInt(code), true);
@@ -269,6 +297,7 @@ export class Image {
       const d = properties.get(f.key);
       if (!d || (f.read && "value" in d)) this.write(at + f.offset, plan.fieldRep(f), d ? d.value : HOLE);
     }
+    if (this.#unread) for (const [key, d] of properties) if (!c.fields.get(key)!.read) this.#unread.add(d.value);
     const entries = [...properties].filter(([key]) => c.fields.get(key)!.external);
     const flags = (c.singleton ? entries : [...properties]).flatMap(([key, d]) =>
       flagsOf(d) ? [this.key(key), flagsOf(d), 0] : [],
@@ -314,6 +343,21 @@ export class Image {
     const seldomRead: unknown[] = [];
     for (const object of this.#pending) this.isSeldomRead(object) ? seldomRead.push(object) : yield object;
     yield* (this.#pending = seldomRead);
+  }
+  /**
+   * The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
+   * or to what native code has the address of. So the objects that they lead to never die.
+   */
+  #keepUnread(values: Set<any>) {
+    const { snapshot, globals } = this.plan.inference;
+    for (const { fn, env } of snapshot.closures.values())
+      for (const v of fn.prelude ? [] : fn.free)
+        if (!v.fn.prelude && !globals.has(snapshot.global(v, env))) values.add(snapshot.global(v, env).value);
+    for (const o of values) {
+      if (Object(o) !== o || snapshot.paths.has(o)) continue;
+      if (this.#addresses.has(o)) this.address(o);
+      else for (const value of snapshot.valuesIn(o)) values.add(value);
+    }
   }
 
   /** `atoms` is the table that `interned` searches. */
@@ -376,9 +420,11 @@ export class Image {
     const rank = ([{ kind }, at]: Image["objects"][number]) => (kind === "symbol" ? 0 : at);
     this.objects.sort((a, b) => rank(a) - rank(b));
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);
+    if (this.#unread) this.#keepUnread(this.#unread);
     const pieces = this.array([...this.#pieces].flat());
     this.#isFinished = true;
     return {
+      ...this.#placeShapes(),
       data: new Uint8Array(this.#view.buffer, 0, this.mappedEnd - IMAGE),
       atoms,
       atom_mask,
@@ -389,6 +435,7 @@ export class Image {
       objects,
       pieces,
       piece_count: this.#pieces.size,
+      sees_deaths: +!!this.#unread,
     };
   }
 }

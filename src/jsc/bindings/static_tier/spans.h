@@ -44,9 +44,9 @@ constexpr u32 REMNANT_SHIFT = 64;
 INLINE B is_remnant(const Page& page) { return page.next >= REMNANT_SHIFT * page.size; }
 static u32 remnant_pages;
 // For any address in a span. It is 0 if a page of that cell has been freed. No later span can look the same, since it would have had this page too.
-OUTLINE R cell_in_span(R p) {
+OUTLINE Address cell_in_span(Address p) {
   Page& page = *PAGE_OF(p);
-  R cell = start_of_cell(p);
+  Address cell = start_of_cell(p);
   for (u64 n = cell / PAGE; is_remnant(page) && n * PAGE < cell + page.size; n++)
     if (Page& other = state.pages[n]; page_state[n] != USED || !is_span(other) || other.size != page.size || n * PAGE - other.next != (p & -PAGE) - page.next) return 0;
   return cell;
@@ -68,7 +68,7 @@ RARE void purge_spans(u64 pages) {
       while (at < end && !has_bit(live_bits, at)) at += size;
       if (from + step > at) continue;
       madvise((P)from, (at & -step) - from, MADV_DONTNEED);
-      for (u64 n = from / PAGE; small_pages.to && n < at / PAGE; n++) blank_pages[n] = true;
+      for (u64 n = from / PAGE; small_pages.to && n < std::min(at / PAGE, LOWER_PAGES); n++) blank_pages[n] = true;
     }
   }
   errno = error;
@@ -78,14 +78,15 @@ INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, 
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3))) return 0;
   // Purging gives no addresses back.
-  if (sparse_spans.free_pages > (i64)PAGE_LIMIT / 8) return 0;
+  if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
   // Ordinary cells fit between the remnants, and their survivors keep less.
   if (remnant_pages && !STRESSING && (remnant_pages > state.used_pages / 16 || (has_many_free_pages() && find_pages(count) + count > page_top))) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, zeroed);
+  new_cells += count * PAGE / size;
   while (cells_of_spans.length / 2 <= P_R(start) / PAGE / 8) vector_push(&cells_of_spans, 0);
   live_cells_of_span(P_R(start) / PAGE) = purged_cells_of_span(P_R(start) / PAGE) = 0;
   for (u32 n = 0; n < count; n++) PAGE_OF(start)[n] = Page { .bin = SPAN_BIN, .is_bytes = zeroed, .size = size, .free = PAGE, .next = n * PAGE };

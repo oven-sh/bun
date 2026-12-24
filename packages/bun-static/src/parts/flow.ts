@@ -57,6 +57,8 @@ export interface Block extends RegBlock {
   inShortLoop?: boolean;
   /** Its loop does so little that fast paths make that several times faster. */
   isTight?: boolean;
+  /** It was made for a loop that `isCountedLoop`. */
+  isCounted?: boolean;
   /** It is proven not to run, and only a trap is left of it. */
   isRemoved?: boolean;
   scan?: Scan;

@@ -37,7 +37,7 @@ import {
   type Node,
   type Procedure,
 } from "./lir";
-import { DATA, lengthOf, load, native, place, store } from "./primitives";
+import { bytesOf, lengthOf, load, native, place, store } from "./primitives";
 import { RUNTIME } from "./runtime";
 import type { ProgramText } from "./text";
 
@@ -396,7 +396,7 @@ export class EmbeddedModules {
   procedures(): Procedure[] {
     if (!this.source) return [];
     const params = ["entry", "words", "memory"].map(name => parameter(name));
-    const context = [load(DATA(params[1])), load(DATA(params[2])), lengthOf(params[2])];
+    const context = [bytesOf(params[1]), bytesOf(params[2]), lengthOf(params[2])];
     const cases = this.#entries.map(([m, index], n): [Code, number[]] => {
       const { params, result } = m.functions[index];
       const args = params.map((kind, n) => narrowed(load(wordAt(context[0], FIRST_ARGUMENT + n, kind)), kind));

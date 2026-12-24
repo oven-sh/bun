@@ -14,7 +14,7 @@ import {
   type Reg,
 } from "../lower";
 import { loaderDeclarations } from "../modules/output";
-import { OpenLowering, usesTarget } from "../open/lower";
+import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
@@ -72,7 +72,7 @@ const KEPT_GLOBALS =
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
   appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasOwn hasPrivateField importModule
-  imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
+  leadsOf nextLead swapContext imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
   prototypeToExtend readGlobal holderOfGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
   METHODS.sent Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
@@ -153,6 +153,8 @@ export interface Part {
   outline: SharedOutline;
   /** It is of the system library. */
   isSystem: boolean;
+  /** See LIMITS_FROM_DISK. */
+  countsLoops?: boolean;
   textOf(n: Node): string;
   /** See ../constants.ts. */
   constants: Map<Var, string>;
@@ -169,6 +171,8 @@ export interface Part {
   /** For records/: the functions that other parts or the runtime may call, and the links of the variables that those cannot name. */
   exposed: Set<Fn>;
   hidden: Set<string>;
+  /** For --no-function-names. */
+  hidesNames: boolean;
   /** Bun.deepMatch reads private fields. */
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
@@ -237,6 +241,7 @@ export class PartLowering extends OpenLowering {
       preds: undefined,
       inShortLoop: false,
       isTight: false,
+      isCounted: !!this.isInCountedLoop,
       scan: undefined,
     };
   }
@@ -623,7 +628,7 @@ export class PartLowering extends OpenLowering {
     else this.#incoming = params.map((p, n) => this.emit(p === rest ? "rest" : "argument", [], n));
     if (fn.classNode)
       this.if(this.is(this.emit("target"), "undefined"), () =>
-        this.helper("throwNeedsNewFor", this.const(fn.classNode.id ? fn.name : "")),
+        this.helper("throwNeedsNewFor", this.const(fn.classNode.id && !this.part.hidesNames ? fn.name : "")),
       );
     this.receiver = this.checkThis();
     if (this.#coerces) {
@@ -798,7 +803,19 @@ export class PartLowering extends OpenLowering {
     const breach = !this.fn.parent && !this.part.isSystem && breachIn(n);
     if (breach) throw new Error(`the program changes ${breach}, which --sealed does not allow`);
   }
+  isInCountedLoop = false;
   override statement(n: Node, labels?: string[]) {
+    // With nothing in front of it, its head may become that of an outer loop too.
+    if (
+      this.part.countsLoops &&
+      !this.isInCountedLoop &&
+      isCountedLoop(n) &&
+      (n.init || n.right || this.block?.instrs.length)
+    ) {
+      this.isInCountedLoop = true;
+      this.statement(n, labels);
+      return void (this.isInCountedLoop = false);
+    }
     if (n.type === "Progress") return void this.emit("reach", [this.const(new Link("m" + n.after[0]))], n.after[1]);
     const { parent, node } = this.fn;
     const isOfModule = !this.#isInStep && (!parent || (node.module && n !== node.body));

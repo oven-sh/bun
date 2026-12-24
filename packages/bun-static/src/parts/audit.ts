@@ -58,6 +58,7 @@ const [SMALL, BOOLEAN, HOLE, STRING, CELL] = [31, 12, 16, 64, 128];
 const LEAST = 64 << TAGS.length;
 const NUMBER = 32 | LEAST;
 const REFERENCE = tagged(STRING_TAG, TAGS.at(-1));
+const TYPED = tagged(TAG.array + 2, TAG.bytes);
 const ALL = SMALL | NUMBER | REFERENCE;
 const [SHAPED, FUNCTION] = [tagged(TAG.object, TAG.array - 1), tagged(TAG.function, TAG.function + 1)];
 const [LIST, INDEXED, BIGINT] = [
@@ -108,10 +109,10 @@ function kindsOfProven({ may, kind, functions }: Proven) {
 const BY_LINK: Record<string, number> = { s: STRING, f: tagged(TAG.function), p: REFERENCE };
 const STUBS = ["", ...FUNCTIONS.keys().map(name => name.replace(/^part_/, ""))];
 
-const BOX = 2n ** 32n;
-const ADDRESSES = [RUNTIME.IMAGE, RUNTIME.HEAP - 8, RUNTIME.HEAP, 2 ** 31, 0xfffe0000].map(BigInt);
+const BOX = 2n ** BigInt(RUNTIME.ADDRESS_BITS);
+const ADDRESSES = [RUNTIME.IMAGE, RUNTIME.HEAP - 8, RUNTIME.HEAP, 2 ** 31, 0xfffe0000, 2 ** 32, 2 ** 34].map(BigInt);
 const NUMBERS = [0n, 0x3ff00000n, 0x7ff80000n, 0x80000000n, 0xfff80000n].flatMap(high =>
-  [0n, 1n, 2n, 3n, 4n, 5n, 64n, ...ADDRESSES].map(low => (high + 1n) * BOX + low),
+  [0n, 1n, 2n, 3n, 4n, 5n, 64n, ...ADDRESSES].map(low => (high << 32n) + BOX + low),
 );
 const kindsOfConstant = (n: bigint) => (n < 5n ? 1 << Number(n) : n === BOX ? LEAST : n > BOX ? NUMBER : ALL);
 const isConstant = (term: Term | undefined, n: number | bigint) => term?.op === "Const" && term.x === `${n}`;
@@ -255,7 +256,8 @@ class Audit extends Terms {
     if (op === "Slot") return this.#claimed.get(term) ?? tagged(TAG.function);
     if (op === "Load" && this.#isAccessorPair(a)) return 1 | FUNCTION;
     if (op === "Load" && this.#siteOf(a)?.x.startsWith("c1")) return tagged(TAG.array);
-    return this.#claimed.get(term) ?? ALL;
+    // The claim is about a phi, and there is none if the inlined constructor always throws.
+    return this.#claimed.get(term) ?? (op === "Invoke" && /^new\d?$/.test(STUBS[+x]) ? REFERENCE : ALL);
   }
   #provenOf(value: Term, start: number, end: number) {
     return this.#proven.get(value)?.filter(({ from }) => start < from && from <= end) ?? [];
@@ -303,6 +305,7 @@ class Audit extends Terms {
   /** Whether a test of some bits of the field has had that outcome. */
   #hasTested(base: Term, offset: number, wanted: boolean, bits?: number) {
     const after = (test: Term, outcome: boolean, [o]: Term[]) => {
+      if (test.op === "Equal" && isConstant(test.args[1], 0)) [test, outcome] = [test.args[0], !outcome];
       const word = !bits ? test : test.op === "BitAnd" && isConstant(test.args[1], bits) && test.args[0];
       return +!(outcome === wanted && word && fieldOf(word, o, offset));
     };
@@ -438,8 +441,8 @@ class Audit extends Terms {
   /** Of the address that a cache gives: (slots & mask) + offset. */
   #siteOf(address: Term) {
     const [masked, offset] = bare(address).op === "Add" ? bare(address).args : [];
-    const site = masked?.op === "BitAnd" && offset.args[0];
-    return site && site.op === "Link" && fieldOf(offset, site, 12) && fieldOf(masked.args[1], site, 8)
+    const site = masked?.op === "BitAnd" && masked.args[1].op === "SExt32" && bare(offset).args[0];
+    return site && site.op === "Link" && fieldOf(offset, site, 12) && fieldOf(masked.args[1].args[0], site, 8)
       ? site
       : undefined;
   }
@@ -465,10 +468,8 @@ class Audit extends Terms {
     const float = access.float;
     const size = /8/.test(access.op) ? 1 : /16/.test(access.op) ? 2 : access.isWord || float === "f" ? 4 : 8;
     // Only a typed array has numbers without boxes.
-    if (
-      float &&
-      !(isPointer(parts[0]) && parts[0].args[0].x === "8" && this.#is(parts[0].args[0].args[0], VIEWS[size] | VIEWS[1]))
-    )
+    const [start] = parts;
+    if (float && !(start.op === "Load" && start.x === "8" && this.#is(start.args[0], VIEWS[size] | VIEWS[1])))
       return "a typed array";
     const offset = parts.reduce((sum, { op, x }) => (op === "Const" ? sum + +x : sum), +access.x);
     const rest = parts.filter(({ op }) => op !== "Const");
@@ -490,7 +491,7 @@ class Audit extends Terms {
       return !(offset >= 0 && offset + size <= +rest[0].args[1].x) && "a place in a box";
     const fixed = take(({ op }) => op === "Link" || op === "Slot");
     if (fixed?.op === "Slot" && (size === 8 ? offset % 4 === 0 : writes))
-      return (!!rest.length || offset + size > +fixed.x) && "a place in the frame";
+      return (!!rest.length || offset + size > +fixed.x) && !this.#isMistaken(fixed) && "a place in the frame";
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
@@ -500,11 +501,13 @@ class Audit extends Terms {
     }
     if (fixed && (fixed.op === "Slot" ? size < 8 : !BY_LINK[fixed.x[0]])) return false;
 
-    const site = !fixed && this.#siteOf(rest[0]);
+    const site = !fixed && this.#siteOf(access.args[0]);
     if (site) {
-      const slots = bare(rest[0]).args[0].args[0];
+      const slots = bare(access.args[0].args[0].args[0]);
       return (writes || !this.#isFresh(slots) || !this.#matchesSite(slots.args[0], +slots.x - 8, site)) && "a cache";
     }
+    const bytes = take(t => t.op === "Load" && !t.isWord && t.x === "8" && this.#is(t.args[0], TYPED));
+    if (bytes) return this.#behind(bytes, offset, rest, size, writes, !!float);
     const pointer =
       !rest.some(term => this.#halves.has(term)) &&
       (take(term => isPointer(term) && term.args[0].x !== "4") ?? take(isPointer))?.args[0];
@@ -514,7 +517,13 @@ class Audit extends Terms {
     if (rest.length) return "a known form";
     if (object.op === "Load" && isConstant(object.args[0], RUNTIME["&state.arguments"])) {
       const call = this.pure("Const", [], `${RUNTIME["&state.call"]}`);
-      return !this.#holds("Below", [], (a, b) => isConstant(a, offset / 8) && fieldOf(b, call, 0)) && "an argument";
+      return (
+        !this.#holds(
+          "Below",
+          [],
+          (a, b) => isConstant(a, offset / 8) && b.op === "BitAnd" && fieldOf(b.args[0], call, 0),
+        ) && "an argument"
+      );
     }
     if (object.op === "Parameter" && !+object.x && offset % 8 === 0 && offset >= CAPTURES)
       return offset >= CAPTURES + 8 * this.captures && "a capture";
@@ -581,6 +590,7 @@ class Audit extends Terms {
           const isAtAnEnd = least > 0 && rest.every((term, n) => !n && fieldOf(term, object, 4));
           return !(isAtAnEnd && this.#holds("AboveEqual", [object], isEnough, true)) && "bounds";
         }
+        if (pointer.isWord && !this.#is(object, ALL & ~TYPED)) return "the kind of elements";
         // Any bytes may be taken for a larger number.
         const isAtByte = size > 1 && (size < 8 || isFloat) && !offset && rest.length === 1;
         if (isAtByte && this.#is(object, VIEWS[1])) {
@@ -642,6 +652,14 @@ class Audit extends Terms {
     if (this.#holds("Equal", [f], (a, b, [g]) => a === g && isLink(b, "f"), true)) return true;
     return this.#is(f, FUNCTION) && this.#holds("Equal", [f], (a, b, [g]) => isLink(b, "i") && fieldOf(a, g, 20), true);
   }
+  /** Whether a closure in the frame has passed for one of another function, which it never does. */
+  #isMistaken(slot: Term) {
+    const store = new RegExp(`^Store \\d+ ${slot.line} 20 `);
+    const [own, ...more] = this.lines.flatMap((text, n) => (store.test(text) ? bare(this.at(n).args[1]) : []));
+    const isInfo = (term?: Term) => term?.op === "Link" && term.x[0] === "i";
+    const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
+    return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
+  }
   /** What is claimed of the runtime's result has to be shown of its fast paths. */
   #hasType(phi: Term, kinds: number) {
     return this.proves(this.#line, [phi], ALL & ~kinds, {
@@ -681,7 +699,7 @@ class Audit extends Terms {
     if (used.some(value => this.#mayBeUnset(value) && !this.#isSet(value))) return "a value";
     // The program could read the address of an object from there.
     if (op === "Store" && isDouble(first()) && !this.#isNumeric(first())) return "a number";
-    if (op.startsWith("Load") || op.startsWith("Store")) return this.#access(this.at(this.#line));
+    if (op.startsWith("Load") || op.startsWith("Store")) return this.#access(bare(this.at(this.#line)));
     // The runtime stores where it is told to.
     if (stub === "store") return this.#access({ ...this.at(this.#line), op: "Store", x: "0" });
     // The strings of one character.
@@ -717,7 +735,7 @@ class Audit extends Terms {
         return `line ${n}, "${text}", has no proof of ${lack}\n${this.lines
           .map((line, k) => `${k}: ${line}`)
           .slice(Math.max(0, n - 120), n)
-          .map(line => line.replace(/@\d+/, at => this.spell(at).slice(0, 24)))
+          .map(line => line.replace(/@\+?\d+/, at => this.spell(at).slice(0, 24)))
           .map(line => line.replace(/(?<=Invoke . )\d+/, id => STUBS[+id] ?? id))
           .join("\n")}`;
     }

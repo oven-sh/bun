@@ -244,6 +244,7 @@ class PartReader {
       walk: 0,
       inShortLoop: false,
       isTight: false,
+      isCounted: false,
       scan: undefined,
       succs: [],
       preds: [],

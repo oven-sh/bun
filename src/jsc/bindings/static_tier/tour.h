@@ -6,11 +6,11 @@
 
 static struct Tour {
   struct Tables {
-    u64 marks[PAGE_LIMIT * Marker::CARD_WORDS];
+    u64 marks[LOWER_PAGES * Marker::CARD_WORDS];
     // Of each page, a bit for each card that is yet to be read.
-    u64 cards[PAGE_LIMIT];
+    u64 cards[LOWER_PAGES];
     // Of the first page of marked storage with slots or elements, their object.
-    R owners[PAGE_LIMIT];
+    u32 owners[LOWER_PAGES];
   }* tables;
   // None in front of this page has cards.
   u64 first_carded;
@@ -42,7 +42,7 @@ static u32 lost_tours, tour_delay;
 
 // The allocator would keep these lists, and hand their addresses on in the spare room of others.
 static void release_list(Vector& list) { if (list.items) munmap(list.items, 4 * list.capacity); }
-OUTLINE void append_to(Vector& list, R item) {
+OUTLINE void append_to(Vector& list, u32 item) {
   if (list.length == list.capacity) {
     u64 capacity = std::max<u64>(2 * list.capacity, 1 << 16);
     auto items = (u32*)map_room(4 * capacity);
@@ -64,7 +64,7 @@ OUTLINE void copy_cards(void) {
       if (u64 word = UNTYPED(u64, cards + k)) tour.tables->cards[n] |= ((((word & low) + low) | word) & ~low) * 0x0002040810204081 >> 56 << 8 * k;
   }
 }
-OUTLINE void forget_in_tour(R cell) {
+OUTLINE void forget_in_tour(Address cell) {
   if (has_bit(tour.tables->marks, cell)) put_bit(tour.tables->marks, cell, false), tour.tables->owners[cell / PAGE] = 0;
 }
 // After a young collection. What that has freed may soon be something else.
@@ -74,7 +74,7 @@ OUTLINE void prune_tour(void) {
     for (u64 at = n * Marker::CARD_WORDS; at < (n + 1) * Marker::CARD_WORDS; at++) marks[at] &= live_bits[at];
     if (owners[n] && !(is_marked_cell(owners[n]) && is_marked_cell(n * PAGE))) put_bit(marks, n * PAGE, false), owners[n] = 0;
   }
-  for (Vector* v : { &tour.waiting, &tour.revisited, &tour.frames }) v->length = std::remove_if(v->items, v->items + v->length, [](R p) { return !is_marked_cell(p); }) - v->items;
+  for (Vector* v : { &tour.waiting, &tour.revisited, &tour.frames }) v->length = std::remove_if(v->items, v->items + v->length, [](u32 p) { return !is_marked_cell(p); }) - v->items;
   tour.collections++;
 }
 
@@ -94,14 +94,14 @@ struct Slice : Marker {
   }
 
   // Storage of the heap: its cell, the values that are in use, and the end of the room for more.
-  struct Storage { R cell, from, to, end; };
+  struct Storage { u32 cell, from, to, end; };
   static B has_body(P o) { return is_object(P_V(o)) && !is_bodiless(o); }
   Storage slots_of(P o) {
     Body* b = has_body(o) ? body_of(o) : nullptr;
     return b && b->room & 1 && is_inside(b->slots) ? Storage { b->slots, b->slots, b->slots + 8 * SHAPE(b)->count, b->slots + 8 * (b->room >> 1) } : Storage {};
   }
   Storage elements_of(P o) {
-    R cell = TAG(o) >= ARRAY_TAG && TAG(o) < I8_TAG ? storage_of(o) : 0;
+    u32 cell = TAG(o) >= ARRAY_TAG && TAG(o) < I8_TAG ? storage_of(o) : 0;
     return is_inside(cell) ? Storage { cell, P_R(DATA(o)), P_R(DATA(o)) + 8 * LEN(o), P_R(DATA(o)) + 8 * (EXTRA(o) >> 2) } : Storage {};
   }
   // A card of small storage does not lead to its length. Whatever is left in its spare room would pass for a value then, and keep old garbage for good.
@@ -112,12 +112,12 @@ struct Slice : Marker {
       for (; from < to; from += 32) {
         auto found = are_inside(from, low, size) & first_words((to - from) / 8);
         // Not even the same value may be stored behind the end, where a thread may be at work.
-        for (u64 hits = hits_of(found) & ~0ul / ((1ul << 4 * HIT_BITS) - 1); hits; hits &= hits - 1) UNTYPED(R, R_P(from) + 2 * first_of(hits)) = 0;
+        for (u64 hits = hits_of(found) & ~0ul / ((1ul << 4 * HIT_BITS) - 1); hits; hits &= hits - 1) UNTYPED(u32, R_P(from) + 2 * first_of(hits)) = 0;
       }
     spare_room.shrink(0);
   }
   // Returns whether it is large. It is then read a page at a time, as if all of it had cards.
-  ALWAYS_INLINE B adopt(R owner, Storage s) {
+  ALWAYS_INLINE B adopt(u32 owner, Storage s) {
     if (!s.cell) return false;
     u32 size = PAGE_OF(s.cell)->size;
     if (UNLIKELY(!size)) return adopt_large(owner, s), true;
@@ -126,13 +126,13 @@ struct Slice : Marker {
     if (std::max(s.to, s.end) > s.cell + size - size / 4) s.end = s.cell + size;
     return __builtin_prefetch(R_P(s.to)), __builtin_prefetch(R_P(s.end - 8)), spare_room.append({ s.to, s.end }), false;
   }
-  [[gnu::noinline]] void adopt_large(R owner, Storage s) {
+  [[gnu::noinline]] void adopt_large(u32 owner, Storage s) {
     if (std::exchange(tables.owners[s.cell / PAGE], owner) == owner && s.to - s.from > 8 * MAX_RESCANNED) return;
     set(s.cell), tour.first_carded = std::min<u64>(tour.first_carded, s.cell / PAGE);
     for (u64 at = s.from, next; at < s.to; at = next) next = std::min<u64>((at & -PAGE) + PAGE, s.to), tables.cards[at / PAGE] |= page_bits(at, next);
   }
   // Takes an object that may have storage, and returns whether the marker is to read it.
-  ALWAYS_INLINE B admit(R p) {
+  ALWAYS_INLINE B admit(u32 p) {
     P o = R_P(p);
     if (TAG(o) >= SYMBOL_TAG) {
       if (const Outline& outline = OUTLINE_OF(o); outline.element_steps | outline.tables[0] | outline.tables[1]) append_to(tour.revisited, p);
@@ -162,15 +162,15 @@ struct Slice : Marker {
     while (long_lists.size()) add_long_lists<false>();
     if (!is_over()) return false;
     // A long string may be evicted before then, and any bytes may take its place.
-    for (R p : std::span(mark_stack, std::exchange(top, mark_stack))) if (!is_inside(p) || PAGE_OF(p)->size) append_to(tour.waiting, p);
+    for (u32 p : std::span(mark_stack, std::exchange(top, mark_stack))) if (!is_inside(p) || PAGE_OF(p)->size) append_to(tour.waiting, p);
     return true;
   }
 
   // Cards
 
-  void read_again(R p) { *top++ = p, tour.repeated += 48; }
+  void read_again(u32 p) { *top++ = p, tour.repeated += 48; }
   void read_large(u64 n, u64 cards) {
-    R cell = state.pages[n].head * PAGE, &owner = tables.owners[cell / PAGE];
+    u32 cell = state.pages[n].head * PAGE, &owner = tables.owners[cell / PAGE];
     if (!owner) return;
     Storage s = elements_of(R_P(owner));
     // If another object has it now, that one is yet to be read.
@@ -178,25 +178,25 @@ struct Slice : Marker {
     for (u64 rest; cards; cards = rest) {
       rest = cards & (cards + (cards & -cards));
       u64 from = std::max<u64>(n * PAGE + std::countr_zero(cards) * CARD, s.from), to = std::min<u64>(n * PAGE + std::bit_width(cards ^ rest) * CARD, s.to);
-      if (from < to) long_lists.append({ (R)from, (i32)((to - from) / 8) });
+      if (from < to) long_lists.append({ (u32)from, (i32)((to - from) / 8) });
     }
   }
   void read_small(u64 n, u64 cards) {
     Page& page = state.pages[n];
-    for (R last = 0; cards; cards &= cards - 1) {
-      R from = n * PAGE + std::countr_zero(cards) * CARD, to = std::min<R>(from + CARD, n * PAGE + page.carved);
-      for (R cell = start_of_cell(from), end; cell < to; cell = end) {
+    for (u32 last = 0; cards; cards &= cards - 1) {
+      u32 from = n * PAGE + std::countr_zero(cards) * CARD, to = std::min<u32>(from + CARD, n * PAGE + page.carved);
+      for (u32 cell = start_of_cell(from), end; cell < to; cell = end) {
         if (end = cell + page.size; is_dead(cell)) continue;
         B is_in_pieces = has_storage(page) && page.size > CARD;
         if (std::exchange(last, cell) == cell && !is_in_pieces) continue;
         if (has_objects(page)) read_again(cell);
         else if (!has_storage(page)) read_view(cell);
-        else for (R at = is_in_pieces ? std::max(cell, from) : cell, stop = is_in_pieces ? std::min(end, to) : end; at + 8 <= stop; at += 8)
+        else for (u32 at = is_in_pieces ? std::max(cell, from) : cell, stop = is_in_pieces ? std::min(end, to) : end; at + 8 <= stop; at += 8)
           if (V v = UNTYPED(V, R_P(at)); is_inside(v)) guess(v);
       }
     }
   }
-  void read_view(R cell) { if (EXTRA(R_P(cell)) & VIEW) guess(OWNER(R_P(cell))); }
+  void read_view(u32 cell) { if (EXTRA(R_P(cell)) & VIEW) guess(OWNER(R_P(cell))); }
   // Of a few pages. Returns whether there were any.
   B read_cards(void) {
     u64 start = work;
@@ -207,7 +207,7 @@ struct Slice : Marker {
       if (page_state[n] == USED && !has_no_references(state.pages[n])) state.pages[n].size ? read_small(n, cards) : read_large(n, cards);
     }
     while (unowned.size())
-      if (R cell = unowned.takeLast(); PAGE_OF(cell)->bin == bin_of(VIEW_SIZE)) set(cell), read_view(cell);
+      if (u32 cell = unowned.takeLast(); PAGE_OF(cell)->bin == bin_of(VIEW_SIZE)) set(cell), read_view(cell);
       else append_to(tour.guesses, cell);
     return work > start;
   }
@@ -219,22 +219,22 @@ struct Slice : Marker {
     copy_cards(), tour.rounds++;
     Vector& list = tour.revisited;
     std::sort(list.items, list.items + list.length);
-    for (R* end = std::unique(list.items, list.items + std::exchange(list.length, 0)); R p : std::span(list.items, end)) append_to(tour.waiting, p);
+    for (u32* end = std::unique(list.items, list.items + std::exchange(list.length, 0)); u32 p : std::span(list.items, end)) append_to(tour.waiting, p);
   }
   void read_roots(void) {
     u64 start = work;
     pinned.shrink(0), found.shrink(0), found_in_large.shrink(0), latest = 0, mark_roots(*this, frame);
     // As in the collection. Guessing would take the hashes in their shapes for references.
-    for (R cell : std::span(permanent_cells[0].items, permanent_cells[0].length)) set(cell);
+    for (u32 cell : std::span(permanent_cells[0].items, permanent_cells[0].length)) set(cell);
     std::ranges::sort(unowned), removeRepeatedElements(unowned);
-    for (Vector& made : weak_tables_made)
-      for (R t : std::span(made.items, made.length)) {
+    for (auto& made : weak_tables_made)
+      for (u32 t : std::span(made.items, made.length)) {
         // Guessing would take all of its entries for strong.
-        if (R storage = storage_of(R_P(t)), *at = std::ranges::lower_bound(unowned, storage); at != unowned.end() && *at == storage) *at |= 1;
+        if (Address storage = storage_of(R_P(t)), *at = std::ranges::lower_bound(unowned, storage); at != unowned.end() && *at == storage) *at |= 1;
         for (u32 n = 0, length = is_dead(t) ? 0 : LEN(R_P(t)); n < length; n += 2)
           if (work += 8; !is_dead(ELEMENT(R_P(t), n))) mark(ELEMENT(R_P(t), n + 1));
       }
-    while (unowned.size()) if (R cell = unowned.takeLast(); !(cell & 1)) append_to(tour.hints, cell);
+    while (unowned.size()) if (u32 cell = unowned.takeLast(); !(cell & 1)) append_to(tour.hints, cell);
     tour.repeated += work - start;
   }
   // Returns whether the round is complete.
@@ -243,7 +243,7 @@ struct Slice : Marker {
       if (Vector& list = tour.waiting; list.length) for (u64 n = 0; n < ROUND && list.length; n++) *top++ = list.items[--list.length];
       else if (read_cards()) continue;
       else if (!tour.hints.length) return true;
-      else if (R cell = tour.hints.items[--tour.hints.length]; is_dead(cell) && cell_at(cell) == cell && !has_objects(*PAGE_OF(cell)) && !has_no_references(*PAGE_OF(cell)))
+      else if (u32 cell = tour.hints.items[--tour.hints.length]; is_dead(cell) && cell_at(cell) == cell && !has_objects(*PAGE_OF(cell)) && !has_no_references(*PAGE_OF(cell)))
         guess_all(R_P(cell), R_P(cell) + size_of_cell(cell)), unowned.shrink(0);
     return false;
   }
@@ -259,27 +259,28 @@ struct Slice : Marker {
   }
 };
 INLINE B ends_slice(Marker& m) { return static_cast<Slice&>(m).catch_breath(); }
-INLINE B admit_to_slice(Marker& m, R p) { return static_cast<Slice&>(m).admit(p); }
+INLINE B admit_to_slice(Marker& m, Address p) { return static_cast<Slice&>(m).admit(p); }
 INLINE void read_frame_in_slice(Marker& m, P f) { static_cast<Slice&>(m).read_frame(f); }
 
-static B can_tour(void) { return HAS_PARTS && program.tours && !is_prebuilding && !has_finished && !program.inspects && !doubts && !census && !zones && !FINDS_DANGLING && !weak_lists.length; }
+static B can_tour(void) { return HAS_PARTS && program.tours && !upper_size && !is_prebuilding && !has_finished && !program.inspects && !doubts && !census && !zones && !FINDS_DANGLING && !weak_lists.length; }
 static B suits_tour(void) {
   if (STRESSING || !can_tour()) return false;
-  if (!minds_pauses() || tour_delay || is_launching || (program.heap_size && marked_bytes > complete_at) || lacks_pages_for(marked_bytes / 4)) return false;
+  if (!minds_pauses() || tour_delay || is_launching || (program.heap_size && marked_bytes > complete_at) || lacks_pages_for(marked_inside() / 4)) return false;
+  if (lacks_room_beside_heap(4 * sizeof(Tour::Tables))) return false;
   // A move takes one long pause, so a larger heap has fewer. Only a part of it would take part anyway.
   return full_work > (last_live > 2 * live_after_move ? 64 : 16) << 20 || !program.moves || !is_move_due();
 }
 OUTLINE void begin_tour(void) {
-  tour = { .tables = (Tour::Tables*)map_room(sizeof(Tour::Tables)), .first_carded = PAGE_LIMIT };
+  tour = { .tables = (Tour::Tables*)map_room(sizeof(Tour::Tables)), .first_carded = LOWER_PAGES };
   tour.expected = full_work * std::clamp(1.25 * marked_bytes / (last_live + 1), 1.25, 3.0);
-  tour.pages = state.used_pages, tour.slack = state.used_pages / 32 + (512 << 10) / PAGE;
+  tour.pages = pages_in_use(), tour.slack = pages_in_use() / 32 + (512 << 10) / PAGE;
   toured_at = MonotonicTime::now(), is_touring = true;
 }
 // Whether a full collection that is due is left to a tour. That is in vain if the program stays in one job.
 static B leaves_to_tour(u32 reason) {
   // A nap also begins in a nearly full heap, which has no room for the slack.
-  if (reason & (FULLY | FOR_OWNERS) || (is_touring && lacks_pages_for(marked_bytes / 4))) return false;
-  if (is_touring) return STRESSING ? !!stress.below(32) : !is_surging() && (tour.collections < 2 || (tour.collections < 8 && state.used_pages < tour.pages + tour.slack));
+  if (reason & (FULLY | FOR_OWNERS) || (is_touring && lacks_pages_for(marked_inside() / 4))) return false;
+  if (is_touring) return STRESSING ? !!stress.below(32) : !is_surging() && (tour.collections < 2 || (tour.collections < 8 && pages_in_use() < tour.pages + tour.slack));
   return suits_tour() && (begin_tour(), true);
 }
 // At the start of any full collection, whose marks are clear.
@@ -289,8 +290,8 @@ OUTLINE void end_tour(Marker& m) {
     std::copy(tour.tables->marks + first, tour.tables->marks + page_top * Marker::CARD_WORDS, live_bits + first);
     m.found.append(std::span(tour.guesses.items, tour.guesses.length));
     // Their entries and idle slots have not been read.
-    for (Vector* list : { &weak_tables_made[0], &weak_tables_made[1], &tour.frames })
-      for (R p : std::span(list->items, list->length)) if (m.is_inside(p) && !m.is_dead(p)) put_bit(live_bits, p, false), m.found.append(p);
+    for (Vector* list : { (Vector*)&weak_tables_made[0], (Vector*)&weak_tables_made[1], &tour.frames })
+      for (u32 p : std::span(list->items, list->length)) if (m.is_inside(p) && !m.is_dead(p)) put_bit(live_bits, p, false), m.found.append(p);
     m.work += i64_max(tour.work - tour.repeated, 0), finished_tours++;
   }
   lost_tours = is_complete ? 0 : std::min(lost_tours + 1, 6u), tour_delay = (1 << lost_tours) / 2;
@@ -303,7 +304,7 @@ OUTLINE B mark_slice(MonotonicTime deadline, u64 least_work, P frame) {
   u64* own_bits = std::exchange(live_bits, tour.tables->marks);
   Slice s { { first_own(), (u32)(page_top * PAGE - first_own() + 1), FULLY | AMID_EPOCH | IN_SLICE }, deadline, least_work, frame };
   // As in "keep_pinned".
-  s.each_pointee(s.frame, first_frame, [](R cell) { note_stores(R_P(cell), PAGE_OF(cell)->size); });
+  s.each_pointee(s.frame, first_frame, [](u32 cell) { note_stores(R_P(cell), PAGE_OF(cell)->size); });
   B is_complete = s.run();
   return live_bits = own_bits, tour.work += s.work, is_complete;
 }
@@ -327,7 +328,7 @@ OUTLINE B take_slice(void) {
   if ((STRESSING ? stress.below(2) : gap < 250_us || grace) || !is_between_jobs()) return false;
   int error = errno;
   // One large cell, as when a table grows, must not bring on all that is left at once.
-  i64 growth = (i64)state.used_pages - tour.pages, leap = growth - i64_max(std::exchange(tour.growth, growth), 0) - tour.slack / 8;
+  i64 growth = (i64)pages_in_use() - tour.pages, leap = growth - i64_max(std::exchange(tour.growth, growth), 0) - tour.slack / 8;
   tour.forgiven = i64_min(tour.forgiven + i64_max(leap, 0), 3 * tour.slack);
   i64 owed = std::max(tour.expected, tour.work) * (growth - tour.forgiven) / tour.slack - tour.work;
   B is_complete = STRESSING ? mark_slice({}, 1 + stress.below(64 << stress.below(14)), frame) : mark_slice(start + std::min(gap, 500_us + gap / 8), i64_max(owed, 1), frame);
@@ -351,9 +352,9 @@ static void begin_nap(void) { if (!is_touring) begin_tour(); is_napping = true; 
 static void end_nap(void) {
   int error = errno;
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE), purge(), purge_spans(), rest_tracing();
-  pages_since_rest = 0, pages_at_rest = state.used_pages, rest_cost = tour.time.milliseconds(), rested_at = thread_time();
+  pages_since_rest = 0, pages_at_rest = pages_in_use(), rest_cost = tour.time.milliseconds(), rested_at = thread_time();
   // Clients may never stay away, and only a rest merges and compresses strings. Such pauses get well under 1% of the time.
   if (!owed_rest) rest_deadline = MonotonicTime::now() + quiet_for_rest() * 25;
   // So many holes are worth a long pause.
-  owed_rest = (i64)(state.used_pages * PAGE) > marked_bytes + marked_bytes / 4 + marked_bulk ? URGENT_REST : QUIET_REST, errno = error;
+  owed_rest = (i64)((pages_in_use() + dirty_pages_outside()) * PAGE) > marked_bytes + marked_bytes / 4 + marked_bulk ? URGENT_REST : QUIET_REST, errno = error;
 }

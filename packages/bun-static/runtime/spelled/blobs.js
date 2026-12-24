@@ -39,7 +39,7 @@ function readInput() {
     const count = $c_sys_transfer(0, 0, bytes, length, bytes.length - length, -1);
     if (count === EAGAIN) $c_sys_sleep(1);
     else if (!succeeded(count, "read")) return resized(bytes, length);
-    else if ((length = (length + count) | 0) === bytes.length) bytes = resized(bytes, 2 * length);
+    else if ((length = (length + count) >>> 0) === bytes.length) bytes = resized(bytes, 2 * length);
   }
 }
 /** Undefined if that fails or takes long. */

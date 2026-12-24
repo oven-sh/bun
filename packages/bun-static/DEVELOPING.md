@@ -168,6 +168,8 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Why is it open?                                                       | The build's note. `--strict` lists what is unsupported                                                                                                                                                                                                                              |
 | Where does run time start, where do types mix, why is a class traced? | `--explain`. In an open program, it also says why each class is dynamic                                                                                                                                                                                                             |
+| Does it work in the upper heap?                                       | Run any build, test or fuzzer with `BUN_STATIC_UPPER_HEAP=always`, or with `soon` for a change at a random point. At run time `BUN_STATIC_UPPER_SEED` repeats a layout: odd for the first, even for the second, 0 for neither, or the address to start at                           |
+| What happens at the end of the lower heap?                            | Build with `BUN_STATIC_LOWER_HEAP=0.01`, the megabytes that are left below 4 GB. `BUN_STATIC_NO_SITES=1` tests each word instead, and at run time `BUN_STATIC_BYTES_INSIDE=1` lets the heap fill up                                                                                 |
 | Did the engine start?                                                 | `BUN_STATIC_STATS=1`                                                                                                                                                                                                                                                                |
 | Why did it start, and what crosses the bridge?                        | `BUN_STATIC_STATS=requests`. Names in capitals are the engine's requests. This turns off the fast paths of `bridge.h`                                                                                                                                                               |
 | Is it a memory error?                                                 | `--check`. "Reached code that was inferred to be dead" means a type is too narrow                                                                                                                                                                                                   |
@@ -268,6 +270,7 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------ |
 | `bun test/matrix.ts --sealed`             | Each fast path, trained on one kind of value, gives Bun's result for every other kind              | A guard in `src/parts/`  |
 | `bun test/reentry.ts <build directory>`   | The runtime uses no pointer, length or position from before a call that can run the program's code | `static_tier/`           |
+| `bun test/truncations.ts <build folder>`  | The runtime cuts no address to 32 bits without a cast                                              | `static_tier/`           |
 | `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
 
 ### Stress
@@ -286,7 +289,7 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 | 0       | Each collection overwrites what is free, and verifies the marks                                               |
 | Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
 
-With `--check` this needs no special build, and the seed is 1 unless one is given.
+With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
@@ -375,12 +378,12 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 
 ### 2. Aborts and wrong results
 
-`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and, outside parts, a string of 2^29 characters.
+`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and an array of 2^29 elements.
 
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB (10 to 20 ns for each access).
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 2 GB in parts (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.

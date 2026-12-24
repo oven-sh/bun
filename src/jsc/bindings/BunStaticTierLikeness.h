@@ -26,6 +26,8 @@ extern "C" void Bun__StaticTier__expectRealms(bool hasTimeout = false);
 
 // An element of an array that stands for one of the static tier, or for undefined its length. Empty if it takes a request to find out.
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue key);
+// The same for its attributes. They are negative if the object itself has no such property.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::EncodedJSValue key);
 
 // Has to come before something is tied to the identity or the life of a value. If that stands for an object of the static tier, it then lives as long as that does.
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);

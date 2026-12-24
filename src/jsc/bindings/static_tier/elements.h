@@ -5,7 +5,7 @@ enum { CLAMPED_FORMAT = CLAMPED_TAG - I8_TAG, FIRST_FLOAT = F32_TAG - I8_TAG };
 INLINE u64 format_of(P view) { return (TAG(view) >= BUFFER_TAG ? U8_TAG : TAG(view)) - I8_TAG; }
 INLINE u64 format_size(u64 format) { return "\1\1\1\2\2\4\4\4\10"[format]; }
 INLINE auto with_elements(P view, u64 format, auto action) {
-  switch (P data = DATA(view); format + I8_TAG) {
+  switch (P data = BYTES_OF(view); format + I8_TAG) {
   case I8_TAG: return action((i8*)data);
   case I16_TAG: return action((i16*)data);
   case U16_TAG: return action((u16*)data);
@@ -17,9 +17,11 @@ INLINE auto with_elements(P view, u64 format, auto action) {
   }
 }
 INLINE void with_bits(P view, u64 size, auto action) {
-  P data = DATA(view);
+  P data = BYTES_OF(view);
   size == 1 ? action((u8*)data) : size == 2 ? action((u16*)data) : size == 4 ? action((u32*)data) : action((u64*)data);
 }
+// For a copy of bytes while a built-in works. It does not collect.
+INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size); }
 
 // Sorting
 
@@ -73,7 +75,7 @@ template<typename T> static void sort_in_parts(T* items, u64 count, std::span<T>
   }
   sort_in_parts(items, low, spare, depth - 1), sort_in_parts(items + low, count - low, spare, depth - 1);
 }
-template<typename T> OUTLINE void sort_many(T* items, u64 count) {
+template<typename T> OUTLINE void sort_many(T* items, u64 count, u64 most_copied = 1 << 28) {
   if (std::is_sorted(items, items + count)) return;
   if (sizeof(T) == 1 && count > 2048) {
     u32 counts[256] = {};
@@ -81,11 +83,11 @@ template<typename T> OUTLINE void sort_many(T* items, u64 count) {
     for (u32 x = 0; x < 256; items += counts[x++]) memset(items, x, counts[x]);
     return;
   }
-  u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= 1 << 28 ? count : (1 << 18) / sizeof(T);
-  if (lacks_pages_for(room * sizeof(T))) room = std::min(room, (1 << 17) / sizeof(T));
-  T* spare = (T*)alloc(room * sizeof(T));
+  u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= (lean.is_on ? std::min(most_copied, 8ul << 20) : most_copied) ? count : (1 << 18) / sizeof(T);
+  if (lacks_pages_for(room * sizeof(T)) && !goes_outside(room * sizeof(T))) room = std::min(room, (1 << 17) / sizeof(T));
+  T* spare = (T*)alloc_spare(room * sizeof(T));
   room == count ? sort_by_digits(items, spare, count) : sort_in_parts(items, count, { spare, room }, STRESSING ? stress.below(20) : 40);
-  dealloc((P)spare);
+  dealloc_bytes((P)spare);
 }
 static void typed_sort(P view, u64 format) {
   with_bits(view, format_size(format), [=]<typename T>(T* items) {
@@ -118,22 +120,41 @@ static void text_order(P order, P list) {
     to = !by_digits ? end : std::find_if(from, end, [=](const Item& item) { return item.start != from->start; });
     if (!std::is_sorted(from, to, is_before)) std::sort(from, to, is_before);
   }
-  for (u64 n = 0; n < count; n++) UNTYPED(u32, DATA(order) + 4 * n) = items[n].position;
+  for (u64 n = 0; n < count; n++) UNTYPED(u32, BYTES_OF(order) + 4 * n) = items[n].position;
   if (items != few) dealloc((P)items);
 }
-// Likewise for a Float64Array without NaN or -0.
-static void number_order(P order, P numbers) {
-  struct __attribute__((packed)) Item { u64 key; u32 position; };
-  u64 count = i64_min(LEN(order), LEN(numbers));
-  Item* items = (Item*)alloc(count * sizeof(Item));
-  for (u32 n = 0; n < count; n++) {
-    i64 bits = UNTYPED(i64, DATA(numbers) + 8ul * n);
-    items[n] = { (u64)(bits < 0 ? -bits : bits | INT64_MIN), n };
+constexpr u64 FORM_OF_VALUES = 6;
+// Sorts a list as a comparator that only subtracts would, unless it has NaN or anything but numbers. The forms are as in emit.ts.
+static B sort_by_difference(P list, i64 direction, u64 form) {
+  enum { BYTES, WORDS, OPTIONAL_WORDS, INTEGERS, OPTIONAL_INTEGERS, DOUBLES };
+  u64 count = LEN(list);
+  auto sort = [&]<typename T>(T* items, auto to_key, auto from_key) {
+    T flipped = direction < 0 ? ~(T)0 : 0;
+    for (T& x : std::span(items, count)) x = to_key(x) ^ flipped;
+    sort_many(items, count, 8 << 20);
+    for (T& x : std::span(items, count)) x = from_key((T)(x ^ flipped));
+    return true;
+  };
+  auto sort_integers = [&]<typename T>(T* items) {
+    auto flip = [](T x) -> T { return x ^ (T)1 << (8 * sizeof(T) - 1); };
+    // The lowest few stand for other values.
+    return !(form % 2 == 0 && std::any_of(items, items + count, [&](T x) { return flip(x) < 8; })) && sort(items, flip, flip);
+  };
+  if (form == BYTES) return sort((u8*)DATA(list), std::identity(), std::identity());
+  if (form < DOUBLES) return form < INTEGERS ? sort_integers((u32*)DATA(list)) : sort_integers((u64*)DATA(list));
+  std::span items((u64*)DATA(list), count);
+  u64 bias = form == FORM_OF_VALUES ? f64_V(0) : 0, sign = 1ul << 63, zeros = 0, signs = 0;
+  for (u64 x : items) {
+    if (x < bias || std::isnan(from_bits(x - bias))) return false;
+    zeros += !((x - bias) << 1), signs |= x - bias == sign;
   }
-  auto key = [](const Item& item) -> u64 { return item.key; };
-  if (!std::ranges::is_sorted(items, items + count, {}, key)) radix_sort(items, count, key);
-  for (u64 n = 0; n < count; n++) UNTYPED(u32, DATA(order) + 4 * n) = items[n].position;
-  dealloc((P)items);
+  // The two zeros tie, so they keep their order.
+  P is_negative = signs ? alloc(zeros) : 0, at = is_negative;
+  if (signs) for (u64 x : items) if (!((x - bias) << 1)) *at++ = x != bias;
+  sort(items.data(), [=](u64 x) { return (x -= bias) & sign ? -x : x | sign; }, [=](u64 x) { return (x & sign ? x ^ sign : -x) + bias; });
+  if (!signs) return true;
+  for (at = is_negative; u64& x : items) if (x == bias) x += *at++ * sign;
+  return dealloc(is_negative), true;
 }
 
 // Searching, in steps of 1 or -1
@@ -186,19 +207,19 @@ static void typed_convert(P to, u64 format, u64 at, P from, u64 given) {
   u64 count = i64_min(LEN(from), LEN(to) - at), size = format_size(format);
   if (format == given || (size == format_size(given) && format < FIRST_FLOAT && given < FIRST_FLOAT && (format != CLAMPED_FORMAT || given))) return typed_move(to, at, from, 0, count, size);
   f64 few[256];
-  B overlaps = DATA(to) + at * size < DATA(from) + count * format_size(given) && DATA(from) < DATA(to) + (at + count) * size;
-  u64 room = overlaps ? count : std::size(few);
-  f64* numbers = overlaps ? (f64*)alloc(8 * room) : few;
-  for (u64 done = 0; done < count; done += room) {
-    room = i64_min(room, count - done);
-    with_elements(from, given, [=](auto* items) { std::copy(items + done, items + done + room, numbers); });
-    store_numbers(to, format, at + done, numbers, room, given + I8_TAG <= I32_TAG);
+  B overlaps = BYTES_OF(to) + at * size < BYTES_OF(from) + count * format_size(given) && BYTES_OF(from) < BYTES_OF(to) + (at + count) * size;
+  Typed source { {}, count, BYTES_OF(from) };
+  if (u64 bytes = count * format_size(given); overlaps) source.bytes = (P)memcpy(alloc_spare(bytes), source.bytes, bytes);
+  for (u64 done = 0, room; done < count; done += room) {
+    room = i64_min(std::size(few), count - done);
+    with_elements((P)&source, given, [&](auto* items) { std::copy(items + done, items + done + room, few); });
+    store_numbers(to, format, at + done, few, room, given + I8_TAG <= I32_TAG);
   }
-  if (overlaps) dealloc((P)numbers);
+  if (overlaps) dealloc_bytes(source.bytes);
 }
 static void typed_reverse(P view, u64 size) { with_bits(view, size, [=](auto* items) { std::reverse(items, items + LEN(view)); }); }
 static P str_of_units(P view) {
-  std::span units((u16*)DATA(view), LEN(view));
+  std::span units((u16*)BYTES_OF(view), LEN(view));
   if (units.size() < 2) return units.size() ? str_unit(units[0]) : EMPTY;
   u16 all = 0;
   for (u16 unit : units) all |= unit;
@@ -212,7 +233,7 @@ static P str_of_units(P view) {
 // It has room for the slot of its buffer.
 static P dyn_view_like(P model, u64 count) {
   P view = new_cell(40, true);
-  *(Sequence*)view = Sequence { { (i32)TAG(model) }, 0, P_R(view + 32), 0 };
+  *(Typed*)view = Typed { { (i32)TAG(model) }, 0, view + 32 };
   set_body(view + 16, REALM->empty_shape, body_of(model)->proto, P_R(view + 32), 1 << 1);
   if (count) array_zeroed(view, count, format_size(format_of(view)));
   return view;
@@ -231,12 +252,12 @@ static void dyn_append(P out, P list, u64 from, i64 to, B keeps_holes) {
   if (from >= LEN(list) || (i64)from >= to) return;
   u64 count = i64_min(to, LEN(list)) - from;
   array_reserve(out, LEN(out) + count, 8);
-  V *end = (V*)DATA(out) + LEN(out), *items = (V*)DATA(list) + from;
+  V *end = (V*)DATA(out) + LEN(out), *items = is_list(list) ? (V*)DATA(list) + from : nullptr;
   if (!is_list(list)) with_elements(list, format_of(list), [=](auto* numbers) { for (u64 n = 0; n < count; n++) end[n] = f64_V(purify(numbers[from + n])); });
   else for (u64 n = 0; n < count; n++) end[n] = V_is_number(items[n]) ? items[n] : items[n] == HOLE && !keeps_holes ? 0 : items[n];
   LEN(out) += count, note_stores(end, 8 * count);
 }
-static void dyn_reverse(P list) { typed_reverse(list, 8), note_stores(DATA(list), 8ul * LEN(list)); }
+static void dyn_reverse(P list) { std::ranges::reverse(std::span((V*)DATA(list), LEN(list))), note_stores(DATA(list), 8ul * LEN(list)); }
 static void dyn_fill(P list, V value, u64 from, i64 to) {
   P data = DATA(list);
   for (u64 end = std::clamp<i64>(to, 0, LEN(list)); from < end; from++) replace_at(data + 8 * from, value);
@@ -244,5 +265,5 @@ static void dyn_fill(P list, V value, u64 from, i64 to) {
 static void dyn_move(P list, u64 to, u64 from, i64 count) {
   if (to >= LEN(list) || from >= LEN(list) || count <= 0) return;
   count = i64_min(count, LEN(list) - i64_max(to, from));
-  typed_move(list, to, list, from, count, 8), note_stores(&ELEMENT(list, to), 8 * count);
+  note_stores(memmove(DATA(list) + 8 * to, DATA(list) + 8 * from, 8 * count), 8 * count);
 }

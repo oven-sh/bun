@@ -180,6 +180,14 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__queueSignals() {
+    let event_loop = VirtualMachine::get().event_loop();
+    if let Some(signal_handler) = event_loop.signal_handler.get() {
+        signal_handler.drain(event_loop);
+    }
+}
+
 /// The turn in which a static program has started this loop.
 #[repr(C)]
 struct StaticTurn {

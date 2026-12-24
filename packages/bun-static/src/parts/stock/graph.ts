@@ -4,7 +4,7 @@ import { ENTRIES, nameOf } from "../../emit";
 import { markOfPath } from "../../engine";
 import type { Class } from "../../infer";
 import type { Node, Procedure } from "../../lir";
-import { ACCESSOR, bodyOffset, IMMORTAL, memberOf, OpenImage, type Member } from "../../open/image";
+import { ACCESSOR, bodyOffset, IMMORTAL, LIST_OF_SHAPE, memberOf, OpenImage, type Member } from "../../open/image";
 import { lastUpTo } from "../../origins";
 import type { Ownership } from "../../ownership";
 import { RUNTIME } from "../../runtime";
@@ -93,6 +93,7 @@ export class StockEmitter extends PreludeEmitter {
   }
   /** Any number that may be an address is taken for one. */
   #mayPoint(node: number, word: number) {
+    if (word >= RUNTIME.SHAPES) word = this.image.shapeAt(word)[LIST_OF_SHAPE];
     if (word >= RUNTIME.IMAGE && word < this.#end) this.#need(node, this.#pieceAt(word));
   }
   #valueOf(x: any): Value {

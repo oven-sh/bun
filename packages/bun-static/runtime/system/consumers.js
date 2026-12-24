@@ -18,17 +18,21 @@ function converted(promise, convert) {
 
 function chunksOf(source, how, areOwned) {
   const [chunks, result] = [[], new Deferred()];
-  let lock;
+  let [lock, size, counted] = [undefined, 0, 0];
   const fail = error => (result.reject(error), lock?.release());
   function fill(step) {
     try {
       if (!step) ((lock = new Lock(source)), (source.isDisturbed = true));
       else if (!step.done) chunks.push(step.value);
       while (source.queue.items.length) source.takeChunks(chunks);
-      if (areOwned) compactOwned(chunks);
+      while (how !== "array" && counted < chunks.length) size += $prelude.sizeOfView(chunks[counted++]);
+      if (areOwned) (compactOwned(chunks), (counted = chunks.length));
       if (source.state === ERRORED) return step ? fail(source.error) : result.reject(source.error);
       const isOpen = source.state === OPEN;
-      const isFull = isListFull(chunks.length - 1, how === "text" ? 8 : 16);
+      // No text or buffer could be made of more.
+      const isFull =
+        (isOpen && size > (how === "text" ? 2 ** 31 : 2 ** 32)) ||
+        isListFull(chunks.length - 1, how === "text" ? 8 : 16);
       if (isFull || (isOpen && chunks.length > 8 && $prelude.isHeapNearlyFull())) {
         chunks.length = 0;
         // What needs their room next may be unable to collect, like the read of a string that they have evicted.

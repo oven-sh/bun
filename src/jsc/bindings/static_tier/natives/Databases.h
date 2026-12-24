@@ -45,7 +45,8 @@ bool reset(int64_t statement);
 using Parameter = std::variant<std::nullptr_t, int64_t, double, StringView, std::span<const uint8_t>>;
 // Returns how many the statement has.
 uint32_t clearParameters(int64_t statement);
-bool setParameter(int64_t statement, int index, const Parameter&);
+// Empty if there is no room for a text as UTF-8.
+std::optional<bool> setParameter(int64_t statement, int index, const Parameter&);
 
 } // namespace Bun::StaticTier::Natives::Databases
 

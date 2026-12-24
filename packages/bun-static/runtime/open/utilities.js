@@ -71,6 +71,8 @@ for (const name of ["createHash", "createHmac", "Hash.prototype", "Hmac.prototyp
 function addToDigest(state, size, data) {
   if (!$is(state, "typed")) return false;
   if (typeof data === "string") $c_bytes_hash_text(state, numberOnly(size) | 0, data);
+  else if (hasHugeBytes && $is(data, "typed") && isHuge(data))
+    for (let at = 0; at < data.length; at += 2 ** 24) addToDigest(state, size, data.subarray(at, at + 2 ** 24));
   else if ($is(data, "typed")) $c_bytes_hash(state, numberOnly(size) | 0, 1, data.$$size === 1 ? data : bytesOf(data));
   else return false;
   return true;
@@ -84,11 +86,19 @@ for (const key of ["get", "set", "delete", "forEach", "size"])
 
 const isSharedBuffer = x => $is(x, "object") && $hasOwn(x, "$$isShared");
 const unlessEmptyOrShared = x => ($is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer) ? x : undefined);
+function isHuge(x) {
+  "use shared";
+  "use rare";
+  return $is(x, "typed")
+    ? x.length * x.$$size > MAX_BYTES
+    : $is(x, "object") && $hasOwn(x, "$$bytes") && x.$$bytes.length > MAX_BYTES;
+}
 function ownBytesBehind(x) {
   "use shared";
   if (!$is(x, "object")) return;
   if ($hasOwn(x, "$$view")) return unlessEmptyOrShared(x.$$view);
-  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && !isSharedBuffer(x)) return new Uint8Array(x);
+  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && x.$$bytes.length <= MAX_BYTES && !isSharedBuffer(x))
+    return new Uint8Array(x);
 }
 /** For cloneOf: a view, a buffer or a pattern. */
 function cloneLeaf(x, copies) {
@@ -110,14 +120,14 @@ function cloneOfView(view, copies) {
   if (buffer !== copies) return new C(buffer, $c_bytes_offset(view, view.$$buffer.$$bytes), view.length);
 }
 function cloneOfBytes(bytes) {
-  const copy = new ArrayBuffer(bytes.length);
+  const copy = ownBuffer(bytes.length);
   return ($c_typed_move(copy.$$bytes, 0, bytes, 0, bytes.length, 1), copy);
 }
 
 const storageOf = view => ($is(view, "object") && $hasOwn(view, "$$words") ? view.$$words : view);
 const kindOfBuffer = o => (isSharedBuffer(o) ? "shared" : "buffer");
 function newSharedBuffer(length) {
-  if (numberOnly(length) > HUGE) needRoom(numberOnly(length));
+  if (numberOnly(length) > HUGE) needRoomForBytes(numberOnly(length));
   const buffer = $create(SharedArrayBuffer.prototype);
   buffer.$$bytes = $typed("Bytes", arrayLength(numberOnly(length)));
   return ((buffer.$$isShared = true), buffer);
@@ -245,6 +255,10 @@ Object.assign(SYSTEM, {
   },
   /** The Int32Array behind an array of BigInts. */
   wordsOf: o => ($is(o, "object") && $hasOwn(o, "$$words") ? o.$$words : undefined),
+  copyPair(to, at, from, fromAt) {
+    if ($is(to, "typed") && $is(from, "typed") && to.$$size === 4 && from.$$size === 4)
+      $c_typed_copy_pair(to, numberOnly(at) | 0, from, numberOnly(fromAt) | 0);
+  },
   setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
@@ -253,10 +267,14 @@ Object.assign(SYSTEM, {
   isTypedArray: x => $is(x, "typed"),
   /** These three throw for a detached one. */
   attachedView: x => attachedView(x),
-  hexOf: x => textOfBytes(attachedView(x), 0, viewOnly(x).length, "hex"),
+  hexOf(x) {
+    const bytes = attachedView(x);
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "hex", true);
+    return textOfBytes(bytes, 0, bytes.length, "hex");
+  },
   base64Of(x, isURL, pads) {
     const bytes = attachedView(x);
-    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64");
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64", true);
     return $c_bytes_digits(bytes, 0, bytes.length, isURL ? BASE64_URL : BASE64, pads ? 1 : 0);
   },
   /** Such an array, or one for a static ArrayBuffer or DataView, unless it is empty or shared. */
@@ -285,7 +303,7 @@ Object.assign(SYSTEM, {
   /** The size must be one that a static Buffer may have. */
   newBuffer(size) {
     const length = numberOnly(size) >>> 0;
-    return (length > HUGE && needRoom(length), $typed("Buffer", length));
+    return (length > HUGE && needRoomForBytes(length), $typed("Buffer", length));
   },
   randomBelow: end => randomBelow(numberOnly(end)),
   /** It is no proxy, array, function or built-in, and has no accessors of its own. */

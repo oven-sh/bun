@@ -223,22 +223,34 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
   );
 };
 const isBareNamespace = o => false;
-/** See "__namespace" in loader.js. */
+/** See "__exoticParts" in loader.js. The program's own proxy has a frozen namespace for its target. */
+function isLoadersProxy(handler, target) {
+  if (!$is(handler, "object") || isExotic(handler) || $c_dyn_flags(handler, "ownKeys") < 0) return false;
+  const names = Object.keys(target);
+  return !names.length || $c_dyn_flags(target, names[0]) === PERMANENT;
+}
+/** See "__namespace" in loader.js, and EXPORT_HELPER in src/loader.ts. */
 function isNamespace(x) {
   "use shared";
   const o = isProxy(x) ? x.$$target : x;
   if (!$is(o, "object") || isExotic(o) || (o !== x && !($state(o) & CLOSED))) return false;
-  if ($c_dyn_flags(o, Symbol.toStringTag) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
+  const flags = $c_dyn_flags(o, Symbol.toStringTag);
+  if ((flags | READ_ONLY) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
   if ($c_dyn_own(o, Symbol.toStringTag) !== "Module") return false;
+  if (o !== x && !(flags & READ_ONLY && isLoadersProxy(x.$$handler, o))) return false;
   const above = $prototypeOf(o);
-  return above ? !$prototypeOf(above) && $c_dyn_flags(above, "__esModule") >= ACCESSOR : isBareNamespace(o);
+  if (!above) return (flags & READ_ONLY) !== 0 && isBareNamespace(o);
+  return (
+    !$prototypeOf(above) &&
+    ($c_dyn_flags(above, "__esModule") >= ACCESSOR || (o === x && $c_dyn_flags(above, CUSTOM_INSPECT) >= 0))
+  );
 }
 HOST["node:util.types"].isProxy = function test(x) {
   return (
     $runtimeOnly(),
     $is(x, "host")
       ? !!forward(test, undefined, x)
-      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !isNamespace(x)
+      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !isNamespace(x) && !isBigView(x)
   );
 };
 function hasOnlyElements(x) {
@@ -278,17 +290,19 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
     : ($runtimeOnly(), engine("construct", this.constructor, Segmenter, locales, options));
 };
 class Segments {
-  #items;
-  #more;
+  #input;
+  #known;
   constructor(input) {
-    const items = (this.#items = newSegments());
-    this.#more = fillGraphemes(items, input);
+    this.#input = input;
   }
   containing(at) {
-    return segmentAt(this.#items, this.#more, at);
+    const { items, more } = (this.#known ??= knownSegments(this.#input));
+    return segmentAt(items, more, at);
   }
   [Symbol.iterator]() {
-    return this.#more ? new SegmentSteps(this.#items, this.#more) : this.#items.values();
+    const items = newSegments();
+    const more = fillGraphemes(items, textOnly(this.#input));
+    return more ? new SegmentSteps(items, more) : items.values();
   }
 }
 delete Segments.prototype.constructor;
@@ -370,8 +384,9 @@ function cloneOf(x, copies, depth) {
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);
+  if ($is(x, "array") && isFullList(x)) return cloneElements(x, copies, depth);
   const out = $any(
-    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
+    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+timeOf(x)) : isMap(x) ? new Map() : new Set(),
   );
   let isPlain = !!$call(MAP_SET, copies, x, out);
   const inner = value => {
@@ -387,6 +402,19 @@ function cloneOf(x, copies, depth) {
       $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;
+}
+function cloneElements(list, copies, depth) {
+  "use expected lengths";
+  $c_expect_length(list.length);
+  const out = [];
+  needRoomToCopy(list.length, true);
+  ($reserve(out, list.length), $call(MAP_SET, copies, list, $any(out)));
+  for (let i = 0; i < list.length; i++) {
+    const copy = cloneOf($at(list, i), copies, depth + 1);
+    if (copy === copies) return copies;
+    $push(out, copy);
+  }
+  return out;
 }
 const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {

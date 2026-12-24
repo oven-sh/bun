@@ -18,7 +18,7 @@ static u64 faults(B are_major) {
   rusage usage {};
   return getrusage(RUSAGE_SELF, &usage), usage.ru_majflt + (are_major ? 0 : usage.ru_minflt);
 }
-static struct { std::atomic<bool> is_cold; B began_cold; u64 folio; std::pair<u64, u64> huge_code; int watcher = -1; } paging;
+static struct { std::atomic<bool> is_cold; B began_cold; u64 folio; std::pair<u64, u64> huge_code; int watcher = -1; MonotonicTime review_at; } paging;
 
 // A fault also maps what is cached around its page: 64 KB, and from Linux 6.18 on all of its folio, which is 2 MB in a file that was written in large pieces.
 // Those pages take no more memory for that, but count as the process's. This tries how many they are.
@@ -56,11 +56,14 @@ static void map_sparsely(u64 from, u64 to, u64 code_per_read = 0) {
   else if (is_watched) advise_pages(from, to, MADV_NOHUGEPAGE);
   else if (paging.folio) cut(from, to, paging.folio, std::max<u64>(SEGMENT / 2, page));
 }
+// See src/segments.ts.
+constexpr u32 SEGMENT_OF_IMAGE = 0x6fb00003;
 static void plan_segments(B reads_by_page = true) {
   dl_iterate_phdr([](dl_phdr_info* bun, size_t, void* reads_by_page) {
-    for (auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum)) {
+    for (u64 end = ~0ul; auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum)) {
       u64 from = bun->dlpi_addr + segment.p_vaddr, to = from + segment.p_filesz;
-      if (segment.p_type != PT_LOAD) continue;
+      if (segment.p_type == SEGMENT_OF_IMAGE) end = segment.p_vaddr;
+      if (segment.p_type != PT_LOAD || segment.p_vaddr >= end) continue;
       if (segment.p_flags == PF_R && reads_by_page) advise_pages(from, to, MADV_RANDOM);
       if (to - from > 2 * SEGMENT) map_sparsely(from, to, segment.p_flags & PF_X ? SEGMENT : 0);
     }
@@ -92,6 +95,7 @@ static void plan_reads(void) {
   u64 kept = (u64)notes + program.notes_size;
   advise_pages(IMAGE, IMAGE + program.data_size, MADV_RANDOM);
   advise_pages(HEAP, HEAP + program.heap_size, MADV_RANDOM);
+  advise_pages(SHAPES, end_of_mapped_shapes(), MADV_RANDOM), read_soon(SHAPES, end_of_mapped_shapes());
   advise_pages((u64)notes, kept + program.prebuilt_size, MADV_RANDOM);
   struct Read { u32 from, to; enum { SOON, AT_ONCE, BY_PAGE } how; };
   u64 code = CODE;
@@ -101,9 +105,41 @@ static void plan_reads(void) {
     else if (auto [first, end] = read_at_once(read->from, read->to); first < end) map_sparsely(std::exchange(code, end), first, SEGMENT / 2);
   map_sparsely(code, CODE + program.code_size, SEGMENT / 2);
   map_sparsely(IMAGE, IMAGE + program.data_size);
-  map_sparsely(HEAP, HEAP + program.heap_size);
+  map_sparsely(HEAP, HEAP + program.heap_size), map_sparsely(SHAPES, end_of_mapped_shapes());
   map_sparsely((u64)notes, kept + program.prebuilt_size);
   read_soon(kept, kept + program.prebuilt_size);
+}
+
+// When it reclaims, the kernel does not count uses through a mapping that is read by page. So the hottest pages go each time that the cache turns over.
+// If that keeps happening, the reads are left to the kernel. It shows in pages that only this touches.
+RARE void review_reads(MonotonicTime now) {
+  static u64 known_faults;
+  static B has_touched;
+  static MonotonicTime lost_at;
+  SetForScope keeps(errno, +errno);
+  if (!std::exchange(paging.review_at, now + 250_ms)) return (void)(known_faults = faults(true));
+  if (faults(true) < known_faults + 32) return;
+  using Ranges = WTF::Vector<std::pair<u64, u64>, 16>;
+  Ranges ranges { { (u64)notes, program.notes_size } };
+  dl_iterate_phdr([](dl_phdr_info* bun, size_t, void* ranges) {
+    for (auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum))
+      if (segment.p_type == SEGMENT_OF_IMAGE) break;
+      else if (segment.p_type == PT_LOAD && segment.p_flags == PF_R) ((Ranges*)ranges)->append({ bun->dlpi_addr + segment.p_vaddr, segment.p_filesz });
+    return 1;
+  }, &ranges);
+  rusage before {}, after {};
+  getrusage(RUSAGE_THREAD, &before);
+  for (auto [start, size] : ranges) if (start == (u64)notes || size > 2 * HUGE_PAGE) can_read((start + size / 2) & -8);
+  getrusage(RUSAGE_THREAD, &after), known_faults = faults(true);
+  if (!std::exchange(has_touched, true) || after.ru_majflt == before.ru_majflt) return;
+  if (auto last = std::exchange(lost_at, now); !last || now > last + 60_s) return;
+  ranges.appendList({ std::pair<u64, u64>(IMAGE, program.data_size), std::pair<u64, u64>(CODE, program.code_size), std::pair<u64, u64>(HEAP, program.heap_size) });
+  for (auto [start, size] : ranges) advise_pages(start, start + size, MADV_NORMAL);
+  advise_pages(SHAPES, end_of_mapped_shapes(), MADV_NORMAL);
+  paging.review_at = MonotonicTime::infinity();
+}
+INLINE void review_reads_if_due(void) {
+  if (program.reads) if (auto now = MonotonicTime::now(); UNLIKELY(now > paging.review_at)) review_reads(now);
 }
 
 // The kernel would align the mapping with the file. This way a folio of 2 MB lies across two page tables, and is never mapped whole.
@@ -112,11 +148,22 @@ static void* map_askew(int fd, u64 offset, u64 size) {
   if (room == MAP_FAILED) return mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
   return mmap(room + (offset + SEGMENT - (u64)room) % HUGE_PAGE, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset);
 }
+// Of what the system has loaded, or 0.
+static u64 offset_in_file(const void* address) {
+  u64 found = (u64)address;
+  dl_iterate_phdr([](dl_phdr_info* executable, size_t, void* found) {
+    u64 at = std::exchange(*(u64*)found, 0) - executable->dlpi_addr;
+    for (auto& segment : std::span(executable->dlpi_phdr, executable->dlpi_phnum))
+      if (segment.p_type == PT_LOAD && at - segment.p_vaddr < segment.p_filesz) *(u64*)found = segment.p_offset + at - segment.p_vaddr;
+    return 1;
+  }, &found);
+  return found;
+}
 // For --map-by-page in a program that leaves its reads to the kernel.
 static void map_all_sparsely(void) {
   plan_segments(false);
   map_sparsely(IMAGE, IMAGE + program.data_size);
   map_sparsely(CODE, CODE + program.code_size);
-  map_sparsely(HEAP, HEAP + program.heap_size);
+  map_sparsely(HEAP, HEAP + program.heap_size), map_sparsely(SHAPES, end_of_mapped_shapes());
   map_sparsely((u64)notes, (u64)notes + program.notes_size + program.prebuilt_size);
 }

@@ -10,12 +10,14 @@ import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
 import { LiveTable, packLive, readUnlinked, zigzag, type Unlinked } from "./stale";
 import type { SystemLibrary } from "./system";
+import { isSite } from "./words";
 
 /** As in frames.h. */
 export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, ACCESSOR, DERIVED, RESUMES, TRACKED] = [
   1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
 ];
 const [OF_SYSTEM, STANDS_FOR_NEW, SERVES_ENGINE, REFUSES, SHOWS_HEIRS] = [4096, 8192, 16384, 32768, 65536];
+const [GENERATES, BORROWS_NAME] = [131072, 262144];
 const ROLES = new Map([
   ["awaitEngine", SERVES_ENGINE],
   ["complain", REFUSES],
@@ -106,10 +108,13 @@ export function ownerOfCode({ code, singleton }: Class, snapshot: Snapshot): Fra
 }
 export function ownerOf(fn: Fn): FrameOwner {
   const name = frameName(fn);
+  const borrowsName = name && !fn.node.id && !fn.node.parent?.method && fn.node.parent?.type !== "MethodDefinition";
   const flags =
     (name === undefined ? MODULE : fn.isDissolved || isConstructor(fn) ? CONSTRUCTS : 0) |
     (fn.classNode?.superClass ? DERIVED : 0) |
-    (fn.node.async && isCoroutine(fn) ? RESUMES : 0) |
+    (fn.node.async && isCoroutine(fn)
+      ? RESUMES | (fn.node.generator ? GENERATES : borrowsName ? BORROWS_NAME : 0)
+      : 0) |
     (/^[gs]et$/.test(fn.node.parent?.kind) ? ACCESSOR : 0);
   return { name: name ?? "", flags, end: name === undefined ? 0 : (fn.classNode ?? fn.node).end };
 }
@@ -245,13 +250,14 @@ export function linkProcedures(units: Uint8Array[], order: number[], noted: (add
   for (const p of placed) length = (p.offset = length) + ((p.code.length + 15) & ~15);
   if (process.arch === "arm64" && length >= 2 ** 27) throw new Error("unsupported: this much machine code");
   const code = Buffer.alloc(length);
-  const live = new LiveTable();
+  const [live, sites] = [new LiveTable(), [] as number[]];
   for (const p of placed) live.add(RUNTIME.CODE + p.offset, new Uint8Array(packLive(p.live, p.saves, [])));
   for (const { offset, first, fixups, code: bytes } of placed) {
     code.set(bytes, offset);
     for (let n = 0; n < fixups.length; n += 4) {
       const [end, callee, note] = [offset + fixups[n], fixups[n + 1], fixups[n + 2]];
-      if (note && !first) noted(RUNTIME.CODE + end, note);
+      if (isSite(note)) sites.push(end, note);
+      else if (note && !first) noted(RUNTIME.CODE + end, note);
       if (!callee) continue;
       // Such code has no handlers. A jump has an offset in its target there.
       const distance = procedures[first + callee - 1].offset + fixups[n + 3] - end;
@@ -259,5 +265,5 @@ export function linkProcedures(units: Uint8Array[], order: number[], noted: (add
       code.writeInt32LE(bits, end - 4);
     }
   }
-  return { code, live, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
+  return { code, live, sites, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
 }

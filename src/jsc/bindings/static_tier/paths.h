@@ -93,7 +93,7 @@ SHORTCUT(path_relative) {
   NEED(out);
   return P_V(out);
 }
-INLINE i64 last_in(V path, char c) { return str_find_last(V_P(path), str_unit(c), MAX_LENGTH); }
+INLINE i64 last_in(V path, char c) { return str_find_last(V_P(path), str_unit(c), LEN(path)); }
 // Where the last name begins.
 #define NEED_NAME NEED(is_narrow(a) && (LEN(a) < 2 || DATA(a)[LEN(a) - 1] != '/')); i64 start = last_in(a, '/') + 1
 SHORTCUT(path_is_absolute) { NEED(is_narrow(a)); return boolean(is_absolute(a)); }

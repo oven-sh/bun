@@ -116,7 +116,7 @@ function start(plan) {
   const [errno, call] = result;
   throw call ? systemError(errno, call, cgroup) : systemError(errno, "posix_spawn", words[0]);
 }
-const MAX_OUTPUT = 2 ** 29 - 2 ** 17;
+const MAX_OUTPUT = 2 ** 32 - 2 ** 17;
 const exitCodeOf = status => (status >= 0 && !(status & 127) ? status >> 8 : null);
 const signalCodeOf = status =>
   status >= 0 && status & 127

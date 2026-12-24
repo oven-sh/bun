@@ -11,9 +11,9 @@ function stringWidth(input, options) {
   const { countAnsiEscapeCodes, ambiguousIsNarrow, perCodePoint } = $optionsIn(options);
   return $sys.textWidth(
     text,
-    !!countAnsiEscapeCodes,
-    !(ambiguousIsNarrow ?? true) && ambiguousIsNarrow !== "",
-    !!perCodePoint,
+    !!countAnsiEscapeCodes && !$prelude.isAddition(options, "countAnsiEscapeCodes"),
+    !(ambiguousIsNarrow ?? true) && ambiguousIsNarrow !== "" && !$prelude.isAddition(options, "ambiguousIsNarrow"),
+    !!perCodePoint && !$prelude.isAddition(options, "perCodePoint"),
   );
 }
 $provide("Bun.stringWidth", stringWidth);

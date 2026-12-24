@@ -221,7 +221,11 @@ test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", asy
     ["imported", "true,true", {}],
     ["decode", "3,RangeError", {}],
   ] as const)
-    expect(await run([output, scene], variables)).toEqual({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
+    expect(await run([output, scene], { ...variables, BUN_STATIC_BYTES_INSIDE: "1" })).toEqual({
+      stdout: `${line}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
 });
 
 test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {

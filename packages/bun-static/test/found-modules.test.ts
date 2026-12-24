@@ -749,12 +749,19 @@ describe.skipIf(!hasTier)("code that spells nothing unusual still matters:", () 
   );
 });
 
-test.concurrent.skipIf(!hasTier)(
-  "a program with a worker gives the same executable twice",
-  async () => {
+test.concurrent.skipIf(!hasTier).each([
+  ["a worker", 'new Worker(new URL("./worker.js", import.meta.url));'],
+  [
+    "WebAssembly",
+    'new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(__dirname + "/empty.wasm")));',
+  ],
+])(
+  "a program with %s gives the same executable twice",
+  async (_, main) => {
     using directory = tempDir("static-found", {
-      "main.js": 'new Worker(new URL("./worker.js", import.meta.url));',
+      "main.js": main,
       "worker.js": "console.log(1);",
+      "empty.wasm": Buffer.from("0061736d01000000010401600000030201000a040102000b", "hex"),
     });
     async function build() {
       const built = await spawn(

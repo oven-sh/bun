@@ -9,7 +9,7 @@ INLINE NativeCall& native_state(void) {
 INLINE Natives::Value& native_argument(u64 n) { return native_state().given[n % Natives::maxArguments]; }
 static void native_number(u64 n, f64 x) { native_argument(n) = x; }
 static void native_text(u64 n, P s) { native_argument(n) = text_of(s); }
-static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)DATA(bytes), LEN(bytes))); }
+static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)BYTES_OF(bytes), LEN(bytes))); }
 // Returns how many results there are. Undefined is none. The arguments at two positions may be the program's own bytes.
 static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
   Natives::Argument given[Natives::maxArguments];
@@ -20,7 +20,7 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
     if (auto* x = std::get_if<String>(held)) given[n].text = *x;
     if (auto* x = std::get_if<Natives::Buffer>(held)) given[n].bytes = x->mutableSpan();
   }
-  if (first < count && second < count) given[first].bytes = { (u8*)DATA(input), LEN(input) }, given[second].bytes = { (u8*)DATA(output), LEN(output) };
+  if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
   Natives::Value result = Natives::call(number, { given, count });
   for (u64 n = 0; n < count; n++) native_argument(n) = {};
   auto& results = native_state().results;
@@ -38,15 +38,15 @@ static f64 native_take_number(u64 n) {
   if (auto* x = native_result<bool>(n)) return *x;
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
-static P native_take_text(u64 n) { return native_result<String>(n) ? str_of(*native_result<String>(n)) : 0; }
+static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
 static void native_take_bytes(u64 n, P to) {
-  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), DATA(to)), native_state().results[n] = Natives::Buffer();
+  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
 }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
 static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {
   if (at >= LEN(bytes) || !(most = std::min(most, LEN(bytes) - at)) || !LEN(s)) return 0;
-  u8* to = (u8*)DATA(bytes) + at;
+  u8* to = (u8*)BYTES_OF(bytes) + at;
   // ASCII is written as Latin-1.
   encoding -= encoding == 4;
   return flatten(s), IS_WIDE(s) ? Bun__encoding__writeUTF16((const char16_t*)DATA(s), LEN(s), to, most, encoding & 7) : Bun__encoding__writeLatin1((const Latin1Character*)DATA(s), LEN(s), to, most, encoding & 7);
@@ -88,7 +88,7 @@ static B put_quietly(JSValue x) {
   // Noting that an error crosses allocates, and so does looking for a built-in.
   if (JSObject* o = x.getObject(); o && (o->isErrorInstance() || may_be_unnamed(o))) return false;
   start_message();
-  return text ? (put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, str_of(text) })) : put_value(x), true;
+  return text ? (put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, str_of_kept(*const_cast<StringImpl*>(text)) })) : put_value(x), true;
 }
 #define EACH_VIEW X(Int8, i8) X(Uint8, u8) X(Int16, i16) X(Uint16, u16) X(Int32, i32) X(Uint32, u32) X(Float32, f32) X(Float64, f64)
 static B host_read_element(u64 id, u64 n) {
@@ -124,6 +124,7 @@ static B host_read_member(u64 id, P key) {
   if (i64 n = short_index(key); n >= 0) return host_read_element(id, n);
   if (!o || (u64)key >= HEAP) return false;
   if (JSC::isJSArray(o) && view_of(key) == "length"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSArray>(o)->length()));
+  if (o->structure() == BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false) && view_of(key) == "byteLength"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSUint8Array>(o)->length()));
   return put_quietly(known_member(o, member_for(o, P_R(key)), key));
 }
 // The id of an inherited function that has one already, or 0. For a closed program.
@@ -133,11 +134,11 @@ static i64 host_method(u64 id, P key) {
   auto& member = member_for(o, P_R(key));
   JSValue x = member.above ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
-  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].get() != x.asCell()) member.id = std::max(BRIDGE.host_ids.get(JSC::asObject(x)), 0);
+  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
   return member.id;
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
-  auto* view = view_at(id);
+  auto* view = real_view_at(id);
   switch (view && n < view->length() ? view->type() : JSC::ObjectType) {
 #define X(name, type) case JSC::name##ArrayType: return ((type*)view->vector())[n] = std::is_integral_v<type> ? (type)JSC::toInt32(x) : (type)x, true;
   EACH_VIEW
@@ -151,7 +152,7 @@ static i64 host_move_word(u64 id, u64 n, P bytes, B writes) {
   auto* view = view_at(id);
   if (!view || n >= view->length() || LEN(bytes) < 8 || (view->type() != JSC::BigInt64ArrayType && view->type() != JSC::BigUint64ArrayType)) return -1;
   P word = (P)view->vector() + 8 * n;
-  return memcpy(writes ? word : DATA(bytes), writes ? DATA(bytes) : word, 8), view->type() == JSC::BigInt64ArrayType;
+  return memcpy(writes ? word : BYTES_OF(bytes), writes ? BYTES_OF(bytes) : word, 8), view->type() == JSC::BigInt64ArrayType;
 }
 // As `HostKind` in host.js.
 static i64 host_kind(u64 id) {
@@ -177,7 +178,7 @@ static B host_lacks_global(P key) {
   return true;
 }
 
-static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, DATA(bytes), LEN(bytes)); }
+static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, BYTES_OF(bytes), LEN(bytes)); }
 
 // Without a chain of calls, for loops over the bytes of the engine. Null if it is no Uint8Array of a fixed length.
 INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {
@@ -230,7 +231,7 @@ RARE u8 access_of(JSObject* f, JSObject* view) {
 static f64 host_access_as(u64 access, u64 id, f64 a, f64 b, u64 truths) {
   JSObject* o = BRIDGE.hosts[id].get();
   B is_view = access & VIEW_ACCESS, writes = access & WRITING_ACCESS;
-  if (!o || access < BUFFER_ACCESS || o->type() != (is_view ? JSC::DataViewType : JSC::Uint8ArrayType)) return NAN;
+  if (!o || (writes && BRIDGE.hosts[id].is_parked()) || access < BUFFER_ACCESS || o->type() != (is_view ? JSC::DataViewType : JSC::Uint8ArrayType)) return NAN;
   auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(o);
   u64 size = 1 << (access & 3), spare = 64 - 8 * size, bits = 0;
   f64 at = writes && !is_view ? b : a, value = is_view ? b : a;
@@ -251,7 +252,7 @@ static f64 host_access_as(u64 access, u64 id, f64 a, f64 b, u64 truths) {
 // The same for a function of the engine.
 static f64 host_access(u64 function, u64 id, f64 a, f64 b, u64 truths) {
   JSObject* o = BRIDGE.hosts[id].get();
-  if (!o || (o->type() != JSC::DataViewType && o->type() != JSC::Uint8ArrayType)) return NAN;
+  if (!o || (o->type() != JSC::DataViewType && o->type() != JSC::Uint8ArrayType) || is_crumb(function)) return NAN;
   u8& access = BRIDGE.accesses[function];
   return host_access_as(access = access ?: access_of(BRIDGE.hosts[function].get(), o), id, a, b, truths);
 }
@@ -281,14 +282,20 @@ OUTLINE f64 atomically_as(i64 format, void* data, u64 at, u64 operation, f64 x, 
   default: return NAN;
   }
 }
-static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, DATA(view), at, operation, x, y) : NAN; }
+static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, BYTES_OF(view), at, operation, x, y) : NAN; }
+// Copies two elements of an Int32Array at once, so that no thread sees half of that.
+static void typed_copy_pair(P to, u64 at, P from, u64 from_at) {
+  typedef volatile u64 __attribute__((aligned(4), may_alias)) Pair;
+  if (at < LEN(to) / 2 && from_at < LEN(from) / 2) ((Pair*)BYTES_OF(to))[at] = ((Pair*)BYTES_OF(from))[from_at];
+}
 static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
-  auto* view = view_at(id);
+  auto* view = real_view_at(id);
   auto type = view && at < view->length() ? JSC::typedArrayType(view->type()) : JSC::NotTypedArray;
   if (!JSC::isInt(type) || JSC::isClamped(type)) return NAN;
   return atomically_as((JSC::isSigned(type) ? -1 : 1) * (i64)JSC::elementSize(type), view->vector(), at, operation, x, y);
 }
 
 #include "gifts.h"
+#include "stepping.h"
 #include "messages.h"
 #include "peeking.h"

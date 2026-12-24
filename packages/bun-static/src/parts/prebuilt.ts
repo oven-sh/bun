@@ -161,7 +161,7 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
     [size, fields.notes_size] = [size + frames.length, fields.frames + frames.length];
     let at = 0;
     const take = () => memory.subarray(at + 8, (at += 8 + (memory.length && memory.readUInt32LE(at + 4))));
-    const [data, heap, kept] = [take(), take(), [memory.subarray(at)]];
+    const [data, heap, shapes, kept] = [take(), take(), take(), [memory.subarray(at)]];
     write(data, RUNTIME.SEGMENT);
     for (const [, at, digest] of lines(last, "digest")) {
       const entry = Buffer.from("\0".repeat(12) + names.get(+at) + "\0");
@@ -177,6 +177,8 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
     fields.prebuilt_size = notes.length;
     if (!(fields.heap_size = heap.length)) return;
     write(heap, (fields.heap_offset = Math.ceil((size + notes.length) / RUNTIME.SEGMENT) * RUNTIME.SEGMENT));
+    write(shapes, fields.heap_offset + heap.length);
+    fields.built_shapes_size = shapes.length;
   });
   const caveat =
     `the values of the build may be wrong in ${warnings.size} places, as where ${[...warnings][0]}. ` +

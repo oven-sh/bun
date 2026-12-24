@@ -244,7 +244,9 @@ export class Ownership {
         INSPECTS.includes(i.op) ||
         i.op === "keys" ||
         (i.op === "native" &&
-          /^(str_join|str_split|text_order|array_find|reflect_count|reflect_trim|address_of)$/.test(i.x)) ||
+          /^(str_join|str_split|text_order|sort_by_difference|array_find|reflect_count|reflect_trim|address_of)$/.test(
+            i.x,
+          )) ||
         (ACCESSES.includes(i.op) && !n) ||
         i.op === "call" ||
         (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));

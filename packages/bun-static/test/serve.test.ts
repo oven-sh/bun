@@ -36,7 +36,11 @@ describe.concurrent.skipIf(!hasTier)("Bun.serve", () => {
       for (const ENGINE_AT of [undefined, "1", "2"]) {
         const [expected, actual] = await Promise.all([
           run([bunExe(), source], { ENGINE_AT }),
-          run([output], { ENGINE_AT, BUN_STATIC_STATS: "1" }),
+          run([output], {
+            ENGINE_AT,
+            BUN_STATIC_STATS: "1",
+            ...(/crowded|bulk/.test(name) && { BUN_STATIC_BYTES_INSIDE: "1" }),
+          }),
         ]);
         // These leave errors of their handlers unhandled.
         const exitCode = ["answers.js", "surroundings.js"].includes(name) ? 1 : 0;

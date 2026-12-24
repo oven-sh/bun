@@ -91,3 +91,9 @@ for (const length of [2, 99]) {
   const bytes = Object.defineProperty(Buffer.from("abcdef"), "length", { value: length });
   log(`${zlib.gunzipSync(zlib.createGzip()._processChunk(bytes, zlib.constants.Z_FINISH))}`);
 }
+
+// Only the engine has buffers that can shrink.
+for (const name of process.env.ENGINE_AT ? ["gzip", "zstdCompress", "brotliCompress"] : []) {
+  const buffer = new ArrayBuffer(99, { maxByteLength: 200 });
+  log(await promisify(zlib[name])(buffer).catch(error => error.message));
+}

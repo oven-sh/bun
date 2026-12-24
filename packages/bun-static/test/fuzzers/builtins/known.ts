@@ -85,8 +85,8 @@ const KNOWN: [RegExp, RegExp[], string][] = [
   ],
   [
     /./,
-    [/new (Date|ArrayBuffer|DOMException)\(/, /__proto__|Object\.create\(|setPrototypeOf/],
-    "an heir of a date, a buffer or a DOMException passes for one",
+    [/new (ArrayBuffer|DOMException)\(/, /__proto__|Object\.create\(|setPrototypeOf/],
+    "an heir of a buffer or a DOMException passes for one",
   ],
   [
     /steps/,

@@ -37,6 +37,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       const limit = Math.floor((await peakOf("cache")) * 0.9);
       expect(await peakOf("cache", limit)).toBeLessThanOrEqual(limit);
     }, 60_000);
+    test("nor do bytes outside", async () => expect(await peakOf("buffers", 1080)).toBeLessThanOrEqual(1080), 60_000);
     test("a limit that is none does not stop a program", () => peakOf("cache", 30), 60_000);
     test("an array that grows is not there twice", async () => {
       expect(await peakOf("lists", 170)).toBeLessThanOrEqual(170);

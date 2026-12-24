@@ -450,7 +450,7 @@ ONLY_COUNTED(abandon, V steps, V error, V done) {
   return *throwing ? 0 : throw_counted(error);
 }
 OUTLINE B append_characters(V list, V s) {
-  return texts_iterate_plainly() && add_characters(list, s, true);
+  return LEN(list) + LEN(s) <= MAX_LENGTH && texts_iterate_plainly() && add_characters(list, s, true);
 }
 // A match takes far more than its text.
 INLINE B lacks_room_for_match(V list, V steps) { return (LEN(list) % 4096 == 0 || LEN(list) == EXTRA(list) >> 2) && has_shape(steps, shapes.matches) && !has_room_for_piece(list); }
@@ -463,9 +463,10 @@ COUNTED(append, V list, V source) {
   if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
   if (SHORT_TAG(steps) != ARRAY_TAG) {
     for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing; part_push(list, value))
-      if (UNLIKELY(LEN(list) >> 16) && lacks_room_for_match(list, steps)) return too_long();
+      if (UNLIKELY(LEN(list) >> 16) && (LEN(list) == MAX_LENGTH || lacks_room_for_match(list, steps))) return too_long();
     return list;
   }
+  if (UNLIKELY(LEN(list) + LEN(source) > MAX_LENGTH)) return too_long();
   array_reserve(V_P(list), LEN(list) + LEN(source), 8);
   for (u32 n = 0, at = LEN(list), count = LEN(source); n < count; n++) UNTYPED(V, DATA(list) + 8ul * (at + n)) = element_or_undefined(source, n);
   return note_stores(DATA(list) + 8ul * LEN(list), 8ul * LEN(source)), LEN(list) += LEN(source), list;
@@ -530,7 +531,7 @@ SHORTCUT(bind_context) {
   return BODY(bound)->slots = bound + 40, BODY(bound)->room = 2 << 1, bound;
 }
 ONLY_COUNTED(in_context, SIX) {
-  auto [count, args] = std::pair { (u32)state.call, state.arguments };
+  auto [count, args] = std::pair { argument_count(), state.arguments };
   V outer = is_stack_low() ? overflow_counted(0) : current_context();
   if (*throwing) return 0;
   state.call = count, state.arguments = args;
@@ -566,7 +567,7 @@ static void dyn_run_jobs(u64 stops_at_tick) {
   B overflows = is_stack_low();
   do {
     V job = job_loop.job = ELEMENT(jobs, 0);
-    if (--LEN(jobs)) ((Sequence*)jobs)->data += 8, EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
+    if (--LEN(jobs)) shift_data(jobs, 8), EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
     UNLIKELY(overflows) ? overflow_counted(0) : call<0>(job, 0);
     if (keep(job), UNLIKELY(*throwing)) break;
     context_handle = 0, pause_between_jobs(allowance >> 3);
@@ -646,8 +647,14 @@ RARE void squeeze_rejection_contexts(void) {
 static void subscribe(V promise, V reaction) {
   if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
-  if (V others = FIELD(promise, PROMISE_REACTION))
-    return (void)(has_several_reactions(promise) ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+  if (V others = FIELD(promise, PROMISE_REACTION)) {
+    // As "addReaction" of the prelude.
+    B has_several = has_several_reactions(promise);
+    if (LIKELY((has_several ? +ELEMENT(others, LEN(others) - 1) : others) != parts.helpers[LEAD_MARK]))
+      return (void)(has_several ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+    has_several ? (void)(ELEMENT(others, LEN(others) - 1) = reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
+    return queue_job(parts.helpers[ANNOUNCE_LEAD]);
+  }
   for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
   for (P list = R_P(parts.rejection_contexts); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 2), PROMISE_IS_HANDLED) == 3; LEN(list) -= 2)
     ELEMENT(list, LEN(list) - 1) = 0, ELEMENT(list, LEN(list) - 2) = 0;
@@ -691,8 +698,8 @@ INLINE void resolve_or_reject(V promise, V value, B fails) { call<2>(fails ? par
 
 // Of a frame that waits, this is the return address of its `await`, and its value is the promise if there is one. The other states are below.
 #define AWAITS_AT(frame) UNTYPED(u32, (frame) + 28)
-// A frame IS_CALLING until it suspends. An item is the value of a step, without the object around it.
-enum { IS_CALLING, HAS_VALUE, HAS_ITEM, HAS_PROMISE };
+// A frame IS_CALLING until it suspends. An item is the value of a step, without the object around it. With any of these, the capture passes for a number.
+enum { IS_CALLING, HAS_VALUE = 1 << (ADDRESS_BITS - 32), HAS_ITEM, HAS_PROMISE };
 // In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. Its AWAITS_AT has this bit.
 constexpr u32 FOLLOWS_CONTEXT = 1u << 31;
 INLINE B is_frame(V sink) { return SHORT_TAG(sink) == FUNCTION_TAG; }
@@ -808,10 +815,10 @@ SHORTCUT(with_resolvers) {
   return new_object(parts.resolvers_shape, 3, with(promise, resolve, reject));
 }
 SHORTCUT(promise) {
-  NEED(state.call >> 32 == f && can_call(a));
+  NEED(new_target() == f && can_call(a));
   auto [promise, resolve, reject] = new_resolvers();
   call_in_frame<PROMISE_FRAME, 2>(a, 0, resolve, reject);
-  if (*throwing) call<1>(reject, 0, part_catch());
+  if (*throwing && !is_stopping()) call<1>(reject, 0, part_catch());
   PROPAGATE;
   return promise;
 }
@@ -1028,6 +1035,47 @@ static V dyn_awaits(V o, u64 limit) {
     }
   }
   return P_V(out);
+}
+// The promises that wait for one. That is among them if a reaction does not tell what it settles.
+static WTF::Vector<V> leads_of(V first) {
+  WTF::Vector<V> sinks { first }, found;
+  HashSet<V> seen { first };
+  auto is_closure = [](V f) { return has_tag(f, FUNCTION_TAG, FUNCTION_TAG); };
+  auto is_promise = [](V v) { return has_tag(v, OBJECT_TAG, OBJECT_TAG) && begins_like(v, shapes.promise); };
+  auto add = [&](V sink) { return V_is_ref(sink) && (!seen.add(sink).isNewEntry || (sinks.append(sink), true)); };
+  // The prelude's reactions capture the next promise. Its Promise.all has that behind a handler, which is not itself a resolver.
+  auto add_captured = [&](this auto&& again, V f, V promise, B is_handler, u32 depth) -> B {
+    if (!is_closure(f)) return f != promise && is_promise(f) && add(f);
+    if ((u64)INFO(f) == parts.resolver) return !is_handler && add(CAPTURE(first_resolver(f), 0));
+    if (is_of_part(f) || is_evaluated_frame(f)) return !is_handler && INFO(f)->captures > FRAME_PROMISE && CAPTURE(f, FRAME_VALUE) == promise && add(f);
+    B has_any = false, is_reaction = false;
+    for (u32 n = 0; n < INFO(f)->captures; n++) is_reaction |= CAPTURE(f, n) == promise;
+    for (u32 n = 0; depth && !INFO(f)->to && n < INFO(f)->captures; n++) has_any |= again(CAPTURE(f, n), promise, is_reaction, depth - 1);
+    return has_any;
+  };
+  B is_lost = false;
+  for (u32 at = 0; at < sinks.size(); at++) {
+    V sink = sinks[at];
+    if (at && is_promise(sink)) found.append(sink);
+    if (is_closure(sink) && INFO(sink)->captures > FRAME_PROMISE) add(CAPTURE(sink, FRAME_PROMISE));
+    V all = is_promise(sink) ? +FIELD(sink, PROMISE_REACTION) : 0;
+    for (u32 n = 0; all && n < (has_several_reactions(sink) ? LEN(all) : 1); n++) {
+      V f = has_several_reactions(sink) ? +ELEMENT(all, n) : all;
+      u64 info = is_closure(f) ? (u64)INFO(f) : 0;
+      if (info == parts.reaction) add(CAPTURE(f, REACTION_NEXT)), add_captured(CAPTURE(f, REACTION_TO_VALUE), sink, true, 2);
+      else if (info == parts.follower || info == parts.unwrapper) add(CAPTURE(f, 0));
+      else if (info != parts.arrival) is_lost |= f != parts.helpers[LEAD_MARK] && !add_captured(f, sink, false, 4);
+      else if (V_i64(GATHERED(CAPTURE(f, 0), GATHERED_KIND)) <= GATHERS_OUTCOMES) add(GATHERED(CAPTURE(f, 0), GATHERED_PROMISE));
+    }
+  }
+  if (is_lost) found.append(first);
+  return found;
+}
+// Cells may move while the list is made, so it looks twice.
+static V dyn_leads(V first) {
+  V out = P_V(dyn_array(leads_of(first).size()));
+  for (V promise : leads_of(first)) part_push(out, promise);
+  return out;
 }
 
 // Async generators, while they have one request at a time.

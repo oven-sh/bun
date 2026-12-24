@@ -212,11 +212,15 @@ function watchSignal(number) {
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
+    let waiting = 0;
     // As in Bun, it comes before what other threads have sent.
-    const post = f => require("./mail")[$prelude.engineLeads() ? "post" : "postOwn"](f);
+    function post(f) {
+      waiting++;
+      require("./mail")[$prelude.engineLeads() ? "post" : "postOwn"](() => (waiting--, f()));
+    }
     signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => post(() => deliver(number))));
     signalWatch.context = undefined;
-    hooks.takeSignals = () => void ($sys.hasHadSignal() && signalWatch.callback());
+    hooks.takeSignals = () => ($sys.hasHadSignal() && signalWatch.callback(), waiting > 0);
     signalWatch.inBackground().want(READABLE);
   }
   $sys.listenToSignal(number, namesOf(number).length > 0);

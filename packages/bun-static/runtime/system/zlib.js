@@ -234,6 +234,8 @@ class Handle {
   writeAll(input, limit, callback) {
     this.#checkIdle();
     if (this.#hasBegun || $hugeBytes(input)) return false;
+    // The first step refuses it. To ask a static view would make its buffer.
+    if ($prelude.isHost(input) && input.buffer?.resizable) return false;
     const bytes = lastingBytes(input);
     if (this.#mayExceed(bytes, limit)) return false;
     const isQuick = bytes.length <= this.#quickLength;

@@ -52,7 +52,7 @@ static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {
 // A negative position is the current one.
 static i64 sys_transfer(B writes, i64 fd, P bytes, u64 from, u64 count, f64 position) {
   if (from > LEN(bytes) || count > LEN(bytes) - from) return -EINVAL;
-  P at = DATA(bytes) + from;
+  P at = BYTES_OF(bytes) + from;
   return checked_call([&] { return position < 0 ? (writes ? write(fd, at, count) : read(fd, at, count)) : writes ? pwrite(fd, at, count, position) : pread(fd, at, count, position); });
 }
 // Whether a file has had just so many bytes. Its position stays, so it can be read again in another way.
@@ -65,8 +65,8 @@ static i64 sys_open_cached(P name) {
   size_t size;
   return Natives::Files::openCached(Path(name), size);
 }
-static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)DATA(bytes), LEN(bytes) }); }
-INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !lacks_pages_for(4 * size); }
+static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
+INLINE B is_read_at_once(u64 size) { return size >= 16 && size < TOO_LONG && (size < MAX_LENGTH ? !cannot_get_pages_for(4 * size) : has_room(4 * size)); }
 // Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
 static P sys_file_text(i64 fd, u64 size) {
   if (!is_read_at_once(size)) return 0;
@@ -147,14 +147,15 @@ static void sys_sleep(f64 ms) {
 static void bytes_random(P bytes) {
   static u8 pool[2048];
   static u64 left;
-  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)DATA(bytes), LEN(bytes));
+  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)BYTES_OF(bytes), LEN(bytes));
   if (left < LEN(bytes)) RAND_bytes(pool, left = sizeof pool);
-  copy_bytes(DATA(bytes), (P)pool + (left -= LEN(bytes)), LEN(bytes));
+  copy_bytes(BYTES_OF(bytes), (P)pool + (left -= LEN(bytes)), LEN(bytes));
   memset(pool + left, 0, LEN(bytes));
 }
 static P sys_uuid(void) {
   P s = str_new(36, 0), out = s + 16;
-  LEN(s) = 16, bytes_random(s), LEN(s) = 36;
+  Typed bytes { {}, 16, out };
+  bytes_random((P)&bytes);
   Chunk c = CHUNK(out), digits = CHUNK("0123456789abcdef");
   c[8] = (c[8] & 0xf3) | 8;
   Chunk first = look_up(digits, c >> 4), second = look_up(digits, c & 15);
@@ -167,16 +168,19 @@ static P sys_uuid(void) {
 // Text
 
 INLINE StringView view_of(P s) { return flatten(s), IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : StringView(std::span((const Latin1Character*)DATA(s), LEN(s))); }
+// It must start within them.
+static i64 find_in_bytes(P bytes, P part, u64 size, u64 from, B backward) {
+  u64 end = std::min<u64>(from + size, LEN(bytes));
+  if (size == 1) return find_byte((u8*)BYTES_OF(bytes), backward ? 0 : from, backward ? end : LEN(bytes), *part, backward);
+  if (backward) return highway_memrmem((u8*)BYTES_OF(bytes), end, (u8*)part, size);
+  P found = (P)memmem(BYTES_OF(bytes) + from, LEN(bytes) - from, part, size);
+  return found ? found - BYTES_OF(bytes) : -1;
+}
 // `part` has a character for each byte.
 static i64 bytes_find(P bytes, P part, u64 from, B backward) {
   flatten(part);
-  if (u64 end = std::min<u64>(from + LEN(part), LEN(bytes)); from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || LEN(part) == 1 || is_bulk(LEN(bytes)))) {
-    if (LEN(part) == 1) return find_byte((u8*)DATA(bytes), backward ? 0 : from, backward ? end : LEN(bytes), *DATA(part), backward);
-    if (backward) return highway_memrmem((u8*)DATA(bytes), end, (u8*)DATA(part), LEN(part));
-    P found = (P)memmem(DATA(bytes) + from, LEN(bytes) - from, DATA(part), LEN(part));
-    return found ? found - DATA(bytes) : -1;
-  }
-  StringView all(std::span((const Latin1Character*)DATA(bytes), LEN(bytes)));
+  if (from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || LEN(part) == 1 || is_bulk(LEN(bytes)))) return find_in_bytes(bytes, DATA(part), LEN(part), from, backward);
+  StringView all(std::span((const Latin1Character*)BYTES_OF(bytes), LEN(bytes)));
   return backward ? all.reverseFind(view_of(part), from) : all.find(view_of(part), from);
 }
 // These two convert to and from a string of UTF-16 bytes.
@@ -186,7 +190,7 @@ static P str_utf16(P s) {
 }
 static P bytes_utf16(P bytes, u64 from, u64 to) {
   u64 count = i64_max(std::min<u64>(to, LEN(bytes)) - std::min<u64>(from, LEN(bytes)), 0) / 2;
-  P out = str_narrowed(DATA(bytes) + from, count);
+  P out = str_narrowed(BYTES_OF(bytes) + from, count);
   return keep(P_V(bytes)), out;
 }
 static P num_radix(f64 x, i64 radix) { return str_of(JSC::toStringWithRadix(x, std::clamp<i64>(radix, 2, 36))); }
@@ -196,8 +200,19 @@ static P str_normalize(P s, u64 form) {
   u16 others = !IS_WIDE(s);
   for (u16 c : std::span((u16*)CHARS(s), IS_WIDE(s) * LEN(s))) others |= (c >= 0xa0) & ((u16)(c - 0x2012) > 4) & ((u16)(c - 0x2018) > 11) & ((u16)(c - 0x2500) >= 0x300);
   if (!others) return s;
+  if (LEN(s) > MAX_LENGTH) return 0;
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
+  // A long result is measured, and then written in its place.
+  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) {
+    auto units = view_of(s).upconvertedCharacters();
+    i32 length = unorm2_normalize(normalizer, units.get(), LEN(s), nullptr, 0, &error);
+    if (std::exchange(error, U_ZERO_ERROR) != U_BUFFER_OVERFLOW_ERROR) return 0;
+    if (!str_fits(length, WIDE)) return EMPTY;
+    P whole = str_new(length, WIDE);
+    unorm2_normalize(normalizer, units.get(), LEN(s), (char16_t*)DATA(whole), length, &error);
+    return keep(P_V(s)), U_FAILURE(error) ? 0 : whole;
+  }
   WTF::Vector<char16_t, 64> out;
   // Without enough room, it does the work twice.
   out.reserveCapacity(std::min<u64>(LEN(s) + LEN(s) / 2, HUGE_TEXT));
@@ -228,6 +243,11 @@ OUTLINE i8 look_at_locale(void) {
   return sign_of_usual_locale = sign_of_usual_locale ?: name == "C" || name == "en_US" ? 1 : -1;
 }
 static B sys_has_usual_locale(void) { return LIKELY(sign_of_usual_locale > 0) || look_at_locale() > 0; }
+// A Vector may not have room for their code units.
+RARE i64 collate_long(UCollator* collator, StringView a, StringView b) {
+  auto widened = [](StringView s) { return s.is8Bit() ? std::u16string(s.span8().begin(), s.span8().end()) : u""; };
+  return ucol_strcoll(collator, a.is8Bit() ? widened(a).data() : a.span16().data(), a.length(), b.is8Bit() ? widened(b).data() : b.span16().data(), b.length());
+}
 // In English. The low bits of `options` are the sensitivity: variant, base, accent or case. The next is `numeric`.
 static i64 str_collate(P a, P b, u64 options) {
   static UCollator* collators[8];
@@ -258,6 +278,7 @@ static i64 str_collate(P a, P b, u64 options) {
   if (char16_t both[128 + 8]; LEN(a) + LEN(b) <= 128) return copy_wide(copy_wide((P)both, a), b), ucol_strcoll(collator, both + same, LEN(a) - same, both + LEN(a) + same, LEN(b) - same);
   if (is_narrow && simdutf::validate_ascii(DATA(a), LEN(a)) && simdutf::validate_ascii(DATA(b), LEN(b)))
     return ucol_strcollUTF8(collator, DATA(a), LEN(a), DATA(b), LEN(b), &error);
+  if (UNLIKELY(std::max(LEN(a), LEN(b)) > MAX_LENGTH)) return collate_long(collator, view_of(a), view_of(b));
   return ucol_strcoll(collator, view_of(a).upconvertedCharacters(), LEN(a), view_of(b).upconvertedCharacters(), LEN(b));
 }
 static UBreakIterator* graphemes_in(P wide, u64 from) {
@@ -310,7 +331,7 @@ static P sys_zone_name(f64 time) {
 static StringImpl* last_url;
 INLINE P last_href(void) {
   StringView text = *last_url;
-  return LIKELY(text.is8Bit()) ? str_of(text) : str_of(StringImpl::create8BitIfPossible(text.span16()).get());
+  return LIKELY(text.is8Bit()) ? str_of_kept(*last_url) : str_narrowed(text.span16().data(), text.length());
 }
 // Most URLs of the web are spelled as the parser would write them, but for the slash of an empty path. Null if that is not certain.
 static P url_as_given(P s) {
@@ -344,8 +365,22 @@ static P url_as_given(P s) {
     if (text[at - 1] == '/' || !(eats('.') || eats('%'))) return 0;
   return s;
 }
+// The parser's buffer grows many times. If memory is short, malloc gives back each former one at once.
+struct EagerPurging {
+  static constexpr int PURGE_DELAY = 15;
+  long delay = 0;
+  EagerPurging(P text) { if (UNLIKELY(LEN(text) > HUGE_TEXT) && is_much(9ul * LEN(text))) consider_scavenger(), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
+  ~EagerPurging() { if (UNLIKELY(delay)) mi_option_set(PURGE_DELAY, delay); }
+};
 static P url_parse_fully(P text, P base, B has_base) {
-  StringImpl* url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
+  // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
+  B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
+  if (is_lent) expect_memory(24ul * LEN(text));
+  EagerPurging eagerly(text);
+  String given = is_lent ? view_of(text).toStringWithoutCopying() : text_of(text);
+  StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
+  if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
+  keep(P_V(text));
   if (!url) return 0;
   last_url = url;
   // No URL is empty, so that stands for one without room.
@@ -393,6 +428,7 @@ static P url_part(P href, u64 part, B changes, P given) {
     if (P cut = url_cut(href, part)) return cut;
   if (!last_url || StringView(*last_url) != view_of(href))
     if (!url_parse_fully(href, EMPTY, false)) die("unsupported: a URL that does not parse again");
+  EagerPurging eagerly(given);
   StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_of(given).impl()) : Bun__StaticTier__partOfURL(part);
   if (!result) die("out of memory");
   if (!changes) return str_of(*result);

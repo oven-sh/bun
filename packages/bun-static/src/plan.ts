@@ -161,8 +161,13 @@ export function measuredOperands(i: Instr): Instr[] {
   const joins = i.op === "concat" || (i.op === "binary" && i.x === "+");
   if (!joins) return NONE;
   const texts = i.args.filter(v => v.type.bits & T.STR && !(v.op === "tostring" && !(v.args[0].type.bits & T.STR)));
-  // One that only adds a few characters, and not over and over, aborts instead, so that it needs no way out.
-  const grows = i.block.guarded || [i.node, i.node?.parent].some(n => n?.type === "AssignmentExpression");
+  // One that only adds a few characters, and not over and over, needs no way out: see "tooLong" in snapshot.ts.
+  const isLong = (v: Instr) => v.op === "const" && typeof v.x === "string" && v.x.length > 1024;
+  const grows =
+    !T.textsHaveLeeway() ||
+    i.args.some(isLong) ||
+    i.block.guarded ||
+    [i.node, i.node?.parent].some(n => n?.type === "AssignmentExpression");
   return texts.length > (grows ? 0 : 1) ? i.args : [];
 }
 /** Turns `a + b + c` into one `concat` of strings. Each operand is still converted in its turn. */

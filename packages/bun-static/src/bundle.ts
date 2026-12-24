@@ -18,7 +18,7 @@ import {
 } from "./computed";
 import { MACROS } from "./home";
 import { bundlePages, pagesIn, type Pages } from "./html";
-import { isProvided, replaceInCode } from "./library";
+import { isProvided, LIMITS_FROM_DISK, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
   emulateLoader,
@@ -32,7 +32,7 @@ import {
   READS_DISK,
   returns,
 } from "./loader";
-import { UNCOUNTED, withCountedMembers } from "./modules/enums";
+import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import {
   assignsFields,
   DEFERS,
@@ -58,6 +58,7 @@ import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf } from "./modules/subpaths";
+import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -307,6 +308,10 @@ export class Lessons {
   words?: Set<string>;
   /** The files that hide no imports and have no `eval`. Another attempt need not read them. */
   plain = new Set<string>();
+  /** The files that count as having side effects (modules/cycles.ts), and what an earlier bundle had. */
+  kept?: { paths: Set<string>; contents: Contents };
+  /** Short files that export what they require, and the names that they do that by. */
+  forwarding = new Map<string, string[]>();
   /** The HTML files that the program imports. */
   pages?: Pages;
   constructor(
@@ -521,11 +526,41 @@ function withEnums(source: string, metafile: Bun.BuildMetafile) {
   );
 }
 
+const FORWARDS = /\bmodule\.exports\s*=\s*require\(\s*["'`]([^"'`]+)/g;
+const NAMED_IMPORT = /\b(?:im|ex)port\s*\{(?![^}]*\bdefault\b)[^}]*\}\s*from\s*["'][^"']*["']/g;
+/** The bundler puts the file that one of those requires in its place. If that is an ES module, the default is then not the namespace. */
+function forwardersOfModules(metafile: Bun.BuildMetafile, { forwarding }: Lessons) {
+  const formatOf = (path = "") => metafile.inputs[relative("", path)]?.format;
+  const couldTell = (target: string) =>
+    contentsOf(metafile)
+      .entries()
+      .some(([from, list]) =>
+        list.some(
+          ({ name, file, kind }) =>
+            file === target &&
+            kind !== "require-call" &&
+            forwarding.has(resolveName(name, from)!) &&
+            RegExp(`["'\`]${RegExp.escape(name)}["'\`]`).test(readFileSync(from, "utf8").replace(NAMED_IMPORT, "")),
+        ),
+      );
+  return forwarding.entries().flatMap(([path, names]) => {
+    const targets = formatOf(path) ? [] : names.flatMap(name => resolveName(name, path, true) ?? []);
+    return targets.some(target => formatOf(target) === "esm" && couldTell(target)) ? [path] : [];
+  });
+}
+
 async function bundle(entry: string, assetNaming: string | undefined, lessons: Lessons): Promise<Bundle> {
   const keepMissing = ({ path, importer, kind }: Bun.OnResolveArgs) => {
     if (lessons.missing.has(`${importer} ${path} ${kind}`)) return { path, external: true };
     if (kind === "require-call" && lessons.missing.has(`${importer} ${path} async`))
       return { path, namespace: "async" };
+  };
+  // The manifest does not count for a file that a plugin resolves.
+  const keepEffects = ({ path: name, importer, kind }: Bun.OnResolveArgs) => {
+    const { paths, contents } = lessons.kept!;
+    const known = contents.get(importer)?.find(i => i.name === name && i.kind === kind && contents.has(i.file));
+    const path = known?.file ?? (importer[0] === "/" && resolveName(name, importer, kind.startsWith("require")));
+    if (path && paths.has(path)) return { path };
   };
   const refuseAsync = ({ path }: Bun.OnLoadArgs) => {
     const message = `require() async module "${path}" is unsupported. use "await import()" instead.`;
@@ -545,6 +580,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       if (lessons.plain.has(path) && !isChanged) return;
       const text = await Bun.file(path).text();
       if (defersImports(path, text)) lessons.deferring = path;
+      const forwarded = text.length < LARGE_FILE ? Array.from(text.matchAll(FORWARDS), match => match[1]) : [];
+      if (forwarded.length) lessons.forwarding.set(path, forwarded);
       const hidesHelper = lessons.helpers.values().some(name => text.includes(name)) && /\beval\s*\(/.test(text);
       const original =
         (lessons.respelled.has(path) || hidesHelper ? respell : String)(
@@ -611,6 +648,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
             build.onResolve({ filter: /./ }, keepMissing).onLoad({ filter: /./, namespace: "async" }, refuseAsync)
           ),
       },
+      { name: "cycles", setup: build => void (lessons.kept && build.onResolve({ filter: /./ }, keepEffects)) },
       {
         name: "conditions",
         setup: build => void (lessons.hasDevelopment && build.onResolve({ filter: /^[^./]/ }, resolveAsBun)),
@@ -649,6 +687,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         lessons.wrapped.add(path);
     }
     for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
+    for (const path of forwardersOfModules(metafile!, lessons)) lessons.wrapped.add(path);
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
@@ -824,6 +863,8 @@ async function transpileAlone(entry: string, open: boolean) {
     ((open || mayBeScript || /^module\.exports\b/m.test(alone)) &&
       /(?<![.\w$])(module|exports|__dirname|__filename)\b(?! (?!in)[a-z])/.test(alone)) ||
     transpiler.scanImports(alone).some(i => !isBuiltin(i.path) || i.kind !== "import-statement") ||
+    // That leaves out an import() whose name has an escape.
+    hasInCode(alone, /\bimport\(["'`][^"'`\\\n]*\\/g) ||
     // Last, since it parses all of the file.
     (mayBeScript &&
       (!isMarked || alone.length < LARGE_FILE) &&
@@ -859,7 +900,8 @@ function openDatabases(source: string) {
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false) {
   useNames(bundle.origins.names());
-  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle)));
+  const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
@@ -966,8 +1008,11 @@ async function link(
   });
   useNames(names);
   listModules([...revealer.listed], revealer.data, bundled.keys(), entry);
+  // The program's own files have all of theirs.
+  const zones = new DeadZones(origins.text, origins, /(^|\/)node_modules\//);
+  if (origins.text.includes(" = __esm(")) for (const s of statementsOf(origins.text)) zones.add(s);
   return withLinks({
-    source: origins.text,
+    source: applyEdits(origins.text, zones.edits(0)),
     workers: revealer.workers,
     data: revealer.data,
     listed: [...revealer.listed],
@@ -992,9 +1037,19 @@ function assignsToEnum(source: string) {
     return "";
   });
   if (!members.size) return false;
+  if (storesThroughAlias(rest, members)) return true;
   return rest
     .matchAll(/(?<![\w$])((?:\\u\{\w+\}|[\w$])+)(?:\.((?:\\u\{\w+\}|[\w$])+)|\[["`](.*?)["`]\])/g)
     .some(([, name, key, quoted]) => members.has(`${name}.${decode(key ?? quoted)}`));
+}
+async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOptions, lessons: Lessons) {
+  for (let paths = new Set<string>(); ;) {
+    const ways = Order.waysIn(made.source, made.metafile!, entry);
+    if (ways.isSubsetOf(paths)) return made;
+    lessons.kept = { paths: (paths = paths.union(ways)), contents: contentsOf(made.metafile!) };
+    // It has files that the bundler did not look at before.
+    made = await bundle(entry, options.assetNaming, lessons).catch(() => made);
+  }
 }
 /** The linker takes a program that could tell a bundle from Bun's loader, or that the bundler refuses. */
 async function combine(entry: string, options: FlattenOptions) {
@@ -1014,7 +1069,10 @@ async function combine(entry: string, options: FlattenOptions) {
       } catch (error) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
-    return { ...load(await bundling, entry), warnings: warningsIf(false) };
+    return {
+      ...load(await withCyclesInOrder(await bundling, entry, options, lessons), entry),
+      warnings: warningsIf(false),
+    };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
   // The bundler lets a bad pattern through.
@@ -1074,6 +1132,7 @@ export async function flatten(
   // These settings have their defaults in a program that does not spell them.
   if (open && options.allowCodeFromDisk)
     mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
+  if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   return { source: withDefaultMode(flat, files.origins), ...files };
 }

@@ -43,6 +43,7 @@ function listenersChanged(target) {
 function abortSignal(signal, reason) {
   "use shared";
   if (signal.$$aborted) return;
+  if (signal.$$listeners.length || signal.$$isSource) $needStack();
   (markAborted(signal, reason), announceAbort(signal));
   if (signal.$$isSource) announceDependents(signal);
 }
@@ -258,6 +259,8 @@ function setAwaited(signal, isAwaited) {
 HOST["AbortSignal.timeout"] = function timeout(delay) {
   if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)) || graphOf($c_dyn_context()))
     return forward(timeout, this, delay);
+  // A time stays until it is due, which may take days. The engine forgets that of a signal that is gone.
+  if (deadlines.length > 2 ** 23) return forward(timeout, this, delay);
   const [signal, time] = [newSignal(false, undefined), dueIn($max(delay | 0, 1)) - lostTime];
   [signal.$$deadline, signal.$$timeoutContext, signal.$$isAwaited] = [time, $c_dyn_context(), false];
   return (addDeadline(time), signal);

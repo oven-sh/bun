@@ -44,16 +44,29 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["timeout-recursions", "--without inference --sealed"],
     ["timeout-sparse", "--without closed,parts --check"],
     ["timeout-sparse", "--without inference"],
+    ["timeout-waiting", "--without closed,parts"],
+    ["timeout-waiting", "--without inference"],
+    ["timeout-waiting", "--without inference --sealed"],
     ["default-realms", "--without closed --check"],
     ["default-realms", "--without inference"],
     ["default-realms", "--without inference --sealed"],
     ["origins", "--without closed --check"],
     ["origins", "--without inference"],
     ["origins", "--without inference --sealed"],
+    ["no-calls", "--without closed,parts"],
+    ["no-calls", "--without inference"],
+    ["waiters", "--without inference"],
+    ["waiters-realms", "--without inference"],
+    ["kept-copies", "--without closed,parts --check"],
+    ["kept-copies", "--without inference"],
+    ["kept-copies", "--without inference --sealed"],
+    ["added-properties", "--without closed,parts --check"],
+    ["added-properties", "--without inference"],
     ["keys", "--without closed --check"],
     ["keys", "--without inference --check"],
     ["edges", "--without closed --check"],
     ["edges", "--without inference"],
+    ["last-cycle", "--without inference"],
     ["reparenting", "--without closed --check"],
     ["reparenting", "--without inference"],
     ["above-process", "--without inference"],
@@ -61,16 +74,27 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["recompiled", "--without closed,parts"],
     ["recompiled", "--without inference"],
     ["recompiled", "--without inference,system"],
+    ["stopped-aborts", "--without closed,parts"],
+    ["stopped-aborts", "--without inference"],
+    ["stopped-aborts", "--without inference,system"],
+    ["endless-events", "--without closed,parts"],
+    ["endless-events", "--without inference"],
+    ["endless-events", "--without inference,system"],
     ["restored", "--without closed,parts"],
     ["restored", "--without inference"],
     ["replaced-globals", "--without closed,parts"],
     ["replaced-globals", "--without inference"],
+    ["joint", "--without closed,parts"],
+    ["joint", "--without inference"],
     ["depths", "--without closed --check"],
     ["depths", "--without inference"],
     ...(isASAN ? [] : [["garbage", "--without closed"]]),
     ["ids", "--without parts --check"],
     ["ids", "--without closed"],
     ["ids", "--without inference"],
+    ["dead-keys", "--without parts"],
+    ["joint-closed", "--without parts"],
+    ["joint-closed", "--without inference"],
     ["other-decoder", "--without parts"],
     ["other-decoder", "--without parts,closed"],
     ["plugins", "--without parts"],
@@ -101,15 +125,39 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     expect(await run(exe)).toEqual(expected);
   });
 
+  test("a program stays closed though it allows code from disk", async () => {
+    using directory = tempDir("bun-static-found", { "main.mjs": `new HTMLRewriter().list = [process.argv.length];` });
+    const flags = ["-o", `${directory}/main`, "--allow-code-from-disk"];
+    const { stdout, stderr, exitCode } = await run(
+      bunExe(),
+      join(import.meta.dir, "../cli.ts"),
+      `${directory}/main.mjs`,
+      ...flags,
+    );
+    expect(stdout + stderr).not.toContain("dynamic");
+    expect(exitCode).toBe(0);
+  });
+
   test.each(["parts", "inference"])("code from disk may set a timeout, without %s", async mode => {
     using directory = tempDir("bun-static-found", {
-      "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1);`,
+      "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1, {
+        empty() { for (;;); },
+        sums() { for (let n = 0, sum = 0, list = new Float64Array(8); sum >= 0; n++) sum += list[n & 7]; },
+        scans() { for (let list = [1, 2]; list[0]; ) for (let n = 0; n < list.length; n++) list[n] |= n; },
+        returns() { const list = [1, 2]; for (let n = 0; n < list.length; n++) n -= list[0]; },
+        forgets() { let n = 0, sum = 0; while (n < process.argv.length) sum++; },
+        nests() { let n = 0; for (;;) while (n < 2) n++; },
+        follows() { for (let n = 0; n < 2; n++); for (;;); },
+        tail: function again(n = 0) { return again(n ^ 1); },
+        catches() { for (;;) try { for (;;); } catch {} },
+        recurs: () => (function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); })(100),
+      });`,
       "plugin.mjs": `import { runInNewContext } from "node:vm";
-        export default next => {
-          for (const code of ["for (;;);", "for (;;) next(1);"])
+        export default (next, endless) => {
+          for (const code of ["for (;;);", "for (;;) next(1);", ...Object.keys(endless).map(name => name + "()")])
             try {
               console.log(runInNewContext("next(1)", { next }, { timeout: 60_000 }));
-              runInNewContext(code, { next }, { timeout: 20 });
+              runInNewContext(code, { next, ...endless }, { timeout: 20 });
             } catch (error) {
               console.log(error.code);
             }
@@ -119,7 +167,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     const flags = ["-o", exe, "--without", mode, "--allow-code-from-disk"];
     expect(await run(bunExe(), cli, `${directory}/program/main.mjs`, ...flags)).toMatchObject({ exitCode: 0 });
     expect(await run(exe, `${directory}/plugin.mjs`)).toMatchObject({
-      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(2),
+      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(12),
       stderr: "",
       exitCode: 0,
     });

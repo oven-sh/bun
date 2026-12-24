@@ -40,14 +40,14 @@ static u32 move_fence(P cell) {
 static void review_fences(Marker& m) {
   std::erase_if(*fences, [&](auto& entry) {
     check_fence(entry.first, entry.second);
-    return entry.first - HEAP < HEAP_END - HEAP && (m.reason & MOVING || m.is_dead(start_of_cell(entry.first)) || !stress.below(4));
+    return entry.first - HEAP < heap_end() - HEAP && (m.reason & MOVING || m.is_dead(start_of_cell(entry.first)) || !stress.below(4));
   });
 }
 // The stack of text.h has little more room than was reserved, and starts anew whenever it is empty.
-constexpr u64 FENCED_TEXT = 2 * MAX_LENGTH + FENCE;
+constexpr u64 FENCED_TEXT = (1ul << 32) + FENCE;
 static void fence_text(u64 length) {
   u64 used = std::min(text_capacity, length);
-  text_capacity = i64_min(length + stress.below(1 << stress.below(11)), MAX_LENGTH - 1);
+  text_capacity = i64_min(length + stress.below(1 << stress.below(11)), TOO_LONG - 1);
   set_fence(text, 2 * used, 2 * text_capacity, FENCED_TEXT);
 }
 

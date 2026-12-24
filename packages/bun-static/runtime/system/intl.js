@@ -406,7 +406,10 @@ $provideLazily("Intl.ListFormat", () =>
       const items = $itemsForCaller(given, item => typeof item !== "string");
       if (items.some(item => typeof item !== "string" || item.includes("\0")))
         return new ($inEngine("Intl.ListFormat"))(locale, options).format(items);
-      return $sys.icuFormatList(locale, LISTS.indexOf(options.type ?? LISTS[0]), widthOf(options), items.join("\0"));
+      return (
+        $sys.icuFormatList(locale, LISTS.indexOf(options.type ?? LISTS[0]), widthOf(options), items.join("\0")) ??
+        new ($inEngine("Intl.ListFormat"))(locale, options).format(items)
+      );
     },
     resolvedOptions: ({ locale, options: { type = LISTS[0], style = "long" } }) => ({ locale, type, style }),
   }),
@@ -470,7 +473,9 @@ class Segments {
     const input = this.#input;
     const isWords = this.#isWords;
     let index = from;
-    for (const signed of $sys.icuBreaks(input.slice(from, to), isWords)) {
+    const breaks = $sys.icuBreaks(input.slice(from, to), isWords);
+    if (!breaks) throw new RangeError("Out of memory");
+    for (const signed of breaks) {
       const end = from + Math.abs(signed);
       const segment = input.slice(index, end);
       list.push(isWords ? { segment, index, input, isWordLike: signed > 0 } : { segment, index, input });
@@ -502,11 +507,13 @@ class Segments {
       const middle = (low + high + 1) >> 1;
       list[middle].index > at ? (high = middle - 1) : (low = middle);
     }
-    return list[low];
+    return { ...list[low] };
   }
+  /** The program may change what it gets, so each iterator has a list of its own. */
   [Symbol.iterator]() {
-    const items = this.#cover(0);
-    return this.#end < this.#input.length ? $prelude.segmentSteps(items, () => this.#cover(this.#end)) : items.values();
+    const own = new Segments(this.#input, this.#isWords);
+    const items = own.#cover(0);
+    return own.#end < own.#input.length ? $prelude.segmentSteps(items, () => own.#cover(own.#end)) : items.values();
   }
 }
 delete Segments.prototype.constructor;

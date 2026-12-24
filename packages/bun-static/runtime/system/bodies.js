@@ -2,7 +2,7 @@
 // Spelled: \b(Request|Response)\b
 
 // prettier-ignore
-const { OURS, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
+const { OURS, bytesIn, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
 const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, initOf } = require("./headers");
 const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
@@ -285,12 +285,20 @@ function makeRealResponse() {
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }
+let engineServes = false;
+const noteServerOfEngine = () => void (engineServes = true);
+/** A copy here would be copied again. */
+const isTooLargeToMove = body => $isObject(body) && (bytesIn(body) ?? $hugeBytes(body))?.length >= 2 ** 24;
 let stateOfResponse;
 class Response {
   #state;
   constructor(body = undefined, init) {
     if (body === OURS) this.#state = init;
-    else if (isBodyForEngine(body) || (init != null && !$isObject(init)))
+    else if (
+      (isBodyForEngine(body) && !$hugeBytes(body)) ||
+      (engineServes && isTooLargeToMove(body)) ||
+      (init != null && !$isObject(init))
+    )
       return constructInEngine(Response, new.target, [body, init]);
     else this.#state = newReply(body, init);
     $prelude.crossesAs(this, makeRealResponse);
@@ -611,4 +619,4 @@ $provide("Request", Request);
 $provide("Response", Response);
 // prettier-ignore
 module.exports = { NULL, EMPTY, TEXT, BYTES, BLOB, STREAM, USED, FAILED, Request, Response, stateOfRequest, stateOfResponse, pristineState, isMessageOfEngine,
-  receivedRequest, receivedResponse, cloneAs, requestWithAnyURL, setURLOfResponse, arrivalOf, answerOf, bodyOf, knownMethod, methodFrom, choiceOf, fieldsOfOption };
+  receivedRequest, receivedResponse, cloneAs, requestWithAnyURL, setURLOfResponse, arrivalOf, answerOf, bodyOf, knownMethod, methodFrom, choiceOf, fieldsOfOption, noteServerOfEngine };

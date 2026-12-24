@@ -49,6 +49,21 @@ const SETTINGS = `
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
+  test("namespaces, and what follows a dead zone in a large program", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `if (process.env.COLOR) console.log("color"); import("./user.js").then(user => console.log(user.show()));`,
+      "user.js": `import * as all from "./all.js"; import { text } from "./long.js";
+        const names = Object.keys(all);
+        function size(reads) { return reads ? late.length + later.length : 0; }
+        const early = size(false), late = [early], later = names.concat(late), table = new Map([[1, size(true)]]);
+        export const show = () => [table.get(1), text.length].join();`,
+      "all.js": "export const a = [1], b = [2];",
+      "long.js": `export const text = "${Buffer.alloc(1_100_000, "a")}";`,
+    });
+    await build(directory, ...CARELESS);
+    await agrees(directory);
+    expect(Object.keys(await left(directory)).filter(name => name !== "<statement>")).toEqual([]);
+  });
   test("syncBuiltinESMExports only leaves the declarations that use a named import", async () => {
     const files = Array.from({ length: 30 }, (_, n) => [
       `m${n}.js`,

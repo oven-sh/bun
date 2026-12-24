@@ -33,7 +33,7 @@ function bytesOfDataView(w: Writer, self: Value, need: Need) {
   const word = (base: Line, offset: number) => w.load("Load w", base, offset, PLACE.fixed);
   w.needTag(self, TAG.object, need);
   need(w.op("Equal", word(o, 4), word(w.int(RUNTIME["&state.data_view_shape"]), 0)));
-  const line = w.load("Load i", w.op("ZExt32", word(o, 12)), 0, PLACE.fixed);
+  const line = w.load("Load i", w.load("LoadSlots", o, 12, PLACE.fixed), 0, PLACE.fixed);
   return (w.needTag({ type: ANY, rep: "V", line }, BYTES, need), line);
 }
 
@@ -77,7 +77,7 @@ export function accessOf(w: Writer, shortcut: string, self: Value, args: Value[]
     const bytes = ofBuffer ? (w.needTag(self, BUFFER, need), w.as(self, "V")) : bytesOfDataView(w, self, need);
     const n = w.index(bytes, position, need);
     if (size > 1) w.index(bytes, { type: INT, rep: "I", line: w.op("Add", n, w.int(size - 1)) }, need);
-    const at = w.op("Add", w.op("ZExt32", w.load("Load w", bytes, 8, PLACE.fixed)), n);
+    const at = w.op("Add", w.load("Load i", bytes, 8, PLACE.fixed), n);
     const access = (isLittle: boolean) => () => {
       if (!writes) return w.as(read(at, isLittle, need), "V");
       write(at, isLittle, need);

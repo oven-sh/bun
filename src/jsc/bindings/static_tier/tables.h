@@ -6,7 +6,7 @@
 
 enum TableKind { MAP_TABLE, SET_TABLE, WEAK_MAP_TABLE, WEAK_SET_TABLE };
 constexpr u32 MAX_UNINDEXED = 8;
-#define TABLE_SIZE(t) ((Body*)((t) + 16))->slots
+#define TABLE_SIZE(t) ((Body*)((t) + 16))->slots.word
 // 0 until there is an iterator, and 1 until an entry has moved. Then a list of the first serial numbers, and the rest count up from its last.
 #define SERIALS(t) ((Body*)((t) + 16))->proto
 INLINE i64 serial_of(V t, u64 n) {
@@ -139,23 +139,31 @@ static void remove_entry(V t, P at, u32 width) {
   if (width) part_store(P_V(at) + 8, 0);
 }
 // The young and the old ones. Only these tell one from a cell that is not filled yet.
-static Vector weak_tables_made[2];
+static VectorOf<R> weak_tables_made[2];
 template<Home home = IN_HEAP> INLINE V empty_table(u32 kind, u64 values) {
   V t = new_list<home>(values + 1);
-  ((Sequence*)t)->data += 8, EXTRA(t) -= 4, PRINTS(t) = 0;
+  shift_data(t, 8), EXTRA(t) -= 4, PRINTS(t) = 0;
   if (kind >= WEAK_MAP_TABLE && home == IN_HEAP) vector_push(weak_tables_made, t);
   return LAYOUT(t + 16) = kind >= WEAK_MAP_TABLE ? parts.weak_table_shape : REALM->empty_shape, t;
 }
+constexpr u64 MAX_TABLE_ROOM = MAX_LENGTH / 8;
+// With fewer holes, it would be rebuilt over and over. Bun's tables end earlier.
+INLINE B is_at_its_end(V t) { return UNLIKELY(TABLE_SIZE(t) > MAX_TABLE_ROOM / 8 * 7); }
+// Of a full one. It may collect.
+RARE B cannot_grow(V t, u64 width) {
+  u64 room = std::bit_ceil(TABLE_SIZE(t) * 3ul / 2 + 1);
+  return is_at_its_end(t) || (room > room_in(t, width) && exceeds_limit((room << width) + room));
+}
 // Stray words often hit the storage of a long table, and the gaps that it leaves are too short for the next. So it grows in place or is freed at once.
 template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
-  u64 width = width_of(kind), room = std::bit_ceil(std::max(wanted, 4ul));
-  if (room > MAX_LENGTH / 8) die("out of memory: too many entries");
+  u64 width = width_of(kind), room = std::bit_ceil(std::clamp(wanted, 4ul, MAX_TABLE_ROOM));
   V old = FIELD(o, 0);
+  if (old && is_at_its_end(old)) die("out of memory: too many entries");
   // A cache gets here over and over. An iterator only needs the serial numbers of the old table, so that may hand over its storage.
   B reuses = old >= HEAP + program.heap_size && room == room_in(old, width) && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
   if (!reuses) collect_before((8 * room << width) + 8 * room);
   // This may collect, so it comes before two tables have one storage.
-  V serials = old ? SERIALS(old) : 0;
+  V serials = old ? SERIALS(old) : R(0);
   if (serials && TABLE_SIZE(old) < LEN(old) >> width) {
     serials = new_list(TABLE_SIZE(old) + 1);
     for (u32 n = 0; n <= LEN(old); n += 1 + width) if (n == LEN(old) || ELEMENT(old, n) != HOLE) part_push(serials, i64_V(serial_of(old, n >> width)));
@@ -165,7 +173,7 @@ template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
     // It may be long until the entries reach the old index.
     if (is_long && room > room_in(old, width) && (reuses = grow_in_place(DATA(old), (8 * room << width) + 8 * room)))
       advise((u64)index_in(old), (u64)index_in(old) + 8ul * room_in(old, width), MADV_DONTNEED);
-    ((Sequence*)t)->data = P_R(reuses ? DATA(old) : alloc((8 * room << width) + 8 * room));
+    point_data(t, reuses ? DATA(old) : alloc((8 * room << width) + 8 * room));
     EXTRA(t) = room << width << 2 | OWNS_DATA, TABLE_WIDTH(t) = width;
     memset(index_in(t), 0, 8 * room);
   }
@@ -173,7 +181,7 @@ template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
   for (u32 n = 0; old && n < LEN(old); n += 1 + width)
     if (V key = ELEMENT(old, n), value = ELEMENT(old, n + width); key != HOLE) ELEMENT(old, n) = ELEMENT(old, n + width) = 0, width ? append_entry(t, key, value, 1) : append_entry(t, key, 0, 0);
   if (is_long && !reuses) array_free(V_P(old));
-  if (reuses || is_long) LEN(old) = EXTRA(old) = 0, ((Sequence*)old)->data = old + 40;
+  if (reuses || is_long) LEN(old) = EXTRA(old) = 0, point_data(old, old + 40);
   return set_field(o, 0, t), t;
 }
 OUTLINE V rebuild_long_table(V o, u32 kind, u64 wanted) { return replace_table<true>(o, kind, wanted); }
@@ -190,7 +198,7 @@ INLINE V put_entry_of(V o, u32 kind, V key, V value, B refuses = false) {
   if (!t) set_field(o, 0, t = width_of(kind) ? empty_table(kind, 8) : empty_table(kind, 4));
   else if (P at = search_table(t, key, width_of(kind))) return width_of(kind) && part_store(P_V(at) + 8, value), o;
   if (UNLIKELY(LEN(t) == EXTRA(t) >> 2)) {
-    if (refuses && TABLE_SIZE(t) + TABLE_SIZE(t) / 2 >= MAX_LENGTH / 8) return 0;
+    if (refuses && UNLIKELY(TABLE_SIZE(t) > 1 << 17) && cannot_grow(t, width_of(kind))) return 0;
     t = rebuild_table(o, kind, TABLE_SIZE(t) == MAX_UNINDEXED ? 4 * MAX_UNINDEXED : TABLE_SIZE(t) + TABLE_SIZE(t) / 2 + 1);
   }
   return append_entry(t, key, width_of(kind) ? value : 0, width_of(kind)), o;
@@ -207,12 +215,12 @@ OUTLINE V put_or_throw(SIX) {
 enum TableOp { TABLE_GET, TABLE_HAS, TABLE_PUT, TABLE_DELETE, TABLE_CLEAR, TABLE_COUNT, TABLE_KEYS, TABLE_VALUES, TABLE_ENTRIES, TABLE_STEP, TABLE_FIRST };
 enum { CURSOR_OWNER, CURSOR_TABLE, CURSOR_PLACE };
 // The last slot of an iterator, which passes for a number.
-struct __attribute__((may_alias)) Place { u32 at; u8 op, width; };
+struct __attribute__((may_alias)) Place { u32 at; u8 unused, op, width; };
 constexpr u64 CURSOR_SIZE = 20 + 3 * 8;
 INLINE V cursor_at(P at, V o, u64 op, u64 width) {
   // In a table that has had an iterator before, the first step is like any other.
   V t = FIELD(o, 0);
-  return object_at(at, shapes.cursor, 3, with(o, t && SERIALS(t) ? t : 0, (op | width << 8) << 32), width ? parts.cursor_prototype : parts.set_cursor_prototype);
+  return object_at(at, shapes.cursor, 3, with(o, t && SERIALS(t) ? t : 0, (op | width << 8) << 40), width ? parts.cursor_prototype : parts.set_cursor_prototype);
 }
 template<Home home = IN_HEAP> INLINE V on_table(u32 op, u32 kind, V o, V key, V value) {
   V t = FIELD(o, 0), width = width_of(kind);
@@ -240,7 +248,7 @@ template<V pair(V, V) = array_of<V, V>> static V step_cursor(V cursor) {
     for (u32 high = old ? LEN(t) >> place.width : 0; low < high;)
       if (u32 middle = (low + high) / 2; serial_of(t, middle) < serial_of(old, place.at >> place.width)) low = middle + 1;
       else high = middle;
-    place.at = low << place.width, SERIALS(t) = SERIALS(t) ?: 1, set_field(cursor, CURSOR_TABLE, t);
+    place.at = low << place.width, SERIALS(t) = SERIALS(t) ?: R(1), set_field(cursor, CURSOR_TABLE, t);
   }
   // It may be a queue.
   if (UNLIKELY(!place.at && t && LEN(t) > 128 && ELEMENT(t, 0) == HOLE) && !is_prebuilding) {
@@ -373,7 +381,7 @@ template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   return keep(items), o;
 }
 template<TableKind kind> static V new_table(SIX) {
-  NEED(state.call >> 32 == f);
+  NEED(new_target() == f);
   if (a >= 2) TAIL filled_table<kind>(f, self, a, b, c, d);
   return new_object(shapes.tables[kind], 1, with(0ul), (&parts.map_prototype)[kind]);
 }
@@ -395,7 +403,7 @@ MAKER(from_entries) {
   return o;
 }
 template<TableKind kind> static V owned_table(SIX) {
-  NEED(state.call >> 32 == f);
+  NEED(new_target() == f);
   if (a >= 2) TAIL filled_table<kind, IN_REGION>(f, self, a, b, c, d);
   return new_object<IN_REGION>(shapes.tables[kind], 1, with(empty_table<IN_REGION>(kind, MAX_UNINDEXED << width_of(kind))), (&parts.map_prototype)[kind]);
 }

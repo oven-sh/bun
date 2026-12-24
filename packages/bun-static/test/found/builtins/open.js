@@ -177,3 +177,35 @@ check("from collects first", () => {
     x => step("f"),
   ).join();
 });
+check("a typed array hides the elements of its prototypes from a loop", () => {
+  const view = Object.setPrototypeOf(new Uint8Array(one), { 0: 0, 1: 1, "-1": 2, 1.5: 3, name: 4 });
+  for (const o of [view, Object.create(view)]) for (const key in o) step(key);
+});
+for (const x of [{}, one]) check("an heir of a function is no class", () => x instanceof Object.create(fail));
+for (const [make, ...uses] of [
+  [() => new Date(one), o => o.getTime(), o => o.setFullYear(2000), o => +o, o => JSON.stringify(o), o => new Date(o)],
+  [
+    () => new URL("http://host/?a=" + one),
+    o => o.href,
+    o => o.host,
+    o => o.searchParams,
+    o => (o.hash = "a"),
+    o => (o.href = "a:b"),
+  ],
+  [() => new URLSearchParams("a=" + one), o => o.get("a"), o => o.size, o => o.append("b", "c"), o => [...o]],
+  [() => new AbortController(), o => o.signal, o => o.abort()],
+  [() => new Intl.Collator("en"), o => o.compare],
+])
+  for (const use of uses) {
+    const real = make();
+    for (const o of [real, Object.create(real), real])
+      check("an heir is no " + real.constructor.name, () => typeof use(o));
+  }
+for (const x of ["ab", "ab".repeat(20), 12345678])
+  for (const key of [one, 7, "length"])
+    for (const store of [o => (o[key] = 5), o => Reflect.set(o, key, 5, o), o => Reflect.set(o, key, 5, {})])
+      for (const heirOf of [o => o, Object.create, o => Object.create(Object.create(o, { 1: {} }))])
+        check("an heir may shadow the character of a string", () => {
+          const o = heirOf(Object.defineProperty(Object(x), 7, {}));
+          return [store(o), o[key]].join();
+        });

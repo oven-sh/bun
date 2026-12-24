@@ -17,8 +17,12 @@ namespace Bun::StaticTier::Natives::Services {
 
 static Value textFrom(auto f)
 {
-    Vector<char16_t, 64> out;
-    return U_SUCCESS(callBufferProducingFunction(f, out)) ? Value(String(StringImpl::create8BitIfPossible(out.span()))) : Value();
+    Vector<char16_t, 64> out(64);
+    UErrorCode error = U_ZERO_ERROR;
+    int32_t length = f(out.mutableSpan().data(), out.size(), &error);
+    if (error == U_BUFFER_OVERFLOW_ERROR && out.tryGrow(length))
+        length = f(out.mutableSpan().data(), length, &(error = U_ZERO_ERROR));
+    return U_SUCCESS(error) ? Value(String(StringImpl::create8BitIfPossible(out.span().first(length)))) : Value();
 }
 static UErrorCode prepareICU()
 {
@@ -30,6 +34,8 @@ static UErrorCode prepareICU()
 
 static Value icuChangeCase(StringView text, std::string locale, bool isUpper)
 {
+    if (!WTF::isValidCapacityForVector<char16_t>(text.length()))
+        return {};
     return textFrom([&](char16_t* to, int32_t room, UErrorCode* error) { return (isUpper ? u_strToUpper : u_strToLower)(to, room, text.upconvertedCharacters(), text.length(), locale.c_str(), error); });
 }
 
@@ -85,6 +91,12 @@ static Value icuOpenCollator(std::string locale, unsigned sensitivity, bool isNu
 static Value icuCollate(uint64_t id, StringView a, StringView b)
 {
     auto* collator = Handles<UCollator*>::get(id);
+    if (collator && !WTF::isValidCapacityForVector<char16_t>(std::max(a.length(), b.length()))) [[unlikely]] {
+        std::u16string first(a.length(), 0), second(b.length(), 0);
+        a.getCharacters(std::span(first));
+        b.getCharacters(std::span(second));
+        return static_cast<int>(ucol_strcoll(*collator, first.data(), a.length(), second.data(), b.length()));
+    }
     return collator ? Value(static_cast<int>(ucol_strcoll(*collator, a.upconvertedCharacters(), a.length(), b.upconvertedCharacters(), b.length()))) : Value();
 }
 

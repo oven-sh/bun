@@ -37,7 +37,7 @@ struct DataComparison {
   static Result bytes(P a, P b) {
     R proto = body_of(a)->proto;
     B are_plain = proto == body_of(b)->proto && is_builtin(proto) && has_only_slots(a) && has_only_slots(b);
-    return are_plain && LEN(a) && LEN(a) == LEN(b) && !memcmp(DATA(a), DATA(b), LEN(a)) ? EQUAL : UNKNOWN;
+    return are_plain && LEN(a) && LEN(a) == LEN(b) && !memcmp(BYTES_OF(a), BYTES_OF(b), LEN(a)) ? EQUAL : UNKNOWN;
   }
   static Result dates(P a, P b) {
     if (shape_of(a) != shape_of(b) || shape_of(a)->count != 1 || !has_only_slots(a)) return UNKNOWN;

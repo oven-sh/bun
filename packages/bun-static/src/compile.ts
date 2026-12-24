@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -60,6 +61,7 @@ import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
+import { addSegments, bindAtOnce, keepVersions } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
@@ -377,7 +379,12 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
+  const wantsParts =
+    options.noFunctionNames ||
+    options.record ||
+    options.profile ||
+    options.sealed ||
+    options.without?.includes("inference");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
   const wantsClosed = options.strict || signatures || options.without?.includes("parts") || refusesSystem(options);
@@ -504,6 +511,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
   const quotes = new QuoteTable();
   const {
     code: inferred,
+    sites,
     live,
     starts,
   } = linkProcedures([await assembling], order, (address, note) => {
@@ -530,6 +538,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     {
       data,
       code,
+      sites,
       notes: Buffer.alloc(0),
       kinds: emitter.image.kinds(data.length),
       live: live.finish(),
@@ -560,7 +569,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 56)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -578,16 +587,24 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  function write(plansReads: number) {
+  function write(plansReads: number, isComplete = false) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
+    fields.fill(0, 32);
+    if (isComplete) {
+      bindAtOnce(fd);
+      keepVersions(fd, at + name.length + fields.length, 64);
+      const code = size + padding.length + image[0].length + image[1].length;
+      const loaded = addSegments(fd, at, [size + padding.length, code, code + fieldOf(image, "code_size")], alignment);
+      loaded.forEach((value, n) => fields.writeBigUInt64LE(BigInt(value), 40 + 8 * n));
+    }
+    writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
   write(0);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
-  return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+  return () => write(fieldOf(image, "reads") ? 1 + +mapsByPage : 0, true);
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */
@@ -676,9 +693,12 @@ async function buildEngine(
   const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
   if (given.isRepeated) rmSync(home, { recursive: true, force: true });
   const copying: Promise<unknown>[] = [];
-  const write = (name: string, contents: string | Buffer | Blob) => {
+  // AOT embeds the time of each asset. A copy has that of its original, and a directory the latest of its files.
+  const times = new Map<string, number>();
+  const write = (name: string, contents: string | Buffer | Blob, time = 0) => {
     const path = resolve(home, name);
     mkdirSync(dirname(path), { recursive: true });
+    for (let at = path; at.startsWith(home); at = dirname(at)) times.set(at, Math.max(time, times.get(at) ?? 0));
     return (
       typeof contents === "string" || Buffer.isBuffer(contents)
         ? writeFileSync(path, contents)
@@ -766,7 +786,7 @@ async function buildEngine(
   for (const [path, hasContents] of data) {
     const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
     if (name === script) continue;
-    write(name, hasContents ? Bun.file(path) : "");
+    hasContents ? write(name, Bun.file(path), statSync(path).mtimeMs) : write(name, "");
     if (hasContents) await copying.pop();
     roots.add(`--asset=${join(home, name.split("/")[0])}`);
   }
@@ -805,8 +825,10 @@ async function buildEngine(
     ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
     ...ordering,
   ];
-  const build = (...naming: string[]) =>
-    compileWithRuntime(
+  function build(...naming: string[]) {
+    // Half a millisecond survives the conversion to seconds.
+    for (const [path, time] of times) utimesSync(path, 0, (Math.floor(time) + 0.5) / 1000);
+    return compileWithRuntime(
       [
         ...(unwrapped.length ? [`--root=${home}`] : []),
         ...(hasOtherCode ? GIVEN_FLAGS : [`--loader=${extname(script)}:js`]),
@@ -821,6 +843,7 @@ async function buildEngine(
       given.noFunctionSource ? dirname(home) : undefined,
       given.check,
     );
+  }
   progress("starts on the engine");
   const hasFiles = hasOtherCode || namesFiles || files.size || roots.size || forks.size || libraries.length;
   const copied = !hasFiles && !options.length && !given.check && copyEngine(file, script, bridge);

@@ -8,7 +8,7 @@ import { RUNTIME } from "../runtime";
 import { translate, withAddresses, type Procedure, type Translated } from "./assemble";
 import { FIRST_FUNCTION, positionOfId } from "./outline";
 import type { Profile } from "./profile";
-import { findRelocations, madeUpAddresses, relocate, sharesCard } from "./relocations";
+import { findRelocations, relocate, sampleAddresses, sharesCard } from "./relocations";
 import type { Description } from "./worker";
 
 export interface Precompiled {
@@ -143,7 +143,7 @@ export class BatchReader {
     const own = Int32Array.from(this.#positions, position => addresses[position]);
     const again = [...this.#taken.values()].filter(
       ({ links, distinct, whole, relocations }) =>
-        links.some(link => own[link] < RUNTIME.IMAGE) ||
+        links.some(link => own[link] >>> 0 < RUNTIME.IMAGE) ||
         ![distinct, links.length].includes(countDistinct(links, own)) ||
         sharesCard(relocations, own) ||
         !relocate(whole.code, relocations, own),
@@ -165,8 +165,6 @@ export class BatchReader {
   }
 }
 
-/** Sets of addresses besides the real ones. */
-const SEEDS = [1, 2, 3];
 export class BatchWriter {
   #emitted: ({ id: number; parts: number[] } & Pick<StoredProcedure, "description" | "links" | "groups">)[] = [];
 
@@ -185,7 +183,7 @@ export class BatchWriter {
   /** Among the real addresses some are equal, and the back end may make use of that. Such a function is left out. */
   finish(procedures: (Procedure & { size: number })[], text: Buffer, real: Int32Array) {
     write(`${this.name}.text`, text.toString("latin1"));
-    const sets = [...SEEDS.map(seed => madeUpAddresses(real.length, seed)), real];
+    const sets = sampleAddresses(real, link => this.batch.links[link][0] === "f");
     const versions = sets.map(some => translate([{ procedures, text: withAddresses(Buffer.from(text), some) }])[0]);
     let at = 0;
     const all = this.#emitted.map(({ id, parts, ...rest }, n) => {

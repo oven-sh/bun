@@ -41,9 +41,11 @@ function run(entry, state) {
   if ($is(words, "typed") && $is(memory, "typed")) $c_wasm_run(entry, words, memory);
   if (words[0]) throwTrap(words);
 }
+const wordAt = (s, at) =>
+  $c_str_code(s, at) | ($c_str_code(s, at + 1) << 8) | ($c_str_code(s, at + 2) << 16) | ($c_str_code(s, at + 3) << 24);
 function writeLong(words, at, x) {
-  words[at] = $c_bytes_get(x.$$value, 0, 4, 0);
-  words[at + 1] = $c_bytes_get(x.$$value, 4, 4, 0);
+  words[at] = wordAt(x.$$value, 0);
+  words[at + 1] = wordAt(x.$$value, 4);
 }
 const readLong = (words, at) => (bigintOfInteger(words[at + 1] | 0) << 32n) | bigintOfInteger(words[at] >>> 0);
 

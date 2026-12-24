@@ -28,6 +28,7 @@ import {
   assemble,
   countLeads,
   packFrames,
+  spellingFor,
   spellingOf,
   translate,
   withAddresses,
@@ -121,6 +122,8 @@ export interface Setup {
   savesProfile: boolean;
   provesAll: boolean;
   hasTimeLimits: boolean;
+  /** Also with LIMITS_FROM_DISK. */
+  mayHaveTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
   addressings: number[];
@@ -130,6 +133,7 @@ export interface Setup {
   checks: boolean;
   /** Whether a note says where its call is in the source. */
   quotes: boolean;
+  hidesNames: boolean;
   without: string[];
 }
 /** For a `PartInfo` of parts.h. */
@@ -303,6 +307,7 @@ function describe(flow: Flow) {
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
   };
+  if (flow.lowering.part.hidesNames) return { description, name: (description.owner.name = "") };
   const symbol = fn.node.parent?.value === fn.node && symbolOfMethod(fn.node.parent);
   if (symbol) return { description, name: `[${symbol.description}]` };
   return { description, name: fn.node.shownName ?? prefixOfName(fn.classNode ?? fn.node) + fn.name };
@@ -333,6 +338,7 @@ function load(start: number, end: number) {
   const part: Part = {
     outline,
     isSystem,
+    countsLoops: !isSystem && setup.mayHaveTimeLimits && !setup.hasTimeLimits,
     textOf,
     constants: new Map(modules.flatMap(n => constantsIn(n, textOf))),
     without: setup.without,
@@ -344,6 +350,7 @@ function load(start: number, end: number) {
     watched: new Map(),
     exposed: new Set([main, ...roots.flatMap(n => (own.has(idOf(n.fn)) ? [] : n.fn))]),
     hidden: new Set(),
+    hidesNames: setup.hidesNames && !isSystem,
     showsPrivate: setup.showsPrivate,
     seesDeaths: setup.seesDeaths,
     // An owned struct cannot have a second reference.
@@ -480,7 +487,8 @@ function emit(key: number, order: string, isDraft: boolean) {
   const needed = new Map<number, number>();
   function need(name: string, group: number) {
     const n = known.getOrInsert(name, known.size);
-    if (n === spellings.length) (spellings.push(spellingOf(n)), result.links.push(name), result.groups.push(UNUSED));
+    if (n === spellings.length)
+      (spellings.push(spellingFor(n, name)), result.links.push(name), result.groups.push(UNUSED));
     if (group < result.groups[n]) result.groups[n] = group;
     return n;
   }
@@ -511,7 +519,7 @@ function emit(key: number, order: string, isDraft: boolean) {
     if (forecasts && d.struct) d.struct = forecast.structOf(id) || d.struct;
     return d;
   };
-  const { reader, writer } = openBatch(key, setup.hasTimeLimits ? "limited" : "code", result);
+  const { reader, writer } = openBatch(key, setup.mayHaveTimeLimits ? "limited" : "code", result);
   reader?.ids.forEach(numberOf);
   for (const [id, depth] of queue) {
     const ready = reader?.take(id, need);
@@ -559,8 +567,9 @@ function emit(key: number, order: string, isDraft: boolean) {
           viewsNear,
           records,
           stops: setup.hasTimeLimits && !part.isSystem,
-          outlastsLimits: setup.hasTimeLimits && part.isSystem,
-          passesStops: setup.hasTimeLimits,
+          polls: setup.mayHaveTimeLimits && !part.isSystem,
+          outlastsLimits: setup.mayHaveTimeLimits && part.isSystem,
+          passesStops: setup.mayHaveTimeLimits,
           checks: setup.checks,
           without,
           isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),

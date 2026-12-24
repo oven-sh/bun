@@ -11,6 +11,7 @@ import {
   keyOf,
   mayPassDense,
   mayStray,
+  mayThin,
   type Arm,
   type Class,
   type Field,
@@ -90,6 +91,7 @@ import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
 import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
 import {
   byteAt,
+  bytesOf,
   CHARACTER_SIZE,
   characterAt,
   charactersOf,
@@ -99,6 +101,7 @@ import {
   hashOfBits,
   hasText,
   HEADER,
+  IN_LINE,
   increase,
   INDICES,
   isInteger,
@@ -151,6 +154,7 @@ import { Turns } from "./turns";
 import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
 import { complaintOf, OFFENDER, quotedNode } from "./wording";
+import { HEAP_FIELDS } from "./words";
 
 /** An expression without side effects. */
 export interface Value {
@@ -216,6 +220,12 @@ export const argument = (n: number, rep: Rep) => shaped(rep, (kind, word) => par
 const pointerTo = (c: Class, code: Node): Value => ({ code, rep: "P", type: T.instanceOf(c) });
 const addressOf = (p: Place) => add(p.base, p.offset);
 const inBounds = (array: Value, index = INDEX) => below(index, lengthOf(array.code));
+/** As in heap.h. */
+function mayBeThin({ code }: Value) {
+  const isNearEnd = (least: number, shift: number) =>
+    and(ge(lengthOf(code), least), ge(add(INDEX, shr(lengthOf(code), shift)), lengthOf(code)));
+  return or(isNearEnd(RUNTIME.MIN_THINNED, 7), isNearEnd(RUNTIME.MAX_PADDED / 4 + 1, 4));
+}
 const hasRoom = (array: Value, index: Node) => below(index, shr(load(EXTRA(array.code)), 2));
 export const isRare = (f: Instance) => hasDirective(f.fn, "use rare");
 const fails = (b: Block) =>
@@ -869,16 +879,11 @@ export class Emitter {
     const operands = measuredOperands(i).map(v => this.value(v));
     if (i.op === "call" || i.op === "new") {
       // The lists are on the heap, which a recursion that passes long ones fills before the stack.
-      // Lists that keep growing do not fit the holes between the earlier ones, and get to its end sooner.
-      const most = Math.floor(0.9 * (2 ** 32 - RUNTIME.HEAP));
-      const fillsHeap = and(
-        or(
-          gt(load(state("used_pages")), most >>> RUNTIME.PAGE_BITS),
-          gt(load(DATA(as(operands[0], "P"))), RUNTIME.HEAP + most),
-        ),
-        below(slot("top", 4), sub(load(state("stack_top")), 2 ** 17)),
-      );
       const count = lengthOf(as(operands[0], "P"));
+      const fillsHeap = and(
+        below(slot("top", 4), sub(load(state("stack_top")), 2 ** 17)),
+        native("lists_fill_heap", count),
+      );
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
       // Other callers stay small enough to be inlined, unless a recursion may go on until one of them throws.
       this.#probesDepth ??=
@@ -902,7 +907,7 @@ export class Emitter {
         unlikely(
           ge(
             lengths.reduce((a, b) => add(a, b), int(0)),
-            T.MAX_LENGTH,
+            this.plan.inference.snapshot.tooLong,
           ),
         ),
       ),
@@ -1001,7 +1006,7 @@ export class Emitter {
   }
   /** Zero while the array is dense. */
   #farLength(array: Value, c: Class) {
-    return place("R", array.code, this.plan.layout(c).far, "far");
+    return place("u32", array.code, this.plan.layout(c).far, "far");
   }
   #length(array: Value, c?: Class): Code {
     const dense = this.made(lengthOf(array.code), "i64");
@@ -1089,7 +1094,9 @@ export class Emitter {
   #replace(at: Place, type: Type, write: Node): Code {
     const old = local("old", at.rep);
     const drop = this.giveUp(this.typed(old, type, at.rep), true);
-    return [drop !== NOTHING && set(old, load(at)), write, drop];
+    // The back end sees that a word of a new object is still zero, but it does not look into a site.
+    const read = () => (at.rep === "R" ? node("WidenCell", "i", [node("NarrowCell", "w", [load(at)])]) : load(at));
+    return [drop !== NOTHING && set(old, read()), write, drop];
   }
   #storeField(object: Value, f: Field, v: Value, fresh = false): Code {
     if (f.external)
@@ -1141,7 +1148,8 @@ export class Emitter {
   }
   #element(array: Value, c: Class, index = INDEX) {
     const heap = c.kind !== "typed" ? "element" : this.#aliased ? "bytes" : "typed";
-    return place(this.plan.elementRep(c), add(load(DATA(array.code)), mul(index, this.#elementSize(c))), 0, heap);
+    const data = c.kind === "typed" ? bytesOf(array.code) : load(DATA(array.code));
+    return place(this.plan.elementRep(c), add(data, mul(index, this.#elementSize(c))), 0, heap);
   }
   #loadElement(array: Value, c: Class, index = INDEX) {
     const at = this.#element(array, c, index);
@@ -1524,7 +1532,7 @@ export class Emitter {
       this.#dispatch(a, i.arms, (arm, array) => body(array, arm.type.cls[0]));
     // A guess that misses has no more use for the index. A negative one is out of bounds either way, as long as the
     // constant limit of lengths is no higher than it is.
-    const isShort = this.#integers?.hits.has(i) && T.MAX_BYTES <= 2 ** 31;
+    const isShort = this.#integers?.hits.has(i) && a.type.cls.every(c => plan.inference.maxLength(c) <= 2 ** 31);
     const index = (v = b, n = this.index(v)) => set(INDEX, isShort && n.op === "SExt32" ? unsigned(low(n)) : n);
     const checkBounds = (array: Value, n = INDEX) => when(unlikely(not(inBounds(array, n))), native("out_of_bounds"));
     const checkedIndex = (array: Value) => [index(), checkBounds(array)];
@@ -1593,8 +1601,7 @@ export class Emitter {
         return this.#ifIntegers(a, a, this.made(this.double(a), "f64"), x => this.made(x, "i64"));
       case "position": {
         if (a.rep === "i64" && a.type.lo >= i.type.lo && a.type.hi <= i.type.hi) return this.result(a);
-        const { maxBytes } = plan.inference.snapshot;
-        const fits = (x: Node) => likely(below(add(x, maxBytes), 2 * maxBytes));
+        const fits = (x: Node) => likely(below(add(x, T.MAX_LENGTH), 2 ** 31 - 1));
         return this.made(
           once(this.#truncated(a), x => choose(fits(x), x, native("num_clamp", this.double(a)))),
           "i64",
@@ -1715,6 +1722,12 @@ export class Emitter {
           if (doubtful.length || !/^(i32|u8)$/.test(rep) || a.type.cls.some(isIrregular))
             return this.made(int(-2), "i64");
           operands.push(int(plan.sizeOf(rep)));
+        }
+        if (i.x === "sort_by_difference") {
+          const reps = new Set(a.type.cls.map(c => (c.kind === "array" && !c.attributed ? plan.elementRep(c) : "")));
+          const form = ["u8", "i32", "N32", "i64", "N", "f64", "V"].indexOf([...reps].join());
+          if (doubtful.length || form < 0) return this.made(NO, "B");
+          operands.push(int(form));
         }
         if (i.x === "str_split") {
           const [c] = a.type.cls;
@@ -1872,7 +1885,13 @@ export class Emitter {
               index(),
               when(
                 inBounds(o),
-                this.#storeElement(o, cls, HOLE),
+                [
+                  this.#storeElement(o, cls, HOLE),
+                  cls.sparse &&
+                    !cls.attributed &&
+                    mayThin(i, cls) &&
+                    when(unlikely(mayBeThin(o)), this.#onFar("thin", o, cls, INDEX)),
+                ],
                 cls.strays && native("stray_set", addressOf(this.#table(o, cls)), as(b, "V"), HOLE.code),
               ),
             ];
@@ -2000,8 +2019,13 @@ export class Emitter {
           ];
           return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
         };
-        const asks = spare === 48 && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths");
-        return asks ? when(native("expects_short_list"), withRoom(16), withRoom(spare)) : withRoom(spare);
+        const asks =
+          (spare === 48 || spare === 32) &&
+          this.instance.fn.prelude &&
+          hasDirective(this.instance.fn, "use expected lengths");
+        if (!asks) return withRoom(spare);
+        const short = when(native("expects_one_element"), withRoom(8), withRoom(16));
+        return when(native("expects_short_list"), short, withRoom(spare));
       }
       case "typed":
         return this.allocate(i.cls!, o => [
@@ -2241,7 +2265,9 @@ export class Emitter {
     return and(unlikely(isLess(STACK_RESERVE)), lacksReserve);
   }
   protected checkStack(i: Instr): Code {
-    return this.plan.recursions.has(i) && when(this.#lacksStack(), this.#throw(call("stack_overflow", [])));
+    if (!this.plan.recursions.has(i)) return false;
+    const stops = !this.instance.fn.prelude && this.plan.inference.snapshot.realm?.__mentions?.limitsFromDisk;
+    return when(or(this.#lacksStack(), stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
   }
   #loops = new Map<Instance, Procedure>();
   /** Stands in for `f` once the stack is deep. See tails.ts. */
@@ -2365,7 +2391,7 @@ export class Emitter {
       this.image.array([...fields, ...element]),
       fields.length | (element.length << 16),
       (c.indexed ? this.#elementSize(c) : 0) | (table << 16),
-      attributes | (c.indexed || table || attributes ? 1 << 16 : 0),
+      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (c.kind === "typed" ? 1 << 24 : 0),
     ];
   }
   /** The start of a `Description`. */
@@ -2437,6 +2463,7 @@ export class Emitter {
       isPlain ? image.array([listed.length, ...listed.map(key => image.key(key))]) : 0,
       attributes ? 0 : guarded,
       guarded,
+      +!c.indexed,
     ];
   }
 
@@ -2473,7 +2500,10 @@ export class Emitter {
     this.unique = new Set(classes.filter(c => this.#mayBeUnique(c)));
     for (const c of classes.filter(c => plan.mayBeOwned(c))) {
       const children = seq(this.#children(pointerTo(c, p), v => this.giveUp(v, true, depth)));
-      const storage = c.indexed && when(ne(bitAnd(load(EXTRA(p)), 1), 0), native("array_free", p));
+      const storage =
+        c.kind === "typed"
+          ? when(ne(bitAnd(load(HEADER(p)), RUNTIME.OWNS_BYTES), 0), native("bytes_free", p))
+          : c.indexed && when(ne(bitAnd(load(EXTRA(p)), 1), 0), native("array_free", p));
       define(`clear${c.id}`, [p, depth], [children, storage], true);
       define(
         `free${c.id}`,
@@ -2526,7 +2556,7 @@ export class Emitter {
     ]);
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
     for (const { at } of stored)
-      if (seedOfInspector() && /^[Niu]\d+$/.test(at.rep))
+      if (seedOfInspector() && /^(N|[Niu]\d+)$/.test(at.rep))
         image.hideFromInspector(Number(at.base.x), plan.sizeOf(at.rep));
       else image.holds(Number(at.base.x), at.rep);
     const [main] = this.#invoke(roots.main, []);
@@ -2567,10 +2597,13 @@ export class Emitter {
       checking: +this.checking,
       tags: plan.tags.size + 16,
       outlines: image.array(outlines),
+      ...HEAP_FIELDS,
       regions_hold: +plan.arena
         .values()
         .some(c => c.attributed || plan.layout(c).table || plan.slots(c).some(s => plan.isTraced(s.type))),
       max_bytes: plan.inference.snapshot.maxBytes,
+      max_position: plan.inference.snapshot.maxPosition,
+      too_long: plan.inference.snapshot.tooLong,
       has_ropes: +!plan.options.without.includes("ropes"),
       descriptions: image.array(descriptions),
       ...image.finish(),

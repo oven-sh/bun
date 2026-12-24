@@ -5,8 +5,9 @@ import { createRequire, isBuiltin } from "node:module";
 import { dirname, join } from "node:path";
 import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
-import { awaitsIn, type Node, type Var } from "../scope";
+import { awaitsIn, isFunction, type Node, type Var } from "../scope";
 import type { Undeclared } from "../sloppy";
+import { unitsIn, unitsReached } from "./awaits";
 import {
   compilerOptionsFor,
   constantOf,
@@ -19,7 +20,7 @@ import {
   typeIn,
   type Request,
 } from "./file";
-import { filesBefore, patchesIn } from "./patches";
+import { filesBefore, patchesCopy, patchesIn } from "./patches";
 import { bareNamesOf } from "./subpaths";
 
 export interface Host {
@@ -89,6 +90,14 @@ export function resolveName(name: string, from: string, isRequired = false) {
     if (!/^[./#]|^file:/.test(name) && !hasPackages(from) && !isLocal()) return;
     return isRequired ? createRequire(from).resolve(name) : Bun.resolveSync(name, dirname(from));
   } catch {}
+}
+
+/** Whether its exports lead to a variable that gets its value behind an await. */
+function exportsLate({ text, body, exports }: File) {
+  const [units, functions] = [unitsIn(text, body), new Set(body.filter(isFunction).map(f => f.start))];
+  const words = [...exports.values()].filter(local => typeof local === "string");
+  const reached = unitsReached([{ names: [], words }], units);
+  return units.slice(units.findIndex(unit => unit.awaits)).some(u => reached.has(u) && !functions.has(u.start));
 }
 
 export class Graph {
@@ -275,8 +284,23 @@ export class Graph {
         if (known.getOrInsertComputed(module, before).has(file)) replaced.getOrInsert(module, new Set()).add(key);
     for (const file of replaced.size ? files : [])
       for (const { kind, target } of file.requests)
-        if (kind === "import" || (kind === "statement" && eager.has(file))) replaced.delete(hostName(target));
+        if (kind === "statement" && eager.has(file)) replaced.delete(hostName(target));
     return replaced;
+  }
+  /** By built-in module that has an import(), the members that the program may replace at any time. */
+  findPatched(replaced: Map<string, Set<string>>) {
+    const files = this.spells(/syncBuiltinESMExports/) ? [] : this.files.filter(file => file.origins);
+    const modules = new Set(
+      files.flatMap(file =>
+        file.requests.flatMap(r => (r.kind === "import" && r.target.format === "host" ? hostName(r.target) : [])),
+      ),
+    );
+    const patched = new Map(
+      replaced.entries().flatMap(([name, keys]) => (modules.has(name) ? [[name, new Set(keys)]] : [])),
+    );
+    for (const { text } of files.filter(file => !patchesCopy(file.path)))
+      for (const [module, key] of patchesIn(text, modules, true)) patched.getOrInsert(module, new Set()).add(key);
+    return patched;
   }
   /** The data of which statements only take members. The rest is not for the executable, so no computed name finds it. */
   findPartial() {
@@ -301,13 +325,28 @@ export class Graph {
     return this.#cyclic.getOrInsertComputed(file, () => reach(next(file), next).has(file));
   }
 
+  /** Whether it matters that a CommonJS file may be imported while it runs. In a package, only its top level counts. */
+  mayBeReentered(file: File) {
+    if (file.format !== "cjs" || file.isOwn) return file.format === "cjs" && this.isCyclic(file);
+    const isOutside = (n?: Node): boolean => !n || (!isFunction(n) && isOutside(n.parent));
+    const next = ({ requests }: File) =>
+      requests.flatMap(r =>
+        r.kind === "statement" || (r.kind === "require" && r.node && isOutside(r.node)) ? r.target : [],
+      );
+    return this.#reentered.getOrInsertComputed(file, () => {
+      const modules = [...reach([file], next)].filter(other => other.format === "esm");
+      return reach(modules, next).has(file);
+    });
+  }
+  #reentered = new Map<File, boolean>();
+
   #nesting?: File[];
-  /** The program's own CommonJS files that may load a module while they are being imported. */
+  /** The CommonJS files that may load a module while they are being imported. */
   get nesting() {
     const required = (file: File) => this.targetsOf(file, "require");
     return (this.#nesting ??= [...new Set(this.files.flatMap(file => this.targetsOf(file, "statement")))].filter(
       file =>
-        file.isOwn &&
+        (file.isOwn || this.mayBeReentered(file)) &&
         file.format === "cjs" &&
         reach([file], required)
           .values()
@@ -353,11 +392,16 @@ export class Graph {
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));
+    // Its own import()s never do.
+    const mayWaitForEntry = () =>
+      imported.has(entry) &&
+      withDependencies(files.flatMap(file => (file === entry ? [] : this.targetsOf(file, "import")))).has(entry) &&
+      exportsLate(entry);
     const isOvertaken = (file: File, n: number) =>
       file.awaits &&
       (required.has(file) ||
         (file === entry
-          ? files.some(other => this.targetsOf(other, "import").includes(entry))
+          ? files.some(other => this.targetsOf(other, "import").includes(entry)) || mayWaitForEntry()
           : this.isCyclic(file) ||
             order.slice(n).some(later => imported.has(later) || !reach([later], awaitedBy).has(file))));
     let end =

@@ -205,7 +205,12 @@ class Printer {
     )
       return false;
     if (x instanceof Date)
-      return $prototypeOf(x) === Date.prototype && x.$$time >= 0 && !ownKeys(x).length && this.date(+x.$$time);
+      return (
+        $prototypeOf(x) === Date.prototype &&
+        (syncDate(x, false), x.$$time >= 0) &&
+        !ownKeys(x).length &&
+        this.date(+x.$$time)
+      );
     const [text, width] = [this.depth === 3 ? this.text : "", this.width];
     if (this.depth === 3) this.text = "";
     const name =

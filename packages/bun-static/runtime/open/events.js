@@ -95,7 +95,8 @@ function moveListeners(target, real, usual, count = 0) {
 }
 function moveEntry(target, entry) {
   const { type, callback, capture, once, passive, resists, signal } = entry;
-  const options = { capture, once, passive, signal: undefined, $kResistStopPropagation: resists };
+  if (resists) return void engine("addResistingListener", target.$$real, type, callback, once);
+  const options = { capture, once, passive, signal: undefined };
   // Otherwise it is about to remove the listener.
   if (
     signal &&
@@ -246,6 +247,8 @@ provideClass(
         !(signal === undefined || isStaticSignal(signal))
       ) {
         if (options?.$kFollows && addAbortAlgorithm(this, callback)) return;
+        if (options?.$kResistStopPropagation)
+          return void engine("addResistingListener", this, type, callback, !!options.once);
         if (arguments.length < 2) return forward(EventTarget.prototype.addEventListener, this);
         return $unsupported("these arguments");
       }
@@ -256,6 +259,7 @@ provideClass(
         once: !!options?.once,
         passive: !!options?.passive,
         signal,
+        target: signal && this,
         resists: !!options?.$kResistStopPropagation,
         follows: options?.$kFollows,
         isRemoved: false,
@@ -263,7 +267,7 @@ provideClass(
       };
       if (signal?.$$aborted || findListener(this, type, callback, entry.capture)) return;
       this.$$listeners.push(entry);
-      if (signal) (signal.$$onAbort ??= new Map()).set(entry, this);
+      if (signal && (signal.$$onAbort ??= new Set()).add(entry).size > 64) dropLostTargets(signal);
       (listenersChanged(this), listenersChanged(signal));
     },
     removeEventListener(type, callback, options = undefined) {
@@ -275,6 +279,8 @@ provideClass(
     },
     dispatchEvent(event) {
       if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null) {
+        // What a listener throws is reported from here, and an overflow in that would end the process.
+        $needStack();
         event.$$event.isTrusted = false;
         const goesOn = dispatch(this, event);
         if (__mentions.vm) stopIfAsked();
@@ -386,7 +392,23 @@ function controllerInEngine(signal) {
   return (moveListeners(signal, real), controller);
 }
 function removeDependents(signal) {
-  if (signal.$$onAbort) for (const [entry, target] of signal.$$onAbort) removeEntry(target, entry);
+  if (signal.$$onAbort) for (const entry of signal.$$onAbort) removeEntry(entry.target, entry);
+}
+let [dependentLimit, dependentPages] = [4096, 1024];
+/** A lasting signal must not keep the targets that it would remove listeners from. */
+function dropLostTargets(signal) {
+  "use shared";
+  "use rare";
+  const entries = signal.$$onAbort;
+  if (entries.size < dependentLimit && $c_dyn_used_pages() < dependentPages) return;
+  // Once the engine has the listeners, the target no longer leads to their entries.
+  const loose = listOnly($any([]));
+  for (const entry of entries) if (!entry.target.$$real) $push(loose, entry);
+  for (const entry of loose) entries.delete(entry);
+  $c_dyn_drop_unheld(loose);
+  for (const entry of loose) if (entry) entries.add(entry);
+  dependentLimit = 2 * entries.size + 64 * $c_dyn_used_pages() + 4096;
+  dependentPages = 2 * $c_dyn_used_pages() + 1024;
 }
 function announceAbort(signal) {
   removeDependents(signal);
@@ -397,6 +419,8 @@ function announceAbort(signal) {
 }
 function abortSignal(signal, reason) {
   if (signal.$$aborted) return;
+  // As in dispatchEvent.
+  if (signal.$$listeners.length) $needStack();
   [signal.$$aborted, signal.$$abortReason] = [true, reason];
   announceAbort(signal);
 }

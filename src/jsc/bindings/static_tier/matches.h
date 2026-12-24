@@ -52,7 +52,7 @@ OUTLINE V with_buffered(V out, i64 begin, i64 at, V s, i64 from, i64 to, V piece
   P buffered = text_end(begin, at);
   if (!buffered) return 0;
   if (u64 length = (u64)LEN(out) + LEN(buffered) + (to - from) + LEN(piece); UNLIKELY(length > HUGE_TEXT / 16)) {
-    if (length >= MAX_LENGTH) return 0;
+    if (length >= TOO_LONG) return 0;
     if (is_tight_sum(length, out, buffered, s, piece)) return P_V(tight_sum(V_P(out), buffered, str_slice_any(V_P(s), from, to), V_P(piece)));
   }
   return add_texts(add_texts(add_texts(out, P_V(buffered)), slice_of(s, from, to)), piece);
@@ -91,8 +91,8 @@ template<B is_all> OUTLINE V replace_by_calls(SIX) {
 // A MatchSteps of runtime/regexp.js, with one more slot.
 
 enum { MATCHES_PATTERN, MATCHES_TEXT, MATCHES_FROM, MATCHES_REGEXP };
-// Its UNBOUNDED.
-constexpr i64 BEHIND_ALL_MATCHES = 1 << 29;
+// As there.
+constexpr i64 BEHIND_ALL_MATCHES = 1l << 31;
 SHORTCUT(match_all) {
   NEED(is_text(self));
   NEED_PATTERN(a, IS_STICKY | HAS_INDICES);

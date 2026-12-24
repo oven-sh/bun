@@ -91,7 +91,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
 // And by 70,000 with oven-sh/bun#51108: it measured 70,396,985 with the static tier, against 70,335,924 without, both in local links.
 // And by 30,000 later in that PR: it measured 70,495,504 in a local link, and varies by a few pages between nearly equal builds.
-const mostMappedBytes: Record<string, number> = { "": 70_510_000, "--trim": 27_340_000 };
+// And by 90,000 with the upper heap of the static tier: it measured 70,576,896 in a local link.
+const mostMappedBytes: Record<string, number> = { "": 70_600_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.
@@ -110,7 +111,8 @@ const mostMappedBytes: Record<string, number> = { "": 70_510_000, "--trim": 27_3
 // And with oven-sh/WebKit#1174, from 31,718,404 in a local link, against 31,015,248 with main: the last commits of #1174 are not in it.
 // And with oven-sh/WebKit#1189, from 31,820,947 in a local link, rounded up to the next 10,000.
 // And with oven-sh/bun#51108, from 31,853,807 against 31,763,330 for main, both in local links. Most of that is the back end of oven-sh/WebKit#1199.
-const mostBytesOfCompiler = 31_860_000;
+// And with the upper heap of the static tier, from 31,864,688 in a local link, rounded up to the next 10,000.
+const mostBytesOfCompiler = 31_870_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

@@ -6,9 +6,22 @@ enum DateField { DATE_YEAR, DATE_MONTH, DATE_DAY, DATE_HOURS, DATE_MINUTES, DATE
 
 // A local time is a little beyond its universal time, so this stops short of the ends.
 INLINE B is_usual_time(f64 time) { return fabs(time) < 8.6e15; }
+// As `syncTime` of open/host.js. Only the engine changes a copy, and only a collection puts another date in the place of one.
+OUTLINE __attribute__((preserve_most)) void sync_date(V v, B has_changed) {
+  NO_ROOT u64 latest, synced_at;
+  if (u64 now = BRIDGE.turns + collections; (std::exchange(latest, ~v) ^ ~v) | (std::exchange(synced_at, now) ^ now) | has_changed)
+    if (V id = dyn_table(TABLE_GET, 0, BRIDGE.exposed_ids, v, 0)) set_field(v, 0, f64_V(host_sync_time(V_i64(id), V_f64(FIELD(v, 0)), has_changed)));
+}
+// One that a script may have a copy of has another shape.
+INLINE B is_current_date(V v) {
+  return LIKELY(has_shape(v, shapes.date)) || (begins_like(v, shapes.date) && (!shares_dates || (BRIDGE.exposed_ids && (sync_date(v, false), true))));
+}
 // NaN for anything but a date.
-INLINE f64 time_of(V v) { return begins_like(v, shapes.date) ? V_f64(FIELD(v, 0)) : NAN; }
-INLINE V set_time(V date, f64 time) { return set_field(date, 0, f64_V(time)), f64_V(time); }
+INLINE f64 time_of(V v) { return is_current_date(v) ? V_f64(FIELD(v, 0)) : NAN; }
+INLINE V set_time(V date, f64 time) {
+  if (set_field(date, 0, f64_V(time)); UNLIKELY(shares_dates) && !has_shape(date, shapes.date)) sync_date(date, true);
+  return f64_V(time);
+}
 
 // Local time
 
@@ -54,7 +67,7 @@ struct DateFields {
 OUTLINE f64 time_of_arguments(B is_local, V a, V b, V c, V d) {
   DateFields fields;
   V args[] = { a, b, c, d };
-  u32 count = state.call;
+  u32 count = argument_count();
   if (count < 2 || count > std::size(fields.values)) return NAN;
 #pragma nounroll
   for (u32 n = 0; n < count; n++) if (!fields.take(n, UNTYPED(V, (count > 4 ? state.arguments : args) + n))) return NAN;
@@ -82,7 +95,7 @@ OUTLINE V note_date_fields(DateField wanted) {
   return latest_date.time = latest_date.read_once, i64_V(latest_date.fields[wanted]);
 }
 template<DateField field> OUTLINE V get_first_field(SIX) {
-  NEED(begins_like(self, shapes.date));
+  NEED(is_current_date(self));
   V time = FIELD(self, 0);
   if (time == latest_date.read_once && is_in_first_zone()) return time == latest_date.time ? i64_V(latest_date.fields[field]) : note_date_fields(field);
   f64 shown = shown_time<true>(self);
@@ -128,8 +141,8 @@ OUTLINE f64 time_of_text(V s) {
   return keep(s), time != time ? INVALID_TIME : is_local ? from_local(time) : time;
 }
 SHORTCUT(date_new) {
-  NEED(state.call >> 32 == f && !is_prebuilding);
-  f64 time = (u32)state.call != 1 ? time_of_arguments(true, a, b, c, d) : V_is_number(a) ? V_f64(a) : is_text(a) ? time_of_text(a) : time_of(a);
+  NEED(new_target() == f && !is_prebuilding);
+  f64 time = argument_count() != 1 ? time_of_arguments(true, a, b, c, d) : V_is_number(a) ? V_f64(a) : is_text(a) ? time_of_text(a) : time_of(a);
   NEED(is_settled_time(time));
   return new_object(shapes.date, 1, with(clipped_time(time)), parts.date_prototype);
 }

@@ -56,7 +56,9 @@ OUTLINE V get_replaced(P start, Key key, V receiver, Site* site) {
   if (PROPERTIES(shape_of(from))[n].flags & ACCESSOR) return call_getter(SLOT(body_of(from), n), receiver);
   if (site && (is_direct || is_internal) && is_cacheable(start, key)) {
     watch_up_to(start, holder), watch(own_body(from));
-    answer_site_with(site, { body_of(start)->shape, body_of(start)->proto, 0, body_of(from)->slots + 8 * (u32)n, key });
+    // As for a memo.
+    if (Address place = body_of(from)->slots + 8 * (u32)n; place < UPPER && !may_be_spelled(body_of(start)))
+      answer_site_with(site, { body_of(start)->shape, body_of(start)->proto, 0, (u32)place, key });
   }
   return SLOT(body_of(from), n);
 }

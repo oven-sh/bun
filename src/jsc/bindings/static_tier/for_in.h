@@ -7,7 +7,7 @@
 static struct Listing { R shape; u32 above; R names; u32 last; u64 changes; } listings[64];
 constexpr u32 MAX_INHERITED_KEYS = 512;
 // An entry outlives that shape, so it must not look like its address.
-INLINE u32 number_of_shape(P proto) { return BODY(proto)->shape >> 2; }
+INLINE u32 number_of_shape(P proto) { return std::rotr(BODY(proto)->shape.word, 2); }
 static_assert(1ul << 30 <= HEAP && alignof(Shape) >= 4);
 INLINE Listing& listing_for(R shape, u32 above) { return listings[(shape * 0x85ebca6b + above) * 0x9e3779b1 >> 26]; }
 INLINE Listing* find_listing(R shape, P proto) {
@@ -22,7 +22,7 @@ static V remember_listing(R shape, P proto, V names) {
 constexpr u32 LOOPS_UNTIL_LISTED = 8;
 static B is_listed_often(P proto) {
   static struct { u8 asked, loops; } rows[64];
-  u32 hash = P_R(proto) * 0x9e3779b1 >> 20;
+  u32 hash = (u32)P_R(proto) * 0x9e3779b1 >> 20;
   auto& row = rows[hash / 64];
   if (row.asked != hash % 64) row = { (u8)(hash % 64), 0 };
   return !(row.loops = (row.loops + 1) % LOOPS_UNTIL_LISTED);

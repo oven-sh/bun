@@ -1,7 +1,7 @@
 // Takes a large program to lowered parts and a compiled prelude, on all cores. link.ts does the rest.
 
 import { findAddressings } from "../addresses";
-import { NAMES_VM } from "../library";
+import { LIMITS_FROM_DISK, NAMES_VM } from "../library";
 import { runsScripts } from "../loader";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
@@ -43,6 +43,7 @@ export interface PartOptions {
   saveProfile?: string;
   /** Leave the source out, as Bun's --no-compile-function-source does. The engine then loads no code from the disk either. */
   noFunctionSource?: boolean;
+  noFunctionNames?: boolean;
   /** The program keeps the rules of `lint/`. Implies a build in parts. */
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
@@ -102,6 +103,7 @@ export class Front {
   training?: Summary;
   outline!: Outline;
   hasTimeLimits = false;
+  mayHaveTimeLimits = false;
   /** The functions that have the top-level code. */
   starts: number[] = [];
   stores!: Promise<ResolvedStores>;
@@ -217,6 +219,7 @@ export class Front {
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
+    this.mayHaveTimeLimits = this.hasTimeLimits || source.includes(LIMITS_FROM_DISK, system.length);
     this.outline = (await scanning) ?? (await this.#scan(withSystem([0, ...parsed()])))!;
     const { variables, treatments, ends, graph, modules, members, ...rest } = this.outline;
     progress(`found ${variables.size} top-level variables in ${ends.length} parts`);
@@ -265,6 +268,7 @@ export class Front {
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
       checks: !!this.options.check,
+      hidesNames: !!options.noFunctionNames,
       quotes: !options.noFunctionSource || !!options.record,
       without: this.options.without ?? [],
       guesses,
@@ -274,6 +278,7 @@ export class Front {
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,
+      mayHaveTimeLimits: this.mayHaveTimeLimits,
     };
     this.training = await training;
     await Promise.all(helpers.map(helper => helper.ask("prepare", setup, table, treated, profile, this.training)));

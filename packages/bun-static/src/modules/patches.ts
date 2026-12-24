@@ -9,13 +9,15 @@ const REQUIRED = /require\("(?:node:)?([\w/]+)"\)/g;
 const plain = (name: string) => name.replace(/^node:/, "");
 
 /** The functions of those modules that a file seems to replace. A first parameter counts if it is called like the module. */
-export function* patchesIn(text: string, modules: Set<string>) {
+export function* patchesIn(text: string, modules: Set<string>, withImports = false) {
   for (const module of modules) {
     if (!text.includes(module) || !isBuiltin(`node:${module}`) || /^(process|console|module)$/.test(module)) continue;
-    const call = `_*require\\("(?:node:)?${module}"\\)`;
+    const id = `"(?:node:)?${module}"`;
+    const call = `(?:_*require\\(${id}\\)${withImports ? `|\\(await import\\(${id}\\)\\)\\.default` : ""})`;
+    const imports = `|import ([\\w$]+)[^;"]* from ${id}|default: ([\\w$]+)[^{}]*\\} = await import\\(${id}`;
     const variables = text
-      .matchAll(RegExp(` = (?<=([\\w$]+) = )${call}[,;]`, "g"))
-      .map(([, name]) => RegExp.escape(name));
+      .matchAll(RegExp(` = (?<=([\\w$]+) = )${call}[,;]${withImports ? imports : ""}`, "g"))
+      .map(([, a, b, c]) => RegExp.escape(a ?? b ?? c));
     const parameters =
       text.match(RegExp(`(?<=\\()${module}\\d*(?=[\\w, ]*\\) (=>|\\{))(?<!(if|while) \\(\\w+)`, "g")) ?? [];
     const holder = `(?<![\\w$.])(?:${[call, ...new Set([...variables, ...parameters])].join("|")})`;
@@ -23,10 +25,26 @@ export function* patchesIn(text: string, modules: Set<string>) {
     const keys = new Set(text.matchAll(stores).map(([, key, quoted]) => key ?? quoted ?? ""));
     if (keys.delete("")) for (const [, word] of text.matchAll(/"(\w+)"/g)) keys.add(word);
     // "sqlite" needs the prefix, and "ws" cannot be loaded with it.
-    const id = isBuiltin(module) ? module : `node:${module}`;
+    const specifier = isBuiltin(module) ? module : `node:${module}`;
     for (const key of keys)
-      if (typeof Object.getOwnPropertyDescriptor(require(id), key)?.value === "function") yield [module, key];
+      if (typeof Object.getOwnPropertyDescriptor(require(specifier), key)?.value === "function") yield [module, key];
   }
+}
+
+/** Unless it is asked to, that package leaves the module itself nearly alone. */
+export const patchesCopy = (path: string) => path.includes("/graceful-fs/");
+
+/** Whether a file may take a member that is replaced from an import() of its module. Outside of parts, that gives the latest. */
+export function importsPatched(source: string, metafile: Bun.BuildMetafile) {
+  const modules = new Set(source.matchAll(/\bimport\("(?:node:)?([\w/]+)"\)/g).map(([, name]) => name));
+  if (!modules.size || source.includes("syncBuiltinESMExports")) return false;
+  const texts = Array.from(
+    Map.groupBy(sectionsOf(source, metafile), ({ path }) => path),
+    ([path, all]) => (patchesCopy(path) ? "" : all.map(({ start, end }) => source.slice(start, end)).join("")),
+  );
+  const takes = ([module, key]: string[]) =>
+    texts.some(text => text.includes(key) && RegExp(`import\\("(node:)?${module}"`).test(text));
+  return texts.some(text => patchesIn(text, modules, true).some(takes));
 }
 
 /** The files that run before any of the importers of a module is loaded, if at all. `next` follows statements, then `require` too, then all. */
@@ -67,8 +85,7 @@ export function unseenPatches(source: string, metafile: Bun.BuildMetafile, conte
     );
   const mayPrecede = (path: string, module: string) =>
     (early.has(module) ? loaded : known.getOrInsertComputed(module, before)).has(path);
-  // Otherwise that package patches a copy.
-  const counts = (path: string) => !path.includes("/graceful-fs/") || source.includes(".gracefulify(");
+  const counts = (path: string) => !patchesCopy(path) || source.includes(".gracefulify(");
   return (modules.size ? sectionsOf(source, metafile) : [])
     .filter(({ path }) => counts(path))
     .flatMap(({ path, start, end }) =>

@@ -62,5 +62,6 @@ if (kind === "serve") {
     request.on("data", chunk => request.method === "PUT" || chunks.push(Buffer.concat(Array(8).fill(chunk))));
     request.on("error", () => {}).on("close", () => (open--, (chunks = [])));
   }
-  listen(http.createServer(respond));
+  // On a busy machine, thousands of others take seconds to connect.
+  listen(http.createServer({ keepAliveTimeout: 0 }, respond));
 }

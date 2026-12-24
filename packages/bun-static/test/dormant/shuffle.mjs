@@ -4,6 +4,7 @@ import { below, digest, thing } from "./things.mjs";
 const things = Array.from({ length: +process.argv[2] }, thing);
 for (let job = 0; job < 300; job++) {
   await new Promise(done => (job % 8 ? setImmediate(done) : setTimeout(done, 1)));
+  if (job === 150 && process.argv[4] === "grows") globalThis.long = Array(3e6).fill(things[0]);
   things[below(things.length)].change();
   things[below(things.length)] = thing();
   console.log(digest([things[below(things.length)]]));

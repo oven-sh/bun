@@ -134,7 +134,7 @@ NEVER_INLINE Level measure(int64_t coming)
         findLimit(), limitIsDue = now + (level.left < level.reserve ? 1000 : 30000);
     if (now >= othersAreDue)
         std::tie(others, queued) = otherBytes(own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
-    own += swapped;
+    own += swapped + dormantBytes;
     // A small process can do little about a group that others have filled.
     level = { limit.bytes - own - others, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > others, others, queued };
     constexpr double bytesPerSecond = 4e9;

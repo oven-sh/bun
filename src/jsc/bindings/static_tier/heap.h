@@ -146,8 +146,11 @@ INLINE void leave_gap(void) {
 }
 // For a loop over all pages.
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }
+RARE void wake_all_pages(void);
 // A heap that takes half of the addresses is not hard to find, and may need the room.
 RARE void close_gap(void) {
+  // The pages of its head start are in use.
+  wake_all_pages();
   if (int error = errno; mprotect(PAGE_START(first_own_page - pages_in_gap), state.gap, PROT_READ | PROT_WRITE)) return (void)(errno = error);
   allocate_from(first_own_page -= std::exchange(pages_in_gap, 0));
   if (int error = errno; HAS_PARTS && madvise(PAGE_START(first_own_page), state.gap, MADV_HUGEPAGE)) errno = error;
@@ -167,7 +170,7 @@ enum Sleep : u8 { AWAKE, DROWSY, DORMANT };
 NO_ROOT Sleep* page_sleep;
 NO_ROOT u64 sleeping_pages;
 INLINE B is_asleep(u64 address) { return UNLIKELY(sleeping_pages) && page_sleep[address / PAGE]; }
-RARE void doze(void), wake_all_pages(void), wake_freed_pages(u64 from, u64 to), print_dormancy(void);
+RARE void doze(void), wake_freed_pages(u64 from, u64 to), print_dormancy(void);
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.

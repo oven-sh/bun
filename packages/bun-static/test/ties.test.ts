@@ -133,4 +133,17 @@ describe.concurrent
       process.on("beforeExit", () => (rounds++ || refs.some((ref, n) => ref.deref() !== kept[n])) && process.exit(1));`;
     await expectLittleMemory(flag, setup, ["n < 400 && refs.push(new WeakRef((kept[n] = make(n))))"], 200);
   }, 600_000);
+
+  test("registries without entries do not pile up within a turn", async () => {
+    const setup = `async function result(count = 0) {
+        WeakRef.prototype.deref = () => void count--;
+        for (let n = 0; n < 1e6; n++) {
+          const [registry, target] = [new FinalizationRegistry(() => {}), {}];
+          registry.register(target, n, target);
+          count += await registry.unregister(target);
+        }
+        return count;
+      }`;
+    await expectLittleMemory(flag, setup, ["n"], 200);
+  }, 600_000);
 });

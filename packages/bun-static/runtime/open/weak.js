@@ -82,11 +82,12 @@ function forgetEntry(entry) {
   if (entry.token) entry.token.registered = withoutEntry(entry.token.registered, entry);
   if (entry.other && !entry.token.registered) tokensLike(entry.other).delete(entry.other);
   if (entry.watch) entry.watch.waiting = withoutEntry(entry.watch.waiting, entry);
-  if (entry.registry.entries?.delete(entry)) entry.registry.calls.deref()?.delete(entry);
+  const { entries, end } = entry.registry;
+  if (entries?.delete(entry)) (callsOf(entry.registry)?.delete(entry), entries.size || (end.watch.waiting = undefined));
   return ((entry.registry = undefined), true);
 }
 function finalize(entry) {
-  const call = entry.cleanup ? entry : entry.registry?.calls.deref()?.get(entry);
+  const call = entry.cleanup ? entry : entry.registry && callsOf(entry.registry)?.get(entry);
   if (forgetEntry(entry) && call) $call(call.cleanup, undefined, call.held);
 }
 /** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
@@ -95,10 +96,11 @@ let lastingRegistries = 256;
 function standInFor(calls) {
   const [entries, watch] = [new Set(), watchTarget(calls)];
   const cleanup = all => entriesIn(all).forEach(forgetEntry);
-  watch.waiting = $any({ registry: LASTING, cleanup, held: entries, watch, token: undefined, other: false });
-  return { entries, calls: new WeakRef(calls) };
+  // This only waits while there are entries, so that "dropIdleWatches" can take the watch.
+  const end = $any({ registry: LASTING, cleanup, held: entries, watch, token: undefined, other: false });
+  return { entries, calls: new WeakRef(calls), end };
 }
-const LASTING = { entries: undefined, calls: undefined };
+const LASTING = { entries: undefined, calls: undefined, end: undefined };
 const canBeWeak = x => $is(x, "object") || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
 const WEAKLY = "an object or a non-registered symbol";
 
@@ -153,6 +155,8 @@ class WeakRef {
     return link ? (link.target ?? (link.ask && holdLink(link, $call(link.ask, undefined)))) : this.#kept;
   }
 }
+const ownDeref = WeakRef.prototype.deref;
+const callsOf = standIn => $call(ownDeref, standIn.calls);
 class FinalizationRegistry {
   #cleanup;
   #standIn;
@@ -178,7 +182,8 @@ class FinalizationRegistry {
       other: !isTraced(given) && given,
     });
     if (this.#calls) {
-      if (entry.watch) (this.#calls.set(entry, { cleanup, held }), this.#standIn.entries.add(entry));
+      const { entries, end } = this.#standIn;
+      if (entry.watch) (this.#calls.set(entry, { cleanup, held }), entries.add(entry), (end.watch.waiting = end));
       entry.cleanup = entry.held = undefined;
     }
     if (entry.watch) entry.watch.waiting = withEntry(entry.watch.waiting, entry);

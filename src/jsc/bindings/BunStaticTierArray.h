@@ -17,7 +17,9 @@ inline bool peekElement(JSC::JSObject* self, JSC::JSValue key, JSC::PropertySlot
     using Type = JSC::PropertySlot::InternalMethodType;
     if (self->type() != JSC::DerivedArrayType || (slot.internalMethodType() != Type::Get && slot.internalMethodType() != Type::HasProperty))
         return false;
-    auto value = JSC::JSValue::decode(Bun__StaticTier__peek(self, JSC::JSValue::encode(key)));
+    // An element that is an object may have no wrapper yet.
+    auto* peek = slot.internalMethodType() == Type::HasProperty && key.isNumber() ? Bun__StaticTier__peekFlags : Bun__StaticTier__peek;
+    auto value = JSC::JSValue::decode(peek(self, JSC::JSValue::encode(key)));
     if (!value)
         return false;
     slot.disableCaching();

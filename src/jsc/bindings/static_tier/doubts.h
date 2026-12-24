@@ -24,10 +24,10 @@ struct Doubts {
   std::vector<Activation> stack;
   std::map<R, decltype(Activation::possessions)> suspended;
   // Twice the place of its site, plus 1 once it is dropped.
-  HashMap<R, u64> owned;
+  HashMap<V, u64> owned;
   HashSet<u64> reported;
   // What is left of the origins of all the places where an object has been, and the last place that has ruled some out.
-  HashMap<R, std::pair<u32, u32>> origins;
+  HashMap<V, std::pair<u32, u32>> origins;
 };
 
 RARE void refute(u32 where, const char* what, u64 detail = 0) {

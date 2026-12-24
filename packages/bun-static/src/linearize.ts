@@ -1,8 +1,9 @@
 // Trees to the lines that AOTStaticCode.cpp reads. The back end has no inliner and does not split stack slots, so both happen here.
 
-import { NO, NOTHING, YES, int, wordsOf, type Node, type Procedure } from "./lir";
+import { NO, NOTHING, VOLATILE, YES, int, wordsOf, type Node, type Procedure } from "./lir";
 import { sanitized } from "./runtime";
 import { unsetReads } from "./verify";
+import { WORD_OPERATION } from "./words";
 
 export type Line = (string | number | bigint | Line)[];
 /** A procedure, or one inlined copy of it. */
@@ -335,6 +336,8 @@ export function linearize(
     const print = (...line: Line) => (out.line(line), [count++] as Line);
     for (const line of head.concat(rewrite?.(root.name, lines) ?? lines)) {
       if (!line.length) continue;
+      // With a heap of its own, no earlier load stands for this one.
+      if (line[0] === "Load" && line.at(-1) === VOLATILE) line[line.length - 1] = VOLATILE + count;
       if (sanitized && /^(Load|Store)/.test(line[0] as string))
         line[line.length - 3] = sanitized(line.at(-3) as Line, line.at(-2) as number, print);
       out.line(line);
@@ -392,7 +395,14 @@ function splitSlots(lines: Line[], variables: number) {
     for (const field of fields) {
       for (const line of field)
         if ((line[0] as string).startsWith("Store")) line.splice(0, 5, "Set", line[1], variables);
-        else line.splice(0, 5, "Get", line[0] === "Load" ? line[1] : "w", variables);
+        else
+          line.splice(
+            0,
+            5,
+            "Get",
+            line[0] === "Load" ? line[1] : WORD_OPERATION.test(line[0] as string) ? "i" : "w",
+            variables,
+          );
       variables++;
     }
   }

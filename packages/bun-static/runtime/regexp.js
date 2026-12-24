@@ -28,7 +28,16 @@ const [
   POINT,
   TICK,
 ] = Array(18).keys();
+/** Only this very number. A text may be longer, and so may a bound. */
 const UNBOUNDED = 536870912;
+function needPieces(s, separator) {
+  "use shared";
+  "use rare";
+  let count = separator ? 1 : s.length;
+  for (let at = 0; count <= 2 ** 29 && separator && (at = s.indexOf(separator, at)) >= 0; at += separator.length)
+    count++;
+  needList(count);
+}
 /** A repetition with a higher bound is paid for like one without any. */
 const FREE_ROUNDS = 64;
 /** Repetitions and lookbehinds are compiled by copying, up to so many words. */
@@ -293,7 +302,7 @@ class PatternCompiler {
     "use shared";
     let value = -1;
     for (let n = 0; n < limit && digitValue(this.source.charCodeAt(this.at)) < radix; n++)
-      value = Math.min(Math.max(value, 0) * radix + digitValue(this.source.charCodeAt(this.at++)), UNBOUNDED) | 0;
+      value = Math.min(Math.max(value, 0) * radix + digitValue(this.source.charCodeAt(this.at++)), 2 ** 31 - 1) | 0;
     return value;
   }
   /** One character or class escape, as ranges. */
@@ -490,8 +499,9 @@ class PatternCompiler {
       min = this.eat("{") ? this.number(10, 99) : -1;
       max = this.eat(",") ? this.number(10, 99) : min;
       if (min < 0 || !this.eat("}")) return ((this.at = start), atom);
-      if (max < 0) max = UNBOUNDED;
-      if (max < min || min === UNBOUNDED) this.invalid();
+      if (max === UNBOUNDED) this.error = "a pattern this large";
+      if (max < 0 || max === 2 ** 31 - 1) max = UNBOUNDED;
+      if (max < min || min >= UNBOUNDED) this.invalid();
     }
     if (asserts) this.invalid();
     const fork = this.eat("?") ? FORK_LAZY : FORK;
@@ -504,6 +514,7 @@ class PatternCompiler {
       atom[3] = max;
       return min > FREE_ROUNDS ? pair(TICK, min >> 2, atom) : atom;
     }
+    if (max > UNBOUNDED) max = UNBOUNDED;
     if (isGroup && max === UNBOUNDED && (this.at < this.source.length || this.groups > 1 || min > 1))
       this.stacksRounds = true;
     const optional = max === UNBOUNDED ? 1 : max - min;
@@ -831,19 +842,26 @@ function namedCaptures(names, s) {
   forEachName(names, (name, n) => (groups[name] = capture(s, n) ?? groups[name]));
   return groups;
 }
+function startMatch(pattern, s) {
+  "use shared";
+  "use expected lengths";
+  return ($c_expect_length(pattern.groups), [capture(s, 0)]);
+}
 function lastMatch(pattern, s) {
   "use shared";
-  const match = addCaptures([], pattern, s, 0);
-  match.index = $c_re_capture(0);
-  match.input = s;
-  match.groups = pattern.names && namedCaptures(pattern.names, s);
+  // Many may be kept, and a closed program gives less room to a list that starts with an element.
+  const match = __open ? addCaptures([], pattern, s, 0) : addCaptures(startMatch(pattern, s), pattern, s, 1);
+  $define(match, "index", $c_re_capture(0));
+  $define(match, "input", s);
+  $define(match, "groups", pattern.names && namedCaptures(pattern.names, s));
+  if (!__open) $c_reflect_trim(match);
   if (!__mentions.indices || !hasFlag(pattern, "d")) return match;
-  const indices = match.map((text, n) =>
-    text === undefined ? text : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)],
-  );
-  indices.groups = pattern.names && Object.create(null);
+  const indices = [];
+  for (let n = 0; n < match.length; n++)
+    $push(indices, $c_re_capture(2 * n + 1) < 0 ? undefined : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)]);
+  $define(indices, "groups", pattern.names && Object.create(null));
   if (pattern.names) forEachName(pattern.names, (name, n) => (indices.groups[name] ??= indices[n]));
-  match.indices = indices;
+  $define(match, "indices", indices);
   return match;
 }
 /** Where the next search starts. */
@@ -862,8 +880,8 @@ class MatchSteps extends Steps {
   $$step() {
     if (stepsByProtocol(this)) return stepByProtocol(this);
     const pattern = this.$$searched;
-    const found = search(pattern, this.$$subject, this.$$from | 0, pattern.sticky) >= 0;
-    this.$$from = found ? behindMatch(pattern, this.$$subject) : UNBOUNDED;
+    const found = search(pattern, this.$$subject, this.$$from >>> 0, pattern.sticky) >= 0;
+    this.$$from = found ? behindMatch(pattern, this.$$subject) : BEHIND_ALL_MATCHES;
     return found;
   }
   /** Nothing has searched since the step. */
@@ -925,6 +943,8 @@ function replacementFor(how, pattern, s, start, end) {
 /** More than this is added up, so that a long result is not in memory twice, and may be a rope. */
 const MOST_BUFFERED = 4096;
 const MOST_AT_ONCE = 512;
+/** But a sum is copied to be read. So from here on, all of a result that takes much of the memory is buffered, and handed over. */
+const LEAST_KEPT_WHOLE = 1 << 20;
 function withBuffered(out, begin, at, s, from, to, piece) {
   "use shared";
   return (
@@ -933,7 +953,7 @@ function withBuffered(out, begin, at, s, from, to, piece) {
 }
 function withLastMatch(out, begin, at, s, from, start, end, piece) {
   "use shared";
-  if (out || s.length - from + piece.length > MOST_AT_ONCE)
+  if (out || (s.length - from + piece.length > MOST_AT_ONCE && at - begin < LEAST_KEPT_WHOLE))
     return $c_str_splice(s, 0, end, withBuffered(out, begin, at, s, from, start, piece)) ?? throwTooLong();
   at = $c_text_replace($c_text_replace(at, s, from, start, piece), s, end, s.length, "");
   return $c_text_end(begin, at) ?? throwTooLong();
@@ -965,9 +985,14 @@ function replaceMatches(s, target, replacement, all) {
       if (found < 0) break;
       if (start >= 0) {
         if (begin < 0) begin = at = $c_text_begin();
-        if (at - begin > MOST_BUFFERED || start - from + piece.length > MOST_AT_ONCE) {
+        if (
+          (at - begin > MOST_BUFFERED || start - from + piece.length > MOST_AT_ONCE) &&
+          at - begin < LEAST_KEPT_WHOLE
+        ) {
           out = withBuffered(out, begin, at, s, from, start, piece);
           begin = at = $c_text_begin();
+          if (out.length >= LEAST_KEPT_WHOLE && $c_text_is_much(out, start, s.length))
+            ((at = $c_text_replace(at, s, 0, 0, out)), (out = ""));
         } else at = $c_text_replace(at, s, from, start, piece);
         from = end;
       }
@@ -1052,7 +1077,7 @@ implement(String.prototype, {
     if (!pattern.global) return advance(re, s) ? lastMatch(pattern, s) : null;
     const out = [];
     for (let from = setLastIndex(re, 0); search(pattern, s, from, pattern.sticky) >= 0; from = behindMatch(pattern, s))
-      $push(out, $c_str_slice(s, $c_re_capture(0), $c_re_capture(1)));
+      (needList(out.length + 1), $push(out, $c_str_slice(s, $c_re_capture(0), $c_re_capture(1))));
     return out.length ? out : null;
   },
   matchAll(target) {
@@ -1060,7 +1085,7 @@ implement(String.prototype, {
     const re = toRegExp(target, "g");
     if (!re.$$pattern.global)
       throwTypeError("String.prototype.matchAll argument must not be a non-global regular expression");
-    const from = $max(indexOf(re.$$lastIndex), 0);
+    const from = $min($max(indexOf(re.$$lastIndex), 0), UNBOUNDED);
     needRoomToRead(s);
     return new MatchSteps(re.$$pattern, s, from && re.$$pattern.unicode && splitsPair(s, from) ? from - 1 : from);
   },
@@ -1091,6 +1116,7 @@ implement(String.prototype, {
       ) {
         if ($c_re_capture(1) === from) i++;
         else {
+          needList(out.length + 2 ** 17);
           $push(out, $c_str_slice(s, from, i));
           addCaptures(out, pattern, s, 1);
           i = from = $c_re_capture(1);
@@ -1099,6 +1125,7 @@ implement(String.prototype, {
     } else if (separator !== undefined) {
       const text = plainText(separator);
       if (!s && !text) return out;
+      if (__catches && s.length >= 2 ** 29 && !(limit <= 2 ** 29)) needPieces(s, text);
       if (s.length > 7 && limit === undefined) {
         if (__inParts && s.length > HUGE / 8 && !text) needRoom(8 * s.length);
         $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);

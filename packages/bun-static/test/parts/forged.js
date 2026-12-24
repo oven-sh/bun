@@ -2,7 +2,7 @@
 import { openSync, readFileSync, readSync } from "node:fs";
 
 /** As in layout.h. */
-const HEAP = 0x4d000000;
+const HEAP = 0x5d800000;
 class Marked {
   constructor() {
     this.mark = 1234.5678;
@@ -20,7 +20,7 @@ function startOfInstance() {
     new Uint32Array(new Float64Array([kept[0].mark]).buffer),
   ];
   const words = new Uint32Array(1 << 20);
-  const isMark = (word, n) => word === low && words[n + 1] === high + 1 && words[n - 5] % 2 ** 31 === 16;
+  const isMark = (word, n) => word === low && words[n + 1] === high + 16 && words[n - 5] % 2 ** 31 === 16;
   // The heap starts behind a gap, which is read-only.
   const gaps = readFileSync("/proc/self/maps", "latin1").match(/\b[4-7]\w{7}(?= r--)/g);
   for (const end of gaps.reverse())
@@ -32,7 +32,7 @@ function startOfInstance() {
   throw new Error("found no instance");
 }
 const start = process.argv[1].includes("$bunfs") ? startOfInstance() : new Uint32Array([16, HEAP, HEAP]);
-const numbers = new Float64Array(new Uint32Array([start[0], start[1] - 1, start[2], 2 ** 30]).buffer);
+const numbers = new Float64Array(new Uint32Array([start[0], start[1] - 16, start[2], 2 ** 30]).buffer);
 const text = String.fromCharCode(...new Uint8Array(start.buffer));
 
 function change() {

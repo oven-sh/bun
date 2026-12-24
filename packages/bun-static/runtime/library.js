@@ -74,10 +74,15 @@ __native(ArrayBuffer, function (length, options) {
     throwTypeError("calling ArrayBuffer constructor without new is invalid");
   if (options !== undefined) $unsupported("resizable buffers");
   const size = Math.trunc(length) || 0;
-  if ($fold(isTooLarge, size)) $unsupported("a buffer this long");
-  if (size > HUGE && size <= MAX_BYTES) needRoom(size);
-  this.$$bytes = $typed("Bytes", size >= 0 && size <= MAX_BYTES ? size >>> 0 : refuseLength(size, "length"));
+  if ($fold(isTooLarge, size, MAX_BYTES)) $unsupported("a buffer this long");
+  this.$$bytes = newBytes(size >= 0 && size <= MAX_BUFFER ? size >>> 0 : refuseLength(size, "length"));
 });
+function newBytes(size) {
+  "use inline";
+  if (size > HUGE) needRoomForBytes(size);
+  const bytes = $typed("Bytes", size > 2 ** 29 ? 0 : size);
+  return (size > 2 ** 29 && $c_bytes_lengthen(bytes, size), bytes);
+}
 const isSharedBuffer = x => false;
 const checkAttached = view => {};
 function bufferOf(view) {
@@ -85,7 +90,6 @@ function bufferOf(view) {
   if (!$is(view, "typed")) return throwTypeError("Receiver should be a typed array view");
   const known = view.$$buffer;
   if (known) return known;
-  if (view.length * view.$$size > MAX_BYTES) refuseLength(0, "");
   const buffer = new ArrayBuffer(0);
   $c_bytes_adopt(buffer.$$bytes, view, view.$$size);
   return (view.$$buffer = buffer);
@@ -95,15 +99,23 @@ function attach(view, buffer, offset, count) {
     return throwTypeError("Receiver should be a typed array view");
   if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is already detached");
   if (!$c_bytes_view(view, buffer.$$bytes, offset, count, view.$$size))
-    throw new RangeError("Length out of range of buffer");
+    throw new RangeError(
+      count > 2 ** 29 && offset + count * view.$$size <= buffer.$$bytes.length
+        ? "Out of memory"
+        : "Length out of range of buffer",
+    );
   view.$$buffer = buffer;
   return view;
 }
 function toIndex(given, what) {
   const n = +given;
   const index = indexOf(n);
-  return index >>> 29 && (index < 0 || n > Number.MAX_SAFE_INTEGER) ? refuseLength(n, what) : index;
+  if (!(index >>> 29) && (MAX_BYTES < 2 ** 31 || index >= 0)) return index;
+  return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : n < 2 ** 32 ? n >>> 0 : 2 ** 32 + (n & 7);
 }
+/** Whether a view of that length would be. */
+const isForEngine = (buffer, count, size) =>
+  __inParts && count > 2 ** 29 && count * size > MAX_BYTES && buffer.$$bytes.length > MAX_BYTES;
 /** emit.ts looks for this name. */
 function viewOfBuffer(view, buffer, start, length) {
   const offset = toIndex(start, "byteOffset");
@@ -111,7 +123,10 @@ function viewOfBuffer(view, buffer, start, length) {
   const rest = buffer.$$bytes.length - offset;
   if (length === undefined && rest % view.$$size)
     throw new RangeError("ArrayBuffer length minus the byteOffset is not a multiple of the element size");
-  return attach(view, buffer, offset, length === undefined ? indexOf(rest / view.$$size) : toIndex(length, "length"));
+  const count = length === undefined ? (rest / view.$$size) >>> 0 : toIndex(length, "length");
+  return isForEngine(buffer, count, view.$$size)
+    ? engine("new", view.constructor, buffer, offset, count)
+    : attach(view, buffer, offset, count);
 }
 implement(ArrayBuffer, { isView: x => $is(x, "typed") || x instanceof DataView });
 implement(ArrayBuffer.prototype, {
@@ -119,7 +134,10 @@ implement(ArrayBuffer.prototype, {
     return this.$$bytes.length;
   },
   slice(start, end) {
-    return attach(new Uint8Array(0), this, 0, this.byteLength).slice(start, end).buffer;
+    const { length } = this.$$bytes;
+    const from = relative(start, length, 0);
+    const out = new ArrayBuffer($max(relative(end, length, length) - from, 0));
+    return ($c_typed_move(out.$$bytes, 0, this.$$bytes, from, length, 1), out);
   },
 });
 const copyOfView = view => (view instanceof Buffer ? new Uint8Array(view) : new view.constructor(view));
@@ -162,10 +180,17 @@ implement(TypedArray.prototype, {
   },
   filter(f, self) {
     const items = [];
-    for (let i = 0, n = this.length; i < n; i++) {
-      const item = $item(this, i);
-      if ($call(f, self, item, i, this)) $push(items, item);
+    let [kept, count] = [undefined, 0];
+    for (let from = 0, n = this.length; from < n;) {
+      const end = $min(from + MOST_FILTERED, n);
+      for (let i = from; i < end; i++) {
+        const item = $item(this, i);
+        if ($call(f, self, item, i, this)) $push(items, item);
+      }
+      if (items.length >= MOST_FILTERED) count = moveItems(items, (kept ??= viewLike(this, n)), count);
+      from = end;
     }
+    if (kept) return withFirstOf(kept, viewLike(this, $min(moveItems(items, kept, count), kept.length)));
     return this instanceof Buffer ? Buffer.from(items) : new this.constructor(items);
   },
   toReversed() {
@@ -187,6 +212,20 @@ implement(TypedArray.prototype, {
     return ((out[at] = value), out);
   },
 });
+/** A list of more would take many times their size. */
+const MOST_FILTERED = 2 ** 24;
+/** Returns where they end. */
+function moveItems(items, view, at) {
+  "use rare";
+  const end = (at + items.length) >>> 0;
+  for (let i = 0; i < items.length; i++) view[at + i] = +$at(items, i);
+  return ((items.length = 0), end);
+}
+function withFirstOf(view, out) {
+  "use rare";
+  for (let i = 0; i < out.length && i < view.length; i++) out[i] = +view[i];
+  return out;
+}
 __native(DataView, function (buffer, start, length) {
   "use shared";
   "use new";
@@ -196,12 +235,9 @@ __native(DataView, function (buffer, start, length) {
   if (__mentions.transfer && $is(length, "object") && buffer.$$detached) throwTypeError("Buffer is already detached");
   if (offset > buffer.$$bytes.length && !(__mentions.transfer && buffer.$$detached))
     throw new RangeError("byteOffset exceeds source ArrayBuffer byteLength");
-  this.$$view = attach(
-    new Uint8Array(0),
-    buffer,
-    offset,
-    length === undefined ? buffer.byteLength - offset : indexOf(length),
-  );
+  const count = length === undefined ? buffer.byteLength - offset : farPosition(+length);
+  if (isForEngine(buffer, count, 1)) return engine("new", DataView, buffer, offset, count);
+  this.$$view = attach(new Uint8Array(0), buffer, offset, count);
 });
 function throwOutOfView(view, at) {
   "use shared";
@@ -330,6 +366,25 @@ function describer(d) {
       return inSlots ? new Accessor(getter && this[getter], setter && this[setter]) : constant;
     });
   return describers.get(d);
+}
+const hidingSetters = new Map();
+/** Called by the compiler. The result stands for the setter of an inherited accessor, which an object may have hidden. */
+function hidingSetter(d, key, isQuiet) {
+  const { set } = d;
+  function storeOverAccessor(value) {
+    if (!$hasOwn(this, key)) return void (set ? $call(set, this, value) : throwReadOnly());
+    const found = $raw("ownValue", this, key);
+    if (found instanceof Accessor) found.$$set ? $call(found.$$set, this, value) : throwReadOnly();
+    else $raw("set", this, key, value);
+  }
+  function storeOverAccessorQuietly(value) {
+    "use sloppy";
+    if (!$hasOwn(this, key)) return void (set && $call(set, this, value));
+    const found = $raw("ownValue", this, key);
+    found instanceof Accessor ? found.$$set && $call(found.$$set, this, value) : $raw("set", this, key, value);
+  }
+  if (!hidingSetters.has(d)) hidingSetters.set(d, [storeOverAccessor, storeOverAccessorQuietly]);
+  return hidingSetters.get(d)[+isQuiet];
 }
 const isElementKey = key => key === "length" || (typeof key === "string" && `${key >>> 0}` === key);
 const isNameOrLength = key => key === "name" || key === "length";
@@ -604,8 +659,13 @@ function squeezeEntries(map) {
   map.$$table = table;
   map.$$buckets = table === old ? before : buckets;
 }
+const weakenSymbol = key => {};
+__native(weakenSymbol, key => void (typeof key === "symbol" && $c_symbol_weaken(key)));
+const weakenHandle = key => {};
+__native(weakenHandle, key => void ($is(key, "host") && $c_host_note_key(idOf(key) | 0)));
 function weakKey(key, what) {
-  if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return key;
+  weakenHandle(key);
+  if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return (weakenSymbol(key), key);
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }
 let isWeakMap, isWeakSet;
@@ -709,6 +769,7 @@ function changeCaseSlowly(s, upper) {
   "use shared";
   const mapped = $c_str_map_case(s, upper ? $fold(nearCases, 1) : $fold(nearCases, 0));
   if (mapped !== undefined) return mapped;
+  if (s.length > HUGE) needRoom(s.length);
   const table = upper ? $fold(caseTable, 1) : $fold(caseTable, 0);
   if (!upper && s.includes("\u03a3")) return textOnly(nativeText(Native.icuLowerCase, s));
   let out = "";
@@ -762,7 +823,7 @@ implement(String.prototype, {
   normalize(given = "NFC") {
     const [s, form] = [textOf(this), `${given}`];
     const n = form === "NFC" ? 0 : form === "NFD" ? 1 : form === "NFKC" ? 2 : form === "NFKD" ? 3 : -1;
-    const out = n < 0 ? undefined : !$c_str_is_wide(s) && utf8Of(s).length === s.length ? s : $c_str_normalize(s, n);
+    const out = n < 0 ? undefined : !$c_str_is_wide(s) && $c_str_utf8_size(s) === s.length ? s : $c_str_normalize(s, n);
     if (out === "" && s !== "") throwTooLong();
     return out ?? ask("this method of a primitive", s, "normalize", form);
   },
@@ -848,13 +909,14 @@ function refuseBounds(name) {
 /** emit.ts looks for this name. */
 function bufferOver(buffer, start, count) {
   if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is detached");
-  const size = buffer.$$bytes.length | 0;
+  const size = buffer.$$bytes.length;
   const offset = +start || 0;
   if (offset <= -1 || offset > size) return refuseBounds("offset");
-  const length = count === undefined ? size - (offset | 0) : +count;
+  const length = count === undefined ? size - (offset >>> 0) : +count;
   if (length > size - offset && count !== undefined) return refuseBounds("length");
+  if (isForEngine(buffer, length, 1)) return engine("new", Buffer, buffer, offset, length);
   const view = $typed("Buffer", 0);
-  if (!$c_bytes_view(view, buffer.$$bytes, offset | 0, length > 0 ? length | 0 : 0, 1)) refuseBounds("length");
+  if (!$c_bytes_view(view, buffer.$$bytes, offset >>> 0, length > 0 ? length >>> 0 : 0, 1)) refuseBounds("length");
   return ((view.$$buffer = buffer), view);
 }
 /** What `Buffer.from` takes for an object that is no list. */
@@ -883,13 +945,17 @@ function bufferSourceOf(o) {
 }
 function bufferOfText(text, encoding) {
   "use inline";
+  if (__inParts && text.length > MAX_BYTES / 3 && isTooLongToEncode(text, encoding))
+    return hostOnly(forward(Buffer.from, Buffer, text, encoding));
+  if (text.length > HUGE && (typeof encoding !== "string" || isUTF8(encoding)))
+    return encodedInto($typed("Buffer", roomForUTF8(text)), text);
   const binary = toBinary(text, typeof encoding === "string" ? textOnly(encoding) : "utf8");
-  if (binary.length > HUGE) needRoom(binary.length);
+  if (binary.length > HUGE) needBuffer(binary.length);
   return filledWith($typed("Buffer", binary.length), binary);
 }
 function bufferOfItems(items, length) {
   "use inline";
-  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : needRoom(length);
+  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : needRoomForBytes(length);
   const out = $typed("Buffer", $max(indexOf(length), 0));
   for (let i = 0; i < out.length; i++) out[i] = +items[i];
   return out;
@@ -965,6 +1031,7 @@ const HOST = {
       if (__open && !$is(source, "typed") && (!$is(source, "array") || source.valueOf !== Object.prototype.valueOf))
         return bufferOfOther(source, rest[0], rest[1]);
       const items = !$is(source, "indexed") && source.type === "Buffer" ? source.data : source;
+      if ($isSparse(items)) return SPARSE.toBytes(Buffer.alloc(SPARSE.length(items)), items);
       let length;
       if ($is(items, "array")) length = __open ? lengthOfList(items) : items.length;
       else if (items === source && typeof source !== "function") length = items.length;

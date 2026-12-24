@@ -91,7 +91,7 @@ static int64_t ownBytes()
     Report pages("/proc/self/statm");
     const char* at = pages.after(" ");
     int64_t resident = Report::take(at);
-    return (resident - Report::take(at)) * pageSize();
+    return (resident - Report::take(at)) * pageSize() + sharedBytes;
 }
 // What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
 static std::pair<int64_t, int64_t> otherBytes(int64_t own)

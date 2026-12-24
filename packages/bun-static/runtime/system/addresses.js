@@ -123,13 +123,12 @@ class BlockList {
   get rules() {
     return $prelude.engine("call", Reflect.get, undefined, $inEngine("node:net.BlockList").prototype, "rules", this);
   }
-  toJSON() {
-    return onReal(this, "toJSON");
-  }
-  fromJSON(data) {
-    return onReal(this, "fromJSON", data);
-  }
 }
+Object.defineProperty(BlockList.prototype, Symbol.toStringTag, {
+  __proto__: null,
+  value: "BlockList",
+  configurable: true,
+});
 $provide("BlockList.bind.ts:BlockList", $standsFor(BlockList, "node:net.BlockList"));
 
 /** The error of Bun's own sockets for a status of getaddrinfo. */

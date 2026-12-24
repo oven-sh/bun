@@ -423,6 +423,97 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ),
   );
 
+  const INPUT = `import { once } from "node:events";
+    import { stat } from "node:fs/promises";
+    import net from "node:net";
+    const server = net.createServer().listen("socket");
+    const reader = net.connect("socket");
+    const [writer] = await once(server, "connection");
+    server.close();
+    await Bun.sleep(1);`;
+  test.each([
+    ["input", 'once(reader, "data")', 'writer.write("a")', 18],
+    ["a signal", 'once(process, "SIGUSR2")', 'process.kill(process.pid, "SIGUSR2")', 0],
+  ])("a chain of calls does not run far ahead of %s", (_, receive, send, most) =>
+    expectOutput(
+      `${INPUT}
+      let late = 0;
+      for (let round = 0; round < 50; round++) {
+        await stat("."), await stat(".");
+        let [count, isThere] = [0, false];
+        ${receive}.then(() => (isThere = true)), ${send};
+        while ((await stat("."), !isThere)) count++;
+        late += count > ${most};
+      }
+      console.log(late), process.exit();`,
+      "0\n",
+    ),
+  );
+
+  test("beside the engine, a chain of calls does not make timeouts ever later", () =>
+    expectOutput(
+      `import { stat } from "node:fs/promises";
+      new Function("/* bun:jsc */")();
+      let most = 0;
+      for (let round = 0; round < 100; round++) {
+        let [count, hasFired] = [0, false];
+        setTimeout(() => (hasFired = true), 1), Bun.sleepSync(2);
+        while ((await stat("."), !hasFired)) most = Math.max(most, ++count);
+      }
+      console.log(most < 30 || most);`,
+      "true\n",
+    ));
+
+  test("the immediate that follows a call comes before input", () =>
+    expectOutput(
+      `${INPUT}
+      const winners = new Set();
+      for (let round = 0; round < 20; round++) {
+        await stat("."), await stat(".");
+        const both = [once(reader, "data"), new Promise(done => setImmediate(done, "immediate"))];
+        writer.write("input"), Bun.sleepSync(1);
+        winners.add("" + (await Promise.race(both))), await Promise.all(both);
+      }
+      console.log(...winners), process.exit();`,
+      "immediate\n",
+    ));
+
+  test("immediates that messages clear do not keep a chain of calls from its timeouts", () =>
+    expectOutput(
+      `import { stat } from "node:fs/promises";
+      const { port1, port2 } = new MessageChannel();
+      let [immediate, hasFired] = [undefined, false];
+      port2.onmessage = () => (clearImmediate(immediate), port1.postMessage(0));
+      port1.postMessage(0);
+      for (let n = 0; n < 200 && !hasFired; n++) {
+        await stat(".");
+        immediate = setImmediate(() => {});
+        if (n === 20) setTimeout(() => (hasFired = true), 1), Bun.sleepSync(2);
+      }
+      console.log(hasFired), process.exit();`,
+      "true\n",
+    ));
+
+  test("the last immediate after a call is followed by the timeouts that are due", () =>
+    expectOutput(
+      `import { stat } from "node:fs";
+      stat(".", () => {
+        setTimeout(console.log, 1, "timeout").unref(), setTimeout(console.log, 1e6, "never").unref();
+        setImmediate(console.log, "immediate"), Bun.sleepSync(3);
+      });`,
+      "immediate\ntimeout\n",
+    ));
+
+  test("a signal to itself comes before the immediates of a call, and does not revive the loop", () =>
+    expectOutput(
+      `import { stat } from "node:fs";
+      const send = () => process.kill(process.pid, "SIGUSR2");
+      process.on("SIGUSR2", () => console.log("signal")).once("beforeExit", send);
+      const next = () => stat(".", () => (setImmediate(console.log, "second"), send(), stat(".", () => {})));
+      stat(".", () => (setImmediate(() => (console.log("first"), next())), send()));`,
+      "signal\nfirst\nsignal\nsecond\n",
+    ));
+
   test("a collection does not revive the loop for a FileHandle that was closed", () =>
     expectOutput(
       `import { open } from "node:fs/promises";
@@ -592,6 +683,24 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
     await expectOutput(`console.log(${value});`, stdout, { ICU_DATA: `${data}`, TZ: "Europe/Paris" });
   });
+
+  testOfThreads("the loop reads a file with one call", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      const reads = () => parseInt(fs.readFileSync("/proc/self/io", "utf8").split("syscr:")[1]);
+      const text = "aé".repeat(5000);
+      fs.writeFileSync("file", text);
+      let least = Bun.isStandaloneExecutable ? Infinity : 1;
+      // A slow call sends the next ones to threads.
+      for (let n = 0; n < 100 && least > 1; n++, await Bun.sleep(20)) {
+        const [first, second] = [reads(), reads()];
+        if ((await fs.promises.readFile("file", "utf8")) !== text) console.log("wrong");
+        least = Math.min(least, reads() - second - (second - first));
+      }
+      console.log(least);`,
+      "1\n",
+    ),
+  );
 
   testOfThreads("calls go to threads while a server listens", async () => {
     using directory = tempDir("bun-static-storage", {

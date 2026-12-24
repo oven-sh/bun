@@ -19,8 +19,11 @@ const FILE_KINDS = {
 
 /** Whether something has been assigned to Object.prototype. Bun's native code takes no options from there. */
 const isPolluted = () => false;
+const mayInheritOptions = () => false;
+/** Whether an object only has that key from there. */
+const isAddition = (o, key) => false;
 const FILE_OPTIONS = "encoding flag mode signal flush bigint throwIfNoEntry withFileTypes recursive force".split(" ");
-const inheritsOptions = () => isPolluted() && FILE_OPTIONS.some(key => key in Object.prototype);
+const inheritsOptions = () => mayInheritOptions() && FILE_OPTIONS.some(key => key in Object.prototype);
 /** Only the engine has the files of the executable, and only it tells inherited options from given ones. */
 const isOnDisk = path =>
   typeof path === "string" &&
@@ -68,9 +71,7 @@ function leavesBytes() {
 function refuseLargeFile() {
   "use shared";
   "use rare";
-  throw new RangeError(
-    "Out of memory: text ends at 512 MB, a pipe at 1 GB, and a file at 2 GB unless the build is --without closed",
-  );
+  throw new RangeError("Out of memory: a file or a pipe ends at 4 GB unless the build is --without closed");
 }
 const sizeOfFile = fd => ($c_sys_status(fd, "", 1) ? 0 : $c_sys_status_field(SIZE_FIELD));
 /** Of a file that was just opened. */
@@ -78,7 +79,7 @@ function readText(fd) {
   "use shared";
   const size = sizeOfFile(fd);
   // The files of the kernel claim to have a page at most, and some of them change by being read.
-  const text = size > 2 ** 16 && size < 2 ** 29 ? $c_sys_file_text(fd, size | 0) : undefined;
+  const text = size > 2 ** 16 && size < TOO_LONG ? $c_sys_file_text(fd, size | 0) : undefined;
   if (text !== undefined) return text;
   const bytes = readAll(fd, size) ?? refuseLargeFile();
   return textOfBytes(bytes, 0, bytes.length, "utf8");
@@ -87,10 +88,10 @@ function readText(fd) {
 function readAll(fd, size = sizeOfFile(fd)) {
   "use shared";
   if (size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return;
-  if (size > HUGE) needRoom(size);
+  if (size > HUGE) needRoomForBytes(size);
   let bytes = $typed("Buffer", size >>> 0);
   const next = $typed("Buffer", 1);
-  for (let length = 0, count; ; length = (length + count) | 0) {
+  for (let length = 0, count; ; length = (length + count) >>> 0) {
     const isFull = length === bytes.length;
     count = isFull
       ? $c_sys_transfer(0, fd, next, 0, 1, -1)
@@ -100,10 +101,9 @@ function readAll(fd, size = sizeOfFile(fd)) {
   }
 }
 function resized(bytes, wanted) {
-  // Both have to fit the heap.
-  const length = wanted > bytes.length ? $min(wanted, $min(MAX_BYTES, 2 ** 30)) : wanted;
+  const length = wanted > bytes.length ? $min(wanted, MAX_BYTES) : wanted;
   if (wanted > bytes.length && length <= bytes.length) refuseLargeFile();
-  if (length > HUGE) needRoom(length);
+  if (length > HUGE) needRoomForBytes(length);
   const out = $typed("Buffer", length >>> 0);
   return ($c_bytes_move(out, 0, bytes, 0, bytes.length), out);
 }
@@ -111,7 +111,7 @@ function resized(bytes, wanted) {
 function writeAll(fd, bytes) {
   if (typeof bytes === "string") return void succeeded($c_sys_write_text(fd, bytes), "write");
   for (let at = 0; at < bytes.length;)
-    at = (at + succeeded($c_sys_transfer(1, fd, bytes, at, bytes.length - at, -1), "write")) | 0;
+    at = (at + succeeded($c_sys_transfer(1, fd, bytes, at, bytes.length - at, -1), "write")) >>> 0;
 }
 /** As in Bun, a file is cut afterwards. One that ext4 has seen emptied and written again goes to the disk when it is closed. */
 const OVERWRITING = 0o101;
@@ -232,7 +232,7 @@ const onName = (call, syscall) => [
 const isRange = (bytes, from, count, position) =>
   isBytes(bytes) &&
   bytes.length > 0 &&
-  isUpTo(from, bytes.length) &&
+  isOffset(from, bytes.length) &&
   isUpTo(count, bytes.length - from) &&
   (position == null || isUpTo(position, 2 ** 31));
 /** For each function: whether it takes these arguments, and what it does. */
@@ -352,8 +352,8 @@ const SYNCHRONOUS_FILE_FUNCTIONS = {
               0,
               fd | 0,
               bytesOf(bytes),
-              from | 0,
-              (count ?? bytesOf(bytes).length) | 0,
+              from >>> 0,
+              (count ?? bytesOf(bytes).length) >>> 0,
               +(position ?? -1),
             ),
             "read",
@@ -365,7 +365,7 @@ const SYNCHRONOUS_FILE_FUNCTIONS = {
     (fd, data, from, count, position) => {
       const bytes = bytesOf(data);
       return succeeded(
-        $c_sys_transfer(1, fd | 0, bytes, from | 0, (count ?? bytes.length) | 0, +(position ?? -1)),
+        $c_sys_transfer(1, fd | 0, bytes, from >>> 0, (count ?? bytes.length) >>> 0, +(position ?? -1)),
         "write",
       );
     },

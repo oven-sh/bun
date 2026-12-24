@@ -271,6 +271,8 @@ const OPERATIONS = {
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
     const views = viewsOf(list, $readableBytes);
+    // The engine makes no copy.
+    if (views.reduce((sum, view) => sum + view.length, 0) > 2 ** 29) unusual();
     const bytes = staticOnly(Buffer.concat(views.filter(view => view.length)));
     const count = bytes.length || (list.length ? 0 : unusual());
     return withViews(transfer(fd, bytes, 0, count, positionOf(position)), views);
@@ -306,6 +308,7 @@ const FIRST = 32;
 function deliverFirst(reply) {
   const callback = firstCallback;
   firstCallback = undefined;
+  $prelude.noteFileTask();
   callback(reply);
 }
 const deliver = (callback, reply) =>
@@ -322,6 +325,7 @@ function request(name, call, callback) {
   if (changes) changes.count++;
   function finish(reply) {
     if (changes && !--changes.count) changing.delete(file);
+    $prelude.noteFileTask();
     callback(typeof reply === "number" ? [name, "", "", reply] : reply);
   }
   // Only a thread can find a pipe in the place of a Blob's file.

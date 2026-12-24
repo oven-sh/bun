@@ -372,7 +372,12 @@ static bool startThread(void* (*run)(void*))
     for (int fault : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS })
         sigdelset(&all, fault);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    bool hasStarted = !pthread_create(&thread, nullptr, run, nullptr) && !pthread_detach(thread);
+    // As in Bun's pool. The default is whatever "ulimit -s" says.
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 4 << 20);
+    bool hasStarted = !pthread_create(&thread, &attributes, run, nullptr) && !pthread_detach(thread);
+    pthread_attr_destroy(&attributes);
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     return hasStarted;
 }

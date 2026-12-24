@@ -1,7 +1,7 @@
 // clang-format off
 // Memory.
 
-// A header is [immortal:1][unused][piled:1][tag:16].
+// A header is [immortal:1][struct, or DATA_IN_HEADER:14][piled:1][tag:16].
 typedef struct Header { i32 bits; } Header;
 #define HEADER(p) (((Header*)(p))->bits)
 #define IMMORTAL INT32_MIN
@@ -18,13 +18,14 @@ INLINE void check_alive(V v) {
 // The barrier of tracing.h, for a reference that is stored anywhere but in what has just been allocated.
 INLINE void note_store(const void* at) {
   enum class Card : u8 {};
-  Card& card = ((Card*)CARDS)[(u32)(u64)at / CARD];
+  // Memory from malloc gets the card of some other address.
+  Card& card = ((Card*)CARDS)[u32((u64)at / (CARDED >> 32)) / u32(CARD / (CARDED >> 32))];
   card = Card((u8)card | std::rotl<u8>(1, (u64)at / 16));
 }
 // As generated code does it, which is quicker and less exact.
 INLINE void note_card(const void* at) {
   enum class Card : u8 {};
-  ((Card*)CARDS)[(u32)(u64)at / CARD] = Card(255);
+  ((Card*)CARDS)[(u64)at / CARD] = Card(255);
 }
 INLINE void note_stores(const void* at, u64 bytes) {
   if (!bytes) return;
@@ -41,8 +42,8 @@ struct __attribute__((packed, may_alias)) Stored {
   [[gnu::always_inline]] V operator=(const Stored& other) { return *this = other.value; }
 };
 #define STORED(at) (*(Stored*)(at))
-// The collector sees the value until here.
-INLINE void keep(V v) { asm volatile("" : : "g"(v)); }
+// The collector sees the value until here. An operand in memory would stay in the frame, where the next call finds it.
+INLINE void keep(V v) { asm volatile("" : : "r"(v)); }
 #define STRING_TAG 8
 
 // For the short lengths that most strings and arrays have, these beat a call into libc.
@@ -98,17 +99,26 @@ RARE void* grow_storage(void* old, u64 before, u64 bytes) {
   if (grown && old) memcpy(grown, old, before), release_storage(old, before);
   return grown;
 }
-RARE void vector_grow(Vector* v) {
-  u64 before = 4 * v->capacity;
-  v->items = (u32*)grow_storage(v->items, before, (v->capacity = v->capacity * 2 + 256) * 4);
+template<typename T> RARE void grow_items(VectorOf<T>* v) {
+  u64 before = sizeof(T) * v->capacity;
+  v->items = (T*)grow_storage(v->items, before, (v->capacity = v->capacity * 2 + 256) * sizeof(T));
   if (!v->items) die("out of memory");
 }
-INLINE void vector_push(Vector* v, u32 item) {
-  if (UNLIKELY(v->length == v->capacity)) vector_grow(v);
+constexpr auto vector_grow = grow_items<u32>;
+template<typename T> INLINE void vector_push(VectorOf<T>* v, std::type_identity_t<T> item) {
+  if (UNLIKELY(v->length == v->capacity)) grow_items(v);
   v->items[v->length++] = item;
 }
 
 // Pages
+
+// See upper.h. The first two are about what is mapped, and the third about what may yet be.
+INLINE u64 last_heap_end(void);
+INLINE u64 heap_end(void) { return upper_size ? UPPER + upper_size : last_heap_end(); }
+INLINE u64 page_limit(void) { return heap_end() / PAGE; }
+INLINE u64 last_page_limit(void);
+RARE B extend_heap(u64 bytes);
+RARE B could_extend_heap(u64 bytes);
 
 enum { CLEAN, DIRTY, USED };
 static Page no_page;
@@ -128,19 +138,30 @@ INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
 INLINE B has_storage(const Page& page) { return page.bin >= 2 * BINS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
-  if (!(pages_in_gap = state.gap / PAGE)) return;
-  if (program.heap_size) forbid_stores(page_top * PAGE + SEGMENT, page_top * PAGE + state.gap);
+  if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
+  if (program.heap_size) forbid_stores(page_top * PAGE + SEGMENT, page_top * PAGE + forbidden_of_gap());
   allocate_from(first_own_page = page_top += pages_in_gap);
+  // See "start_of_trial".
+  if (UNLIKELY(page_top > LOWER_PAGES) && !extend_heap(0)) die("out of memory");
 }
 // For a loop over all pages.
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }
 // A heap that takes half of the addresses is not hard to find, and may need the room.
 RARE void close_gap(void) {
+  if (int error = errno; mprotect(PAGE_START(first_own_page - pages_in_gap), state.gap, PROT_READ | PROT_WRITE)) return (void)(errno = error);
   allocate_from(first_own_page -= std::exchange(pages_in_gap, 0));
-  if (mprotect(PAGE_START(first_own_page), state.gap, PROT_READ | PROT_WRITE)) die("out of memory");
   if (int error = errno; HAS_PARTS && madvise(PAGE_START(first_own_page), state.gap, MADV_HUGEPAGE)) errno = error;
 }
 
+// It is only below "heap_end" in a lean process. See growth.h.
+INLINE u64 mapped_end(void) { return upper_size ? UPPER + upper_size : state.heap_end; }
+// Of the free pages, so much has to be mapped again before it is used.
+NO_ROOT u64 vacant_bytes;
+RARE B map_pages(u64 from, u64 to), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
+RARE void look_at_limits(void), vacate_surplus(void);
+INLINE B may_be_unmapped(u64 end) { return UNLIKELY(end > mapped_end() - PAGE || vacant_bytes); }
+// Of free pages. The one behind them has to be there too.
+INLINE B is_out_of_reach(u64 from, u64 to) { return may_be_unmapped(to * PAGE) && !could_map_pages(from, to + 1); }
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.
@@ -173,7 +194,7 @@ enum {
   IN_SLICE = 4096, TOURED = 8192,
 };
 OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
-static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(R);
+static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(Address);
 // A collection on request goes on in the engine, which asks for more of them. For so many switches, those skip dead words too.
 // Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
 static u8 careful_switches;
@@ -190,10 +211,11 @@ INLINE void pause_between_jobs(i64 bytes) {
 INLINE P take_cell(u32 bin);
 static B is_collecting, is_flattening;
 // The second of each is from the build.
-static Vector permanent_cells[2], unique_bodies[2];
+static VectorOf<R> permanent_cells[2], shapes_of_owned;
+static VectorOf<Address> unique_bodies[2];
 // How many of each have been there since one epoch has ended, and since two have.
-static struct Survivors { u64 bodies, permanent; } survived_once, survived_twice;
-static Vector cards_of_build, shapes_of_owned;
+static struct Survivors { u64 bodies, permanent, symbols; } survived_once, survived_twice;
+static Vector cards_of_build;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.
 INLINE B has_own_caller(const u64* fp) { return (u64)fp >= STACK_BOTTOM && (u64)fp < state.stack_top - 16; }
@@ -218,7 +240,7 @@ static B is_launching;
 // Of each huge page that is in small ones of the system: after so many collections, they may be joined. See "join_small_pages".
 static u8 join_delays[PAGE_LIMIT / PER_HUGE_PAGE + 1];
 // Those that a long cell may have left untouched. Some filters of system calls forbid "mincore".
-static std::bitset<PAGE_LIMIT> blank_pages;
+static std::bitset<LOWER_PAGES> blank_pages;
 KEPT_VARIABLES
 
 RARE void purge(u64 count = dirty_pages) {
@@ -238,22 +260,24 @@ RARE void purge(u64 count = dirty_pages) {
   }
   // Those that share a page of the system with one in use stay dirty, but do not count.
   dirty_pages = left;
+  if (UNLIKELY(lean.is_on) && !is_collecting) vacate_surplus();
 }
 static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge(); }
-// A large cell that fits no hole takes fresh pages. The holes are given back before that makes a new peak.
+// A large cell that fits no hole takes fresh pages, and so do bytes outside. The holes are given back before that makes a new peak.
 static void limit_peak(void) {
   static u64 peak;
-  if (LIKELY(state.used_pages + dirty_pages <= peak)) return;
-  if (dirty_pages > state.used_pages / 32 + (2 << 20) / PAGE) purge(), peak += peak / 128;
-  peak = std::max<u64>(peak, state.used_pages + dirty_pages);
+  u64 used = state.used_pages + state.outside_bytes / PAGE;
+  if (LIKELY(used + dirty_pages <= peak)) return;
+  if (dirty_pages > used / 32 + (2 << 20) / PAGE) purge(), peak += peak / 128;
+  peak = std::max<u64>(peak, used + dirty_pages);
 }
 // The last huge page is half empty on average, which matters in a small heap. So these pages start out as small ones of the system.
 static struct { u64 from, to, delay, allocated, streak; } small_pages;
-INLINE B has_large_build(void) { return HAS_PARTS && program.heap_size > 2 << 20; }
+INLINE B has_large_build(void) { return HAS_PARTS && program.heap_size > LARGE_BUILD; }
 INLINE u64 start_of_huge_pages(void) { return HEAP + state.gap + (has_large_build() ? program.heap_size : (program.heap_size ? 2 : 1) * HUGE_PAGE); }
 static void start_with_small_pages(void) {
   u64 from = (has_large_build() ? (page_top * PAGE + 2 * HUGE_PAGE - 1) & -HUGE_PAGE : start_of_huge_pages()) / PAGE, count = (has_large_build() ? 16 : 8) * PER_HUGE_PAGE;
-  if (from + count < PAGE_LIMIT) small_pages = { from, from + count, 16 }, madvise(PAGE_START(from), count * PAGE, MADV_NOHUGEPAGE);
+  if (from + count < LOWER_PAGES) small_pages = { from, from + count, 16 }, madvise(PAGE_START(from), count * PAGE, MADV_NOHUGEPAGE);
 }
 // COLLAPSE does not ask.
 static B allows_huge_pages(void) {
@@ -267,7 +291,7 @@ static f64 thread_time(void) {
   return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time), time.tv_sec * 1e3 + time.tv_nsec / 1e6;
 }
 static B fills_huge_page(u64 first) {
-  for (u64 n = first, absent = 0; n < first + PER_HUGE_PAGE; n++) if ((absent += page_state[n] == CLEAN || blank_pages[n]) > PER_HUGE_PAGE / 32) return false;
+  for (u64 n = first, absent = 0; n < first + PER_HUGE_PAGE; n++) if ((absent += page_state[n] == CLEAN || (n < LOWER_PAGES && blank_pages[n])) > PER_HUGE_PAGE / 32) return false;
   return true;
 }
 // After a collection, the lowest that fill a huge page become one, also if a purge has split it. That takes a millisecond, which a short run
@@ -328,22 +352,29 @@ constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), relieve_both(void), copy_for_good(P to, P from, u64 bytes);
-RARE B has_memory_for(i64 bytes);
+RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(void), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
+RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
+RARE u64 lasting_room(u64 length, u64 wide, u64 room);
+// Whether it is worth some time not to have so many bytes twice.
+INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= (STRESSING ? 40 : 256) << 10) && is_much_memory(bytes); }
+// See twins.h.
+NO_ROOT struct Twins* twins;
+RARE void end_twin(u64 page), free_spent_texts(void);
 // Memory is also taken outside of this heap.
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
-  if (to > PAGE_LIMIT - 1) die("out of memory");
-  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
-  if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
+  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
+  if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
+  // Nothing may purge between this and the loop.
+  if (may_be_unmapped(to * PAGE) && !map_pages(from, to + 1)) die("out of memory");
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;
       if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
-    if (small_pages.to) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
+    if (small_pages.to && n < LOWER_PAGES) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
     state.pages[n] = Page { .head = head };
   }
@@ -363,7 +394,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
     if (int error = errno; madvise(PAGE_START(batch), 16 * PAGE, POPULATE_WRITE)) errno = error;
   page_top = to;
   if (UNLIKELY(ahead.pauses)) ahead.pauses--, usleep(3000);
-  if (UNLIKELY(2 * to > FIRST_PAGE + PAGE_LIMIT) && pages_in_gap && !is_collecting) close_gap();
+  if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
 }
 // The lowest room for so many pages.
@@ -376,27 +407,48 @@ static u64 find_pages(u64 count) {
   u64 start = first_fits[least - 1] = search(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
   return count > least ? search(start, count) : start;
 }
-INLINE B lacks_pages_for(u64 bytes) { return page_top * PAGE + bytes > HEAP_END - PAGE && find_pages((bytes + PAGE - 1) >> PAGE_BITS) * PAGE + bytes > HEAP_END - PAGE; }
+RARE B finds_no_pages_for(u64 bytes) {
+  u64 count = std::max((bytes + PAGE - 1) >> PAGE_BITS, 1ul), start = find_pages(count);
+  return is_out_of_reach(start, start + count);
+}
+INLINE B lacks_pages_for(u64 bytes) { return may_be_unmapped(page_top * PAGE + bytes) && finds_no_pages_for(bytes); }
 RARE void evict_strings(void);
 RARE B would_eviction_help(u64 bytes);
 // Whether all free pages together may be fewer than that.
-INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + bytes > HEAP_END; }
+INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + bytes > heap_end(); }
+// These two count on what is not mapped yet. The first does not ask the system.
+INLINE i64 room_in_heap(void) { return (last_page_limit() - std::max(first_own_page, FIRST_PAGE) - state.used_pages) * PAGE; }
+INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !could_extend_heap(bytes); }
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
+RARE B extends_instead(u64 bytes);
 RARE B makes_room(u64 bytes) {
+  if (lean.is_on) look_at_limits();
   auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits()));
+  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || extend_heap(bytes + ROOM_FOR_ERROR);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
-INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || page_top * PAGE + bytes + ROOM_FOR_ERROR < HEAP_END - PAGE || makes_room(bytes); }
+INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
+RARE B makes_room_beside_heap(u64 bytes);
+RARE B provide_shapes(u64 end) {
+  SetForScope keeps(errno, +errno);
+  return provide_up_to(state.shapes_end, end + SEGMENT) || (makes_room_beside_heap(end + 2 * SEGMENT - state.shapes_end), provide_up_to(state.shapes_end, end + SEGMENT));
+}
+RARE B exceeds_limit(u64 elements) { return last_heap_end() < HEAP_END && !has_room(8 * elements); }
+// Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
+RARE u64 affordable_room(u64 bytes, u64 wanted) {
+  while (wanted > bytes / 32 && lacks_pages_for(bytes + wanted + wanted / 4)) wanted /= 2;
+  return wanted;
+}
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
   auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
-  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
+  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short()) && !extend_heap(2 * spare);
 }
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();
+  if (UNLIKELY(lacks_pages_for(bytes))) extend_heap(bytes);
   u64 count = (bytes + PAGE - 1) >> PAGE_BITS, start = find_pages(count);
   claim_pages(start, start, start + count, zeroed);
   return PAGE_START(start);
@@ -416,29 +468,37 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 // See "note_time" in pacing.h.
 static B has_leisure;
 static i64 haste;
-INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
+// Each collection goes through all pages, also if a few long strings have had most of them.
+static i64 least_allowance;
+INLINE i64 bulk_budget(void) { return i64_max(((512 << 10) + (headroom + haste) / 8) >> has_leisure, least_allowance); }
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;
-// Whether the memory will run out before the heap does.
+// Whether the memory will run out before what is mapped of the heap does.
 NO_ROOT B memory_ends_first;
 OUTLINE P take_from_span(u64 bytes, B zeroed = false), alloc_in_span(u64 bytes);
 INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }
-INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - (p % (u32)PAGE + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
-INLINE u64 size_of_cell(R cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
+INLINE Address start_of_cell(Address p) { return PAGE_OF(p)->size ? p - ((u32)(p % PAGE) + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head * PAGE; }
+INLINE u64 size_of_cell(Address cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
 static P take_large_cell(u64 bytes, B zeroed);
+// Returns whether it goes on the budget of the bulky ones.
+INLINE B count_large_cell(i64 size) {
+  B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
+  if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
+  else largest_allocation = i64_max(largest_allocation, size);
+  return is_bulk;
+}
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(false);
   i64 size = (bytes + PAGE - 1) & -PAGE;
-  B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
-  if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
-  else largest_allocation = i64_max(largest_allocation, size);
+  B is_bulk = count_large_cell(size);
   P start = take_large_cell(bytes, zeroed);
   IS_BULK(*PAGE_OF(start)) = is_bulk;
   if (!zeroed) advise_size((u64)start, bytes, MADV_HUGEPAGE);
   return census ? count_allocation(start, size) : start;
 }
 OUTLINE void free_pages(u64 start, u64 count) {
+  if (UNLIKELY(twins) && count > 1) end_twin(start);
   state.used_pages -= count;
   if (start < first_own_page) return (void)memset(page_state + start, CLEAN, count);
   advise_size(start * PAGE, count * PAGE, MADV_NOHUGEPAGE);
@@ -464,10 +524,16 @@ INLINE u64 usable_size(u64 size) { return size <= MAX_SMALL ? bin_size(bin_of(si
 // The least size of a cell. Only inferred objects are that small.
 #define GRANULE (8ul << HAS_PARTS)
 INLINE u32 cell_size(u32 bin) { return std::max<u32>(bin_size(bin % BINS), bin < BINS || bin >= BINS + 4 ? 16 : GRANULE); }
+INLINE u32 upper_cell_size(u32 bin) { return bin - BINS < BINS ? (cell_size(bin) + 15) & -16 : (cell_size(bin) + 31) & -32; }
 INLINE B has_cell(u32 bin) { return state.runs[bin].free; }
 INLINE P take_from_run(u32 bin) {
   Run& run = state.runs[bin];
   P cell = R_P(run.first + __builtin_ctzl(run.free) * (__builtin_constant_p(bin) ? cell_size(bin) : run.size));
+  // Or both terms would stay in registers.
+  asm inline("" : "+r"(cell));
+  // The stores to the cell do not have to wait for a branch, as they would for a multiplication.
+  if (__builtin_constant_p(bin) && upper_cell_size(bin) != cell_size(bin) && UNLIKELY(run.size != cell_size(bin)))
+    cell = R_P(*(volatile Address*)&run.first + __builtin_ctzl(*(volatile u64*)&run.free) * upper_cell_size(bin));
   __builtin_assume((u64)cell >= 16);
   __builtin_prefetch(cell + 384, 1);
   return run.free &= run.free - 1, cell;
@@ -480,7 +546,7 @@ INLINE P take_cell(u32 bin) {
 OUTLINE P refill(u32 bin) {
   if (!has_cell(bin)) next_run(bin, AMID_OBJECT);
   Run& run = state.runs[bin];
-  u32 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
+  u64 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);
 }
 // This never collects.
@@ -537,27 +603,30 @@ static B grow_in_place(P p, u64 bytes) {
   if (page->size || page->head < first_own_page) return false;
   u64 from = page->head + page->count, to = page->head + (bytes >> PAGE_BITS);
   for (u64 n = from; n < to; n++)
-    if (n >= PAGE_LIMIT - 1 || page_state[n] == USED) return false;
-  if (FENCING && to <= from) return false;
+    if (n >= PAGE_LIMIT || page_state[n] == USED) return false;
+  if ((FENCING && to <= from) || (may_be_unmapped(to * PAGE) && !(could_map_pages(from, to + 1) && map_pages(from, to + 1)))) return false;
   unfence(p), claim_pages(page->head, from, to, false);
   return true;
 }
+
+#include "outside.h"
 
 // Where an object of an inferred class has references. A step is an offset, and the bits to leave out of the 64 there.
 struct Outline {
   struct Step { u16 offset, shift; };
   // Those of the fields, then those of an element.
-  R steps;
+  u32 steps;
   u16 fields, element_steps;
   // These are 0 in a class without elements or without that side table.
-  u16 element_size, tables[2], has_storage;
+  u16 element_size, tables[2];
+  B has_storage, is_typed;
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 
 // Regions
 
 // Owners are the objects in a region that may have storage outside of it.
-static Vector arena_chunks, arena_owners, outer_arenas;
+static VectorOf<Address> arena_chunks, arena_owners, outer_arenas;
 
 OUTLINE P arena_refill(void) {
   constexpr u64 size = 4 * MAX_SMALL;
@@ -571,10 +640,11 @@ static void arena_enter(void) {
   if (UNLIKELY(!state.arena.next)) state.arena.next = arena_refill();
   for (u64 word : { (u64)state.arena.next, (u64)state.arena.end, arena_chunks.length, arena_owners.length }) vector_push(&outer_arenas, word);
 }
-INLINE void array_free(P);
+INLINE void array_free(P), bytes_free(P);
+INLINE B is_typed(P);
 static void arena_leave(void) {
-  auto [next, end, chunks, owners] = *(u32(*)[4])(outer_arenas.items + (outer_arenas.length -= 4));
-  while (arena_owners.length > owners) array_free(R_P(arena_owners.items[--arena_owners.length]));
+  auto [next, end, chunks, owners] = *(Address(*)[4])(outer_arenas.items + (outer_arenas.length -= 4));
+  for (P o; arena_owners.length > owners;) is_typed(o = R_P(arena_owners.items[--arena_owners.length])) ? bytes_free(o) : array_free(o);
   while (arena_chunks.length > chunks) dealloc(R_P(arena_chunks.items[--arena_chunks.length]));
   if (CHECKING) memset(R_P(next), 0, end - next);
   state.arena.next = R_P(CHECKING ? end : next);
@@ -585,19 +655,53 @@ static void arena_leave(void) {
 
 enum { OWNS_DATA = 1, SHIFTED = 2 };
 // `extra` is capacity << 2 with the flags above.
-typedef struct Sequence { Header header; u32 length; R data; u32 extra; } Sequence;
+struct Sequence {
+  Header header;
+  u32 length, data_word, extra;
+  Sequence() = default;
+  [[gnu::always_inline]] Sequence(Header header, u32 length = 0, Address data = 0, u32 extra = 0) : header(header), length(length), extra(extra) { point_at(data); }
+  [[gnu::always_inline]] Address data(void) const {
+#if RUNTIME_HAS_SITES
+    return load_site<DATA_WORD, 8>(data_word);
+#else
+    return LIKELY(data_word >= LEAST_DATA) ? data_word : tested_data();
+#endif
+  }
+  [[gnu::always_inline]] Address tested_data(void) const { return data_word - 1 < LEAST_DATA - 1 ? upper_data(header.bits, data_word) : data_word; }
+  [[gnu::always_inline]] void point_at(Address data) {
+    if (UNLIKELY(data >> 32)) header.bits ^= (header.bits ^ (u32)data << STRUCT_SHIFT) & DATA_IN_HEADER, data >>= DATA_BITS;
+    data_word = (u32)data;
+  }
+};
 #define LEN(p) (((Sequence*)(p))->length)
 INLINE P data_of(Sequence* p) {
-  if (CHECKING && !p->data && TAG(p) == STRING_TAG) die("a rope is taken for flat");
-  return R_P(p->data);
+  if (CHECKING && !p->data_word && TAG(p) == STRING_TAG) die("a rope is taken for flat");
+  if (CAN_STRESS && is_typed((P)p)) die("a typed array is taken for a list or a string");
+  return R_P(p->data());
 }
 #define DATA(p) data_of((Sequence*)(p))
+// These two have no barrier.
+INLINE void point_data(auto a, auto data) {
+#if RUNTIME_HAS_SITES
+  if (!__builtin_constant_p((Address)data < UPPER)) return store_site<DATA_WORD, 8>(((Sequence*)a)->data_word, (Address)data);
+#endif
+  ((Sequence*)a)->point_at((Address)data);
+}
+INLINE void shift_data(auto a, i64 bytes) { point_data(a, ((Sequence*)a)->data() + bytes); }
 #define EXTRA(p) (((Sequence*)(p))->extra)
-INLINE void set_data(P a, P data) { ((Sequence*)a)->data = P_R(data), note_store(a + 8); }
+// Quicker than to assign one. The compiler forgets what has been stored before the data.
+INLINE void set_sequence(P p, i32 header, u32 length, Address data, u32 extra) { HEADER(p) = header, point_data(p, data), LEN(p) = length, EXTRA(p) = extra; }
+INLINE void set_data(P a, P data) { point_data(a, data), note_store(a + 8); }
 #define MAX_LENGTH (1 << 29)
 static_assert(MAX_LENGTH < IMAGE);
-// The same, or as in types.ts.
+// These three are as in snapshot.ts. In 32 bits, the sum of the lengths of two strings fits, and so do the bytes of one, but nothing more.
+#define TOO_LONG ((i64)program.too_long)
+#define MAX_TEXT i64_min(TOO_LONG + (1 << 15), 1l << 31)
+#define MAX_POSITION ((i64)program.max_position)
+// Of a view. The same, or as in types.ts.
 #define MAX_BYTES ((i64)program.max_bytes)
+// No cache ever sees the bytes of an ArrayBuffer, so their length may be an address.
+constexpr u64 MAX_BUFFER = UINT32_MAX;
 #define HOLE 4
 static u64 skipped_elements;
 // Whether an array should rather be sparse, if it has `count` elements behind the `dense` ones. A length that was asked for may be far larger.
@@ -648,7 +752,7 @@ static void array_expect(u64 length) { expected_length = length; }
 // A length that is far beyond the elements is often only meant as a limit.
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
-  if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if ((length == std::exchange(expected_length, 0) && (i64)(8 * length + (last_heap_end() - HEAP) / 4) < room_in_heap()) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
   if (length <= 2 * gathered_length && 2 * length >= gathered_length) {
     if (was_padding_used()) return trusted_padding = { 0, length }, false;
     gathered_length = 0;
@@ -662,7 +766,7 @@ static B stays_far(u64 length, u64 dense, u64 count) {
   if (!is_far(length, dense, count)) return false;
   if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
   // Looking for room takes too long to do it for each element. Only in parts may this collect.
-  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > HEAP_END - PAGE && (dense + count) % 4096) || lacks_pages_for(9 * length);
+  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > heap_end() - PAGE && (dense + count) % 4096) || cannot_get_pages_for(9 * length);
   if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return note_gathering(length), false;
   return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
 }
@@ -724,7 +828,7 @@ INLINE B note_trimmed(u64 bytes, B is_marked) {
   if (lately_trimmed > all && 2 * bytes <= state.used_pages * PAGE) return false;
   return trimmed_bytes += is_marked * bytes, true;
 }
-INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[P_R(a) * 0x9e3779b1u >> 23]; }
+INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[(u32)P_R(a) * 0x9e3779b1u >> 23]; }
 // One that is being filled again gets what it had, since doubling would end above that. The next few are likely to be filled again too.
 INLINE u64 regained_capacity(P a, u64 wanted) {
   Trimmed& known = trimmed_at(a);
@@ -733,10 +837,37 @@ INLINE u64 regained_capacity(P a, u64 wanted) {
   if (wanted < 4ul * known.length) return wanted;
   return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
 }
+// Under a limit, an array that cannot double grows by less, and in place if it can. Returns its new size in bytes, or 0 if it has to move.
+RARE u64 array_stretch(P a, u64 least, u64 most) {
+  for (u64 spare = most - least; (EXTRA(a) & 3) == OWNS_DATA; spare /= 2) {
+    if (u64 bytes = usable_size(least + spare); !is_short_of(spare + spare / 4) && grow_in_place(DATA(a), bytes)) return bytes;
+    if (spare <= least / 32) break;
+  }
+  return 0;
+}
+// The bytes to move to, or 0 if it has grown in place. It may collect.
+RARE u64 affordable_storage(P a, u64 least, u64 most, u64 size) {
+  if (most <= least + PAGE || (look_at_limits(), !lacks_pages_for(most + most / 8))) return most;
+  collect(AMID_OBJECT | FULLY);
+  if (u64 bytes = array_stretch(a, least, most)) return EXTRA(a) = i64_min(bytes / size, MAX_LENGTH) << 2 | OWNS_DATA, 0;
+  return usable_size(least + affordable_room(least, most - least));
+}
+// Whether a full list of values can get one more. It may collect.
+RARE B list_can_grow(P a) {
+  u64 least = 8 * (LEN(a) + 1ul);
+  if (LEN(a) >= MAX_LENGTH || !lean.is_on) return LEN(a) < MAX_LENGTH;
+  return !affordable_storage(a, least, 2 * least, 8) || has_room(least + least / 16);
+}
 // While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
 static B may_refuse_growth;
 static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
+OUTLINE void array_move(P a, u64 count, u32 size);
+RARE void try_array_move(P a, u64 count, u32 size) {
+  if (count <= MAX_LENGTH && array_stretch(a, count * size, count * size)) return void(EXTRA(a) = count << 2 | OWNS_DATA);
+  if (may_refuse_growth = false; count <= MAX_LENGTH && has_room(count * size)) array_move(a, count, size), may_refuse_growth = true;
+}
 OUTLINE void array_move(P a, u64 count, u32 size) {
+  if (UNLIKELY(may_refuse_growth)) [[clang::musttail]] return try_array_move(a, count, size);
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
     // Each slide stands for a `splice` that has not moved the elements.
@@ -744,14 +875,16 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
+  if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
-    if (bytes > MAX_SMALL && UNLIKELY(may_refuse_growth) && !has_room(bytes)) return (void)allow_refusal(false);
+    // A collection here guesses at all of the array's cell. Its spare room has the elements of an earlier one, whose addresses are in use again.
+    if (UNLIKELY(bytes > MAX_SMALL) && !LEN(a) && !(EXTRA(a) & 3) && u64(DATA(a) - a) < 64) memset(DATA(a), 0, (EXTRA(a) >> 2) * size);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);
     set_data(a, data);
   }
-  EXTRA(a) = i64_min(size & (size - 1) ? (u32)bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
+  EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
 }
 OUTLINE void array_grow(P a, u64 count, u32 size) {
   if (count > 32 || (size != 4 && size != 8) || EXTRA(a) & SHIFTED) return array_move(a, count, size);
@@ -764,10 +897,10 @@ OUTLINE void array_grow(P a, u64 count, u32 size) {
 INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
 }
-static B is_marked_cell(R);
+static B is_marked_cell(Address);
 OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
   u64 capacity = i64_max(LEN(a), 4);
-  R old = P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED);
+  Address old = P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED);
   if (!(EXTRA(a) & OWNS_DATA) || EXTRA(a) >> 2 < 8 * capacity || old < first_own_page * PAGE || is_framed(P_V(a)) || is_prebuilding) return;
   // A small cell that has survived a collection is not free before another, so an array that is filled again would have two.
   if ((PAGE_OF(old)->size && is_marked_cell(start_of_cell(old))) || lacks_pages_for(with_fence(capacity * size))) return;
@@ -776,7 +909,7 @@ OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
   if (trimmed_arrays.back().array == P_R(a)) pause = 32 * std::exchange(count, 0);
   if (++count > period) trimmed_arrays.back().array = P_R(a), count = 0, period = period < 1 << 18 ? 2 * period + 1024 : 0;
   known = { P_R(a), LEN(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
-  R cell = start_of_cell(old);
+  Address cell = start_of_cell(old);
   i64 most = note_trimmed(size_of_cell(cell), is_marked_cell(cell)) ? i64_max(until_collection, allowance) : INT64_MAX;
   P data = alloc_elements(a, capacity * size, false);
   // Nothing else may ever write to it, and the inspector takes a cell that is all poison for a free one.
@@ -791,6 +924,25 @@ OUTLINE void array_trim(P a, u64 size) {
   if (known.array == P_R(a)) return;
   if (trimming.pause && EXTRA(a) >> 2 <= 2048) trimming.pause--;
   else give_up_room(a, size, known);
+}
+// An array under ever new ids has holes in all but its last part. "delete" in src/emit.ts has the same test.
+INLINE u64 most_when_thin(P a) { return LEN(a) / (LEN(a) > MAX_PADDED / 4 ? 16 : 128); }
+INLINE B may_be_thin(P a, u64 deleted) { return UNLIKELY(LEN(a) >= MIN_THINNED) && deleted + most_when_thin(a) >= LEN(a); }
+// It has to have grown since it was first found so: one that is only emptied may be filled again.
+template<typename T> static B is_thin(P a, T hole) {
+  static u64 credit;
+  static struct { R array; u32 length; } found[251];
+  if ((credit += 32) < LEN(a) || is_prebuilding) return false;
+  u64 left = most_when_thin(a);
+  if (credit = 0; !std::ranges::all_of(std::span((T*)DATA(a), LEN(a)), [&](T item) { return item == hole || left--; })) return false;
+  auto& first = found[P_R(a) % std::size(found)];
+  if (first.array != P_R(a) || first.length > LEN(a)) first = { P_R(a), LEN(a) };
+  return LEN(a) > first.length && std::exchange(first.array, 0);
+}
+// Its elements behind MIN_FAR are elsewhere now.
+static void cut_thin(P a, u64 size) {
+  Trimmed unknown;
+  LEN(a) = MIN_FAR + 1, give_up_room(a, size, unknown);
 }
 // For long arrays of R or V.
 static void array_pad(P a, u64 count, u64 size) {
@@ -839,18 +991,38 @@ static void array_sink(P a, u64 to, u64 from, u64 size) {
   if (size > sizeof item) std::rotate(first, last, last + size);
   else copy_bytes(item, last, size), memmove(first + size, first, last - first), copy_bytes(first, item, size);
 }
-INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
-  if (count > MAX_LENGTH && count > MAX_BYTES / size) die("out of memory: an array of more than 2^29 elements");
-  u64 bytes = count * size;
-  collect_before(bytes);
-  set_data(a, alloc_elements(a, bytes, true, zeroed));
-  LEN(a) = count;
-  EXTRA(a) = OWNS_DATA;
-}
-OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 
 // Typed arrays
 
+// The bytes may be anywhere. See outside.h.
+struct __attribute__((packed, aligned(4))) Typed { Header header; u32 length; P bytes; };
+INLINE P typed_bytes(P view) {
+  if (CAN_STRESS && TAG(view) && !is_typed(view)) die("a list or a string is taken for a typed array");
+  return ((Typed*)view)->bytes;
+}
+#define BYTES_OF(view) typed_bytes((P)(view))
+// Of a typed array or a flat string.
+INLINE P start_of_bytes(P p) { return TAG(p) == STRING_TAG ? DATA(p) : BYTES_OF(p); }
+INLINE B owns_bytes(P view) { return HEADER(view) & OWNS_BYTES; }
+RARE void note_long_view(u32 length, P bytes);
+INLINE void set_bytes(P view, u64 length, P bytes, i32 flags) {
+  if (UNLIKELY(length >= IMAGE)) note_long_view(length, bytes);
+  HEADER(view) = (HEADER(view) & ~(OWNS_BYTES | KEEPS_BYTES)) | flags, LEN(view) = length, ((Typed*)view)->bytes = bytes;
+  if (flags) note_store(view + 8);
+}
+INLINE void dealloc_bytes(P p) { is_outside(p) ? free_outside(p) : dealloc(p); }
+INLINE void bytes_free(P view) { if (owns_bytes(view)) dealloc_bytes(BYTES_OF(view)); }
+INLINE B is_too_long(u64 count, u64 size) { return UNLIKELY(count > MAX_LENGTH) && count > MAX_BYTES / size; }
+INLINE void give_bytes(P a, u64 count, u64 bytes, B zeroed) {
+  set_bytes(a, count, try_outside(bytes, zeroed) ?: (collect_before(bytes), alloc_elements(a, bytes, true, zeroed)), OWNS_BYTES);
+}
+INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
+  if (is_too_long(count, size)) die("out of memory: an array of more than 2^29 elements");
+  give_bytes(a, count, count * size, zeroed);
+}
+// For the bytes of an ArrayBuffer, which have had none so far.
+RARE void bytes_lengthen(P bytes, u64 size) { bytes_free(bytes), set_bytes(bytes, 0, 0, 0), give_bytes(bytes, (u32)size, (u32)size, true); }
+OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 // The pages that dyn_detach has to search.
 LARGE_TABLE(B, has_views, PAGE_LIMIT);
@@ -861,37 +1033,35 @@ static u32 view_epoch;
 NO_ROOT struct { R view; u32 epoch; } latest_views[32];
 NO_ROOT u32 view_count;
 INLINE auto& latest_view(u32 n) { return latest_views[(view_count - n) % std::size(latest_views)]; }
-// Once dyn_detach has searched the same pages often: the views from before an epoch, each below its DATA. Neither of those moves.
+struct [[gnu::packed]] IndexedView {
+  u64 bytes : 56, view : 40;
+  B operator<(const IndexedView& other) const { return bytes < other.bytes; }
+};
+// Once dyn_detach has searched the same pages often: the views from before an epoch, each with its bytes. Neither of those moves.
 // All but the last few are sorted. Any of them may have been freed.
-static struct { WTF::Vector<u64>* entries; u32 epoch, view_count, pages, idle_collections; u64 sorted, limit, searched_pages; } view_index;
+static struct { WTF::Vector<IndexedView>* entries; u32 epoch, view_count, pages, idle_collections; u64 sorted, limit, searched_pages; } view_index;
 INLINE void drop_view_index(void) { delete std::exchange(view_index, {}).entries; }
 INLINE void age_view_index(void) { if (view_index.idle_collections++ > 2) drop_view_index(); }
 INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
   if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch, view_count++, latest_view(0) = { P_R(view), view_epoch };
 }
-// The EXTRA of a detached one, which keeps the allocation that its DATA points into, whoever owns that by now.
-constexpr u32 KEEPS_DATA = 1 << 8;
-INLINE void keep_data(P view) { EXTRA(view) = KEEPS_DATA, note_store(view + 8); }
+INLINE void keep_data(P view) { set_bytes(view, LEN(view), BYTES_OF(view), KEEPS_BYTES); }
 static void bytes_adopt(P bytes, P owner, u64 size) {
   note_view(owner);
-  if (LEN(owner) * size > (u64)MAX_BYTES) die("out of memory: a buffer of more than 2^29 bytes");
-  array_free(bytes);
-  *(Sequence*)bytes = Sequence { { HEADER(bytes) }, LEN(owner) * size, P_R(DATA(owner)), EXTRA(owner) };
-  EXTRA(owner) = 0, note_store(bytes + 8);
+  if (LEN(owner) * size > MAX_BUFFER) die("out of memory: a buffer of 2^32 bytes");
+  bytes_free(bytes), set_bytes(bytes, LEN(owner) * size, BYTES_OF(owner), HEADER(owner) & (OWNS_BYTES | KEEPS_BYTES));
+  HEADER(owner) &= ~(OWNS_BYTES | KEEPS_BYTES);
 }
 static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
-  if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size) return false;
-  array_free(view), note_view(view);
-  if (UNLIKELY(offset >= MAX_SYSTEM_PAGE)) PAGE_OF(DATA(bytes) + offset)->starts_view = true;
-  *(Sequence*)view = Sequence { { HEADER(view) }, count, P_R(DATA(bytes) + offset), 0 };
-  return true;
+  if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size || is_too_long(count, size)) return false;
+  return bytes_free(view), note_view(view), set_bytes(view, count, BYTES_OF(bytes) + offset, 0), true;
 }
-INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(DATA(view) - DATA(bytes), MAX_BYTES); }
-static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(DATA(to) + at * size, DATA(from), LEN(from) * size); }
+INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(BYTES_OF(view) - BYTES_OF(bytes), MAX_BUFFER); }
+static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(BYTES_OF(to) + at * size, BYTES_OF(from), LEN(from) * size); }
 // These two count in elements of that size, and clamp their ranges.
 static void typed_move(P to, u64 at, P source, u64 from, i64 count, u64 size) {
-  if (at < LEN(to) && from < LEN(source) && count > 0) memmove(DATA(to) + at * size, DATA(source) + from * size, i64_min(count, i64_min(LEN(to) - at, LEN(source) - from)) * size);
+  if (at < LEN(to) && from < LEN(source) && count > 0) memmove(BYTES_OF(to) + at * size, BYTES_OF(source) + from * size, i64_min(count, i64_min(LEN(to) - at, LEN(source) - from)) * size);
 }
 static void typed_repeat(P a, u64 from, i64 to, u64 size) {
   for (i64 done = 1, count = i64_min(to, LEN(a)) - from; done < count; done *= 2) typed_move(a, from + done, a, from, i64_min(done, count - done), size);
@@ -900,12 +1070,12 @@ static void bytes_move_within(u64 memory, u64 to, u64 from, u64 count) { memmove
 static void wasm_fill(P memory, u64 to, u64 byte, u64 count) { memset(memory + to, byte, count); }
 INLINE u64 in_order(u64 bits, u64 size, B big) { return big ? __builtin_bswap64(bits) >> (64 - 8 * size) : bits; }
 INLINE i64 bytes_get(P view, u64 at, u64 size, B big) {
-  P p = DATA(view) + at;
+  P p = BYTES_OF(view) + at;
   return in_order(size == 4 ? UNTYPED(u32, p) : size == 8 ? UNTYPED(u64, p) : size == 2 ? UNTYPED(u16, p) : (u8)*p, size, big);
 }
 INLINE void bytes_set(P view, u64 at, u64 size, B big, u64 bits) {
   bits = in_order(bits, size, big);
-  copy_bytes(DATA(view) + at, (P)&bits, size);
+  copy_bytes(BYTES_OF(view) + at, (P)&bits, size);
 }
 // A NaN with an arbitrary payload would be a pointer once it is in a V.
 INLINE f64 purify(f64 x) { return LIKELY(x == x) ? x : NAN; }

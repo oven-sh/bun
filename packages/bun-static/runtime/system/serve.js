@@ -1,7 +1,7 @@
 // Bun.serve. A server with options that are invalid or unknown here, such as HTML routes or HTTP/2, is the engine's.
 // Spelled: \bserve\b
 
-const { Request, Response, arrivalOf } = require("./bodies");
+const { Request, Response, arrivalOf, noteServerOfEngine } = require("./bodies");
 const { OF_TLS, TLS_DEFAULTS, hasNoTLS, mayBeProxyOfList } = require("./tlsOptions");
 const { Exchange } = require("./exchanges");
 const { bytesIn, codedTypeError, copyOf } = require("./interfaces");
@@ -256,6 +256,7 @@ class Listener {
     if (!this.isListening) return;
     const [{ port }, isHeld] = [this, this.#isHeld];
     const converted = require("./movedserver").optionsForEngine(this, options);
+    noteServerOfEngine();
     let real;
     try {
       $sys.serverLend(this.id, true);
@@ -491,5 +492,5 @@ function create(options) {
 }
 $provide("Bun.serve", function serve(given) {
   const options = !$isInModuleGraph() && readOptions(given);
-  return (options && start() && create(options)) || $inEngine("Bun.serve")(...arguments);
+  return (options && start() && create(options)) || (noteServerOfEngine(), $inEngine("Bun.serve")(...arguments));
 });

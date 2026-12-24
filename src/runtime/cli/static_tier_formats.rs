@@ -23,6 +23,7 @@ enum Token {
 
 /// Each method returns `None` for what it cannot write.
 struct Writer {
+    has_aliases: bool,
     /// The position of each collection by its address.
     seen: HashMap<usize, usize>,
     stack: StackCheck,
@@ -32,6 +33,7 @@ struct Writer {
 impl Writer {
     fn alias_of(&mut self, expr: Expr) -> Option<usize> {
         let address = match expr.data {
+            _ if !self.has_aliases => return None,
             Data::EArray(list) => list.as_ptr().addr(),
             Data::EObject(object) => object.as_ptr().addr(),
             _ => return None,
@@ -186,8 +188,9 @@ impl From<bun_parsers::Error> for Failure {
     }
 }
 
-fn reply(root: Expr, out: &Sink) -> Result<(), Failure> {
+fn reply(root: Expr, has_aliases: bool, out: &Sink) -> Result<(), Failure> {
     let mut writer = Writer {
+        has_aliases,
         seen: HashMap::default(),
         stack: StackCheck::init(),
         json: Vec::new(),
@@ -209,26 +212,26 @@ type Parse = fn(&Source, &Log, &Arena, &Sink) -> Result<(), Failure>;
 fn parse_yaml(source: &Source, log: &Log, arena: &Arena, out: &Sink) -> Result<(), Failure> {
     let root = yaml::YAML::parse(source, log, arena, yaml::CyclicAliases::Allow)
         .map_err(|it| Failure::new(matches!(it, yaml::YamlParseError::SyntaxError)))?;
-    reply(root, out)
+    reply(root, true, out)
 }
 fn parse_toml(source: &Source, log: &Log, arena: &Arena, out: &Sink) -> Result<(), Failure> {
-    reply(toml::TOML::parse(source, log, arena, false)?, out)
+    reply(toml::TOML::parse(source, log, arena, false)?, false, out)
 }
 fn parse_json5(source: &Source, log: &Log, arena: &Arena, out: &Sink) -> Result<(), Failure> {
     let root = json5::JSON5Parser::parse(source, log, arena)
         .map_err(|it| Failure::new(matches!(it, json5::ExternalError::SyntaxError)))?;
-    reply(root, out)
+    reply(root, false, out)
 }
 fn parse_jsonc(source: &Source, log: &Log, _: &Arena, out: &Sink) -> Result<(), Failure> {
     let parsed = json::ParsedJson::parse_jsonc(source, log)?;
-    reply(parsed.root, out)
+    reply(parsed.root, false, out)
 }
 fn parse_xml(source: &Source, log: &Log, arena: &Arena, out: &Sink) -> Result<(), Failure> {
     let options = xml::Options {
         compact: true,
         encoding: xml::InputEncoding::Text,
     };
-    reply(xml::XML::parse(source, log, arena, options)?, out)
+    reply(xml::XML::parse(source, log, arena, options)?, false, out)
 }
 
 /// The kinds are in `formats.js`. False leaves the text to the engine.

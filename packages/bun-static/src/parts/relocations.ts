@@ -24,7 +24,9 @@ const ARM64: typeof X64 = {
       code.setInt32(at, (code.getInt32(at, true) & ~(0xffff << 5)) | ((value & 0xffff) << 5), true);
   },
   // One half would do, or it is a pattern of bits.
-  isSpecial: value => [0, 0xffff, value >>> 16].includes(value & 0xffff) || !((value + (value & -value)) & value),
+  isSpecial: value =>
+    [0, 0xffff, value >>> 16].includes(value & 0xffff) ||
+    [value, ~value].some(bits => !((bits + (bits & -bits)) & bits)),
 };
 const FIELD = process.arch === "x64" ? X64 : ARM64;
 /** Code has an address, or that of its card. */
@@ -32,12 +34,13 @@ const SHIFTS = [0, Math.log2(RUNTIME.CARD)];
 const [AT, LINK, SHIFT, ADDEND, RELOCATION] = Array(5).keys();
 const viewOf = (code: Uint8Array) => new DataView(code.buffer, code.byteOffset, code.length);
 
-/** They are anywhere in the image, and always the same for a seed. */
-export const madeUpAddresses = (length: number, seed: number) =>
-  Int32Array.from(
-    { length },
-    (_, link) => RUNTIME.IMAGE + 4 * (Bun.hash.xxHash32(`${link}`, seed) % ((RUNTIME.CODE - RUNTIME.IMAGE) / 4)),
-  );
+/** They are anywhere in the image, or among the shapes if the real one is, and always the same for a seed. */
+export const madeUpAddresses = (real: Int32Array, seed: number) =>
+  real.map((address, link) => {
+    const [from, to] =
+      address >>> 0 < RUNTIME.SHAPES ? [RUNTIME.IMAGE, RUNTIME.CODE] : [RUNTIME.SHAPES, RUNTIME.LOWER_END];
+    return from + 4 * (Bun.hash.xxHash32(`${link}`, seed) % ((to - from) / 4));
+  });
 
 /** Returns false if the back end might not have made that code. */
 export function relocate(code: Uint8Array, relocations: Int32Array, addresses: Int32Array) {

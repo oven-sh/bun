@@ -26,6 +26,8 @@ const Tag = {
   /** A new object or array, and how many of the values behind it are for it. See `literalSender`. */
   RECORD: 40,
   LIST: 41,
+  /** A copy of a small chunk. See static_tier/stepping.h. */
+  BYTES: 42,
 };
 const Gift = {
   LIST: 0,
@@ -41,6 +43,8 @@ const Gift = {
 };
 /** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
 const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
+/** A shallow copy of an array has at most so many elements. A negated index in place of a Copy asks for the next ones. */
+const COPIED_ELEMENTS = 2 ** 20;
 /** What the engine says to the static program. */
 const Op = {
   RETURN: 0,
@@ -79,6 +83,7 @@ const Op = {
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,
+  JOINT: 71,
   /** Which of the engine's classes an object would have, and what that would hold. */
   KIND: 50,
   CONTENTS: 51,
@@ -119,6 +124,8 @@ const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
 /** What static code has made of it. After the last, each tier has its own value again. */
 const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
 const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
+/** The steps of a joint collection, for Op.JOINT. */
+const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
 /**
  * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
  * A line has the paths of objects and then their keys. No keys stand for all.

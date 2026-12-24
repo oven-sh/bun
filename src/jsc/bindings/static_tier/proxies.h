@@ -36,7 +36,7 @@ static V get_in_proxy(P o, Key key, V receiver) {
   ProxySlots proxy = proxy_slots(o);
   V trap = trap_in(proxy.handler, parts.get_key);
   if (trap == HOLE || key == parts.last_index_key) return HOLE;
-  return trap ? call_get_trap(trap, proxy, key, receiver) : dyn_get_above(proxy.target, key & 1 ? i64_V((i32)key >> 1) : key, receiver);
+  return trap ? call_get_trap(trap, proxy, key, receiver) : dyn_get_above(proxy.target, key & 1 ? i64_V((i32)key.word >> 1) : +key, receiver);
 }
 OUTLINE V get_exotic(V v, V key, V site, V, V, V) {
   ProxySlots proxy = proxy_slots(V_P(v));
@@ -100,7 +100,7 @@ static Shape* proxy_shape(void) {
   return known = P_R((P)s), s;
 }
 SHORTCUT(proxy_new) {
-  NEED(state.call >> 32 == f && is_object(a) && !is_callable(a) && is_object(b) && proxy_shape());
+  NEED(new_target() == f && is_object(a) && !is_callable(a) && is_object(b) && proxy_shape());
   return new_object(P_R((P)proxy_shape()), 2, with(a, b), 0);
 }
 

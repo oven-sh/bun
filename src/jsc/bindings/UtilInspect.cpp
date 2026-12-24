@@ -12,6 +12,9 @@
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/IdentifierInlines.h"
 
+// For a long array of the static tier, an empty one with its other keys. Otherwise the object itself. May throw.
+extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject*, JSC::JSObject*);
+
 namespace Bun {
 
 using namespace JSC;
@@ -98,6 +101,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOwnNonIndexProperties, (JSGlobalObject * g
     else if (filter & SKIP_SYMBOLS)
         propertyNameMode = PropertyNameMode::Strings;
     DontEnumPropertiesMode dontEnumMode = (filter & ONLY_ENUMERABLE) ? DontEnumPropertiesMode::Exclude : DontEnumPropertiesMode::Include;
+
+    if (object->type() == DerivedArrayType) [[unlikely]] {
+        object = Bun__StaticTier__withoutElements(globalObject, object);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     PropertyNameArrayBuilder propertyNames(vm, propertyNameMode, PrivateSymbolMode::Exclude);
     // The ordinary [[OwnPropertyKeys]] (Array included) and the typed array one are both "the

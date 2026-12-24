@@ -36,11 +36,14 @@ implement(RegExp, {
     if (typeof text !== "string") return throwTypeError("RegExp.escape requires a string");
     needRoomToRead(text);
     let out = "";
-    let count = 0;
-    for (const c of text) {
+    for (let at = 0, count = 0; at < text.length;) {
       if (!(++count & 65535)) needRoomToGrow(4 * out.length);
-      const code = c.codePointAt(0) | 0;
-      if (digitValue(code) < 36 && out) out += c;
+      const [from, code] = [at, text.codePointAt(at) | 0];
+      const isPlain = at > 0 && digitValue(code) < 36;
+      at = (at + (code > 65535 ? 2 : 1)) | 0;
+      while (isPlain && at < text.length && digitValue(text.charCodeAt(at)) < 36) at++;
+      const c = at - from > 1 ? text.slice(from, at) : text.charAt(from);
+      if (isPlain) out += c;
       else if ("^$\\.*+?()[]{}|/".includes(c)) out += `\\${c}`;
       else if (code > 8 && code < 14) out += `\\${"tnvfr".charAt(code - 9)}`;
       else if (

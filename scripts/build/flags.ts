@@ -1534,6 +1534,11 @@ export const linkerFlags: Flag[] = [
     desc: "Hardened: the stack is not executable (lld's default, stated)",
   },
   {
+    flag: c => `-Wl,-T,${relocatedScriptPath(c)}`,
+    when: groupsRelocatedData,
+    desc: "What only ld.so writes gets pages of its own, for the static tier",
+  },
+  {
     flag: c => `-Wl,-T,${btiScriptPath(c)}`,
     when: usesBranchProtection,
     toolchain: true,
@@ -1849,6 +1854,15 @@ export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMal
 
 export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "bti.lds");
+}
+
+/** Wherever there may be a static tier. */
+export function groupsRelocatedData(cfg: Pick<Config, "linux" | "abi" | "hardened">): boolean {
+  return cfg.linux && cfg.abi === "gnu" && !cfg.hardened;
+}
+
+export function relocatedScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "relocated.lds");
 }
 
 /** The version scripts of an ELF link. */

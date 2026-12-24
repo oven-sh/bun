@@ -167,7 +167,7 @@ class Graph {
       break;
     case Load:
     case Store:
-      line->kind = line->spelled == Load ? kind() : 'w';
+      line->kind = line->spelled == Load ? kind() : line->spelled <= LoadData ? 'i' : 'w';
       line->head = {start, in.at - 1};
       operands(line, line->op == Store ? 2 : 1);
       line->tail = in.word(), line->number = in.number();

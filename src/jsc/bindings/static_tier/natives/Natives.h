@@ -214,6 +214,8 @@ struct Level {
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);
+// Memory of its own that the kernel lists as shared.
+inline int64_t sharedBytes;
 // Whether it is time to measure again.
 bool isStale();
 // See pressure.h.
@@ -305,6 +307,18 @@ void afterEngineStarted();
 extern "C" const char* Bun__StaticTier__workingDirectory();
 // The same, except that the first read after a change asks the system.
 const char* directoryForProgram();
+// Bun has its own copy of the environment, which "setenv" and "clearenv" do not reach. This one is only made before foreign code can run.
+inline char** keptEnvironment;
+inline void keepEnvironment()
+{
+    if (keptEnvironment)
+        return;
+    size_t count = 0;
+    while (environ && environ[count])
+        count++;
+    std::copy_n(environ, count, keptEnvironment = new char*[count + 1]());
+}
+ALWAYS_INLINE char** startupEnvironment() { return keptEnvironment ?: environ; }
 void finish();
 inline void (*closeDatabases)();
 size_t heapSize();

@@ -22,8 +22,19 @@ export const NUMBER = NAN | NEGZERO | INT | DOUBLE;
 export const STRING = ATOM | STR;
 
 export const MAX_LENGTH = 2 ** 29;
-/** Of a buffer, in a program that may read a whole file into one. Sums of its positions do not fit 32 bits, so other programs keep to MAX_LENGTH. */
-export const MAX_BYTES = 2 ** 31 - 2 ** 15;
+/** Of a view of bytes, in a program that is seen to have any. Sums of its positions do not fit 32 bits, so other programs keep to MAX_LENGTH. */
+export const MAX_BYTES = 2 ** 32 - 2 ** 15;
+/** Of an ArrayBuffer, which may have wider views. */
+export const MAX_BUFFER = 2 ** 32 - 1;
+/** The usual "maxText" of snapshot.ts, and that of the program whose types are being inferred. */
+export const MAX_TEXT = 2 ** 31 - 2 ** 15;
+let maxText = MAX_TEXT;
+export const textsHaveLeeway = () => maxText === MAX_TEXT;
+export const limitTexts = (most: number) => void (maxText = most);
+/** How far a bound may be from a multiple of that, and still seem to come from the lengths of strings. */
+const NEAR = 2 ** 13;
+export const seemsPosition = (bound: number, most: number) =>
+  bound > NEAR && bound <= 3 * most + NEAR && (bound + NEAR) % most <= 2 * NEAR;
 export const SAFE = Number.MAX_SAFE_INTEGER;
 export const WIDE = 2 ** 62;
 
@@ -178,8 +189,8 @@ export function joinAll(types: Type[]): Type {
   return join(all, make(0, 0, 0, interned([...more].sort((x, y) => x.id - y.id))));
 }
 
-const UPPER = [255, 65535, MAX_LENGTH, 2 ** 30, 2 ** 31 - 1, 2 ** 32, WIDE];
-const LOWER = [0, -1, -MAX_LENGTH, -(2 ** 31), -WIDE];
+const UPPER = [255, 65535, MAX_LENGTH, 2 ** 30, MAX_TEXT, MAX_TEXT + NEAR, 2 ** 31 - 1, 2 ** 32, WIDE];
+const LOWER = [0, -1, -MAX_LENGTH, -MAX_TEXT, -(2 ** 31), -WIDE];
 
 /** Joins into `holder`, jumping to a threshold once its range keeps growing. */
 export function widenInto(holder: { type: Type; growth: number }, t: Type): boolean {
@@ -301,9 +312,10 @@ export function arithmetic(op: string, left: Type, right: Type): Type {
   extra |= a.bits & (op === "+" ? b.bits : ~0) & NEGZERO;
   const t = op === "+" ? int(a.lo + b.lo, a.hi + b.hi, extra) : int(a.lo - b.hi, a.hi - b.lo, extra);
   if (magnitude(t) <= SAFE) return t;
-  // A counter stays an integer: the emitted add rounds as a double would, and 2^62 is 2^33 such steps away, or 2^31 of the largest buffers.
+  // A counter stays an integer: the emitted add rounds as a double would, and 2^62 is 2^33 such steps away, or 2^30 of the largest buffers.
   const step = Math.min(magnitude(a), magnitude(b));
-  if (step > MAX_LENGTH && step !== MAX_BYTES) return make(DOUBLE);
+  const isOfText = step <= maxText && seemsPosition(step, maxText);
+  if (step > MAX_LENGTH && !isOfText && (step > MAX_BYTES || MAX_BYTES % step)) return make(DOUBLE);
   return int(t.lo < -SAFE ? -WIDE : Math.min(t.lo, SAFE), t.hi > SAFE ? WIDE : Math.max(t.hi, -SAFE), extra);
 }
 
@@ -365,7 +377,6 @@ const KINDS: Record<string, [number, string[]]> = {
   "%array": [0, ["array"]],
   "%list": [0, ["array"]],
   "%typed": [0, ["typed"]],
-  "%bytes": [STRING, ["typed"]],
   "%indexed": [0, ["array", "typed"]],
   "%object": [0, ["object", "array", "typed", "function"]],
 };

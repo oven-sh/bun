@@ -34,7 +34,7 @@ function getInEngine(handle, key) {
 function newHandle(id, isFunction) {
   "use reserve";
   const handle = !isFunction
-    ? $c_dyn_exotic($create(null), 1)
+    ? $c_dyn_exotic($c_dyn_blank_handle(), 1)
     : $c_dyn_exotic(function (...args) {
         "use factory";
         "use rare";
@@ -46,6 +46,10 @@ function newHandle(id, isFunction) {
         const [kind, f] = [walkerOf(callee, this), given(0)];
         if (kind && $is(this, "host") && typeof f === "function" && !$is(f, "host"))
           return walkHost(kind, this, f, args.length > 1, given(1));
+        if (__inParts && typeof f === "function" && !$is(f, "host") && isLongView(this)) {
+          const name = engine("nameOfViewWalker", callee, this);
+          if (typeof name === "string") return walkView(name, $any(this), $any(args.length > 1 ? [f, given(1)] : [f]));
+        }
         return callInEngine(callee, this, args);
       }, 1);
   return ((handle.$$id = id), handle);
@@ -53,9 +57,9 @@ function newHandle(id, isFunction) {
 const idOf = handle => handle.$$id;
 const builtinAt = position => BUILTINS[position];
 /** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
-const isPinned = handle => !!(handle.$$isPinned || handle.$$followers?.length);
+const isPinned = handle => !!(handle.$$isPinned || handle.$$waiter || handle.$$followers?.length);
 function preparePrivate(o, isPresent, isBrand) {
-  if ($is(o, "host")) o.$$isPinned = true;
+  if ($is(o, "host")) ((o.$$isPinned = true), weakenHandle(o));
   if (isPresent)
     throwAbout(
       (isBrand
@@ -70,34 +74,46 @@ function followerOf(handle) {
   const follower = newPromise();
   if ($c_host_read_result(handle.$$id | 0)) return (fulfill(follower, takeRead()), follower);
   $push(listOnly((handle.$$followers ??= $any([]))), follower);
-  return (engine("watch", handle), follower);
+  return (giveContext(), $c_host_watch(handle.$$id | 0) || engine("watch", handle), follower);
 }
-const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
-const usedPages = () => $c_dyn_used_pages();
-function collectsMuch() {
-  const before = $c_dyn_used_pages();
-  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
-}
-function holdOwned() {
+function stepInStream(next, source) {
   "use shared";
-  "use rare";
-  const pairs = [];
-  $reserve(pairs, 2 * exposed.size);
-  for (const [id, o] of exposed) ($push(pairs, id), $push(pairs, o));
-  (noteTables(), $c_dyn_hold_owned(pairs));
+  if (!$is(source, "host") || source.$$waiter) return $call(next, source);
+  const promise = (source.$$waiter = newPromise());
+  try {
+    return (advanceInEngine(hostOnly(next), source), promise);
+  } catch (error) {
+    throw ((source.$$waiter = undefined), error);
+  }
+}
+function advanceInEngine(next, source) {
+  "use reserve";
+  const [method, id] = [next.$$id, source.$$id];
+  (giveContext(), $c_host_text("advance"), $c_host_number(Tag.HOST), $c_host_number(id));
+  ($c_host_number(Tag.HOST), $c_host_number(method), $c_host_number(Tag.HOST), $c_host_number(id));
+  awaitEngine();
+}
+function settleFollower(handle, outcome, value) {
+  const waiter = handle.$$waiter;
+  if (!waiter) return settleNow($shift(listOnly(handle.$$followers)), !!outcome, value);
+  handle.$$waiter = undefined;
+  settleNow(waiter, !!outcome, outcome === 1 ? { value, done: false } : value);
 }
 /** For `mirror` in engine.js. */
 function traceTables() {
   "use shared";
   const [held, ids] = [[], []];
+  for (const id of exposed.keys()) $push(ids, id);
+  for (let id = 0; id < handles.length; id++)
+    if (handles[id] !== undefined && ($c_host_is_traced(id, handleCount | 0) || isPinned(handles[id]))) $push(ids, id);
   // If it grew, a word left on the stack could make a root of its former elements.
-  $reserve(held, exposed.size + handleCount + exposedIds.size);
-  for (const [id, o] of exposed) ($push(ids, id), $push(held, o));
-  for (let id = 0; id < handles.length; id++) if (handles[id] !== undefined) ($push(ids, id), $push(held, handles[id]));
+  $reserve(held, ids.length + exposedIds.size);
+  for (const o of exposed.values()) $push(held, o);
+  for (let n = exposed.size; n < ids.length; n++) $push(held, handles[numberOnly(ids[n]) | 0]);
   for (const o of exposedIds.keys()) $push(held, o);
   const words = (noteTables(), $c_dyn_trace(held));
   const out = new Int32Array(2 + ids.length + words.length);
-  [out[0], out[1]] = [exposed.size, handleCount];
+  [out[0], out[1]] = [exposed.size, ids.length - exposed.size];
   for (let n = 0; n < ids.length; n++) out[2 + n] = numberOnly(ids[n]);
   for (let n = 0; n < words.length; n++) out[2 + ids.length + n] = numberOnly(words[n]);
   return out;
@@ -127,7 +143,7 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$bytes")) sendBuffer(o, id);
   else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
-  else if ($hasOwn(o, "$$time")) sendCopy("date", o.$$time);
+  else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
   else if ($hasOwn(o, "$$handled")) sendCopy("promise");
   else $c_host_text(isRealError(o) ? "error" : "object");
@@ -262,6 +278,55 @@ function tellPrototype(o, proto, isCopied, crosses) {
   if ($hasOwn(o, "$$real") && o.$$real && !leadsToBuiltin(proto)) engine("reparented", o.$$real, proto);
   return isCopied && !!engine("reparented", crosses ? o : exposedIds.get(o), proto);
 }
+function shareDate(date) {
+  "use reserve";
+  if ($c_host_has_realms()) sharesDates = date.$$isShared = true;
+}
+function syncTime(date, hasChanged) {
+  "use shared";
+  const id = exposedIds.get(date);
+  if (id !== undefined) date.$$time = $c_host_sync_time(id | 0, numberOnly(date.$$time), +hasChanged);
+}
+let isSyncing = false;
+/** For a URL or a query. Its copy follows when it is sent, and it follows the copy when that request ends. */
+function syncText(o, hasChanged) {
+  "use shared";
+  const turn = $c_host_free_turn();
+  if (isSyncing || !turn || (!hasChanged && turn === o.$$syncedIn)) return;
+  const other = o.$$wholeURL ?? o.$$query;
+  const [first, second] = [exposedIds.has(o) && o, !!other && exposedIds.has(other) && other];
+  if (!first && !second) return void (o.$$syncedIn = 0);
+  try {
+    isSyncing = true;
+    engine("touch", first, second);
+    // One may have changed the other.
+    if (first && second) engine("touch", o, other);
+  } finally {
+    isSyncing = false;
+  }
+  o.$$syncedIn &&= $c_host_free_turn() || -1;
+}
+/** Each step of a long query would take as long as all of it. */
+function shareText(o, text) {
+  "use reserve";
+  "use shared";
+  if (!$c_host_has_realms()) return;
+  const other = o.$$wholeURL ?? o.$$query;
+  [sharesURLs, o.$$syncedIn] = [true, text.length < 2048 ? -1 : 0];
+  if (other) other.$$syncedIn = o.$$syncedIn;
+  if (o.$$query) o.$$query.$$wholeURL = o;
+}
+function renewIfUnchanged(o, kind, values) {
+  "use shared";
+  const wasSyncing = isSyncing;
+  try {
+    isSyncing = true;
+    if (values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+    return (renew(o, kind, values[2]), true);
+  } finally {
+    isSyncing = wasSyncing;
+  }
+}
 function renew(o, kind, state) {
   "use shared";
   if (kind === "date") o.$$time = numberOnly(state);
@@ -320,8 +385,6 @@ function sendBuffer(o, id) {
 }
 function sendView(view, name) {
   "use reserve";
-  // It cannot have a buffer, and nothing may throw in the middle of a message.
-  if (!view.$$buffer && view.length * view.$$size > MAX_BYTES) return sendCopy("too large");
   const buffer = bufferOf(view);
   $c_host_text("view");
   sendPrimitive(name);
@@ -413,7 +476,7 @@ const callForEngine = (f, self, values) =>
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
-  if (request === Op.TRACE) return o ? holdOwned() : traceTables();
+  if (request === Op.TRACE) return traceTables();
   if (request === Op.MIRROR) return takeMirroredFields(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");
@@ -425,9 +488,9 @@ function serveObject(request, o, values) {
       return construct(o, argumentsAmong(values), name);
     case Op.SETTLED:
       if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
-      return settleNow($shift(listOnly(o.$$followers)), !!name, value);
+      return settleFollower(o, name, value);
     case Op.RENEW:
-      return (values.length < 4 || sameValueZero(stateOfOriginal(o, name), values[3])) && (renew(o, name, value), true);
+      return renewIfUnchanged(o, name, values);
     case Op.ANCHOR:
       return void (o.$$anchor = name);
     case Op.LEND:
@@ -494,6 +557,8 @@ function serveObject(request, o, values) {
     case Op.DECORATIONS:
       return listDecorations(o);
   }
+  // If the program deletes it, so must the copy.
+  if (__mentions.vm && isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
   return !defineOwn(o, propertyKey(keyOnly(name)), descriptorAmong(values, 2));
 }
 function descriptorAmong(values, start) {
@@ -590,16 +655,21 @@ function replayChanges() {
   "use shared";
   if (!changes.length) return;
   const pending = tail(changes, 0);
-  ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0));
+  ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0), (hasReplayed = true));
   for (const change of pending) if (change.length) engine(...change);
 }
 let changesByName;
-let voidChanges = 0;
+let [voidChanges, hasReplayed, deletedNames] = [0, false, 0];
 function tellEngine(...change) {
   if (!engineLeads) keepChange($any(change));
   else if (!takenHolder || change[1] !== takenHolder || change[2] !== takenKey) return engine(...change);
 }
 const hasValue = d => !!d && $hasOwn(d, "value");
+/** Whether a change removes what the first has added. */
+function undoes(change, first) {
+  if (change[0] === "environment") return change[2] === undefined && first[3] && change[1] !== "TZ";
+  return !change[3] && (change[0] === "subscribe" ? !hasReplayed : change[0] === "change" && first[6]);
+}
 function keepChange(change) {
   "use single";
   "use rare";
@@ -611,7 +681,8 @@ function keepChange(change) {
   const isSame = other => other[0] === kind && other[1] === o && (other[2] === key || isOneVariable());
   const name = kind === "environment" ? o : key;
   if (kind === "environment" && name === "TZ") $c_dyn_sets_zone();
-  const named = ((changesByName ??= Object.create(null))[typeof name === "symbol" ? name : textOnly(name)] ??= []);
+  const heading = typeof name === "symbol" ? name : textOnly(name);
+  const named = ((changesByName ??= Object.create(null))[heading] ??= []);
   let last = named.length - 1;
   while (last > 0 && !isSame(named[last])) last--;
   let first = 0;
@@ -625,13 +696,24 @@ function keepChange(change) {
     const isMethod = hasValue(earliest) && typeof earliest.value === "function" && o.$$path !== '["globalThis"]';
     if (isTotal && hasValue(earliest) && (!isMethod || typeof d?.value === "function")) earliest.value = d?.value;
   }
-  if (first < last && isTotal) {
+  // What has come and gone has none, since a program may go through ever new names.
+  const isUndone = changes.length > 256 && last >= 0 && isSame(named[last]) && undoes(change, named[first]);
+  if (isUndone) {
+    const others = $any([]);
+    for (const other of listOnly(named))
+      other[1] === o && (isSame(other) || other[0] === "followGlobal")
+        ? ((other.length = 0), voidChanges++)
+        : $push(listOnly(others), other);
+    others.length ? (changesByName[heading] = others) : delete changesByName[heading];
+  } else if (first < last && isTotal) {
     const before = kind === "change" && named[last][3];
     for (const part of before && d ? ["enumerable", "configurable", "writable"] : [])
       if ($hasOwn(before, part) && !$hasOwn(d, part)) d[part] = before[part];
     ((named[last].length = 0), (named[last] = change), voidChanges++);
   } else $push(listOnly(named), change);
-  $push(changes, change);
+  if (!isUndone) $push(changes, change);
+  // Only the engine knows what the other built-ins have had. It takes less memory than any more of these.
+  if (!isUndone && kind === "change" && !d && first >= last && ++deletedNames > 30000) return replayChanges();
   if (2 * voidChanges < changes.length + 16) return;
   let count = (voidChanges = 0);
   for (let i = 0; i < changes.length; i++) if (changes[i].length) changes[count++] = changes[i];
@@ -682,11 +764,22 @@ const isOnlySealed = o => false;
 const textOfAllFunctions = () => "";
 /** Whether Object.prototype has ever had more than its usual names. */
 let hasAddedNames = false;
+/** Symbols count too. */
+let hasAddedKeys = false;
+const mayInheritOptions = () => hasAddedNames || isPolluted();
+const isAddition = (o, key) => hasAddedNames && isOfObjectPrototype(o, key);
+function isOfObjectPrototype(o, key) {
+  "use rare";
+  if (!(key in Object.prototype)) return false;
+  while (o && !Object.hasOwn(o, key)) o = Object.getPrototypeOf(o);
+  return o === Object.prototype;
+}
 function changeBuiltin(o, key, d, old) {
   "use shared";
   if (isBeingMade(o)) return;
   $c_dyn_changes_builtin();
-  if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
+  if (o === Object.prototype && d && $c_dyn_flags(o, key) < 0)
+    ((hasAddedKeys = true), (hasAddedNames ||= typeof key === "string"));
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
@@ -694,7 +787,8 @@ function changeBuiltin(o, key, d, old) {
   if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
   if (isLocked(o, key)) throwLocked();
   refuseIfSealed(o, key, d);
-  if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
+  const isGlobal = o.$$path === '["globalThis"]';
+  if (isGlobal && typeof key === "string" && noteGlobal(o, key, d)) return;
   keepImport(o, key);
   keepOriginal(o, key, d);
   noteChange(o, key);
@@ -707,7 +801,8 @@ function changeBuiltin(o, key, d, old) {
     tellEngine("changeAgain", o, key, d.value)
   )
     return;
-  if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old);
+  const isNew = isGlobal && !engineLeads && $c_dyn_flags(o, key) < 0 && !GLOBAL_NAMES.includes(` ${String(key)} `);
+  if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old, false, isNew);
 }
 /** How often the program has set each of its global variables. The engine comes to ask for a busy one, and is told no more. */
 const globalStores = Object.create(null);
@@ -718,6 +813,8 @@ function noteGlobal(o, key, d) {
   const count = numberOnly(globalStores[key] ?? 0);
   if (isStore && count === BUSY_STORES) return true;
   if (count === BUSY_STORES) tellEngine("change", o, key, plainly($c_dyn_own(o, key)), undefined);
+  if (!d && o !== takenHolder) delete engineStores[key];
+  if (!d) return (delete globalStores[key], false);
   globalStores[key] = isStore && !GLOBAL_NAMES.includes(` ${key} `) ? count + 1 : 0;
   if (globalStores[key] !== BUSY_STORES) return false;
   if (!engineLeads) tellEngine("change", o, key, plainly(undefined), undefined);
@@ -885,7 +982,8 @@ const ENVIRONMENT_HANDLER = {
   set(variables, name, value, receiver = environment) {
     if (isHeir(receiver)) return Reflect.set(variables, name, value, receiver);
     if (name === "") return true;
-    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`)), true);
+    const isNew = !$hasOwn(variables, name);
+    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`), isNew), true);
   },
   defineProperty: (variables, name, d) =>
     d.writable && d.enumerable && d.configurable && "value" in d
@@ -986,8 +1084,8 @@ function hideOuter(scope, outer) {
 }
 /** Where node:vm may set a time limit, each function, turn of a loop and handler starts with this. */
 function stopIfAsked() {
-  "use shared";
-  if ($c_host_is_stopping()) throw "Script execution was terminated";
+  "use inline";
+  if ($c_host_may_stop()) throw "Script execution was terminated";
 }
 /** Old code finds the global object this way. */
 const returnsGlobal = () => globalThis;

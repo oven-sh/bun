@@ -39,6 +39,8 @@ export const memberOf = (key: Key, d: PropertyDescriptor): Member =>
     : [key, (flagsOf(d) & ~READ_ONLY) | ACCESSOR, d.get, d.set];
 export const bodyOffset = (c: Class) => (c.indexed ? 16 : 4);
 
+/** Which word of a shape has its properties. */
+export const LIST_OF_SHAPE = 3;
 export type SavedShapes = SavedImage & {
   shapes: Map<string, number>;
   hidden: Map<Key, number>;
@@ -68,7 +70,7 @@ export class ShapedImage extends Image {
         this.numbers([
           IMMORTAL | TAG.hidden,
           (key as string).startsWith(PRIVATE) ? 1 + +/\d_ [a-z]/.test(key as string) : 0,
-          0,
+          +BRAND_SLOTS.includes(key as string),
           nameOfKey(key) << 3,
         ]),
       );
@@ -80,14 +82,13 @@ export class ShapedImage extends Image {
     if (properties.length > MAX_SHARED_KEYS || words.some((word, n) => !(n & 1) && word & 1)) flags |= UNIQUE;
     const { length } = properties;
     const make = (name = 0) => {
-      // A symbol has a string where an object has its shape. No string may be so close that a column takes it for this.
-      const list = this.array(length < 2 ? [...words, 0, 0, 0, 0] : words);
+      const list = this.array(length ? words : [0, 0]);
       // What "summary_of" of structs.h would otherwise write to this page.
       const isPlain =
         isOfLiteral && !flags && properties.every(([key]) => !isHidden(key) && !/^\d/.test(key as string));
       const summary = isPlain ? properties.reduce((all, [, flags]) => all | flags, UNIQUE) : 0;
-      const at = this.array([flags, length, length, list, 0, 0, summary, +(isOfLiteral && !flags && !!length) << 16]);
-      return (this.numbers([name]), at);
+      const all = [flags, length, length, list, 0, 0, summary, +(isOfLiteral && !flags && !!length) << 16, name];
+      return flags & UNIQUE ? this.array(all) : this.addShape(all);
     };
     if (flags & UNIQUE) return make();
     return this.#shapes.getOrInsertComputed(`${[flags, ...words]}`, text => {
@@ -101,7 +102,7 @@ export class ShapedImage extends Image {
     if (!text) return;
     const [flags, ...words] = text.split(",").map(Number);
     const at = this.#shapes.get(text)!;
-    return { at, flags, words, isOfLiteral: !!this.slice(at + 30, at + 31)[0] };
+    return { at, flags, words, isOfLiteral: !!this.shapeAt(at)[7] };
   }
   values(values: unknown[], at = this.reserve(8 * values.length)): number {
     values.forEach((value, n) => this.write(at + 8 * n, "V", value));
@@ -134,6 +135,8 @@ export function numberBuiltins({ snapshot, objects }: OpenInference) {
   return builtins;
 }
 
+/** An heir does not find them, so it does not pass for an instance. */
+const BRAND_SLOTS = ["time", "href", "query", "pairs", "signal", "comparer"].map(name => HIDDEN + name);
 /** The slot that tells the engine which built-in this is. */
 const PATH = HIDDEN + "path";
 export const POSITION = HIDDEN + "position";

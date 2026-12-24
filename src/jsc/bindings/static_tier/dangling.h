@@ -63,7 +63,7 @@ struct DanglingSearch {
   }
   void add_body(Body* b) {
     if (add(b->proto); b->room) add_storage(R_P(b->slots), SHAPE(b)->count);
-    for (auto [key, flags] : std::span(PROPERTIES(SHAPE(b)), SHAPE(b)->count)) add(key & 1 ? 0 : key);
+    for (auto [key, flags] : std::span(PROPERTIES(SHAPE(b)), SHAPE(b)->count)) add(key & 1 ? Key(0) : key);
   }
   void add_inferred(P p) {
     const Outline& o = OUTLINE_OF(p);
@@ -71,7 +71,7 @@ struct DanglingSearch {
     for (u32 n = 0; n < o.element_steps; n++)
       for (u64 k = 0; k < LEN(p); k++) add(follow(DATA(p) + k * o.element_size, ((Outline::Step*)R_P(o.steps))[o.fields + n]));
     for (u32 offset : o.tables)
-      if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) EACH_ENTRY(e, t) add(e->key & 1 ? 0 : e->key), add(e->value);
+      if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) each_in_table(t, [&](Key key, V value) { add(key & 1 ? Key(0) : key), add(value); });
   }
   void visit(P p) {
     u32 tag = TAG(p);
@@ -79,7 +79,7 @@ struct DanglingSearch {
     if ((u64)p >= HEAP && !has_objects(*PAGE_OF(p))) return;
     if (tag >= SYMBOL_TAG) add_inferred(p);
     else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
-    else if (tag >= ARRAY_TAG) add_body((Body*)(p + 16)), add_storage(DATA(p), tag < I8_TAG ? LEN(p) : 0);
+    else if (tag >= ARRAY_TAG) add_body((Body*)(p + 16)), tag < I8_TAG ? add_storage(DATA(p), LEN(p)) : is_outside(BYTES_OF(p)) ? (void)0 : add_storage(BYTES_OF(p), 0);
     else if (tag >= FUNCTION_TAG) add_body((Body*)(p + 4)), add_all(p + 24, skips_coroutines && !((Body*)(p + 4))->proto ? 0 : INFO(p)->captures);
     else if (tag >= OBJECT_TAG) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));
@@ -115,7 +115,7 @@ struct DanglingSearch {
     guess(KEPT(start, data), KEPT(stop, data));
   }
   void run(void) {
-    if (!steps) steps = (Step*)map_room(MAX_CELLS / 2 * sizeof(Step)), seen = (u64*)map_room(BITS_SIZE);
+    if (!steps) steps = (Step*)map_room(UPPER / 16 * sizeof(Step)), seen = (u64*)map_room(UPPER / 64);
     for (R* o = (R*)R_P(program.objects); *o; o++) root = R_P(*o), visit(R_P(*o));
     for (u64 at = IMAGE; at < (u64)NEW_SYMBOLS + symbol_bytes; at += CARD) if (was_written(at)) guess((P)at, (P)at + CARD);
     for (R at : std::span(cards_of_build.items, cards_of_build.length)) guess(R_P(at), R_P(at) + CARD);
@@ -209,6 +209,6 @@ static void start_dangling(P frames) {
 }
 // Before the first cell of a run is made. Each process has other addresses, so a number that happens to be one does not come again.
 static void move_heap_for_dangling(void) {
-  if (!ASAN_ENABLED) allocate_from(page_top = first_own_page = (1ul << 31 >> PAGE_BITS) + 1024 + getpid() % 256), pages_in_gap = 0;
+  if (!ASAN_ENABLED && !lean.is_on) allocate_from(page_top = first_own_page = (1ul << 31 >> PAGE_BITS) + 1024 + getpid() % 256), pages_in_gap = 0;
   dangling.heap = page_top * PAGE;
 }

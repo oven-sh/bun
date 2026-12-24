@@ -9,6 +9,7 @@ import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
 import { DEEP } from "../tails";
 import { BITWISE, TYPEOF } from "../types";
+import { BOX, type Form } from "../words";
 import {
   annotations,
   fieldAt,
@@ -208,6 +209,8 @@ export interface Surroundings {
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
   stops: boolean;
+  /** Whether at least its long loops and its recursions do. */
+  polls: boolean;
   /** Whether it has to go on while other code stops. The stub "check_stack" would not. */
   outlastsLimits: boolean;
   /** The system library is not stopped, but its handlers let the exception pass too. */
@@ -509,6 +512,10 @@ export class PartEmitter {
   #checksStack = false;
   /** Whether one of its calls may close a cycle in which no other function checks the stack. */
   #mayRecurse = false;
+  /** A test of the depth has just passed, which also does for a check of the stack. */
+  #isShallow = false;
+  /** Whether that goes for all the calls so far, if there are any. */
+  #callsOnlyShallow?: boolean;
   #holder?: { read: RegInstr; key: string };
   #rarely = 0;
   #rareChecks = 0;
@@ -575,7 +582,7 @@ export class PartEmitter {
       around.without.includes("recursion");
     // Before anything is allocated: state.call is no root, and the caller may be done with new.target.
     if (blocks.some(b => b.instrs.some(i => i.op === "target"))) {
-      this.#target = this.#field(this.#state("call"), 4);
+      this.#target = this.#op("ZShr", this.#load(this.#state("call"), 0), this.#word(RUNTIME.TARGET_SHIFT));
       this.claims?.halves.add(this.#target);
     }
     if (this.#body.slots && !around.without.includes("steps") && blocks.some(awaitsStep))
@@ -589,6 +596,7 @@ export class PartEmitter {
       });
       this.#startWith(this.#parameters.splice(1), start.block);
       this.#parameters.push(...start.variables.map(variable => this.#line(`Get i ${variable}`)));
+      if (around.polls) this.#poll();
     }
     this.#planAppends();
     this.#planHolds(blocks);
@@ -602,6 +610,7 @@ export class PartEmitter {
     for (const b of blocks) this.#emitBlock(b);
     this.#endStorage();
     this.#census?.write();
+    if (this.#callsOnlyShallow && !around.without.includes("recursion")) this.#mayRecurse = false;
     if (check >= 0 && !this.#mayRecurse)
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
     // The next round would overwrite what this one has made in the frame.
@@ -764,9 +773,10 @@ export class PartEmitter {
     const { op } = b.instrs.at(-1)!;
     return op === "throw" || op === "unreachable";
   }
+  /** Returns false for an inlined block to which nothing leads so far. */
   #emitBlock(b: Block) {
     const { call, labels } = this.#body;
-    if (call && !labels.has(b.scan?.blocks[0] ?? b)) return;
+    if (call && !labels.has(b.scan?.blocks[0] ?? b)) return false;
     const [scan, first] = [b.scan, this.lines.length];
     const isVersioned =
       !!scan &&
@@ -774,12 +784,13 @@ export class PartEmitter {
       !this.around.without.includes("loops") &&
       this.#gradeOf(scan.blocks[0]) >= GRADE.hot &&
       !this.#roundsOf(scan.blocks[0]);
-    if (!isVersioned && call && !labels.has(b)) return;
+    if (!isVersioned && call && !labels.has(b)) return false;
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
     if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
     if (!this.#body.call && (this.#count >= WARM || b.isTight || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot)))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
+    return true;
   }
   /** Once for counters that start as integers, and once as any other loop. */
   #emitScan({ blocks, counters, types }: Scan) {
@@ -853,6 +864,7 @@ export class PartEmitter {
   }
   #countRun({ id, instrs }: Block) {
     const [{ code, lowering }, returns] = [this.flow, instrs.at(-1)!.op === "ret"];
+    const first = this.lines.length;
     const isRoot = lowering.part.sealed && code.flags & IS_ROOT;
     if (isRoot && (returns || instrs.some(i => i.op === "runtime" && /^(end_)?step$/.test(i.x))))
       this.#invoke(STUBS.get("between_steps")!.id, [], false);
@@ -863,6 +875,7 @@ export class PartEmitter {
       [counters, id ? this.#int(id) : this.#address("N")],
       false,
     );
+    for (let n = first; !isRoot && n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
@@ -872,7 +885,8 @@ export class PartEmitter {
     const { storage } = this.#body;
     // The test below may throw.
     if (storage?.opens.has(b)) this.#noteTop(WHOLE);
-    if (this.around.stops && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
+    if (this.around.polls && isLoopHead(b) && (this.around.stops || !b.isCounted))
+      ((this.#instr = b.instrs[0]), this.#poll());
     if (storage?.loops.has(b)) this.#putBack(b.id);
     for (let n = 0; n < b.instrs.length; n++) {
       const i = b.instrs[n];
@@ -1062,7 +1076,9 @@ export class PartEmitter {
     for (let n = first; n < this.lines.length; n++) lines.push(n);
   }
   #noteTop(scope: number) {
+    const first = this.lines.length;
     this.#withTop(scope, (variable, top) => this.#line(`Set ${this.#load(top, 0)} ${variable}`));
+    for (let n = first; n < this.lines.length; n++) this.#harmless.drops.add(n);
   }
   #putBack(scope: number) {
     if (this.around.checks)
@@ -1077,6 +1093,16 @@ export class PartEmitter {
     if (closes.has(b) && (op === "ret" || op === "suspend" || (op === "throw" && !b.handler))) this.#putBack(WHOLE);
     for (let n = first; op === "ret" && n < this.lines.length; n++) this.#harmless.drops.add(n);
     for (const to of b.succs) if (loops.get(to)?.has(b) === false) this.#noteTop(to.id);
+  }
+  get #mayGoRound() {
+    const site = this.#owned;
+    return site?.mayGoRound || (site?.home === "caller" && this.#body.owner?.site.mayGoRound);
+  }
+  /** Around each use of `#inFrame`. */
+  #framedUnlessDeep(make: () => Value): Value {
+    if (!this.#mayGoRound || !this.#fitsFrame(this.#owned!, this.#block)) return make();
+    const whole = () => this.#filled(make()).line!;
+    return this.#made(this.#unlessDeep(whole, () => this.#onHeap(whole)));
   }
   /** Makes the result of the current instruction in the frame, if it may. `first` is the shape or the description. */
   #inFrame(
@@ -1227,8 +1253,14 @@ export class PartEmitter {
   #loadFixed(base: Line, offset: number, kind = "w") {
     return this.#placed(PLACE.fixed, this.#load(base, offset, kind));
   }
-  #fixedField(base: Line, offset: number) {
-    return this.#op("ZExt32", this.#loadFixed(base, offset));
+  #pointer(form: Form, base: Line, offset: number, heap = 0) {
+    return this.#line(`Load${form} ${base} ${offset} ${heap}`);
+  }
+  #fixedPointer(form: Form, base: Line, offset: number) {
+    return this.#placed(PLACE.fixed, this.#pointer(form, base, offset));
+  }
+  #argumentCount() {
+    return this.#op("BitAnd", this.#load(this.#state("call"), 0, "w"), this.#word(2 ** RUNTIME.TARGET_SHIFT - 1));
   }
   #length(list: Line) {
     return this.#op("ZExt32", this.#placed(PLACE.length, this.#load(list, 4, "w")));
@@ -1260,7 +1292,7 @@ export class PartEmitter {
     return this.#line(`Get i ${result}`);
   }
   #flagsOf(list: Line) {
-    return this.#loadFixed(this.#fixedField(list, 16), 0);
+    return this.#loadFixed(this.#fixedPointer("Cell", list, 16), 0);
   }
   #isRegular(list: Line) {
     return this.#op("Equal", this.#op("BitAnd", this.#flagsOf(list), this.#word(IRREGULAR)), this.#word(0));
@@ -1395,7 +1427,7 @@ export class PartEmitter {
     const room = this.flow.lowering.part.isSystem ? 0 : RUNTIME.LIBRARY_STACK;
     // x64.ts shortens the check at the entry, which it has to tell from the others.
     const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
-    if (!this.around.stops) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
+    if (!this.around.polls) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
     // With a heap of its own, no earlier load stands for this one.
     const limit = this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`);
     return this.#op("Below", room ? this.#op("Add", frame, this.#int(-room)) : frame, limit);
@@ -1419,7 +1451,9 @@ export class PartEmitter {
     let operands = args.length ? "" : " ";
     for (const a of args) operands += " " + (typeof a === "object" ? this.#as(a, "V") : a);
     this.#census?.calls(id);
-    if (throws && this.#checksStack && !this.#mayRecurse && this.#mayCloseCycle(id)) {
+    if (this.#isShallow) this.#callsOnlyShallow ??= true;
+    else if (throws && (id >= FIRST_FUNCTION || this.#mayCloseCycle(id))) this.#callsOnlyShallow = false;
+    if (throws && this.#checksStack && !this.#mayRecurse && !this.#isShallow && this.#mayCloseCycle(id)) {
       const isRare = this.#rarely || 16 * this.#count < this.#entries;
       isRare && !this.around.outlastsLimits && this.#rareChecks++ < 12 ? this.#checkStack() : (this.#mayRecurse = true);
     }
@@ -1632,7 +1666,7 @@ export class PartEmitter {
       if (rep === "D") return this.#line(`Const d ${bitsOf(typeof x === "number" ? x : NaN)}`);
       // As for DToI, the caller has to test whether that is the same number.
       if (typeof x === "number" && rep === "I" && !(Number.isInteger(x) && Math.abs(x) < 2 ** 63)) return this.#int(0);
-      if (typeof x === "number") return this.#int(rep === "I" || v.type === WORD ? x : bitsOf(x) + 2n ** 32n);
+      if (typeof x === "number") return this.#int(rep === "I" || v.type === WORD ? x : bitsOf(x) + BigInt(BOX));
       return SPECIALS.includes(x) ? this.#int(SPECIALS.indexOf(x)) : this.#address(linkOf(x));
     }
     if (v.rep === rep) return line;
@@ -1647,13 +1681,13 @@ export class PartEmitter {
     if (rep === "D")
       return v.rep === "I"
         ? this.#op("IToD", line)
-        : this.#op("BitwiseCast", this.#op("Sub", this.#as(v, "V"), this.#int(2 ** 32)));
+        : this.#op("BitwiseCast", this.#op("Sub", this.#as(v, "V"), this.#int(BOX)));
     if (v.rep === "B") return this.#op("ZExt32", this.#op("Add", line, this.#word(2)));
-    return this.#op("Add", this.#op("BitwiseCast", this.#as(v, "D")), this.#int(2 ** 32));
+    return this.#op("Add", this.#op("BitwiseCast", this.#as(v, "D")), this.#int(BOX));
   }
   #isNumber(v: Value) {
     if (within(v.type, NUMBER) || !(v.type & NUMBER)) return this.#word(+!!(v.type & NUMBER));
-    return this.#op("NotEqual", this.#op("ZShr", this.#as(v, "V"), this.#word(32)), this.#int(0));
+    return this.#op("NotEqual", this.#op("ZShr", this.#as(v, "V"), this.#word(RUNTIME.ADDRESS_BITS)), this.#int(0));
   }
   #isReference(v: Value) {
     if (within(v.type, STRING | OBJECT | BIGINT)) return this.#word(1);
@@ -1663,7 +1697,7 @@ export class PartEmitter {
   /** Whether it is an address from this one on. A long constant would be loaded from behind the code. */
   #isFrom(line: Line, first: number, shift: number) {
     const high = this.#op("ZShr", line, this.#word(shift));
-    return this.#below(this.#op("Sub", high, this.#int(first >>> shift)), -first >>> shift);
+    return this.#below(this.#op("Sub", high, this.#int(first >>> shift)), BOX / 2 ** shift - (first >>> shift));
   }
   /** Shorter, for a fast path that goes on to check a tag or a shape. The least numbers pass, and point at BLANK. */
   #needReference(v: Value, need: (condition: Line) => void, tags?: [number, number]) {
@@ -1671,7 +1705,10 @@ export class PartEmitter {
     if (!within(v.type, STRING | OBJECT | BIGINT))
       need(
         RUNTIME.BLANK && v.type & NUMBER
-          ? this.#is(this.#op("ZShr", this.#op("Sub", line, this.#int(SPECIALS.length)), this.#word(32)), 0)
+          ? this.#is(
+              this.#op("ZShr", this.#op("Sub", line, this.#int(SPECIALS.length)), this.#word(RUNTIME.ADDRESS_BITS)),
+              0,
+            )
           : this.#isReference(v),
       );
     if (tags) this.#needTag(v, need, tags);
@@ -2273,7 +2310,7 @@ export class PartEmitter {
     this.#needListed(object, roster, need);
     const position = this.#line(`Load16Z ${this.#address(`R${roster}`)} ${offsetOfPosition(roster, key)} ${LAYOUTS}`);
     const offset = this.#op("Shl", this.#op("ZExt32", position), this.#word(3));
-    return this.#op("Add", this.#field(this.#as(object, "V"), 12, LAYOUTS), offset);
+    return this.#op("Add", this.#pointer("Slots", this.#as(object, "V"), 12, LAYOUTS), offset);
   }
   /** The slow way of a read or a store whose shape is not as expected. */
   #missed(verb: string, { roster }: Facts, ...args: Operand[]) {
@@ -2282,9 +2319,9 @@ export class PartEmitter {
   /** If they are inside the object, a value need not wait for their address. */
   #slots(o: Line, facts: Facts, need: Need) {
     if (facts.claims! & CLAIMS_INSIDE) return this.#op("Add", o, this.#int(20));
-    if (facts.whereabouts & HAS_MOVED || this.#count < HOT) return this.#field(o, 12, LAYOUTS);
+    if (facts.whereabouts & HAS_MOVED || this.#count < HOT) return this.#pointer("Slots", o, 12, LAYOUTS);
     const inside = this.#op("Add", o, this.#int(20));
-    return (need(this.#hasWord(o, 12, inside)), inside);
+    return (need(this.#op("Equal", this.#pointer("Slots", o, 12, LAYOUTS), inside)), inside);
   }
   /** A read that needs no cache, or one for all reads of the key. */
   #getByLayout(
@@ -2366,7 +2403,7 @@ export class PartEmitter {
       const offset = () => this.#op("Shl", this.#op("ZExt32", position), this.#word(3));
       const own = () => (
         need(isOwn()),
-        asks ? this.#int(1) : this.#loadProperty(this.#op("Add", this.#fixedField(o, 12), offset()), 0)
+        asks ? this.#int(1) : this.#loadProperty(this.#op("Add", this.#fixedPointer("Slots", o, 12), offset()), 0)
       );
       const isBare = () => this.#not(this.#load(o, 8, "w", LAYOUTS));
       const inheritsNone = () =>
@@ -2415,7 +2452,7 @@ export class PartEmitter {
       facts.roster ? this.#needListed(object, facts.roster, need) : this.#needShape(object, shape, need);
       facts.claims! & CLAIMS_INSIDE
         ? this.#replace(o, 20 + 8 * slot, v, this.#placeOfKey)
-        : this.#replace(this.#field(o, 12, LAYOUTS), 8 * slot, v, this.#placeOfKey);
+        : this.#replace(this.#pointer("Slots", o, 12, LAYOUTS), 8 * slot, v, this.#placeOfKey);
     };
     return (this.#either("v", quickly, () => this.#missed(verb, facts, o, index, v)), true);
   }
@@ -2426,7 +2463,7 @@ export class PartEmitter {
     return (need(this.#op("Below", n, this.#length(list))), n);
   }
   #element(list: Line, index: Line, need: (condition: Line) => void) {
-    const at = this.#op("Add", this.#fixedField(list, 8), this.#op("Shl", index, this.#word(3)));
+    const at = this.#op("Add", this.#fixedPointer("Data", list, 8), this.#op("Shl", index, this.#word(3)));
     const found = this.#placed(PLACE.elements, this.#load(at, 0));
     return (need(this.#not(this.#is(found, 4))), found);
   }
@@ -2480,8 +2517,12 @@ export class PartEmitter {
     const o = this.#as(object, "V");
     this.#needReference(object, need, body === 16 ? TAGS["%indexed"] : undefined);
     need(this.#op("Equal", this.#loadFixed(o, body, "i"), this.#loadFixed(site, 0, "i")));
-    const slots = this.#op("BitAnd", this.#loadFixed(o, body + 8), this.#loadFixed(site, 8));
-    return this.#loadProperty(this.#op("ZExt32", this.#op("Add", slots, this.#loadFixed(site, 12))), 0);
+    const slots = this.#op(
+      "BitAnd",
+      this.#fixedPointer("Slots", o, body + 8),
+      this.#op("SExt32", this.#loadFixed(site, 8)),
+    );
+    return this.#loadProperty(this.#op("Add", slots, this.#op("ZExt32", this.#loadFixed(site, 12))), 0);
   }
   /**
    * As in `tail = tail.next = node`. What outlasts a rare call is saved in a word of the frame that nothing else overwrites.
@@ -2501,7 +2542,12 @@ export class PartEmitter {
     const [shape, offset] = [this.#loadFixed(site, 8), this.#loadFixed(site, 12)];
     const room = this.#op("Shl", this.#loadFixed(o, 16), this.#word(2));
     need(this.#op("Below", this.#op("Add", offset, this.#word(4)), room));
-    this.#replace(this.#op("Add", this.#fixedField(o, 12), this.#op("ZExt32", offset)), 0, value, this.#placeOfKey);
+    this.#replace(
+      this.#op("Add", this.#fixedPointer("Slots", o, 12), this.#op("ZExt32", offset)),
+      0,
+      value,
+      this.#placeOfKey,
+    );
     // In one piece, as the next store loads it.
     const reshape = () => {
       const proto = this.#op("Shl", this.#field(site, 4), this.#word(32));
@@ -2520,7 +2566,7 @@ export class PartEmitter {
       return this.#stub("get_accessor", object, index);
     const [site, id] = [this.#site(nameIn(index)!, facts, true), facts.callee! >= FIRST_FUNCTION ? facts.callee! : 0];
     const quickly = (need: (condition: Line) => void) => {
-      const getter = this.#load(this.#field(this.#bySite(object, site, 4, need), 8), 0);
+      const getter = this.#load(this.#pointer("Data", this.#bySite(object, site, 4, need), 8), 0);
       const [builtin] = BUILTINS.get(facts.callee!) ?? [];
       if (builtin) {
         need(this.#op("Equal", getter, this.#address(`p${builtin}`)));
@@ -2596,13 +2642,16 @@ export class PartEmitter {
   ) {
     const o = this.#as(object, "V");
     this.#needReference(object, need);
-    const [n, data] = [this.#index(o, index, need), this.#fixedField(o, 8)];
+    const n = this.#index(o, index, need);
+    const dataOf = (tag: number) =>
+      VIEWS.has(`${tag}`) ? this.#loadFixed(o, 8, "i") : this.#fixedPointer("Data", o, 8);
+    const data = new Set(tags.map(tag => VIEWS.has(`${tag}`))).size === 1 ? dataOf(tags[0]) : undefined;
     const from = (k: number): Line | void => {
       if (k === 2) (this.#hints.extras.push(this.#currentLabel), need(this.#word(1)));
       const readsList = kind !== "v" && tags[k] === TAG.array;
       const isIt = readsList ? this.#hasTag(o, TAGS["%list"]) : this.#isLike(o, tags[k]);
       const shift = +(VIEWS.get(`${tags[k]}`)?.[1] ?? 3);
-      const way = () => use(tags[k], this.#op("Add", data, this.#op("Shl", n, this.#word(shift))));
+      const way = () => use(tags[k], this.#op("Add", data ?? dataOf(tags[k]), this.#op("Shl", n, this.#word(shift))));
       if (!k && tags.length > 1 && tags[0] === TAG.array && this.#seemsArray(this.#instr))
         return this.#mostly(
           kind,
@@ -2739,7 +2788,7 @@ export class PartEmitter {
   #provenSlot(object: Value, { slot, isInline } = this.#instr.fact!): [Line, number] {
     const o = this.#as(object, "V");
     this.claims?.known.push({ line: o, known: UNKNOWN, slot, isInline, from: this.lines.length });
-    return isInline ? [o, 20 + 8 * slot!] : [this.#fixedField(o, 12), 8 * slot!];
+    return isInline ? [o, 20 + 8 * slot!] : [this.#fixedPointer("Slots", o, 12), 8 * slot!];
   }
   // Declared structs. See "Annotations" in DESIGN.md.
 
@@ -2788,7 +2837,7 @@ export class PartEmitter {
       return { type: INT, rep: "I", line: this.#op("SExt32", this.#load(o, offset, "w")) };
     if (size === 1) return this.#made(this.#op("ZExt32", this.#line(`Load8Z ${o} ${offset} 0`)));
     if (size === 8) return this.#made(this.#load(o, offset));
-    const half = this.#field(o, offset);
+    const half = this.#pointer("Cell", o, offset);
     return (this.claims?.halves.add(half), this.#made(half));
   }
   /** The value has to have the type of the field. */
@@ -2802,8 +2851,10 @@ export class PartEmitter {
     const half =
       isInt && v.line === undefined
         ? this.#word(v.type & NUMBER ? v.constant | 0 : 0)
-        : this.#op("Trunc", this.#as(v, isInt ? "I" : "V"));
-    this.#line(`Store${size === 1 ? 8 : ""} ${half} ${o} ${offset} ${CONTENTS}`);
+        : isInt || size === 1
+          ? this.#op("Trunc", this.#as(v, isInt ? "I" : "V"))
+          : this.#as(v, "V");
+    this.#line(`Store${size === 1 ? 8 : isInt ? "" : "Cell"} ${half} ${o} ${offset} ${CONTENTS}`);
     if (!isNew && !isInt && size === 4 && v.line !== undefined && v.type & (STRING | OBJECT | BIGINT))
       this.#setCard(this.#op("Add", o, this.#int(offset)));
   }
@@ -2833,8 +2884,10 @@ export class PartEmitter {
     if (few.length) return this.#byHeader(few, object, key, value, otherwise, false);
     const number = () =>
       this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 2 ** RUNTIME.STRUCT_SHIFT));
+    // A typed array has flags there.
+    const isPacked = () => this.#and(number(), () => this.#hasTag(o, [TAG.object, TAG.object]));
     return this.#made(
-      value ? slowly() : this.#choose("i", this.#and(this.#isReference(object), number), slowly, otherwise),
+      value ? slowly() : this.#choose("i", this.#and(this.#isReference(object), isPacked), slowly, otherwise),
     );
   }
   #byHeader(
@@ -2857,6 +2910,9 @@ export class PartEmitter {
     return value ? UNDEFINED : this.#made(result);
   }
   #packed(struct: Struct, values: Value[]): Value {
+    return this.#framedUnlessDeep(() => this.#packedAsPlanned(struct, values));
+  }
+  #packedAsPlanned(struct: Struct, values: Value[]): Value {
     const declaration = () => this.#address(`D${struct.number}`);
     const store = (o: Line) => {
       if (struct.rare) this.#storeField(o, struct.rare, UNDEFINED, true);
@@ -3164,11 +3220,11 @@ export class PartEmitter {
     // Objects of many shapes often have a key in the same place.
     const byPosition = (need: (condition: Line) => void) => {
       this.#needReference(object, need, [TAG.object, TAG.object]);
-      const shape = this.#field(o, 4);
+      const shape = this.#pointer("Cell", o, 4);
       need(this.#op("Below", this.#word(position!), this.#load(shape, 4, "w")));
       // The upper half is the attributes.
-      need(this.#op("Equal", this.#load(this.#field(shape, 12), 8 * position!), this.#as(index, "V")));
-      return this.#loadProperty(this.#fixedField(o, 12), 8 * position!);
+      need(this.#op("Equal", this.#load(this.#pointer("Cell", shape, 12), 8 * position!), this.#as(index, "V")));
+      return this.#loadProperty(this.#fixedPointer("Slots", o, 12), 8 * position!);
     };
     if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
       return position === undefined ? slowly() : this.#either("i", byPosition, slowly);
@@ -3179,7 +3235,7 @@ export class PartEmitter {
         const position = this.#positionIn(column, object, need);
         need(this.#op("Below", position, this.#word(RUNTIME.COLUMN_ABSENT)));
         const offset = this.#op("Shl", this.#op("ZExt32", position), this.#word(3));
-        return this.#loadProperty(this.#op("Add", this.#fixedField(o, 12), offset), 0);
+        return this.#loadProperty(this.#op("Add", this.#fixedPointer("Slots", o, 12), offset), 0);
       };
       const missed = () => this.#stub("get_column_at", o, site, column);
       return this.#either("i", byColumn, () => this.#getAt(object, site, 4, missed));
@@ -3194,7 +3250,7 @@ export class PartEmitter {
       const [shape, row] = this.#rowOf(object, need, 8);
       const entry = this.#op("Add", row, menu());
       need(this.#op("Equal", shape, this.#load(entry, 0, "w", LAYOUTS)));
-      const method = this.#field(entry, 4, LAYOUTS);
+      const method = this.#pointer("Cell", entry, 4, LAYOUTS);
       return (this.claims?.halves.add(method), method);
     };
     const slowly = () => this.#stub("get_method", object, site, menu());
@@ -3573,8 +3629,8 @@ export class PartEmitter {
   }
   /** A rope has none. */
   #characters(text: Line, need: Need) {
-    const start = this.#loadFixed(text, 8);
-    return (need(start), this.#op("ZExt32", start));
+    const start = this.#fixedPointer("Data", text, 8);
+    return (need(this.#not(this.#is(start, 0))), start);
   }
   /** The image begins with the strings of one Latin-1 character. */
   #letter(code: Line, need: Need) {
@@ -3610,7 +3666,7 @@ export class PartEmitter {
     const length = this.#placed(PLACE.length, this.#load(at, 4, "w"));
     need(this.#op("Below", length, this.#op("ZShr", this.#loadFixed(at, 12), this.#word(2))));
     this.#replace(
-      this.#op("Add", this.#fixedField(at, 8), this.#op("Shl", this.#op("ZExt32", length), this.#word(3))),
+      this.#op("Add", this.#fixedPointer("Data", at, 8), this.#op("Shl", this.#op("ZExt32", length), this.#word(3))),
       0,
       v,
       PLACE.elements,
@@ -3754,7 +3810,10 @@ export class PartEmitter {
     const owner: Body["owner"] = depth
       ? {
           // A callback runs many times.
-          site: site.maker === this.#instr.op && this.#fitsFrame(site, this.#block) ? { ...site, home: "frame" } : site,
+          site:
+            site.maker === this.#instr.op && this.#fitsFrame(site, this.#block)
+              ? { ...site, home: "frame", mayGoRound: this.#mayGoRound }
+              : site,
           takes: this.#body.storage!.takers.has(this.#instr),
         }
       : undefined;
@@ -3763,9 +3822,14 @@ export class PartEmitter {
     this.#planAppends();
     this.#planScalars(blocks);
     this.#line(`Jump ${this.#label(entry)}`);
-    for (const b of blocks) {
-      this.#emitBlock(b);
-      body.fixed ??= new Map([...body.values].filter(([r]) => !b.handler && flow.sets[r] === 1));
+    // A generator enters its loops in the middle, so the only way to a block may come from a later one.
+    for (let [left, before] = [blocks, Infinity]; left.length < before;) {
+      before = left.length;
+      left = left.filter(b => {
+        const isEmitted = this.#emitBlock(b);
+        body.fixed ??= new Map([...body.values].filter(([r]) => !b.handler && flow.sets[r] === 1));
+        return !isEmitted;
+      });
     }
     this.#endStorage();
     [this.#body, this.#block, this.#instr, this.#isHot, this.#outerFrames, this.#builtinFrame] = saved;
@@ -3777,7 +3841,9 @@ export class PartEmitter {
     const list = args.length > 4 ? this.#list(args) : undefined;
     if (list !== undefined) this.#store(list, this.#state("arguments"), 0, CONTENTS);
     const count = this.#int(args.length);
-    const call = target ? this.#op("Add", this.#op("Shl", this.#as(target, "V"), this.#word(32)), count) : count;
+    const call = target
+      ? this.#op("Add", this.#op("Shl", this.#as(target, "V"), this.#word(RUNTIME.TARGET_SHIFT)), count)
+      : count;
     this.#store(call, this.#state("call"), 0, CONTENTS);
     return list === 2 ? [...padded(args), list] : padded(args);
   }
@@ -3800,12 +3866,18 @@ export class PartEmitter {
   #enter(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     const started = this.#enterGenerator(id, [f, self, ...args]);
     if (started) return started;
-    const directly = () => this.#enterDirectly(id, f, self, args, known);
-    if (!this.#mayCloseRing(id)) return directly();
+    if (!this.#mayCloseRing(id)) return this.#enterDirectly(id, f, self, args, known);
+    const directly = () => {
+      this.#isShallow = !this.around.stops;
+      const result = this.#enterDirectly(id, f, self, args, known);
+      return ((this.#isShallow = false), result);
+    };
     const key = this.#unreadMethods.get(this.#instr);
-    return this.#unlessDeep(directly, () =>
-      this.#callAny("call", key ? { type: ANY, rep: "V", line: this.#stub("get", self, key) } : f, self, args),
-    );
+    return this.#unlessDeep(directly, () => {
+      // A closure on the stack would keep the frame.
+      const free = args.map((v): Value => (v.lent ? { type: v.type, rep: "V", line: this.#stub("escaped", v) } : v));
+      return this.#callAny("call", key ? { type: ANY, rep: "V", line: this.#stub("get", self, key) } : f, self, free);
+    });
   }
   #unlessDeep(usually: () => Line, otherwise: () => Line): Line {
     const quickly = (need: Need) => {
@@ -4032,7 +4104,8 @@ export class PartEmitter {
       const known = (line: Line): Value => ({ type: BOOL, rep: "B", line });
       if (seems(a, SEEN.list)) return (this.#needReference(a, need, [TAG.array, TAG.array]), known(this.#word(1)));
       if (seems(a, ~SEEN.reference)) return (need(this.#not(this.#isReference(a))), known(this.#word(0)));
-      const isNoProxy = () => this.#not(this.#op("BitAnd", this.#load(this.#field(o, 4), 0, "w"), this.#word(EXOTIC)));
+      const isNoProxy = () =>
+        this.#not(this.#op("BitAnd", this.#load(this.#pointer("Cell", o, 4), 0, "w"), this.#word(EXOTIC)));
       const ofOther = () => {
         const isRecord = this.#hasTag(o, [TAG.object, TAG.object + 1]);
         if (seems(a, ~SEEN.record)) need(this.#not(isRecord));
@@ -4073,9 +4146,10 @@ export class PartEmitter {
     );
   }
   #runtime(name: string, args: Value[]): Line {
-    const framed =
-      /^(cell|record)$/.test(name) && this.#inFrame(name, name === "cell" ? args : padded([], args[0].constant));
-    if (framed) return framed;
+    if (/^(cell|record)$/.test(name)) {
+      const values = name === "cell" ? args : padded([], args[0].constant);
+      return this.#framedUnlessDeep(() => this.#made(this.#inFrame(name, values) ?? this.#make(name, ...args))).line!;
+    }
     const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
     const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
@@ -4094,6 +4168,10 @@ export class PartEmitter {
     return this.#either("i", quickly, slowly);
   }
   #construct(name: string, values: Value[], first: Operand[] = [], room = values.length): Value {
+    const make = () => this.#constructAsPlanned(name, values, first, room);
+    return name in FRAMED ? this.#framedUnlessDeep(make) : make();
+  }
+  #constructAsPlanned(name: string, values: Value[], first: Operand[], room: number): Value {
     const { op, x } = this.#instr;
     const waits =
       op === "object" &&
@@ -4153,14 +4231,14 @@ export class PartEmitter {
   #addresses = new Map<Line, Line>();
   /** Those of the records in the frame. */
   #bare = new Set<Line>();
-  /** A record without a header passes for a number. The search of the stack sees the low half. */
+  /** A record without a header passes for a number. The search of the stack sees through that. */
   #headless(address: Line) {
-    const line = this.#op("Add", address, this.#int(2 ** 32));
+    const line = this.#op("Add", address, this.#int(BOX));
     return (this.#addresses.set(line, address), this.#made(line));
   }
   #addressOfRecord(v: Value) {
     const line = this.#as(v, "V");
-    const address = this.#addresses.get(line) ?? this.#op("ZExt32", this.#op("Trunc", line));
+    const address = this.#addresses.get(line) ?? this.#op("BitAnd", line, this.#int(BOX - 1));
     return (this.claims?.records.add(address), address);
   }
   #record(values: Value[]): Value {
@@ -4177,10 +4255,10 @@ export class PartEmitter {
     if (op === "add_row") return this.#made(this.#stub(op, list, this.#int(x)), "I");
     const behind = this.#op(
       "Add",
-      this.#field(list, 8),
+      this.#pointer("Data", list, 8),
       this.#op("Shl", this.#as({ ...end, type: INT }, "I"), this.#word(3)),
     );
-    return this.#made(this.#op("Add", behind, this.#int(2 ** 32 - 8 * x - 8)));
+    return this.#made(this.#op("Add", behind, this.#int(BOX - 8 * x - 8)));
   }
   /** The first operand is a count of elements, and "x" is that of one row. */
   #ofRows({ op, x }: RegInstr, given: Value, key: Value): Value {
@@ -4446,7 +4524,7 @@ export class PartEmitter {
       case "argument": {
         if (call) return call.operands[i.x + 2] ?? UNDEFINED;
         if (i.x < 4) return this.#made(parameters[i.x + 2]);
-        const isGiven = this.#op("Below", this.#word(i.x), this.#load(this.#state("call"), 0, "w"));
+        const isGiven = this.#op("Below", this.#word(i.x), this.#argumentCount());
         return this.#made(
           this.#choose(
             "i",
@@ -4458,7 +4536,7 @@ export class PartEmitter {
       }
       case "count":
         if (call) return constantOf(call.operands.length - 2);
-        return this.#made(this.#field(this.#state("call"), 0), "I");
+        return this.#made(this.#op("ZExt32", this.#argumentCount()), "I");
       case "many":
         if (call) return constantOf(call.operands.length - 2);
         if (!i.x) return this.#made(this.#stub("many0"));
@@ -4549,7 +4627,7 @@ export class PartEmitter {
         return void this.#replace(this.#as(a, "V"), i.x, b, place);
       }
       case "make":
-        return this.#record(args);
+        return this.#framedUnlessDeep(() => this.#record(args));
       case "field":
         return this.#made(this.#load(this.#addressOfRecord(a), b.constant));
       case "put":
@@ -4675,7 +4753,10 @@ export class PartEmitter {
       case "inside":
         return this.#made(this.#op("Below", this.#word(i.x), this.#load(this.#as(a, "V"), 4, "w")), "B");
       case "element": {
-        const found = this.#placed(PLACE.elements, this.#load(this.#fixedField(this.#as(a, "V"), 8), 8 * i.x));
+        const found = this.#placed(
+          PLACE.elements,
+          this.#load(this.#fixedPointer("Data", this.#as(a, "V"), 8), 8 * i.x),
+        );
         const present = (need: Need) => (need(this.#not(this.#is(found, 4))), found);
         return this.#made(this.#cases("i", present, () => this.#int(0)));
       }

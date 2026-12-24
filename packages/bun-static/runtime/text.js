@@ -8,10 +8,9 @@ __native(markCopied, o => ((o.$$isCopied = true), o));
 const stateOf = decoder => ($runtimeOnly(), decoder.$$decoding ?? badReceiver());
 /** Holds back a character that is cut off. `isStrict` leaves out one that cannot turn out valid. */
 function decodeChunk(state, chunk, isLast, isStrict) {
-  if (MAX_BYTES > 2 ** 29 && chunk.length >= 2 ** 29) refuseLargeFile();
   const { held } = state;
   if (isLast) state.held = "";
-  if (held && chunk.length > HUGE) needRoom(held.length + chunk.length);
+  if (held && chunk.length > HUGE) needBuffer(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let at = bytes.length - 1;
@@ -34,9 +33,9 @@ function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
   if (isLast) state.held = "";
-  if (chunk.length > HUGE) needRoom(held.length + chunk.length);
-  const bytes = filledWith($typed("Buffer", held.length + chunk.length), held);
-  $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
+  if (held && chunk.length > HUGE) needBuffer(held.length + chunk.length);
+  const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
+  if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let end = isLast ? bytes.length : bytes.length - (bytes.length % (encoding === "utf16le" ? 2 : 3));
   if (encoding === "utf16le" && !isLast && bytes[end - 1] >> 2 === 0x36) end -= 2;
   state.held = $c_bytes_text(bytes, end | 0, bytes.length, 0);
@@ -47,7 +46,6 @@ const withEnd = (text, end) => (text.length + end.length > HUGE && end ? [text, 
 const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 function fromWindows1252(bytes) {
   "use rare";
-  if (MAX_BYTES > 2 ** 29 && bytes.length >= 2 ** 29) refuseLargeFile();
   let [out, from] = ["", 0];
   const text = latin1Of(bytes);
   for (let at = 0; at < text.length; at++)
@@ -78,28 +76,53 @@ provideClass(
     get encoding() {
       return "utf-8";
     },
-    encode(text = "") {
-      const binary = utf8Of(`${text}`);
+    encode(given = "") {
+      const text = `${given}`;
+      if (__inParts && text.length > MAX_BYTES / 3 && isTooLongToEncode(text, "utf8"))
+        return engine("new", Uint8Array, bufferOfText(text, "utf8").buffer);
+      if (text.length > HUGE) return encodedInto(new Uint8Array(roomForUTF8(text)), text);
+      const binary = utf8Of(text);
       return filledWith(new Uint8Array(binary.length), binary);
     },
     encodeInto(given, bytes) {
       const text = `${given}`;
       if (!$is(bytes, "typed") || !isBytes(bytes)) return fallBack(TextEncoder.prototype.encodeInto, this, text, bytes);
-      const binary = $c_str_utf8(text.slice(0, bytes.length + 1));
-      let written = $min(binary.length, bytes.length);
-      while (binary.charCodeAt(written) >> 6 === 2) written--;
-      $c_bytes_write(bytes, 0, binary.slice(0, written));
-      return {
-        read: written === binary.length ? text.length : $c_bytes_text(bytes, 0, written | 0, 1).length,
-        written,
-      };
+      let [read, written] = [0, 0];
+      if (text.length > HUGE) ({ read, written } = encodeInPortions(text, bytes));
+      else {
+        const binary = $c_str_utf8(text.slice(0, bytes.length + 1));
+        for (written = $min(binary.length, bytes.length); binary.charCodeAt(written) >> 6 === 2;) written--;
+        $c_bytes_write(bytes, 0, binary.slice(0, written));
+        read = written === binary.length ? text.length : $c_bytes_text(bytes, 0, written | 0, 1).length;
+      }
+      return { read, written };
     },
   },
 );
+/** Its bytes may be too many for a string. */
+function encodeInPortions(text, bytes) {
+  "use rare";
+  let [read, written] = [0, 0];
+  for (let fits = true; fits && read < text.length;) {
+    const end = read + $min(bytes.length - written + 1, HUGE);
+    const part = text.slice(
+      read,
+      text.charCodeAt(end - 1) >> 10 === 0x36 && text.charCodeAt(end) >> 10 === 0x37 ? end + 1 : end,
+    );
+    const binary = $c_str_utf8(part);
+    let count = $min(binary.length, bytes.length - written) | 0;
+    while (binary.charCodeAt(count) >> 6 === 2) count--;
+    $c_bytes_write(bytes, written, binary.slice(0, count));
+    fits = count === binary.length;
+    read = (read + (fits ? part : $c_bytes_text(bytes, written, (written + count) >>> 0, 1)).length) | 0;
+    written = (written + count) >>> 0;
+  }
+  return { read, written };
+}
 /** A worker could change shared bytes between two looks at them. */
 function unshared(bytes) {
   if (!(__open && engineLeads && isSharedBuffer(bytes.$$buffer))) return bytes;
-  if (bytes.length > HUGE) needRoom(bytes.length);
+  if (bytes.length > HUGE) needRoomForBytes(bytes.length);
   const copy = $typed("Buffer", bytes.length);
   return ($c_bytes_move(copy, 0, bytes, 0, bytes.length), copy);
 }
@@ -117,8 +140,8 @@ provideClass(
       // It cannot be asked for while the decoder is being sent.
       encoding: other ? textOnly(other.encoding) : encoding,
       hasBegun: false,
-      fatal: !!options?.fatal,
-      ignoreBOM: !!options?.ignoreBOM,
+      fatal: !!options?.fatal && !(__open && isAddition(options, "fatal")),
+      ignoreBOM: !!options?.ignoreBOM && !(__open && isAddition(options, "ignoreBOM")),
       other,
     });
   },
@@ -135,7 +158,12 @@ provideClass(
     decode: function decode(given, options) {
       if ($is(this, "host") || stateOf(this).other)
         return textOnly(forward(decode, this.$$decoding?.other ?? this, given, options));
-      const [state, isLast, input] = [stateOf(this), !options?.stream, localBytes(given, true)];
+      const [state, isLast] = [stateOf(this), !options?.stream || (__open && isAddition(options, "stream"))];
+      const isLent =
+        $is(given, "host") &&
+        isWorthLending(given) &&
+        !(__leavesBytes && $c_host_view_size(idOf(given) | 0, 3) > 2 ** 29);
+      const input = isLent ? undefined : localBytes(given, true);
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
       if (options != null && typeof options !== "object" && typeof options !== "function")
         refuse("decoder", "decode", undefined, options);
@@ -150,12 +178,14 @@ provideClass(
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [
         unshared(
-          bytesOf(
-            !isBuffer
-              ? (input ?? "")
-              : (__open && !$is(input, "host") ? input.$$bytes.length : input.byteLength !== 0)
-                ? new Uint8Array(input)
-                : "",
+          borrowedBytes(
+            isLent
+              ? given
+              : !isBuffer
+                ? (input ?? "")
+                : (__open && !$is(input, "host") ? input.$$bytes.length : input.byteLength !== 0)
+                  ? new Uint8Array(input)
+                  : "",
           ),
         ),
         state,
@@ -227,7 +257,7 @@ function sizeOfTail(encoding, bytes, from) {
 /** "last" has the four bytes of "lastChar", which is never cleared. "held" says how many of those are not decoded yet. */
 const keepByte = (state, n, byte) => (state.last = (state.last & ~(255 << (8 * n))) | (byte << (8 * n)));
 function keptBytes(state, count, size) {
-  if (size > HUGE) needRoom(size);
+  if (size > HUGE) needBuffer(size);
   const bytes = $typed("Buffer", size);
   for (let n = 0; n < count; n++) bytes[n] = state.last >> (8 * n);
   return bytes;
@@ -247,9 +277,8 @@ function decodeNext(state, bytes, offset, isLast) {
   const joined = held ? keptBytes(state, held, held + end - start) : bytes;
   for (let n = 0; n < tail; n++) keepByte(state, n, bytes[bytes.length - tail + n]);
   state.held = isLast ? 0 : tail;
-  if (MAX_BYTES > 2 ** 29 && end - start >= 2 ** 29) refuseLargeFile();
-  if (held) $c_bytes_move(joined, held, bytes, start | 0, end | 0);
-  const [first, last] = [held ? 0 : start | 0, held ? joined.length : end | 0];
+  if (held) $c_bytes_move(joined, held, bytes, start >>> 0, end >>> 0);
+  const [first, last] = [held ? 0 : start >>> 0, held ? joined.length : end >>> 0];
   return encoding === "utf8" && last <= HUGE
     ? $c_bytes_text(joined, first, last, 1)
     : textOnly(textOfBytes(joined, first, last, encoding));
@@ -262,7 +291,7 @@ function splitterOf(decoder, method) {
 }
 /** The engine decodes it, since its text may still be short enough. */
 const isHugeView = x =>
-  $is(x, "typed") ? x.length >= 2 ** 29 : $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) >>> 0 >= 2 ** 29;
+  $is(x, "typed") ? x.length > MAX_BYTES - 4 : $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) >>> 0 >= 2 ** 29;
 function isAttachedView(x) {
   if ($is(x, "typed")) return !isEmptied(x);
   if (!ArrayBuffer.isView(x)) return false;
@@ -316,7 +345,9 @@ provideClass(
       if (!isAttachedView(data))
         return __open ? engine("new", decoderClass()).write(data) : refuse("string decoder", "write", data);
       if (__open && isHugeView(data)) realOf(this);
-      return __open && state.other ? textOnly(state.other.write(data)) : decodeNext(state, bytesOf(data), 0, false);
+      return __open && state.other
+        ? textOnly(state.other.write(data))
+        : decodeNext(state, borrowedBytes(data), 0, false);
     },
     end: function end(...args) {
       "use method";
@@ -325,7 +356,7 @@ provideClass(
       if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
       if (__open && isHugeView(data)) realOf(this);
       if (__open && state.other) return textOnly(state.other.end(...args));
-      return decodeNext(state, bytesOf(args.length ? viewToDecode(args[0]) : ""), 0, true);
+      return decodeNext(state, borrowedBytes(args.length ? viewToDecode(args[0]) : ""), 0, true);
     },
     text: function text(...args) {
       "use method";
@@ -384,9 +415,9 @@ function addGraphemes(segments, input, from, count) {
       : "";
   const length = (ends || input).length;
   $reserve(segments, segments.length + length);
-  for (let index = from & 536870911, n = 0; n < length; n++) {
+  for (let index = from & 0x7fffffff, n = 0; n < length; n++) {
     if (ends && !$c_str_code(ends, n)) continue;
-    const end = (from + n + 1) & 536870911;
+    const end = (from + n + 1) & 0x7fffffff;
     const segment = end === index + 1 ? $c_str_unit($c_str_code(input, index)) : $c_str_slice(input, index, end);
     ($push(segments, { segment, index, input }), (index = end));
   }
@@ -470,6 +501,25 @@ class SegmentSteps extends Steps {
   }
 }
 tagged(SegmentSteps, "Segment String Iterator");
+// The program may change what it gets. So each iterator has a list of its own, and `containing` gives copies from another.
+function knownSegments(input) {
+  const items = newSegments();
+  return { items, more: fillGraphemes(items, textOnly(input)) };
+}
+class Segments {
+  constructor(input) {
+    this.$$input = input;
+    this.$$known = undefined;
+  }
+  containing(at) {
+    const { items, more } = (this.$$known ??= knownSegments(this.$$input));
+    return segmentAt(items, more, at);
+  }
+  [Symbol.iterator]() {
+    const items = newSegments();
+    return new SegmentSteps(items, fillGraphemes(items, this.$$input));
+  }
+}
 const segmentsGraphemes = (locales, options) =>
   (locales === undefined || isAmerican(locales)) &&
   (options === undefined ||
@@ -480,12 +530,7 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
 };
 HOST["Intl.Segmenter.prototype"] = {
   segment(given) {
-    const segments = ($runtimeOnly(), newSegments());
-    const more = fillGraphemes(segments, `${given}`);
-    return {
-      [Symbol.iterator]: () => new SegmentSteps(segments, more),
-      containing: at => segmentAt(segments, more, at),
-    };
+    return ($runtimeOnly(), new Segments(`${given}`));
   },
   resolvedOptions: () => $unsupported(OTHER_SEGMENTS),
 };
@@ -503,22 +548,14 @@ implement(String.prototype, {
   },
   toWellFormed() {
     const s = textOf(this);
-    return isWellFormed(s) ? s : fromUTF8(bytesOf(s), 2 ** 29);
+    if (isWellFormed(s)) return s;
+    if (s.length > HUGE && !$c_str_fits(s.length, 1)) throwTooLong();
+    return $c_str_well_formed(s);
   },
 });
 __native(escape, given => {
-  let out = "";
-  for (let i = 0, s = `${given}`; i < s.length; i++) {
-    const c = $c_str_code(s, i);
-    const digits = () =>
-      c
-        .toString(16)
-        .toUpperCase()
-        .padStart(c < 256 ? 2 : 4, "0");
-    out +=
-      digitValue(c) < 36 || "@*_+-./".includes($c_str_unit(c)) ? $c_str_unit(c) : `${c < 256 ? "%" : "%u"}${digits()}`;
-  }
-  return out;
+  const [text, start] = [`${given}`, $c_text_begin()];
+  return $c_text_end(start, $c_text_escape(start, text, 0)) ?? throwTooLong();
 });
 implement(Number.prototype, {
   toLocaleString(locale, options) {

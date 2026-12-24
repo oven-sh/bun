@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import type { Bundle, Lessons } from "../bundle";
-import { contentsOf } from "../computed";
+import { contentsOf, type Contents } from "../computed";
 import { nearest } from "../loader";
 import { mentions, statementsOf } from "../parse";
 import { awaits } from "../scope";
@@ -11,8 +11,9 @@ import { findInCode } from "../skim";
 import { RESERVED } from "./bindings";
 import { isMistakenForScript } from "./file";
 import { PLUGIN, reach } from "./graph";
+import { REFLECTS } from "./link";
 import { importOrder } from "./order";
-import { unseenPatches } from "./patches";
+import { importsPatched, unseenPatches } from "./patches";
 import { sectionsOf } from "./sections";
 
 /** A larger program may be compiled in parts, whose outline knows the bundler's modules. Linked, it takes a tenth more memory, so only the strong signs count. */
@@ -38,6 +39,13 @@ const NAMES_ENTRY = /^(?=[^]*\bimport\((?!["']))(?=[^]*\bexport\b)[^]*(\bBun\.ma
 function awaitsBeforeEntry(source: string) {
   const [end, mayAwait] = [source.lastIndexOf("\n// "), mentions(source, /\bawait\b/g)];
   return mayAwait({ start: 0, end }) && statementsOf(source, 0, end).some(s => mayAwait(s) && awaits(s));
+}
+
+/** Whether a CommonJS file requires an ES module that leads back to it. */
+function reentersScript(contents: Contents, formats: Map<string, string | undefined>) {
+  const next = (path: string) => contents.get(path)?.flatMap(i => (/statement|call/.test(i.kind) ? i.file : [])) ?? [];
+  const modulesOf = (path: string) => next(path).filter(file => formats.get(file) === "esm");
+  return contents.keys().some(path => formats.get(path) === "cjs" && reach(modulesOf(path), next).has(path));
 }
 
 const HOOKS_LOADER =
@@ -106,7 +114,9 @@ export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
   if (unseenPatches(source, metafile!, contents, lessons.entries[0]).some(({ isLate }) => isLate)) return true;
   if (isLarge) return spells(CHANGES_LOADER) || (own.length > 1 && (spells(DISPOSES) || awaitsBeforeEntry(source)));
   if (spells(PLUGIN) || (contents.size > 2 && awaitsBeforeEntry(source))) return true;
-  if (declaresReserved(source)) return true;
+  if (declaresReserved(source) || importsPatched(source, metafile!) || reentersScript(contents, formats)) return true;
+  if (source.includes("__export(") && texts.some(text => REFLECTS.test(text) && /\* as \w+ from|\bimport\(/.test(text)))
+    return true;
   // Bun runs a package of CommonJS before the modules that are imported ahead of it.
   const order = importOrder(lessons.entries[0], contents);
   const firstOwn = order.findIndex(path => formats.get(path) === "esm" && !path.includes("/node_modules/"));

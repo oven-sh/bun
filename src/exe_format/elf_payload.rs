@@ -9,7 +9,7 @@ use crate::elf::{
     SHF_TLS, SHT_NOBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
+    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment, remove_static_segments,
 };
 use crate::mapped_file::{ReadOnce, TemplateBytes};
 use crate::{align_up, read_struct, write_struct};
@@ -205,8 +205,9 @@ impl PayloadPlan {
 }
 
 impl<'a> ElfFile<TemplateBytes<'a>> {
-    pub fn over(data: TemplateBytes<'a>) -> Result<ElfFile<TemplateBytes<'a>>, ElfError> {
+    pub fn over(mut data: TemplateBytes<'a>) -> Result<ElfFile<TemplateBytes<'a>>, ElfError> {
         validate_elf64_le(&data)?;
+        remove_static_segments(&mut data);
         Ok(ElfFile { data })
     }
 

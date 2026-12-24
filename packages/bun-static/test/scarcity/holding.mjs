@@ -66,6 +66,12 @@ function cache() {
   for (let n = 0; n < 4e6; n++) kept[n < 1e6 ? n : below(1e6)] = { n, list: [n, n + 0.5], name: "entry " + n };
   return kept.every(x => x.list[0] === x.n && x.name === "entry " + x.n);
 }
+/** Most of them are outside the heap. */
+function buffers() {
+  const kept = [];
+  for (let n = 0; n < 6e4; n++) kept[n < 1e4 ? n : below(1e4)] = new Uint32Array(25e3).fill(n);
+  return kept.every(x => x[0] === x[24999]);
+}
 const repeated = (text, count) => text.repeat(count * scale);
 function run() {
   if (name === "pairs") return pairs();
@@ -92,6 +98,7 @@ function run() {
     return sum === 12e6 + 1;
   }
   if (name === "lists") return lists();
+  if (name === "buffers") return buffers();
   if (name === "cache") return cache();
   const [least, most] = name.split("-");
   return pieces(+least, +most);

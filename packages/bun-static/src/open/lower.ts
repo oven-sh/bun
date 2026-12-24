@@ -74,6 +74,18 @@ export function isOnlyCalled({ node }: Fn) {
   return (node.isOnlyCalled ??= isCalled(node) || (v?.value === node && v!.refs.every(r => isCalled(r.node))));
 }
 
+const isLoop = (n: Node) => /^(For|While|DoWhile)/.test(n.type);
+/** An innermost loop that goes through a collection, or changes a variable of its test. It usually ends as a built-in's loop does. */
+export function isCountedLoop(loop: Node) {
+  const { right, test, update, body } = loop;
+  if (!isLoop(loop) || contains(body, isLoop)) return false;
+  if (!test) return !!right;
+  const isTested = ({ name }: Node) => !!name && contains(test, n => n.name === name);
+  const advances = (part: Node) =>
+    contains(part, n => /^(Assignment|Update)Expression$/.test(n.type) && isTested(n.left ?? n.argument));
+  return update ? advances(update) && !advances(body) : advances(test) || advances(body);
+}
+
 export class OpenLowering extends Lowering {
   /** The arguments of a built-in that the engine has too. */
   given?: Args;
@@ -220,7 +232,7 @@ export class OpenLowering extends Lowering {
         otherwise,
       );
     }
-    super.checkReceiver(expected, otherwise);
+    super.checkReceiver(expected, () => (this.#forwardIfBigView(expected), otherwise()));
     if (
       expected === "%typed" &&
       this.#detaches &&
@@ -228,6 +240,16 @@ export class OpenLowering extends Lowering {
       !/^(set|subarray|sort|toSorted)$/.test(this.fn.name)
     )
       this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
+  }
+  /** A view of BigInts that the system library has made is a proxy, which the engine has a real view for. */
+  #forwardIfBigView(expected: string) {
+    const { given, receiver } = this;
+    if (expected !== "%typed" || !this.snapshot.parts || !given) return;
+    this.if(this.helper("isBigView", this.emit("any", [receiver])), () =>
+      this.end("ret", [
+        this.helperWith("engine", [this.const("call"), this.const(this.code.root.native), receiver], given),
+      ]),
+    );
   }
   get #detaches(): boolean {
     return this.snapshot.realm.__mentions.transfer;
@@ -244,6 +266,7 @@ export class OpenLowering extends Lowering {
         this.if(this.is(spread ? this.get(regs[0], this.const(n)) : regs[n], "%object"), () => this.jump(other));
     this.branch(this.emit("isRegular", [this.receiver], found.needs), fits, other);
     this.block = other;
+    this.#forwardIfBigView(found.kind);
     const operands = [this.receiver, spread ? regs[0] : this.emit("array", regs)].map(r => this.emit("any", [r]));
     this.end("ret", [this.emit("call", [this.const(found.steps), this.const(undefined), ...operands], {})]);
     this.block = fits;
@@ -371,8 +394,9 @@ export class OpenLowering extends Lowering {
     if (this.#inRecord(id.v) && id.v.kind !== "const")
       return (this.checkReady(id), this.#store(id.v, captureKey(id.v), value));
     if (id.v) return super.write(id, value);
-    if (!this.fn.isSloppy) this.read(id);
-    return this.emit("set", [this.#holderOfGlobal(id.name), this.const(id.name), value]);
+    if (!this.isSloppy) this.read(id);
+    const operands = [this.#holderOfGlobal(id.name), this.const(id.name), value];
+    return this.fn.isSloppy && !this.isSloppy ? this.helper("storeStrictly", ...operands) : this.emit("set", operands);
   }
   #holderOfGlobal(name: string) {
     const { snapshot } = this;
@@ -384,10 +408,10 @@ export class OpenLowering extends Lowering {
     this.#stopIfAsked();
     return super.parameters(args, named);
   }
-  #stopIfAsked() {
+  #stopIfAsked(anyway = false) {
     // Bound built-ins can call each other. Parts have "call_at_limit" for that.
     const stops = !this.fn.prelude || (!this.snapshot.parts && this.fn.parent?.name === "bind");
-    if (stops && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");
+    if (anyway || (stops && this.snapshot.realm?.__mentions?.timeLimits)) this.helper("stopIfAsked");
   }
   /** Whether the loop of a built-in that is being lowered is the copy for sparse arrays. */
   #isSparseLoop?: boolean;
@@ -548,7 +572,7 @@ export class OpenLowering extends Lowering {
     const parent = this.native("dyn_prototype", this.read(n.object.home));
     return {
       read: () => (this.emit("nonnull", [parent]), this.native("dyn_get_for", parent, key, self)),
-      write: (value: Reg) => this.helper(this.fn.isSloppy ? "storeQuietlyFor" : "storeFor", parent, key, value, self),
+      write: (value: Reg) => this.helper(this.isSloppy ? "storeQuietlyFor" : "storeFor", parent, key, value, self),
     };
   }
   #propertyKey(m: Node) {
@@ -573,6 +597,7 @@ export class OpenLowering extends Lowering {
     const implied = (name: string, value: Reg) => this.initialize(n.implied.vars.get(name), value);
     if (n.nameScope) this.enter(n.nameScope);
     this.enter(n.implied);
+    this.classDepth++;
     const parent = n.superClass && this.expr(n.superClass);
     const above = n.superClass
       ? this.helper("prototypeToExtend", parent)
@@ -585,6 +610,7 @@ export class OpenLowering extends Lowering {
     const keys = members.map(m =>
       m.static && m.computed ? this.helper("staticKey", this.#propertyKey(m)) : m.key && this.#propertyKey(m),
     );
+    this.classDepth--;
     members.forEach((m, at) => m.savedKey && this.initialize(m.savedKey.v, keys[at]));
     const made = this.closure(n.ctor.node);
     this.helper("linkClass", made, prototype, parent ?? this.const(null));
@@ -608,7 +634,9 @@ export class OpenLowering extends Lowering {
 
   override statement(n: Node, labels?: string[]) {
     if (n.parent?.finalizer === n || (n.parent?.body === n && /^(For|While|DoWhile|Catch)/.test(n.parent.type)))
-      this.#stopIfAsked();
+      this.#stopIfAsked(
+        !this.fn.prelude && this.snapshot.realm?.__mentions?.limitsFromDisk && !isCountedLoop(n.parent),
+      );
     if (this.#isSparseLoop && n.parent.body === n) this.helper("stopIfLate");
     if (this.#isSparseLoop === undefined && hasDirective(this.fn, "use sparse") && /^(For|While)/.test(n.type))
       if (!this.snapshot.parts && this.snapshot.realm?.__mentions?.timeLimits) return this.#stoppableLoop(n, labels);
@@ -915,7 +943,10 @@ export class OpenLowering extends Lowering {
           const operands = [this.optional(argument, this.expr(argument.object)), this.key(argument)];
           if (argument.property.name === "stack" && !argument.computed) this.helper("ownStack", operands[0]);
           this.emit("nonnull", [operands[0]]);
-          if (this.fn.isSloppy) return this.unmapping(n, operands, () => this.helper("deleteQuietly", ...operands));
+          if (this.fn.isSloppy)
+            return this.unmapping(n, operands, () =>
+              this.helper(this.isSloppy ? "deleteQuietly" : "deleteStrictly", ...operands),
+            );
           this.emit("delete", operands);
         }
         return this.const(true);

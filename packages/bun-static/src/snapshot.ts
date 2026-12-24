@@ -17,6 +17,7 @@ import {
   evaluatorPrelude,
   homesOfOverrides,
   HOST_DATA,
+  LIMITS_FROM_DISK,
   mayEvaluate,
   MOSTLY_STATIC,
   NAMES_VM,
@@ -36,6 +37,7 @@ import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
+import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
   awaits,
@@ -59,13 +61,18 @@ import {
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
 import { clock, ToolFailure } from "./tools";
-import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
+import { forgetClasses, MAX_BYTES, MAX_LENGTH, MAX_TEXT } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
 import { conform, finerNodes, refusals } from "./wording";
 
+const MAKES_BYTES = /\b(Buffer|DataView|(Int|Uint)(8|8Clamped|16)Array)\b/;
+/** These take the bytes of any view. */
+const passesBytes = (source: string) =>
+  /(32|64)Array\b/.test(source) && /\b(crypto|zlib|fs|TextDecoder)\b/.test(source);
+/** Also on the way to a text, or from one. */
 const READS_BYTES =
-  /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
+  /\b((read|write|append)File|(read|write)Sync|createReadStream|TextEncoder|btoa|createH(ash|mac)|crypto|zlib|Bun\.write)|\.(bytes|arrayBuffer|text|json)\(\)|\bprocess\.stdin\b/;
 
 /** A direct `eval` in the scope where a function was created. */
 export type Env = (code: string, value?: unknown) => any;
@@ -213,6 +220,11 @@ const SPELLINGS = {
     // Without looking ahead, this would take quadratic time on a long line of arrays.
     (text.has(".argv;") && text.has(/^(?=.*\.argv;).*\[\w*, \w+\b.*\] = \w+\.argv;/m)),
   gifts: takesGifts,
+  makesStreams: /\bnew (Readable|Transform)Stream\(/,
+  forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
+  // Neither a call of that method nor prose.
+  thenables: /(?<!\.)\bthen\b(?! \w)|\.then\s*[?|&]*=(?!=)/,
+  readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
   warning: /"warning"/,
@@ -223,6 +235,7 @@ const SPELLINGS = {
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
   context: /"(node:)?(async_hooks|domain)"|\bModuleGraph\b/,
+  leads: /\b__later\.leadsOf\b/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),
   importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
@@ -253,6 +266,7 @@ export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 export const SMALL_SPELLINGS = {
   timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
+  limitsFromDisk: new RegExp(RegExp.escape(LIMITS_FROM_DISK)),
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };
@@ -678,9 +692,30 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  #maxText?: number;
+  /**
+   * Every string is shorter. The engine has 2 ** 31, but where types are inferred, a little less keeps the neighbors of a
+   * position in 32 bits and tells them from other integers. That will not do for a program that asks for the limit.
+   */
+  get maxText() {
+    return (this.#maxText ??=
+      this.parts || /MAX_STRING_LENGTH|kStringMaxLength/.test(this.source) ? 2 ** 31 : MAX_TEXT);
+  }
+  /** What throws. Short additions cannot, and may go on from here. Only with the sanitizer are the shapes lower than that. */
+  get tooLong() {
+    const most = Math.min(this.maxText, RUNTIME.SHAPES);
+    return most < 2 ** 31 ? most - 2 ** 15 : most;
+  }
+  get maxPosition() {
+    return Math.max(this.maxText, this.maxBytes);
+  }
   #maxBytes?: number;
   get maxBytes() {
-    return (this.#maxBytes ??= !this.open && READS_BYTES.test(this.source) ? MAX_BYTES : MAX_LENGTH);
+    return (this.#maxBytes ??= this.parts
+      ? Math.min(MAX_TEXT, this.tooLong)
+      : MAKES_BYTES.test(this.source) || passesBytes(this.source) || READS_BYTES.test(this.source)
+        ? MAX_BYTES
+        : MAX_LENGTH);
   }
   open = false;
   script = "";
@@ -1349,6 +1384,10 @@ export class Snapshot {
       __leavesBytes: this.leavesBytes,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
+      __maxPosition: this.maxPosition,
+      __catches: !!this.parts || /\b(try|catch|then|async|Promise|uncaughtException|serve)\b/.test(this.source),
+      __maxText: this.maxText,
+      __tooLong: this.tooLong,
       __maxId: 2 ** +(process.env.BUN_STATIC_ID_BITS ?? 31) - 1,
       __readsBytes: !this.parts && READS_BYTES.test(this.source),
       __mentions: (this.#mentions ??=
@@ -1639,7 +1678,7 @@ export class Snapshot {
     const made = { id: this.#nextGlobal++, v, env, value, initialized, constant };
     let found: Global | undefined;
     if (constant && value !== 0) known.set(value, (found = known.get(value) ?? made));
-    else if (key === env && v.reassigned && initialized && v.kind !== "const") {
+    else if (key === env && v.reassigned && initialized && v.kind !== "const" && v.kind !== "self") {
       // Two closures share a variable if a write through one shows through the other.
       found = known.get(value);
       if (!found) env(`${v.name}=__build_value`, made);
@@ -1661,6 +1700,16 @@ export class Snapshot {
     const stack = Object(o) === o && !types.isProxy(o) && Object.getOwnPropertyDescriptor(o, "stack")?.value;
     if (typeof stack === "string" && stack.includes(BUILD_SCRIPT))
       (this.#mender ??= stackMender(this.origins!, this.#script, BUILD_SCRIPT))(o);
+  }
+  /** Also of an object that the image could not have. */
+  *valuesIn(o: any) {
+    if (types.isProxy(o) || ArrayBuffer.isView(o) || this.isOfHost(o)) return;
+    const fields = {};
+    for (const read of this.#privateFields) read(o, fields);
+    for (const from of [o, fields])
+      for (const key of Reflect.ownKeys(from)) yield Object.getOwnPropertyDescriptor(from, key)!.value;
+    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) yield* entry;
+    if (types.isSet(o)) yield* Set.prototype.values.call(o);
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);

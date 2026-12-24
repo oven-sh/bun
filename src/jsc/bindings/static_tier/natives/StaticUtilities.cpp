@@ -108,7 +108,8 @@ uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed)
     Vector<char, 512> encoded;
     std::string repaired;
     if (!text.is8Bit() || !text.containsOnlyASCII()) {
-        encoded.grow(3ul * text.length());
+        if (!encoded.tryGrow(3ul * text.length()))
+            return Bun__StaticTier__hash(kind, unitsOf(input.utf8()), seed);
         char* out = encoded.mutableSpan().data();
         size_t length = text.is8Bit() ? simdutf::convert_latin1_to_utf8(static_cast<const char*>(units.data), units.length, out) : simdutf::convert_utf16_to_utf8(text.span16().data(), units.length, out);
         units = length ? Units { out, length } : unitsOf(repaired = input.utf8());
@@ -363,6 +364,8 @@ static Value icuFormatList(Argument locale, unsigned type, unsigned width, Strin
     auto* format = cached<ulistfmt_close>(makeString(locale.text, ' ', type, width), [&](UErrorCode* error) {
         return ulistfmt_openForType(locale.utf8().c_str(), static_cast<UListFormatterType>(type % 3), static_cast<UListFormatterWidth>(width % 3), error);
     });
+    if (!WTF::isValidCapacityForVector<char16_t>(2ul * items.length()))
+        return {};
     std::u16string text(items.upconvertedCharacters().get(), items.length());
     std::vector<const char16_t*> starts { text.c_str() };
     for (const char16_t& c : text) {
@@ -374,6 +377,8 @@ static Value icuFormatList(Argument locale, unsigned type, unsigned width, Strin
 // Where each word or sentence ends. That is negative unless it is like a word.
 static Value icuBreaks(StringView text, bool isWords)
 {
+    if (text.is8Bit() && !WTF::isValidCapacityForVector<char16_t>(text.length()))
+        return {};
     auto* iterator = cached<ubrk_close>(isWords ? "words"_s : "sentences"_s, [&](UErrorCode* error) { return ubrk_open(isWords ? UBRK_WORD : UBRK_SENTENCE, "en-US", nullptr, 0, error); });
     auto characters = text.upconvertedCharacters();
     UErrorCode error = U_ZERO_ERROR;

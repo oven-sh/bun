@@ -30,21 +30,21 @@ class Mover {
   static inline u64 last_text;
 
   // For any address in a cell that was marked.
-  R forwarded(R p) {
+  u32 forwarded(u32 p) {
     if (!m.is_inside(p) || !PAGE_OF(p)->is_loose) return p;
-    R cell = start_of_cell(p);
+    u32 cell = start_of_cell(p);
     return has_bit(left_bits, cell) ? forwarded(((FreeCell*)R_P(cell))->next + (p - cell)) : p;
   }
-  void leave(R from, R to) {
+  void leave(u32 from, u32 to) {
     // What holds an old cell needs no card.
     if (STRESSING && is_old(from) && !is_old(to)) report_misuse("a young cell takes the place of an old one", R_P(to));
     *(FreeCell*)R_P(from) = { 0, to }, put_bit(left_bits, from, true);
   }
-  R take_hole(u32 bin) {
+  u32 take_hole(u32 bin) {
     for (auto& [n, offset] = targets[bin];; n = state.pages[n].next, offset = 0) {
       if (!n) n = new_page(bin) - state.pages;
       for (Page& page = state.pages[n]; page.used * page.size < page.carved;)
-        if (R cell = n * PAGE + std::exchange(offset, offset + page.size); !has_bit(live_bits, cell)) return page.used++, SWEPT(page) = page.carved, page_contents[n] = UNSEARCHED, cell;
+        if (u32 cell = n * PAGE + std::exchange(offset, offset + page.size); !has_bit(live_bits, cell)) return page.used++, SWEPT(page) = page.carved, page_contents[n] = UNSEARCHED, cell;
     }
   }
   // For an unpinned cell. Among the text, that is a string.
@@ -52,13 +52,13 @@ class Mover {
   // A short string has often been given room to spare.
   static u32 bin_for(P p, const Page& page) { return is_flat_string(p, page) ? bin_of(16 + (LEN(p) << IS_WIDE(p))) : page.bin; }
   // Its slots, elements or characters may be in the cell itself. If it has room for none, they are at its end.
-  static void point_at_itself(P p, R from, const Page& page) {
-    auto follow = [&](R& at) { at += at - from <= page.size ? P_R(p) - from : 0; };
+  static void point_at_itself(P p, u32 from, const Page& page) {
+    auto follow = [&](u32& at) { at += at - from <= page.size ? P_R(p) - from : 0; };
     if (has_storage(page) || TAG(p) == CELL_TAG) return;
-    if (TAG(p) == STRING_TAG ? !(EXTRA(p) & VIEW) : TAG(p) == ARRAY_TAG && !(EXTRA(p) & OWNS_DATA)) follow(((Sequence*)p)->data);
-    if (TAG(p) != STRING_TAG && !is_bodiless(p) && !(body_of(p)->room & 1)) follow(body_of(p)->slots);
+    if (TAG(p) == STRING_TAG ? !(EXTRA(p) & VIEW) : TAG(p) == ARRAY_TAG && !(EXTRA(p) & OWNS_DATA)) follow(((Sequence*)p)->data_word);
+    if (TAG(p) != STRING_TAG && !is_bodiless(p) && !(body_of(p)->room & 1)) follow(body_of(p)->slots.word);
   }
-  void move(R from, const Page& page) {
+  void move(u32 from, const Page& page) {
     u32 bin = bin_for(R_P(from), page), size = cell_size(bin), to = take_hole(bin);
     copy_bytes(R_P(to), R_P(from), size), point_at_itself(R_P(to), from, page);
     for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, to, has_bit(bits, from));
@@ -71,7 +71,7 @@ class Mover {
       for (u64 bits = live_bits[at] & ~m.pin_bits[at] & ~left_bits[at]; bits; bits &= bits - 1) visit(R_P(start_of_cell((64 * at + __builtin_ctzl(bits) + 1) * GRANULE - 1)));
   }
   // Of a string, which holds nothing. An old object is about to point at it.
-  static void make_old(R s) { for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, s, true); }
+  static void make_old(u32 s) { for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, s, true); }
   // There are no targets yet, so it goes to a new page.
   P new_string(P data, u64 length, u32 wide) {
     u64 size = 16 + (length << wide);
@@ -80,11 +80,11 @@ class Mover {
     *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide };
     return copy_bytes(s + 16, data, size - 16), make_old(P_R(s)), s;
   }
-  void give_characters(P view) { OWNER(view) = P_R(new_string(DATA(view), LEN(view), IS_WIDE(view))), ((Sequence*)view)->data = OWNER(view) + 16; }
-  B is_pinned(R p) { return !PAGE_OF(p)->is_loose || has_bit(m.pin_bits, p); }
-  B is_cold(R s) { return credit > 0 && !is_pinned(s) && (m.reason & TIGHTLY || STRESSING || is_old(s)) && suits_compression(R_P(s)); }
+  void give_characters(P view) { OWNER(view) = P_R(new_string(DATA(view), LEN(view), IS_WIDE(view))), ((Sequence*)view)->data_word = OWNER(view) + 16; }
+  B is_pinned(u32 p) { return !PAGE_OF(p)->is_loose || has_bit(m.pin_bits, p); }
+  B is_cold(u32 s) { return credit > 0 && !is_pinned(s) && (m.reason & TIGHTLY || STRESSING || is_old(s)) && suits_compression(R_P(s)); }
   // Takes a flat string or a view, and returns whether it has left.
-  B compress(R from) {
+  B compress(u32 from) {
     P s = R_P(from);
     // A hash of zero would have to be computed again when a table is indexed.
     if (!is_cold(from) || !str_hash(s) || (STRESSING && stress.seed && !stress.below(4))) return false;
@@ -93,7 +93,7 @@ class Mover {
     u64 bytes = bytes_of_text(s), size = pack_text(parcel, s);
     // Each frame takes a while to set up.
     if (credit -= bytes + 2048; !size) return false;
-    R to = take_hole(BINS + bin_of(sizeof(Rope)));
+    u32 to = take_hole(BINS + bin_of(sizeof(Rope)));
     *ROPE(R_P(to)) = cold_rope(s, parcel, size, [&](P data, u64 length) { return new_string(data, length, 0); });
     // What the program keeps reading would make it rest over and over.
     saved += was_compressed(s) ? 0 : bytes - size;
@@ -101,12 +101,12 @@ class Mover {
   }
   // Views that are all that is left of a much longer text get their own characters, and so do short ones of a text that may be compressed.
   void settle_views(void) {
-    auto owner_of = [](R view) -> R { return OWNER(R_P(view)); };
-    auto bytes_of = [](R view) { return 16ul + (LEN(R_P(view)) << IS_WIDE(R_P(view))); };
-    auto may_grow = [&](R view) { return EXTRA(R_P(owner_of(view))) & BUFFER && 8ul * LEN(R_P(view)) > LEN(R_P(owner_of(view))) && !is_old(view) && !(m.reason & TIGHTLY) && !STRESSING; };
+    auto owner_of = [](u32 view) -> u32 { return OWNER(R_P(view)); };
+    auto bytes_of = [](u32 view) { return 16ul + (LEN(R_P(view)) << IS_WIDE(R_P(view))); };
+    auto may_grow = [&](u32 view) { return EXTRA(R_P(owner_of(view))) & BUFFER && 8ul * LEN(R_P(view)) > LEN(R_P(owner_of(view))) && !is_old(view) && !(m.reason & TIGHTLY) && !STRESSING; };
     // Whatever has pinned either may have the address of the characters.
-    for (R view : m.views) if (is_pinned(view) || is_pinned(owner_of(view)) || may_grow(view)) m.set(owner_of(view));
-    auto lonely = std::ranges::partition(m.views, [&](R view) { return !m.is_dead(owner_of(view)) && !is_cold(owner_of(view)); });
+    for (u32 view : m.views) if (is_pinned(view) || is_pinned(owner_of(view)) || may_grow(view)) m.set(owner_of(view));
+    auto lonely = std::ranges::partition(m.views, [&](u32 view) { return !m.is_dead(owner_of(view)) && !is_cold(owner_of(view)); });
     std::ranges::sort(lonely, {}, owner_of);
     for (auto first = lonely.begin(), end = first; (first = end) != lonely.end();) {
       u64 total = 0, owner = owner_of(*first);
@@ -115,20 +115,20 @@ class Mover {
         if (!m.is_dead(owner) || end != first + 1 || !compress(*first)) m.set_loosely(owner);
         continue;
       }
-      for (R view : std::span(first, end)) if (!compress(view)) give_characters(R_P(view));
+      for (u32 view : std::span(first, end)) if (!compress(view)) give_characters(R_P(view));
     }
-    m.views.removeAllMatching([&](R view) { return has_bit(left_bits, view); });
-    for (R view : m.views) start_of_cell(P_R(DATA(R_P(view)))) == owner_of(view) ? (void)(m.list_place(view + 8, false), m.list_place(view + 16, false)) : m.pin(owner_of(view));
+    m.views.removeAllMatching([&](u32 view) { return has_bit(left_bits, view); });
+    for (u32 view : m.views) start_of_cell(P_R(DATA(R_P(view)))) == owner_of(view) ? (void)(m.list_place(view + 8, false), m.list_place(view + 16, false)) : m.pin(owner_of(view));
   }
   // Of equal strings, one stays. Each takes a single look at the table, so some are missed. Only a frame on the stack appends to one in place.
   void merge_strings(void) {
     u64 count = 1;
     each_page([&](u64 n, Page& page) { count += page.is_loose && page.bin < BINS ? count_bits(live_bits, n) : 0; });
-    std::span<R> known((R*)Scratch::calloc(std::bit_ceil(2 * count) * sizeof(R)), std::bit_ceil(2 * count));
+    std::span<u32> known((u32*)Scratch::calloc(std::bit_ceil(2 * count) * sizeof(u32)), std::bit_ceil(2 * count));
     each_page([&](u64 n, Page& page) {
       if (page.is_loose && page.bin < BINS) each_movable(n, [&](P s) {
         if (!is_flat_string(s, page)) return;
-        R& other = known[(LEN(s) > 1024 ? hash_of_samples(DATA(s), bytes_of_text(s)) : str_hash(s)) & (known.size() - 1)];
+        u32& other = known[(LEN(s) > 1024 ? hash_of_samples(DATA(s), bytes_of_text(s)) : str_hash(s)) & (known.size() - 1)];
         if (P t = R_P(other); !other || LEN(t) != LEN(s) || (EXTRA(t) ^ EXTRA(s)) & 7 || !same_bytes(DATA(t), DATA(s), bytes_of_text(s))) return (void)(other = P_R(s));
         // Either may have its hash.
         EXTRA(R_P(other)) |= EXTRA(s), make_old(other), leave(P_R(s), other);
@@ -137,7 +137,7 @@ class Mover {
   }
   void compress_strings(void) {
     // A view needs the characters of its owner. The credit only goes down.
-    for (R view : m.views) if (R owner = forwarded(OWNER(R_P(view))); is_cold(owner)) m.pin(owner);
+    for (u32 view : m.views) if (u32 owner = forwarded(OWNER(R_P(view))); is_cold(owner)) m.pin(owner);
     // The longest gain most.
     for (B is_large : { true, false })
       each_page([&](u64 n, Page& page) {
@@ -145,15 +145,15 @@ class Mover {
       });
   }
   // See shelf.h. The cell itself stays, but for a while it has the address of its rope in place of its header.
-  struct Kept { R cell; u64 head; };
+  struct Kept { u32 cell; u64 head; };
   List<Kept> shelve_cells(void) {
     List<Kept> kept;
-    auto owner_of = [](R view) -> R { return OWNER(R_P(view)); };
-    for (R view : m.views) if (is_pinned(view) || PAGE_OF(owner_of(view))->size) m.set(owner_of(view));
-    m.views.removeAllMatching([&](R view) { return is_pinned(owner_of(view)) && (m.set(owner_of(view)), true); });
+    auto owner_of = [](u32 view) -> u32 { return OWNER(R_P(view)); };
+    for (u32 view : m.views) if (is_pinned(view) || PAGE_OF(owner_of(view))->size) m.set(owner_of(view));
+    m.views.removeAllMatching([&](u32 view) { return is_pinned(owner_of(view)) && (m.set(owner_of(view)), true); });
     std::ranges::sort(m.views, {}, owner_of);
     each_page([&](u64 n, Page& page) {
-      R cell = n * PAGE;
+      u32 cell = n * PAGE;
       if (page.size || page.head != n || is_pinned(cell)) return;
       u64 first = m.views.size(), size = size_of_cell(cell), total = 0;
       while (first && owner_of(m.views[first - 1]) == cell) total += bytes_of_text(R_P(m.views[--first]));
@@ -161,13 +161,13 @@ class Mover {
       B is_seen = !m.is_dead(cell), is_parcel = size <= PARCEL_ROOM + PAGE && UNTYPED(u32, R_P(cell) + 16) == Parcel::MARK;
       if (count) m.set_loosely(cell);
       // Each view takes a cell now, and a copy of its own later.
-      B suits = count <= 4 + size / (STRESSING ? 64 : 32 << 10) && total <= 4 * size && first_own() / PAGE + state.used_pages + BINS + count / 8 < PAGE_LIMIT;
+      B suits = count <= 4 + size / (STRESSING ? 64 : 32 << 10) && total <= 4 * size && first_own() / PAGE + state.used_pages + BINS + count / 8 < last_heap_end() / PAGE;
       if (suits && !is_parcel && (is_seen ? LEN(R_P(cell)) > MAX_COPIED && is_flat_string(R_P(cell), page) : count)) {
-        auto shelve = [&](R from) {
-          R rope = take_hole(BINS + bin_of(sizeof(Rope)));
+        auto shelve = [&](u32 from) {
+          u32 rope = take_hole(BINS + bin_of(sizeof(Rope)));
           put_on_shelf(rope, R_P(from), cell), make_old(rope), make_old(cell), leave(from, rope), page.used = EVICTABLE;
         };
-        for (R view : m.views.subspan(first)) LEN(R_P(view)) > MAX_COPIED ? shelve(view) : give_characters(R_P(view));
+        for (u32 view : m.views.subspan(first)) LEN(R_P(view)) > MAX_COPIED ? shelve(view) : give_characters(R_P(view));
         if (is_seen) kept.append({ cell, UNTYPED(u64, R_P(cell)) }), shelve(cell);
       }
       m.views.shrink(first);
@@ -241,20 +241,20 @@ public:
   }
   void run(void) {
     // Caches have the addresses of their slots.
-    for (Vector& bodies : unique_bodies) for (R b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
+    for (auto& bodies : unique_bodies) for (u32 b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
     Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
 
     if (state.cold_key) state.cold_key = 0;
     List<Kept> kept = m.reason & SHELVING ? shelve_cells() : (move_cells(), List<Kept>());
-    for (R& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
-    for (R* at = m.places; at < m.end_of_places; at++) {
-      if (at + 24 < m.end_of_places) __builtin_prefetch(R_P(at[24]), 1), __builtin_prefetch(R_P(UNTYPED(R, R_P(at[8]))));
+    for (u32& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
+    for (u32* at = m.places; at < m.end_of_places; at++) {
+      if (at + 24 < m.end_of_places) __builtin_prefetch(R_P(at[24]), 1), __builtin_prefetch(R_P(UNTYPED(u32, R_P(at[8]))));
       P place = R_P(forwarded(*at));
-      UNTYPED(R, place) = forwarded(UNTYPED(R, place));
+      UNTYPED(u32, place) = forwarded(UNTYPED(u32, place));
     }
     for (auto [cell, head] : kept) UNTYPED(u64, R_P(cell)) = head, put_bit(left_bits, cell, false);
-    for (R t : m.hashed_tables) if (t) index_again(t);
-    for (Vector& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);
+    for (u32 t : m.hashed_tables) if (t) index_again(t);
+    for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);
     if (STRESSING) list_stale_words(m, left_bits);
     each_page([&](u64 n, Page& page) {
       for (u64 at = n * WORDS_OF_PAGE; page.is_loose && (page.size || page.head == n) && at < (n + 1) * WORDS_OF_PAGE; at++) live_bits[at] &= ~left_bits[at];
@@ -304,7 +304,7 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   static FILE* file = path ? fopen(path, "ae") : 0;
   static std::bitset<1 << 20>* is_listed = file ? new std::bitset<1 << 20> : 0;
   if (!file) return;
-  auto is_stale = [&](R word) { return m.is_inside(word) && PAGE_OF(word)->is_loose && has_bit(left_bits, start_of_cell(word)); };
+  auto is_stale = [&](u32 word) { return m.is_inside(word) && PAGE_OF(word)->is_loose && has_bit(left_bits, start_of_cell(word)); };
   auto is_foreign = [](P block, u64 at, u64 size) UNSANITIZED {
     // The cells of the engine have hashes and scrambled links. An address would be a whole pointer there, or an integer.
     if (the_bridge && BRIDGE.realm && BRIDGE.realm->vm().heap.objectSpace().blocks().set().contains((JSC::MarkedBlock*)block))
@@ -326,13 +326,12 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
     }
     return false;
   };
-  auto search = [&](const char* where, u64 kind, P from, u64 size, R except = 0) UNSANITIZED {
+  auto search = [&](const char* where, u64 kind, P from, u64 size, u32 except = 0) UNSANITIZED {
     for (u64 at = 0; at + 4 <= size; at += 4) {
-      R word = UNTYPED(R, from + at);
+      u32 word = UNTYPED(u32, from + at);
       // The engine has flags in the top bytes of its pointers.
       if (!is_stale(word) || word == except || (at % 8 && !(u16)word) || is_foreign(from, at, size)) continue;
       // The name of a shape is a hash.
-      if (!strcmp(where, "permanent") && size == SHAPE_BLOCK && at % sizeof(Shape) == offsetof(Shape, name)) continue;
       u64 place = kind ? at : (u64)from + at;
       if (auto was = (*is_listed)[mix(kind << 40 | place << 8 | *where) % (1 << 20)]; !was) was = true, fprintf(file, "%s %lu %#lx = %#x\n", where, kind, place, word);
     }
@@ -343,7 +342,7 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   search("image", 0, (P)IMAGE, program.data_size), search("state", 0, (P)STATE, offsetof(State, cold_key)), search("variable", 0, __data_start, _end - __data_start);
   for (u64 n = FIRST_PAGE; n * PAGE < HEAP + program.heap_size; n++)
     if (page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].used == FOREVER) search("build", 0, PAGE_START(n), PAGE);
-  for (Vector& cells : permanent_cells) for (R p : std::span(cells.items, cells.length)) if (p >= HEAP) search("permanent", size_of_cell(p), R_P(p), size_of_cell(p));
+  for (auto& cells : permanent_cells) for (u32 p : std::span(cells.items, cells.length)) if (p >= HEAP) search("permanent", size_of_cell(p), R_P(p), size_of_cell(p));
   each_object(HEAP, [&](P p, B) {
     if (m.is_dead(P_V(p)) || is_stale(P_R(p)) || !HEADER(p)) return;
     // Its values are left to "verify_marks".
@@ -351,7 +350,7 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
     search("object", tag, p, std::min(head, size), P_R(p) + size);
   });
   // What lists have once held.
-  for (Vector* v : { weak_tables_made, weak_tables_made + 1, unique_bodies, &shapes_of_owned, &retired_shapes }) std::fill(v->items + v->length, v->items + v->capacity, 0);
+  [](auto*... v) { (std::fill(v->items + v->length, v->items + v->capacity, 0), ...); }(weak_tables_made, weak_tables_made + 1, unique_bodies, &shapes_of_owned, &retired_shapes);
   auto wipe = [](auto& list, u64 taken) { for (u64 n = 0; n < list.capacity(); n++) if (n < taken || n >= list.size()) list.begin()[n].pointer = 0; };
   if (the_bridge) wipe(BRIDGE.incoming, BRIDGE.taken), wipe(BRIDGE.outgoing, 0);
   // That empties the engine's free lists, each of which has a random secret.

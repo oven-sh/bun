@@ -238,9 +238,8 @@ class ByteBuffer {
   /** It grows up to a step. After that, new ones follow it. */
   #room;
   #used = 0;
-  /** The earlier rooms with their counts, and the sum of their lengths. */
+  /** The earlier rooms with their counts. */
   #earlier;
-  #reserved = 0;
   size = 0;
   /** Returns the count of bytes. */
   add(chunk) {
@@ -268,17 +267,16 @@ class ByteBuffer {
       const room = roomFor(Math.max(used + count, Math.min(4 * used, STEP), 256));
       return void (moveBytes(old, used, room, 0), (this.#room = room));
     }
-    const reserved = this.#reserved + old.length;
-    // The static heap cannot hold much more, and a larger room is the engine's. A large chunk would leave much of a step unused.
-    const least = reserved >= 2 * MAX_STATIC ? MAX_STATIC + STEP : count < STEP / 16 ? STEP : 0;
+    // A large chunk would leave much of a step unused.
+    const least = count < STEP / 16 ? STEP : 0;
     const room = roomFor(Math.max(count, least));
     (this.#earlier ??= []).push([old, used]);
-    [this.#room, this.#used, this.#reserved] = [room, 0, reserved];
+    [this.#room, this.#used] = [room, 0];
   }
   /** Nothing else has the result or its buffer. */
   take() {
     const [room, used, earlier, size] = [this.#room, this.#used, this.#earlier, this.size];
-    [this.size, this.#used, this.#reserved, this.#earlier] = [0, 0, 0, undefined];
+    [this.size, this.#used, this.#earlier] = [0, 0, undefined];
     if (earlier || size === room?.length || size > 65536) this.#room = undefined;
     if (!earlier && size === room?.length) return room;
     if (!size) return new Uint8Array(0);

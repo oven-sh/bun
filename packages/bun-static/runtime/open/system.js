@@ -442,7 +442,7 @@ function beginSetup() {
 /** Above 0 while the library makes its own objects. Bun makes those natively, where a descriptor inherits nothing. */
 let making = 0;
 const fieldsOfDescriptor = d =>
-  (making ? hasAddedNames || isPolluted() : hasAddedNames && $c_dyn_is_for_library()) ? { __proto__: null, ...d } : d;
+  (making ? mayInheritOptions() : hasAddedNames && $c_dyn_is_for_library()) ? { __proto__: null, ...d } : d;
 function giveLead() {
   "use rare";
   const context = $c_dyn_context();
@@ -975,6 +975,8 @@ function restInEngine(isTimer) {
 let restTimer;
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** Counts the calls on files that have ended. Bun looks for input after nine at most. */
+let fileTasks = 0;
 let hasPosted = false;
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
@@ -1403,7 +1405,8 @@ const SYSTEM = {
   withoutPart: (href, part) => $c_url_part(textOnly(href), numberOnly(part) | 0, 1, ""),
   isPolluted: () => isPolluted(),
   /** This also counts what is not enumerable. */
-  mayInheritOptions: () => hasAddedNames || isPolluted(),
+  mayInheritOptions: () => mayInheritOptions(),
+  isAddition: (o, key) => isAddition(o, key),
   /** It may only have answered questions. */
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
@@ -1426,7 +1429,8 @@ const SYSTEM = {
   setTimeout: (f, delay, ...args) => startTimer("setTimeout", f, delay, ...args),
   setInterval: (f, delay, ...args) => startTimer("setInterval", f, delay, ...args),
   printError: text => $c_sys_write(2, textOnly(text)),
-  isHost: x => $is(x, "host"),
+  /** Or is to be treated so, since a Uint8Array of its bytes would be. */
+  isHost: x => $is(x, "host") || (hasHugeBytes && isHuge(x)),
   /** Whether the member is one that the library supplies, and nothing has used it yet. */
   isUnmade: (o, key) => suppliedPath(objectOnly(o), key) !== undefined,
   parseBytes,
@@ -1497,7 +1501,7 @@ const SYSTEM = {
     // The range may end behind the bytes.
     const copy = allocZeroed(to - from);
     if ($is(copy, "typed") && $is(bytes, "typed"))
-      $c_bytes_move(copy, 0, bytes, numberOnly(from) | 0, numberOnly(to) | 0);
+      $c_bytes_move(copy, 0, bytes, numberOnly(from) >>> 0, numberOnly(to) >>> 0);
     else copy.set(bytes.subarray(from, to));
     return copy;
   },
@@ -1513,7 +1517,7 @@ const SYSTEM = {
   },
   hasBytesAt(bytes, from, part) {
     if (!$is(bytes, "typed") || !$is(part, "typed")) return false;
-    const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) | 0);
+    const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) >>> 0);
     return !$c_bytes_compare(attach($typed("Uint8Array", 0), bufferOf(bytes), offset, part.length), part);
   },
   /** Runs the ticks and the promise jobs in the middle of a turn. */
@@ -1552,6 +1556,7 @@ const SYSTEM = {
     $c_dyn_changes_builtin();
     eventSources += numberOnly(difference);
   },
+  noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
@@ -1559,7 +1564,11 @@ const SYSTEM = {
   hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
-  needRoomToCopy: count => needRoomToCopy(numberOnly(count)),
+  /** Takes how many members the record has with this one. */
+  addMember(record, key, value, count) {
+    if (!(numberOnly(count) & 16383)) needRoomToGrow(64 * numberOnly(count));
+    $define(objectOnly(record), textOnly(key), value);
+  },
   /** As "soon", but before the immediates that are waiting. */
   post(f, value) {
     ((hasPosted = true), SYSTEM.soon(f, value));

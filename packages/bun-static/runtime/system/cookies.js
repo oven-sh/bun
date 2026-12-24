@@ -419,12 +419,10 @@ class CookieMap {
     for (let entry; (entry = step());) Reflect.apply(callback, receiver, [entry.value, entry.name, this]);
   }
   toJSON() {
-    const [step, first] = [this.#walk(), new Map()];
-    for (let entry; (entry = step());)
-      if (!first.has(entry.name) && !(first.set(entry.name, entry.value).size & 16383))
-        $prelude.needRoomToCopy(first.size);
-    $prelude.needRoomToCopy(first.size);
-    return Object.fromEntries(first);
+    const [step, first] = [this.#walk(), {}];
+    for (let entry, count = 0; (entry = step());)
+      if (!Object.hasOwn(first, entry.name)) $prelude.addMember(first, entry.name, entry.value, ++count);
+    return first;
   }
   get size() {
     return this.#changed.filter(state => state.value).length + this.#original.length;

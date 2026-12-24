@@ -1,5 +1,7 @@
 // The lines of a function as terms in SSA form, and the paths that lead to each. For audit.ts.
 
+import { FUNCTIONS } from "../runtime";
+
 /** Two operations without effects on the same operands are the same term. */
 export interface Term {
   id: number;
@@ -48,6 +50,8 @@ const GIVES_WORD = /^(Trunc|Load8|Load16|Equal|NotEqual|Below|Above|Less|Greater
 const KEEPS_WIDTH = /^(Add|Sub|Mul|Neg|Clz|Bit(And|Or|Xor)|Shl|[SZ]Shr)$/;
 /** How many tests of phis a path remembers, and how many steps a proof may take for each block. */
 const [MAX_PENDING, STEPS] = [3, 40];
+
+const MAY_WRITE = new RegExp(`^(Store|Invoke(?! i ${[...FUNCTIONS.keys()].indexOf("part_count_block") + 1} ))`);
 
 export class Terms {
   /** By line. */
@@ -166,6 +170,12 @@ export class Terms {
       if (op === "Const") return this.pure(words[0] === "d" ? "Double" : op, [], words[1], words[0] === "w");
       if (op === "Slot") return this.#make(op, [], words[0], false, line);
       if (op === "Invoke") return this.#make(op, all(5), words[1], false, line);
+      // The audit sees a word of words.ts as if it were its address.
+      if (/^Load[A-Z]/.test(op)) return this.pure("ZExt32", [this.#make("Load", all(0, 1), words[1], true, line)]);
+      if (op === "StoreCell")
+        return this.#make("Store", [this.at(+words[1]), this.pure("Trunc", all(0, 1))], words[2], true, line);
+      const earlier = op === "Load" && words[0] === "i" && this.#earlierLoad(line, all(1, 2)[0]);
+      if (earlier) return this.at(earlier);
       if (op.startsWith("Load"))
         return this.#make(op, all(-3, -2), words.at(-2)!, op !== "Load" || words[0] === "w", line);
       if (op.startsWith("Store")) return this.#make(op, all(0, 2).reverse(), words[2], this.at(+words[0]).isWord, line);
@@ -174,6 +184,16 @@ export class Terms {
     const term = (this.#terms[line] = parse());
     if (op === "Load" || op === "Store") term.float = this.#floatAt(op === "Load" ? line : +words[0]);
     return term;
+  }
+  /** A coroutine loads a register from its first operand in each block. It finds the same as long as nothing writes. */
+  #earlierLoad(line: number, base: Term) {
+    if (base.op !== "Parameter" || base.x !== "0") return;
+    for (let [block, n] = [this.blockOf[line], line - 1]; !MAY_WRITE.test(this.lines[n]); n--) {
+      if (this.lines[n] === this.lines[line]) return n;
+      if (n > block.start) continue;
+      if (block.edges.length !== 1) return;
+      n = (block = block.edges[0].from).end;
+    }
   }
   #floatAt(line: number): string | undefined {
     const [op, first] = this.lines[line].split(" ");

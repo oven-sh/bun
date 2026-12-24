@@ -3,7 +3,7 @@
 
 enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
 enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
-  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, OF_TEXT = 1 << 30 };
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, OF_TEXT = 1 << 30 };
 struct [[gnu::packed, gnu::may_alias]] Frame {
   const u8 *name, *file;
   u32 flags, end, line, column, action;
@@ -176,7 +176,7 @@ static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
+    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : R(0);
   });
   for (u32 n = count; n < count + waiting; n++)
     if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
@@ -255,7 +255,9 @@ template<typename Room, typename Action> static void each_shown(const u8* keys, 
       // A tail call that is refused has not left its frame.
       if (f.flags & REFUSES && left) add(*left), outer_action = DOES_OTHER;
       if (!key) return void((add(f), below_awaits = count));
-      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM) || (f.flags |= IS_AWAITING, f.callee = f.flags & OF_TEXT ? f.callee : 0, add(f), true));
+      // The error that native code rejects with only has those that await it, by the names that they were written with.
+      if (u32 first = UNTYPED(u32, keys); f.flags & BORROWS_NAME && (program.parts ? first & AWAITS_THERE : first < CODE)) f.name = (const u8*)"";
+      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM | GENERATES) || (f.flags |= IS_AWAITING, f.callee = f.flags & OF_TEXT ? f.callee : 0, add(f), true));
       // Those that await only count if a job has resumed what they wait for.
       if (!(f.flags & (UNSEEN | OF_BUILTIN)) && std::exchange(is_outermost, false) && (!(f.flags & RESUMES) || f.action == DOES_START)) count = below_awaits;
       // The first call of an async function has two frames, and only the outer one knows the function.
@@ -342,7 +344,7 @@ static P dyn_frames_text(P list, u64 is_report) {
     if (!f || !(is_fixed = is_function(f) && count < 30 && (n < 3 || (KEY_AT(trace, n - 3) & ~AWAITS_THERE) < IN_TEXT))) continue;
     P name = own_text(f, "name");
     is_fixed = P_V(name) < HEAP && !own_text(f, "displayName");
-    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = P_R(name), facts[count++] = INFO(f)->to;
+    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = word_for(P_R(name)), facts[count++] = INFO(f)->to;
   }
   for (auto& known : recent)
     if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);

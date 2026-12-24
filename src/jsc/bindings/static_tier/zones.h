@@ -3,7 +3,7 @@
 // which of them the runs of the profile could reach, evaluates the declarations once more, and this time allocates those in front.
 // A cell is known again by its step, its size and its number among those. If that goes wrong, it is only in a worse place.
 
-static B was_written(u64 p), unmark(R cell);
+static B was_written(u64 p), unmark(Address cell);
 // As in src/parts/link.ts. The last has the garbage too.
 constexpr u32 ZONES = 4, CELL_NAMES = 1 << 22, MIN_ZONED = 1 << 20;
 class Zones {
@@ -35,7 +35,7 @@ public:
     state.current[bin] = pages[bin][zone].current, partial[bin] = pages[bin][zone].partial;
     page_top = i64_max(page_top, shared.starts[ZONES - 1]), allocate_from(shared.starts[zone]);
   }
-  void after_cell(R cell) { names[cell / GRANULE] = name; }
+  void after_cell(u32 cell) { names[cell / GRANULE] = name; }
   void after_sweep(void) {
     for (u32 bin = 0; are_planned() && bin < ALL_BINS; bin++) {
       std::ranges::fill(pages[bin], Pages {});
@@ -46,27 +46,27 @@ public:
   }
   // After the last collection. This uses up its marks.
   void plan(void) {
-    WTF::Vector<std::pair<R, u32>> work;
-    HashSet<R> seen;
+    WTF::Vector<std::pair<u32, u32>> work;
+    HashSet<u32> seen;
     shared.starts[0] = FIRST_PAGE;
-    for (R body : std::span(unique_bodies[0].items, unique_bodies[0].length)) note_store(R_P(body));
+    for (u32 body : std::span(unique_bodies[0].items, unique_bodies[0].length)) note_store(R_P(body));
     for (u32 zone = 0; zone < ZONES - 1; zone++) {
       u32 cells[ALL_BINS] {}, end = shared.starts[zone];
-      auto take = [&](R p) {
-        R cell = p >= HEAP && p / PAGE < page_top && page_state[p / PAGE] == USED ? start_of_cell(p) : 0;
+      auto take = [&](u32 p) {
+        u32 cell = p >= HEAP && p / PAGE < page_top && page_state[p / PAGE] == USED ? start_of_cell(p) : 0;
         if (!cell || !unmark(cell)) return 0u;
         u8& rank = shared.ranks[names[cell / GRANULE]];
         rank = std::max<u8>(rank, ZONES - 1 - zone);
         return PAGE_OF(cell)->size ? cells[PAGE_OF(cell)->bin]++ : end += PAGE_OF(cell)->count, cell;
       };
-      for (R p : std::span(permanent_cells[0].items, permanent_cells[0].length)) take(p);
+      for (u32 p : std::span(permanent_cells[0].items, permanent_cells[0].length)) take(p);
       for (u64 n = 0; n < stretches.size(); n++)
         if (auto [from, of] = stretches[n]; of == zone) work.append({ from & -4, (n + 1 < stretches.size() ? stretches[n + 1].first : IMAGE + program.data_size) - from });
       while (work.size())
-        for (auto [from, size] = work.takeLast(); R& word : std::span((R*)R_P(from), size / 4)) {
+        for (auto [from, size] = work.takeLast(); u32& word : std::span((u32*)R_P(from), size / 4)) {
           if (from < HEAP && !was_written((u64)&word)) continue;
           // Of a string, only the owner.
-          if (R cell = take(word)) work.append({ cell, TAG(R_P(cell)) == STRING_TAG ? VIEW_SIZE : size_of_cell(cell) });
+          if (u32 cell = take(word)) work.append({ cell, TAG(R_P(cell)) == STRING_TAG ? VIEW_SIZE : size_of_cell(cell) });
           else if (word - IMAGE < program.data_size && (was_written(word) || was_written(word + 16)) && is_object(word) && seen.add(word).isNewEntry) work.append({ word, 4 + sizeof(Body) });
         }
       for (u32 bin = 0; bin < ALL_BINS; bin++) if (cells[bin]) end += 1 + cells[bin] * 33 / 32 / (PAGE / cell_size(bin));

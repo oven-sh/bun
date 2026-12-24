@@ -6,9 +6,13 @@ export interface Section {
   start: number;
   end: number;
 }
-export function sectionsOf(source: string, { inputs }: Bun.BuildMetafile): Section[] {
-  const heads = [...source.matchAll(/\n\/\/ (.+)/g).filter(([, name]) => Object.hasOwn(inputs, name))];
-  return heads.map(({ 1: name, index }, n) => ({
+export function sectionsOf(source: string, { inputs }: Bun.BuildMetafile, isCode = (at: number) => true): Section[] {
+  // A name that is not ASCII is in a block comment.
+  const heads = [...source.matchAll(/\n\/(?:\/ (.+)|\* (.+) \*\/$)/gm)].filter(
+    ({ 0: { length }, 1: plain, 2: name = plain, index }) =>
+      Object.hasOwn(inputs, name) && (isCode(index) || isCode(index + length + 1)),
+  );
+  return heads.map(({ 1: plain, 2: name = plain, index }, n) => ({
     path: resolve(name),
     start: index,
     end: heads[n + 1]?.index ?? source.length,

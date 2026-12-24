@@ -60,7 +60,7 @@ static Rope cold_rope(P s, P room, u64 size, auto make) {
   u64 cell = 16 + size, first = cell <= 1536 ? size : (cell > PAGE ? cell & -PAGE : std::bit_floor(cell)) - 16;
   if (first <= ((Parcel*)room)->starts[0]) first = size;
   R left = P_R(make(room, first)), right = first < size ? (UNTYPED(u32, room + first - 4) = Parcel::MARK, P_R(make(room + first - 4, size - first + 4))) : 0;
-  return Rope { { { STRING_TAG }, LEN(s), 0, EXTRA(s) | VIEW }, left, right, is_whole_piece(s) ? size_of_piece(s) : 0, 0, COMPRESSED };
+  return Rope { { { STRING_TAG }, LEN(s), 0, EXTRA(s) | VIEW }, left, right, size_to_keep(s), 0, COMPRESSED };
 }
 
 // Of unpacking so many characters, roughly in nanoseconds.
@@ -94,7 +94,7 @@ static void expand(P s) {
   if (is_shelved(s)) return take_from_shelf(s);
   P flat = string_apart(LEN(s), IS_WIDE(s));
   for (u64 n = 0; n < count_blocks(s); n++) unpack_block(DATA(flat) + (n * cold_block() << IS_WIDE(s)), s, n);
-  ((Sequence*)s)->data = P_R(DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0, note_store(s + 16);
+  point_data(s, DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0, note_store(s + 16);
 }
 
 // Reading a string that stays compressed
@@ -127,7 +127,7 @@ static B may_copy_cold(P s, u64 count) {
 }
 // The characters from there to the end of their block, which is not within a pair. They last until another string is unpacked.
 static Sequence cold_piece(P s, u64 from, B overlaps = false) {
-  u64 n = from / cold_block(), skipped = from - n * cold_block(), key = collections << 52 | n << 32 | P_R(s);
+  u64 n = from / cold_block(), skipped = from - n * cold_block(), key = collections << 52 | n << 32 | word_for(P_R(s));
   if (key != state.cold_key) reading_credit -= unpack_block(DESK.cold.text, s, n), state.cold_key = key;
   Sequence piece { {}, length_of_block(s, n) - skipped, P_R(DESK.cold.text + (skipped << IS_WIDE(s))), IS_WIDE(s) };
   if (u64 own = cold_block() - skipped; !overlaps && piece.length > own) piece.length = own + is_pair((P)&piece, own - 1);

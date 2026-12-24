@@ -781,10 +781,30 @@ export const WARNS = /^node:(_stream_wrap|_tls_\w+|quic|\w+\/iter)$/;
 export const markOfPath = (path: unknown[]) => (isNamed(path) && !WARNS.test(`${path[0]}`) ? markOf(path) : undefined);
 /** In the order of the prelude's BUILTINS. */
 type Builtins = [path: unknown[], mark: ReturnType<typeof markOfPath>][];
+/** The engine sends a method of the language as a handle until it knows its position. This tells which ones the program may compare. */
+function comparedMethods(program: ProgramText) {
+  const ofObjects = new Set(program.all(/\.(toString|valueOf|hasOwnProperty)\b(?![.(])/g));
+  const names = new Set(program.all(/\.prototype(?:\.|\[Symbol\.)(\w+)\b(?!\]?[.(])/g)).intersection(
+    new Set([
+      ...program.all(/\.(\w+)\]? ?[!=]==? ?(?!null\b|void\b|undefined\b)[a-zA-Z_$]/g),
+      ...program.all(/[!=]= ?[\w$.[]{1,80}\.(\w+)\b(?!\]?[.([])/g),
+    ]),
+  );
+  if (names.has("iterator")) names.add("values").add("entries");
+  return (path: any[]) => {
+    if (path.length < 3 || path.at(-1)[0] !== "value" || !path.at(-2).includes("prototype")) return false;
+    const name = path.at(-1)[1].symbol?.slice("Symbol.".length) ?? path.at(-1)[1];
+    // The shortest paths to the prototypes of objects and functions start at "globalThis" and "isNaN".
+    if (path[0] === "globalThis" && ofObjects.has(name)) return true;
+    return names.has(name) && /^(globalThis|isNaN|\w*Array|Error|RegExp|Date|Map|Set|Promise)$/.test(path[0]);
+  };
+}
 /** What the engine's half of the bridge needs for an open program. */
 function openSource(snapshot: Snapshot, builtins: Builtins): Bridge["open"] {
   const [byMark, keys] = [new Map<string | null, unknown[]>(), new Set<string>()];
+  const isCompared = comparedMethods(snapshot.text.own);
   for (const [n, [path, mark]] of builtins.entries()) {
+    if (!mark && isCompared(path)) byMark.getOrInsert(null, []).push([n, path]);
     if (!mark) continue;
     const { name, key } = mark;
     if (key) keys.add(key);

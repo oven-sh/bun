@@ -6,14 +6,15 @@ import { expect, test } from "bun:test";
 const hasTier = await import("../src/runtime").then(Boolean, () => false);
 const { CONTENTS, Hints, LAYOUTS, optimize, optimizeAll, requestOf }: any =
   hasTier && (await import("../src/parts/optimize"));
-const { IMAGE = 0, HEAP = 0 }: any = hasTier && (await import("../src/runtime")).RUNTIME;
+const { IMAGE = 0, HEAP = 0, ADDRESS_BITS = 0 }: any = hasTier && (await import("../src/runtime")).RUNTIME;
+const BOX = 2 ** ADDRESS_BITS;
 
 const view = new DataView(new ArrayBuffer(8));
 const bitsOf = (x: number) => (x !== x ? 0x7ff8n << 48n : (view.setFloat64(0, x), view.getBigUint64(0)));
 const doubleOf = (bits: bigint) => (view.setBigUint64(0, bits), view.getFloat64(0));
-const INTEGERS = [0, 1, 2, 3, 4, 5, 16, IMAGE, HEAP, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 4, 2 ** 52, -1];
+const INTEGERS = [0, 1, 2, 3, 4, 5, 16, IMAGE, HEAP, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 4, BOX, BOX + 4, 2 ** 52, -1];
 const DOUBLES = [0, -0, 1, -1, 3, 0.5, 2 ** 31 - 1, 2 ** 31, -(2 ** 32), 2 ** 39 - 1, 2 ** 53 - 1, NaN];
-const VALUES = [...INTEGERS.map(n => BigInt.asUintN(64, BigInt(n))), ...DOUBLES.map(x => bitsOf(x) + 2n ** 32n)];
+const VALUES = [...INTEGERS.map(n => BigInt.asUintN(64, BigInt(n))), ...DOUBLES.map(x => bitsOf(x) + BigInt(BOX))];
 const [KEEPS, CHANGES] = [1, 2];
 /** Variables with integers that have no box. */
 const [INT, COUNTER] = [6, 7];
@@ -99,7 +100,7 @@ function generate(seed: number) {
       () => line("IToD", integer()),
       () => line("IToD", line("Get i", pick(INT, COUNTER))),
       () => line("Const d", bitsOf(pick(...DOUBLES))),
-      () => line("BitwiseCast", line("Sub", simple(), int(2 ** 32))),
+      () => line("BitwiseCast", line("Sub", simple(), int(BOX))),
       () => line(pick("Add", "Sub", "Mul"), double(), double()),
       () => (below(3) ? line(pick("FMin", "FMax"), double(), double()) : line("Abs", double())),
     )();
@@ -130,7 +131,7 @@ function generate(seed: number) {
     pick(
       () => line(pick("Equal", "NotEqual", "Below"), simple(), int(pick<unknown>(...INTEGERS, "@1", "@2"))),
       () => line(pick("Equal", "Below"), simple(), int(below(5))),
-      () => line("Equal", line("ZShr", line("Sub", simple(), int(5)), word(32)), int(0)),
+      () => line("Equal", line("ZShr", line("Sub", simple(), int(5)), word(ADDRESS_BITS)), int(0)),
       () => line("Below", line("Sub", line("ZShr", simple(), word(28)), int(1)), int(15)),
       () => line("Below", line("Sub", line("Load w", simple(), 4, LAYOUTS), word(below(4))), word(below(6))),
       () => line(pick(signed(), "Below"), simple(), value()),
@@ -182,7 +183,7 @@ function generate(seed: number) {
         line(
           "Add",
           line("BitwiseCast", below(2) ? line("IToD", integer()) : line(pick("Add", "Sub", "Mul"), double(), double())),
-          int(2 ** 32),
+          int(BOX),
         ),
       () => line("DToI", double()),
     )();

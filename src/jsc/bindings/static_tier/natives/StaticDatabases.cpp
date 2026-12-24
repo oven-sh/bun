@@ -366,6 +366,7 @@ static int sqliteLoadExtension(int64_t id, std::string path, std::string entry)
 {
     auto* db = dbAt(id);
     SqlitePtr<char> error;
+    Processes::keepEnvironment();
     int code = sqlite3_load_extension(db, path.c_str(), entry.empty() ? nullptr : entry.c_str(), outPtr(error));
     return code == SQLITE_OK ? 0 : fail({ code, String::fromUTF8(error ? error.get() : sqlite3_errmsg(db)) });
 }

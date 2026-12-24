@@ -125,6 +125,8 @@ static B has_whole_pieces(P s) { return every_piece(s, LEN(s), [](P piece) { ret
 static u64 size_of_piece(P s) {
   return is_rope(s) ? ROPE(s)->split : IS_WIDE(s) ? simdutf::utf8_length_from_utf16((char16_t*)DATA(s), LEN(s)) : simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
 }
+// For the "split" of a compressed string, where 0 is for unknown.
+static u32 size_to_keep(P s) { return LEN(s) <= UINT32_MAX / 3 && is_whole_piece(s) ? size_of_piece(s) : 0; }
 static u64 size_of_rope(P s) {
   u64 size = 0;
   return every_piece(s, LEN(s), [&](P piece) { return size += size_of_piece(piece), true; }), size;

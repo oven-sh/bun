@@ -78,7 +78,7 @@ static V part_file_content(V path, V wants_text) {
   if (wants_text != boolean(true)) content = size < sizeof few || is_read_at_once(size) ? new_bytes(BUFFER_TAG, parts.buffer_prototype, size) : 0;
   else if (size >= sizeof few) content = P_V(sys_file_text(fd, size));
   else if (read_exactly(fd, (P)few, size)) content = P_V(str_decode(few, size));
-  if (is_bytes(content) && !read_exactly(fd, DATA(content), size)) content = 0;
+  if (is_bytes(content) && !read_exactly(fd, BYTES_OF(content), size)) content = 0;
   return system_call(SYS_close, fd, 0, 0), content;
 }
 
@@ -105,7 +105,7 @@ template<B writes> INLINE V transfer_directly(V file, V data, V start, V size, V
   if (is_prebuilding || !(is_narrow || is_bytes(data))) return 0;
   i64 fd = whole(file, INT32_MAX), from = whole(start, LEN(data)), count = whole(size, LEN(data) - from), at = whole(position, 1ul << 50), result;
   if (fd < 0 || from < 0 || count <= 0 || (at < 0 && position > 1)) return 0;
-  P bytes = (is_narrow ? CHARS(data) : DATA(data)) + from;
+  P bytes = (is_narrow ? CHARS(data) : BYTES_OF(data)) + from;
   if (is_narrow && !is_ascii(bytes, count)) return 0;
   Natives::Files::Bun__StaticFiles__prepare(false);
   do result = writes || at >= 0 ? system_call(at < 0 ? SYS_write : writes ? SYS_pwrite64 : SYS_pread64, fd, bytes, count, at) : Natives::Files::Bun__StaticFiles__read(fd, { bytes, (u64)count });

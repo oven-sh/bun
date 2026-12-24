@@ -6,10 +6,10 @@ Read [DESIGN.md](DESIGN.md) first. [README.md](README.md) has the results and th
 
 It is on a branch of the same name in two repositories.
 
-| Repository     | Changes                                                                                                                   |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| oven-sh/bun    | This package. The runtime: `src/jsc/bindings/static_tier` and `BunStaticTier*`. Startup: `src/runtime/cli/static_tier.rs` |
-| oven-sh/WebKit | `Source/JavaScriptCore/aot/image/AOTStatic{Code,Function}.{h,cpp}`, and `t_followsCConvention` in `aot/machine`           |
+| Repository | Changes |
+| --- | --- |
+| oven-sh/bun | This package. The runtime: `src/jsc/bindings/static_tier` and `BunStaticTier*`. Startup: `src/runtime/cli/static_tier.rs` |
+| oven-sh/WebKit | `Source/JavaScriptCore/aot/image/AOTStatic{Code,Function}.{h,cpp}`, and `t_followsCConvention` in `aot/machine` |
 
 These changes are visible to programs that do not use the tier. The first two could land alone. The lists of this section are not complete.
 
@@ -26,14 +26,14 @@ These changes are visible to programs that do not use the tier. The first two co
 
 These add a test to a path that such programs take, and are not meant to change a result:
 
-| Test                                                               | In                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Has the executable an image?                                       | Startup: before the initializers, in `main`, before the payload is read and before it is run. Replacing a payload clears the mark. `process.binding` has the bridge only if there is one                                                     |
+| Test | In |
+| --- | --- |
+| Has the executable an image? | Startup: before the initializers, in `main`, before the payload is read and before it is run. Replacing a payload clears the mark. `process.binding` has the bridge only if there is one |
 | Does this proxy, error or derived array stand for a static object? | `console`, `Bun.inspect`, `util.inspect` and `util.format`, the printers of errors and of `bun:test`, messages about arguments, deep equality, native `JSON.stringify`, the serializer, and the search for buffers of IPC and `v8.serialize` |
-| Is this proxy a wrapper?                                           | The lookup of options; the parameters of `Bun.SQL`; reads, stores and `delete` on the global object of `node:vm`; and `JSValue::is_function`, which `expect` and `validate_object` now use                                                   |
-| Is this agent or server the system library's?                      | `ws`, by two registered symbols                                                                                                                                                                                                              |
-| Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects; deep equality; sending a handle by IPC, which then reads a registered symbol of it                                                                               |
-| Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
+| Is this proxy a wrapper? | The lookup of options; the parameters of `Bun.SQL`; reads, stores and `delete` on the global object of `node:vm`; and `JSValue::is_function`, which `expect` and `validate_object` now use |
+| Is this agent or server the system library's? | `ws`, by two registered symbols |
+| Is a static program running? | The options of the engine, for the size of heap at which it first collects; deep equality; sending a handle by IPC, which then reads a registered symbol of it |
+| Has the thread static frames? | Formatting a stack, and parsing one to print an error |
 
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
@@ -80,48 +80,48 @@ Unset `BUN_OPTIONS` before any other test, or a measurement. With an option, a p
 
 All but the first compare with plain Bun only. Times are for 16 cores.
 
-| Command                                                                | Covers                                                                          | Time                   |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------- |
-| `bun test --timeout 120000 ./test/static.test.ts`                      | Each feature and fixed bug                                                      | 2 minutes              |
-| `bun test --timeout 400000 ./test/arrays.test.ts`                      | Sparse and irregular arrays, views, and limits                                  | 2 minutes              |
-| `bun test --timeout 120000 ./test/bridge.test.ts`                      | Static objects in the engine, and changes to host APIs                          | Under a minute         |
-| `bun test --timeout 120000 ./test/library.test.ts`                     | Messages of errors, the steps of built-ins, and changes to those                | Under a minute         |
-| `bun test --timeout 400000 ./test/spelled.test.ts`                     | `runtime/spelled`, with usual arguments and with those for the engine           | 2 minutes              |
-| `bun test --timeout 400000 ./test/compute.test.ts`                     | Code from strings, WebAssembly, jobs, fast paths and large inputs               | Under a minute         |
-| `bun test ./test/webassembly.test.ts`                                  | WebAssembly in parts: `src/webassembly`, `webassembly.js` and `webassembly.h`   | Under a minute         |
-| `bun test --timeout 300000 ./test/modules.test.ts`                     | The linker and its loader, in three modes                                       | A minute               |
-| `bun test ./test/entries.test.ts`                                      | An unsettled top-level `await`, and `fork()`                                    | A minute               |
-| `bun test --timeout 300000 ./test/language.test.ts`                    | Classes, generators, sloppy code and modules, in three modes                    | A minute               |
-| `bun test --timeout 120000 ./test/closed.test.ts`                      | Renamed closures, and the `closed` rule                                         | Under a minute         |
-| `bun test --timeout 120000 ./test/aliases.test.ts`                     | Other spellings of what the build looks for                                     | Under a minute         |
-| `bun test --timeout 120000 ./test/parts.test.ts`                       | Compilation in parts                                                            | Under a minute         |
-| `bun test --timeout 900000 ./test/training.test.ts`                    | What a program gets of the system library, and whether its profile fits         | 1 minute               |
-| `bun test --timeout 900000 ./test/hand-over.test.ts`                   | The order of turns and the identity of built-ins, with the engine               | 1 minute               |
-| `bun test --timeout 900000 ./test/system.test.ts`                      | The system library, without the engine and with it starting midway              | 2 minutes              |
-| `bun test --timeout 900000 ./test/utilities.test.ts`                   | Replaced built-ins, changed prototypes, processes and utilities                 | 1 minute               |
-| `bun test --timeout 900000 ./test/engine.test.ts`                      | `node:vm`, workers and addons in parts                                          | Under a minute         |
-| `bun test --timeout 300000 ./test/traces.test.ts`                      | Stack traces, names and tail calls                                              | A minute               |
-| `bun test --timeout 300000 ./test/safety.test.ts`                      | Ways out of a context, trusted instructions, a full stack and leaks             | A minute               |
-| `bun test/fuzz.ts 0 200 graph`                                         | Random programs. Also each of the names in `test/generators.ts`                 | Under a minute each    |
-| `bun test/fuzzers/modules/run.ts 0 200`                                | Random scopes, module graphs, evaluated texts, spellings and sizes              | Ten minutes            |
-| `bun test/fuzzers/evaluator/run.ts 0 100`                              | Code from strings, valid and damaged                                            | A minute               |
-| `bun test/fuzzers/system/run.ts 0 20`                                  | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine      | Fifteen minutes        |
-| `bun test/fuzzers/parts/run.ts 0 29`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
-| `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
-| `bun test/fuzzers/builtins/meddle.ts 0 150`                            | Callbacks and conversions that change what a built-in works on                  | 4 minutes              |
-| `bun test/scaling.ts`                                                  | Whether each phase of a build in parts grows with the program, and no faster    | 7 minutes              |
-| `bun test/fuzz-forecasts.ts 0 3`                                       | Random programs that break what is predicted of them                            | A minute for each seed |
-| `bun test/fuzz-structs.ts 0 3`                                         | Random classes whose instances and prototypes change after the profile          | A minute for each seed |
-| `bun test/fuzz-records.ts 0 3`                                         | Random moves, borrows and leaks of objects that may be embedded                 | A minute for each seed |
-| `bun test/fuzz-layouts.ts 0 3`                                         | Random literals, classes and accesses, on objects that the profile has not seen | A minute for each seed |
-| `bun test/corpus.ts out.json $(grep -v '^#' test/known-failures.txt)`  | Programs that abort or differ today                                             | 8 minutes              |
-| `bun test/corpus.ts out.json odd`                                      | Half of `test/aot/parallel`, with `.cjs` and folders. Also `even`               | Tens of minutes        |
-| `bun test/corpus.ts out.json $(bun test/libraries.ts <directory> odd)` | npm packages                                                                    | 5 minutes              |
-| `bun test/conformance/run.ts <directory> sqlite`                       | Bun's and Node's tests of an API, in parts. The names are in `families.ts`      | Minutes for each name  |
-| `bun test/conformance/controls.ts <directory>`                         | Whether that sees a failure, and a start of the engine                          | Under a minute         |
-| `bun test/packages.ts <directory>`                                     | More packages                                                                   |                        |
-| `bun test/inputs.ts <directory> odd`                                   | Signatures, on inputs that they were not written for                            |                        |
-| `TEST262=<WebKit>/JSTests/test262 bun test/test262.ts out.json 0`      | An eighth of test262. With `SLOPPY=1`, its sloppy tests                         | 25 minutes             |
+| Command | Covers | Time |
+| --- | --- | --- |
+| `bun test --timeout 120000 ./test/static.test.ts` | Each feature and fixed bug | 2 minutes |
+| `bun test --timeout 400000 ./test/arrays.test.ts` | Sparse and irregular arrays, views, and limits | 2 minutes |
+| `bun test --timeout 120000 ./test/bridge.test.ts` | Static objects in the engine, and changes to host APIs | Under a minute |
+| `bun test --timeout 120000 ./test/library.test.ts` | Messages of errors, the steps of built-ins, and changes to those | Under a minute |
+| `bun test --timeout 400000 ./test/spelled.test.ts` | `runtime/spelled`, with usual arguments and with those for the engine | 2 minutes |
+| `bun test --timeout 400000 ./test/compute.test.ts` | Code from strings, WebAssembly, jobs, fast paths and large inputs | Under a minute |
+| `bun test ./test/webassembly.test.ts` | WebAssembly in parts: `src/webassembly`, `webassembly.js` and `webassembly.h` | Under a minute |
+| `bun test --timeout 300000 ./test/modules.test.ts` | The linker and its loader, in three modes | A minute |
+| `bun test ./test/entries.test.ts` | An unsettled top-level `await`, and `fork()` | A minute |
+| `bun test --timeout 300000 ./test/language.test.ts` | Classes, generators, sloppy code and modules, in three modes | A minute |
+| `bun test --timeout 120000 ./test/closed.test.ts` | Renamed closures, and the `closed` rule | Under a minute |
+| `bun test --timeout 120000 ./test/aliases.test.ts` | Other spellings of what the build looks for | Under a minute |
+| `bun test --timeout 120000 ./test/parts.test.ts` | Compilation in parts | Under a minute |
+| `bun test --timeout 900000 ./test/training.test.ts` | What a program gets of the system library, and whether its profile fits | 1 minute |
+| `bun test --timeout 900000 ./test/hand-over.test.ts` | The order of turns and the identity of built-ins, with the engine | 1 minute |
+| `bun test --timeout 900000 ./test/system.test.ts` | The system library, without the engine and with it starting midway | 2 minutes |
+| `bun test --timeout 900000 ./test/utilities.test.ts` | Replaced built-ins, changed prototypes, processes and utilities | 1 minute |
+| `bun test --timeout 900000 ./test/engine.test.ts` | `node:vm`, workers and addons in parts | Under a minute |
+| `bun test --timeout 300000 ./test/traces.test.ts` | Stack traces, names and tail calls | A minute |
+| `bun test --timeout 300000 ./test/safety.test.ts` | Ways out of a context, trusted instructions, a full stack and leaks | A minute |
+| `bun test/fuzz.ts 0 200 graph` | Random programs. Also each of the names in `test/generators.ts` | Under a minute each |
+| `bun test/fuzzers/modules/run.ts 0 200` | Random scopes, module graphs, evaluated texts, spellings and sizes | Ten minutes |
+| `bun test/fuzzers/evaluator/run.ts 0 100` | Code from strings, valid and damaged | A minute |
+| `bun test/fuzzers/system/run.ts 0 20` | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine | Fifteen minutes |
+| `bun test/fuzzers/parts/run.ts 0 29` | Programs in parts, with inputs that their profiles have not seen | Ten minutes |
+| `bun test/fuzzers/annotations.ts 1 3` | Declared structs, with annotations that are often false | Five minutes |
+| `bun test/fuzzers/builtins/meddle.ts 0 150` | Callbacks and conversions that change what a built-in works on | 4 minutes |
+| `bun test/scaling.ts` | Whether each phase of a build in parts grows with the program, and no faster | 7 minutes |
+| `bun test/fuzz-forecasts.ts 0 3` | Random programs that break what is predicted of them | A minute for each seed |
+| `bun test/fuzz-structs.ts 0 3` | Random classes whose instances and prototypes change after the profile | A minute for each seed |
+| `bun test/fuzz-records.ts 0 3` | Random moves, borrows and leaks of objects that may be embedded | A minute for each seed |
+| `bun test/fuzz-layouts.ts 0 3` | Random literals, classes and accesses, on objects that the profile has not seen | A minute for each seed |
+| `bun test/corpus.ts out.json $(grep -v '^#' test/known-failures.txt)` | Programs that abort or differ today | 8 minutes |
+| `bun test/corpus.ts out.json odd` | Half of `test/aot/parallel`, with `.cjs` and folders. Also `even` | Tens of minutes |
+| `bun test/corpus.ts out.json $(bun test/libraries.ts <directory> odd)` | npm packages | 5 minutes |
+| `bun test/conformance/run.ts <directory> sqlite` | Bun's and Node's tests of an API, in parts. The names are in `families.ts` | Minutes for each name |
+| `bun test/conformance/controls.ts <directory>` | Whether that sees a failure, and a start of the engine | Under a minute |
+| `bun test/packages.ts <directory>` | More packages | |
+| `bun test/inputs.ts <directory> odd` | Signatures, on inputs that they were not written for | |
+| `TEST262=<WebKit>/JSTests/test262 bun test/test262.ts out.json 0` | An eighth of test262. With `SLOPPY=1`, its sloppy tests | 25 minutes |
 
 - After a change to `runtime/system`, give `test/conformance/run.ts` a `--base <checkout> --base-bun <executable>`. It then lists only the tests that newly fail, start the engine or are far slower. It needs `bwrap` 0.11, and `bun install` in `test`.
   With `--no-sandbox` it needs no `bwrap`, but is only for tests that start no process, take no fixed port and write to temporary directories. `conformance.test.ts` runs a few of those.
@@ -156,25 +156,27 @@ Both need a C compiler (`CC`) for `bench/measure.c`, and about 20 GB of disk.
 
 Results on tuned programs have not carried over to others, so keep a set aside before each round of work:
 
-| Set                                                                                    | State                                                                                 |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `bench/`, `test/packages.ts`, `test/libraries.ts even` and `wide`, `test/aot/parallel` | Used for development                                                                  |
-| `test/libraries.ts odd`                                                                | Not tuned on, but their failures have been read, and 14 are in `test/packages.ts` too |
-| `test/libraries.ts later`                                                              | **Only measured.** Keep it so. The exception is terser, on which parts were tuned     |
+| Set | State |
+| --- | --- |
+| `bench/`, `test/packages.ts`, `test/libraries.ts even` and `wide`, `test/aot/parallel` | Used for development |
+| `test/libraries.ts odd` | Not tuned on, but their failures have been read, and 14 are in `test/packages.ts` too |
+| `test/libraries.ts later` | **Only measured.** Keep it so. The exception is terser, on which parts were tuned |
 
 ## Debug
 
-| Question                                                              | Tool                                                                                                                                                                                                                                                                                |
-| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Why is it open?                                                       | The build's note. `--strict` lists what is unsupported                                                                                                                                                                                                                              |
-| Where does run time start, where do types mix, why is a class traced? | `--explain`. In an open program, it also says why each class is dynamic                                                                                                                                                                                                             |
-| Did the engine start?                                                 | `BUN_STATIC_STATS=1`                                                                                                                                                                                                                                                                |
-| Why did it start, and what crosses the bridge?                        | `BUN_STATIC_STATS=requests`. Names in capitals are the engine's requests. This turns off the fast paths of `bridge.h`                                                                                                                                                               |
-| Is it a memory error?                                                 | `--check`. "Reached code that was inferred to be dead" means a type is too narrow                                                                                                                                                                                                   |
-| Which optimization is wrong?                                          | `--without` with `values`, `stack`, `borrow`, `regions`, `integers`, `ropes` or `patterns`. In parts, `solver`, `removal`, `ownership`, `embedding`, `packing`, `structs`, `idioms`, `moving`, `compression`, `trimming`, `cold`, `leads` or `futures`. Or leave out `--with tours` |
-| Is the machine code wrong?                                            | `BUN_STATIC_VERIFY=1` during the build runs `src/verify.ts`. The back end's checkers always run                                                                                                                                                                                     |
-| What was generated?                                                   | `--keep <directory>` writes `program.ir`, `perf.map` and the engine's program                                                                                                                                                                                                       |
-| Where is the time?                                                    | `perf script -F ip`. Look up addresses from `0x38000000` in `perf.map`, and those below in `bun-profile`                                                                                                                                                                            |
+| Question | Tool |
+| --- | --- |
+| Why is it open? | The build's note. `--strict` lists what is unsupported |
+| Where does run time start, where do types mix, why is a class traced? | `--explain`. In an open program, it also says why each class is dynamic |
+| Does it work in the upper heap? | Run any build, test or fuzzer with `BUN_STATIC_UPPER_HEAP=always`, or with `soon` for a change at a random point. At run time `BUN_STATIC_UPPER_SEED` repeats a layout: odd for the first, even for the second, 0 for neither, or the address to start at |
+| What happens at the end of the lower heap? | Build with `BUN_STATIC_LOWER_HEAP=0.01`, the megabytes that are left below 4 GB. `BUN_STATIC_NO_SITES=1` tests each word instead, and at run time `BUN_STATIC_BYTES_INSIDE=1` lets the heap fill up |
+| Did the engine start? | `BUN_STATIC_STATS=1` |
+| Why did it start, and what crosses the bridge? | `BUN_STATIC_STATS=requests`. Names in capitals are the engine's requests. This turns off the fast paths of `bridge.h` |
+| Is it a memory error? | `--check`. "Reached code that was inferred to be dead" means a type is too narrow |
+| Which optimization is wrong? | `--without` with `values`, `stack`, `borrow`, `regions`, `integers`, `ropes` or `patterns`. In parts, `solver`, `removal`, `ownership`, `embedding`, `packing`, `structs`, `idioms`, `moving`, `compression`, `trimming`, `cold`, `leads` or `futures`. Or leave out `--with tours` |
+| Is the machine code wrong? | `BUN_STATIC_VERIFY=1` during the build runs `src/verify.ts`. The back end's checkers always run |
+| What was generated? | `--keep <directory>` writes `program.ir`, `perf.map` and the engine's program |
+| Where is the time? | `perf script -F ip`. Look up addresses from `0x38000000` in `perf.map`, and those below in `bun-profile` |
 
 ### Tail calls
 
@@ -210,11 +212,11 @@ that `BUN_STATIC_REFUTED` names. This does not test owned strings, the inner res
 It also tests the flows behind the facts. Each place has a bit for each kind of allocation that the solver lets get there, and one for all that escape.
 An object that turns up at places with no bit in common refutes a `flow` or an `escape`, whether or not this program has a fact that depends on it.
 
-| During a build            | Effect                                                                                                    |
-| ------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `BUN_STATIC_DOUBT=2`      | The solver skips what it would for an ordinary build with that profile                                    |
-| `BUN_STATIC_BUDGETS=2010` | Each digit but 0 replaces one of its limits, so a small program reaches it                                |
-| `BUN_STATIC_RECHECK=1`    | The program still does the loads, operations and tests that the optimizer takes out, and compares the two |
+| During a build | Effect |
+| --- | --- |
+| `BUN_STATIC_DOUBT=2` | The solver skips what it would for an ordinary build with that profile |
+| `BUN_STATIC_BUDGETS=2010` | Each digit but 0 replaces one of its limits, so a small program reaches it |
+| `BUN_STATIC_RECHECK=1` | The program still does the loads, operations and tests that the optimizer takes out, and compares the two |
 
 `bun test/harden/types.ts 1 180` uses all of these. Its probes need no list of hooks: they call each modeled built-in on spies under Bun, and then put code wherever that has looked.
 `types/calls.ts` does so for each model in turn. Its atoms give each operand of one trained operation every kind of value. A new step of the solver needs a line in `types/rules.txt` that is refuted without it.
@@ -225,12 +227,12 @@ A canary shows that the audit and the recheck are alive (`BUN_STATIC_PLANT_FAULT
 
 The fuzzers in `test/fuzzers/proofs` build with and without it. Each kind of mistake needs its own:
 
-| Mistake                                         | What finds it                                                                            |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| A rule or a model misses a flow                 | `run.ts`, and above all `STEPS` with lines that you write while you read the rule        |
-| A proof misses an alias                         | `WEBS=1 run.ts`                                                                          |
-| The proof is right, and its code is not         | `PIPES=1 run.ts` with a seed that has a profile, such as 2 or 6. Doubts cannot see these |
-| A model does not hold for a proxy or the engine | `strangers.ts`                                                                           |
+| Mistake | What finds it |
+| --- | --- |
+| A rule or a model misses a flow | `run.ts`, and above all `STEPS` with lines that you write while you read the rule |
+| A proof misses an alias | `WEBS=1 run.ts` |
+| The proof is right, and its code is not | `PIPES=1 run.ts` with a seed that has a profile, such as 2 or 6. Doubts cannot see these |
+| A model does not hold for a proxy or the engine | `strangers.ts` |
 
 `test/checkers.test.ts` plants a mistake for each checker and fuzzer, which that has to find. Give a new one its own.
 
@@ -264,11 +266,12 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 
 ### Other checks
 
-| Command                                   | What it checks                                                                                     | Run it after a change to |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------ |
-| `bun test/matrix.ts --sealed`             | Each fast path, trained on one kind of value, gives Bun's result for every other kind              | A guard in `src/parts/`  |
-| `bun test/reentry.ts <build directory>`   | The runtime uses no pointer, length or position from before a call that can run the program's code | `static_tier/`           |
-| `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
+| Command | What it checks | Run it after a change to |
+| --- | --- | --- |
+| `bun test/matrix.ts --sealed` | Each fast path, trained on one kind of value, gives Bun's result for every other kind | A guard in `src/parts/` |
+| `bun test/reentry.ts <build directory>` | The runtime uses no pointer, length or position from before a call that can run the program's code | `static_tier/` |
+| `bun test/truncations.ts <build folder>` | The runtime cuts no address to 32 bits without a cast | `static_tier/` |
+| `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm` | `runtime/` |
 
 ### Stress
 
@@ -280,13 +283,13 @@ test/fuzzers/sanitized.sh sh -c 'bun cli.ts program.js -o program && ./program' 
 That sets `BUN_STATIC_TARGET`, so the ordinary Bun compiles for the one with the sanitizer. Generated code then tests each load and store,
 and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer cannot tell. `BUN_STATIC_STRESS` is read when the program runs (`static_tier/stress.h`):
 
-| Value   | Effect                                                                                                        |
-| ------- | ------------------------------------------------------------------------------------------------------------- |
-| Empty   | The ordinary allocator. The sanitizer sees the runtime's stack, variables and `malloc`, but not into the heap |
-| 0       | Each collection overwrites what is free, and verifies the marks                                               |
-| Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
+| Value | Effect |
+| --- | --- |
+| Empty | The ordinary allocator. The sanitizer sees the runtime's stack, variables and `malloc`, but not into the heap |
+| 0 | Each collection overwrites what is free, and verifies the marks |
+| Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed |
 
-With `--check` this needs no special build, and the seed is 1 unless one is given.
+With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
@@ -363,24 +366,24 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 
 ### 1. Open programs
 
-| Problem                                                                                                            | Seen in                        | Approach                                                                                                                |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| A static subclass of a class of the engine crosses the bridge for each field                                       | Subclasses of sockets          | Compile the module with the program, as `src/library.ts` does streams                                                   |
-| Host APIs that are still the engine's: `Headers`, `Response`, ciphers, `node:readline`, file streams, `process.on` | hono, jose, scripts            | Let an inferred program call the system library                                                                         |
-| The results of `eval` are interpreted. WebAssembly with imports or floats is the engine's                          | ml                             | Compile what `eval` makes during the build, as `src/made.ts` does for `Function`                                        |
-| Dynamic code runs about twice the instructions of AOT, with a flat profile                                         | TypeScript, postcss, jest-diff | Declared structs and their checked casts, which only a sealed program has so far. Take them from TypeScript's types too |
-| Without a stock, the prelude is compiled on one thread. Without `--no-bundle`, a bundle is parsed on one           | TypeScript                     | Infer fewer instances for parts, and write out their procedures in workers                                              |
-| Initialization that touches the host leaves all later modules to run time                                          | chalk, nopt, pretty-format     | Take a snapshot of each module                                                                                          |
-| Dynamic objects are large, and all of them are visited by the collector                                            | TypeScript                     | Slots of 4 bytes, which only the packed objects of a sealed program have                                                |
+| Problem | Seen in | Approach |
+| --- | --- | --- |
+| A static subclass of a class of the engine crosses the bridge for each field | Subclasses of sockets | Compile the module with the program, as `src/library.ts` does streams |
+| Host APIs that are still the engine's: `Headers`, `Response`, ciphers, `node:readline`, file streams, `process.on` | hono, jose, scripts | Let an inferred program call the system library |
+| The results of `eval` are interpreted. WebAssembly with imports or floats is the engine's | ml | Compile what `eval` makes during the build, as `src/made.ts` does for `Function` |
+| Dynamic code runs about twice the instructions of AOT, with a flat profile | TypeScript, postcss, jest-diff | Declared structs and their checked casts, which only a sealed program has so far. Take them from TypeScript's types too |
+| Without a stock, the prelude is compiled on one thread. Without `--no-bundle`, a bundle is parsed on one | TypeScript | Infer fewer instances for parts, and write out their procedures in workers |
+| Initialization that touches the host leaves all later modules to run time | chalk, nopt, pretty-format | Take a snapshot of each module |
+| Dynamic objects are large, and all of them are visited by the collector | TypeScript | Slots of 4 bytes, which only the packed objects of a sealed program have |
 
 ### 2. Aborts and wrong results
 
-`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and, outside parts, a string of 2^29 characters.
+`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and an array of 2^29 elements.
 
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB (10 to 20 ns for each access).
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 2 GB in parts (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.
@@ -388,42 +391,42 @@ In the checks, `types.ts` reports the string that doubles in some runs. `drops.t
 
 ### 3. Speed
 
-| Slower than AOT                             | What the profile shows                                                                                                           |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| crypto, navier-stokes                       | Elements are `V`, so each load tests and converts. navier-stokes also waits on one chain of floating-point operations            |
-| json, lodash                                | Side tables and reflection                                                                                                       |
-| glob-to-regexp                              | Patterns made at run time are interpreted                                                                                        |
-| air, earley-boyer                           | air is open, with getters that are not inlined. 2x to 3.5x                                                                       |
-| Strings that are joined and never read      | Only sums of more than 8 KB are ropes, so others are copied                                                                      |
-| Listing an unchanged object, a long literal | No list of keys is cached, and no storage is shared until a write. Each takes time for every key or element                      |
-| Loops over the engine's buffers and arrays  | A trip for each store to a property, each callback of `sort`, and most methods of a buffer. A handle for each element. 3x to 50x |
+| Slower than AOT | What the profile shows |
+| --- | --- |
+| crypto, navier-stokes | Elements are `V`, so each load tests and converts. navier-stokes also waits on one chain of floating-point operations |
+| json, lodash | Side tables and reflection |
+| glob-to-regexp | Patterns made at run time are interpreted |
+| air, earley-boyer | air is open, with getters that are not inlined. 2x to 3.5x |
+| Strings that are joined and never read | Only sums of more than 8 KB are ropes, so others are copied |
+| Listing an unchanged object, a long literal | No list of keys is cached, and no storage is shared until a write. Each takes time for every key or element |
+| Loops over the engine's buffers and arrays | A trip for each store to a property, each callback of `sort`, and most methods of a buffer. A handle for each element. 3x to 50x |
 
 The rest of this section was measured with reference counts, when reaching 0.59x took a further factor of 0.86. On 320 packages for development, of which 70 are open:
 
-| Change                                              | Factor       | Basis                                                                                   |
-| --------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------- |
-| Close every open program                            | 0.86 to 0.90 | Estimated. 84 closed ones take 1.61x when forced open. There are about 50 first reasons |
-| Allocation and frees at no cost                     | 0.87         | A bound, from profiles                                                                  |
-| Halve the time that closed programs spend on text   | 0.89         | Estimated, and no way is known                                                          |
-| No checks, an assumed environment, or more inlining | 0.99 to 1.00 | Each measured                                                                           |
+| Change | Factor | Basis |
+| --- | --- | --- |
+| Close every open program | 0.86 to 0.90 | Estimated. 84 closed ones take 1.61x when forced open. There are about 50 first reasons |
+| Allocation and frees at no cost | 0.87 | A bound, from profiles |
+| Halve the time that closed programs spend on text | 0.89 | Estimated, and no way is known |
+| No checks, an assumed environment, or more inlining | 0.99 to 1.00 | Each measured |
 
 A trial on 565 programs for development, of which 162 were open, got far less than that first row. The rule was kept where the measured input passed.
 
-| Change                                          | Closed, of 162 | Their CPU against before | All 565 against AOT | The 54 set aside             |
-| ----------------------------------------------- | -------------- | ------------------------ | ------------------- | ---------------------------- |
-| None                                            | 0              |                          | 0.65x               | 0.69x                        |
-| The name and length of a closure may be defined | 5              | 0.34x                    | 0.64x               | 0.69x, and none of 12 closed |
-| Also the `closed` rule and `--assume-env`       | 44             | 0.47x                    | 0.61x               | 0.68x, and 3 of 12 closed    |
+| Change | Closed, of 162 | Their CPU against before | All 565 against AOT | The 54 set aside |
+| --- | --- | --- | --- | --- |
+| None | 0 | | 0.65x | 0.69x |
+| The name and length of a closure may be defined | 5 | 0.34x | 0.64x | 0.69x, and none of 12 closed |
+| Also the `closed` rule and `--assume-env` | 44 | 0.47x | 0.61x | 0.68x, and 3 of 12 closed |
 
 Closing is not always a gain: oniguruma-to-es takes 1.35x as long. And **the reason that the build prints is mostly a symptom**:
 
-| First reason                         | Programs | Initialization stops early | Otherwise, inference gives up | Closed with the rule |
-| ------------------------------------ | -------- | -------------------------- | ----------------------------- | -------------------- |
-| A store that may reach a built-in    | 29       | 8                          | 17                            | 9                    |
-| The prototype of a run-time function | 27       | 19                         | 3                             | 2                    |
-| The name or length of a function     | 14       | 2                          | 3                             | 6                    |
-| A class made at run time             | 12       | 10                         | 0                             | 4                    |
-| Any other                            | 80       | 16                         | 18                            | 23                   |
+| First reason | Programs | Initialization stops early | Otherwise, inference gives up | Closed with the rule |
+| --- | --- | --- | --- | --- |
+| A store that may reach a built-in | 29 | 8 | 17 | 9 |
+| The prototype of a run-time function | 27 | 19 | 3 | 2 |
+| The name or length of a function | 14 | 2 | 3 | 6 |
+| A class made at run time | 12 | 10 | 0 | 4 |
+| Any other | 80 | 16 | 18 | 23 |
 
 Initialization stops for many reasons: looking for colors, `util.deprecate`, `process.cwd`, buffers, random numbers. A snapshot of each module was not tried.
 

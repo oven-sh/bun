@@ -82,11 +82,11 @@ constexpr auto part_group_in_map = group_by<false>, part_group_in_object = group
 
 // The guess is the built-in, above the address of the cell for that member of Array.prototype. If this holds, its shortcut cannot give up.
 INLINE B is_right_guess(u64 guess, V list) {
-  return UNTYPED(V, (u64)(R)guess) == guess >> 32 && is_usual(list) && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD + SEGMENT / 2;
+  return UNTYPED(V, (u64)(u32)guess) == guess >> 32 && is_usual(list) && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD + SEGMENT / 2;
 }
 // Each of these gets the guess in place of the callee, and n arguments.
 template<u32 n> OUTLINE V walk_unexpectedly(SIX) {
-  u64 cell = (R)f;
+  u64 cell = (u32)f;
   Key key = ((BuiltinCell*)cell)->key;
   if (UNTYPED(V, cell) == HOLE) look(REALM->array, key), fill_builtin_cell(cell);
   TAIL invoke_other<n>(key, self, FIRST(n));

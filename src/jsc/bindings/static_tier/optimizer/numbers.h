@@ -63,7 +63,7 @@ Value* product_in(Value* number, Ways& failures) {
 Value* stripped(Value* v, int bits, Ways& failures) {
   Value* number = double_in(v);
   if (bits == ANY_NUMBER) {
-    if (v->kind == 'i') need(values.make(NotEqual, values.make(ZShr, v, values.constant('w', 32)), values.constant('i', 0)), failures);
+    if (v->kind == 'i') need(values.make(NotEqual, values.make(ZShr, v, values.constant('w', ADDRESS_BITS)), values.constant('i', 0)), failures);
     return number;
   }
   Value *n = values.integer_in(number) ?: product_in(number, failures), *shift = values.constant('w', 64 - bits);
@@ -95,7 +95,7 @@ Version* try_hunches(Block* b, Version* way, Ways& failures) {
 void enter_lane(Block* b, Ways ways) {
   Ways failures;
   join(b, ways, true)->source = b;
-  Value *first = values.constant('i', 1 << 28), *count = values.constant('i', WORD - (1 << 28));
+  Value *first = values.constant('i', 1 << 28), *count = values.constant('i', BOX - (1 << 28));
   for (Hunch* hunch : b->hunches)
     if (hunch->bits == REFERENCE) need(values.make(Below, values.make(Sub, read(hunch->cell), first), count), failures);
   auto hunches = b->hunches.filter([](Hunch* hunch) { return hunch->bits != REFERENCE; });
@@ -204,7 +204,7 @@ List<Value*> numbers_on(Ways ways, List<Value*> all) {
   if (!all.some(is_converted) || !all.every(std::identity()) || ways.some([](Version* way) { return way->is_handler; })) return {};
   // Any other integer is no box, whatever its bits are.
   for (int n = 0; all[0]->kind == 'i' && n < all.size(); n++)
-    if (enter(ways[n]); range_of(all[n]).min < WORD) return {};
+    if (enter(ways[n]); range_of(all[n]).min < BOX) return {};
   List<Value*> doubles, integers;
   for (int n = 0; n < all.size(); n++) enter(ways[n]), doubles.push(double_in(all[n])), integers.push(values.integer_in(doubles[n]));
   return integers.every(std::identity()) ? integers : all[0]->kind == 'i' ? doubles : List<Value*>();

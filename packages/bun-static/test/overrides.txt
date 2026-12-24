@@ -12,6 +12,7 @@ Module open/webassembly.js wasm.js
 PATH open/parts.js spelled/resources.js
 Promise open/library.js prelude.js
 RuntimeError open/webassembly.js wasm.js
+Segments open/node.js text.js
 SetSteps open/iterators.js prelude.js
 TYPE_NAMES open/parts.js open/webassembly.js
 WeakMap library.js open/parts.js
@@ -47,7 +48,6 @@ cloneLeaf open/node.js open/utilities.js
 clonePlainly open/node.js open/parts.js
 closeSteps open/iterators.js prelude.js
 closeUpstream collections.js open/parts.js
-collectsMuch host.js open/host.js
 contextOfTimer loop.js open/system.js
 controllerInEngine open/events.js open/signals.js
 converted open/webassembly.js spelled/data.js spelled/zlib.js
@@ -69,6 +69,7 @@ evaluateText evaluator/entry.js open/host.js
 fieldsOfDescriptor open/objects.js open/system.js
 filled open/arrays.js prelude.js
 filteredSteps collections.js open/parts.js
+findLeads open/parts.js prelude.js
 finishPattern open/parts.js open/utilities.js
 finishTurn loop.js open/system.js
 firstNames open/objects.js prelude.js
@@ -104,6 +105,7 @@ inspect host.js open/host.js
 inspectedEvent node.js open/requests.js
 instanceOf host.js open/objects.js
 isAboutKey host.js open/host.js
+isAddition files.js open/host.js
 isArray host.js open/library.js
 isBareNamespace open/node.js open/utilities.js
 isBeingMade open/host.js open/system.js
@@ -120,6 +122,7 @@ isOrdinaryData open/objects.js process.js
 isPinned host.js open/host.js
 isPlainForLibrary open/iterators.js open/replaced.js
 isPlainPattern open/patterns.js spelled/data.js
+isPlainPromise open/library.js prelude.js
 isPolluted files.js open/host.js
 isRealError host.js open/host.js
 isRegExp open/patterns.js regexp.js
@@ -160,6 +163,7 @@ loadArrivals host.js open/signals.js
 local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
+mayInheritOptions files.js open/host.js
 memberForCaller open/replaced.js prelude.js
 memberForEngine open/host.js open/system.js
 monitorError node.js open/events.js
@@ -182,7 +186,7 @@ noteNativeRejection open/traces.js prelude.js
 noteNewDue loop.js open/system.js
 noteRejection open/parts.js prelude.js
 noteSpecies open/parts.js open/patterns.js
-noteTables open/host.js open/parts.js
+noteTables host.js open/parts.js
 olderRejections open/library.js open/system.js
 onlyWrapped host.js open/host.js
 originalToCopy open/objects.js open/replaced.js
@@ -253,6 +257,7 @@ spreadsByIndex open/library.js prelude.js
 startInOwnContext loop.js open/system.js
 startPattern open/parts.js regexp.js
 staysAttached open/library.js open/system.js
+stepInStream host.js open/host.js
 stepsByProtocol open/patterns.js regexp.js
 stepsFrom open/library.js prelude.js
 stepsOf collections.js open/iterators.js
@@ -267,16 +272,18 @@ takeStream open/host.js open/system.js
 tasks open/parts.js open/system.js
 textOf prelude.js spelled/blobs.js
 textOfAllFunctions open/host.js open/parts.js
+toAwaited open/library.js prelude.js
 toObject open/objects.js prelude.js
 toPromise open/library.js prelude.js
 tokenLimit open/system.js spelled/codecs.js
 tokens open/system.js spelled/codecs.js
 traceDetail open/parts.js open/traces.js
+traceTables host.js open/host.js
 unusualView open/parts.js prelude.js
-usedPages host.js open/host.js
 valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js
 warnOfLeak node.js open/events.js open/system.js
+watchLeads open/parts.js prelude.js
 watchedEnvironment library.js open/host.js open/parts.js
 weakTargetOf host.js open/system.js
 wrap open/objects.js prelude.js

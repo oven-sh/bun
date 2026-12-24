@@ -20,8 +20,8 @@ INLINE P contents_of(V buffer) {
 }
 INLINE P empty_view(i32 tag, R prototype, V buffer = 0) {
   P view = new_cell(40, true);
-  *(Sequence*)view = Sequence { { tag }, 0, P_R(view + 32), 0 };
-  UNTYPED(V, view + 32) = buffer, set_body(view + 16, buffer ? shapes.view : REALM->empty_shape, prototype, P_R(view + 32), 1 << 1);
+  *(Typed*)view = Typed { { tag }, 0, view + 32 };
+  UNTYPED(V, view + 32) = buffer, set_body(view + 16, buffer ? shapes.view : R(REALM->empty_shape), prototype, P_R(view + 32), 1 << 1);
   return view;
 }
 static P new_view(i32 tag, R prototype, u64 count) {
@@ -54,7 +54,7 @@ OUTLINE V view_of_arguments(i32 tag, V source, V start, V count) {
   return view_over(tag, prototype_of_views(tag), source, offset, count ? V_i64(count) : (LEN(bytes) - offset) >> std::countr_zero(size));
 }
 template<i32 tag> static V construct_view(SIX) {
-  V view = state.call >> 32 == f ? view_of_arguments(tag, a, b, c) : 0;
+  V view = new_target() == f ? view_of_arguments(tag, a, b, c) : 0;
   NEED(view);
   return view;
 }
@@ -94,7 +94,7 @@ SHORTCUT(typed_from) {
 }
 SHORTCUT(data_view_new) {
   P bytes = contents_of(a);
-  NEED(state.call >> 32 == f && bytes && (!b || is_count(b, LEN(bytes))) && (!c || is_count(c, LEN(bytes))));
+  NEED(new_target() == f && bytes && (!b || is_count(b, LEN(bytes))) && (!c || is_count(c, LEN(bytes))));
   u64 offset = b ? V_i64(b) : 0;
   V view = view_over(U8_TAG, parts.bytes_prototype, a, offset, c ? V_i64(c) : LEN(bytes) - offset);
   NEED(view);
@@ -131,7 +131,7 @@ INLINE V part_of_view(V view, i32 tag, V start, V end) {
   if (!bytes) return 0;
   u64 size = tag == BUFFER_TAG ? 1 : element_size(view);
   P part = empty_view(tag, ((Body*)(view + 16))->proto, SLOT((Body*)(view + 16), 0));
-  return bytes_view(part, bytes, DATA(view) - DATA(bytes) + from * size, count, size) ? P_V(part) : 0;
+  return bytes_view(part, bytes, BYTES_OF(view) - BYTES_OF(bytes) + from * size, count, size) ? P_V(part) : 0;
 }
 SHORTCUT(typed_subarray) {
   V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, SHORT_TAG(self), a, b) : 0;
@@ -166,7 +166,7 @@ SHORTCUT(buffer_copy) {
 }
 SHORTCUT(buffer_equals) {
   NEED(has_bytes(self) && has_bytes(a));
-  return boolean(LEN(self) == LEN(a) && !memcmp(DATA(self), DATA(a), LEN(a)));
+  return boolean(LEN(self) == LEN(a) && !memcmp(BYTES_OF(self), BYTES_OF(a), LEN(a)));
 }
 
 // Walks. A callback may detach the buffer.

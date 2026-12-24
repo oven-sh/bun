@@ -43,6 +43,8 @@ const ways = {
   JSON: async () => (await new Response(bytes).json())[0].length,
 };
 async function check(way) {
+  // This way leaves a stale word near 2 ** 31, which would keep a string that lies there.
+  if (way === ways["fulfilled promise"]) while (ballast.length < 40) ballast.push(new Uint8Array(16 * MB));
   const own = bytes.toString("latin1", 0, LENGTH / 2);
   // The second read of a member needs no request.
   assert.equal(await way(), LENGTH);

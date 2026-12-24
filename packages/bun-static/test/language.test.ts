@@ -112,7 +112,7 @@ test.concurrent.skipIf(!hasTier).each([
 });
 
 // With ASAN, the whole heap is smaller than that.
-test.concurrent.skipIf(!hasTier || isASAN)("a closed program holds the bytes of a file of up to 2 GB", async () => {
+test.concurrent.skipIf(!hasTier || isASAN)("a closed program holds the bytes of a file of up to 4 GB", async () => {
   using directory = tempDir("bun-static-walked-file", {
     "main.mjs": `
       import { readFileSync } from "node:fs";
@@ -124,10 +124,10 @@ test.concurrent.skipIf(!hasTier || isASAN)("a closed program holds the bytes of 
     "large": "",
   });
   const [exe, large] = [`${directory}/main`, `${directory}/large`];
-  truncateSync(large, 2 ** 30 + 5);
+  truncateSync(large, 2 ** 31 + 5);
   const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe);
   expect(built.stdout).not.toContain("dynamic");
   expect(await run(exe, large)).toEqual({ ...(await run(bunExe(), `${exe}.mjs`, large)), exitCode: 0 });
-  truncateSync(large, 2 ** 31);
+  truncateSync(large, 2 ** 32);
   expect(await run(exe, large)).toMatchObject({ stderr: expect.stringContaining("--without closed"), exitCode: 1 });
 });

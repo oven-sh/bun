@@ -39,6 +39,8 @@ export interface Site {
   isPruned?: boolean;
   /** By their results, the calls that may find it inside of another object. No tail call among those can leave its frame. */
   pins?: Reg[];
+  /** It may be passed round a ring of tail calls. So it is only in a frame that is too shallow for their loop to leave. */
+  mayGoRound?: boolean;
 }
 export interface Plan {
   /** By the register that the instruction sets. */

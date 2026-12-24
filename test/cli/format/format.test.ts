@@ -7533,6 +7533,29 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([{}, { ".prettierrc": "{}\n" }, { ".oxfmtrc.json": "{}\n" }])(
+    "leaves a Handlebars template that generates another language than HTML as it is: %j",
+    async config => {
+      const text = "a:\n  # {{ b }}\n  c: d\n";
+      const skipped = [
+        "a.yaml.hbs",
+        "b.ts.hbs",
+        "c.py.handlebars",
+        "README.hbs",
+        "Dockerfile.hbs",
+        "d.vue.hbs",
+        ".env.a.hbs",
+      ];
+      const formatted = ["e.hbs", "f.html.hbs", "g.es.hbs"];
+      const files = Object.fromEntries([...skipped, ...formatted].map(name => [name, text]));
+      for (const args of [[], Object.keys(files), ["*.{hbs,handlebars}"]]) {
+        const result = await format({ ...config, ...files }, args, { reads: Object.keys(files) });
+        expect(Object.keys(files).filter(name => result.files[name] !== text)).toEqual(formatted);
+        expect(result.exitCode).toBe(0);
+      }
+    },
+  );
+
   test("formats YAML, GraphQL and Markdown", async () => {
     const result = await format(
       {

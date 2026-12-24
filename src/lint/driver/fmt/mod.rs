@@ -773,6 +773,11 @@ fn format(
                 .collect();
             return finish(done, out, "Svelte");
         }
+        Some(Kind::Handlebars)
+            if options.parser.is_none() && files::is_template_of_other_language(name) =>
+        {
+            return Ok((text.to_vec(), options.cursor_offset));
+        }
         Some(Kind::Handlebars) => {
             let done =
                 bun_format::handlebars::format(text, options, &mut scratch.handlebars, &mut out);

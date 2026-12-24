@@ -4662,11 +4662,8 @@ impl VirtualMachine {
             .ok_or(crate::CrateError::ModuleNotFound)?;
         ret.path = result_path.text;
         // `node .` names the entry point by its folder, `node index` without its extension.
-        if source == MAIN_FILE_NAME
-            && ret.path != specifier
-            && query_string.is_empty()
-            && self.main() == Some(specifier)
-        {
+        // The path of the open file is no substitute: it is spelled the way the volume spells it.
+        if source == MAIN_FILE_NAME && query_string.is_empty() && self.main() == Some(specifier) {
             (self.main_resolved_path).set(bun_core::String::clone_utf8(ret.path));
         }
         if let Some(shared) = shared {

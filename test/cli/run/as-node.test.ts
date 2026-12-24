@@ -9,6 +9,21 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, join(temp, "index.ts")).stdout).toBe(Bun.version);
   });
+  test
+    .skipIf(!isWindows && !isMacOS)
+    .each([
+      [["--bun", "node", "tool/main.js"]],
+      [["--bun", "node", "tool/esm.mjs"]],
+      [["run", "tool/main"]],
+      [["run", "tool/esm"]],
+    ])("bun %j runs the main module of a folder that is spelled in another case", args => {
+    using temp = tempDir("fake-node", {
+      "Tool/main.js": "console.log(require.main === module)",
+      "Tool/esm.mjs": "console.log(import.meta.main)",
+    });
+    const { stdout } = Bun.spawnSync({ cmd: [bunExe(), ...args], cwd: String(temp), env: bunEnv });
+    expect(stdout.toString()).toBe("true\n");
+  });
   test("doesnt resolve bins", () => {
     using temp = tempDir("fake-node", {
       "vite.js": "console.log('pass')",

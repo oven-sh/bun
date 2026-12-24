@@ -1052,6 +1052,11 @@ impl Parser<'_> {
                 require(!self.tree.list(params).iter().any(has_value))?;
                 if flags & flag::DECLARATION != 0 {
                     self.semicolon()?;
+                    // Without semicolons, a `{ .. }` block after a bodyless function needs a `;` on the function.
+                    require(
+                        !(self.style.semicolons.is_as_needed()
+                            && matches!(self.token(), T::OpenBrace | T::Semicolon)),
+                    )?;
                 }
                 NONE
             }

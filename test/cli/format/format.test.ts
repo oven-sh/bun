@@ -942,6 +942,121 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  describe("--no-semi keeps the `;` after a bodyless declaration followed by a block", () => {
+    // Prettier 3.9.9 and oxfmt drop the `;`, which turns the following `{ .. }` block into the declaration's body.
+    test.each([
+      [
+        "function overload signature",
+        [],
+        'function f(): void;\n{ console.log("hi") }\n',
+        'function f(): void;\n{\n  console.log("hi")\n}\n',
+        'function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "declare function",
+        [],
+        'declare function f(): void;\n{ console.log("hi") }\n',
+        'declare function f(): void;\n{\n  console.log("hi")\n}\n',
+        'declare function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "exported function overload signature",
+        [],
+        'export function f(): void;\n{ console.log("hi") }\n',
+        'export function f(): void;\n{\n  console.log("hi")\n}\n',
+        'export function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "default-exported function overload signature",
+        [],
+        'export default function f(): void;\n{ console.log("hi") }\n',
+        'export default function f(): void;\n{\n  console.log("hi")\n}\n',
+        'export default function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "shorthand ambient module",
+        [],
+        'declare module "foo";\n{ console.log("hi") }\n',
+        'declare module "foo";\n{\n  console.log("hi")\n}\n',
+        'declare module "foo"\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "shorthand ambient module with attributes",
+        [],
+        'declare module "a" with { type: "text" };\n{ console.log("hi") }\n',
+        'declare module "a" with { type: "text" };\n{\n  console.log("hi")\n}\n',
+        'declare module "a" with { type: "text" }\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "function overload in if consequent",
+        [],
+        'if (a) function f(): void;\n{ console.log("hi") }\n',
+        'if (a) function f(): void;\n{\n  console.log("hi")\n}\n',
+        'if (a) function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "labeled function overload",
+        [],
+        'label: function f(): void;\n{ console.log("hi") }\n',
+        'label: function f(): void;\n{\n  console.log("hi")\n}\n',
+        'label: function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "function overload in switch case",
+        [],
+        'switch (x) {\n  case 1:\n    function f(): void;\n    { console.log("hi") }\n}\n',
+        'switch (x) {\n  case 1:\n    function f(): void;\n    {\n      console.log("hi")\n    }\n}\n',
+        'switch (x) {\n  case 1:\n    function f(): void\n    {\n      console.log("hi")\n    }\n}\n',
+      ],
+      [
+        "function overload in class static block",
+        [],
+        'class C {\n  static {\n    function f(): void;\n    { console.log("hi") }\n  }\n}\n',
+        'class C {\n  static {\n    function f(): void;\n    {\n      console.log("hi")\n    }\n  }\n}\n',
+        'class C {\n  static {\n    function f(): void\n    {\n      console.log("hi")\n    }\n  }\n}\n',
+      ],
+      [
+        "function overload in namespace",
+        [],
+        'namespace N {\n  function f(): void;\n  { console.log("hi") }\n}\n',
+        'namespace N {\n  function f(): void;\n  {\n    console.log("hi")\n  }\n}\n',
+        'namespace N {\n  function f(): void\n  {\n    console.log("hi")\n  }\n}\n',
+      ],
+      [
+        "function overload separated from block by empty statements",
+        [],
+        'function f(): void;;\n{ console.log("hi") }\n',
+        'function f(): void;\n{\n  console.log("hi")\n}\n',
+        'function f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+      [
+        "ignored function overload in oxfmt flavor",
+        ["--flavor=oxfmt"],
+        '// oxfmt-ignore\nfunction f(): void;\n{ console.log("hi") }\n',
+        '// oxfmt-ignore\nfunction f(): void;\n{\n  console.log("hi")\n}\n',
+        '// oxfmt-ignore\nfunction f(): void\n{\n  console.log("hi")\n}\n',
+      ],
+    ])("%s", async (_, flags, text, right, byPrettier) => {
+      expect(right).not.toBe(byPrettier);
+      const result = await format({ "a.ts": text }, ["--no-semi", ...flags], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": right });
+      expect(result.exitCode).toBe(0);
+      const checked = await format({ "a.ts": text, "b.ts": right }, ["--no-semi", ...flags, "--debug-check"]);
+      expect(checked.stderr).toBe("");
+      expect(checked.stdout.split("\n")).toEqual(["a.ts", "b.ts"]);
+      expect(checked.exitCode).toBe(0);
+      expect((await format({ "a.ts": right }, ["--no-semi", ...flags, "--check"])).exitCode).toBe(0);
+    });
+
+    test("still drops `;` when not followed by a block", async () => {
+      const text = "function f(): void;\nfunction f() {}\n";
+      const right = "function f(): void\nfunction f() {}\n";
+      const result = await format({ "a.ts": text }, ["--no-semi"], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": right });
+      expect(result.exitCode).toBe(0);
+    });
+  });
+
   test("in TypeScript, never ends a line with something that looks like type arguments", async () => {
     // Prettier 3.9.9 prints `a <\n  b >\n  c;`, which parses as `a<b>; c;`.
     const files = { "a.ts": "a < b > c;\n", "b.js": "a < b > c;\n" };

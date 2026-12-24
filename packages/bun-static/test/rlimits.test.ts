@@ -153,6 +153,11 @@ test.skipIf(!hasTier || isASAN)("an engine that does not start needs no room", a
   expect(await within(cwd, "-v", 240, "fill=5")).toEqual(prints(true));
 });
 
+test.skipIf(!hasTier)("a limit that is high enough for ASan is no obstacle", async () => {
+  using cwd = await build(PROGRAM, "--without=parts");
+  expect(await run(cwd, "sh", "-c", "ulimit -d 900000000000; exec ./main fill=5")).toEqual(prints(true));
+});
+
 // The heap of libc starts at a random address, which one time in fifteen is among the cards.
 test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", async () => {
   const { CARDS, STATE } = (await import("../src/runtime")).RUNTIME;

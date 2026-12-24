@@ -150,8 +150,8 @@ RARE B map_pages(u64 from, u64 to) {
   return is_mapped;
 }
 
-// The addresses behind the heap are the last that the kernel hands out, so the tables need no reservation there.
-INLINE P place_for_tables(void) { return (P)(BLANK ?: 1ul << 45) + SEGMENT + (WTF::intHash(state.secrets[0]) % (1 << 18)) * SEGMENT; }
+// The addresses behind the heap are the last that the kernel hands out, so the tables need no reservation there. On ARM64, the shadow of ASan ends above 32 TB.
+INLINE P place_for_tables(void) { return (P)(BLANK ?: 36ul << 40) + SEGMENT + (WTF::intHash(state.secrets[0]) % (1 << 18)) * SEGMENT; }
 RARE void start_growth(void) {
   auto* table = growth.tables;
   auto add = [&](void* start, u64 share) {

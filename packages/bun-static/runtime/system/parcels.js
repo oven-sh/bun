@@ -92,7 +92,8 @@ function markAsUntransferable(x) {
 }
 
 const isMarkedAsUntransferable = x => !!untransferable?.has(x);
-const isDetached = buffer => read(ArrayBuffer, "detached", buffer);
+const isDetached = buffer =>
+  $prelude.isHost(buffer) ? read(ArrayBuffer, "detached", buffer) : $prelude.isDetached(buffer);
 
 function checkPort(port) {
   if (stateOf(port).isGone) throw refusal("MessagePort in transfer list is already detached");
@@ -212,8 +213,7 @@ function partsOf(x) {
   if ($prelude.isNative(x)) return ports?.get(x);
   if (ArrayBuffer.isView(x)) return [Kind.VIEW, ...factsOfView(x)];
   if (types.isArrayBuffer(x)) {
-    if ($prelude.sizeOfBuffer(x) > MAX_BUFFER)
-      throw refusal("A static worker cannot be sent a buffer of 2 GB or more.");
+    if ($prelude.sizeOfBuffer(x) > MAX_BUFFER) throw refusal();
     return isDetached(x) ? undefined : [Kind.BUFFER, $prelude.contentsOf(x)];
   }
   if (types.isDate(x)) return [Kind.DATE, Date.prototype.getTime.call(x)];

@@ -9348,6 +9348,41 @@ try {
       expect(exitCode).toBe(0);
     });
 
+    test("prettier-plugin-organize-imports: reads `jsx` and `extends` the way TypeScript does", async () => {
+      const jsx = `import React from "react";\nexport const a = <div />;\n`;
+      const classic = JSON.stringify({ compilerOptions: { jsx: "react" } });
+      const configs = {
+        capital: { compilerOptions: { jsx: "React" } },
+        exports: { extends: "mapped/react" },
+        field: { extends: "named" },
+        imports: { extends: "#base" },
+        file: { extends: "named/configs/react" },
+        index: { extends: "plain" },
+        unset: { extends: "../factory.json", compilerOptions: { jsxFactory: null } },
+      };
+      const reads = Object.keys(configs).map(name => `${name}/a.tsx`);
+      const { files } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "package.json": JSON.stringify({ imports: { "#base": "./base.json" } }),
+          "base.json": classic,
+          "factory.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "h" } }),
+          "node_modules/mapped/package.json": JSON.stringify({ exports: { "./react": "./configs/react.json" } }),
+          "node_modules/mapped/configs/react.json": classic,
+          "node_modules/named/package.json": JSON.stringify({ tsconfig: "./configs/react.json" }),
+          "node_modules/named/configs/react.json": classic,
+          "node_modules/plain/tsconfig.json": classic,
+          ...Object.fromEntries(reads.map(name => [name, jsx])),
+          ...Object.fromEntries(
+            Object.entries(configs).map(([name, config]) => [`${name}/tsconfig.json`, JSON.stringify(config)]),
+          ),
+        },
+        [],
+        { reads },
+      );
+      expect(files).toEqual(Object.fromEntries(reads.map(name => [name, jsx])));
+    });
+
     // TypeScript 6.0.3 follows them all. For two that extend each other, it reports the cycle and uses the options of
     // both.
     test("prettier-plugin-organize-imports: follows a chain of tsconfig.json `extends` of any length", async () => {

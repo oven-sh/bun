@@ -118,6 +118,8 @@ pub struct InternalStateFlags {
     pub(crate) decompress_output_pending: bool,
     /// A resume has come, so the program has chosen how it takes the body.
     pub(crate) is_consumer_known: bool,
+    /// The response is `text/event-stream`.
+    pub(crate) is_event_stream: bool,
     /// `decoded_body` has chunks that were decoded before a malformed one. Report them before the failure.
     pub(crate) has_body_ahead_of_failure: bool,
     pub(crate) traced: Traced,
@@ -144,6 +146,7 @@ impl InternalStateFlags {
             body_compressed: false,
             decompress_output_pending: false,
             is_consumer_known: false,
+            is_event_stream: false,
             has_body_ahead_of_failure: false,
             traced: Traced::Nothing,
         }

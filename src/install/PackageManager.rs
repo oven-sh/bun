@@ -2457,14 +2457,11 @@ pub fn init(
 
     {
         // `options.load` applies BUN_CONFIG_MAX_HTTP_REQUESTS on top of this default.
-        http::async_http::MAX_SIMULTANEOUS_REQUESTS.store(
-            if env.has_http_proxy() {
-                DEFAULT_MAX_SIMULTANEOUS_REQUESTS_FOR_BUN_INSTALL_FOR_PROXIES
-            } else {
-                DEFAULT_MAX_SIMULTANEOUS_REQUESTS_FOR_BUN_INSTALL
-            },
-            Ordering::Relaxed,
-        );
+        http::async_http::limit_simultaneous_requests(if env.has_http_proxy() {
+            DEFAULT_MAX_SIMULTANEOUS_REQUESTS_FOR_BUN_INSTALL_FOR_PROXIES
+        } else {
+            DEFAULT_MAX_SIMULTANEOUS_REQUESTS_FOR_BUN_INSTALL
+        });
 
         manager.options.load(
             ctx.log,
@@ -2492,8 +2489,7 @@ pub fn init(
         }
 
         if let Some(network_concurrency) = cli.network_concurrency {
-            http::async_http::MAX_SIMULTANEOUS_REQUESTS
-                .store(usize::from(network_concurrency.max(1)), Ordering::Relaxed);
+            http::async_http::limit_simultaneous_requests(usize::from(network_concurrency.max(1)));
         }
 
         if let Some(config) = ctx.install.as_deref_mut() {

@@ -330,6 +330,22 @@ fn keeps_substitution_count(
             == strings::split(&printed, PLACEHOLDER_START).count()
 }
 
+/// True if a value without quotes ends at a `/>`. `htm` closes `<a b=c/>` there, and an HTML parser takes the `/` for a part of
+/// the value.
+fn has_slash_to_keep(text: &[u8]) -> bool {
+    let before_last = strings::last_index_of(text, b"/>").map(|at| &text[..at]);
+    (before_last
+        .into_iter()
+        .flat_map(|it| strings::split(it, b"/>")))
+    .any(|before| {
+        let word = before
+            .rsplit(u8::is_ascii_whitespace)
+            .next()
+            .unwrap_or_default();
+        strings::contains_char(word, b'=') && !matches!(word.last(), Some(b'"' | b'\''))
+    })
+}
+
 /// Writes the template `e` as HTML if Prettier treats it as HTML: `printEmbedHtmlLike`. Returns true if it did, and
 /// false if the text can't be parsed.
 pub(crate) fn write_template<'a>(
@@ -346,6 +362,9 @@ pub(crate) fn write_template<'a>(
     }
     let counter = f.options().html_template_depth;
     let text = text_with_placeholders(template, counter);
+    if parser == Parser::Html && has_slash_to_keep(&text) {
+        return false;
+    }
     let text = match f.options().tailwind.as_deref() {
         Some(how) => {
             let parse = super::js::Parse::new(f.context().parse_javascript, f.options());

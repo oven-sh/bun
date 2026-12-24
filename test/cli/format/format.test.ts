@@ -3366,6 +3366,14 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    test("a template of JavaScript in which it ends at a /> is left as it is", async () => {
+      const kept = "b = html`<br class=c/>`;\nd = /* HTML */ `<base href=${e}/>`;\n";
+      const files = { "a.js": "a = html`<input value=${b}/><${C} d=${e}/>`;\n" + kept };
+      const result = await formatChecked(files, [], { reads: ["a.js"] });
+      expect(result.files).toEqual(files);
+      expect(result.exitCode).toBe(0);
+    });
+
     test("in an Angular template it ends where Angular ends it", async () => {
       const files = { "a.component.html": "<img src=a.png?v=1>\n" };
       const result = await formatChecked(files, [], { reads: ["a.component.html"] });

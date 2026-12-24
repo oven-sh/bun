@@ -4715,6 +4715,17 @@ console.log(foo, array);
       );
     });
 
+    it("leaves constructors that a with statement can shadow", () => {
+      const transpiler = new Bun.Transpiler({ loader: "js", minify: { syntax: true } });
+      const code = transpiler.transformSync(
+        "with (scope) result = [new Array(1, 2), new Object(), new Error(), (new Set(), 0)];",
+      );
+      const made = [];
+      const fake = name => class { constructor() { made.push(name); } }; // prettier-ignore
+      new Function("scope", "result", code)({ Array: fake("A"), Object: fake("O"), Error: fake("E"), Set: fake("S") });
+      expect(made).toEqual(["A", "O", "E", "S"]);
+    });
+
     it("constant folding scopes", () => {
       var transpiler = new Bun.Transpiler({
         inline: true,

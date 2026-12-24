@@ -89,7 +89,9 @@ impl KnownGlobal {
         loc: crate::Loc,
         minify_whitespace: bool,
     ) -> Option<js_ast::Expr> {
-        let id = if let js_ast::ExprData::EIdentifier(ident) = e.target.data {
+        let id = if let js_ast::ExprData::EIdentifier(ident) = e.target.data
+            && !ident.must_keep_due_to_with_stmt()
+        {
             ident.ref_
         } else {
             return None;

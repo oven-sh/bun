@@ -263,6 +263,7 @@ impl Parser<'_> {
         let value = self.method_value(op, fn_flags, ctx, owner)?;
         let function = *self.node(value);
         require(op != T::Constructor || (function.b == NONE && function.c == NONE))?;
+        self.unsure_if(token == T::PrivateName && self.node(function.params()).has(flag::COMMENT));
         let has_decorators = |&it: &Id| self.node(it).d != NONE;
         if self.tree.list(function.params()).iter().any(has_decorators) {
             require(function.d != NONE && class_flags & flag::DECLARATION != 0)?;

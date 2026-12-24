@@ -250,6 +250,8 @@ impl Parser<'_> {
                 require(
                     self.token() == T::In && min < Precedence::Compare && !self.has(ctx::NO_IN),
                 )?;
+                let is_before_parenthesis = self.peek().0 == T::OpenParen;
+                self.unsure_if(is_before_parenthesis);
                 name
             }
             _ => self.unary()?,

@@ -547,6 +547,23 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
+    /// In the parameters of a function, or of the arrow functions that it returns.
+    fn has_call_in_signature(&self, mut function: Id) -> bool {
+        while matches!(self.kind(function), K::Arrow | K::Fn) {
+            let params = self.node(function).params();
+            let start = self.node(params).start;
+            // A node is added after the nodes in it.
+            let mut inner = (1..params)
+                .rev()
+                .take_while(|&it| self.node(it).start >= start);
+            if inner.any(|it| matches!(self.kind(it), K::Args | K::New | K::Jsx)) {
+                return true;
+            }
+            function = self.node(function).d;
+        }
+        false
+    }
+
     fn grouped_arguments(&mut self, call: Id, layout: Grouped) {
         let args = self.args(call);
         let last_index = args.len() - 1;
@@ -557,6 +574,9 @@ impl<'a> Emitter<'a, '_> {
         };
         let argument = args.get(grouped_index).copied().unwrap_or(NONE);
         let node = self.node(argument);
+        if self.has_call_in_signature(argument) || (node.kind == K::Fn && node.b != NONE) {
+            return self.give_up();
+        }
         let is_call = match self.kind(call) {
             K::New => self.flavor == Flavor::Oxfmt,
             kind => kind == K::Call,
@@ -773,7 +793,9 @@ impl<'a> Emitter<'a, '_> {
             && self.kind(callback) == K::Arrow
             && self.params(callback).is_empty()
             && self.kind(self.node(callback).d) == K::Body
-            && !(self.node(deps).len == 0 && self.node(deps).has(flag::COMMENT))
+            && !(self.node(deps).len == 0
+                && self.node(deps).has(flag::COMMENT)
+                && self.flavor == Flavor::Prettier)
     }
 
     // ───────────────────────────── members ─────────────────────────────

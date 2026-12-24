@@ -74,7 +74,8 @@ export const forecast = {
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;
     if (i.op === "runtime" || i.op === "next") return r === i.args[0] && kinds & KINDS.array ? SEEN.list : 0;
-    if ((i.op === "binary" || i.op === "leq") && forecast.isBoolean(flow, i, r)) return SEEN.boolean;
+    // What starts as false is often given a number by a store that is not followed.
+    if (i.op === "binary" && forecast.isBoolean(flow, i, r)) kinds = KINDS.number;
     // A program that asks for a type has reason to expect several.
     const isLink = (i.op === "br" || i.op === "not") && (kinds & ~KINDS.nullish) === KINDS.record;
     if (i.op === "is" || !kinds || (isInLoop && !isLink)) return 0;
@@ -86,8 +87,8 @@ export const forecast = {
     const sorts = [SEEN.number, SEEN.string, SEEN.object].filter(bits => seen & bits);
     return sorts.length > 1 || seen === SEEN.nullish ? 0 : seen;
   },
-  /** What an element is taken to be in. "views" are typed arrays, as positions in VIEWS. */
-  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[]; isUnsure?: boolean } {
+  /** What an element is taken to be in. "views" are typed arrays, as positions in VIEWS. "someViews" are among unknown ones. */
+  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[]; someViews?: number[] } {
     const prediction = predictionFor(flow, i);
     if (!prediction) return { isArray: false, views: [] };
     const { receivers, operands } = prediction;
@@ -102,8 +103,7 @@ export const forecast = {
       if (view >= 0) (views.add(view), (lead -= share));
       else if (name === "Array") lead += share;
     }
-    if (prediction.unknownReceivers)
-      return { isArray: views.size > 0 && lead > 0.5, views: [...views], isUnsure: true };
+    if (prediction.unknownReceivers) return { isArray: false, views: [], someViews: [...views] };
     return { isArray: views.size ? lead > 0.5 : (operands[0] & ~KINDS.nullish) === KINDS.array, views: [...views] };
   },
   structOf,

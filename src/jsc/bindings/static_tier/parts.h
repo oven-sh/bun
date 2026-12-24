@@ -957,14 +957,12 @@ static V part_get_computed(V v, V name, SPARE) {
 }
 // It notes the usual tag of what is indexed in place of a position, or 0 for a name. The kind only says whether there has ever been no such element.
 // In place of the changes there is a bit for each tag of a list or a typed array that has had an index, and one for all else.
-// The highest says that the usual one is far from the only one.
 static void note_index(u64 pc, V v, V name, Key key, V value = HOLE) {
   Facts* facts = facts_at(pc, key);
   if (!facts || !V_is_ref(v)) return;
   note_field(0, v, name < HEAP && is_text(name) ? name : 0, value);
   facts->position = vote(facts, 1 + V_is_number(name) * SHORT_TAG(v)) ? facts->usual : ~0u;
-  u32 bit = V_is_number(name) && is_tagged(v, ARRAY_TAG, BYTES_TAG) ? 2 << (SHORT_TAG(v) - ARRAY_TAG) : 1;
-  facts->changes = (facts->changes & INT32_MAX) | bit | (u32)(facts->votes < facts->count - facts->count / 16) << 31;
+  facts->changes |= V_is_number(name) && is_tagged(v, ARRAY_TAG, BYTES_TAG) ? 2 << (SHORT_TAG(v) - ARRAY_TAG) : 1;
   u64 n = V_i64(name);
   B is_inside = (is_text(v) || is_tagged(v, ARRAY_TAG, BYTES_TAG)) && i64_V(n) == name && n < LEN(v);
   if (!is_inside || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && ELEMENT(v, n) == HOLE)) facts->kinds |= OF_OTHER;

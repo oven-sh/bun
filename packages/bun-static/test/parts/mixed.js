@@ -56,6 +56,18 @@ const unforeseen = new Function("f", process.argv.length + "; f(...[].slice.call
 for (const a of isWhole ? odd : []) for (const b of odd) unforeseen(round, a, [a, b, true, a], [a, b], kinds);
 console.log(hash);
 
+// These are predicted to be booleans.
+const optionsOf = text => ({ scale: false, pad: false, ...JSON.parse(text) });
+function scaled({ scale, pad }) {
+  const out = [];
+  for (let n = -2; n < 3; n++) out.push(n * scale + pad, scale - pad, scale ** 2, (scale << n) | pad, (n > 0) / scale);
+  return out.map(show).join();
+}
+const settings = ["true", "false", "null", "-0", "2.5", "1e30", '"3"'];
+for (let n = 0; n < 5e3; n++) scaled(optionsOf("{}"));
+for (const a of isWhole ? settings : [])
+  for (const b of settings) console.log(scaled(optionsOf(`{ "scale": ${a}, "pad": ${b} }`)));
+
 class Link {
   constructor(count, isOn, name, any, next) {
     this.count = count;

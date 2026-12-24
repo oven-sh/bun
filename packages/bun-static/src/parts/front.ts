@@ -71,7 +71,7 @@ export interface PartOptions {
 }
 
 /** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
-const MAX_SMALL_SOURCE = 16e6;
+const MAX_SMALL_SOURCE = 16.1e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
 export const FIXED_LINKS = [

@@ -985,6 +985,10 @@ impl<'a> Linker<'a> {
             let Ok(contents) = sys::File::read_from(Fd::cwd(), abs_target) else {
                 return;
             };
+            // Another task has replaced the file since its start was read.
+            if !contents.starts_with(chunk) {
+                return;
+            }
             original_contents = contents;
             &original_contents
         } else {

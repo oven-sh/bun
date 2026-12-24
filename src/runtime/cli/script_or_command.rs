@@ -207,6 +207,14 @@ pub(crate) fn command_after_flags(first: &'static [u8]) -> Option<&'static [u8]>
     if word.is_some_and(|it| is_first(it) || can_be_script(it) || is_library(it)) {
         return word;
     }
+    // In `bun --eval=<code> test`, `test` is for the code.
+    let has_code = |flag: &[u8]| {
+        (flag.starts_with(b"--eval=") || flag.starts_with(b"--print="))
+            && !matches!(flag, b"--eval=" | b"--print=")
+    };
+    if (args[1..].iter().take_while(|arg| !is_first(arg))).any(|arg| has_code(arg)) {
+        return None;
+    }
     let is_typed = typed(&args).iter().any(|arg| is_first(arg));
     let [flag, _] = *args.array_windows().find(|[_, it]| is_first(it))?;
     let stop = || {

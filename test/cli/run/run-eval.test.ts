@@ -124,6 +124,17 @@ for (const flag of ["-e", "--print"]) {
   });
 }
 
+test.each(["--eval=console.log(process.argv[1])", "--print=process.argv[1]"])(
+  "%s takes the name of a command as an argument",
+  flag => {
+    using dir = tempDir("eval-command-name", {});
+    for (const name of ["test", "build", "install", "x"]) {
+      const { stdout, exitCode } = Bun.spawnSync({ cmd: [bunExe(), flag, name], env: bunEnv, cwd: String(dir) });
+      expect({ stdout: stdout.toString(), exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
+    }
+  },
+);
+
 describe("--print for cjs/esm", () => {
   test("eval result between esm imports", async () => {
     let cwd = tmpdirSync();

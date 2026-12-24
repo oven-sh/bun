@@ -133,9 +133,9 @@ struct Outside {
   // Or 0.
   u64 take(u64 size, B zeroed) {
     if (run.to - run.from < size && !start_run(size, zeroed)) return 0;
-    // Neither the last buffer nor this one may ever touch its pages.
+    // The last buffer and this one may only use their first pages.
     if (u64* at = (u64*)(base + run.from); zeroed && !is_run_clean)
-      UNLIKELY(size >= 256 << 10) && !(at[0] | at[9] | at[size / 16]) ? clear_sparingly(at, at + size / 8) : (void)memset(at, 0, size);
+      UNLIKELY(size >= 256 << 10) && !(at[size / 16] | at[size / 16 + 9] | at[size / 10]) ? clear_sparingly(at, at + size / 8) : (void)memset(at, 0, size);
     return (run.from += size) - size;
   }
   [[gnu::noinline]] B start_run(u64 size, B zeroed) {

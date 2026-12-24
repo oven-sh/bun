@@ -757,6 +757,7 @@ console.log(peak() - before + all[0][before]);`,
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}
 const all = Array.from({ length: 360 }, () => new Uint8Array(2 ** 23));
+for (const bytes of all.slice(-40)) bytes.fill(1, 0, 500);
 for (const bytes of all.slice(-8)) bytes[100_001] = bytes[bytes.length - 1] = 1;
 const before = peak();
 all.fill(all[0], -48);

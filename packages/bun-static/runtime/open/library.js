@@ -307,6 +307,12 @@ function subscribe(promise, given) {
   } else if (promise.$$first === undefined) promise.$$first = reaction;
   else (addReaction(promise, reaction), sharesPromises && noteReaction(promise));
 }
+/** See reactions.h. */
+function noteReaction(promise) {
+  "use shared";
+  const id = exposedIds.get(promise);
+  if (id !== undefined) $c_host_note_reaction(id | 0);
+}
 const addReaction = (promise, reaction) => void $push((promise.$$others ??= []), reaction);
 function resolvePromise(promise, given) {
   "use shared";

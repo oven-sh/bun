@@ -969,18 +969,18 @@ function serveThen(o, name, id) {
   const tell =
     __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
   if (HAS_LEADS) noteLead(o, o);
-  if (isJob) (subscribe(o, tell), (sharesPromises = true), $c_host_share_promise(exposedIds, numberOnly(id) | 0));
+  if (isJob) {
+    subscribe(o, tell);
+    // From now on, each subscription is noted. See reactions.h.
+    $c_host_share_promise(exposedIds, numberOnly(id) | 0);
+    if (__open) sharesPromises = true;
+    else o.$$copyId = numberOnly(id) | 0;
+  }
   o.$$handled = handled;
   return void (isJob || tell());
 }
-/** Whether the engine has got a copy of a pending promise. */
+/** Whether the engine has got a copy of a pending promise. Only in a closed program does such a promise have a slot for its id. */
 let sharesPromises = false;
-/** See reactions.h. */
-function noteReaction(promise) {
-  "use shared";
-  const id = exposedIds.get(promise);
-  if (id !== undefined) $c_host_note_reaction(id | 0);
-}
 /** The engine's copy of each is rejected in turn. It hears of a handler that comes before it reports that. */
 function giveRejections(list) {
   for (const promise of list.splice(0)) {

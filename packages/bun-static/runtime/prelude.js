@@ -2879,7 +2879,10 @@ function subscribe(promise, reaction) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else ($push((promise.$$others ??= []), reaction), sharesPromises && noteReaction(promise));
+  else {
+    $push((promise.$$others ??= []), reaction);
+    if (promise.$$copyId) $c_host_note_reaction(promise.$$copyId | 0);
+  }
 }
 const rejectionOf = promise => promise.$$reason;
 const setRejection = (promise, reason) => void (promise.$$reason = reason);
@@ -3040,6 +3043,7 @@ class Promise {
     this.$$handled = false;
     this.$$reason = this.$$first = this.$$others = undefined;
     if (HAS_LEADS && !__open) this.$$lead = this.$$leads = undefined;
+    if (!__open) this.$$copyId = undefined;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }

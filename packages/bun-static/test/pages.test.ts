@@ -245,7 +245,8 @@ if (process.argv[2]) {
           inPieces: mappings.some(({ from, flags }) => from >= CODE && flags.includes(" dd")),
         };
       }
-      // Some hosts read all of an executable when it first runs.
+      // Some hosts read all of an executable when it first runs, and again once it has been written back.
+      evict(join(cwd, "main"));
       await adviceOf(QUICK_DISK);
       for (const args of [[], ["node:punycode"]]) {
         const isSparing = evict(join(cwd, "main")) && !flags.includes("pages");
@@ -272,6 +273,7 @@ console.log(hasAdvice());`,
     });
     const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without=inference"];
     expect(await run(cwd, ...command)).toMatchObject({ exitCode: 0 });
+    evict(join(cwd, "main"));
     expect(await run(cwd, "env", SLOW_DISK, "./main")).toEqual({ stdout: "false\nfalse\n", stderr: "", exitCode: 0 });
     const stdout = `${evict(join(cwd, "main"))}\nfalse\n`;
     expect(await run(cwd, "env", QUICK_DISK, "./main")).toEqual({ stdout, stderr: "", exitCode: 0 });

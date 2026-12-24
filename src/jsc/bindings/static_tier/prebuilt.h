@@ -79,7 +79,7 @@ static u64 digest_of(V v) {
 
 struct Prebuild {
   // What the children have found out. "is_left" is by the address of a step, or of a variable whose value changes.
-  struct Shared { u64 tried, failed; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
+  struct Shared { u64 tried, failed, unguessed; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
   B& is_left(u64 at) { return shared->is_left[(at - IMAGE) / 4]; }
   B& was_tried_in_full(u64 step) { return is_left(step + 4); }
   // A top-level function is at its own address. "time" is that of its declaration, or 0 if it is lazy.
@@ -130,8 +130,9 @@ struct Prebuild {
   HashMap<u32, std::pair<u64, const char*>> expected;
   // By the number of a module plus 1, the name of the step that it is in, if the build has run that.
   HashMap<u32, const char*> running;
-  // For one that records: the initializers and variables that are still to be guessed at, and all that another build will evaluate.
+  // The initializers that are still to be guessed at. One that records has their variables too, and all that another build will evaluate.
   B is_guessing;
+  u32 failed_guesses;
   std::span<std::pair<u32, u32>> guesses;
   // With 1 added, it also has the variables that are withheld.
   HashSet<u32> built;
@@ -145,7 +146,8 @@ static Prebuild* prebuild;
     auto [code, at] = std::exchange(b.guesses, b.guesses.subspan(1))[0];
     for (auto use : std::exchange(b.uses, {})) if (use.at != use.value) UNTYPED(V, R_P(use.at)) = HOLE;
     b.step = code, b.kind = DECLARATION, b.module = 0, *throwing = false;
-    if (code >= CODE && (generated<V>(code), !*throwing)) dprintf(2, "built %u\n", at);
+    if (!parts.lane) b.shared->unguessed = b.guesses.size(), alarm(MAX_STEP_SECONDS);
+    if (code >= CODE && !b.is_left(code) && (generated<V>(code), !*throwing) && parts.lane) dprintf(2, "built %u\n", at);
   }
   _exit(0);
 }
@@ -154,12 +156,28 @@ static void note_start(u32 subject) {
 }
 static V part_between_steps(void) { return state.counting.cause >= IMAGE && (count_as_built(0), true); }
 
+static int await_child(pid_t child) {
+  int status = -1;
+  while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  return status;
+}
 [[noreturn]] RARE void leave_step(const char* reason, u64 subject) {
   auto& b = *prebuild;
-  if (b.is_guessing) guess_lazy_steps();
-  dprintf(2, "left %u %s %lu\n", b.step, reason, subject);
+  // Thousands of lazy variables may depend on those that are left, so one process guesses at all the others. It is safe to leave any of them.
+  B depends = !parts.lane && b.step >= CODE && (!strcmp(reason, "reads") || !strcmp(reason, "state") || !strcmp(reason, "unfinished"));
+  if (!b.is_guessing || depends) dprintf(2, "left %u %s %lu\n", b.step, reason, subject);
+  if (b.is_guessing) {
+    if (depends) b.is_left(b.step) = true;
+    // Each stays on the stack.
+    if (!parts.lane && ++b.failed_guesses > 1024) _exit(0);
+    guess_lazy_steps();
+  }
   if (!b.is_trying || !b.step) die("a declaration does not do the same each time");
   b.is_left(b.shared->failed = b.step) = true;
+  if (alarm(0); depends && b.guesses.size() < b.shared->unguessed) {
+    if (pid_t child = fork_process()) await_child(child);
+    else signal(SIGALRM, SIG_DFL), b.is_guessing = true, guess_lazy_steps();
+  }
   write_all(b.to_parent, (P)"", 1);
   _exit(0);
 }
@@ -239,6 +257,9 @@ class StaleSteps {
   // Empty until that precaution is taken.
   WTF::Vector<u32> cycles;
   struct Left { u32 time; const char* reason; u32 subject; };
+  // By variable, the times of the steps that use it, once a few passes have not been enough. "touched" are those to look at again.
+  HashMap<u32, WTF::Vector<u32>> users;
+  WTF::Vector<u32> touched;
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
@@ -355,6 +376,7 @@ class StaleSteps {
         cause = { cause.module == known.module ? cause.module : NO_MODULE, std::min(cause.time, known.time) };
         if (std::exchange(known, cause) == cause) continue;
       }
+      if (users.contains(node)) touched.append(node);
       for (auto edge : edges_from(node)) work.append({ edge.second, cause });
     }
   }
@@ -404,23 +426,31 @@ class StaleSteps {
   }
   WTF::Vector<Left> find_stale(void) {
     WTF::Vector<Left> found;
-    for (B goes_on = true; std::exchange(goes_on, false);) {
+    auto leaves = [&](u32 time) -> B {
+      auto& step = b.history[time];
+      if (b.is_left(step.at)) return true;
+      auto [reason, subject] = reason_to_leave(time);
+      if (!reason) return false;
+      found.append({ time, reason, subject });
+      b.is_left(step.at) = b.shared->starts_over = true;
+      spread(step.at, { step.module, time });
+      for (auto& change : step.changes) for (u32 node : { change.object, change.at }) spread(node, { step.module, time });
+      for (u32 at : step.uses) if (users.contains(at) && b.variables.get(at).time == time) touched.append(at);
+      return true;
+    };
+    for (u64 passes = 0, known = -1; std::exchange(known, found.size()) != found.size(); passes++) {
       progress.fill({}, b.modules.size());
+      // A chain that leads back in time would take a pass for each step. Without any progress, a step has no reason that it lacks in a pass.
+      if (passes == 4)
+        for (u32 time = 1; time < b.history.size(); time++) for (u32 at : b.history[time].uses) users.add(at, WTF::Vector<u32>()).iterator->value.append(time);
+      while (touched.size()) users.find(touched.takeLast())->value.removeAllMatching(leaves);
       for (u32 time = 1; time < b.history.size(); time++) {
         auto& step = b.history[time];
         if (!step.has_run && step.kind != UNRELATED) progress[step.module].left = time;
-        if (!step.has_run) continue;
-        if (!b.is_left(step.at)) {
-          auto [reason, subject] = reason_to_leave(time);
-          if (!reason) continue;
-          found.append({ time, reason, subject });
-          b.is_left(step.at) = b.shared->starts_over = goes_on = true;
-          spread(step.at, { step.module, time });
-          for (auto& change : step.changes) for (u32 node : { change.object, change.at }) spread(node, { step.module, time });
-        }
-        progress[step.module] = { time, progress[step.module].is_held_up || step.kind == MEMBER, time };
+        if (step.has_run && leaves(time)) progress[step.module] = { time, progress[step.module].is_held_up || step.kind == MEMBER, time };
       }
     }
+    users.clear(), touched.clear();
     return found;
   }
   void confirm(const WTF::Vector<Left>& found) { for (auto [time, reason, subject] : found) dprintf(2, "left %u %s %u\n", b.history[time].at, reason, subject); }
@@ -474,11 +504,6 @@ static V part_note_store(V o) {
   b.may_repeat = true;
   b.repeats.append({ b.step, b.module, b.uses.map([](auto& use) { return std::pair(use.value, digest_of(use.value)); }) });
   return 0;
-}
-static int await_child(pid_t child) {
-  int status = -1;
-  while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-  return status;
 }
 static Prebuild::Child start_child(void) {
   int ends[2];
@@ -828,6 +853,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   // A step may have used a value before another showed that it changes.
   while (pid_t child = fork_process()) if (int status = await_child(child); status || !std::exchange(b.shared->starts_over, false)) _exit(!!status);
 
+  b.guesses = plan.mutableSpan(), b.shared->unguessed = plan.size();
   is_prebuilding = true, b.must_fork = !zones || !zones->are_planned();
   dprintf(2, "start\n");
   shut_out_world();
@@ -848,10 +874,10 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     for (auto [subject, at] : plan) if (subject >= CODE && !b.variables.contains(at)) dprintf(2, "digest %u %lu\n", at, (u64)HOLE);
     if (pid_t child = fork_process()) await_child(child), _exit(0);
     signal(SIGALRM, SIG_DFL), alarm(2 * MAX_STEP_SECONDS);
-    b.is_trying = b.is_guessing = true, b.guesses = plan.mutableSpan(), guess_lazy_steps();
+    b.is_trying = b.is_guessing = true, guess_lazy_steps();
   }
   for (auto [subject, then] : plan)
-    if (subject >= CODE && !b.shared->starts_over && begin_step(subject, DECLARATION, 0)) {
+    if (b.guesses = b.guesses.subspan(1); subject >= CODE && !b.shared->starts_over && begin_step(subject, DECLARATION, 0)) {
       if (V result = generated<V>(subject); then && !*throwing) state.call = 1, generated<V>(then, 0ul, 0ul, result);
       end_step();
     }

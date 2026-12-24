@@ -140,6 +140,26 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
   );
 
   test.skipIf(totalmem() < 15 * 2 ** 30)(
+    "a collection knows what has just been mapped outside",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const all = [];
+          try {
+            for (const count = +process.argv[2]; ; ) {
+              const table = process.argv[3] ? new Set() : new Map();
+              all.push(table);
+              for (let n = 0; n < count; n++) process.argv[3] ? table.add(n) : table.set(n, n);
+            }
+          } catch (error) { console.log(error.name, all.length > 3); }`,
+      });
+      await build(cwd, "main.js", "parts");
+      expect(await run(cwd, ["sh", "-c", "ulimit -d 5000000; ./main 2e7"])).toBe("RangeError true");
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30)(
     "refuses a body whose number does not fit at its end",
     async () => {
       using cwd = tempDir("bun-static-upper", {

@@ -67,6 +67,8 @@ RARE void vacate_surplus(void) {
 // For any other mapping. It does not collect.
 RARE B makes_room_beside_heap(u64 bytes) {
   if (bytes += 2 * HUGE_PAGE; 4 * bytes > growth.left ? look_at_limits() : look_unless_recent(10_ms), growth.left < bytes) vacate(bytes - growth.left, false);
+  // The caller is about to take it, so the next one has to look again.
+  if (bytes > 2 * HUGE_PAGE + growth.left / 16) growth.looked_at = {};
   return growth.left >= bytes;
 }
 // The space outside never gives its addresses back, so it only gets those that the lower heap has no use for.

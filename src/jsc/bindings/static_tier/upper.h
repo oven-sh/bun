@@ -57,6 +57,7 @@ static B map_heap_to(u64 end) {
   u64 size = end - end_of_mapping();
   P room = (P)mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (room == MAP_FAILED) return false;
+  growth.looked_at = {};
   // A little more is mapped for symbols than they take.
   u64 behind_symbols = std::max(end_of_symbols(), IMAGE + program.data_size + symbol_bytes) + 2 * SEGMENT;
   if (room != from || !extend_marks(end) || (!upper_size && !Patcher().run(behind_symbols))) return munmap(room, size), false;

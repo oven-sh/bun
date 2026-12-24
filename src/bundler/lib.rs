@@ -214,6 +214,9 @@ pub mod linker_context {
     #[path = "convertStmtsForChunk.rs"]
     pub(crate) mod convert_stmts_for_chunk;
 
+    #[path = "redundantBareImports.rs"]
+    pub(crate) mod redundant_bare_imports;
+
     #[path = "convertStmtsForChunkForDevServer.rs"]
     pub mod convert_stmts_for_chunk_for_dev_server;
 

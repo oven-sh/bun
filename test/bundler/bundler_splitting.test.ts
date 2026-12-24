@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, nodeExe, tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SourceMapConsumer, type RawSourceMap } from "source-map";
 import { itBundled, type BundlerTestBundleAPI, type BundlerTestInput } from "./expectBundled";
-import { checkGraph, run } from "./splitting-fuzz";
+import { checkGraph, checkRedundantImports, run } from "./splitting-fuzz";
 
 const env = {
   ...bunEnv,
@@ -991,7 +991,7 @@ describe("bundler", () => {
     run: { file: "/out/entry.js", stdout: "entry 41 42" },
   });
 
-  // An entry point imports every chunk its code reaches, for their side
+  // An entry point loads every chunk its code reaches, for their side
   // effects, even when it uses nothing from one — unless loading that chunk
   // runs nothing.
   itBundled("splitting/NoBareImportOfSideEffectFreeChunk", {
@@ -4946,6 +4946,708 @@ describe("bundler", () => {
           expect(api.readFile("/out/" + file)).not.toMatch(/__preload|__chunks|modulepreload/);
         }
       },
+    });
+  }
+
+  // The chunk of an import() target for Node.js has no bare import of a chunk that its other imports evaluate at the
+  // same point: one that an import above it has evaluated, and one that the next import evaluates first.
+
+  // The chunks an output imports, in statement order, each named by the source files in it.
+  const importedChunks = (api: BundlerTestBundleAPI, name: string) => {
+    const files = jsFilesIn(api);
+    const file = files.find(f => f === `${name}.js`) ?? files.find(f => f.startsWith(`${name}-`));
+    return [...api.readFile("/out/" + file).matchAll(/^import\s*(\{[^}]*\} from )?"\.\/([^"]+)";$/gm)].map(
+      ([, bindings, chunk]) => {
+        const sources = [...api.readFile("/out/" + chunk).matchAll(/^\/\/ (?:.*[\\/])?(\w+)\.\w+$/gm)].map(m => m[1]);
+        return (bindings ? "" : "bare ") + sources.join("+");
+      },
+    );
+  };
+
+  // first.js puts the {page1, page2} chunk ahead of leaf.js's chunk, which it imports.
+  const page = `import { a } from "./first.js"; import { b } from "./second.js"; console.log(a, b);`;
+  const pagesSharingLeaf = {
+    "/main.js": `await import("./page1.js"); await import("./page2.js"); await import("./page3.js");`,
+    "/page1.js": page,
+    "/page2.js": page,
+    "/page3.js": `import { c } from "./leaf.js"; console.log(c);`,
+    "/first.js": `console.log("first"); export const a = 1;`,
+    "/second.js": `import { c } from "./leaf.js"; console.log("second"); export const b = c + 1;`,
+    "/leaf.js": `console.log("leaf"); export const c = 2;`,
+  };
+  const pagesStdout = "leaf\nfirst\nsecond\n1 3\n1 3\n2";
+  const pageScripts = ["/page1.js", "/page2.js", "/page3.js"];
+
+  for (const target of ["bun", "node"] as const) {
+    itBundled(`splitting/RedundantBareImport/DynamicImport_${target}`, {
+      files: pagesSharingLeaf,
+      splitting: true,
+      target,
+      outdir: "/out",
+      metafile: true,
+      runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+      onAfterBundle(api) {
+        // A build for Bun keeps every import: Bun can evaluate an import() target while a chunk is at its imports.
+        const page = target === "node" ? ["first+second"] : ["first+second", "bare leaf"];
+        expect(["page1", "page2", "page3"].map(name => importedChunks(api, name))).toEqual([page, page, ["leaf"]]);
+        const outputs = Object.values<any>(JSON.parse(api.readFile("/metafile.json")).outputs);
+        expect(outputs.find(output => output.entryPoint?.endsWith("page1.js")).imports).toHaveLength(page.length);
+      },
+      run: { file: "/out/main.js", runtime: target, stdout: pagesStdout },
+    });
+    // The output file of a user entry point has a name. Code that the linker does not see can load it while a chunk
+    // that it imports is at its own imports.
+    itBundled(`splitting/RedundantBareImport/KeptForUserEntryPoint_${target}`, {
+      files: pagesSharingLeaf,
+      entryPoints: pageScripts,
+      splitting: true,
+      target,
+      outdir: "/out",
+      runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+      onAfterBundle(api) {
+        expect(importedChunks(api, "page1")).toEqual(["first+second", "bare leaf"]);
+      },
+      run: { file: "/out/page1.js", runtime: target, stdout: "leaf\nfirst\nsecond\n1 3" },
+    });
+  }
+  itBundled("splitting/RedundantBareImport/MinifiedCLI", {
+    files: pagesSharingLeaf,
+    backend: "cli",
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    minifyWhitespace: true,
+    minifySyntax: true,
+    minifyIdentifiers: true,
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(jsFilesIn(api).filter(file => api.readFile("/out/" + file).includes('import"'))).toEqual([]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: pagesStdout },
+  });
+  itBundled("splitting/RedundantBareImport/ThroughSeveralChunks", {
+    files: {
+      ...pagesSharingLeaf,
+      "/main.js": pagesSharingLeaf["/main.js"] + `await import("./page4.js");`,
+      "/page4.js": `import { d } from "./deep.js"; console.log(d);`,
+      "/leaf.js": `import { d } from "./deep.js"; console.log("leaf"); export const c = d + 1;`,
+      "/deep.js": `console.log("deep"); export const d = 1;`,
+    },
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second"]);
+      // The chunk of leaf.js evaluates the chunk of deep.js first.
+      expect(importedChunks(api, "page3")).toEqual(["leaf"]);
+      expect(importedChunks(api, "page4")).toEqual(["deep"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "deep\n" + pagesStdout + "\n1" },
+  });
+  // early.js and util.js fold into the chunk of page1.js, a user entry point, which keeps its list. lazy.js imports
+  // that chunk, which evaluates the chunk of leaf.js first.
+  itBundled("splitting/RedundantBareImport/ThroughEntryPointChunk", {
+    files: {
+      ...pagesSharingLeaf,
+      "/page1.js": `import "./early.js"; ${page} import { util } from "./util.js"; console.log(util()); import("./lazy.js");`,
+      "/lazy.js": `import "./early.js"; import { util } from "./util.js"; console.log("lazy", util());`,
+      "/early.js": `console.log("early");`,
+      "/util.js": `import { b } from "./second.js"; export const util = () => b;`,
+    },
+    entryPoints: pageScripts,
+    entryNaming: "[name].entry-[hash].[ext]",
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1.entry")).toEqual(["first+second", "bare leaf"]);
+      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1"]);
+      launchHashedEntry(api, "page1");
+    },
+    run: { file: "/out/page1.js", runtime: "node", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\nlazy 3" },
+  });
+  itBundled("splitting/RedundantBareImport/KeepsBindingsAndWhatNothingAboveLoads", {
+    files: {
+      ...pagesSharingLeaf,
+      "/page1.js": page + `import { c } from "./leaf.js"; console.log(c);`,
+      // The import prints nothing in second.js's chunk, which uses no binding of effect.js.
+      "/second.js": `import "./effect.js";` + pagesSharingLeaf["/second.js"],
+      "/main.js": pagesSharingLeaf["/main.js"] + `await import("./effect.js");`,
+      "/effect.js": `console.log("effect");`,
+    },
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second", "bare effect", "leaf"]);
+      expect(importedChunks(api, "page2")).toEqual(["first+second", "bare effect"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "leaf\nfirst\nsecond\neffect\n1 3\n2\n1 3\n2" },
+  });
+  for (const [name, leaf] of Object.entries<Record<string, string>>({
+    Builtin: {
+      "/leaf.js": `import { sep } from "node:path/posix"; console.log("leaf"); export const c = sep.length + 1;`,
+    },
+    OptimizedBarrel: {
+      "/leaf.js": `export { c } from "barrel";`,
+      "/node_modules/barrel/package.json": JSON.stringify({ name: "barrel", main: "index.js" }),
+      "/node_modules/barrel/index.js": `console.log("leaf"); export { c } from "./c.js"; export { d } from "./never-read.js";`,
+      "/node_modules/barrel/c.js": `export const c = 2;`,
+    },
+    CommonJS: {
+      "/leaf.js": `import two from "./two.cjs"; console.log("leaf"); export const c = two;`,
+      "/two.cjs": `module.exports = 2;`,
+    },
+  })) {
+    itBundled(`splitting/RedundantBareImport/LeafImports${name}`, {
+      files: { ...pagesSharingLeaf, ...leaf },
+      backend: "api",
+      optimizeImports: ["barrel"],
+      splitting: true,
+      target: "node",
+      runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+      outdir: "/out",
+      onAfterBundle(api) {
+        expect(importedChunks(api, "page1")).toEqual(["first+second"]);
+      },
+      run: { file: "/out/main.js", runtime: "node", stdout: pagesStdout },
+    });
+  }
+
+  // A browser finds the chunks to fetch in the imports of the chunk that it has.
+  for (const [name, options] of Object.entries<Partial<BundlerTestInput>>({
+    DynamicImport: {},
+    UserEntryPoint: { entryPoints: pageScripts },
+    ModulePreloadDisabled: { modulePreload: false },
+  })) {
+    itBundled(`splitting/RedundantBareImport/KeptForBrowser${name}`, {
+      files: pagesSharingLeaf,
+      splitting: true,
+      target: "browser",
+      outdir: "/out",
+      ...options,
+      onAfterBundle(api) {
+        expect(importedChunks(api, "page1")).toEqual(["first+second", "bare leaf"]);
+      },
+    });
+  }
+  itBundled("splitting/RedundantBareImport/KeptForBrowserFilesOfServerBuild", {
+    files: {
+      "/server.js": `import html from "./index.html"; console.log(typeof html);`,
+      "/index.html": `<!DOCTYPE html><html><head><script type="module" src="./main.js"></script></head><body></body></html>`,
+      ...pagesSharingLeaf,
+    },
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second", "bare leaf"]);
+    },
+  });
+
+  // Node.js leaves an import() made inside a require() for later, so a require() of a package changes nothing there.
+  itBundled("splitting/RedundantBareImport/AfterExternalRequire_node", {
+    files: {
+      ...pagesSharingLeaf,
+      "/leaf.js": `import { createRequire } from "node:module"; const pkg = createRequire(import.meta.url)("pkg"); const lib = require("pkg"); console.log("leaf", pkg === lib); export const c = 2;`,
+    },
+    runtimeFiles: {
+      "/out/package.json": `{ "type": "module" }`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "index.js" }`,
+      "/node_modules/pkg/index.js": `module.exports = {};`,
+    },
+    external: ["pkg"],
+    splitting: true,
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "leaf true\nfirst\nsecond\n1 3\n1 3\n2" },
+  });
+
+  // `count` targets of import(), each importing the one before it: a target needs the chunks of all the ones before
+  // it. With `leaf`, a file of its own stands in front of each. With `external`, each also imports a package that is
+  // not bundled and that awaits. With `reexports`, each imports the one before it through a file that only passes
+  // its export on, and that prints nothing.
+  function chainOfTargets(count: number, { leaf = false, external = false, awaits = false, reexports = false } = {}) {
+    const files: Record<string, string> = {};
+    let entry = "";
+    for (let i = 0; i < count; i++) {
+      const from = reexports ? `./r${i - 1}.js` : `./s${i - 1}.js`;
+      const before = i ? `import { x as y } from "${from}"; export const x = y + 1;` : `export const x = 1;`;
+      if (reexports) files[`r${i}.js`] = `import { x } from "./s${i}.js"; export { x };`;
+      files[`s${i}.js`] = `${external ? `import "pkg";` : ""} ${before} globalThis.ran = (globalThis.ran ?? 0) + 1;`;
+      if (leaf) files[`t${i}.js`] = `import { x } from "./s${i}.js"; export { x };`;
+      entry += `export const load${i} = () => import("./${leaf ? "t" : "s"}${i}.js");\n`;
+    }
+    if (awaits) files["s0.js"] += `await 0;`;
+    files["entry.js"] = entry;
+    files["package.json"] = `{ "type": "module" }`;
+    files["node_modules/pkg/package.json"] = `{ "name": "pkg", "type": "module", "main": "index.js" }`;
+    files["node_modules/pkg/index.js"] = `await 0;`;
+    files["last.js"] = /* js */ `
+      const { load${count - 1} } = await import("./out/entry.js");
+      console.log((await load${count - 1}()).x, globalThis.ran);
+    `;
+    return files;
+  }
+  const bareImportsIn = (texts: string[]) =>
+    texts.reduce((sum, text) => sum + (text.match(/^import\s*"\.\/[^"]+";$/gm)?.length ?? 0), 0);
+  async function buildChain(dir: string, target: "bun" | "node" | "browser", entries = ["entry.js"]) {
+    const result = await Bun.build({
+      entrypoints: entries.map(entry => join(dir, entry)),
+      outdir: join(dir, "out"),
+      external: ["pkg"],
+      splitting: true,
+      target,
+    });
+    expect(result.logs).toEqual([]);
+    return bareImportsIn(await Promise.all(result.outputs.map(output => output.text())));
+  }
+  const loadsLast = async (dir: string, count: number, runtime: string) =>
+    expect(await run([runtime, "last.js"], dir, env)).toEqual({
+      stdout: `${count} ${count}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+
+  // The bare imports of all the import() targets together: one per pair of targets without this, none with it.
+  const nodeOrBun = () => nodeExe() || bunExe();
+  for (const leaf of [false, true]) {
+    test.concurrent(`splitting/RedundantBareImport/ChainOfTargets${leaf ? "BehindLeaves" : ""}`, async () => {
+      const bareImports: number[] = [];
+      for (const count of [20, 40]) {
+        using dir = tempDir("splitting-chain", chainOfTargets(count, { leaf }));
+        bareImports.push(await buildChain(String(dir), "node"));
+        await loadsLast(String(dir), count, nodeOrBun());
+      }
+      expect(bareImports).toEqual([0, 0]);
+    });
+  }
+  // The chunk of each target prints the import that its file of re-exports names.
+  test.concurrent("splitting/RedundantBareImport/ChainOfTargetsThroughReexports", async () => {
+    using dir = tempDir("splitting-chain", chainOfTargets(20, { reexports: true }));
+    expect(await buildChain(String(dir), "node")).toBe(0);
+    await loadsLast(String(dir), 20, nodeOrBun());
+  });
+  // A require() of one user entry point can come while the chunks of the other are being evaluated. Node.js leaves
+  // an import() made inside it for later, and the chunk of a user entry point keeps every import.
+  test.concurrent("splitting/RedundantBareImport/ChainOfTargetsOfTwoUserEntryPoints", async () => {
+    const { "entry.js": routes, ...files } = chainOfTargets(20);
+    using dir = tempDir("splitting-chain", {
+      ...files,
+      "routes.js": routes,
+      "entry.js": `export * from "./routes.js";`,
+      "other.js": `export { load0 } from "./routes.js";`,
+    });
+    expect(await buildChain(String(dir), "node", ["entry.js", "other.js"])).toBe(0);
+    await loadsLast(String(dir), 20, nodeOrBun());
+  });
+  // app.js is an import() target, and log.js folds into its chunk, which the chunk of every other target then
+  // imports. The walk of each list reads the list of that chunk.
+  test.concurrent("splitting/RedundantBareImport/ChainOfTargetsImportingTheChunkOfAnEntryPoint", async () => {
+    const files: Record<string, string> = {
+      "package.json": `{ "type": "module" }`,
+      "main.js": `await import("./app.js");`,
+      "log.js": `globalThis.order = []; export const log = what => globalThis.order.push(what);`,
+      "last.js": `await import("./out/main.js"); console.log((await globalThis.load[19]()).x, globalThis.order.join(" "));`,
+    };
+    let app = `import { log } from "./log.js"; log("app"); globalThis.load = [];\n`;
+    for (let i = 0; i < 20; i++) {
+      const before = i ? `import { x as y } from "./s${i - 1}.js"; export const x = y + 1;` : `export const x = 1;`;
+      files[`s${i}.js`] = `import { log } from "./log.js"; ${before} log(${i});`;
+      app += `globalThis.load.push(() => import("./s${i}.js"));\n`;
+    }
+    files["app.js"] = app;
+    using dir = tempDir("splitting-chain", files);
+    expect(await buildChain(String(dir), "node", ["main.js"])).toBe(0);
+    expect(await run([nodeOrBun(), "last.js"], String(dir), env)).toEqual({
+      stdout: `20 app ${Array.from({ length: 20 }, (_, i) => i).join(" ")}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+  // A browser finds the chunks to fetch in the imports. Bun evaluates an import() made inside a require() before
+  // the require() returns, which can be while a chunk that the target imports is at its own imports.
+  for (const target of ["browser", "bun"] as const) {
+    test.concurrent(`splitting/RedundantBareImport/ChainOfTargetsKeptFor_${target}`, async () => {
+      using dir = tempDir("splitting-chain", chainOfTargets(20));
+      expect(await buildChain(String(dir), target)).toBe(189);
+      if (target === "bun") await loadsLast(String(dir), 20, bunExe());
+    });
+  }
+  // A chunk waits for a package that awaits like any other importer of it. The chunk of a bundled file that awaits
+  // stays imported: 19 targets import the chunk of s0.js.
+  test.concurrent("splitting/RedundantBareImport/ChainOfTargetsImportingExternalModule", async () => {
+    const bareImports: number[] = [];
+    for (const awaits of [false, true]) {
+      using dir = tempDir("splitting-chain", chainOfTargets(20, { external: true, awaits }));
+      bareImports.push(await buildChain(String(dir), "node"));
+      await loadsLast(String(dir), 20, nodeOrBun());
+    }
+    expect(bareImports).toEqual([0, 19]);
+  });
+
+  // Where every chunk may await (a banner), and where Bun runs the build (a file with a `#!` line for Bun), every
+  // import stays.
+  for (const [name, options] of Object.entries({
+    AwaitInBanner: { banner: "await 0;" },
+    FileForBun: { hashbang: "#!/usr/bin/env bun\n" },
+  })) {
+    test.concurrent(`splitting/RedundantBareImport/ChainOfTargetsKeptFor${name}`, async () => {
+      const files = chainOfTargets(20);
+      if ("hashbang" in options) files["entry.js"] = options.hashbang + files["entry.js"];
+      using dir = tempDir("splitting-chain", files);
+      const bareImports: number[] = [];
+      for (const drop of [false, true]) {
+        const result = await Bun.build({
+          entrypoints: [join(String(dir), "entry.js")],
+          outdir: join(String(dir), "out"),
+          splitting: true,
+          target: "node",
+          banner: "banner" in options ? options.banner : undefined,
+          // @ts-expect-error internal to Bun's tests
+          dropRedundantImportsForTesting: drop,
+        });
+        expect(result.logs).toEqual([]);
+        bareImports.push(bareImportsIn(await Promise.all(result.outputs.map(output => output.text()))));
+      }
+      expect(bareImports[0]).toBeGreaterThan(100);
+      expect(bareImports[1]).toBe(bareImports[0]);
+      await loadsLast(String(dir), 20, "hashbang" in options ? bunExe() : nodeOrBun());
+    });
+  }
+
+  // early.js and util.js fold into the chunk of page1.js, an import() target, and lazy.js imports them from it. A
+  // require() of a file that imports such a chunk evaluates it at once, so it keeps its list. The walk of the list
+  // of lazy.js reads that list: the chunk of page1.js evaluates the chunk of leaf.js first. The chunk of size.js runs
+  // nothing, and the chunk of page1.js uses nothing of it: it is not in that list.
+  itBundled("splitting/RedundantBareImport/KeptForEntryPointThatAnotherChunkImports", {
+    files: {
+      ...pagesSharingLeaf,
+      "/main.js": pagesSharingLeaf["/main.js"] + `await import("./page4.js");`,
+      "/second.js": `import { size } from "./size.js"; import { c } from "./leaf.js"; console.log("second"); export const b = c + size;`,
+      "/page4.js": `import { size } from "./size.js"; console.log(size);`,
+      "/size.js": `export const size = 1;`,
+      "/page1.js": `import "./early.js"; ${page} import { util } from "./util.js"; console.log(util()); globalThis.lazy = () => import("./lazy.js");`,
+      "/lazy.js": `import "./early.js"; import { util } from "./util.js"; import { a } from "./first.js"; console.log("lazy", util(), a);`,
+      "/early.js": `console.log("early");`,
+      "/util.js": `import { b } from "./second.js"; export const util = () => b;`,
+    },
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "page1")).toEqual(["first+second", "bare leaf"]);
+      expect(importedChunks(api, "page2")).toEqual(["first+second"]);
+      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1", "first+second"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\n1 3\n2\n1" },
+  });
+
+  // hub.js imports 30 files. A chain of 10 files stands on it, and 5 more files import it. page.js imports the top of
+  // the chain and then the 5: the import of the top takes the place of the 41 above it, found in a few tries that
+  // each look twice as far up the list.
+  test.concurrent("splitting/RedundantBareImport/ImportTakesThePlaceOfManyAboveIt", async () => {
+    const files: Record<string, string> = { "package.json": `{ "type": "module" }` };
+    let entry = `export const page = () => import("./page.js");\n`;
+    const add = (name: string, source: string) => {
+      files[`${name}.js`] = source + `(globalThis.order ??= []).push("${name}");`;
+      entry += `export const ${name} = () => import("./${name}.js");\n`;
+    };
+    const leaves = Array.from({ length: 30 }, (_, i) => i);
+    for (const i of leaves) add(`leaf${i}`, `export const v${i} = ${i};`);
+    add(
+      "hub",
+      leaves.map(i => `import { v${i} } from "./leaf${i}.js";`).join("") +
+        `export const hub = ${leaves.map(i => `v${i}`).join(" + ")};`,
+    );
+    for (let i = 0; i < 10; i++) {
+      add(
+        `d${i}`,
+        `import { ${i ? `d${i - 1}` : "hub"} as below } from "./${i ? `d${i - 1}` : "hub"}.js"; export const d${i} = below + 1;`,
+      );
+    }
+    for (let i = 0; i < 5; i++) add(`c${i}`, `import { hub } from "./hub.js"; export const c${i} = hub + ${i};`);
+    files["page.js"] =
+      `import "./d9.js";` +
+      [0, 1, 2, 3, 4].map(i => `import "./c${i}.js";`).join("") +
+      `console.log("page", globalThis.order.length);`;
+    files["entry.js"] = entry;
+    files["run.js"] = `const { page } = await import("./out/entry.js"); await page();`;
+    using dir = tempDir("splitting-takes-place", files);
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "out"),
+      splitting: true,
+      target: "node",
+    });
+    expect(result.logs).toEqual([]);
+    const texts = await Promise.all(result.outputs.map(output => output.text()));
+    expect(bareImportsIn(texts.filter(text => text.includes(`console.log("page"`)))).toBe(6);
+    expect(await run([nodeOrBun(), "run.js"], String(dir), env)).toEqual({
+      stdout: "page 46\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Node.js walks the imports of a chunk recursively, and its stack holds about 760 levels. A chunk stays imported
+  // where it would be deeper than 250: target i keeps one bare import in 249, so the last of 1,000 keeps 4 and not
+  // 999. Past that depth the number still grows with the square of the number of targets, 498 times slower.
+  // Not concurrent: the build of 1,000 files takes the time of the tests that run beside it. A debug build takes
+  // seconds for it, so there the chain only just passes the depth, and Node.js would load it with any list.
+  test("splitting/RedundantBareImport/DeepChainOfTargets", async () => {
+    const [count, kept] = isDebug || isASAN ? [300, 51] : [1000, 1510];
+    using dir = tempDir("splitting-deep-chain", chainOfTargets(count));
+    expect(await buildChain(String(dir), "node")).toBe(kept);
+    const node = nodeExe();
+    if (node) await loadsLast(String(dir), count, node);
+    await loadsLast(String(dir), count, bunExe());
+  });
+
+  // What one bare import would save is not worth a walk of many imports of the chunk below it. The walk may read
+  // 32 imports for each bare import that can go and 256 more: here the 287 or 288 of setup.js and the one of
+  // all.js. Past that the chunk of page.js keeps its import of the chunk of setup.js, which the chunk of all.js
+  // would evaluate first.
+  for (const [count, kept] of [
+    [287, 0],
+    [288, 2],
+  ]) {
+    test.concurrent(`splitting/RedundantBareImport/KeptWhereTheWalkIsOutOfProportion_${count}`, async () => {
+      const leaves = Array.from({ length: count }, (_, i) => i);
+      using dir = tempDir("splitting-walk-budget", {
+        "entry.js": `
+        export const page = () => import("./page.js");
+        export const others = [() => import("./uses-setup.js"), () => import("./uses-all.js")];
+        export const each = [${leaves.map(i => `() => import("./uses${i}.js")`).join(", ")}];
+      `,
+        "page.js": `import { all } from "./all.js"; console.log(all);`,
+        "setup.js": `
+        ${leaves.map(i => `import { v${i} } from "./leaf${i}.js";`).join("\n")}
+        export const setup = ${leaves.map(i => `v${i}`).join(" + ")};
+        console.log("setup");
+      `,
+        "all.js": `import { setup } from "./setup.js"; export const all = setup;`,
+        "uses-setup.js": `import "./setup.js";`,
+        "uses-all.js": `import { all } from "./all.js"; console.log(all);`,
+        ...Object.fromEntries(
+          leaves.flatMap(i => [
+            [`leaf${i}.js`, `export const v${i} = ${i};`],
+            [`uses${i}.js`, `import { v${i} } from "./leaf${i}.js"; console.log(v${i});`],
+          ]),
+        ),
+        "package.json": `{ "type": "module" }`,
+        "run.js": `const { page } = await import("./out/entry.js"); await page();`,
+      });
+      const result = await Bun.build({
+        entrypoints: [join(String(dir), "entry.js")],
+        outdir: join(String(dir), "out"),
+        splitting: true,
+        target: "node",
+      });
+      expect(result.logs).toEqual([]);
+      const texts = await Promise.all(result.outputs.map(output => output.text()));
+      expect(bareImportsIn(texts.filter(text => text.includes("console.log(all)")))).toBe(kept);
+      expect(await run([nodeOrBun(), "run.js"], String(dir), env)).toEqual({
+        stdout: `setup\n${(count * (count - 1)) / 2}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
+  // Which of two import()s that are pending together gets evaluated first is up to the loader: Node.js takes one
+  // level of imports per turn, so the target with the shorter way down finishes first. The shorter lists change
+  // that. Each load still evaluates its own chunks in order.
+  test.concurrent("splitting/RedundantBareImport/EachPendingImportKeepsItsOwnOrder", async () => {
+    const files = chainOfTargets(8);
+    files["t.js"] = `import { x } from "./s0.js"; export { x }; globalThis.ran += 100;`;
+    files["entry.js"] += `export const loadT = () => import("./t.js");\n`;
+    for (let i = 0; i < 8; i++) files[`s${i}.js`] += `(globalThis.order ??= []).push(${i});`;
+    files["last.js"] = /* js */ `
+      const { load7, loadT } = await import("./out/entry.js");
+      await Promise.all([load7(), loadT()]);
+      console.log(globalThis.order.join(" "), globalThis.ran);
+    `;
+    using dir = tempDir("splitting-pending", files);
+    expect(await buildChain(String(dir), "node")).toBe(0);
+    expect(await run([nodeOrBun(), "last.js"], String(dir), env)).toEqual({
+      stdout: "0 1 2 3 4 5 6 7 108\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Graphs for Node.js that print the same with every bare import (`dropRedundantImportsForTesting: false`).
+  // c.js makes an import() of e.js while the chunk of p.js is at its imports. Node.js evaluates e.js later, when
+  // l.js is suspended at an await until e.js's import of open.js.
+  const suspend = `await new Promise(resolve => (globalThis.resume = resolve));`;
+  const suspendedChunk = {
+    "main.js": `import "./p0.js"; import { p } from "./p.js"; console.log("main", p()); globalThis.others = () => [import("./x.js"), import("./y.js"), import("./w.js")];`,
+    "e.js": `import "./open.js"; import "./p0.js"; import { p } from "./p.js"; console.log("e sees", globalThis.L); globalThis.later = () => p();`,
+    "open.js": `globalThis.resume();`,
+    "p0.js": `console.log("p0");`,
+    "p.js": `import { c } from "./c.js"; import { l } from "./l.js"; export const p = () => c + l;`,
+    "c.js": `import("./e.js"); console.log("c"); export const c = 1;`,
+    "l.js": `SUSPEND globalThis.L = "set"; console.log("l"); export const l = 1;`,
+    "x.js": `import { c } from "./c.js"; console.log(c);`,
+    "y.js": `import { l } from "./l.js"; console.log(l);`,
+    "w.js": `import "./open.js";`,
+  };
+  const midEvaluation: Record<
+    string,
+    { files: Record<string, string>; entrypoints: string[]; stdout: string; dropped: number }
+  > = {
+    // g.js evaluates x.js first and then n.js. The import of n.js stays in main.js, above the one of g.js, so the
+    // import of x.js stays above it: without it, n.js would run before x.js.
+    ImportThatStaysBetween: {
+      files: {
+        "entry.js": `await import("./main.js"); globalThis.others = () => [import("./a.js"), import("./b.js"), import("./c.js")];`,
+        "main.js": `import { g } from "./g.js"; import { n } from "./n.js"; console.log("main", g, n);`,
+        "g.js": `import { x } from "./x.js"; import { n } from "./n.js"; export const g = x + n; console.log("g");`,
+        "x.js": `export const x = 1; console.log("x");`,
+        "n.js": `export const n = 2; console.log("n");`,
+        "a.js": `import { x } from "./x.js"; console.log("a", x);`,
+        "b.js": `import { n } from "./n.js"; console.log("b", n);`,
+        "c.js": `import { g } from "./g.js"; console.log("c", g);`,
+      },
+      entrypoints: ["entry.js"],
+      stdout: "x\nn\ng\nmain 3 2\n",
+      dropped: 2,
+    },
+    // The chunk of e.js keeps its import of the chunk of l.js, which awaits, and loses the one of c.js.
+    ChunkThatAwaits: {
+      files: { ...suspendedChunk, "l.js": suspendedChunk["l.js"].replace("SUSPEND", suspend) },
+      entrypoints: ["main.js"],
+      stdout: "c\nl\np0\nmain 2\ne sees set\n",
+      dropped: 1,
+    },
+    // The same where l.js awaits the wrapper of slow.js. An import() in a CommonJS file gives its target one.
+    ChunkThatAwaitsWrappedModule: {
+      files: {
+        ...suspendedChunk,
+        "l.js": `import "./slow.js";` + suspendedChunk["l.js"].replace("SUSPEND", ""),
+        "slow.js": suspend + ` export {};`,
+        "z.js": `module.exports = () => import("./slow.js");`,
+      },
+      entrypoints: ["main.js", "z.js"],
+      stdout: "c\nl\np0\nmain 2\ne sees set\n",
+      dropped: 1,
+    },
+  };
+  for (const [name, { files, entrypoints, stdout, dropped }] of Object.entries(midEvaluation)) {
+    test.concurrent(`splitting/RedundantBareImport/SameAsWithEveryImport/${name}`, async () => {
+      using dir = tempDir("splitting-mid-evaluation", { ...files, "package.json": `{ "type": "module" }` });
+      const bareImports: number[] = [];
+      const printed: unknown[] = [];
+      for (const drop of [false, true]) {
+        const outdir = join(String(dir), drop ? "short" : "full");
+        const result = await Bun.build({
+          entrypoints: entrypoints.map(entry => join(String(dir), entry)),
+          outdir,
+          splitting: true,
+          target: "node",
+          // @ts-expect-error internal to Bun's tests
+          dropRedundantImportsForTesting: drop,
+        });
+        expect(result.logs).toEqual([]);
+        bareImports.push(bareImportsIn(await Promise.all(result.outputs.map(output => output.text()))));
+        printed.push(await run([nodeOrBun(), join(outdir, entrypoints[0])], String(dir), env));
+      }
+      expect(printed).toEqual([
+        { stdout, stderr: "", exitCode: 0 },
+        { stdout, stderr: "", exitCode: 0 },
+      ]);
+      expect(bareImports[0] - bareImports[1]).toBe(dropped);
+    });
+  }
+
+  // The chunk of y.js imports nothing from the chunk of z.js, so only the entry point's import runs z.js first.
+  const onlyTheEntryPointLoadsZ = {
+    "/main.js": `await import("./a.js"); await import("./b.js"); await import("./c.js");`,
+    "/a.js": `import { y } from "./y.js"; console.log(y > 2);`,
+    "/b.js": `import { y } from "./y.js"; console.log(y > 2);`,
+    "/c.js": `import "./z.js"; console.log("c");`,
+    "/y.js": `import "./z.js"; console.log("y"); export const y = Math.random();`,
+    "/z.js": `console.log("z");`,
+  };
+  itBundled("splitting/RedundantBareImport/KeptWhereOnlyTheEntryPointLoadsIt", {
+    files: onlyTheEntryPointLoadsZ,
+    splitting: true,
+    target: "node",
+    runtimeFiles: { "/out/package.json": `{ "type": "module" }` },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(importedChunks(api, "a")).toEqual(["bare z", "y"]);
+    },
+    run: { file: "/out/main.js", runtime: "node", stdout: "z\ny\nfalse\nfalse\nc" },
+  });
+
+  // `dropRedundantImportsForTesting: false` keeps every bare import. The files are the same where a browser loads
+  // them and where no import is redundant.
+  test.concurrent("splitting/RedundantBareImport: only chunks for Node.js with a redundant import change", async () => {
+    const graphs: Record<
+      string,
+      { files: Record<string, string>; entrypoints: string[]; target: "bun" | "node" | "browser" }
+    > = {
+      browser: { files: pagesSharingLeaf, entrypoints: ["/main.js"], target: "browser" },
+      pageOfServer: {
+        files: {
+          ...pagesSharingLeaf,
+          "/server.js": `import html from "./index.html"; console.log(typeof html);`,
+          "/index.html": `<!DOCTYPE html><html><head><script type="module" src="./main.js"></script></head><body></body></html>`,
+        },
+        entrypoints: ["/server.js"],
+        target: "bun",
+      },
+      nothingRedundant: { files: onlyTheEntryPointLoadsZ, entrypoints: ["/main.js"], target: "node" },
+      bun: { files: pagesSharingLeaf, entrypoints: ["/main.js"], target: "bun" },
+      node: { files: pagesSharingLeaf, entrypoints: ["/main.js"], target: "node" },
+    };
+    const changed: Record<string, boolean> = {};
+    for (const [name, { files, entrypoints, target }] of Object.entries(graphs)) {
+      using dir = tempDir("splitting-bare-imports", files);
+      const builds = [false, true].map(async drop => {
+        const result = await Bun.build({
+          entrypoints: entrypoints.map(entry => join(String(dir), entry)),
+          splitting: true,
+          target,
+          // @ts-expect-error internal to Bun's tests
+          dropRedundantImportsForTesting: drop,
+        });
+        expect(result.logs).toEqual([]);
+        return Promise.all(result.outputs.map(async output => [output.path, await output.text()]));
+      });
+      const [all, fewer] = await Promise.all(builds);
+      changed[name] = JSON.stringify(all) !== JSON.stringify(fewer);
+    }
+    expect(changed).toEqual({ browser: false, pageOfServer: false, nothingRedundant: false, bun: false, node: true });
+  });
+
+  // Random graphs (splitting-fuzz.ts), each bundled with every bare import and without the redundant ones: both
+  // print the same. The modules call require(). For Bun no import is left out, and the files of the two builds
+  // are the same.
+  for (const [seed, target, dropped] of [
+    [298, "bun", 0],
+    [4287, "bun", 0],
+    [27, "node", 8],
+    [178, "node", 6],
+    [4287, "node", 2],
+  ] as const) {
+    const name = dropped ? `prints the same for ${target}` : `keeps every import for ${target}`;
+    test.concurrent(`splitting/RedundantBareImport: graph ${seed} ${name}`, async () => {
+      expect(await checkRedundantImports(bunExe(), seed, target)).toEqual({
+        seed,
+        status: "ok",
+        dropped,
+        problems: [],
+      });
     });
   }
 

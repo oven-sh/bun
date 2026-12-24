@@ -1,0 +1,562 @@
+//! Which chunks an entry point's chunk need not import bare.
+//!
+//! An entry point's chunk imports every chunk that has its entry bit and runs something
+//! (`compute_cross_chunk_dependencies`). Most of them are also loaded by another import in the
+//! same list, so the list of every `import()` target that shares code with the others grows with
+//! their number. A bare import is left out here when one load of the entry point still evaluates
+//! the same chunks in the same order without it:
+//!
+//! - an import above it has already evaluated the chunk, or
+//! - the next import that stays evaluates it first, then what the list had between the two, in
+//!   that order.
+//!
+//! Both hold whatever was loaded before, as long as each loaded chunk has finished. That is so
+//! for an `import()` in Node.js, which leaves an `import()` made inside a `require()` for
+//! later. It is not so in Bun, which evaluates such an `import()` before the `require()`
+//! returns, while a chunk that the target imports can be at any of its own imports. So only a
+//! build for Node.js gets shorter lists, and a build with a file for Bun keeps every import.
+//! A `require()` in Node.js evaluates only what the file imports statically, so the chunk of
+//! an entry point that another chunk imports keeps its list too. A walk that gets to such a
+//! chunk reads that whole list.
+//!
+//! Which of two `import()`s that are pending at the same time gets evaluated first is not kept:
+//! a loader that takes one level of imports per turn finishes the shorter list sooner.
+//!
+//! The list is replayed as the module loader walks it, so the work for one entry point is in
+//! the imports of the chunks it reaches. It is given up where that is out of proportion to the
+//! bare imports that could go.
+
+use crate::mal_prelude::*;
+use bun_collections::AutoBitSet;
+use bun_sort::SortByNumber;
+
+use crate::linker_context::compute_cross_chunk_dependencies::for_each_chunk_to_import_bare;
+use crate::options::Side;
+use crate::{Chunk, LinkerContext, WrapKind, chunk};
+
+bun_core::declare_scope!(BareImports, hidden);
+bun_core::define_scoped_log!(debug, BareImports);
+
+/// The deepest that a chunk left to another import may be in the loader's walk, the entry point
+/// at 1. Node.js walks a chunk's imports recursively and overflows its stack near 760 levels on
+/// the main thread; an entry point's own imports are at level 2.
+const MAX_LOAD_DEPTH: usize = 250;
+
+const NOT_EVALUATED: u32 = u32::MAX;
+
+/// How many imports of other chunks the walk of an entry point's list may read: this many for
+/// each bare import that can go, and `WALK_VISITS` more.
+const WALK_VISITS_PER_IMPORT: u64 = 32;
+const WALK_VISITS: u64 = 256;
+/// How many imports all the tries to take the place of imports above may read: this many for
+/// each import that the first walk read and for each import of the list, and
+/// `TAKEOVER_VISITS` more. Past it, the rest of the list stays as it is.
+const TAKEOVER_VISITS_PER_VISIT: u64 = 4;
+const TAKEOVER_VISITS: u64 = 64;
+/// A try that reads more than this many imports for each chunk that it has to find is reading
+/// the imports of a chunk with many, again each time: the next try is the last.
+const TRIAL_VISITS_PER_CHUNK: u64 = 8;
+/// Its own code can be suspended: the importers that wait for it are then not the ones a
+/// finished chunk would have had.
+const MAY_AWAIT: u8 = 1 << 0;
+/// Another chunk imports it.
+const IMPORTED: u8 = 1 << 1;
+const ENTRY_POINT: u8 = 1 << 2;
+
+/// One list per node: that of `node` is `targets[starts[node]..starts[node + 1]]`.
+#[derive(Default)]
+struct Lists {
+    starts: Vec<u32>,
+    targets: Vec<u32>,
+}
+
+impl Lists {
+    #[inline]
+    fn of(&self, node: usize) -> &[u32] {
+        &self.targets[self.starts[node] as usize..self.starts[node + 1] as usize]
+    }
+}
+
+/// The chunks that one import of an entry point evaluated in `RedundantBareImports::order`,
+/// up to `end`.
+#[derive(Clone, Copy)]
+struct Segment {
+    end: u32,
+    /// The index of the import in `RedundantBareImports::list`.
+    item: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ListItem {
+    /// The import stays in the list.
+    needed: bool,
+    /// It may not take over a chunk that is before this position in `order`.
+    floor: u32,
+}
+
+/// For `BUN_DEBUG_BareImports=1`.
+#[derive(Default)]
+struct Counts {
+    entries: u64,
+    candidates: u64,
+    already_evaluated: u64,
+    evaluated_by_next: u64,
+    /// Bare imports kept, by `Kept`.
+    kept: [u64; 5],
+    visits: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Kept {
+    Imported,
+    MayAwait,
+    NotEvaluatedInOrder,
+    TooDeep,
+    OutOfBudget,
+}
+
+/// Built once per link, when the first entry point has a bare import that may be redundant.
+#[derive(Default)]
+pub(crate) struct RedundantBareImports {
+    /// Per chunk. Empty if no list may get shorter.
+    flags: Vec<u8>,
+    /// The `import` statements of each chunk that another chunk can import, in order: not those
+    /// of the chunk of an entry point that no chunk imports.
+    imports: Lists,
+    // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
+    seen: Vec<u32>,
+    position: Vec<u32>,
+    candidate_of: Vec<u32>,
+    trial_seen: Vec<u32>,
+    trial_index: Vec<u32>,
+    trial: u32,
+    trial_was_too_deep: bool,
+    list: Vec<u32>,
+    /// Per import in `list`.
+    items: Vec<ListItem>,
+    order: Vec<u32>,
+    segments: Vec<Segment>,
+    stack: Vec<(u32, u32)>,
+
+    counts: Counts,
+    /// Per entry point that `remove_from` shortened the list of, what it left, in order.
+    #[cfg(debug_assertions)]
+    decided: Vec<Option<Box<[u32]>>>,
+}
+
+impl RedundantBareImports {
+    /// Whether the chunk of an entry point may go without some of its bare imports.
+    ///
+    /// Not the chunk of an entry point that the user named: its output file has a name that
+    /// code the linker does not see can `require()`, and that can be while a chunk that the
+    /// entry point imports is at its own imports.
+    pub(crate) fn applies_to(c: &LinkerContext, chunk: &Chunk) -> bool {
+        let entry_point = chunk.entry_point.source_index() as usize;
+        c.options.drop_redundant_imports
+            && c.chunk_side(chunk) == Side::Server
+            && c.graph.files.items_entry_point_kind()[entry_point]
+                != crate::EntryPoint::Kind::UserSpecified
+    }
+
+    /// `inert`: of `inert_chunks`. `evaluation_rank`: scratch, `u32::MAX` for every chunk.
+    pub(crate) fn new(
+        c: &LinkerContext,
+        chunks: &[Chunk],
+        inert: &AutoBitSet,
+        evaluation_rank: &mut [u32],
+    ) -> RedundantBareImports {
+        // A top-level `await` in `--banner` or `--footer` is in every chunk.
+        if c.options.raw_text_module_syntax().top_level_await {
+            return RedundantBareImports::default();
+        }
+        let count = chunks.len();
+        let mut flags = vec![0u8; count];
+
+        let targets = c.graph.ast.items_target();
+        let file_flags = c.graph.meta.items_flags();
+        let parts = c.graph.ast.items_parts();
+        let import_records = c.graph.ast.items_import_records();
+        let top_level_awaits = c.graph.ast.items_top_level_await_keyword();
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            if !chunk.content.is_javascript() {
+                continue;
+            }
+            let flags = &mut flags[chunk_index];
+            if chunk.is_entry_point() {
+                *flags |= ENTRY_POINT;
+            }
+            for &source_index in chunk.files_with_parts_in_chunk.keys() {
+                // Bun runs a build that has a file for Bun, and only such a file has a
+                // `require()` of a chunk.
+                if targets[source_index as usize].is_bun() {
+                    return RedundantBareImports::default();
+                }
+                if !top_level_awaits[source_index as usize].is_empty() {
+                    *flags |= MAY_AWAIT;
+                }
+                let parts_live = &c.graph.parts_live[source_index as usize];
+                let records = import_records[source_index as usize].as_slice();
+                for (part_index, part) in parts[source_index as usize].as_slice().iter().enumerate()
+                {
+                    if !parts_live.is_set(part_index) {
+                        continue;
+                    }
+                    for &record_index in part.import_record_indices.iter() {
+                        let record = &records[record_index as usize];
+                        if record.source_index.is_valid() {
+                            // `await init_x()`
+                            let other = file_flags[record.source_index.get() as usize];
+                            if other.wrap != WrapKind::None
+                                && other.is_async_or_has_async_dependency
+                            {
+                                *flags |= MAY_AWAIT;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for chunk in chunks {
+            if let chunk::Content::Javascript(js) = &chunk.content {
+                for &other in js.imports_from_other_chunks.keys() {
+                    flags[other as usize] |= IMPORTED;
+                }
+            }
+        }
+        let mut imports = Lists {
+            starts: Vec::with_capacity(count + 1),
+            targets: Vec::new(),
+        };
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let start = imports.targets.len();
+            imports.starts.push(start as u32);
+            let chunk::Content::Javascript(js) = &chunk.content else {
+                continue;
+            };
+            if chunk.is_entry_point() {
+                if flags[chunk_index] & IMPORTED == 0 {
+                    continue;
+                }
+                // It keeps every bare import (`remove_from`).
+                let Ok(()) = for_each_chunk_to_import_bare(chunks, chunk_index, |other| {
+                    if !inert.is_set(other) {
+                        imports.targets.push(other as u32);
+                    }
+                    Ok::<(), core::convert::Infallible>(())
+                });
+            }
+            imports
+                .targets
+                .extend_from_slice(js.imports_from_other_chunks.keys());
+            if imports.targets.len() - start >= 2 {
+                Self::sort_imports(&mut imports.targets[start..], js, evaluation_rank);
+            }
+        }
+        imports.starts.push(imports.targets.len() as u32);
+
+        RedundantBareImports {
+            flags,
+            imports,
+            seen: vec![u32::MAX; count],
+            position: vec![NOT_EVALUATED; count],
+            candidate_of: vec![u32::MAX; count],
+            trial_seen: vec![0; count],
+            trial_index: vec![0; count],
+            #[cfg(debug_assertions)]
+            decided: vec![None; count],
+            ..Default::default()
+        }
+    }
+
+    /// Removes from `candidates`, the chunks that the chunk of an entry point (chunk `entry`)
+    /// would import bare, the ones that its other imports evaluate at the same point.
+    ///
+    /// A bare import stays when its chunk may be suspended at an `await`. The whole list stays
+    /// where the entry point's chunk is imported by another chunk, which can then be at its own
+    /// imports when this list is evaluated.
+    ///
+    /// `evaluation_rank`: scratch, `u32::MAX` for every chunk.
+    pub(crate) fn remove_from(
+        &mut self,
+        chunks: &[Chunk],
+        entry: usize,
+        evaluation_rank: &mut [u32],
+        candidates: &mut Vec<u32>,
+    ) {
+        if self.flags.is_empty() {
+            return;
+        }
+        let chunk = &chunks[entry];
+        self.counts.entries += 1;
+        self.counts.candidates += candidates.len() as u64;
+        if self.flags[entry] & IMPORTED != 0 {
+            self.counts.kept[Kept::Imported as usize] += candidates.len() as u64;
+            return;
+        }
+
+        let epoch = entry as u32;
+        let js = chunk.content.javascript();
+        self.list.clear();
+        self.list
+            .extend_from_slice(js.imports_from_other_chunks.keys());
+        self.list.extend_from_slice(candidates);
+        for &other in candidates.iter() {
+            // An entry point's chunk has no entry bit but its own.
+            debug_assert!(self.flags[other as usize] & ENTRY_POINT == 0);
+            self.candidate_of[other as usize] = epoch;
+        }
+
+        Self::sort_imports(&mut self.list, js, evaluation_rank);
+
+        // What the whole list evaluates, in order. Keeping an import is always right, so the
+        // work stays in proportion to the imports that can go: what a few of them would save
+        // is not worth a walk of thousands of chunks.
+        let walk_budget = WALK_VISITS_PER_IMPORT * candidates.len() as u64 + WALK_VISITS;
+        let visits_before = self.counts.visits;
+        self.order.clear();
+        self.segments.clear();
+        self.seen[entry] = epoch;
+        self.position[entry] = NOT_EVALUATED;
+        for item in 0..self.list.len() {
+            let root = self.list[item];
+            if self.seen[root as usize] == epoch {
+                continue;
+            }
+            let stop_at = visits_before + walk_budget;
+            if let Err(reason) = self.evaluate(root, epoch, stop_at) {
+                self.counts.kept[reason as usize] += candidates.len() as u64;
+                return;
+            }
+            self.segments.push(Segment {
+                end: self.order.len() as u32,
+                item: item as u32,
+            });
+        }
+        let walked = self.counts.visits - visits_before + self.list.len() as u64;
+        let budget = TAKEOVER_VISITS_PER_VISIT * walked + TAKEOVER_VISITS;
+
+        self.items.clear();
+        let mut floor = 0;
+        for &other in self.list.iter() {
+            let is_candidate = self.candidate_of[other as usize] == epoch;
+            let may_await = is_candidate && self.flags[other as usize] & MAY_AWAIT != 0;
+            self.counts.kept[Kept::MayAwait as usize] += u64::from(may_await);
+            let needed = may_await || !is_candidate;
+            // An import that stays evaluates what is left of its chunk where it is.
+            self.items.push(ListItem { needed, floor });
+            if needed {
+                floor = floor.max(self.position[other as usize] + 1);
+            }
+        }
+        // From the last import up: each one that stays takes the place of the bare imports
+        // above it whose chunks it evaluates first, in the order of the list.
+        let visits_before = self.counts.visits;
+        let mut taken_over = 0;
+        let mut was_too_deep = false;
+        let mut remaining = self.segments.len();
+        while remaining > 0 {
+            let Segment { end, item } = self.segments[remaining - 1];
+            remaining -= 1;
+            let out_of_budget = self.counts.visits - visits_before > budget;
+            if !core::mem::replace(&mut self.items[item as usize].needed, true) {
+                let reason = match (out_of_budget, was_too_deep) {
+                    (true, _) => Kept::OutOfBudget,
+                    (false, true) => Kept::TooDeep,
+                    (false, false) => Kept::NotEvaluatedInOrder,
+                };
+                self.counts.kept[reason as usize] += 1;
+            }
+            was_too_deep = false;
+            // The first of the imports above whose place this one may take.
+            let floor = self.items[item as usize].floor;
+            let lowest = match floor {
+                0 => 0,
+                _ => 1 + self.segments[..remaining].partition_point(|above| above.end < floor),
+            };
+            if out_of_budget || lowest >= remaining {
+                continue;
+            }
+            // Only the start of an import's chunks is a place to stop, and each try walks
+            // again what the one before did: twice as many imports each time.
+            let root = self.list[item as usize];
+            let mut reach = 1;
+            let from = loop {
+                let first = lowest.max(remaining.saturating_sub(reach));
+                let limit = self.segment_start(first);
+                let visits_before = self.counts.visits;
+                let from = self.evaluated_alone(root, limit, end);
+                if from > limit || first == lowest {
+                    break from;
+                }
+                let visits = self.counts.visits - visits_before;
+                reach = match visits > TRIAL_VISITS_PER_CHUNK * u64::from(end - limit) {
+                    true => usize::MAX,
+                    false => reach * 2,
+                };
+            };
+            while remaining > 0 && self.segment_start(remaining - 1) >= from {
+                remaining -= 1;
+                taken_over += 1;
+            }
+            was_too_deep = self.trial_was_too_deep && remaining > lowest;
+        }
+
+        let before = candidates.len();
+        for (&other, item) in self.list.iter().zip(&self.items) {
+            if !item.needed {
+                self.candidate_of[other as usize] = u32::MAX;
+            }
+        }
+        candidates.retain(|&other| self.candidate_of[other as usize] == epoch);
+        self.counts.evaluated_by_next += taken_over;
+        self.counts.already_evaluated += (before - candidates.len()) as u64 - taken_over;
+        #[cfg(debug_assertions)]
+        {
+            let kept = self.list.iter().zip(&self.items);
+            let kept = kept.filter(|it| it.1.needed).map(|it| *it.0);
+            self.decided[entry] = Some(kept.collect());
+        }
+    }
+
+    #[inline]
+    fn segment_start(&self, segment: usize) -> u32 {
+        match segment {
+            0 => 0,
+            _ => self.segments[segment - 1].end,
+        }
+    }
+
+    /// Puts `imports` in the order of the `import` statements of the chunk of `js`.
+    fn sort_imports(imports: &mut [u32], js: &chunk::JavaScriptChunk, evaluation_rank: &mut [u32]) {
+        for (rank, &other) in js.reached_chunks_in_order.iter().enumerate() {
+            evaluation_rank[other as usize] = rank as u32;
+        }
+        imports.sort_by_number(|&other| Chunk::cross_chunk_import_key(evaluation_rank, other));
+        for &other in js.reached_chunks_in_order.iter() {
+            evaluation_rank[other as usize] = u32::MAX;
+        }
+    }
+
+    /// Appends to `order` what an import of `root` evaluates. `Err` once `visits` is past
+    /// `stop_at`.
+    fn evaluate(&mut self, root: u32, epoch: u32, stop_at: u64) -> Result<(), Kept> {
+        self.seen[root as usize] = epoch;
+        self.position[root as usize] = NOT_EVALUATED;
+        self.stack.clear();
+        self.stack.push((root, 0));
+        while let Some(top) = self.stack.last_mut() {
+            let (importer, next) = *top;
+            top.1 += 1;
+            let Some(&other) = self.imports.of(importer as usize).get(next as usize) else {
+                self.position[importer as usize] = self.order.len() as u32;
+                self.order.push(importer);
+                self.stack.pop();
+                continue;
+            };
+            self.counts.visits += 1;
+            if self.seen[other as usize] != epoch {
+                self.seen[other as usize] = epoch;
+                self.position[other as usize] = NOT_EVALUATED;
+                self.stack.push((other, 0));
+            }
+            if self.counts.visits > stop_at {
+                return Err(Kept::OutOfBudget);
+            }
+        }
+        Ok(())
+    }
+
+    /// The least `from`, not below `limit`, for which an import of `root` evaluates exactly
+    /// `order[from..end]`, in that order, once `order[..from]` has been evaluated; `root` is
+    /// `order[end - 1]`. A chunk past `MAX_LOAD_DEPTH` counts as one that the import does not
+    /// evaluate.
+    fn evaluated_alone(&mut self, root: u32, limit: u32, end: u32) -> u32 {
+        self.trial += 1;
+        self.trial_was_too_deep = false;
+        let trial = self.trial;
+        let mut evaluated = 0;
+        self.trial_seen[root as usize] = trial;
+        self.stack.clear();
+        self.stack.push((root, 0));
+        while let Some(top) = self.stack.last_mut() {
+            let (importer, next) = *top;
+            top.1 += 1;
+            let Some(&other) = self.imports.of(importer as usize).get(next as usize) else {
+                self.trial_index[importer as usize] = evaluated;
+                evaluated += 1;
+                self.stack.pop();
+                continue;
+            };
+            self.counts.visits += 1;
+            if self.position[other as usize] < limit || self.trial_seen[other as usize] == trial {
+                continue;
+            }
+            self.trial_seen[other as usize] = trial;
+            // The entry point is not on the stack.
+            if self.stack.len() + 2 > MAX_LOAD_DEPTH {
+                self.trial_index[other as usize] = u32::MAX;
+                self.trial_was_too_deep = true;
+            } else {
+                self.stack.push((other, 0));
+            }
+        }
+
+        let mut from = end - 1;
+        while from > limit {
+            let before = self.order[from as usize - 1] as usize;
+            let after = self.order[from as usize] as usize;
+            if self.trial_seen[before] != trial
+                || self.trial_index[before] > self.trial_index[after]
+            {
+                break;
+            }
+            from -= 1;
+        }
+        from
+    }
+
+    pub(crate) fn log_counts(&self) {
+        let Counts {
+            entries,
+            candidates,
+            already_evaluated,
+            evaluated_by_next,
+            kept,
+            visits,
+        } = &self.counts;
+        debug!(
+            "{} entry points, {} bare imports, {} visits: {} already evaluated, {} evaluated by the next import; kept: {} imported or imports an entry point, {} may await, {} not evaluated in order, {} too deep, {} out of budget",
+            entries,
+            candidates,
+            visits,
+            already_evaluated,
+            evaluated_by_next,
+            kept[Kept::Imported as usize],
+            kept[Kept::MayAwait as usize],
+            kept[Kept::NotEvaluatedInOrder as usize],
+            kept[Kept::TooDeep as usize],
+            kept[Kept::OutOfBudget as usize],
+        );
+    }
+
+    /// `emitted`: the chunks that `chunk_index` imports, in statement order.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_order(&self, chunks: &[Chunk], chunk_index: usize, emitted: &[u32]) {
+        if self.flags.is_empty() {
+            return;
+        }
+        if !chunks[chunk_index].is_entry_point() || self.flags[chunk_index] & IMPORTED != 0 {
+            debug_assert_eq!(
+                emitted,
+                self.imports.of(chunk_index),
+                "the imports of chunk {chunk_index} changed after an entry point was decided by them",
+            );
+        } else if let Some(decided) = &self.decided[chunk_index] {
+            debug_assert_eq!(
+                emitted, &**decided,
+                "the imports of entry point chunk {chunk_index} are not in the order they were decided in",
+            );
+        }
+    }
+}

@@ -30,7 +30,7 @@ use crate::mal_prelude::*;
 use bun_collections::AutoBitSet;
 use bun_sort::SortByNumber;
 
-use crate::linker_context::compute_cross_chunk_dependencies::chunks_to_import_bare;
+use crate::linker_context::compute_cross_chunk_dependencies::for_each_chunk_to_import_bare;
 use crate::options::Side;
 use crate::{Chunk, LinkerContext, WrapKind, chunk};
 
@@ -239,9 +239,12 @@ impl RedundantBareImports {
                     continue;
                 }
                 // It keeps every bare import (`remove_from`).
-                let bare = chunks_to_import_bare(chunks, chunk_index);
-                let bare = bare.filter(|&other| !inert.is_set(other));
-                imports.targets.extend(bare.map(|other| other as u32));
+                let Ok(()) = for_each_chunk_to_import_bare(chunks, chunk_index, |other| {
+                    if !inert.is_set(other) {
+                        imports.targets.push(other as u32);
+                    }
+                    Ok::<(), core::convert::Infallible>(())
+                });
             }
             imports
                 .targets

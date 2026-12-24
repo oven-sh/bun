@@ -390,25 +390,26 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
     }
 }
 
-/// Every JavaScript chunk that has the entry bit of the entry point of chunk
-/// `chunk_index` and that the chunk does not import yet.
-pub(crate) fn chunks_to_import_bare<'a>(
-    chunks: &'a [Chunk],
+/// Calls `each` with every JavaScript chunk that has the entry bit of the
+/// entry point of chunk `chunk_index` and that the chunk does not import yet.
+pub(crate) fn for_each_chunk_to_import_bare<E>(
+    chunks: &[Chunk],
     chunk_index: usize,
-) -> impl Iterator<Item = usize> + 'a {
+    mut each: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
     let chunk = &chunks[chunk_index];
     let entry_point_id = chunk.entry_point.entry_point_id() as usize;
     let imported = &chunk.content.javascript().imports_from_other_chunks;
-    chunks
-        .iter()
-        .enumerate()
-        .filter(move |&(other_chunk_index, other)| {
-            other_chunk_index != chunk_index
-                && matches!(other.content, chunk::Content::Javascript(_))
-                && other.entry_bits.is_set(entry_point_id)
-                && !imported.contains(&(other_chunk_index as u32))
-        })
-        .map(|(other_chunk_index, _)| other_chunk_index)
+    for (other_chunk_index, other) in chunks.iter().enumerate() {
+        if other_chunk_index != chunk_index
+            && matches!(other.content, chunk::Content::Javascript(_))
+            && other.entry_bits.is_set(entry_point_id)
+            && !imported.contains(&(other_chunk_index as u32))
+        {
+            each(other_chunk_index)?;
+        }
+    }
+    Ok(())
 }
 
 fn compute_cross_chunk_dependencies_with_chunk_metas(
@@ -490,7 +491,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // these chunks are evaluated for their side effects too.
         if chunks[chunk_index].entry_point.is_entry_point() {
             bare_imports.clear();
-            for other_chunk_index in chunks_to_import_bare(chunks, chunk_index) {
+            for_each_chunk_to_import_bare(chunks, chunk_index, |other_chunk_index| {
                 // Nothing is used from it; skip it if loading it runs nothing.
                 let inert = match &inert {
                     Some(inert) => inert,
@@ -499,7 +500,8 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                 if !inert.is_set(other_chunk_index) {
                     bare_imports.push(other_chunk_index as u32);
                 }
-            }
+                Ok::<(), bun_alloc::AllocError>(())
+            })?;
 
             // Or if another import of this chunk evaluates it at the same point.
             if let Some(inert) = &inert

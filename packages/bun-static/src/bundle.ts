@@ -74,7 +74,9 @@ export const IMPORTS_STREAMS = "/* It imports streams. */";
 export const LOADS_OPERATORS =
   /(module|require|import)\("(node:)?(http[2s]?|stream(\/promises)?|zlib)"\)|__compiled_node_stream/;
 export const IMPORTS_OPERATORS = "/* It imports operators. */";
-export const workerName = (n: number) => `static-worker-${n}.mjs`;
+/** It goes by the path, since the bundler loads files in any order. */
+export const workerName = (file: string, entry: string) =>
+  `static-worker-${Bun.hash(relative(dirname(entry), file))}.mjs`;
 
 export interface Bundle {
   /** Without types, imports or exports. */
@@ -224,7 +226,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
           : named && resolve(dirname(path), named[2] ?? named[4] ?? named[6]);
       if (!file || !existsSync(file) || statSync(file).isDirectory()) continue;
       if (!workers.includes(file)) workers.push(file);
-      edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(workers.indexOf(file)))]);
+      edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(file, entry))]);
     } else if (text(n.callee ?? n) === "import.meta.require" && /^bun:/.test(first.value) && !isBuiltin(first.value))
       continue;
     else if (n.type === "CallExpression" && requires.has(text(n.callee)) && !isShadowed(n.callee))
@@ -414,8 +416,8 @@ class Revealer {
     return names;
   }
   addWorker = (file: string) => {
-    const { workers } = this;
-    return EMBEDDED + workerName(workers.includes(file) ? workers.indexOf(file) : workers.push(file) - 1);
+    if (!this.workers.includes(file)) this.workers.push(file);
+    return EMBEDDED + workerName(file, this.entry);
   };
   reveal(path: string, source: string, isLinked = false) {
     const { entry, workers, data } = this;

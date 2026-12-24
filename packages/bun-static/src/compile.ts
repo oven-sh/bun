@@ -683,12 +683,13 @@ async function buildEngine(
     return [virtualPath(path, realpathSync(entry)), ...(knowsPath ? [path] : [])];
   }
   const shortNames = shortNamesOfWorkers(entry, bundle);
-  for (const [n, path] of bundle.workers.entries()) {
+  for (const path of bundle.workers.toSorted()) {
     // Most are imported by a file that has their name.
     const code = readFileSync(path, "utf8");
     const isEntry = ASKS_IF_ENTRY.test(code);
-    isEntry ? unwrapped.push(path) : workers.set(workerName(n), path);
-    const name = EMBEDDED + workerName(n);
+    const wrapper = workerName(path, realpathSync(entry));
+    isEntry ? unwrapped.push(path) : workers.set(wrapper, path);
+    const name = EMBEDDED + wrapper;
     const keys = [name, ...pathsOf(path), ...shortNames.flatMap(({ key, file }) => (file === path ? key : []))];
     for (const [name, asset] of files)
       if (extname(name) === extname(path) && (await asset.text()) === code) keys.push(EMBEDDED + name);

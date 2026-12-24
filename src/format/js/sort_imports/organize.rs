@@ -351,6 +351,8 @@ struct Organizer<'a, 'o> {
     jsx_names: Vec<Vec<u8>>,
     /// The `m` of each `declare module "m"`.
     declared_modules: OnceCell<FxHashSet<&'a [u8]>>,
+    /// `None` if the scopes have all references.
+    words_outside_imports: OnceCell<Option<FxHashSet<&'a [u8]>>>,
     /// Replacements: a span of the text and its new content.
     changes: Vec<(Span, Vec<u8>)>,
     /// The comments after a multi-line comment that trails a statement. If that's replaced too, they go with it.
@@ -633,6 +635,54 @@ impl<'a> Organizer<'a, '_> {
             })
     }
 
+    /// True if `name` is a word outside the imports of a JavaScript file with types. Its scopes have no references from
+    /// them. What can be deleted with an import doesn't count, or the next run would decide differently.
+    fn may_be_named_by_type_in_javascript(&self, name: &[u8]) -> bool {
+        let words = self.words_outside_imports.get_or_init(|| {
+            let mut skipped: Vec<Span> = Vec::new();
+            for statement in self.file.body().iter() {
+                match statement.kind() {
+                    StmtKind::Import(_) => skipped.push(statement.span()),
+                    StmtKind::Module(module) => skipped.extend(
+                        (module.body().iter())
+                            .filter(|it| matches!(it.kind(), StmtKind::Import(_)))
+                            .map(|it| it.span()),
+                    ),
+                    _ => {}
+                }
+            }
+            let is_in_import = |at: u32| {
+                (skipped.get(skipped.partition_point(|it| it.end <= at)))
+                    .is_some_and(|it| it.start <= at)
+            };
+            if !self.file.is_flow()
+                && (self.file.typescript_syntax_in_javascript()).all(is_in_import)
+            {
+                return None;
+            }
+            // `/*: T */`
+            let is_code = |comment: Span| {
+                (self.file.slice(comment).strip_prefix(b"/*"))
+                    .map(<[u8]>::trim_ascii_start)
+                    .is_some_and(|it| it.starts_with(b":") || it.starts_with(b"flow-include"))
+            };
+            skipped.extend((self.comments.iter().map(|it| it.0)).filter(|it| !is_code(*it)));
+            crate::sort::sort_by_key(&mut skipped[..], |it| it.start);
+            skipped.push(Span::empty(self.text.len() as u32));
+            let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+            let (mut words, mut from) = (FxHashSet::default(), 0u32);
+            for span in skipped {
+                if from < span.start {
+                    let text = self.file.slice(Span::before(from, span));
+                    words.extend(text.split(|byte| !is_word(byte)));
+                }
+                from = from.max(span.end);
+            }
+            Some(words)
+        });
+        (words.as_ref()).is_some_and(|words| !name.is_ascii() || words.contains(name))
+    }
+
     /// `isDeclarationUsed`
     fn is_used(&self, name: Ident<'a>, statement: Stmt<'a>) -> bool {
         let Some(symbol) = Node::Stmt(statement).scope().get_name(name.name()) else {
@@ -647,6 +697,7 @@ impl<'a> Organizer<'a, '_> {
                 .any(|it| !it.is_jsx_pragma() && !is_in_namespaced_tag(it.node()))
             || self.is_referenced_in_jsdoc(name.bytes())
             || self.is_directive(name.bytes())
+            || self.may_be_named_by_type_in_javascript(name.bytes())
     }
 
     /// Solid calls the `a` of `<b use:a />`. The plugin removes its import.
@@ -1301,6 +1352,14 @@ impl<'a> Organizer<'a, '_> {
 
     /// `organizeImportsWorker`
     fn organize_imports(&mut self, old: &[Declaration<'a>]) {
+        // TypeScript can't parse Flow's `import typeof`. Combined with another import, it would become `import type`.
+        let is_typeof = |span: Span| self.file.slice(span).starts_with(b"typeof");
+        if old.iter().filter_map(Declaration::import).any(|it| {
+            (it.is_type_only() && is_typeof(it.clause_span()))
+                || (it.named().iter()).any(|it| it.is_type_only() && is_typeof(it.span()))
+        }) {
+            return;
+        }
         let mut new: Vec<NewImport<'a>> = Vec::with_capacity(old.len());
         for group in self.sorted_by_module(old) {
             let mut imports: Vec<NewImport<'a>> = group
@@ -1573,6 +1632,7 @@ pub(super) fn preprocess<'a>(
         module_comparer: Comparer::IgnoringCase,
         named_comparer: None,
         declared_modules: OnceCell::new(),
+        words_outside_imports: OnceCell::new(),
         type_order: TypeOrder::Last,
         jsx_names: Vec::new(),
         changes: Vec::new(),

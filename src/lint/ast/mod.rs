@@ -475,10 +475,14 @@ impl<'a> File<'a> {
     /// The offset of the first TypeScript-only syntax in a JavaScript file, which still parses: `a: T`, `a as T`,
     /// `class A<T> {}`, `enum A {}`.
     pub fn first_typescript_syntax_in_javascript(&self) -> Option<u32> {
+        self.typescript_syntax_in_javascript().min()
+    }
+
+    /// The offsets of all of it, in no order.
+    pub fn typescript_syntax_in_javascript(&self) -> impl Iterator<Item = u32> {
         (self.hir.diagnostics.iter())
             .filter(|it| it.kind == hir::DiagnosticKind::Js)
             .map(|it| it.start)
-            .min()
     }
 
     /// The top-level statements.

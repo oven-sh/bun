@@ -9640,6 +9640,82 @@ try {
       expect(files).toEqual(Object.fromEntries(reads.map(name => [name, jsx])));
     });
 
+    test("prettier-plugin-organize-imports: keeps the imports that only Flow types use", async () => {
+      const rest = `export type T = [A, B, C];\nexport function f(d: ?D): void {}\n`;
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "a.js": `// @flow\nimport type { A } from "a";\nimport { type B, C, unused } from "b";\nimport D from "d";\n${rest}`,
+        },
+        [],
+        { reads: ["a.js"] },
+      );
+      expect(files).toEqual({
+        "a.js": `// @flow\nimport type { A } from "a";\nimport { type B, C } from "b";\nimport D from "d";\n${rest}`,
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    test("prettier-plugin-organize-imports: another import doesn't use a name, and `typeof` stays", async () => {
+      const typeOf = `// @flow\nimport typeof A from "a";\nimport type B from "a";\nexport type T = [A, B];\n`;
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "a.js": `// @flow\nimport a from "a";\nimport { b } from "a";\nimport c from "a/c";\nb();\n`,
+          "b.js": typeOf,
+        },
+        [],
+        { reads: ["a.js", "b.js"] },
+      );
+      expect(files).toEqual({ "a.js": `// @flow\nimport { b } from "a";\nb();\n`, "b.js": typeOf });
+      expect(exitCode).toBe(0);
+    });
+
+    test.each(["typescript", "babel-ts"])(
+      "prettier-plugin-organize-imports: keeps the imports that types use in a .js file that %s parses",
+      async parser => {
+        const { files, exitCode } = await format(
+          {
+            ".prettierrc": JSON.stringify({
+              plugins: ["prettier-plugin-organize-imports"],
+              overrides: [{ files: "*.js", options: { parser } }],
+            }),
+            "a.js": `import { A, unused } from "a";\nexport function f(a: A) {}\n`,
+            "b.js": `import { A, b } from "a";\n// A\nb();\n`,
+          },
+          [],
+          { reads: ["a.js", "b.js"] },
+        );
+        expect(files).toEqual({
+          "a.js": `import { A } from "a";\nexport function f(a: A) {}\n`,
+          "b.js": `import { b } from "a";\n// A\nb();\n`,
+        });
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test("prettier-plugin-organize-imports: what goes with an unused import doesn't keep another", async () => {
+      const comment = `// @flow\nimport { A } from "a";\nexport function f(a /*: A */) {}\n`;
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": JSON.stringify({
+            plugins: ["prettier-plugin-organize-imports"],
+            overrides: [
+              { files: "b.js", options: { parser: "typescript" } },
+              { files: "c.js", options: { parser: "flow" } },
+            ],
+          }),
+          "a.js": `// @flow\nimport { a } from "a"; // like b\nimport { b } from "b";\nc();\n`,
+          "b.js": `import { a, type B } from "a";\nc.a();\n`,
+          "c.js": comment,
+        },
+        [],
+        { reads: ["a.js", "b.js", "c.js"] },
+      );
+      expect(files).toEqual({ "a.js": `// @flow\nc();\n`, "b.js": `c.a();\n`, "c.js": comment });
+      expect(exitCode).toBe(0);
+    });
+
     // TypeScript 6.0.3 follows them all. For two that extend each other, it reports the cycle and uses the options of
     // both.
     test("prettier-plugin-organize-imports: follows a chain of tsconfig.json `extends` of any length", async () => {

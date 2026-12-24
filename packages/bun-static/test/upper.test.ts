@@ -299,6 +299,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent.each(MODES)(
+    "keeps the storage of an emptied queue, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("emptied"), without, { BUN_STATIC_UPPER_HEAP: "always" });
+      expect(await run(cwd, ["./main"])).toBe("0 true 7");
+    },
+    600_000,
+  );
+
   test.concurrent(
     "keeps a symbol whose address lies across two pages",
     async () => {

@@ -278,6 +278,8 @@ OUTLINE B may_be_whole(P at, Address p) {
   return !o || (u64)at % 8 == 0 || UNTYPED(u64, at) != p || may_have_data(o) || may_have_data(at - 8 * ((u64)at - IMAGE >= 8));
 }
 OUTLINE B may_be_data(P at, Address p) {
+  // An array that "shift" has emptied may point at the end of its storage, which may be that of its page.
+  p -= UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED);
   if (P o = object_around(p)) return R_P(p) != o && (may_have_data(o) || may_have_data(at - 8));
   // A piece of text in a frame or a variable has no tag.
   return (u64)at - HEAP >= UPPER_END - HEAP || TAG(at - 8) - 1 < std::max(program.tags, 255u);

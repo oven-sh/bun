@@ -104,34 +104,53 @@ const WEAKLY = "an object or a non-registered symbol";
 
 /** So many objects of the engine are simply kept, which takes no requests. */
 let lastingHosts = 256;
-/** The others keep theirs until the end of the turn in which they have asked for it. */
-let askers;
+/** For the others, a link asks the engine. It keeps the answer until time or new links have paid for asking again. */
+let [heldLinks, latestLink, newLinks] = [[], undefined, 0];
+/** The most that were held since the last review, and how many take a collection. The delay is 0 while one is due. */
+let [mostLinks, linkLimit, linkDelay] = [0, 0, 10];
+function linkTo(target) {
+  "use shared";
+  if (latestLink?.target === target) return latestLink;
+  if (16 * ++newLinks > heldLinks.length) releaseLinks(true);
+  const link = { ask: engine("weaken", target), target };
+  return (holdLink(link, target), (latestLink = link));
+}
+function holdLink(link, target) {
+  "use shared";
+  if (target === undefined) return ((linkLimit = $max(linkLimit - 2, 0)), (link.ask = undefined));
+  $push(heldLinks, link);
+  mostLinks = $max(mostLinks, heldLinks.length);
+  if (mostLinks > 16 && linkDelay) (setTimeout(reviewLinks, linkDelay).unref(), (linkDelay = 0));
+  return (link.target = target);
+}
+/** A target has to stay for the rest of a job that has seen it. The engine sees to that once it has been asked. */
+function releaseLinks(isAmidJob) {
+  "use shared";
+  const links = heldLinks;
+  [heldLinks, newLinks] = [[], 0];
+  for (const link of links) (isAmidJob && $call(link.ask, undefined), (link.target = undefined));
+}
+/** If the program keeps looking at all of its references, no other collection would come while they are released. */
+function reviewLinks() {
+  const start = $c_sys_clock(1);
+  releaseLinks(false);
+  if (mostLinks > linkLimit + 256) (engine("collect"), (linkLimit = 2 * mostLinks));
+  [mostLinks, linkDelay] = [0, 10 + $min(mostLinks / 100 + 10 * ($c_sys_clock(1) - start), 5000)];
+}
 class WeakRef {
   #watch;
   #kept;
-  #ask;
+  #link;
   constructor(target) {
     $runtimeOnly();
     if (!canBeWeak(target)) throwTypeError(`First argument to WeakRef should be ${WEAKLY}`);
-    if ($is(target, "host") && lastingHosts-- <= 0) this.#ask = engine("weaken", target);
+    if ($is(target, "host") && lastingHosts-- <= 0) this.#link = linkTo($any(target));
     else this.#kept = isTraced(target) ? (this.#watch = watchTarget($any(target))).ticket : $any(target);
   }
-  static #fetch(ref) {
-    const target = ref.#ask();
-    if (target === undefined) return void (ref.#watch = $any({ at: -1 }));
-    if (!askers) ((askers = []), setImmediate(WeakRef.#release));
-    return ($push(askers, ref), (ref.#kept = target));
-  }
-  static #release() {
-    for (const ref of askers) ref.#kept = undefined;
-    askers = undefined;
-  }
   deref() {
-    return !this.#watch
-      ? (this.#kept ?? WeakRef.#fetch(this))
-      : this.#watch.at < 0
-        ? undefined
-        : weakTargets[this.#watch.at];
+    if (this.#watch) return this.#watch.at < 0 ? undefined : weakTargets[this.#watch.at];
+    const link = this.#link;
+    return link ? (link.target ?? (link.ask && holdLink(link, $call(link.ask, undefined)))) : this.#kept;
   }
 }
 class FinalizationRegistry {
@@ -179,7 +198,7 @@ for (const C of [WeakRef, FinalizationRegistry])
 function collectTargets(collector, isFull) {
   $runtimeOnly();
   // Once the engine has code, its own collections take no wrappers.
-  if (isFull && engineLeads) engine("collect");
+  if (isFull && engineLeads) (releaseLinks(true), engine("collect"));
   const size = engineLeads ? forward(collector, undefined, isFull) : 0;
   if (isFull && !watches.length) $c_collect_all();
   return (dropTargets(), size + 32768 * $c_dyn_used_pages());

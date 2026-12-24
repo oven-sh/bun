@@ -104,4 +104,33 @@ describe.concurrent
       const result = () => kept.every((o, n) => refs[1000 * n].deref() === o);`;
     await expectLittleMemory(flag, setup, ["refs.push(new WeakRef(same(make(n))))"], 350);
   }, 600_000);
+
+  const MAKE = `const make = (0, eval)("/* bun:jsc */ n => [new Uint8Array(63000).fill(n)]" + process.argv[2].slice(1));`;
+  test("looking at all WeakRefs in each turn does not keep the objects of the engine", async () => {
+    const setup = `${MAKE} const refs = new Set(), result = () => refs.size < 16000;
+      function sweep() {
+        for (const ref of refs) ref.deref() || refs.delete(ref);
+      }`;
+    await expectLittleMemory(flag, setup, ["(n % 100 || sweep(), refs.add(new WeakRef(make(n))))"], 700);
+  }, 600_000);
+
+  // In parts, a target that has been seen stays until a timer has run.
+  test.skipIf(flag.endsWith("inference"))(
+    "a loop of promise jobs does not keep the targets that it has seen",
+    async () => {
+      const setup = `${MAKE} async function result(sum = 0) {
+        for (let n = 0; n < 16000; n++) sum += await new WeakRef(make(n)).deref().length;
+        return sum;
+      }`;
+      await expectLittleMemory(flag, setup, ["n"], 450);
+    },
+    600_000,
+  );
+
+  test("deref() does not keep the loop alive", async () => {
+    const setup = `${MAKE} const kept = [], refs = [], result = () => refs.length;
+      let rounds = 0;
+      process.on("beforeExit", () => (rounds++ || refs.some((ref, n) => ref.deref() !== kept[n])) && process.exit(1));`;
+    await expectLittleMemory(flag, setup, ["n < 400 && refs.push(new WeakRef((kept[n] = make(n))))"], 200);
+  }, 600_000);
 });

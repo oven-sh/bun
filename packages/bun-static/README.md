@@ -666,7 +666,7 @@ In a program that is open or in parts:
   A string above the limit throws as it crosses. A script's `instanceof` throws for a static bound function. If `new.target` has no `prototype`, an instance may not get the one that it gets in Bun.
   **`node:vm` is not a security boundary, and the bridge has had no human review as one.** Do not run untrusted code in it.
 - **Differs silently:** the generators of inner functions that are only called share a prototype.
-  Without the system library, a `WeakRef` keeps a symbol, and the first 256 for objects of the engine keep those. Most built-ins, and the engine, go on with the original of a replaced built-in of the language.
+  Without the system library, a `WeakRef` keeps a symbol, and the first 256 for objects of the engine keep those, as may a few of the latest. Most built-ins, and the engine, go on with the original of a replaced built-in of the language.
 - **Throws a `TypeError` where Bun does not:** changing a member of a built-in in a way that the build did not foresee, if the program also reads it by name. A program in parts may change any.
   So may an asynchronous generator with a prototype of another kind, unless the program is in parts and that came by `setPrototypeOf`.
 - An array with a fixed layout, or a typed array of a known kind, only sees those changes to its prototypes or its `length` that the build has foreseen. None sees a replaced `length` of a built-in prototype.

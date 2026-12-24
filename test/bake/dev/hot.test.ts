@@ -1,7 +1,9 @@
 // Hot tests ensure that the `import.meta.hot` interface is functional
 import { expect } from "bun:test";
 import { renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("import.meta.hot.accept basic", {
   files: {

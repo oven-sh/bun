@@ -5635,9 +5635,6 @@ impl<'a> Resolver<'a> {
             .package_json
             .or_else(|| parent.and_then(|parent_| parent_.package_json_for_module_type));
 
-        // A directory is cached even if its tsconfig.json fails to load.
-        let mut loaded = Ok(());
-
         // Record if this directory has a tsconfig.json or jsconfig.json file
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
@@ -5671,7 +5668,8 @@ impl<'a> Resolver<'a> {
                 // one that reads another in its place.
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                loaded = self.load_tsconfig(tsconfigpath, fd).map(|mut tsconfig| {
+                // A cycle, or too long a chain, leaves the directory with the configuration around it.
+                if let Ok(mut tsconfig) = self.load_tsconfig(tsconfigpath, fd) {
                     if let Some(tsconfig) = tsconfig.as_deref_mut()
                         && !info.abs_real_path.is_empty()
                     {
@@ -5687,7 +5685,7 @@ impl<'a> Resolver<'a> {
                         _ => &*Box::leak(it),
                     });
                     info.enclosing_tsconfig_json = info.tsconfig_json;
-                });
+                }
             }
         }
 
@@ -5705,8 +5703,7 @@ impl<'a> Resolver<'a> {
         }
 
         // If another thread cached the directory meanwhile, the value with a package ID wins.
-        let info = self.dir_cache.put(result, info, package_id.is_some())?;
-        loaded.map(|()| info)
+        Ok(self.dir_cache.put(result, info, package_id.is_some())?)
     }
 
     /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.
@@ -5754,6 +5751,9 @@ impl<'a> Resolver<'a> {
             let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
             while !current.extends.is_empty() {
                 let extended = resolve_keeping_sep(&[&current.abs_path, b"..", &current.extends]);
+                if (parent_configs.iter().chain([&current])).any(|it| *extended == *it.abs_path) {
+                    return Err(crate::Error::UnreadableConfig);
+                }
                 let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
                     Ok(v) => v,
                     Err(err) => {

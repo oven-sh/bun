@@ -182,7 +182,7 @@ const values = Bun.JSONL.parse(input);
 
 ## Performance notes
 
-- **ASCII fast path**: Bun parses pure ASCII input directly without copying, using a zero-allocation `StringView`.
+- **ASCII fast path**: Bun parses pure ASCII input as 8-bit text, without converting it to UTF-16.
 - **UTF-8 support**: Bun decodes non-ASCII `Uint8Array` input to UTF-16.
 - **BOM handling**: Bun automatically skips a UTF-8 BOM (`0xEF 0xBB 0xBF`) at the start of a `Uint8Array`.
 - **Pre-built object shape**: The result object from `parseChunk` uses a cached structure for fast property access.

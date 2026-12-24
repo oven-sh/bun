@@ -810,6 +810,20 @@ group("large programs", () => {
       }),
     ),
   );
+  for (const size of [0, 2])
+    agrees(
+      `a class that is assigned has left its dead zone, with ${size} MB`,
+      [USUAL, SEALED],
+      large(
+        size,
+        lazy({
+          "a.mjs": `import "p";`,
+          "node_modules/p/index.mjs": `function read() { return A; } ${tried("read()")}
+        class A extends Map { static a = [1].at(0); }
+        [A] = [null]; console.log(read());`,
+        }),
+      ),
+    );
   test("what takes the linker is reported", async () => {
     const files = large(17, {
       "main.mjs": `import "./a.cjs";`,

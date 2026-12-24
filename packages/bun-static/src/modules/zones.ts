@@ -81,6 +81,17 @@ function isInLoopOfFunction(n: Node) {
   return isInLoop && !!n;
 }
 
+/** In any scope. */
+function assignedIn(statements: Node[]) {
+  const names = new Set<string>();
+  for (let nodes = [...statements], n; (n = nodes.pop());) {
+    if (/^(AssignmentExpression|Update|For[IO])/.test(n.type))
+      for (const { name } of boundNames(n.left ?? n.argument)) names.add(name);
+    for (const child of children(n)) nodes.push(child);
+  }
+  return names;
+}
+
 export class DeadZones {
   #levels: TopLevel[] = [{ variables: new Map(), steps: [] }];
   #trees = new Map<Code, Node>();
@@ -211,10 +222,12 @@ export class DeadZones {
       throw error;
     }
     const add = (at: number, lexical: Lexical) => found.getOrInsert(own.lineAt(at), []).push(lexical);
+    let assigned: Set<string> | undefined;
     for (const statement of statements) {
       const s = statement.declaration ?? statement;
       if (/^(Call|New)Expression$/.test(s.type)) add(statement.start, { name: "default" });
-      if (s.id && isClass(s) && !isHoistedClass(s)) add(s.id.start, { name: s.id.name, isObject: true });
+      if (s.id && isClass(s) && !isHoistedClass(s))
+        add(s.id.start, { name: s.id.name, isObject: !(assigned ??= assignedIn(statements)).has(s.id.name) });
       for (const { id, init } of /^(let|const)$/.test(s.kind) ? s.declarations : [])
         for (const { name, start } of init ? boundNames(id) : [])
           add(start, {

@@ -23,6 +23,18 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, "vite").stdout).toBe("pass");
   });
+  test.each([[["--conditions=custom"]], [["--conditions", "other", "--conditions", "custom"]]])(
+    "resolves with %j",
+    flags => {
+      using temp = tempDir("fake-node", {
+        "index.js": "console.log(require('dep'))",
+        "node_modules/dep/package.json": '{"exports":{"custom":"./custom.js","default":"./default.js"}}',
+        "node_modules/dep/custom.js": "module.exports = 'custom'",
+        "node_modules/dep/default.js": "module.exports = 'default'",
+      });
+      expect(fakeNodeRun(temp, [...flags, "index.js"]).stdout).toBe("custom");
+    },
+  );
   test("can run a script named run.js", () => {
     using temp = tempDir("fake-node", {
       "run.js": "console.log('pass')",

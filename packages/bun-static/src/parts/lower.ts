@@ -33,9 +33,9 @@ import {
   type Scope,
   type Var,
 } from "../scope";
-import { OWN_BODY, SYSTEM_BODY } from "../system";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
+import { OWN_BODY, SYSTEM_BODY } from "../system";
 import { mayBeDeclared, type Struct } from "./annotations";
 import { breachIn } from "./breaches";
 import { operandsOfCopy } from "./copies";

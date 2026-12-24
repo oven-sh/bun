@@ -313,7 +313,7 @@ function isAmongMany() {
   if (answered + pending >= 4) return overlaps > 255 || ++overlaps > 128;
   return overlaps > 0 && --overlaps > 240;
 }
-const [FIRST, AMONG_MANY] = [32, 128];
+const [FIRST, AMONG_MANY, BESIDE_OTHERS] = [32, 128, 256];
 function deliverFirst(reply) {
   const callback = firstCallback;
   ((firstCallback = undefined), (answered = 0));
@@ -331,7 +331,10 @@ function request(name, call, callback) {
   areInline ??= $sys.filesAreInline();
   const follows =
     changing.size && changing.has(file) && (!areInline || CHANGES.test(name) || /^read(File|Part)/.test(name));
-  const news = (answered ? 0 : FIRST) | (!areInline && isAmongMany() ? AMONG_MANY : 0);
+  const news =
+    (answered ? 0 : FIRST) |
+    (answered + pending > 1 ? BESIDE_OTHERS : 0) |
+    (!areInline && isAmongMany() ? AMONG_MANY : 0);
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
   if (reply) return deliver(callback, reply);
   let changes;

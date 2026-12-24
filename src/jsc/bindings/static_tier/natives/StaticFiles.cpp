@@ -170,6 +170,13 @@ static String textOf(Bytes bytes, StringView encoding)
     return std::get<String>(std::get<List>(fileJob("decode", { 0, encoding, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0].held);
 }
 
+// Of the last that was read. To fetch a larger one from another core takes the loop as long as to read it.
+static std::atomic<bool> wasFileSmall;
+static void noteSize(size_t size)
+{
+    if (bool isSmall = size < 32 << 10; wasFileSmall.load(std::memory_order_relaxed) != isSmall)
+        wasFileSmall.store(isSmall, std::memory_order_relaxed);
+}
 // Whether the loop can decode a room, which saves a copy of the text.
 static thread_local bool leavesDecoding;
 // Replies with all of a regular file, if it has just that size. That is its text if ASCII or UTF-8 will do, and otherwise its bytes.
@@ -180,6 +187,7 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     // Any other text would be copied all the same.
     static std::atomic<bool> wasASCII = true;
     bool isLarge = size > 256 << 10;
+    noteSize(size);
     // With room to find out that there is more.
     auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > 16 << 20) ? Loop::askForRoom(size + 1, isForText) : nullptr;
     RefPtr<StringImpl> storage;
@@ -437,6 +445,7 @@ static Value cachedContent(const Argument& file, StringView encoding)
     int fd = path.contains('\0') ? -1 : openCached(path.c_str(), size);
     if (fd < 0)
         return fd == -ENOENT ? failure("open"_s, path, fd) : Value();
+    noteSize(size);
     std::span<Latin1Character> characters;
     RefPtr storage = StringImpl::tryCreateUninitialized(size, characters);
     if (!storage)
@@ -612,13 +621,14 @@ static bool fileIsCached(std::string path)
     struct statx s;
     return !cachedStatus(path.c_str(), true, s);
 }
+extern "C" unsigned Bun__StaticTier__threadCount();
 // As in files.js and bunfile.js. They come with the use.
-constexpr int First = 32, EvenInServers = 64, AmongMany = 128;
+constexpr int First = 32, EvenInServers = 64, AmongMany = 128, BesideOthers = 256;
 // Takes the use in front of the arguments of fileJob, and returns nothing if that has to be given to a thread.
 static Value fileTry(Arguments given)
 {
     RELEASE_ASSERT(given.size() > 4);
-    int use = given[0].as<int>() & ~(First | EvenInServers | AmongMany);
+    int use = given[0].as<int>() & ~(First | EvenInServers | AmongMany | BesideOthers);
     prepare(given[2]);
     auto name = given[1].text;
     bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
@@ -633,6 +643,11 @@ static Value fileTry(Arguments given)
             return reply;
         }
         triesCache = false;
+    } else if (static int crowding; !areInline && !(given[0].as<int>() & EvenInServers)) {
+        // The loop is what limits a busy server.
+        crowding = std::clamp(crowding + (given[0].as<int>() & BesideOthers ? 1 : -1), 0, 256);
+        if (crowding > 128 && wasFileSmall.load(std::memory_order_relaxed) && Bun__StaticTier__threadCount() > 2)
+            return {};
     }
     int flags = name == "readFile"_s || name == "open"_s || name == "writeFile"_s || name == "appendFile"_s ? given[4].as<int>() : 0;
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s

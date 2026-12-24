@@ -990,6 +990,7 @@ INLINE B is_too_long(JSValue x) {
   return UNLIKELY(bytes) && !program_has_room(bytes);
 }
 static void put_gift(JSValue);
+static B is_tree(JSValue);
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
@@ -1395,6 +1396,7 @@ BINDING(give) {
   if (ARGUMENT(0).isObject()) JSC::gcProtect(BRIDGE.gift = JSC::asObject(ARGUMENT(0)));
   return ARGUMENT(0);
 }
+BINDING(isTree) { return JSC::jsBoolean(is_tree(ARGUMENT(0))); }
 BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()); }
 BINDING(advance) { return advance_stream(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
 // Takes the "next" of a form's iterators, and how many entries may cross as copies.
@@ -1721,7 +1723,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
-  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
+  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release)
 #undef X

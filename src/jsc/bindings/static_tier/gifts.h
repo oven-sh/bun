@@ -37,7 +37,7 @@ NO_ROOT B gifts_may_come_back;
 static void host_expect_returns(void) { gifts_may_come_back = true; }
 // A gift is the end of its message.
 struct GiftWriter {
-  struct Holder { JSObject* list; u32 length, left, cleared = 0, portions = 0; };
+  struct Holder { JSObject* list; u32 length, left, cleared = 0, portions = 0; B has_keys = false; };
   // Without a key, it has an index. The root keeps all of these alive.
   struct Member { StringImpl* key; JSValue value; u32 index; };
   JSValue root;
@@ -48,17 +48,20 @@ struct GiftWriter {
   WTF::Vector<Holder, 16> holders {};
   // What is left of the records among the holders, backwards.
   WTF::Vector<Member, 32> members {};
+  // The same for the keys of those that have been taken apart. Their values are a list.
+  WTF::Vector<String> keys {};
+  B has_collected = false, has_new_garbage = false;
 
   ALWAYS_INLINE static void start(Gift kind) { put(GIFT_TAG), put(kind); }
   ALWAYS_INLINE B start_holder(Gift kind, JSObject* list, u32 count) {
     Bridge::Item items[] = { { GIFT_TAG, 0 }, { (f64)kind, 0 }, { (f64)count, 0 } };
     if (UNLIKELY(holders.size() >= GIFT_LEVELS)) start(holders.size() == GIFT_LEVELS ? Gift::Deep : Gift::Started), put(kind), put(0), put(count);
     else BRIDGE.incoming.append(std::span<const Bridge::Item, 3>(items));
-    return holders.append(Holder { list, count, count }), true;
+    return holders.constructAndAppend(list, count, count), true;
   }
   ALWAYS_INLINE B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
     if (UNLIKELY(members.size() % GIFT_PORTION == GIFT_PORTION - 1) && !has_memory_for(2 * room)) return false;
-    return x && !(key && key->isSymbol()) && (room += 48 + room_for_text(key ? key->length() : 100, false) + room_for_member(x), members.tryAppend(Member { key, x, index }));
+    return x && !(key && key->isSymbol()) && (room += 48 + room_for_text(key ? key->length() : 100, false) + room_for_member(x), members.tryConstructAndAppend(key, x, index));
   }
   NEVER_INLINE B add_members_slowly(JSObject* o, u64& room) {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
@@ -83,8 +86,34 @@ struct GiftWriter {
     o->structure()->forEachProperty(o->vm(), [&](auto& entry) { return is_plain = !entry.attributes() && add_member(entry.key(), o->getDirect(entry.offset()), 0, room); });
     return is_plain;
   }
+  // If memory is short, a large record is emptied, so that the engine can free its table at once, and each key as the program gets it.
+  NEVER_INLINE B take_apart(JSObject* o) {
+    auto& vm = o->vm();
+    u64 count = 0, room = 0, bytes = 16ul * o->structure()->outOfLineSize();
+    if (gifts_may_come_back || as_compiled(o) || JSC::hasIndexedProperties(o->indexingType()) || !is_much_memory(4 * bytes)) return false;
+    auto lacks_room = [&] { i64 left = Natives::Memory::measure(bytes).left; return left > 0 && left < (i64)bytes * 5 / 4; };
+    // The parser has just dropped its smaller tables.
+    if ((STRESSING || lacks_room()) && !std::exchange(has_collected, true)) collect_engine();
+    if (lacks_room()) return false;
+    B is_plain = true;
+    o->structure()->forEachProperty(vm, [&](auto& entry) {
+      count++, room += room_for_text(entry.key()->length(), entry.key()->is8Bit()) + room_for_member(o->getDirect(entry.offset())) + 32;
+      return is_plain = !entry.attributes() && !entry.key()->isSymbol();
+    });
+    if (!is_plain || !budget.take(room, true) || BRIDGE.realm->isHavingABadTime()) return false;
+    auto* values = JSC::JSArray::tryCreate(vm, BRIDGE.realm->originalArrayStructureForIndexingType(JSC::ArrayWithContiguous), count);
+    if (!values || !keys.tryGrow(keys.size() + count)) return false;
+    u32 n = 0;
+    o->structure()->forEachProperty(vm, [&](auto& entry) { return values->setIndexQuickly(vm, n++, o->getDirect(entry.offset())), keys[keys.size() - n] = entry.key(), true; });
+    auto* empty = JSC::JSFinalObject::createStructure(vm, BRIDGE.realm, JSC::jsNull(), o->structure()->inlineCapacity());
+    for (n = 0; n < empty->inlineCapacity(); n++) o->locationForOffset(n)->clear();
+    o->nukeStructureAndSetButterfly(vm, o->structureID(), nullptr), o->setStructure(vm, empty), o->putDirect(vm, vm.propertyNames->value, values);
+    return start_holder(Gift::Record, values, count), has_new_garbage = holders.last().has_keys = true;
+  }
+  NEVER_INLINE void add_next_key(void) { put_text(keys.takeLast(), false), budget.spent += 80; }
   ALWAYS_INLINE B start_record(JSObject* o) {
     if ((o->type() != JSC::FinalObjectType && !as_compiled(o)) || o->getPrototypeDirect() != BRIDGE.realm->objectPrototype()) return false;
+    if (UNLIKELY(o->structure()->maxOffset() > (i32)(STRESSING ? 80 : GIFT_PORTION)) && take_apart(o)) return true;
     u64 first = members.size(), room = 0;
     if (!add_members(o, room) || !budget.take(room)) return members.shrink(first), false;
     return std::reverse(members.begin() + first, members.end()), start_holder(Gift::Record, nullptr, members.size() - first);
@@ -123,6 +152,16 @@ struct GiftWriter {
       BRIDGE.incoming.append(Bridge::Item { (f64)bytes_behind(o), (P)(buffer ? buffer->impl()->data() : uncheckedDowncast<JSC::JSArrayBufferView>(o)->vector()) });
     } else put_value(x);
   }
+  ALWAYS_INLINE static void add_number(f64 number) {
+    Bridge::Item items[] = { { (f64)Tag::Number, 0 }, { number, 0 } };
+    BRIDGE.incoming.append(std::span<const Bridge::Item, 2>(items));
+  }
+  // The parsers do not make atoms of the short values that recur.
+  static void add_shared(JSValue x) {
+    auto* text = x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr;
+    if (!text || text->length() - 2 >= 15 || !text->is8Bit() || text->isAtom()) return put_value(x);
+    put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, shared_short_text((P)memcpy(std::array<char, 16>().data(), text->span8().data(), text->length()), text->length()) });
+  }
   // If memory is short, long lists lose what the program has read, so that the engine's collector can take that.
   void clear_sent(void) {
     is_short = is_much(std::max(budget.bytes, engine_size()));
@@ -142,11 +181,11 @@ struct GiftWriter {
     // The root and the message keep these alive.
     struct { StringImpl* key; P text; } recent[16] {};
     do {
-      if (x.isObject() ? add(x) : put_value(x); UNLIKELY(sent)) budget.spent += room_for_member(x);
+      if (x.isObject() ? add(x) : x.isNumber() ? add_number(x.asNumber()) : UNLIKELY(is_frugal) ? add_shared(x) : put_value(x); UNLIKELY(sent)) budget.spent += room_for_member(x);
       while (holders.size() && !holders.last().left) holders.removeLast();
       if (holders.isEmpty()) return JSC::ensureStillAliveHere(root), JSValue();
       Holder& holder = holders.last();
-      if (u32 n = holder.length - holder.left--; holder.list) x = holder.list->getIndexQuickly(n);
+      if (u32 n = holder.length - holder.left--; holder.list) UNLIKELY(holder.has_keys) ? add_next_key() : void(), x = holder.list->getIndexQuickly(n);
       else {
         Member member = members.takeLast();
         if (auto& last = recent[(n + 5 * holders.size()) % std::size(recent)]; member.key && last.key == member.key) BRIDGE.incoming.append(Bridge::Item { 0, last.text });
@@ -157,6 +196,31 @@ struct GiftWriter {
     return sent += BRIDGE.incoming.size(), start(Gift::More), x;
   }
 };
+// Whether no object is in it twice. It takes a bit for each.
+static B is_tree(JSValue root) {
+  WTF::HashMap<u64, std::unique_ptr<std::bitset<1024>>> seen;
+  std::pair<u64, std::bitset<1024>*> last {};
+  GiftWriter walk { root };
+  WTF::Vector<JSObject*, 32> waiting;
+  auto add = [&](JSValue x) { return x && x.isObject() ? waiting.append(JSC::asObject(x)) : void(), true; };
+  for (add(root); waiting.size() || walk.holders.size();) {
+    if (waiting.isEmpty()) {
+      auto& holder = walk.holders.last();
+      holder.left ? (void)add(holder.list->tryGetIndexQuickly(--holder.left)) : walk.holders.removeLast();
+      continue;
+    }
+    JSObject* o = waiting.takeLast();
+    if (u64 block = (u64)o / 16 / 1024; block != last.first) last = { block, seen.ensure(block, [] { return std::make_unique<std::bitset<1024>>(); }).iterator->value.get() };
+    if (!(*last.second)[(u64)o / 16 % 1024].flip()) return false;
+    if (JSC::isJSArray(o)) {
+      if (count_of_elements(o) > o->getVectorLength()) return false;
+      walk.holders.append(GiftWriter::Holder { o, 0, o->getArrayLength() });
+    } else if (!as_compiled(o) && !JSC::hasIndexedProperties(o->indexingType())) o->structure()->forEachProperty(o->vm(), [&](auto& entry) { return add(o->getDirect(entry.offset())); });
+    else if (u64 room = 0; !walk.add_members(o, room)) return false;
+    while (walk.members.size()) add(walk.members.takeLast().value);
+  }
+  return JSC::ensureStillAliveHere(root), true;
+}
 static struct RestOfGift { GiftWriter writer; JSValue next; }* rest_of_gift;
 static void drop_rest_of_gift(void) {
   if (rest_of_gift) JSC::gcUnprotect(rest_of_gift->writer.root), delete std::exchange(rest_of_gift, nullptr);
@@ -169,6 +233,7 @@ static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
     start_message(), rest_of_gift->writer.clear_sent();
+    if (UNLIKELY(std::exchange(rest_of_gift->writer.has_new_garbage, false)) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
     if (UNLIKELY(is_engine_pressed) || (STRESSING && stress.seed > 1 && !stress.below(4 + (BRIDGE.turns + rest_of_gift->writer.sent) / 256))) {
       auto level = (collect_engine(), Natives::Memory::measure(0));
       is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.left > 0 && level.left < level.reserve / 2;

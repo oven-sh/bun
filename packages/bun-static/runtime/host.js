@@ -300,7 +300,6 @@ function receiveOtherGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
-  if (__mentions.writesInEngine) $c_host_expect_returns();
   if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
     const promise = newPromise();
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
@@ -593,6 +592,7 @@ const replyAboutKey = (request, count) => {};
 function awaitEngine() {
   "use reserve";
   "use shared";
+  if (__mentions.writesInEngine) $c_host_expect_returns();
   for (;;) {
     beforeSwitch();
     $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));

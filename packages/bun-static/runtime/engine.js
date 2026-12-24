@@ -1522,12 +1522,7 @@ function bridge(roots, units, open) {
   let stepInForm;
   for (const f of __givers || []) addGivers([f?.name === "FormData" ? (stepInForm = new f().keys().next) : f], 0);
   /** An alias of YAML is the same object again. */
-  function isTree(root) {
-    const seen = new Set([root]);
-    for (const o of Object(root) === root ? seen : [])
-      for (const x of Object.values(o)) if (Object(x) === x && seen.size === seen.add(x).size) return false;
-    return true;
-  }
+  const { isTree } = binding;
   const give = (f, result) =>
     (f === stepInForm ? !copiesEntry(result) : __givers.includes(f) && f === Bun.YAML.parse && !isTree(result))
       ? result

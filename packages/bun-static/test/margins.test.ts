@@ -10,13 +10,14 @@ const LIMITS = {
   margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220 },
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
   chunks: { chunks: 280, others: 0 },
+  gifts: { keys: 460, indices: 400, members: 0, records: 0, yaml: 0 },
   sharing: { lifetimes: 0 },
   trays: { changes: 0, columns: 270, kinds: 280, escaped: 470, listed: 250 },
 };
 /** Where only some kinds of programs have one. */
 const OWN_LIMITS: Record<string, Record<string, number>> = {
   inference: { cookies: 145, json5: 300 },
-  parts: { text: 195, matches: 155 },
+  parts: { text: 195, matches: 155, records: 370 },
   "parts,closed": { text: 195 },
 };
 const sourceOf = (name: string) => join(import.meta.dir, "scarcity", name + ".mjs");

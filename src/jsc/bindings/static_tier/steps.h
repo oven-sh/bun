@@ -818,7 +818,7 @@ SHORTCUT(promise) {
   NEED(new_target() == f && can_call(a));
   auto [promise, resolve, reject] = new_resolvers();
   call_in_frame<PROMISE_FRAME, 2>(a, 0, resolve, reject);
-  if (*throwing) call<1>(reject, 0, part_catch());
+  if (*throwing && !is_stopping()) call<1>(reject, 0, part_catch());
   PROPAGATE;
   return promise;
 }

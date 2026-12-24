@@ -2840,9 +2840,13 @@ const rejectionOf = promise => promise.$$reason;
 const setRejection = (promise, reason) => void (promise.$$reason = reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
+/** A timeout of node:vm passes the handlers of the prelude too. */
+function passTimeout(reason) {
+  "use inline";
+  if (reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+}
 function rejectPromise(promise, reason) {
-  // A timeout of node:vm passes the handlers of the prelude too.
-  if (__open && reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+  if (__open) passTimeout(reason);
   if (__open) noteRejection(promise, reason);
   setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
@@ -2905,6 +2909,7 @@ function callAwaitedThen(promise, then, thenable, enter) {
   try {
     $call(then, thenable, value => void (done || ((done = true), resolveAwaited(promise, value, enter))), reject);
   } catch (error) {
+    if (__open) passTimeout(error);
     reject(error);
   }
 }
@@ -2952,6 +2957,7 @@ function execute(promise, executor) {
   try {
     executor(value => void (once() && resolvePromise(promise, value)), reject);
   } catch (error) {
+    if (__open) passTimeout(error);
     reject(error);
   }
 }

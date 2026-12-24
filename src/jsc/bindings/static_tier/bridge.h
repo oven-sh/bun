@@ -1160,8 +1160,12 @@ static void* serve(void) {
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
   // A script of node:vm has timed out. The static frames above it cannot be skipped, so each request throws until they have returned.
-  if (exception && !scope.clearExceptionExceptTermination())
-    return engineStack = waiting, start_message(), put(THROW_OP), put(Tag::String), put_text("Error  Script execution was terminated"_s), programStack;
+  if (exception && !scope.clearExceptionExceptTermination()) {
+    // Static code only looks at its stack limit, which the engine does not raise if it has ended a wait.
+    if (BRIDGE.has_realms && !is_stopping()) BRIDGE.realm->vm().notifyNeedTermination();
+    engineStack = waiting, start_message(), put(THROW_OP), put(Tag::String);
+    return put_text(is_question ? "Error  Script execution was terminated"_s : "Script execution was terminated"_s), programStack;
+  }
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;

@@ -31,6 +31,11 @@ const ARM64: typeof X64 = {
 const FIELD = process.arch === "x64" ? X64 : ARM64;
 /** Code has an address, or that of its card. */
 const SHIFTS = [0, Math.log2(RUNTIME.CARD)];
+/** A packed new.target starts amid a byte. The bits that do not fit are the same all over the image. ARM64 has no fixed instructions for it. */
+const PACKED = -((64 - RUNTIME.ADDRESS_BITS) % 8);
+const isLikeImage = (address: number) => !((address ^ RUNTIME.IMAGE) >>> (32 + PACKED));
+if (FIELD === X64) SHIFTS.push(PACKED);
+const shifted = (address: number, shift: number) => (shift < 0 ? address << -shift : address >> shift);
 const [AT, LINK, SHIFT, ADDEND, RELOCATION] = Array(5).keys();
 const viewOf = (code: Uint8Array) => new DataView(code.buffer, code.byteOffset, code.length);
 
@@ -46,7 +51,10 @@ export const madeUpAddresses = (real: Int32Array, seed: number) =>
 export function relocate(code: Uint8Array, relocations: Int32Array, addresses: Int32Array) {
   const view = viewOf(code);
   for (let n = 0; n < relocations.length; n += RELOCATION) {
-    const value = (addresses[relocations[n + LINK]] >> relocations[n + SHIFT]) + relocations[n + ADDEND];
+    const [address, shift] = [addresses[relocations[n + LINK]], relocations[n + SHIFT]];
+    const value = shifted(address, shift) + relocations[n + ADDEND];
+    // That word may end in 40 zeros too.
+    if (shift < 0 && !(value & 0xffff && isLikeImage(address))) return false;
     if (FIELD.isSpecial(value, view, relocations[n + AT])) return false;
     FIELD.write(view, relocations[n + AT], value);
   }
@@ -58,7 +66,7 @@ export function sharesCard(relocations: Int32Array, addresses: Int32Array) {
   let links: Map<number, number> | undefined;
   for (let n = 0; n < relocations.length; n += RELOCATION) {
     const [link, shift] = [relocations[n + LINK], relocations[n + SHIFT]];
-    if (shift && (links ??= new Map()).getOrInsert(addresses[link] >> shift, link) !== link) return true;
+    if (shift > 0 && (links ??= new Map()).getOrInsert(addresses[link] >> shift, link) !== link) return true;
   }
   return false;
 }
@@ -72,9 +80,9 @@ export function findRelocations(samples: Sample[], links: Uint32Array) {
     const values = views.map(view => FIELD.read(view, at));
     for (const shift of SHIFTS)
       for (const link of links) {
-        const addend = values[0] - (samples[0].addresses[link] >> shift);
+        const addend = values[0] - shifted(samples[0].addresses[link], shift);
         let n = 1;
-        while (n < values.length && values[n] - (samples[n].addresses[link] >> shift) === addend) n++;
+        while (n < values.length && values[n] - shifted(samples[n].addresses[link], shift) === addend) n++;
         if (n === values.length) return [at, link, shift, addend];
       }
   }

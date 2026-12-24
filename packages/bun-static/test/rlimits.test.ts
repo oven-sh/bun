@@ -86,8 +86,15 @@ async function build(source: string, flag: string) {
   expect(await run(cwd, bunExe(), cli, "main.js", "-o", "main", flag)).toMatchObject({ exitCode: 0 });
   return cwd;
 }
+/** Without --trimmable, an executable has all of Bun, which takes so many more megabytes of addresses. */
+const surplusIn = (cwd: string) => (Bun.file(`${cwd}/main`).size > Bun.file(bunExe()).size ? 100 : 0);
 const within = (cwd: string, limit: string, megabytes: number, steps = "") =>
-  run(cwd, "sh", "-c", `ulimit ${limit} ${megabytes << 10}; exec ./main ${steps}`);
+  run(
+    cwd,
+    "sh",
+    "-c",
+    `ulimit ${limit} ${(megabytes + (limit === "-v" ? surplusIn(cwd) : 0)) << 10}; exec ./main ${steps}`,
+  );
 const prints = (...lines: unknown[]) => ({ stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 });
 
 describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that is %s", (_, flag) => {

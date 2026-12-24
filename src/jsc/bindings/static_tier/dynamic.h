@@ -1431,13 +1431,38 @@ static void watch_up_to(P o, P holder) {
 }
 // With a memo of Symbol.hasInstance, `instanceof` would go by the `prototype` that a bound function has been given, and not by its target.
 RARE B may_mislead_instanceof(Shape* s) { return shape_find(s, REALM->bound_key) >= 0 && (s->flags & UNIQUE || shape_find(s, REALM->prototype_key) >= 0); }
+// A memo has only 32 bits for the address of an inherited value. So it takes a method of the upper heap from a set of copies, which lies among the shapes.
+// Those are no roots, and never change. Replacing the method is noticed as it is above a struct.
+NO_ROOT u32 method_copies, copied_methods;
+constexpr u32 METHOD_BITS = 14, SIZE_OF_METHODS = sizeof(V) << METHOD_BITS;
+static void forget_method_copies(void) {
+  if (std::exchange(copied_methods, 0)) forget_everything(), memset(R_P(method_copies), 0, SIZE_OF_METHODS);
+}
+// Or 0.
+RARE Address copy_of_method(P holder, u32 n) {
+  Shape* s = shape_of(holder);
+  auto [key, flags] = PROPERTIES(s)[n];
+  V method = SLOT(body_of(holder), n);
+  if (!HAS_PARTS || is_prebuilding || TAG(holder) != OBJECT_TAG || s->flags & EXOTIC || is_packed(holder) || is_hidden(key)) return 0;
+  if (!(flags & ACCESSOR) && !(has_tag(method, FUNCTION_TAG, FUNCTION_TAG) && (flags || shape_find(s, REALM->constructor_key) >= 0))) return 0;
+  if (u64 at = end_of_mapped_shapes() + new_shape_bytes, end = at + SIZE_OF_METHODS; !method_copies) {
+    if (end + (1 << 20) > LOWER_END) return 0;
+    method_copies = at, new_shape_bytes += (SIZE_OF_METHODS / sizeof(Shape) + 1) * sizeof(Shape);
+  }
+  make_unique(body_of(holder))->flags |= ABOVE_STRUCT;
+  if (u32 bucket = key_hash(key) % BUCKETS; !flags && buckets_of_stores[bucket]) buckets_of_stores[bucket] = false, clear_bucket(bucket);
+  if (copied_methods == 1 << METHOD_BITS >> 1) forget_method_copies();
+  for (u64 at = method * 0x9e3779b97f4a7c15 >> (64 - METHOD_BITS);; at++)
+    if (Address place = method_copies + sizeof(V) * at % SIZE_OF_METHODS; UNTYPED(V, place) == method) return place;
+    else if (!UNTYPED(V, place)) return copied_methods++, UNTYPED(V, place) = method, place;
+}
 static void remember_read(P start, Key key, P holder, u32 n, B is_accessor) {
   if (UNLIKELY(key == REALM->has_instance_key) && may_mislead_instanceof(shape_of(start))) return;
   if ((is_accessor && is_packed(holder)) || is_replaced(start, key) || !is_cacheable(start, key)) return;
-  // A memo has only 32 bits for the address of an inherited value.
-  if (holder && holder != start && body_of(holder)->slots + 8 * n >= UPPER) return;
+  Address copy = 0;
+  if (holder && holder != start && body_of(holder)->slots + 8 * n >= UPPER && !(copy = copy_of_method(holder, n))) return;
   watch_up_to(start, holder);
-  remember(READS, body_of(start), key, !holder ? REALM->undefined : 8 * n + (holder == start ? 0 : +body_of(holder)->slots), is_accessor);
+  remember(READS, body_of(start), key, !holder ? REALM->undefined : copy ?: 8 * n + (holder == start ? 0 : +body_of(holder)->slots), is_accessor);
 }
 static V host_get_byte(P handle, Key), host_element(P handle, u64 n), host_get_member(P handle, Key);
 INLINE V get_key(P o, Key key, V receiver, Site* site);

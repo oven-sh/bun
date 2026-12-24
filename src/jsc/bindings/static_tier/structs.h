@@ -184,6 +184,7 @@ OUTLINE void changes_above_struct(Body* b, Key key) {
     return false;
   };
   if (++changes > 4096) key = 0;
+  if (copied_methods) key ? forget_key(SHAPE(b), key) : forget_keys(SHAPE(b));
   std::bitset<MAX_STRUCTS> revoked;
   for (u32 n = FIRST_STRUCT; (!key || parts.lane) && n < struct_count; n++) if (inherits(n)) (key ? late_structs : revoked).set(n);
   for (u32 *pair = relied_keys.items, *end = pair + relied_keys.length; pair < end; pair += 2) {

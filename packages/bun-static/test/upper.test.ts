@@ -446,6 +446,18 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "has methods that are replaced",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("methods"), "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main", "1", "2000"])).toBe(
+        await run(cwd, [bunExe(), sourceOf("methods"), "1", "2000"]),
+      );
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "keeps the storage of an emptied queue, without %s",
     async without => {

@@ -103,9 +103,10 @@ class Dormancy {
     if (!contents[0] && !memcmp(contents, contents + 1, PAGE - 1)) return places[n] = 0, true;
     char bytes[Echoes::ROOM], frame[PAGE + 512];
     u64 size = Echoes(state.pages[n].size).compress(contents, bytes);
-    // Prose has no echoes.
-    u64 other = size > PAGE / 2 ? Bun__StaticCodec__compress({ contents, PAGE }, { frame, sizeof frame }) : 0;
-    B is_zstd = other && other + PAGE / 8 < size;
+    // Text repeats itself at any distance, which only zstd finds. That takes far longer to expand.
+    B is_text = state.pages[n].size && state.pages[n].bin < BINS;
+    u64 other = size > (is_text ? PAGE / 8 : PAGE * 3 / 8) ? Bun__StaticCodec__compress({ contents, PAGE }, { frame, sizeof frame }) : 0;
+    B is_zstd = other && other + PAGE / 16 < size;
     if (is_zstd) memcpy(bytes, frame, size = other);
     while (next_bunk < BUNKS && bunks[next_bunk].end + sizeof(Sleeper) + size > BUNK) next_bunk++;
     if (size > MOST_BYTES || next_bunk == BUNKS) return false;

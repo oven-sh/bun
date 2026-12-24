@@ -1,5 +1,5 @@
 // clang-format off
-// The codec of dormant pages. It is about as tight as zstd on those, and expands several times as fast.
+// The codec of dormant pages. It expands several times as fast as zstd. It is about as tight on objects, but not on text.
 //
 // A cell mostly echoes one of the few before it. Either it has the same words, or its addresses and counters have advanced by the same step again.
 // So each piece of a page names its model, and only the bytes that differ from that are kept.

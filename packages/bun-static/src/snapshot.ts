@@ -1065,6 +1065,12 @@ export class Snapshot {
       return before && now?.length === before.length && now.every((x, n) => Object.is(x, before[n]));
     });
   }
+  #namePrivateSymbol(symbol: symbol, path: string) {
+    const isShared =
+      symbol.description === "customPromisifyArgs" && (this.prelude("resultNames").symbol ??= symbol) === symbol;
+    const key = isShared ? this.prelude("PROMISIFY_KEY") : `%${path} ${symbol.description}`;
+    this.prelude("privateKeys").getOrInsert(symbol, key);
+  }
   #run(
     intrinsics: Set<string>,
     prelude: vm.Script,
@@ -1101,7 +1107,7 @@ export class Snapshot {
         // A module's own symbol is another one in the engine, which finds it on the same object.
         for (const key of this.open && this.standIns.has(o) ? Object.getOwnPropertySymbols(o) : [])
           if (!Symbol.keyFor(key) && !key.description?.startsWith("Symbol.") && !JSON.stringify(path).includes(" "))
-            this.prelude("privateKeys").getOrInsert(key, `%${JSON.stringify(path)} ${key.description}`);
+            this.#namePrivateSymbol(key, JSON.stringify(path));
         for (const key of o === realm ? [] : Reflect.ownKeys(o as object))
           for (const [how, member] of Object.entries(isHidden(key) ? {} : Object.getOwnPropertyDescriptor(o, key)!))
             if (Object(member) === member) roots.push([member, [...path, step(how, key)]]);

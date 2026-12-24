@@ -18,6 +18,9 @@ async function run(cwd: string, ...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+const unseen = (name: string, key: string) =>
+  `warn: code that is not statically compiled does not see what the program has done to "${key}" of node:${name}\n`;
+
 describe.concurrent.skipIf(!hasTier)("changes", () => {
   test.each([
     ["globals.cjs", `${DISK} ${PARTS}`],
@@ -27,6 +30,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["input.cjs", PARTS],
     ["meta.mjs", PARTS],
     ["modules.cjs", DISK],
+    ["promisified.cjs", OPEN],
+    ["promisified.cjs", `${PARTS} --without system`],
     ["wrappers.cjs", `${DISK} ${PARTS}`],
     ["wrappers.cjs", `${DISK} ${PARTS} --without system`],
     ["wrappers.cjs", `${DISK} ${OPEN}`],
@@ -37,6 +42,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["polyfills.cjs", OPEN],
     ["restored.cjs", PARTS],
     ["restored.cjs", OPEN],
+    ["self.cjs", PARTS],
+    ["self.cjs", OPEN],
     ["scripts.mjs", PARTS],
     ["scripts.mjs", OPEN],
     ["imports.mjs", `${DISK} ${PARTS}`],
@@ -70,6 +77,9 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       const expected = await run(`${cwd}`, bunExe(), entry, plugin);
       expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
       expect(expected.stdout).not.toBe("");
+      // It changes a member that other code has added to a module of the system library, and replaces a class.
+      if (name === "wrappers.cjs" && flags === `${DISK} ${PARTS}`)
+        expected.stderr = unseen("fs", "mark") + unseen("readline", "Interface");
       for (const more of [["--check"], []]) {
         const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags.split(" "), ...more];
         expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
@@ -78,6 +88,38 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     },
     600_000,
   );
+
+  test("those that code from the disk does not see", async () => {
+    using cwd = tempDir("bun-static-changes", { "run.cjs": "module.exports = code => eval(code);" });
+    const [entry, plugin] = [join(import.meta.dir, "changes/unshared.cjs"), `${cwd}/run.cjs`];
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", DISK, "--check"];
+    expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+    for (const [name, key, form = "value"] of [
+      ["fs", "ReadStream"],
+      // As graceful-fs does.
+      ["fs", "WriteStream", "accessor"],
+      ["fs", "promises", "accessor"],
+      ["fs", "promises"],
+      ["fs", "createReadStream"],
+      ["fs", "watchFile"],
+      ["fs", "statSync"],
+      ["fs", "readdirSync"],
+      ["fs", "writeSync"],
+      ["fs", "closeSync"],
+      ["fs", "closeSync", "graceful"],
+      ["fs", "statSync", "restored"],
+      ["fs", "truncateSync", "uncalled"],
+      ["fs/promises", "open"],
+      ["http", "createServer"],
+      ["readline", "createInterface"],
+      ["diagnostics_channel", "subscribe"],
+    ]) {
+      const expected = await run(`${cwd}`, bunExe(), entry, plugin, name, key, form);
+      expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+      const stderr = key === "WriteStream" || /graceful|restored|uncalled/.test(form) ? "" : unseen(name, key);
+      expect(await run(`${cwd}`, `${cwd}/main`, plugin, name, key, form)).toEqual({ ...expected, stderr });
+    }
+  }, 600_000);
 
   test.each([PARTS, OPEN, "--sealed"])(
     "those that static code does not see, %s",

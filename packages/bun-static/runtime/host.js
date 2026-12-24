@@ -139,8 +139,10 @@ function hashOf(key) {
 // Symbols. The key of one is "#" and a well-known name, "@" and a name in the registry, or "%" and one of Bun's modules with its description.
 
 const privateKeys = new Map();
+/** The host and the system library share the symbol with PROMISIFY_KEY. */
+const resultNames = { symbol: undefined };
 function symbolOfModule(module, description) {
-  const symbol = Symbol(description);
+  const symbol = module === "promisify" ? (resultNames.symbol ??= Symbol(description)) : Symbol(description);
   return (privateKeys.set(symbol, `%${module} ${description}`), symbol);
 }
 __native(symbolOfModule, (module, description) => symbolFor(`%${module} ${description}`, `${description}`));

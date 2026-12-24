@@ -394,7 +394,7 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   }
   // A part starts with a declaration.
   starts.push(library.source.length);
-  library.source += `var ${SYSTEM_PREFIX}end;\n${SYSTEM_PREFIX}start();\n`;
+  library.source += `var ${SYSTEM_PREFIX}end;\n${SYSTEM_PREFIX}start(() => {});\n`;
   starts.push(library.source.length);
   if (directory && canLink(options)) library.precompiled = { directory, starts, fixed, writes: !!options.precompiles };
   return library;

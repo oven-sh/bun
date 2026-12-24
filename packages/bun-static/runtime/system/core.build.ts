@@ -20,6 +20,7 @@ export const patches: Area["patches"] = {
     // A bundle does not say where its code came from.
     [/(function isInsideNodeModules\(.*\) \{)[^]*?\n\}/, "$1 return true; }"],
     [/\$putByIdDirectPrivate\(kInternalSendOptions.*/, ""],
+    [`Symbol("customPromisifyArgs")`, `__annotations.symbol("promisify", "customPromisifyArgs")`],
   ],
   // This may load after the program has added such a name to all objects.
   "internal/streams/duplex": [

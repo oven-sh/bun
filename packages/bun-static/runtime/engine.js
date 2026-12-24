@@ -72,12 +72,16 @@ function bridge(roots, units, open) {
     (privateSymbols[module] ??= (SAMPLES[module]?.() ?? (module[0] === "[" ? [builtin(module)] : [])).flatMap(
       Object.getOwnPropertySymbols,
     ));
+  const promisifySymbol = () =>
+    (privateSymbols.promisify ??= Object.getOwnPropertySymbols(firstAt(require("node:fs"), "read") ?? 0))[0];
   function symbolOf(key, description) {
+    if (key === PROMISIFY_KEY) return promisifySymbol() ?? Symbol(description);
     if (key[0] === "%")
       return symbolsOf(key.slice(1, key.indexOf(" "))).find(x => x.description === description) ?? Symbol(description);
     return !key ? Symbol(description) : key[0] === "@" ? Symbol.for(description) : Symbol[key.slice(1)];
   }
   function keyOfSymbol(x) {
+    if (x.description === "customPromisifyArgs" && x === promisifySymbol()) return PROMISIFY_KEY;
     if (PRIVATE_NAMES.test(x.description))
       for (const module in SAMPLES) if (symbolsOf(module).includes(x)) return `%${module} ${x.description}`;
     const name = x.description?.slice("Symbol.".length);
@@ -771,8 +775,18 @@ function bridge(roots, units, open) {
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
   const rejectFollower = (reason, follower) =>
     isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason));
-  const unsubscribed = [];
+  const [unsubscribed, unpaired] = [[], []];
+  function pairAll() {
+    for (let place; (place = unpaired.shift());)
+      try {
+        request(Op.PAIR, process, ...place);
+      } catch {
+        // The stack is full, or static code has only asked a question.
+        return (unpaired.push(place), binding.followLater());
+      }
+  }
   function follow() {
+    if (unpaired.length) pairAll();
     for (let deferred; (deferred = unsubscribed.shift());) {
       const state = request(Op.THEN, deferred.promise, deferred);
       if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
@@ -1548,10 +1562,11 @@ function bridge(roots, units, open) {
       }
   }
   let unseen;
-  function warnOfUnseen(what) {
-    if ((unseen ??= new Set()).size < unseen.add(what).size)
-      getBuiltinModule("fs").writeSync(2, `warn: statically compiled code does not see ${what}\n`);
+  function warnOnce(text) {
+    if ((unseen ??= new Set()).size < unseen.add(text).size)
+      firstAt(getBuiltinModule("fs"), "writeSync")(2, `warn: ${text}\n`);
   }
+  const warnOfUnseen = what => warnOnce(`statically compiled code does not see ${what}`);
 
   // Static code hears of what text or a module changes in the built-ins that both tiers have. See static_tier/changes.h.
 
@@ -1595,7 +1610,45 @@ function bridge(roots, units, open) {
   /** The name of the module, the path and the module of each of their followed objects. The system library may have its own there. */
   const places = new Map();
   function followPlace(o, ...place) {
-    if (Object(o) === o && !isProxy(o) && !places.has(o)) (places.set(o, place), binding.followObject(o));
+    if (Object(o) === o && !isProxy(o) && !places.has(o)) {
+      (places.set(o, place), binding.followObject(o));
+      const [name, path] = place;
+      if (!isClassName(path) && !path.endsWith("prototype") && !followedBuiltins.has(o) && !twins.includes(o))
+        (unpaired.push([name, path, o]), pairAll());
+    }
+  }
+  const isMirrored = (path, key) =>
+    MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
+  /** The function behind each proxy that warns. */
+  const unpatched = new WeakMap();
+  /** The program changes the system library's version of a module. The engine keeps its own, whose classes and state are others. */
+  function warnOfMember(o, key, given, isOriginal) {
+    const [name, path] = places.get(o);
+    if (!path && isMirrored(name.replace("node:", ""), key)) return;
+    const d = Reflect.getOwnPropertyDescriptor(o, key);
+    // Other code that needs a new member of a module tends to add it for itself.
+    if (!d && !(given && path)) return;
+    // graceful-fs puts these behind accessors, only to open a file again when there are too many.
+    if (name === "node:fs" && /(Read|Write)Stream$/.test(String(key)) && given?.set) return;
+    const held = d && ownValue(d, "value");
+    const own = unpatched.get(held) ?? held;
+    const isSame = isOriginal || (d && given && own !== undefined && Object.is(given.value, own));
+    const text = `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${name}`;
+    function put(value) {
+      const isDone = Reflect.defineProperty(o, key, { __proto__: null, value });
+      return (binding.forgetChange(o, key), isDone);
+    }
+    if (unpatched.has(held)) return void (isSame && put(own));
+    if (isSame) return;
+    if (typeof own !== "function" || isClassName(String(key))) return warnOnce(text);
+    // It may never be called.
+    const handler = {
+      __proto__: null,
+      apply: (f, self, args) => (warnOnce(text), delete handler.apply, Reflect.apply(f, self, args)),
+    };
+    const proxy = new Proxy(own, handler);
+    if (isOwnFunction(own)) entryOf(entryOf(firstValues, o, new Map()), key, own);
+    if ((unpatched.set(proxy, own), !put(proxy))) warnOnce(text);
   }
   /** These keep what they are given in variables of their module. "joinCopies" has those of the network. */
   const SETTERS = ["setDefaultHighWaterMark", "INSPECT_MAX_BYTES", "defaultMaxListeners", "captureRejections"];
@@ -1738,6 +1791,8 @@ function bridge(roots, units, open) {
     if (o === process && /^_(events|maxListeners|exiting)/.test(String(key))) return true;
     if (!d || overwritten.get(o)?.has(key)) return false;
     if (o === Error && key === "prepareStackTrace" && value !== defaultHook) return false;
+    // Only its setter replaces that accessor.
+    if (o === globalThis && key === "self") return false;
     const wasOwnGetter = former === Former.ACCESSOR && (isOwnFunction(old) || followingGetters.has(old));
     if (former === Former.LAZY || (wasOwnGetter && !replaced.get(o)?.has(key)))
       return typeof value === "function" ? isOwnFunction(value) : !isStatic(value) && (o !== globalThis || !!value);
@@ -2235,7 +2290,7 @@ function bridge(roots, units, open) {
       const hides =
         !Object.hasOwn(process, "noDeprecation") &&
         Reflect.defineProperty(process, "noDeprecation", { value: false, configurable: true });
-      getBuiltinModule("node:util").deprecate(() => {}, "", code)();
+      firstAt(getBuiltinModule("node:util"), "deprecate")(() => {}, "", code)();
       if (hides) delete process.noDeprecation;
       return ((process.emitWarning = emitWarning), isFirst);
     },
@@ -2546,6 +2601,7 @@ function bridge(roots, units, open) {
 
     Object.assign(OPERATIONS, open.operations, {
       warnOfChange,
+      warnOfMember,
       warnOfSealed: key => void (textChangesBuiltin && warnOfChange(key)),
       contextSteps: made => contextSteps.get(made.context),
       followContext: (context, f) => void (contextSteps ?? recordContexts(), contextFollowers.set(context, f)),
@@ -2742,7 +2798,7 @@ function bridge(roots, units, open) {
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
       countMask(frame, masked) {
         if (frame) masks.set(masked, (frame.masked = [...(frame.masked ?? []), masked[masked.length - 1]]));
-        const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
+        const storage = new (firstAt(getBuiltinModule("async_hooks"), "AsyncLocalStorage"))();
         storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },
       frame: frameFor,

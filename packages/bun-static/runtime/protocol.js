@@ -115,6 +115,8 @@ const Op = {
   PASS_TIMER: 86,
   /** A function of a module has been replaced, and will return objects of the engine's classes. */
   ACCEPT: 87,
+  /** Other code has the engine's version of a module, and is to be warned of what the program does to its own. */
+  PAIR: 88,
 };
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
@@ -149,3 +151,5 @@ dgram: createSocket
 dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };
+/** The key of the private symbol under which a function has the names of its results. */
+const PROMISIFY_KEY = "%promisify customPromisifyArgs";

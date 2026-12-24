@@ -199,6 +199,7 @@ ownNames library.js open/objects.js
 ownSymbols library.js open/objects.js
 ownValue open/objects.js prelude.js
 ownerOf host.js open/host.js
+pairModule open/host.js open/system.js
 plainOwnValue open/objects.js process.js
 plainText open/patterns.js regexp.js
 positionIn library.js open/webassembly.js

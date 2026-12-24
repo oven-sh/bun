@@ -136,7 +136,8 @@ function changePrototype(o, proto) {
   keepKind(o, proto);
   if (__inParts && ($hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied")) && !$hasOwn(o, "$$firstPrototype"))
     o.$$firstPrototype = $prototypeOf(o);
-  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored") && !$hasOwn(o, "$$pair"))
+    tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -265,8 +266,10 @@ function defineOwn(o, key, d) {
   if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
-  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o))
+  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o)) {
     keepFirstGetter(o, key, wasAccessor && was[0]);
+    if (key === "self" && !wasAccessor) o.$$keepsSelfSetter = was === o;
+  }
   const flags =
     flagFrom(d.enumerable, old, UNLISTED) |
     flagFrom(d.configurable, old, PERMANENT) |
@@ -300,9 +303,9 @@ function keepFirstGetter(o, key, get) {
   if (!$hasOwn(o, "$$firstGetters")) o.$$firstGetters = $create(null);
   o.$$firstGetters[key] ??= get || false;
 }
-/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter. */
+/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter, until it gets a value. */
 const hasGivenGetter = (o, key) =>
-  key !== "self" &&
+  !(key === "self" && $hasOwn(o, "$$keepsSelfSetter") && o.$$keepsSelfSetter) &&
   $hasOwn(o, "$$firstGetters") &&
   key in o.$$firstGetters &&
   o.$$firstGetters[key] !== $c_dyn_own(o, key)[0];

@@ -41,10 +41,11 @@ Object.assign(HOST["node:util"], {
 const PROMISIFIED = Symbol.for("nodejs.util.promisify.custom");
 const isFromHost = f => __isStandIn(f);
 __native(isFromHost, f => isBuiltin(f) || $is(f, "host"));
+const namesResults = f => Object.getOwnPropertySymbols(f).some(key => key.description === "customPromisifyArgs");
 HOST["node:util.promisify"] = function promisify(original) {
-  // One of the host has a private symbol for its results, which a wrapper may inherit.
+  // One of the host has a private symbol for its results, which a wrapper may inherit or copy.
   let base = original;
-  while (typeof base === "function" && !isFromHost(base)) base = Object.getPrototypeOf(base);
+  while (typeof base === "function" && !isFromHost(base) && !namesResults(base)) base = Object.getPrototypeOf(base);
   const isOurs =
     typeof original === "function" &&
     (typeof base !== "function" || base === Function.prototype || !!base.$$takesCallback);

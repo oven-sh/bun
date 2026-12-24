@@ -773,6 +773,31 @@ test.concurrent.skipIf(!hasTier)(
   300_000,
 );
 
+test.concurrent.skipIf(!hasTier)(
+  "a profile fits a program whose workers are named in many modules",
+  async () => {
+    const names = [..."abcdefghijkl"];
+    const files = { "main.js": names.map(name => `import "./${name}/start.js";`).join("\n") };
+    for (const name of names) {
+      files[name + "/start.js"] =
+        `if (process.argv[2] === "${name}") new Worker(new URL("./job.js", import.meta.url));`;
+      files[name + "/job.js"] = `console.log("${name}");`;
+    }
+    using directory = tempDir("static-found", files);
+    const cwd = String(directory);
+    async function build(flag: string, name: string) {
+      const flags = ["-o", "program", "--without", "inference", flag, "profile"];
+      const built = await spawn(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags);
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn(cwd, "./program", name)).toMatchObject({ stdout: name + "\n", exitCode: 0 });
+      return Bun.hash(readFileSync(join(cwd, "program")));
+    }
+    await build("--record", "a");
+    expect(await build("--profile", "f")).toBe(await build("--profile", "l"));
+  },
+  300_000,
+);
+
 describe.skipIf(!hasTier)("a computed name among the imports of package.json", () => {
   const FILES = {
     "package.json": JSON.stringify({ imports: { "#locales/*": "./locales/*.mjs", "#db": { default: "./db.mjs" } } }),

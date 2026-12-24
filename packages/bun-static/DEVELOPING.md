@@ -273,6 +273,12 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 | `bun test/truncations.ts <build folder>`  | The runtime cuts no address to 32 bits without a cast                                              | `static_tier/`           |
 | `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
 
+### Tests in the upper heap
+
+These files pass with `BUN_STATIC_UPPER_HEAP=always`: appends, arrays, bridge, calls, compute, found-system, harden-types, integer-keys, keys, launch, lending, messages, objects, packing, prebuilt, records, room, serve and storage. `test/upper-suites.test.ts` runs four of them.
+
+Some tests of other files expect tours, compression, lower addresses or cells without padding. A random start may leave only 4 GB, so give those that need more `BUN_STATIC_UPPER_SEED=4400000000`.
+
 ### Stress
 
 ```sh

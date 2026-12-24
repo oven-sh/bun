@@ -720,9 +720,8 @@ pub fn install_with_manager(
 
     let packages_len_before_install = manager.lockfile.packages.len();
 
-    if manager.options.enable.frozen_lockfile()
-        && !matches!(load_result, lockfile::LoadResult::NotFound)
-    {
+    // `create_new_lockfile_and_enqueue` has made its own check.
+    if manager.options.enable.frozen_lockfile() && !needs_new_lockfile {
         'frozen_lockfile: {
             let changed_section = frozen_changed_section(manager, root_package_json_path);
             if changed_section.is_none() {
@@ -776,7 +775,9 @@ pub fn install_with_manager(
     }
 
     if manager.options.enable.frozen_lockfile() && !manager.options.do_.save_lockfile() {
-        if let Some(source) = load_result.migrated_from() {
+        if let Some(source) = load_result.migrated_from()
+            && !manager.lockfile.is_empty()
+        {
             note_migrated_lockfile_not_saved(manager, source);
         }
     }
@@ -793,7 +794,17 @@ pub fn install_with_manager(
     }
     super::patch_package::write_pending_patch(manager)?;
 
-    let save_format = load_result.save_format(&manager.options);
+    let save_format = match &load_result {
+        // There is nothing to convert, and saving an empty lockfile deletes it.
+        lockfile::LoadResult::Ok(ok)
+            if manager.options.enable.frozen_lockfile()
+                && ok.migrated == lockfile::Migrated::None
+                && manager.lockfile.is_empty() =>
+        {
+            ok.format
+        }
+        _ => load_result.save_format(&manager.options),
+    };
 
     if manager.options.lockfile_only {
         if log_level != Options::LogLevel::Silent {
@@ -2008,15 +2019,17 @@ fn create_new_lockfile_and_enqueue(
         manager.lockfile.text_lockfile_version = version;
     }
 
-    if manager.options.enable.frozen_lockfile()
-        && !matches!(load_result, lockfile::LoadResult::NotFound)
-    {
+    let is_frozen = manager.options.enable.frozen_lockfile();
+    let refuse_changes = || -> ! {
         if log_level != Options::LogLevel::Silent {
             bun_core::pretty_errorln!(
                 "<r><red>error<r>: lockfile had changes, but lockfile is frozen"
             );
         }
         Global::crash();
+    };
+    if is_frozen && matches!(load_result, lockfile::LoadResult::Err(_)) {
+        refuse_changes();
     }
 
     // A loaded lockfile already describes the project, and a pnpm migration imports the yaml
@@ -2043,6 +2056,13 @@ fn create_new_lockfile_and_enqueue(
         PackageKind::Main(root_ctx),
         Features::main(),
     )?;
+    // A lockfile that was loaded lists no dependency here.
+    if is_frozen
+        && matches!(load_result, lockfile::LoadResult::Ok { .. })
+        && root.dependencies.len > 0
+    {
+        refuse_changes();
+    }
     if PackageJSONEditor::steers_catalogs_to_latest(manager) {
         PackageJSONEditor::steer_used_catalogs_to_latest(manager, None)?;
     }

@@ -1830,6 +1830,57 @@ describe.concurrent("hand-edited bun.lock that lists workspaces but has no packa
   });
 });
 
+describe.concurrent.each([
+  ["bun.lock", JSON.stringify({ lockfileVersion: 1, workspaces: { "": { name: "foo" } }, packages: {} })],
+  ["package-lock.json", JSON.stringify({ name: "foo", lockfileVersion: 3, packages: { "": { name: "foo" } } })],
+  ["yarn.lock", "# yarn lockfile v1\n\n"],
+  ["pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n"],
+])("--frozen-lockfile with a %s that lists no package", (name, lockfile) => {
+  it.each([
+    ["passes without dependencies", {}, 0],
+    ["fails with a dependency", { dep: "file:dep" }, 1],
+  ])("%s", async (_, dependencies, expected) => {
+    using dir = tempDir("frozen-empty-lockfile", {
+      "package.json": JSON.stringify({ name: "foo", dependencies }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      [name]: lockfile,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "install", "--frozen-lockfile"],
+      cwd: String(dir),
+      env,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(err.includes("lockfile is frozen")).toBe(expected === 1);
+    expect(await readdirSorted(String(dir))).toEqual(
+      ["dep", name, ...(expected === 0 ? ["node_modules"] : []), "package.json"].sort(),
+    );
+    expect(await file(join(String(dir), name)).text()).toBe(lockfile);
+    expect(exitCode).toBe(expected);
+  });
+});
+
+it.concurrent.each([[[]], [["--lockfile-only"]]])(
+  "--frozen-lockfile --save-text-lockfile %j keeps a bun.lockb that lists no package",
+  async flags => {
+    using dir = tempDir("frozen-empty-lockb", {
+      "package.json": JSON.stringify({ name: "foo" }),
+      "yarn.lock": "# yarn lockfile v1\n",
+      "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+    });
+    const run = (...args: string[]) =>
+      spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env, stdout: "ignore", stderr: "ignore" }).exited;
+    expect(await run("pm", "migrate")).toBe(0);
+    const before = await file(join(String(dir), "bun.lockb")).bytes();
+
+    const exitCode = await run("install", "--frozen-lockfile", "--save-text-lockfile", ...flags);
+    expect(await file(join(String(dir), "bun.lockb")).bytes()).toEqual(before);
+    expect(exitCode).toBe(0);
+  },
+);
+
 // The commands that only read the lockfile name the step that failed and stop, without touching the registry.
 describe.concurrent("a bun.lock that does not parse", () => {
   const projectFiles = {

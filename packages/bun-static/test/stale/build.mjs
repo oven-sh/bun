@@ -32,8 +32,27 @@ let pair = [item(0), null];
 let parent = { value: item(0), children: [] };
 let ring = { value: item(0), handle: null, following: null };
 let state = { last: new Node(item(0)), count: 0 };
+// The first nodes of these are also in places that never get another object.
+const [inVariable, inList, inSet, inRecord] = [new Queue(), new Queue(), new Queue(), new Queue()];
+let [start, starts, members, record] = [inVariable.head, [inList.head], new Set([inSet.head]), { of: [inRecord.head] }];
+class Secret {
+  #next = null;
+  grow() {
+    return (this.#next = new Secret()).#next ?? this.#next;
+  }
+}
+let secret = new Secret();
+let firstSecret = secret;
 
 const STEPS = {
+  variable: id => (id ? ((start = null), inVariable.step(id)) : start.value),
+  list: id => (id ? ((starts = []), inList.step(id)) : starts[0].value),
+  set: id => (members.has(inSet.head) && (members = new Set()), inSet.step(id)),
+  record: id => (id ? ((record = null), inRecord.step(id)) : record.of[0].value),
+  secret(id) {
+    [secret, firstSecret] = [(firstSecret ?? secret).grow(), null];
+    return (secret.value = item(id)) && secret.value;
+  },
   single: id => single.step(id),
   filled: id => filled.step(numbers[id & 2047] ? id : 0),
   // One after the other.

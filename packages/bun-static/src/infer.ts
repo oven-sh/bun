@@ -20,6 +20,7 @@ import {
 } from "./lower";
 import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
+import { Queues } from "./queues";
 import { RUNTIME } from "./runtime";
 import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
@@ -707,10 +708,18 @@ export class Inference {
     }
     return f;
   }
+  #queues?: Queues;
+  /** With what the build has left there. */
+  #fill(slot: Slot, value: unknown, path?: string) {
+    const type = this.typeOf(value, path);
+    const hides =
+      type.cls.length && !T.hasRef(slot.type) && (this.#queues ??= new Queues(this.snapshot)).mayStartAt(value);
+    this.write(slot, hides ? instanceOf(type.cls[0]) : type);
+  }
   #includeStatic(f: Field, o: unknown) {
     const d = this.snapshot.properties(o).get(f.key);
     const path = `${f.cls.kind === "object" && f.cls.proto ? f.id : this.id(o)}.${String(f.key)}`;
-    if (d && "value" in d) this.write(f, this.typeOf(d.value, path));
+    if (d && "value" in d) this.#fill(f, d.value, path);
   }
   #open(f: Field): Field {
     if (f.read) return f;
@@ -832,7 +841,8 @@ export class Inference {
       for (const key of keys) if (this.field(c, key).read) this.#includeStatic(c.fields.get(key)!, o);
     });
     if (c.kind === "array")
-      for (let n = 0; n < o.length; n++) this.write(c.elements, n in o ? this.typeOf(o[n], `${c.id}[]`) : make(T.HOLE));
+      for (let n = 0; n < o.length; n++)
+        n in o ? this.#fill(c.elements, o[n], `${c.id}[]`) : this.write(c.elements, make(T.HOLE));
     return c;
   }
   protoOf(part: Type) {
@@ -2174,7 +2184,7 @@ export class Inference {
     const global = () => {
       if (!this.globals.has(i.x)) {
         this.globals.set(i.x, new Slot());
-        if (i.x.initialized) this.write(this.globals.get(i.x)!, this.typeOf(i.x.value));
+        if (i.x.initialized) this.#fill(this.globals.get(i.x)!, i.x.value);
       }
       return this.globals.get(i.x)!;
     };

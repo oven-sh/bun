@@ -151,6 +151,7 @@ describe.concurrent.skipIf(!hasTier).each([
 ])("the objects of the build: %s %j", (kind, flags) => {
   const source = join(import.meta.dir, "stale/build.mjs");
   const QUEUES = ["single", "filled", "several", "map", "table", "empty", "pair", "parent", "ring", "state"];
+  QUEUES.push("variable", "list", "set", "record", "secret");
   async function build(cwd: string, ...more: string[]) {
     const lines = await runIn(
       cwd,

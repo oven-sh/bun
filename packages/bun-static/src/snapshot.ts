@@ -1713,14 +1713,14 @@ export class Snapshot {
       (this.#mender ??= stackMender(this.origins!, this.#script, BUILD_SCRIPT))(o);
   }
   /** Also of an object that the image could not have. */
-  *valuesIn(o: any) {
+  *entriesIn(o: any): Generator<[Key | undefined, any]> {
     if (types.isProxy(o) || ArrayBuffer.isView(o) || this.isOfHost(o)) return;
     const fields = {};
     for (const read of this.#privateFields) read(o, fields);
     for (const from of [o, fields])
-      for (const key of Reflect.ownKeys(from)) yield Object.getOwnPropertyDescriptor(from, key)!.value;
-    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) yield* entry;
-    if (types.isSet(o)) yield* Set.prototype.values.call(o);
+      for (const key of Reflect.ownKeys(from)) yield [key, Object.getOwnPropertyDescriptor(from, key)!.value];
+    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) for (const x of entry) yield [undefined, x];
+    if (types.isSet(o)) for (const x of Set.prototype.values.call(o)) yield [undefined, x];
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);

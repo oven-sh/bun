@@ -2,6 +2,7 @@
 
 import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
+import { SEES_DEATHS } from "./queues";
 import { RUNTIME } from "./runtime";
 import { NeedsRunTime, type Key } from "./snapshot";
 import { BOX } from "./words";
@@ -44,7 +45,6 @@ const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 const [NO_REFERENCE, LOW_HALF, UNINSPECTED] = [1, 2, 3];
 /** As in mortal.h. */
 const [OBJECT, STORAGE, BYTES] = [0, 1, 2];
-const SEES_DEATHS = /(?<![\w$])(WeakRef|FinalizationRegistry|FFI)(?![\w$])|\bbun:ffi\b|require\("[^"]*\.node"\)/;
 
 /** Stands for an object that is in the image already. */
 export class Address {
@@ -356,7 +356,7 @@ export class Image {
     for (const o of values) {
       if (Object(o) !== o || snapshot.paths.has(o)) continue;
       if (this.#addresses.has(o)) this.address(o);
-      else for (const value of snapshot.valuesIn(o)) values.add(value);
+      else for (const [, value] of snapshot.entriesIn(o)) values.add(value);
     }
   }
 

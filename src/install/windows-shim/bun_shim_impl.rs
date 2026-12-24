@@ -499,7 +499,7 @@ fn launcher(#[cfg(not(feature = "shim_standalone"))] bun_ctx: FromBunRunContext<
     }
 
     debug_assert!(user_arguments.len() != 1);
-    debug_assert!(user_arguments.is_empty() || user_arguments[0] == ' ' as u16);
+    debug_assert!(matches!(user_arguments, [] | [0x20 | 0x09, ..]));
 
     // The base of an absolute path that the '.bunx' file does not need to store.
     let Some(node_modules_path) = command_line::node_modules_path(shim_path) else {

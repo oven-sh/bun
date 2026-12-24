@@ -25,9 +25,10 @@ pub(crate) fn try_concat_into<'a>(
     Some(buf.into_filled_mut())
 }
 
-/// Has a leading space, like ' arg arg2', or is empty.
+/// Has a leading space or tab, like ' arg arg2', or is empty.
 #[cfg(any(test, feature = "shim_standalone"))]
 pub(crate) fn user_arguments(command_line: &[u16]) -> &[u16] {
+    const TAB: u16 = '\t' as u16;
     // https://stackoverflow.com/questions/7760545/escape-double-quotes-in-parameter
     let mut in_quote = false;
     let mut rest = command_line;
@@ -42,7 +43,7 @@ pub(crate) fn user_arguments(command_line: &[u16]) -> &[u16] {
                 in_quote = !in_quote;
                 after
             }
-            [SPACE, next, ..] if !in_quote && *next != SPACE => return rest,
+            [SPACE | TAB, next, ..] if !in_quote && *next != SPACE => return rest,
             [_, after @ ..] => after,
             [] => return rest,
         };
@@ -202,6 +203,10 @@ mod tests {
             (r#""" b"#, " b"),
             (r#"a.exe "b c""#, r#" "b c""#),
             (" a", " a"),
+            ("a.exe\tb c", "\tb c"),
+            ("\"a.exe\"\tb", "\tb"),
+            ("\"a\tb.exe\" c", " c"),
+            ("a.exe\t", ""),
         ] {
             assert_eq!(
                 s(user_arguments(&w(command_line))),

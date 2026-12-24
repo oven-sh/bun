@@ -102,7 +102,9 @@ const reader = (convert, convertText) =>
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0))
         return void inEngine();
-      settleWith(() => convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())));
+      settleWith(() =>
+        convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())),
+      );
     };
     return (soon(finish), promise);
   };

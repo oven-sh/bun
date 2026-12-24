@@ -9,11 +9,15 @@ function times(count, call) {
   return Promise.all(calls);
 }
 function spin(time) {
-  for (const start = performance.now(); performance.now() < start + time; );
+  for (const start = performance.now(); performance.now() < start + time;);
 }
 /** The loop does not wait for the calls behind these. */
 const crowd = () => times(200, n => writeFile("file" + n, "a"));
-const codeOf = call => call.then(() => "done", error => error.code);
+const codeOf = call =>
+  call.then(
+    () => "done",
+    error => error.code,
+  );
 const startOf = path => (existsSync(path) ? readFileSync(path, "latin1").slice(0, 3) : "missing");
 const countDone = codes => codes.filter(code => code === "done").length;
 function readMany() {
@@ -22,7 +26,9 @@ function readMany() {
 }
 /** In ticks, of the loop's thread or of all. */
 function timeOf(task) {
-  const fields = readFileSync("/proc/" + task + "/stat", "latin1").split(") ")[1].split(" ");
+  const fields = readFileSync("/proc/" + task + "/stat", "latin1")
+    .split(") ")[1]
+    .split(" ");
   return +fields[11] + +fields[12];
 }
 

@@ -59,7 +59,8 @@ for (const [name, attempt] of __mixed ? Object.entries(CHANGES) : []) {
         // Bun first asks whether it is a directory, and goes on in a later turn.
         if (name === "rm" && !a) answerLater(() => startChange("unlink", file, "", 0, 0, unlinked));
         // The engine must not try again: by then, the program may have made the file. The error of mkdtemp has the name that was tried.
-        else changeOnThread(name, file, other, name === "mkdtemp" ? 1 : a, b, rejecterOf(promise), () => done(result()));
+        else
+          changeOnThread(name, file, other, name === "mkdtemp" ? 1 : a, b, rejecterOf(promise), () => done(result()));
         return true;
       };
       return !engineLeads && !inlinesFiles() && attempt(change, path, ...rest) ? promise : inEngine();

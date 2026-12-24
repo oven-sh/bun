@@ -208,10 +208,15 @@ test("words splits ASCII in a long text as it does in a short one", () => {
   expect(found).toEqual(expected);
 });
 
-test.each(["", "世"])("words that differ in one byte or in length, among thousands: %j", end => {
+test.each([
+  ["", 18],
+  ["世", 18],
+  // The cache of short words is only used if tokens have at most 8 bytes on average.
+  ["世", 9],
+])("words that differ in one byte or in length, among thousands: %j, up to %d letters", (end, longest) => {
   const next = random(2);
   const word = () => {
-    const letters = Buffer.alloc(1 + next(18), "a");
+    const letters = Buffer.alloc(1 + next(longest), "a");
     letters[next(letters.length + 1)] = 0x62;
     return letters.toString();
   };

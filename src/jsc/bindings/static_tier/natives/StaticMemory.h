@@ -44,6 +44,8 @@ struct Report {
         const char* at = after(label);
         return take(at, otherwise);
     }
+    // For a number of kilobytes. Some containers show the largest that there is.
+    int64_t size(const char* label = "") const { return std::min(number(label), plenty >> 10) << 10; }
 };
 
 // WTF::ramSize() will not do: it takes a mere reservation for the limit, and does not say which group shares that.
@@ -91,32 +93,37 @@ NEVER_INLINE static std::pair<int64_t, int64_t> otherBytes(const char* group, in
     return { std::max<int64_t>(all - own, 0) + sockets + all / 400, queued };
 }
 // Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
-NEVER_INLINE static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").number("\nVmSwap:\t") << 10 : 0; }
+NEVER_INLINE static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").size("\nVmSwap:\t") : 0; }
 
-// Returns the size of its swap.
-NEVER_INLINE static int64_t findMachine(int64_t own)
+// Returns the real sizes of its memory and its swap.
+NEVER_INLINE static std::pair<int64_t, int64_t> findMachine(int64_t own)
 {
     struct sysinfo machine {};
     int64_t total = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, swap = machine.totalswap * machine.mem_unit;
-    int64_t keptFree = Report("/proc/sys/vm/min_free_kbytes").number() << 10;
+    int64_t keptFree = Report("/proc/sys/vm/min_free_kbytes").size();
     Report use("/proc/meminfo");
-    auto size = [&](const char* label) { return use.number(label) << 10; };
+    auto size = [&](const char* label) { return use.size(label); };
     limit.hasSwap = swap, limit.isFatal = !swap;
     // Some containers show their limit here and nowhere else. The figures of the kernel are then still those of the host.
-    limit.bytes = size("MemTotal:") ?: total, limit.utmost = limit.bytes + swap;
+    limit.bytes = std::min(size("MemTotal:") ?: total, total), limit.utmost = limit.bytes + swap;
     // As for a group. MemAvailable lacks much that can be had: the cache of ZFS, a balloon, the free pages of each processor.
     int64_t all = std::min(size("\nActive(anon):") + size("\nInactive(anon):"), size("\nAnonPages:") + size("\nShmem:"));
     if (limit.bytes == total)
         all += size("\nUnevictable:") + size("\nSUnreclaim:") + size("\nKernelStack:") + size("\nPageTables:") + size("\nHugetlb:") + keptFree + size("\nSwapTotal:") - size("\nSwapFree:") - size("\nSwapCached:");
+    // But that much is there in any case. A container may answer sysinfo() too.
+    if (int64_t available = size("\nMemAvailable:"))
+        all = std::min(all, limit.utmost - available);
     int64_t others = std::max<int64_t>(all - own - swappedBytes(), 0);
-    return limit.around = { limit.utmost - others, others }, swap;
+    limit.around = { limit.utmost - others, others };
+    return { total, swap };
 }
 static void findLimit(int64_t own)
 {
     limit = {};
     if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
         return limit.around.first = plenty, void(limit.isFatal = true);
-    int64_t allSwap = findMachine(own), ownSwap = allSwap, machine = limit.bytes;
+    auto [machine, allSwap] = findMachine(own);
+    int64_t ownSwap = allSwap;
     Report groups("/proc/self/cgroup");
     const char* path = *groups.after(":memory:") ? groups.after(":memory:") : groups.after(",memory:");
     if ((limit.isUnified = !*path))
@@ -137,7 +144,8 @@ static void findLimit(int64_t own)
             continue;
         int64_t swap = allSwap ? std::min(allSwap, limit.isUnified ? setting("/memory.swap.max") : older("/memory.memsw.limit_in_bytes", "\nhierarchical_memsw_limit ") - most) : 0;
         ownSwap = std::min(ownSwap, swap), limit.utmost = std::min(limit.utmost, most + ownSwap);
-        if (bytes < limit.bytes)
+        // If the group poses as the machine, its own files tell more.
+        if (bytes < limit.bytes || (bytes == limit.bytes && !*limit.group))
             limit.bytes = bytes, limit.isFatal = bytes == most && swap <= 0, memcpy(limit.group, folder, sizeof folder);
         else if (most < machine) {
             int64_t others = otherBytes(folder, own).first;

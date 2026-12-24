@@ -93,6 +93,9 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     ["a machine with caches that it does not list", false, machine(2000, { MemAvailable: 30, ...anonymous(300) })],
     ["a container that poses as a small machine", true, machine(400)],
     ["what the kernel of its host uses", false, machine(600, { ...anonymous(370), PageTables: 200 })],
+    ["the same, if sysinfo() poses too", false, {}, machine(2000, { MemAvailable: 1700, ...anonymous(300), Hugetlb: 1600 })],
+    ["the sockets of a group that poses as the machine", true, { ...machine(600), ...limit(600) }, use({ anon: 300, active_anon: 300, sock: 260 })],
+    ["a group in a machine that poses as endless", true, { "proc/meminfo": "MemTotal: 9007199254740991 kB\n", ...limit(400) }, {}, 2000],
     ["a group that an older kind of container cannot see", true, older],
   ];
   for (const [name, expected, ...rest] of CASES)

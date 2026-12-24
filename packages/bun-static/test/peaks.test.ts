@@ -745,12 +745,13 @@ console.log(main(process.argv[2], +process.argv[3]), peak() < 150);`,
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}
 const before = peak();
-const all = [new Uint8Array(process.argv.length * 1e9)];
+const all = [new Uint8Array(+process.argv[2])];
 for (let n = 0; n < 3; n++) Bun.gc(true);
 console.log(peak() - before + all[0][before]);`,
     });
     await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
-    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main"))).toBeLessThan(20);
+    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main", "2e9"))).toBeLessThan(20);
+    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main", "1e9"))).toBeLessThan(10);
   }, 300_000);
 
   test("blank buffers outside the heap stay untouched when they are replaced", async () => {

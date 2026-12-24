@@ -133,6 +133,7 @@ struct Strings<'t> {
     text: &'t [u8],
     at: usize,
     quote: Option<u8>,
+    is_in_url: bool,
 }
 
 impl<'t> Strings<'t> {
@@ -141,6 +142,7 @@ impl<'t> Strings<'t> {
             text,
             at: 0,
             quote: None,
+            is_in_url: false,
         }
     }
 
@@ -152,9 +154,15 @@ impl<'t> Strings<'t> {
             self.at += 1;
             match (byte, self.quote) {
                 (b'\\', _) => self.at += 1,
-                // The quote was in a line comment.
-                (b'\n' | b'\r', _) => self.quote = None,
                 (b'"' | b'\'', None) => self.quote = Some(byte),
+                (b'(' | b')', None) => {
+                    self.is_in_url = (self.text[..self.at].last_chunk::<4>())
+                        .is_some_and(|it| it.eq_ignore_ascii_case(b"url("));
+                }
+                (b'/', None) if self.text.get(self.at) == Some(&b'/') && !self.is_in_url => {
+                    let rest = &self.text[self.at..];
+                    self.at += bun_core::strings::index_of_any(rest, b"\n\r").unwrap_or(rest.len());
+                }
                 (b'/', None) if self.text.get(self.at) == Some(&b'*') => {
                     self.at = text::index_of_from(self.text, b"*/", self.at + 1)
                         .map_or(self.text.len(), |end| end + 2);

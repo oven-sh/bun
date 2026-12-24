@@ -7,7 +7,6 @@ use super::normalize::{append_trailing_dot, capitalize_first, touches_word};
 use super::text::{lines, parse_index, push_number, push_spaces, trim_start_matches};
 use super::wrap::{format_table_block, wrap_paragraph, wrap_plain_paragraphs};
 use crate::markdown::ast::{Kind, Node, NodeId, ReferenceType, Tree};
-use crate::markdown::max_continuous_count;
 use crate::options::{FormatOptions, LineWrappingStyle};
 use crate::stack::Stack;
 use crate::text::first_char;
@@ -378,6 +377,15 @@ impl<'a> Serializer<'a> {
         let Some(node) = self.node(id) else {
             return;
         };
+        // An escaped end is decoded, so that `write_formatted` leaves the comment as it is.
+        if node.kind == Kind::Text {
+            let start = out.len();
+            crate::markdown::unescape(self.str(node.value), out);
+            if strings::contains(&out[start.saturating_sub(1)..], b"*/") {
+                return;
+            }
+            out.truncate(start);
+        }
         let wrapped = |marker: &[u8], out: &mut Vec<u8>| {
             out.extend_from_slice(marker);
             self.collect_children(id, out, inside_link);
@@ -925,7 +933,10 @@ impl<'a> Serializer<'a> {
                 true => b'~',
                 false => b'`',
             };
-            let fence = vec![unit; (max_continuous_count(&formatted, unit) + 1).max(3)];
+            let closing_lines = (super::text::lines(&formatted).map(<[u8]>::trim_ascii))
+                .filter(|line| line.iter().all(|&byte| byte == unit));
+            let longest = closing_lines.map(<[u8]>::len).max().unwrap_or(0);
+            let fence = vec![unit; (longest + 1).max(3)];
             lines.push([&fence[..], info].concat());
             for line in super::text::lines(&formatted) {
                 lines.push(line);

@@ -15,7 +15,7 @@ mod spans;
 mod strings;
 mod unicode_tables;
 
-pub(crate) use printer::max_continuous_count;
+pub(crate) use strings::unescape;
 
 use crate::css::doc;
 use crate::front_matter;

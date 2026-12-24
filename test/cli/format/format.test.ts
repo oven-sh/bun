@@ -1781,6 +1781,16 @@ The line is full in the middle of the destination of this link
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([
+    ["a comment with an escaped end", ["  Matches *.json and a/**\\/*.js"]],
+    ["a fence with backticks inside a line", ["Text", "", "```ts", 'a = "```";', "```"]],
+  ])("the jsdoc option leaves %s as it is", async (_, lines) => {
+    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f() {}\n`;
+    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(text);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats Handlebars", async () => {
     const result = await format({ "a.hbs": '<div   class="a  b">{{foo   bar}}</div>\n', "b.handlebars": "{{a}}" }, [], {
       reads: ["a.hbs", "b.handlebars"],
@@ -2858,6 +2868,8 @@ function f(a, b, c, d) {}
     ["a.scss", "@include a($b /* it's */, $c ...);\n", "@include a($b /* it's */, $c...);\n", null],
     ["a.scss", "$a: (\n  // it's\n  b: c,\n)   !default;\n", "$a: (\n  // it's\n  b: c\n) !default;\n", null],
     ["a.scss", '$a: "b"!default;\n', '$a: "b" !default;\n', null],
+    ["a.scss", `$a: "b\n${Buffer.alloc(80, "c")}" !default;\n`, null, null],
+    ["a.scss", '$a: url(//b) "c!default";\n', null, '$a: url(//b) "c !default";\n'],
   ])(
     "`...`, `!default` and `!global` in a string or a Less variable are text: %s %j",
     async (file, before, changed, byPrettier) => {
@@ -5169,6 +5181,14 @@ exports.format = async (text, options) => {
       },
       timeout,
     );
+
+    test("a file that is not UTF-8 is left as it is", async () => {
+      const before = (dir: string) => writeFileSync(join(dir, "a.astro"), Buffer.from("é   a\n", "latin1"));
+      const result = await format(files, ["a.astro"], { before, reads: ["a.astro"] });
+      expect(result.files).toEqual({ "a.astro": "\ufffd   a\n" });
+      expect(result.stderr).toContain("a.astro: This file is not UTF-8");
+      expect(result.exitCode).toBe(2);
+    });
 
     test("a file that gets the parser from bunfig.toml, which Prettier doesn't read, is left unformatted", async () => {
       const bunfig = `[[fmt.overrides]]\nfiles = ["c.html"]\noptions = { parser = "astro" }\n`;

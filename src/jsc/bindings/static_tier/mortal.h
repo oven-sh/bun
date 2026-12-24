@@ -122,7 +122,8 @@ OUTLINE void clear_dead_pieces(void) {
   // In pages, since a number of bytes could pass for an address.
   static u32 due;
   // A cache that is replaced leaves the heap about twice as large, and no more. So allocation pays for a search too, more slowly while those are in vain.
-  static i64 paid_at, fruitless;
+  // If memory is short, there may be no room for that much. An idle program does not allocate at all.
+  static i64 paid_at, barely_paid_at, fruitless;
   u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (last_page_limit() - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
   // The build does not see an addon whose path is computed.
@@ -130,13 +131,14 @@ OUTLINE void clear_dead_pieces(void) {
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
-  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < paid_at) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
+  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
   if (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8)) return;
   {
     ImageSearch search;
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test);
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
     paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
+    barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE;
   }
   if (is_test || live > due) due = next;
   Scratch::release();

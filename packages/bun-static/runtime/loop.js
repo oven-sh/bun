@@ -704,8 +704,16 @@ function startFakeTimer(name, ...args) {
 const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $hasOwn(x, "$$timerState"));
 /** One Bun.ModuleGraph cannot reach the timers of another by their numbers. */
 function isOfOtherGraph(timer) {
-  return false;
+  if (!__open || !__mentions.context || !__mentions.moduleGraphs) return false;
+  const own = currentGraph();
+  if (!own) return false;
+  const restore = inCurrentContext(() => {});
+  let owner;
+  runInOwnContext(() => void (timer.$$timerContext?.(), (owner = currentGraph())));
+  restore();
+  return (owner ?? own) !== own;
 }
+const currentGraph = () => {};
 /** Once it runs code other than its own, the engine numbers its timers from here. See shareTimers in bridge.h. */
 const FIRST_ENGINE_TIMER = 2 ** 30;
 const namesEngineTimer = x =>

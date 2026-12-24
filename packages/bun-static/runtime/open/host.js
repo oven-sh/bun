@@ -839,7 +839,7 @@ function takeChange(o, key, how, old, given) {
   try {
     refuseIfSealed(o, key, d);
   } catch {
-    return Taken.NOT;
+    return (isGlobal || engine("warnOfSealed", key), Taken.NOT);
   }
   if (how & Change.IS_UNSEEN) return (engine("warnOfChange", key), Taken.NOT);
   if (isVariable) globalStores[key] = 0;
@@ -1137,6 +1137,10 @@ function inRejectionContext(promise, tell) {
   } finally {
     enterFrame(outer);
   }
+}
+function currentGraph() {
+  const id = engineLeads && $c_host_has_graphs() ? $c_host_context() : 0;
+  return id ? engine("askAboutFrame", handleFor(id, false), "ModuleGraphOfFrame") : undefined;
 }
 function inCurrentContext(job) {
   const id = __mentions.context && engineLeads ? $c_host_context() : 0;

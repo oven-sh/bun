@@ -1533,12 +1533,17 @@ function bridge(roots, units, open) {
   const DESERIALIZERS = new Set();
   const EVALUATORS = new Set();
   const addEvaluator = f => (EVALUATORS.add(f), SPECIAL.add(f));
+  const CHANGES_BUILTIN =
+    /\b(?:(?:[A-Z]\w{2,8}\d)?Array|String|Number|Boolean|BigInt|Object|Function|Date|RegExp|(?:Weak)?(?:Map|Set)|Promise|Math|JSON|Reflect|Symbol)(?:\.prototype(?!\.\w+\.)|\.\w+\s*[|?]*=[^=]|\s*,\s*["'{]|\[)/;
+  /** Whether a text has seemed to change a built-in by its name. The seal silently refuses a change to one that static code has passed. */
+  let textChangesBuiltin = false;
   function expectTexts(...texts) {
     if (texts.length) nameAll();
     for (const text of texts)
       if (typeof text === "string") {
         // That is how text is kept from the global variables.
         if (tamed.size && /\bwith\s*\(/.test(text)) refuseTaming();
+        textChangesBuiltin ||= CHANGES_BUILTIN.test(text);
         expectCode(false);
       }
   }
@@ -1658,6 +1663,10 @@ function bridge(roots, units, open) {
     if (name === "node:util")
       for (const key of ["defaultOptions", "styles", "colors"]) follow(module.inspect?.[key], "inspect." + key);
   }
+  let defaultHook = open && Error.prepareStackTrace;
+  /** An open program starts without one, so it puts back undefined. See open/traces.js. */
+  const orDefaultHook = (o, key, value) =>
+    key === "prepareStackTrace" && value === undefined && replaced.get(o).get(key) === undefined ? defaultHook : value;
   const NATIVE_SETTERS = new Map(
     Object.entries({ title: process, prepareStackTrace: Error, onmessage: globalThis, onerror: globalThis }),
   );
@@ -1728,6 +1737,7 @@ function bridge(roots, units, open) {
     const value = d?.get ?? d?.value;
     if (o === process && /^_(events|maxListeners|exiting)/.test(String(key))) return true;
     if (!d || overwritten.get(o)?.has(key)) return false;
+    if (o === Error && key === "prepareStackTrace" && value !== defaultHook) return false;
     const wasOwnGetter = former === Former.ACCESSOR && (isOwnFunction(old) || followingGetters.has(old));
     if (former === Former.LAZY || (wasOwnGetter && !replaced.get(o)?.has(key)))
       return typeof value === "function" ? isOwnFunction(value) : !isStatic(value) && (o !== globalThis || !!value);
@@ -2536,6 +2546,7 @@ function bridge(roots, units, open) {
 
     Object.assign(OPERATIONS, open.operations, {
       warnOfChange,
+      warnOfSealed: key => void (textChangesBuiltin && warnOfChange(key)),
       contextSteps: made => contextSteps.get(made.context),
       followContext: (context, f) => void (contextSteps ?? recordContexts(), contextFollowers.set(context, f)),
       construct(target, F, ...args) {
@@ -2802,7 +2813,7 @@ function bridge(roots, units, open) {
       /** Returns whether it has saved the "change", which is much slower. */
       changeAgain(o, key, value) {
         if (!replaced.get(o)?.has(key) || !Reflect.getOwnPropertyDescriptor(o, key)?.writable) return false;
-        return (Reflect.set(o, key, value), forgetChange(o, key), true);
+        return (Reflect.set(o, key, orDefaultHook(o, key, value)), forgetChange(o, key), true);
       },
       change(o, key, given, old, isOfInterface) {
         if (isOfInterface) return OPERATIONS.changeInterface(o, key, given);
@@ -2838,6 +2849,19 @@ function bridge(roots, units, open) {
         // Here, that accessor would read itself.
         const accessed = accessedMembers.get(given?.get);
         if (accessed?.o === o && accessed.key === key) given = firstMembers.get(o)?.get(key);
+        // Static code has "self" as a value, and a store to that leaves it writable.
+        if (
+          o === globalThis &&
+          old !== undefined &&
+          Reflect.getOwnPropertyDescriptor(o, key)?.set &&
+          given &&
+          "value" in given
+        )
+          given = { writable: true, ...given };
+        if (o === Error && key === "prepareStackTrace" && !Object.hasOwn(o, key)) defaultHook = undefined;
+        // With other attributes, it would lose its native setter.
+        if (o === Error && key === "prepareStackTrace" && given && "value" in given && given.writable !== false)
+          if (OPERATIONS.changeAgain(o, key, given.value)) return;
         // What is put back in a twin is static code's version.
         if (isStatic(o) && isStatic(given?.value) && given.value === replaced.get(o).get(key))
           given = { ...given, value: firstValues.get(o).get(key) };

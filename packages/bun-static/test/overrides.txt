@@ -55,6 +55,7 @@ copyElements open/arrays.js open/webassembly.js
 copyOfView library.js open/arrays.js
 countKeys open/objects.js prelude.js
 currentContext open/node.js open/system.js
+currentGraph loop.js open/host.js
 defaultLimit node.js open/events.js
 defineProperties library.js open/objects.js
 defineProperty library.js open/objects.js

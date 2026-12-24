@@ -35,6 +35,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     ["reach.cjs", `${DISK} ${OPEN}`],
     ["polyfills.cjs", PARTS],
     ["polyfills.cjs", OPEN],
+    ["restored.cjs", PARTS],
+    ["restored.cjs", OPEN],
     ["scripts.mjs", PARTS],
     ["scripts.mjs", OPEN],
     ["imports.mjs", `${DISK} ${PARTS}`],
@@ -77,7 +79,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     600_000,
   );
 
-  test.each([PARTS, OPEN])(
+  test.each([PARTS, OPEN, "--sealed"])(
     "those that static code does not see, %s",
     async flags => {
       using cwd = tempDir("bun-static-changes", {});
@@ -88,7 +90,8 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         `{ const f = ${member}; ${member} = function (...args) { return f.apply(this, args) } }`;
       const ofSocket = wrap("process.getBuiltinModule('net').Socket.prototype.setTimeout");
       const texts = ["Function.prototype.toString", "Set.prototype.union", "Map.prototype.getOrInsert"].map(wrap);
-      if (flags === OPEN) texts.push(wrap("String.prototype.trim"));
+      if (flags === "--sealed") texts.push("Array.prototype.added = 1", wrap("JSON.parse"));
+      else if (flags === OPEN) texts.push(wrap("String.prototype.trim"));
       else
         texts.push(
           "process.emitWarning = () => { throw new Error('refused') };" + ofSocket,

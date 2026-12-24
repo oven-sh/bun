@@ -139,10 +139,22 @@ static void runParser(size_t length, auto parse)
     else
         Memory::runtime->runParser(length, [&] { onThreadStack(parse); });
 }
+static std::string documentOf(const Argument& input)
+{
+    auto& text = input.text;
+    if (text.length() < 256)
+        return input.utf8();
+    auto* narrow = text.is8Bit() ? reinterpret_cast<const char*>(text.span8().data()) : nullptr;
+    if (!narrow && !simdutf::validate_utf16(text.span16().data(), text.length()))
+        return input.utf8();
+    std::string out(narrow ? simdutf::utf8_length_from_latin1(narrow, text.length()) : simdutf::utf8_length_from_utf16(text.span16().data(), text.length()), 0);
+    out.resize(narrow ? simdutf::convert_latin1_to_utf8(narrow, text.length(), out.data()) : simdutf::convert_utf16_to_utf8(text.span16().data(), text.length(), out.data()));
+    return out;
+}
 static Value dataTokens(size_t kind, const Argument& input)
 {
     std::string copy;
-    Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = input.utf8());
+    Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = documentOf(input));
     Units reply;
     void* owner;
     runParser(text.length, [&] { owner = text.length <= INT32_MAX ? Bun__StaticTier__parseData(kind, text, reply) : nullptr; });

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
+import tls from "node:tls";
 import { peak } from "./peak.mjs";
 
 const [kind, hostname] = [process.argv[2], "127.0.0.1"];
@@ -33,6 +34,16 @@ if (kind === "serve") {
     return (open++, new Response("<" + (await request.blob()).size + ">"));
   }
   console.log(Bun.serve({ port: 0, hostname, http3: true, tls: JSON.parse(process.env.KEYS), fetch }).port);
+} else if (kind === "tls") {
+  let failures = 0;
+  // All clients go on with their handshakes while this waits for its standard input.
+  const stall = () => (console.log(open), readFileSync(0));
+  function accept() {
+    if (++open === +process.argv[3]) setTimeout(() => setImmediate(() => setImmediate(() => setImmediate(stall))), 1);
+    else if (open > +process.argv[3]) console.log(failures);
+  }
+  const server = tls.createServer(JSON.parse(process.env.KEYS));
+  listen(server.on("connection", accept).on("tlsClientError", () => failures++));
 } else if (kind === "download") {
   async function download() {
     const body = (await fetch(process.argv[3])).blob();

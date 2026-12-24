@@ -26,6 +26,7 @@ function othersHaveMore() {
   return false;
 }
 $prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0) && !isPollStale && !othersHaveMore();
+let nextWatch;
 
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
@@ -89,6 +90,10 @@ class Watch {
       ? 0
       : $sys.socketEvents(this.fd, this.#events | others);
   }
+  /** It is called right after the current event, whether or not it has input. */
+  goNext() {
+    nextWatch = this;
+  }
   /** Whether a top-level await waits for it, even if it is not held. */
   expect(isSource) {
     if (isSource !== this.#isSource && this.#events) $prelude.expectEvents(isSource ? 1 : -1);
@@ -111,6 +116,11 @@ let hasSent = false;
 const noteSent = () => void (hasSent = true);
 /** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
 let endedRound = -1;
+function serveNext() {
+  const watch = nextWatch;
+  ((nextWatch = undefined), $prelude.runJobs());
+  if (watches[watch.fd] === watch) ($sys.setContext(watch.context), watch.callback(READABLE));
+}
 function serve(event, round) {
   if (!(hasLeftovers = event >= 0)) return;
   const watch = watches[Math.floor(event / 65536)];
@@ -120,6 +130,7 @@ function serve(event, round) {
   noteRecent(watch);
   if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
   else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
+  if (nextWatch) serveNext();
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }

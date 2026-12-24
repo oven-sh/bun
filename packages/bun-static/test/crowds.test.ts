@@ -204,6 +204,25 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     60_000,
   );
 
+  test("a new client comes before hundreds of handshakes", async () => {
+    await using proc = Bun.spawn(["./server", "tls", "400"], {
+      cwd: String(directory),
+      env: { ...bunEnv, KEYS: JSON.stringify(tls) },
+      stdin: "pipe",
+    });
+    const output = proc.stdout.getReader();
+    const next = async () => parseInt(Buffer.from((await output.read()).value!).toString());
+    const port = await next();
+    const connect = () => net.connect({ port, host: "127.0.0.1", noDelay: true }).on("error", () => {});
+    const say = (socket: net.Socket, text: string) =>
+      new Promise<net.Socket>(resolve => socket.write(text, () => resolve(socket)));
+    const sockets = await times(400, () => say(connect(), "\x16"));
+    await next();
+    for (const socket of sockets) await say(socket, "not the rest of a record");
+    await say(connect(), "\x16");
+    await proc.stdin.end();
+    expect(await next()).toBeLessThan(100);
+  }, 60_000);
   test("garbage makes room for uploads over HTTP/3", async () => {
     using server = await start("http3", { BUN_STATIC_MEMORY_MB: "400", KEYS: JSON.stringify(tls) });
     const [mayBegin, mayEnd] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];

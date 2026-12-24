@@ -221,6 +221,7 @@ function takeOver(raw, options) {
   if (!raw.channel || raw.above) return;
   raw.channel.hold(true);
   (raw.above = secure(raw.channel, options)).raw = raw;
+  raw.above.channel.acceptor = $optionsIn(raw).listener;
   return [raw, raw.above];
 }
 function openSoon(handle) {

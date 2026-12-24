@@ -249,6 +249,7 @@ class SecureChannel {
   wasGoodbyeRefused = false;
   /** For the questions of StaticTLSServers.h, if there can be any. */
   answer = undefined;
+  acceptor = undefined;
   hasBegun = false;
   isEstablished = false;
   isClosed = false;
@@ -343,6 +344,7 @@ class SecureChannel {
   }
   #shakeHands() {
     const { id, answer } = this;
+    this.acceptor?.noteHandshake();
     const outcome = answer ? $sys.callingBack(answer, $sys.tlsHandshake, [id, true]) : $sys.tlsHandshake(id);
     if (!outcome?.[0]) this.#send();
     if ((this.#report(), this.isClosed)) return;

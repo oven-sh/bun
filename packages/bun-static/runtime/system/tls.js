@@ -233,6 +233,7 @@ class SecureHandle extends Handle {
     this.#isServer = true;
     this.#tls.adopt($sys.tlsAccept(idOf(secureContext), protocols, !!alpnCallback));
     this.#tls.answer = this.#answer.bind(this);
+    this.#tls.acceptor = $optionsIn(this).listener;
     this.#rejects ||= this.#ask("needs certificate");
   }
   #connect() {

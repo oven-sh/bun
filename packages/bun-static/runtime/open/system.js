@@ -17,7 +17,7 @@
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
- * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks.
+ * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
@@ -851,6 +851,7 @@ const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImm
 function runTasks() {
   "use shared";
   ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
+  if (SYSTEM_HOOKS.takeSignals?.() && hasMail && runMail() && engineLeads) return leaveTasks();
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (endOfBatch = endOfTasks(); tasksTaken < endOfBatch && !engineLeads; finishTurn()) runTask();

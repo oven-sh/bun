@@ -198,6 +198,19 @@ const cases = {
     }
     (socket.destroy(), peer.destroy(), server.close());
   },
+  async "a call on a file does not pass a signal"() {
+    process.on("SIGUSR2", () => log("signal"));
+    const beforeTimeout = f => setImmediate(() => (setImmediate(Object), setTimeout(Object, 1), spin(3), f()));
+    const waits = [setImmediate, f => stat(".", f), f => setTimeout(f, 1), setImmediate];
+    // With the engine, a result that comes before an overdue timeout does pass it.
+    if (!engineAt) waits.push(beforeTimeout);
+    for (const wait of waits) {
+      await new Promise(resolve => wait(resolve));
+      process.kill(process.pid, "SIGUSR2");
+      await new Promise(resolve => stat(".", resolve));
+      log("call");
+    }
+  },
   "timers with another prototype"() {
     for (const prototype of [null, {}]) {
       const change = timer => Object.setPrototypeOf(timer, prototype);

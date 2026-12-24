@@ -39,6 +39,7 @@ extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" void Bun__StaticTier__runJobs();
+extern "C" void Bun__StaticTier__queueSignals();
 extern "C" void Bun__StaticTier__noteEnding(bool hasFailed, bool hasPrintedError, bool hasDrained, bool isCommonJS);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
@@ -947,6 +948,8 @@ static auto takeTasks(unsigned count)
 }
 static void postTasks(unsigned count)
 {
+    // As in a refill, they come before what other threads have sent.
+    Bun__StaticTier__queueSignals();
     postedBatches++;
     realm->scriptExecutionContext()->postTask([run = takeTasks(count)](auto& context) { postedBatches--, run(context); });
 }

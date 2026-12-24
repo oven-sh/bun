@@ -5,6 +5,11 @@
 struct Known : InArena, Range, Bounds {
   Version* block;
   Known* earlier;
+  // A search skips so many, from this one to "further", if none of their versions can dominate the current one. The spans are those of a skew binary list.
+  Known* further;
+  int span;
+  // Of those versions: the least number, and the range of their branches.
+  int oldest, first_branch, last_branch;
   // Where cold ways have to stay apart from, for this to be known.
   Version* since;
   Value* value = nullptr;
@@ -13,7 +18,7 @@ struct Known : InArena, Range, Bounds {
   // The state of memory that a load has seen.
   int memory = 0;
 
-  Known(Version* block, Known* earlier, Version* since) : block(block), earlier(earlier), since(since) {}
+  Known(Version* block, Version* since) : block(block), since(since) {}
 };
 // Has an effect, or has to stay in its place. With a cell, it sets that to its operand or else reads it.
 struct Step : InArena {
@@ -42,6 +47,12 @@ using Ways = List<Version*>;
 struct Version : InArena {
   Version* dominator;
   int depth;
+  static inline int count;
+  // It is greater than that of its dominator.
+  int number = ++count;
+  // The number of its first cold dominator, which may be itself, or 0. Once asked for, it stays.
+  int branch() { return known_branch >= 0 ? known_branch : (known_branch = is_cold ? number : 0); }
+  int known_branch = dominator ? dominator->branch() ?: -1 : 0;
   // They change with each write, and with each that may be to LAYOUTS.
   int memory = 0, layouts = 0;
   const Writes* writes = &NO_WRITES;

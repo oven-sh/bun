@@ -13,7 +13,10 @@ bool dominates(const Version* v) const { return v->depth <= current->depth && pa
 Known* find(Subject* subject) {
   Known* known = subject->known;
   int steps = 0;
-  for (; known && !dominates(known->block); steps++) known = known->earlier;
+  for (int branch = current->branch(); known && !dominates(known->block); steps++) {
+    bool is_elsewhere = known->first_branch && (branch < known->first_branch || branch > known->last_branch);
+    known = is_elsewhere || known->oldest > current->number ? known->further : known->earlier;
+  }
   work += steps;
   if (known) known = known->original;
   // The blocks below this one, which are all yet to come, need not go that far again.
@@ -24,7 +27,19 @@ Value* value_in(Cell* cell) {
   Known* known = find(cell);
   return known ? known->value : nullptr;
 }
-Known* note(Subject* subject, Version* from = nullptr) { return subject->known = new Known(current, subject->known, from); }
+static Known* add_known(Subject* subject, Known* known) {
+  Known *first = subject->known, *second = first ? first->further : nullptr;
+  known->earlier = known->further = first, known->span = 1, known->oldest = known->block->number;
+  known->first_branch = known->last_branch = known->block->branch();
+  if (second && first->span == second->span) {
+    known->further = second->further, known->span += 2 * first->span;
+    known->oldest = std::min({known->oldest, first->oldest, second->oldest});
+    known->first_branch = std::min({known->first_branch, first->first_branch, second->first_branch});
+    known->last_branch = std::max({known->last_branch, first->last_branch, second->last_branch});
+  }
+  return subject->known = known;
+}
+Known* note(Subject* subject, Version* from = nullptr) { return add_known(subject, new Known(current, from)); }
 void rely_on(Version* from) {
   if (!since || (from && from->depth < since->depth)) since = from;
 }

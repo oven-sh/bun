@@ -1474,6 +1474,41 @@ describe("hoisted linker: packages linked by the thread pool", () => {
   });
 });
 
+test.concurrent.skipIf(!shimDir)("bunx installs again after a dependency could not be linked", async () => {
+  const pack = (files: Record<string, string>) =>
+    new Bun.Archive(
+      Object.fromEntries(Object.entries(files).map(([path, contents]) => [`package/${path}`, contents])),
+      { compress: "gzip" },
+    ).bytes();
+  const tool = { bin: "cli.js", dependencies: { "z-dep": "1.0.0" } };
+  using registry = serveRegistry({
+    tool: {
+      ...tool,
+      tgz: await pack({
+        "package.json": JSON.stringify({ name: "tool", version: "1.0.0", ...tool }),
+        "cli.js": `#!/usr/bin/env node\nconsole.log(require("z-dep"));\n`,
+      }),
+    },
+    "z-dep": {
+      tgz: await pack({
+        "package.json": JSON.stringify({ name: "z-dep", version: "1.0.0" }),
+        "index.js": `module.exports = "ran";\n`,
+        ...Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`f${i}.js`, ""])),
+      }),
+    },
+  });
+  using dir = tempDir("bunx-link-fails", {});
+  const root = String(dir);
+  const env = { npm_config_registry: registry.url.href, BUN_INSTALL_CACHE_DIR: join(root, ".bun-cache") };
+
+  const full = await bun(root, ["x", "--bun", "tool"], { ...shimEnv({ syscall: "linkat", after: 32 }, false), ...env });
+  expect(full.stderr).toContain("ENOSPC: failed copying files from cache to destination for package z-dep");
+  expect(full.exitCode).toBe(1);
+
+  const { stdout, exitCode } = await bun(root, ["x", "--bun", "tool"], { ...installEnv, ...env });
+  expect({ stdout, exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
+});
+
 // A failed lifecycle script ends the install. bun deletes the package so that the next install
 // links it and runs its scripts again. Here the delete fails at the first .js file it reaches.
 describe.skipIf(!shimDir)("after a failed script, a package that cannot be fully deleted", () => {

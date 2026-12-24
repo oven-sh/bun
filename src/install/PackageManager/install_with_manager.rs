@@ -909,6 +909,13 @@ pub fn install_with_manager(
         Global::crash();
     }
 
+    // `bunx` takes a saved package.json for a finished install.
+    if (install_summary.fail > 0 || manager.any_failed_to_install)
+        && crate::package_manager_real::run_tasks::is_bunx_install()
+    {
+        manager.options.do_.remove(Options::Do::WRITE_PACKAGE_JSON);
+    }
+
     // Deleted in the background while the rest of this function runs. The end of the function waits
     // for the deletion.
     let _old_modules_removal = (install_summary.old_modules.as_ref())

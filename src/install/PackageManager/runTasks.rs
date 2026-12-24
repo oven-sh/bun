@@ -1374,7 +1374,7 @@ pub fn is_bunx_tree(dir: &[u8]) -> bool {
     }
 }
 
-fn is_bunx_install() -> bool {
+pub(crate) fn is_bunx_install() -> bool {
     is_bunx_tree(FileSystem::get().top_level_dir())
 }
 

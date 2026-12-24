@@ -13,6 +13,14 @@ function holds() {
   const result = holds();
   return result + Math.floor(held[result % size]);
 }
+function maps() {
+  const held = make();
+  return ++calls >= end ? 0 : [1].map(() => maps() + 1)[0] + held[calls % size];
+}
+function endsInMap() {
+  all.push(make());
+  return ++calls >= end ? 0 : [1].map(endsInMap);
+}
 function ignores() {
   const held = make();
   try {
@@ -40,6 +48,15 @@ function loops(held) {
 function lends(list) {
   all.push(make());
   if ((calls += list.length / size) < end) lends(make());
+}
+function wraps() {
+  const held = make();
+  try {
+    if (++calls < end) wraps();
+  } catch (error) {
+    all[0] = [held.slice(0, 20), held];
+    throw error;
+  }
 }
 // It only allocates at the bottom.
 function dives(n, a, b, c) {
@@ -69,9 +86,12 @@ function newChain() {
 
 const CASES = {
   holds,
+  maps,
+  endsInMap,
   ignores,
   gathers,
   drops,
+  wraps,
   lends: () => lends(make()),
   divesAfterHolds: divesAfter(holds),
   divesAfterIgnores: divesAfter(ignores),

@@ -9,8 +9,9 @@ constexpr u32 MOST_ATTEMPTS = 16;
 
 // A row of collections that have each found the stack deeper.
 NO_ROOT struct {
-  // The pages of the heap before it, the bytes of the stack, and what the latest step has added.
-  u32 first_pages, depth, new_pages, new_depth;
+  // The bytes of the stack and the pages of the heap before it, and what the latest step has added.
+  u32 first_depth, first_pages, new_depth, new_pages;
+  u32 depth, steps;
   // The next call may be one whose error the recursion ignores. So an attempt lasts until it refuses one that the earlier ones have not.
   u32 attempts, refused[MOST_ATTEMPTS];
   B refuses, wants_full, was_weighed;
@@ -42,21 +43,22 @@ RARE B is_call_refused(u64 pc) {
 
 // The program's calls that fill most of the stack.
 struct Recursion {
-  u32 rounds = 0;
+  u32 calls = 0, rounds = 0;
   u64 innermost = 0;
 
   [[gnu::noinline]] Recursion(void) {
-    struct { u32 pc, samples, count; B needs_frame; } sites[256] {};
+    struct { u32 pc, frames, samples, count; B needs_frame; } sites[256] {};
     auto site_for = [&](u32 pc) { return &sites[pc * 0x9e3779b1 >> 24]; };
     // The innermost frames may be those of a helper.
     u64* from = OWN_FRAME;
     while (has_own_caller(from) && *from > (u64)from && *from < state.stack_top - descent.depth / 8 * 7) from = (u64*)*from;
     each_return(FEW_CALLS / 2, [&](u32 pc, u64) {
       auto* site = site_for(pc);
-      if (!site->pc) each_frame(pc, [&](const Frame& f) { if (is_own_frame(f)) site->pc = pc, site->needs_frame |= f.action != DOES_TAIL_CALL; });
+      if (!site->pc) each_frame(pc, [&](const Frame& f) { if (is_own_frame(f)) site->pc = pc, site->frames++, site->needs_frame |= f.action != DOES_TAIL_CALL; });
       site->samples += site->pc == pc;
     }, from);
-    each_return(-1, [&](u32 pc, u64 frame) { if (auto* site = site_for(pc); site->pc == pc && site->samples > 1) site->count++, innermost = innermost ?: frame; });
+    each_return(-1, [&](u32 pc, u64 frame) { if (auto* site = site_for(pc); site->pc == pc && site->samples > 1) site->count++, calls += site->frames, innermost = innermost ?: frame; });
+    for (auto* e = innermost_evaluation; e; e = e->outer) calls++, innermost = innermost ?: e->frame;
     // AOT may have one frame for all functions of a round.
     for (auto& site : sites) if (site.samples >= 8 && site.needs_frame) rounds = std::min(rounds ?: site.count, site.count);
   }
@@ -71,32 +73,43 @@ OUTLINE B follow_descent(u32& reason) {
   if (depth < std::max(16 * FEW_CALLS, descent.depth / 8 * 7)) {
     // What those frames have held is old by now.
     if (descent.attempts) reason |= FULLY;
-    return descent = { .first_pages = (u32)(marked_bytes / PAGE), .depth = depth }, false;
+    return descent = { .first_depth = depth, .first_pages = (u32)(marked_bytes / PAGE), .depth = depth }, false;
   }
   descent.first_pages = i64_min(descent.first_pages, marked_bytes / PAGE);
   if (is_undecided || (is_deeper && descent.attempts)) reason |= FULLY;
-  if (is_deeper) descent.new_pages = i64_max(allowance - until_collection, 0) / PAGE, descent.new_depth = depth - std::exchange(descent.depth, depth);
+  if (is_deeper) descent.new_pages = i64_max(allowance - until_collection, 0) / PAGE, descent.new_depth = depth - std::exchange(descent.depth, depth), descent.steps++;
   return is_deeper || is_undecided;
 }
 static void collect_within(i64 bytes) { if (bytes += 128 << 10; until_collection > bytes) allowance -= until_collection - bytes, until_collection = bytes; }
 // If the latest collection was not full, the next one will be, and soon.
 static B knows_what_lives(void) { return was_full || (descent.wants_full = true, collect_within(0), false); }
+RARE B is_memory_used_up(void) {
+  // A collection lists what the stack points at.
+  auto spare = [](MemoryLevel level) {
+    return level.isFatal && level.left > -level.reserve ? level.left - level.reserve / 8 - i64_min(level.reserve / 2, 8 << 20) - 32l * cells_on_stack - descent.depth / 2 : PLENTY;
+  };
+  i64 left = spare(Natives::Memory::measure());
+  if (!has_free_kilobytes(((4 << 20) + marked_bytes / 64) >> 10) || (left < 0 && (left = spare(give_back(0))) < 0)) return knows_what_lives();
+  // Nothing else notices that the stack grows.
+  return collect_within(left / 2 / (1 + descent.new_pages + 2 * descent.new_depth / PAGE) * descent.new_pages), false;
+}
 // After such a collection. An error may have ended one recursion since the last, and this may be another. So only what holds now counts.
 RARE void review_descent(void) {
   if (descent.attempts == MOST_ATTEMPTS) return;
   u32 attempts = std::exchange(descent.attempts, 0);
   i64 growth = marked_bytes + descent.depth - (i64)descent.first_pages * PAGE;
-  if (descent.depth < ENGINE_STACK / 2) return;
+  B is_to_blame = descent.steps > 1 && descent.depth > descent.first_depth / 2 * 3 && growth > marked_bytes / 16;
+  B ends = is_to_blame && is_memory_used_up();
+  if (!ends && descent.depth < ENGINE_STACK / 2) return;
   Recursion found;
   // Inferred code also holds what it only has to free.
   B is_heavy = HAS_PARTS && growth > 64 << 20 && program.live_words && !STRESSING && !descent.was_weighed;
-  B ends = found.rounds > MOST_ROUNDS;
   if (!ends && is_heavy && found.rounds > MOST_HOLDING_ROUNDS) {
     // Only a full one skips the words that nothing will read.
     if (cells_on_stack > MOST_HOLDING_ROUNDS && !knows_what_lives()) return;
     ends = cells_on_stack > MOST_HOLDING_ROUNDS, descent.was_weighed = !ends;
   }
-  if (ends) {
+  if ((ends && found.calls > FEW_CALLS) || found.rounds > MOST_ROUNDS) {
     descent.refused[attempts] = 0, descent.attempts = attempts + 1, descent.refuses = true;
     return limit_own_frames(found.innermost), collect_within(0);
   }

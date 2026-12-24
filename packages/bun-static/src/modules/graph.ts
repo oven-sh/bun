@@ -77,6 +77,8 @@ export function inOrder(files: Iterable<File>, seen = new Set<File>(), order: Fi
 }
 
 const formOf = (type?: string) => (!type ? "" : type === "json" ? type : "typed");
+/** Also true of the packages that it replaces. */
+export const isOfBun = (name: string) => isBuiltin(name) || !!process.getBuiltinModule(name);
 const hasPackages = (path: string): boolean =>
   existsSync(join(path, "node_modules")) || (path !== "/" && hasPackages(dirname(path)));
 export function resolveName(name: string, from: string, isRequired = false) {
@@ -171,6 +173,7 @@ export class Graph {
     }
     if (
       path ||
+      isOfBun(name) ||
       (kind !== "statement" &&
         (this.host.readsDisk || (from.isOwn ? this.hasPlugins : PLUGIN.test(from.text)) || /^\/|^[\w-]+:/.test(name)))
     )

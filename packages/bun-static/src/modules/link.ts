@@ -1,6 +1,5 @@
 // Makes one script of a graph, which does what Bun's loader would. runtime/loader.js is the part of that which is left to run time.
 
-import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import {
   ASKS_IF_FROZEN,
@@ -33,7 +32,7 @@ import {
   type Import,
   type Request,
 } from "./file";
-import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
+import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
@@ -141,9 +140,6 @@ function featuresOf(graph: Graph) {
     importsAnything: imports.some(n => !isNarrow(n.source)),
   };
 }
-
-/** Also true of the packages that it replaces. */
-const isOfBun = (name: string) => isBuiltin(name) || !!process.getBuiltinModule(name);
 
 class ModuleLinker {
   #out = new Output();

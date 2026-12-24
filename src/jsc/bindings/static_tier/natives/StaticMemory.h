@@ -12,16 +12,40 @@ static void wipeBytes(void* bytes, size_t size)
     asm volatile("" : : "r"(bytes) : "memory");
 }
 
+extern "C" ssize_t bun_close_range(unsigned first, unsigned last, unsigned flags);
+
 // A small file of the kernel's. It is empty if it cannot be read.
 struct Report {
     char text[4096];
     explicit Report(const char* folder, const char* name = "")
     {
         *std::ranges::copy(std::string_view(name), std::ranges::copy(std::string_view(folder), text).out).out = 0;
-        int fd = open(text, O_RDONLY | O_CLOEXEC);
+        if (int fd = open(text, O_RDONLY | O_CLOEXEC); fd >= 0 || errno != EMFILE || !fillApart())
+            fill(fd);
+    }
+    void fill(int fd)
+    {
         text[fd < 0 ? 0 : std::max<ssize_t>(read(fd, text, sizeof text - 1), 0)] = 0;
         if (fd >= 0)
             close(fd);
+    }
+    // Clients may hold all descriptors, and one that was kept for this would be one client less. Since Linux 5.9, a thread can get an empty table of its own.
+    NEVER_INLINE bool fillApart()
+    {
+        static sem_t done;
+        static bool isRefused = sem_init(&done, 0, 0);
+        auto run = [](void* argument) -> void* {
+            constexpr unsigned unshare = 2;
+            auto& report = *static_cast<Report*>(argument);
+            if (!(isRefused = bun_close_range(0, ~0u, unshare)))
+                report.fill(open(report.text, O_RDONLY | O_CLOEXEC));
+            return sem_post(&done), nullptr;
+        };
+        if (isRefused || !Loop::startThread(run, this, 512 << 10))
+            return false;
+        while (sem_wait(&done)) {
+        }
+        return !isRefused;
     }
     // The text is on the program's stack, where it could pass for references.
     ~Report() { wipeBytes(text, strlen(text)); }

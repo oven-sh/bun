@@ -18,6 +18,7 @@
 #include <list>
 #include <map>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -107,6 +108,7 @@ void describe()
 
 namespace Loop {
 static int64_t connectionCount();
+static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20);
 }
 
 #include "StaticMemory.h"
@@ -513,7 +515,7 @@ static thread_local bool isStartingThread;
 static std::atomic<bool> areThreadsShort;
 static bool giveUpThread(), makeRoomForChild(bool);
 // The stack is as in Bun's pool. It would be whatever "ulimit -s" says.
-static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20)
+static bool startThread(void* (*run)(void*), void* argument, size_t stackSize)
 {
     SetForScope scope(isStartingThread, true);
     Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild;

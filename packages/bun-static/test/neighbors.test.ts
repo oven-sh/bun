@@ -1,6 +1,7 @@
 // What a program makes of the memory that it finds around it. The files are as Linux 7.0 has them.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { renameSync, writeFileSync } from "node:fs";
+import { release } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -113,6 +114,27 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     }
     expect(await Promise.all([100, 14000, 15500].map(hasThread))).toEqual([false, false, true]);
   }, 300_000);
+
+  test.skipIf(release().localeCompare("5.9", "en", { numeric: true }) < 0).each(["parts", "inference"])(
+    "the limit is known without a free descriptor, --without %s",
+    async without => {
+      await build("exhausted", without);
+      using root = rootWith(limit(400));
+      await using proc = Bun.spawn(["sh", "-c", "ulimit -n 100 && exec ./exhausted"], {
+        cwd: String(directory),
+        env: { ...bunEnv, ...within(root, 0) },
+      });
+      const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+      let [size, hasWaited] = [0, false];
+      while (!hasWaited && size < 400) {
+        const start = performance.now();
+        expect(await (await fetch("http://127.0.0.1:" + port)).text()).toBe("EMFILE " + (size += 10));
+        hasWaited = size > 300 && performance.now() - start >= PAUSE;
+      }
+      expect(hasWaited).toBe(true);
+    },
+    300_000,
+  );
 
   describe.each([
     ["nested", 330],

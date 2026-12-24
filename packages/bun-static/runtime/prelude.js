@@ -172,15 +172,21 @@ const GENERIC_METHODS = {
   },
 };
 const keepsLength = method => /^(sort|reverse|fill|copyWithin)$/.test(method.name);
+const isForEach = method => method.name === "forEach";
 const genericMethod = method => GENERIC_METHODS[method.name];
 /** For a method that only inference sees arrive at another object, in all likelihood. The engine would expose that object. */
 function strayArrayMethod(x, method, _, ...args) {
   "use rare";
   const generic = $fold(genericMethod, method);
   if (generic && $is(x, "object")) return generic(x, lengthOfAny(x), ...args);
-  const list = $fold(isConcat, method) ? [toObject(x)] : Array.prototype.slice.call(x);
   const [f] = args;
   const whole = typeof x === "string" && typeof f === "function" && f.length !== 1 && f.length !== 2 ? wrap(x) : x;
+  if (typeof x === "string" && typeof f === "function" && $fold(isForEach, method)) {
+    for (let i = 0; i < x.length; i++) $call(f, args[1], x[i], i, whole);
+    return;
+  }
+  if (typeof x === "string" && !$fold(isConcat, method)) needList(x.length);
+  const list = $fold(isConcat, method) ? [toObject(x)] : Array.prototype.slice.call(x);
   if ($fold(isWalker, method) && typeof f === "function")
     return $call(method, list, (_, i) => $call(f, args[1], x[i], i, whole));
   if ($fold(isReducer, method) && typeof f === "function")
@@ -223,15 +229,20 @@ function unsupportedFunction(what) {
     $unsupported(what);
   };
 }
-/** Of a buffer. `$position` goes as far. */
+/** Of a view. `$position` goes as far. */
 const MAX_BYTES = __maxBytes;
+/** For a string. It may be 2 ** 31. */
+const TOO_LONG = __tooLong;
+const BEHIND_ALL_MATCHES = __maxText;
+/** Of an ArrayBuffer. */
+const MAX_BUFFER = 2 ** 32 - 1;
 /** The ids of timers, and of what the engine is sent, start over behind this. */
 const MAX_ID = __maxId;
 const indexOf = x => $position(+x);
 const farPosition = n => (n < 0 ? 0 - ($min(-n, 4294967295) >>> 0) : $min(n, 4294967295) >>> 0);
 function relative(x, length, fallback) {
   if (x === undefined) return fallback;
-  const n = length > MAX_BYTES ? farPosition(+x) : indexOf(x);
+  const n = length > __maxPosition ? farPosition(+x) : indexOf(x);
   return n < 0 ? $max(length + n, 0) : $min(n, length);
 }
 
@@ -306,8 +317,24 @@ const HUGE = 2 ** 20;
 function needRoom(bytes) {
   "use shared";
   "use rare";
-  if (!$c_has_room(bytes >>> 0)) throwTooLong();
+  if (!$c_has_room(bytes < 2 ** 32 ? bytes >>> 0 : 256 * ($min(bytes / 256 + 1, 2 ** 31) >>> 0))) throwTooLong();
 }
+/** For those of a typed array, which need not be in the heap. */
+function needRoomForBytes(bytes) {
+  "use shared";
+  "use rare";
+  if (!$c_has_room_for_bytes(bytes >>> 0)) throwTooLong();
+  if (__inParts && bytes > MAX_BYTES) hasHugeBytes = true;
+}
+/** For one view of them. */
+function needBuffer(size) {
+  "use shared";
+  "use rare";
+  size > MAX_BYTES ? throwTooLong() : needRoomForBytes(size);
+}
+let hasHugeBytes = false;
+/** For what makes an array in one step. Where nothing could catch the error, the runtime ends the program. */
+const needList = length => void (__catches && length > 2 ** 29 && throwTooLong());
 /** For what gathers pieces for as long as its input likes. No piece is large enough to ask for room itself. */
 const isHeapNearlyFull = () => $c_is_nearly_full();
 /** The same for a list of such pieces, which may need so many bytes next. */
@@ -325,16 +352,35 @@ function pushText(list, text) {
   needRoomForNext(list.length);
   $push(list, text);
 }
+/** A long sum of strings is only copied when it is read. */
+const needRoomToRead = s => void (s.length > HUGE && !$c_str_can_be_flat(s) && throwTooLong());
 function repeatFar(s, length) {
   "use shared";
   "use rare";
-  if (length >= 2 ** 29 || !$c_str_fits(length | 0, +$c_str_is_wide(s))) throwTooLong();
+  if (length >= TOO_LONG || !$c_str_fits(length | 0, +$c_str_is_wide(s))) throwTooLong();
   return $c_str_repeat(s, length | 0);
 }
-function needRoomToDecode(bytes, from, to, encoding) {
+function padFar(s, length, filler, atEnd) {
+  "use rare";
+  const unit = filler === undefined ? " " : `${filler}`;
+  return unit ? ($c_str_pad(s, unit, $min(length, 2 ** 31) >>> 0, atEnd) ?? throwTooLong()) : s;
+}
+/** For a list that is about to be made, with elements as large as the engine's. While the heap can grow, it is just tried. */
+function needRoomForList(count) {
   "use shared";
   "use rare";
-  if (!$c_bytes_text_fits(bytes, from, to, encodingOf(encoding))) throwTooLong();
+  if ($c_exceeds_limit(count >>> 0)) throwTooLong();
+}
+function needRoomToDecode(bytes, from, to, encoding, isStandard = false) {
+  "use shared";
+  "use rare";
+  const code = encodingOf(encoding);
+  if ($c_bytes_text_fits(bytes, from, to, code)) return;
+  // A closed program would have one more kind of error, wherever it decodes.
+  if ((__open || __mentions.stringLimit) && !isStandard)
+    if (to - from >= (code === 7 ? 2 ** 30 : code > 4 ? 3 * 2 ** 29 - 2 : 2 ** 31))
+      throw withCode(new Error("Cannot create a string longer than 2147483647 characters"), "ERR_STRING_TOO_LONG");
+  throwTooLong();
 }
 function fromUTF8(bytes, end) {
   if (bytes.length > HUGE && !$c_bytes_text_fits(bytes, 0, end, 0)) throwTooLong();
@@ -356,6 +402,8 @@ const throwLeftOut = () =>
   );
 const FIXED_PROTOTYPE = "Cannot set __proto__ through a computed key in statically compiled code";
 const storePrototype = value => void (($is(value, "object") || value === null) && throwTypeError(FIXED_PROTOTYPE));
+const throwFixedPrototype = () =>
+  throwTypeError("Cannot replace the prototype of a constructor through a computed key. Build with --without closed");
 function deleteFromPrimitive(_, key) {
   if (hasOwn(this, key)) throwPermanent();
 }
@@ -411,11 +459,19 @@ const copyOfError = error =>
       ? hostOnly(engine("error", textOnly(error.name), textOnly(error.message), framesOf(error, 0)))
       : "uncaught exception";
 const reportable = error => (__mentions.uncaught ? error : $is(error, "object") ? copyOfError(error) : error);
-const rejectModule = (promise, error) =>
-  void (engineLeads ? engine("raise", reportable(error)) : rejectPromise(promise, error));
+let hasEntryFailed = false;
+function rejectModule(promise, error) {
+  if (engineLeads) engine("failTopLevel", reportable(error));
+  else ((hasEntryFailed = true), rejectPromise(promise, error));
+}
+/** Outside of parts, nothing is below to catch it. So the process ends at once, as in Node.js. */
 function uncaught(error) {
   "use shared";
   if (engineLeads) engine("throw", reportable(error));
+  (printUncaught(error), $c_sys_exit(1));
+}
+function printUncaught(error) {
+  "use shared";
   const text = error instanceof Error ? error.message : error;
   const name = error instanceof Error && error.name;
   $c_sys_write(2, `${typeof name === "string" && name !== "Error" ? name : "error"}: `);
@@ -423,7 +479,6 @@ function uncaught(error) {
     2,
     `${typeof text === "string" ? text : "uncaught exception"}${error instanceof Error ? framesOf(error, 1) : ""}\n`,
   );
-  $c_sys_exit(1);
 }
 
 // Conversions
@@ -544,6 +599,7 @@ function iterate(source, refusal) {
     return new HostSteps(source);
   const method = source[Symbol.iterator];
   const iterator = typeof method === "function" ? $call(method, source) : throwNotIterable(source, refusal);
+  if (__mentions.forms && $is(iterator, "host")) return stepsOfHost(iterator);
   return iterator instanceof Steps ? iterator : new ProtocolSteps(iteratorResult(iterator));
 }
 const stepsFrom = iterator => (iterator instanceof Steps ? iterator : new ProtocolSteps(iteratorResult(iterator)));
@@ -617,21 +673,25 @@ const newGenerator = frame => new Generator(frame);
 function checkDelegated(mode, sent) {
   if (mode === 2 || (mode === 0 && sent !== undefined)) $unsupported("sending a value or an error through yield*");
 }
-function delegatedResult(inner) {
-  if (inner instanceof Generator) return $fromFrame(inner.$$frame, "result");
+const isFinishedGenerator = source => !$is(source, "host") && source instanceof Generator && source.$$done;
+function delegatedResult(inner, wasDone) {
+  if (inner instanceof Generator) return wasDone ? undefined : $fromFrame(inner.$$frame, "result");
   if (inner instanceof ProtocolSteps) return inner.$$current();
 }
 const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");
 /** Whether the runtime can copy from the one to the other, which is new or regular. */
 const areDynamic = (out, list) => isDynamicArray(out) && $isDynamic(list);
 function append(out, source) {
+  if (typeof source === "string") needList(out.length + source.length);
   if ($isSparse(source)) SPARSE.limit(source);
-  if ($is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + source.length);
+  if ($is(source, "indexed") && !$isSparse(out))
+    (needList(out.length + source.length), $reserve(out, out.length + source.length));
   if (!__open && $is(source, "array") && source.length > 8 && $c_array_append(out, source, 0, source.length))
     return out;
   for (const item of source) {
     // A match takes far more than its text.
     if (!__open && !$is(source, "host") && source instanceof MatchSteps) needRoomForNext(out.length);
+    if (!$is(source, "indexed") && typeof source !== "string" && !$isSparse(out)) needList(out.length + 1);
     $push(out, item);
   }
   return out;
@@ -717,10 +777,13 @@ function arrayLength(n, message = "Array length must be a positive integer of sa
 function filled(count, value) {
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
+  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
+  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
+const unclamped = (given, index) => (typeof given === "number" ? Math.trunc(given) || 0 : index);
 /** For an array with a fixed layout that has elements in its side table. As in the engine, most of these try each position. */
 const SPARSE = {
   length(list) {
@@ -746,6 +809,32 @@ const SPARSE = {
     for (let i = 0, n = (out.length = list.length); i < n; i++)
       if ($present(list, i)) out[i] = $call(f, self, $at(list, i), i, list);
     return out;
+  },
+  spliced(out, list, start, count, items) {
+    "use sparse";
+    "use rare";
+    const { length } = list;
+    const from = start < 0 ? Math.max(length + start, 0) : Math.min(start, length);
+    const end = Math.min(from + Math.max(count, 0), length);
+    if (from + length - end > 2 ** 27) throwTooLong();
+    for (let i = 0; i < from; i++) $push(out, list[i]);
+    for (let i = 0; i < items.length; i++) $push(out, $at(items, i));
+    for (let i = end; i < length; i++) $push(out, list[i >>> 0]);
+  },
+  toBytes(out, list) {
+    "use sparse";
+    "use rare";
+    for (let i = 0; i < out.length; i++) if ($present(list, i)) out[i] = +$at(list, i);
+    return out;
+  },
+  /** For one that is too long for `out`, unless `f` throws or shortens it. */
+  items(out, list, f) {
+    "use sparse";
+    "use rare";
+    for (const item of list) {
+      if (out.length >= 2 ** 27) throwTooLong();
+      $push(out, f === undefined ? item : f(item, out.length));
+    }
   },
   pop(list) {
     "use sparse";
@@ -792,6 +881,7 @@ const SPARSE = {
 };
 function copyRange(out, list, from, to) {
   if ($isSparse(list) || $isSparse(out)) return SPARSE.copy(out, list, from, to);
+  if (to - from > HUGE) needRoomForList(to - from);
   if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to > from) $reserve(out, out.length + to - from);
   if (to - from > 8 && $c_array_append(out, list, from, to)) return out;
@@ -807,15 +897,24 @@ function insertAt(list, at, items) {
   append(list, items);
   $rotate(list, at, length);
 }
+function reserveOrThrow(list, count) {
+  "use inline";
+  $c_allow_refusal(1);
+  $reserve(list, count);
+  if (!$c_allow_refusal(0)) throwTooLong();
+}
 const isLess = order => (typeof order === "boolean" ? !order : +order < 0);
 /** The list only changes once all comparisons are done, since one may throw or look at it. */
 function sortList(list, compare) {
   "use sparse";
   const length = list.length;
   if (length < 2) return list;
+  if ($direction(compare) && length > HUGE && $is(list, "array") && !$isSparse(list) && !isClosedList(list))
+    if (!(isDynamicArray(list) && $state(list)) && $c_sort_by_difference(list, $direction(compare))) return list;
+  if ($is(list, "typed") && length > 2 ** 28 && compare !== undefined) return sortLongView(list, compare);
   const from = [];
   const isSparse = $isSparse(list);
-  if (!isSparse) $reserve(from, length);
+  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -827,8 +926,9 @@ function sortList(list, compare) {
   const order =
     compare === undefined
       ? orderOfTexts(from)
-      : (($direction(compare) && count > 128 ? orderOfNumbers(from, $direction(compare)) : undefined) ??
-        mergeSort(from, compare, !$is(list, "typed")));
+      : $direction(compare) && count > 128 && $c_sort_by_difference(from, $direction(compare))
+        ? undefined
+        : mergeSort(from, compare, !$is(list, "typed"));
 
   if (__mentions.transfer && $is(list, "typed") && !list.length) return list;
   const isOdd =
@@ -849,24 +949,34 @@ function sortList(list, compare) {
   while (holes) delete list[length - holes--];
   return list;
 }
+/** No list has room for twice its elements. */
+function sortLongView(view, compare) {
+  "use rare";
+  const { length } = view;
+  const [all, left] = [viewLike(view, length), viewLike(view, length)];
+  $c_typed_move(all, 0, view, 0, length, view.$$size);
+  for (let width = 1; width < length; width = $min(2 * width, length) >>> 0)
+    for (let start = 0, end = 0; start + width < length; start = end) {
+      let right = (start + width) >>> 0;
+      end = $min(right + width, length) >>> 0;
+      if ((stopIfLate(), !isLess(compare($item(all, right), $item(all, right - 1))))) continue;
+      $c_typed_move(left, 0, all, start, width, view.$$size);
+      for (let i = 0, to = start; i < width && to < end; to++)
+        all[to] = +(right < end && isLess(compare($item(all, right), $item(left, i))) ? all[right++] : left[i++]);
+    }
+  return ($c_typed_move(view, 0, all, 0, view.length, view.$$size), view);
+}
 function orderOfTexts(list) {
+  if (list.length > HUGE / 8) needRoom(4 * list.length);
   const order = $typed("Int32Array", list.length);
+  // What comes last needs more than the list of texts.
+  if (list.length > HUGE / 16) needRoom(16 * list.length);
   if ($holdsStrings(list)) return ($c_text_order(order, list), order);
   const texts = [];
   $reserve(texts, list.length);
   for (let i = 0; i < list.length; i++) pushText(texts, `${$at(list, i)}`);
   if (texts.length > HUGE / 8) needRoomToGrow(32 * texts.length);
   return ($c_text_order(order, texts), order);
-}
-function orderOfNumbers(list, direction) {
-  "use rare";
-  const [order, keys] = [$typed("Int32Array", list.length), $typed("Float64Array", list.length)];
-  for (let i = 0; i < list.length; i++) {
-    const item = $at(list, i);
-    if (typeof item !== "number" || item !== item) return;
-    keys[i] = direction * item + 0;
-  }
-  return ($c_number_order(order, keys), order);
 }
 // Powersort, with the comparisons of JavaScriptCore in their order. So a comparator that answers NaN or at random gives the same result.
 
@@ -879,6 +989,7 @@ function mergeSort(list, compare, gallops) {
   for (let start = 0, end = 0; start < count;) {
     const next = end < count ? sortRun(list, compare, end, count) : count;
     if (!end && next === count) return;
+    if (!end && count > HUGE / 16) reserveOrThrow(list, 2 * count);
     // The left run of a merge trades places with these, so nothing gets a second owner.
     if (!end) for (let i = 0; i < count; i++) $push(list, $at(list, 0));
     const power =
@@ -985,7 +1096,7 @@ function flattenInto(out, list, depth) {
   for (let i = 0; i < list.length; i++) {
     if (!$present(list, i)) continue;
     const item = spreadable($at(list, i), depth > 0);
-    depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : $push(out, item);
+    depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : (needList(out.length + 1), $push(out, item));
   }
   return out;
 }
@@ -993,6 +1104,12 @@ function concatItem(out, item) {
   "use sparse";
   if (__mentions.spreadable && $is(item, "object") && item[Symbol.isConcatSpreadable] !== undefined)
     $unsupported("Symbol.isConcatSpreadable");
+  addListOrItem(out, item);
+}
+function addListOrItem(out, item) {
+  "use sparse";
+  "use inline";
+  if (__inParts && $is(item, "array") && !$isSparse(item) && !$isSparse(out)) needList(out.length + item.length);
   $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
 }
 const spreadsByIndex = () => true;
@@ -1019,7 +1136,9 @@ function arrayFrom(source, f) {
   const method = kindOfHost(source) === HostKind.LIST ? Array.prototype.values : source[Symbol.iterator];
   if (method != null && typeof method !== "function") throwTypeError(`Array${NOT_A_METHOD}`);
   if (method != null) {
-    if ($is(source, "indexed") || $is(source, "host"))
+    if ($is(source, "typed") || typeof source === "string") needList(source.length);
+    if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) SPARSE.items(out, source, f);
+    else if ($is(source, "indexed") || $is(source, "host"))
       for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
     else
       for (const steps = stepsFrom($call(method, source)); steps.$$step();) {
@@ -1034,6 +1153,7 @@ function arrayFrom(source, f) {
   } else {
     const length = indexOf(source.length);
     if (length >= 2 ** 29) refuseLength(0, "");
+    if (length > HUGE) needRoomForList(length);
     const blank = __open && source.$$blank;
     for (let i = 0; i < length; i++) {
       const item = blank && $isRegular(blank) ? undefined : source[i];
@@ -1047,6 +1167,7 @@ __native(Array, function (...items) {
   const length = items[0];
   if (items.length !== 1 || typeof length !== "number") return items;
   const out = [];
+  if (length > 2 ** 17) $c_array_expect(length >>> 0);
   out.length = arrayLength(length);
   return out;
 });
@@ -1065,11 +1186,25 @@ implement(Array, {
 const joining = [];
 function isJoining(address) {
   "use shared";
-  // This takes quadratic time, and Bun's stack ends much sooner.
+  return joining.length > 64 ? isJoiningDeeply(address) : joining.includes(address);
+}
+/** Where each address has last been added behind the first ones. */
+const joinedAt = new Map();
+function isJoiningDeeply(address) {
+  "use shared";
+  "use rare";
+  // Bun's stack ends much sooner.
   if (joining.length > 20000) throw newStackOverflow(false);
-  return joining.includes(address);
+  for (let n = 0; n <= 64; n++) if (joining[n] === address) return true;
+  if (joining[joinedAt.get(address) ?? 0] === address) return true;
+  if (joinedAt.size > 2 * joining.length) {
+    joinedAt.clear();
+    for (let n = 65; n < joining.length; n++) joinedAt.set($at(joining, n), n);
+  }
+  return (joinedAt.set(address, joining.length), false);
 }
 function nestedText(outer, inner) {
+  stopIfLate();
   $push(joining, $c_address_of(outer));
   try {
     return `${inner}`;
@@ -1354,11 +1489,21 @@ implement(Array.prototype, {
   },
   toSpliced(start, count, ...items) {
     const [first, wanted] = [indexOf(start), indexOf(count)];
-    if ($isSparse(this)) SPARSE.limit(this);
+    const out = [];
+    if ($isSparse(this))
+      return (
+        SPARSE.spliced(
+          out,
+          this,
+          unclamped(start, first),
+          arguments.length === 1 ? Infinity : unclamped(count, wanted),
+          items,
+        ),
+        out
+      );
     const { length } = this;
     const from = relative(first, length, 0);
     const end = arguments.length === 1 ? length : $min(from + $max(wanted, 0), length);
-    const out = [];
     $reserve(out, from + items.length + $max(length - end, 0));
     appendItems(out, this, 0, from);
     for (let i = 0; i < items.length; i++) $push(out, $at(items, i));
@@ -1388,7 +1533,7 @@ const FORMATS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float
 /** A new typed array of the same kind. */
 const viewLike = (view, count) =>
   __open
-    ? (count > HUGE / 8 && needRoom(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
+    ? (count > HUGE / 8 && needRoomForBytes(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
     : view instanceof Buffer
       ? $typed("Buffer", count)
       : new view.constructor(count);
@@ -1397,7 +1542,10 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
   const [name, size, limit] = [
     Typed.name,
     Typed.BYTES_PER_ELEMENT,
-    Math.max(Math.min(2 ** 29, 2 ** 31 / Typed.BYTES_PER_ELEMENT), MAX_BYTES / Typed.BYTES_PER_ELEMENT),
+    Math.max(
+      Math.min(2 ** 29, Math.floor((__inParts ? 2 ** 31 : MAX_BUFFER) / Typed.BYTES_PER_ELEMENT)),
+      MAX_BYTES / Typed.BYTES_PER_ELEMENT,
+    ),
   ];
   Object.defineProperty(Typed.prototype, "$$size", { value: Typed.BYTES_PER_ELEMENT });
   __native(Typed, function (source, offset, length) {
@@ -1410,17 +1558,18 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       return viewOfBuffer($typed(name, 0), source, offset, length);
     if (!$is(source, "object")) {
       const count = Math.trunc(source) || 0;
-      if ($fold(isTooLarge, count))
+      if ($fold(isTooLarge, count, limit))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
-      if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoom(count * size);
+      if (count > HUGE / 8 && count <= limit) needRoomForBytes(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     if (__open && !$is(source, "indexed") && hasBigInts(source))
       throwTypeError("Content types of source and new typed array are different");
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
+    if ($isSparse(items) && SPARSE.length(items) >= 2 ** 29) refuseLength(0, "");
     const count = $is(items, "indexed") ? items.length : 0;
-    if (size > 1 && count > limit) refuseLength(0, "");
-    if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
+    if (size > 1 && count > limit) return __inParts ? engine("new", Typed, items) : refuseLength(0, "");
+    if (count > HUGE / 8) needRoomForBytes(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;
@@ -1471,6 +1620,11 @@ implement(TypedArray.prototype, {
 
 const NO_TABLE = new Int32Array(0);
 const NO_SERIALS = new Float64Array(0);
+/** So many need no table, until one is deleted. */
+const FEW_KEYS = 4;
+/** A table is a little quicker to search, so the first maps of a program get one anyway. */
+let spareTables = 2 ** 14;
+const takeSpareTable = () => spareTables > 0 && ((spareTables = (spareTables - 1) | 0), true);
 function initializeTable() {
   this.$$keys = [];
   this.$$table = NO_TABLE;
@@ -1492,9 +1646,13 @@ function link(table, buckets, i, hash) {
 /** Anyone can compute keys that collide. A table that has had such a chain hashes with a secret, and has one more word to say so. */
 const MAX_CHAIN = 32;
 const hasSecret = table => (table.length & 1) > 0;
-/** That is only for strings. It would cost a Set of numbers a tenth of its time. */
-const mayNeedSecret = key => !__inParts && typeof key === "string";
-const secretHashOf = (key, hash) => (typeof key === "string" ? $c_str_secret_hash(key) : hash);
+const mayNeedSecret = key =>
+  !__inParts && (typeof key === "string" || typeof key === "number" || typeof key === "bigint");
+function secretHashOf(key, hash) {
+  if (typeof key === "number") return $c_num_secret_hash(key);
+  if (typeof key === "bigint") return $c_str_secret_hash(key.$$value);
+  return typeof key === "string" ? $c_str_secret_hash(key) : hash;
+}
 function findWithSecret(map, key) {
   "use shared";
   "use rare";
@@ -1530,13 +1688,22 @@ const tableMethods = {
     "use shared";
     const keys = this.$$keys;
     const size = this.$$size;
-    const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size ? 15 : 3)));
+    // As in tables.h. Bun's tables end earlier.
+    if (size > 7 * 2 ** 23) refuseLength(0, "");
+    const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size >= (this.$$buckets ? 1 : FEW_KEYS) ? 15 : 3)));
     const old = this.$$table;
     const before = bucketsOf(old);
+    // The lists will soon double too, where nothing can be refused. To do that here raises the peak, so only if room is short.
+    if (buckets > 2 ** 17 && buckets > before && $c_exceeds_limit((4 * buckets) >>> 0)) {
+      (needRoomForList(buckets), $reserve(keys, buckets));
+      if (this.$$values) (needRoomForList(buckets), $reserve(this.$$values, buckets));
+    }
     const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
     const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
     if (buckets === before) for (let i = 0; i < buckets; i++) table[i] = 0;
-    for (let i = 0, to = 0; i < keys.length; i++) {
+    const onlyGrows = before > 0 && size === keys.length;
+    if (onlyGrows) $c_relink_chains(table, old, size);
+    for (let i = 0, to = 0; !onlyGrows && i < keys.length; i++) {
       const hash = before ? $at(old, before + 2 * i) : hashOf($at(keys, i));
       if (hash < 0) continue;
       link(table, buckets, to, hash);
@@ -1555,11 +1722,15 @@ const tableMethods = {
     this.$$table = table;
     this.$$buckets = buckets;
   },
-  /** Negative if it is not there: for a string, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
+  /** Negative if it is not there: for a key with content, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
   $$find(key, hash) {
     "use shared";
     if (!this.$$table.length) {
-      if (!this.$$unhashed) return -1;
+      if (!this.$$unhashed) {
+        const keys = this.$$keys;
+        for (let i = 0; i < keys.length; i++) if (sameValueZero($at(keys, i), key)) return i;
+        return -1;
+      }
       this.$$rehash();
     }
     const table = this.$$table;
@@ -1574,10 +1745,10 @@ const tableMethods = {
   $$insert(key, hash, misses) {
     "use shared";
     const keys = this.$$keys;
-    if (keys.length >= this.$$buckets) this.$$rehash();
+    if (keys.length >= this.$$buckets && (keys.length >= FEW_KEYS || takeSpareTable())) this.$$rehash();
     if (mayNeedSecret(key) && misses <= ~MAX_CHAIN) hash = useSecret(this, key);
     const table = this.$$table;
-    link(table, bucketsOf(table), keys.length, hash);
+    if (table.length) link(table, bucketsOf(table), keys.length, hash);
     $push(keys, typeof key === "number" ? key + 0 : key);
     this.$$size = (this.$$size + 1) & 536870911;
   },
@@ -1637,9 +1808,13 @@ __native(Set, function (items) {
   initializeTable.call(this);
   if (items != null && !copiesTable(this, items, Set)) addItems(this, items, "Set");
 });
+/** See open/replaced.js. */
+const hasReplacedMembers = false;
+const memberForCaller = (o, key) => {};
 function addEntries(map, entries, name) {
   "use visible";
-  const { set } = map;
+  "use sparse";
+  const set = __inParts && hasReplacedMembers ? memberForCaller(map, "set") : map.set;
   if (typeof set !== "function") throwTypeError(`'set' property of a ${name} should be callable.`);
   for (const entry of entries)
     $is(entry, "object")
@@ -1657,17 +1832,18 @@ function copiesTable(to, from, C) {
     from[Symbol.iterator] !== C.prototype[Symbol.iterator]
   )
     return false;
-  if (!from.$$buckets || from.$$size !== from.$$keys.length) return false;
+  if ((!from.$$buckets && from.$$size > FEW_KEYS) || from.$$size !== from.$$keys.length) return false;
   append(to.$$keys, from.$$keys);
   if (C === Map) append(to.$$values, from.$$values);
-  to.$$table = new Int32Array(from.$$table);
+  if (from.$$buckets) to.$$table = new Int32Array(from.$$table);
   to.$$buckets = from.$$buckets;
   to.$$size = from.$$size;
   return true;
 }
 function addItems(set, items, name) {
+  "use sparse";
   "use visible";
-  const { add } = set;
+  const add = __inParts && hasReplacedMembers ? memberForCaller(set, "add") : set.add;
   if (typeof add !== "function") throwTypeError(`'add' property of a ${name} should be callable.`);
   for (const item of items) $call(add, set, item);
 }
@@ -1685,6 +1861,7 @@ for (const proto of [Map.prototype, Set.prototype]) {
     delete(key) {
       const i = __open ? findKey(this, key) : this.$$find(key, hashOf(key));
       if (i < 0) return false;
+      if (!this.$$buckets) this.$$rehash();
       unlink(this.$$table, this.$$buckets, i);
       this.$$size = (this.$$size - 1) & 536870911;
       $clear(this.$$keys, i);
@@ -1852,6 +2029,7 @@ implement(Object, {
     return out;
   },
   fromEntries(entries) {
+    "use sparse";
     $nonnull(entries, "\0 is not an object" + QUOTES_NOTHING);
     const out = {};
     for (const entry of entries)
@@ -2183,13 +2361,18 @@ implement(Math, {
 const textOf = x => (x == null ? throwTypeError("undefined or null is not a string") : `${x}`);
 const notRegExp = (x, name) =>
   isRegExp(x) ? throwTypeError(`Argument to String.prototype.${name} cannot be a RegExp`) : `${x}`;
+/** The default locale is that too, unless native code has called setlocale(). */
+const isAmerican = locale =>
+  locale === undefined ? !__mentions.nativeCode || $c_sys_has_usual_locale() : locale === "en" || locale === "en-US";
+/** Empty if only the engine knows it. */
+const usualLocale = () => (isAmerican(undefined) ? "en-US" : "");
 function inLocale(name, change) {
   const original = String.prototype[name];
   return function (locale) {
     const s = textOf(this);
-    if (locale === undefined || locale === "en" || locale === "en-US") return change(s);
+    if (isAmerican(locale)) return change(s);
     if (typeof locale === "string" && locale.length < 6 && nativeNumber(Native.icuHasLocale, locale))
-      return textOnly(
+      return (
         nativeText(
           Native.icuChangeCase,
           s,
@@ -2197,7 +2380,7 @@ function inLocale(name, change) {
             ? ""
             : locale.slice(0, 2),
           name === "toLocaleUpperCase",
-        ),
+        ) ?? throwTooLong()
       );
     return __mixed && $is(locale, "object")
       ? textOnly(showTo(original, s, locale))
@@ -2217,7 +2400,7 @@ function trimmed(s, start, end) {
 function padding(s, length, filler) {
   const count = indexOf(length) - s.length;
   const unit = filler === undefined || count <= 0 ? " " : `${filler}`;
-  if (count + s.length >= 2 ** 29 && unit) throw new RangeError("Out of memory");
+  if (count + s.length >= TOO_LONG && unit) throw new RangeError("Out of memory");
   if (__inParts && count > HUGE && unit) return repeatFar(unit, count);
   return count > 0 ? $c_str_repeat(unit, count) : "";
 }
@@ -2316,16 +2499,17 @@ implement(String.prototype, {
     const n = indexOf(count);
     if (n < 0 || count === Infinity)
       throw new RangeError("String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity");
-    if (__inParts && n * s.length > HUGE) return repeatFar(s, n * s.length);
-    if (!__inParts && n * s.length >= 2 ** 29) throw new RangeError("Out of memory");
+    if (n * s.length > HUGE) return repeatFar(s, n * s.length);
     return $c_str_repeat(s, (n * s.length) | 0);
   },
   padStart(length, filler) {
     const s = textOf(this);
+    if (typeof length === "number" && length > HUGE && length > 2 * s.length) return padFar(s, length, filler, 0);
     return padding(s, length, filler) + s;
   },
   padEnd(length, filler) {
     const s = textOf(this);
+    if (typeof length === "number" && length > HUGE && length > 2 * s.length) return padFar(s, length, filler, 1);
     return s + padding(s, length, filler);
   },
   trim() {
@@ -2395,6 +2579,7 @@ function jsonValue(holder, x, key, replacer) {
   "use visible";
   const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
   const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  if (replacer) stopIfLate();
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
   return $is(result, "host") ? (kindOfHost(result) ? result : engine("unbox", result)) : unboxed(result);
 }
@@ -2438,13 +2623,19 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (typeof x !== "object" || x === null) return $c_text_add(at, x === true ? "true" : x === false ? "false" : "null");
   if (rawTextOf(x)) return $c_text_add(at, rawTextOf(x));
   if (x === ancestor) throwTypeError("JSON.stringify cannot serialize cyclic structures.");
-  if (depth >= 40000 || at >= 2 ** 29) throw newStackOverflow(depth < 40000);
+  if (depth >= 40000 || at >= TOO_LONG) throw newStackOverflow(depth < 40000);
   // A cycle soon leads back to the one at the last depth that is a power of two.
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
+    if ($isSparse(x)) SPARSE.limit(x);
+    const n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x);
+    if (__inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names) {
+      const text = engine("textOfRows", x);
+      if (typeof text === "string") return $c_text_add(at, text);
+    }
     const first = (at = $c_text_unit(at, 91));
-    for (let i = 0, n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x); i < n; i++) {
+    for (let i = 0; i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
       const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
       if (!replacer && typeof given === "number") at = $c_text_number(at, given);
@@ -2485,29 +2676,68 @@ function needRoomForJSON(growth) {
   needRoomToGrow(growth);
 }
 /** Takes a value and the character behind it. */
-function readJSON(text) {
+function readJSON(text, depth) {
   const leaf = $c_json_leaf(text);
-  return leaf === undefined ? readMembers(text) : leaf;
+  return leaf === undefined ? readMembers(text, depth) : leaf;
 }
-function readMembers(text) {
+/** The same as readMembers, without the stack. That still makes the objects, which so have its classes. */
+function readDeepMembers(text) {
   "use shared";
+  "use rare";
+  const [holders, keys] = [[], []];
+  for (let value, count = 0; ; value = $c_json_leaf(text)) {
+    if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(16 * count);
+    if (value === undefined) {
+      const end = lastOfJSON() + 2;
+      value = readMembers(text, -1);
+      if (!$c_json_take(text, end)) {
+        $push(holders, value);
+        if (end === 125) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        continue;
+      }
+      $c_json_take(text, 0);
+    }
+    for (;;) {
+      const holder = holders[holders.length - 1];
+      if (!$is(holder, "object")) return value;
+      if ($is(holder, "array")) $push(holder, value);
+      else $define(holder, $pop(keys) ?? "", value);
+      if (lastOfJSON() === 44) {
+        if (!$is(holder, "array")) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        break;
+      }
+      if (lastOfJSON() !== ($is(holder, "array") ? 93 : 125)) refuseJSON(text);
+      if ($is(holder, "plain")) $c_reflect_trim(holder);
+      ($c_json_take(text, 0), $pop(holders), (value = holder));
+    }
+  }
+}
+/** With a negative depth, it reads nothing. */
+function readMembers(text, depth) {
+  "use shared";
+  "use expected lengths";
+  if (depth > 1000) return readDeepMembers(text);
   if (lastOfJSON() === 91) {
     const list = [];
+    if (depth < 0) return list;
     if (!$c_json_take(text, 93))
       do {
         if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
-        $push(list, readJSON(text));
+        needList(list.length + 1);
+        $push(list, readJSON(text, depth + 1));
       } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
   if (lastOfJSON() !== 123) refuseJSON(text);
   const object = {};
+  if (depth < 0) return object;
   let count = 0;
   if (!$c_json_take(text, 125))
     do {
       if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
-      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text, depth + 1));
     } while (lastOfJSON() === 44);
+  if ($is(object, "plain")) $c_reflect_trim(object);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {
@@ -2529,8 +2759,9 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
+    needRoomToRead(text);
     nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
-    const value = ($c_re_set(0, 0), readJSON(text));
+    const value = ($c_re_set(0, 0), readJSON(text, 0));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;
   },
@@ -2545,8 +2776,64 @@ const FULFILLED = 1;
 const REJECTED = 2;
 const INTERNAL = {};
 const newPromise = () => new Promise(INTERNAL);
+/** Whether a promise knows those that wait for it. In parts, its reactions tell. */
+const HAS_LEADS = !__inParts && __mentions.leads;
+/** Where slots have no types, a pending promise keeps it in that of its value. */
+const firstLead = promise => (__open ? promise.$$value : promise.$$lead);
+/** One that the engine waits for leads to itself. The last lead of one that the loader watches is `leadMark`. */
+function noteLead(promise, next) {
+  if (promise.$$state !== PENDING) return;
+  if (firstLead(promise) !== undefined) addLead(promise, next);
+  else if (__open) promise.$$value = next;
+  else promise.$$lead = next;
+}
+let leadMark;
+function addLead(promise, next) {
+  if (hasLeadMark(promise)) $push(jobs, announceLead);
+  $push((promise.$$leads ??= []), next);
+}
+function hasLeadMark(promise) {
+  const others = promise.$$leads;
+  return !!leadMark && (others ? others[others.length - 1] : firstLead(promise)) === leadMark;
+}
+const watchLeads = promise => void (hasLeadMark(promise) || noteLead(promise, (leadMark ??= newPromise())));
+function findLeads(first) {
+  const [found, seen] = [[], new Set()];
+  for (let at = 0, promise = first; promise; promise = found[at++]) {
+    if (promise.$$state !== PENDING) continue;
+    const others = promise.$$leads;
+    for (let n = 0, next = firstLead(promise); next !== undefined; next = others?.[n++]) {
+      const lead = next === promise ? first : next;
+      if (lead !== leadMark && !seen.has(lead)) (seen.add(lead), $push(found, lead));
+    }
+  }
+  return found;
+}
+/** For the loader: the promises that wait for one, as JavaScriptCore would find. It is among them if the trail is lost. */
+function leadsOf(first, watches) {
+  const found = findLeads(first, watches);
+  for (let at = 0, promise = first; watches && promise; promise = found[at++])
+    if (promise.$$state === PENDING) watchLeads(promise);
+  return found;
+}
+let leadSignal;
+/** For the loader: it is fulfilled when something new waits for a promise that is watched. */
+const nextLead = () => (leadSignal ??= newPromise());
+function announceLead() {
+  const signal = leadSignal;
+  leadSignal = undefined;
+  if (signal) resolvePromise(signal, undefined);
+}
+/** For the loader, which runs the modules of an import() in none. */
+function swapContext(context) {
+  if (!__open) return;
+  const outer = currentContext();
+  return (enterContext(context), outer);
+}
 function settle(promise, state) {
   promise.$$state = state;
+  if (HAS_LEADS && !__open) promise.$$lead = undefined;
+  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
   noteContext(promise);
   const first = promise.$$first;
   if (first === undefined) return;
@@ -2557,6 +2844,7 @@ function settle(promise, state) {
 function subscribe(promise, reaction) {
   // Only the engine has subscribed so far.
   if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  else if (typeof promise.$$handled === "number" && promise.$$handled > 1) engine("handle", promise.$$handled);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
@@ -2568,9 +2856,13 @@ const rejectionOf = promise => promise.$$reason;
 const setRejection = (promise, reason) => void (promise.$$reason = reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
+/** A timeout of node:vm passes the handlers of the prelude too. */
+function passTimeout(reason) {
+  "use inline";
+  if (reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+}
 function rejectPromise(promise, reason) {
-  // A timeout of node:vm passes the handlers of the prelude too.
-  if (__open && reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
+  if (__open) passTimeout(reason);
   if (__open) noteRejection(promise, reason);
   setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
@@ -2581,6 +2873,7 @@ function resolvePromise(promise, value) {
   if (value instanceof Promise) {
     if (value === promise) return rejectPromise(promise, new TypeError("Cannot resolve a promise with itself"));
     const inner = value;
+    if (HAS_LEADS) noteLead(inner, promise);
     return $push(jobs, () => subscribe(inner, () => follow(promise, inner)));
   }
   let then;
@@ -2598,6 +2891,58 @@ function callThen(promise, then, thenable) {
   const target = engineLeads ? foreignTargetOf(then) : undefined;
   if ($is(target, "host")) callForeignThen(promise, then, thenable, target);
   else execute(promise, (resolve, reject) => $call(then, thenable, resolve, reject));
+}
+const isPlainPromise = value => value instanceof Promise;
+const enterNothing = () => {};
+/**
+ * The engine awaits a thenable without a promise in between, which saves a job if the thenable gives a promise.
+ * Any other that it gives is asked in the context of the `await`, which `enter` enters.
+ */
+function resolveAwaited(promise, value, enter) {
+  if (__open && $is(value, "host") && $c_host_is_promise(idOf(value) | 0))
+    return void $push(jobs, () => void followInEngine(promise, value, x => x, false));
+  let then;
+  try {
+    if ($is(value, "object")) then = value.then;
+  } catch (error) {
+    return rejectPromise(promise, error);
+  }
+  const method = then;
+  if (typeof method !== "function") fulfill(promise, value);
+  else if (value instanceof Promise && isPlainPromise(value, method) && (!__open || value.constructor === Promise)) {
+    if (HAS_LEADS) noteLead(value, promise);
+    $push(jobs, () => passWaiter(promise, value));
+  } else {
+    const first = __open ? (enter ?? inCurrentContext(enterNothing)) : undefined;
+    $push(jobs, () => (__open && first !== enterNothing && first(), callAwaitedThen(promise, method, value, first)));
+  }
+}
+function callAwaitedThen(promise, then, thenable, enter) {
+  const target = engineLeads ? foreignTargetOf(then) : undefined;
+  if ($is(target, "host")) return callForeignThen(promise, then, thenable, target);
+  let done = false;
+  const reject = (0, reason => void (done || ((done = true), rejectPromise(promise, reason))));
+  try {
+    $call(then, thenable, value => void (done || ((done = true), resolveAwaited(promise, value, enter))), reject);
+  } catch (error) {
+    if (__open) passTimeout(error);
+    reject(error);
+  }
+}
+/** The only reaction of a promise comes right behind the job that settles it. */
+function passWaiter(promise, inner) {
+  const waiter = promise.$$first;
+  promise.$$first = undefined;
+  subscribe(inner, () => follow(promise, inner));
+  if (waiter !== undefined) subscribe(inner, waiter);
+}
+/** As `toPromise`, where the program does not get the result. */
+function toAwaited(value) {
+  if (value instanceof Promise) return value;
+  // Inference would follow a second pair of resolving functions to all that might have a "then".
+  if (!__mentions.thenables || $is(value, "host")) return toPromise(value);
+  const promise = newPromise();
+  return (resolveAwaited(promise, value), promise);
 }
 function fulfill(promise, value) {
   $store(promise, "value", value);
@@ -2628,12 +2973,14 @@ function execute(promise, executor) {
   try {
     executor(value => void (once() && resolvePromise(promise, value)), reject);
   } catch (error) {
+    if (__open) passTimeout(error);
     reject(error);
   }
 }
 /** The engine's `finally`, which takes fewer ticks than the specified one. */
 function afterEither(promise, f) {
   const next = newPromise();
+  if (HAS_LEADS) noteLead(promise, next);
   subscribe(promise, () => {
     try {
       afterFinally(promise, next, f());
@@ -2643,14 +2990,16 @@ function afterEither(promise, f) {
   });
   return next;
 }
-function afterFinally(promise, next, result) {
+function afterFinally(promise, next, given) {
+  const result = __open ? ownPromise(given) : given;
   const then = $is(result, "object") ? result.then : undefined;
   if (typeof then !== "function") return follow(next, promise);
   const isPlain =
     then === Promise.prototype.then &&
     (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
   const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
-  if (!isPlain) callThen(awaited, then, result);
+  if (!isPlain) callAwaitedThen(awaited, then, result, enterNothing);
+  if (HAS_LEADS) noteLead(awaited, next);
   subscribe(awaited, () =>
     awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
   );
@@ -2661,12 +3010,14 @@ class Promise {
     this.$$state = PENDING;
     this.$$handled = false;
     this.$$reason = this.$$first = this.$$others = undefined;
+    if (HAS_LEADS && !__open) this.$$lead = this.$$leads = undefined;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }
   then(onValue, onError) {
     if (!(this instanceof Promise)) return throwTypeError("|this| is not a Promise");
     const next = newPromise();
+    if (HAS_LEADS) noteLead(this, next);
     subscribe(this, () => {
       try {
         if (this.$$state === FULFILLED && typeof onValue === "function")
@@ -2752,6 +3103,7 @@ function gather(C, items, each, finish) {
     for (const item of items) {
       const promise = toPromise(item);
       $push(promises, promise);
+      if (HAS_LEADS && each !== follow) noteLead(promise, all);
       subscribe(promise, () => {
         if (all.$$state === PENDING) each(all, promise);
         if (all.$$state === PENDING && ++arrived === promises.length) finish(all, promises);
@@ -2840,7 +3192,7 @@ class AsyncGenerator {
     if (!this.$$requests.length) return;
     let given;
     try {
-      given = toPromise($at(this.$$requests, 0).value);
+      given = toAwaited($at(this.$$requests, 0).value);
     } catch (error) {
       return this.$$fail(error);
     }
@@ -2859,12 +3211,25 @@ const closeIfPossible = iterator => iterator.return?.();
 const newAsyncGenerator = () => new AsyncGenerator();
 function iterateAsync(source) {
   const method = source[Symbol.asyncIterator];
-  if (method != null) return iteratorResult($call(method, source));
+  if (method != null) {
+    const iterator = iteratorResult($call(method, source));
+    return $is(iterator, "host") ? stepsOfStream(iterator) : iterator;
+  }
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));
-  return lifted(iterator, iterator.next);
+  return unbound(lifted(iterator, iterator.next));
 }
+/** Its methods need no receiver. If a loop passed it to a "next" that may be the engine's, inference would take it for exposed. */
+class UnboundIterator {
+  constructor(methods) {
+    this.next = methods.next;
+    this.return = methods.return;
+    this.throw = methods.throw;
+  }
+}
+const unbound = methods => (__open ? methods : new UnboundIterator(methods));
+const receiverOfSteps = iterator => (iterator instanceof UnboundIterator ? undefined : iterator);
 const lifted = (iterator, next) => ({
   next: (...x) => liftedStep(iterator, next, true, ...x),
   return: (...x) => liftedStep(iterator, iterator.return, false, ...x),
@@ -2885,7 +3250,7 @@ function liftedStep(iterator, method, closes, ...sent) {
       throw error;
     };
     try {
-      return $call(Promise.prototype.then, toPromise(value), value => ({ value, done: !!done }), abandon);
+      return $call(Promise.prototype.then, toAwaited(value), value => ({ value, done: !!done }), abandon);
     } catch (error) {
       return abandon(error);
     }

@@ -124,6 +124,7 @@ function linger(fd, isHeld, callback) {
   const onData = bytes => channel.pause((count += bytes.length) >= MAX_LINGERED);
   const channel = new (require("./channels").Channel)(fd, { onData, onClose });
   const timer = $prelude.setTimeout(onClose, LINGER_TIME);
+  channel.watchesInPause = true;
   (channel.hold(false), channel.end(), isHeld || timer.unref());
   return { timer, reset: () => channel.fd < 0 || onClose(0, true) };
 }
@@ -218,6 +219,7 @@ class TCPSocket {
     staysOpen || this.#tail ? this.#update() : this.#close();
   }
   #onTimeout() {
+    if ($sys.wasKeptWaiting(this.#fd, this.#timeout * 1000)) return this.#startTimer();
     const wasSending = this.#tail;
     this.#call("timeout", this);
     if (wasSending && this.#tail) this.#reset(ETIMEDOUT, "write");
@@ -241,6 +243,8 @@ class TCPSocket {
     };
     failToConnect = (socket, { promise, reject }, error) => {
       const { connectError } = socket.#config.handlers;
+      // As in Bun, the socket holds the loop for one more turn.
+      $prelude.soon(nothing);
       const stack = connectError && Object.getOwnPropertyDescriptor(error, "stack");
       try {
         const result = connectError ? socket.#invoke(connectError, [socket, $withoutStack(error)]) : error;
@@ -604,7 +608,7 @@ $provide("Bun.listen", function listen(options) {
 
 $provide("Bun.connect", function connect(options) {
   const config = configOf(options);
-  if (!config || ($optional("./name-statistics") && !config.unix && !$sys.dnsFamily(config.hostname)))
+  if (!config || (!config.unix && $optional("./name-statistics")?.counts(config.hostname)))
     return $leaveToEngine("Bun.connect", options);
   const { unix, hostname, port } = config;
   const [socket, settlers] = [new TCPSocket(config), Promise.withResolvers()];

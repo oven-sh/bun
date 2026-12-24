@@ -15,7 +15,7 @@ INLINE void refresh_pattern(V re) {
 // That one of these has dropped out is no reason to keep more patterns compiled.
 INLINE void excuse_miss(V re) {
   if (traits_of(re) & (IS_FOREIGN | IS_UNPREPARED)) return;
-  auto* p = (YarrProgram*)DATA(FIELD(re, PATTERN_CODE));
+  auto* p = (YarrProgram*)BYTES_OF(FIELD(re, PATTERN_CODE));
   if (p->mark == YARR_MARK && p->serial && yarr_entries[p->serial & (yarr_room - 1)].serial != p->serial) p->serial = 0;
 }
 OUTLINE V note_pattern(u32 set, u16 tag) {
@@ -56,8 +56,8 @@ static V kept_pattern(V source, V flags) {
   return state.call = call, state.arguments = args, re;
 }
 SHORTCUT(regexp_new) {
-  B is_new = state.call >> 32 == f;
-  NEED((is_new || !(state.call >> 32)) && (!b || is_text(b)));
+  B is_new = new_target() == f;
+  NEED((is_new || !(new_target())) && (!b || is_text(b)));
   V source = a;
   if (!is_text(a)) {
     NEED(!(flags_of_pattern(a) & IS_FOREIGN) && (is_new || b) && look(a, parts.match_symbol) == parts.regexp_match);

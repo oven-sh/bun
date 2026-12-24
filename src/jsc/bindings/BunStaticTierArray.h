@@ -17,7 +17,9 @@ inline bool peekElement(JSC::JSObject* self, JSC::JSValue key, JSC::PropertySlot
     using Type = JSC::PropertySlot::InternalMethodType;
     if (self->type() != JSC::DerivedArrayType || (slot.internalMethodType() != Type::Get && slot.internalMethodType() != Type::HasProperty))
         return false;
-    auto value = JSC::JSValue::decode(Bun__StaticTier__peek(self, JSC::JSValue::encode(key)));
+    // An element that is an object may have no wrapper yet.
+    auto* peek = slot.internalMethodType() == Type::HasProperty && key.isNumber() ? Bun__StaticTier__peekFlags : Bun__StaticTier__peek;
+    auto value = JSC::JSValue::decode(peek(self, JSC::JSValue::encode(key)));
     if (!value)
         return false;
     slot.disableCaching();
@@ -31,11 +33,28 @@ inline bool peekElement(JSC::JSObject* self, JSC::PropertyName name, JSC::Proper
     return name == self->vm().propertyNames->length && peekElement(self, JSC::jsUndefined(), slot);
 }
 
+// The error for a number that is no length belongs to the realm of the caller.
+inline bool putThroughProxy(JSC::JSCell* self, JSC::ProxyObject* proxy, JSC::JSGlobalObject* caller, JSC::PropertyName name, JSC::JSValue value, JSC::PutPropertySlot& slot)
+{
+    auto& vm = caller->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (name == vm.propertyNames->length && value.isNumber() && !value.isUInt32AsAnyInt() && value.asNumber() && self->type() == JSC::DerivedArrayType && slot.thisValue() == self) [[unlikely]] {
+        JSC::PropertyDescriptor length;
+        asObject(self)->getOwnPropertyDescriptor(caller, name, length);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (length.writable()) {
+            JSC::throwRangeError(caller, scope, "Invalid array length"_s);
+            return false;
+        }
+    }
+    RELEASE_AND_RETURN(scope, proxy->methodTable()->put(proxy, caller, name, value, slot));
+}
+
 // clang-format off
 #define FORWARD_TO_PROXY \
     static bool getOwnPropertySlot(JSObject* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::PropertySlot& slot) { return peekElement(self, name, slot) || methods().getOwnPropertySlot(proxyOf(self), globalObject, name, slot); } \
     static bool getOwnPropertySlotByIndex(JSObject* self, JSC::JSGlobalObject* globalObject, unsigned index, JSC::PropertySlot& slot) { return peekElement(self, JSC::jsNumber(index), slot) || methods().getOwnPropertySlotByIndex(proxyOf(self), globalObject, index, slot); } \
-    static bool put(JSCell* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::JSValue value, JSC::PutPropertySlot& slot) { return methods().put(proxyOf(self), globalObject, name, value, slot); } \
+    static bool put(JSCell* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::JSValue value, JSC::PutPropertySlot& slot) { return putThroughProxy(self, proxyOf(self), globalObject, name, value, slot); } \
     static bool putByIndex(JSCell* self, JSC::JSGlobalObject* globalObject, unsigned index, JSC::JSValue value, bool shouldThrow) { return proxyOf(self)->putByIndexCommon(globalObject, self, index, value, shouldThrow); } \
     static bool deleteProperty(JSCell* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::DeletePropertySlot& slot) { return methods().deleteProperty(proxyOf(self), globalObject, name, slot); } \
     static bool deletePropertyByIndex(JSCell* self, JSC::JSGlobalObject* globalObject, unsigned index) { return methods().deletePropertyByIndex(proxyOf(self), globalObject, index); } \

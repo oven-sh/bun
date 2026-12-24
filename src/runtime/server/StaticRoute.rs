@@ -145,6 +145,12 @@ impl StaticRoute {
         })
     }
 
+    /// How many references there are beside the first.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn extra_refs(&self) -> usize {
+        self.ref_count.get() as usize - 1
+    }
+
     pub(crate) fn memory_cost(&self) -> usize {
         size_of::<StaticRoute>() + self.blob.memory_cost() + self.headers.memory_cost()
     }

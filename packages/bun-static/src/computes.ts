@@ -324,6 +324,17 @@ export class Trips {
     return reachedFrom(direct, f => callers.get(f) ?? []);
   }
 
+  /** The calls by which they enter their own bodies. */
+  #startsOfAwaitingHandlers() {
+    const { inference, owner } = this.plan;
+    const outsideOfHandlers = this.#below(Object.values(inference.roots));
+    return this.#own.filter(i => {
+      const f = owner.get(i)!;
+      if (outsideOfHandlers.has(f) || !this.#callees(i).some(({ fn }) => fn === f.fn)) return false;
+      return /\bawait\b/.test(this.#textOf(f.fn.node));
+    });
+  }
+
   /** Whether a loop, a recursion or the callback of a method like `map` mostly runs without a trip, and so may take long. */
   leaveRoomToCompute() {
     const travelers = this.#travelers();
@@ -338,6 +349,8 @@ export class Trips {
 
     const stayingIn = (calls: Instr[]) => calls.flatMap(this.#callees).filter(f => !f.fn.prelude && !travelers.has(f));
     if (stayingIn(this.#own.filter(i => i.op !== "entry" && this.plan.recursions.has(i))).length) return true;
+    // That also holds for the start of a handler that awaits, but only if the search for recursions comes to its body first.
+    if (this.certainServer() && stayingIn(this.#startsOfAwaitingHandlers()).length) return true;
     const builtins = [...new Set(this.#own.flatMap(this.#callees))].filter(f => f.fn.prelude);
     const callbacks = stayingIn(builtins.flatMap(f => f.instrs().filter(loopsAround)));
     if (!loops.size && !callbacks.length) return false;

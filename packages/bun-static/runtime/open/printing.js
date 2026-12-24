@@ -26,7 +26,7 @@ function plainMessage(items) {
     const item = items[i];
     printer.add(i ? " " : "", 0);
     // Bun counts the bytes of what might be a format.
-    if (typeof item === "string" && i < items.length - 1) printer.add(item, utf8Of(item).length);
+    if (typeof item === "string" && i < items.length - 1) printer.add(item, $c_str_utf8_size(item));
     else if (!printer.value(item)) return;
   }
   return printer.text;
@@ -76,12 +76,22 @@ Object.assign(SYSTEM, {
   /** Negative if it has no such property. */
   flagsOf: (o, key) => $c_dyn_flags(objectOnly(o), key),
   /** For an accessor, its two functions. */
+  /** Whether it has nothing but its properties. */
+  isBare: o => isOrdinaryData(o) && !$is(o, "indexed") && !$c_dyn_has_slots(objectOnly(o)),
+  /** Undefined unless it is an own data property of an ordinary object. */
+  dataValue: (o, key) => (isOrdinaryData(o) && !($c_dyn_flags(objectOnly(o), key) & ACCESSOR) ? o[key] : undefined),
+  /** Whether no element of the array is an accessor. */
+  isRegular: o => isOrdinaryData(o) && $isRegular(o),
   ownValue: (o, key) => $c_dyn_own(objectOnly(o), key),
   ownKeys: o => $c_dyn_keys(objectOnly(o), WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS),
   listedKeys: o => $c_dyn_keys(objectOnly(o), WITH_NAMES | WITH_SYMBOLS),
   /** In the order in which they were added, without those of dense elements. */
   addedKeys: o => $c_dyn_added_keys(objectOnly(o)),
   prototypeOf: o => prototypeOf(objectOnly(o)),
+  /** Of an object that stands for a native one, if it has been given another since. */
+  firstPrototype: o => ($hasOwn(o, "$$firstPrototype") ? o.$$firstPrototype : undefined),
+  /** Or that of a URLSearchParams, whatever its prototype. */
+  textOfURL: o => ($hasOwn(o, "$$href") ? hrefOf(o) : $hasOwn(o, "$$pairs") ? textOfQuery(o) : undefined),
   /** Where a built-in is, as '["Error","prototype"]'. */
   pathOf: o => (isBuiltin(o) ? o.$$path : undefined),
   /** Whether the first function is in the source, ahead of the second. */

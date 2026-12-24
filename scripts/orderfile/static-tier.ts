@@ -32,6 +32,8 @@ const [CLOSED, OPEN, PARTS] = [[], ["--without=closed,parts"], ["--without=infer
 // prettier-ignore
 const BENCHMARKS = { trees: 16, particles: 20, symbolic: 10, cache: 500000, layout: 400, logs: 50, async: 50, json: 100 };
 const TESTS = ["bridge", "compute", "language", "library", "moving", "parts", "system"];
+/** The upper heap replaces the code with a patched copy, from which the tracer cannot take its breakpoints. */
+const WITH_UPPER_HEAP = ["test/compute/watches.js"];
 /** The tests reach far more of the engine than an application does. What fewer runs enter would only dilute the rest. */
 const MIN_RUNS_WITH_ENGINE = [60, 20, 6];
 /** Like those, for each paragraph of the list. See clustersOf in generate.ts. */
@@ -76,7 +78,9 @@ function* programs(tiny: string): Generator<Program> {
   for (const source of sourcesIn("bench/training/usual")) yield { source, flags: OPEN, count: COUNTS.training };
   for (const name of ["ambiguous", "rules"])
     for (const flags of [CLOSED, PARTS]) yield { source: "test/automata/busy.js", flags, args: [name, "150"] };
-  for (const directory of TESTS) for (const source of sourcesIn(`test/${directory}`)) yield { source, flags: PARTS };
+  for (const directory of TESTS)
+    for (const source of sourcesIn(`test/${directory}`))
+      if (!WITH_UPPER_HEAP.includes(source)) yield { source, flags: PARTS };
 }
 
 /** A mangled name without its target, and without the types, which may differ by target. */

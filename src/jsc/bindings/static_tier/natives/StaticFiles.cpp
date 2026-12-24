@@ -31,14 +31,13 @@ struct Request {
     double numbers[4];
     int fd;
 };
-// The static heap has no longer sequence, so nothing stands in its place.
+// The static heap has no longer view, so nothing stands in its place.
 constexpr size_t maxLength = 1 << 29;
 struct Reply {
     List* list;
     void (*addNumber)(List*, double) = [](List* to, double x) { to->emplace_back(x); };
     void (*addText)(List*, const BunString&) = [](List* to, const BunString& given) {
-        String text = given.toWTFString();
-        to->push_back(text.length() < maxLength ? Value(std::move(text)) : Value());
+        to->push_back(Value(given.toWTFString()));
     };
     void (*addBytes)(List*, const uint8_t*, size_t) = [](List* to, const uint8_t* bytes, size_t count) {
         to->push_back(count < maxLength ? Value(Buffer(std::span(bytes, count))) : Value());
@@ -116,6 +115,9 @@ static void copyPastCache(uint8_t* to, const uint8_t* from, size_t count)
 // The results and 0. Or the name of a call, two paths and an errno.
 static Value fileJob(std::string name, Argument file, Argument other, double a, double b, double c, double d)
 {
+    // A long text is only given to be written.
+    if (other.text.length() >= 32 << 10 && other.text.is8Bit() && charactersAreAllASCII(other.text.span8()))
+        other = { 0, {}, spanConstCast<uint8_t>(byteCast<uint8_t>(other.text.span8())) };
     std::string path = file.utf8(), text = other.text.isNull() ? "" : other.utf8();
     Bytes bytes = other.text.isNull() ? other.bytes : Bytes(reinterpret_cast<uint8_t*>(text.data()), text.size());
     Detour detour(name == "read" && !a && bytes.size() <= Detour::most ? bytes.size() : 0);
@@ -137,6 +139,20 @@ static Value fileCall(Arguments given)
     if (given.size() > 1)
         prepare(given[1]);
     return callNative(fileJob, given);
+}
+
+// When the file that fileTry has just looked at was modified.
+static std::optional<statx_timestamp> timeSeen;
+// Since Linux 6.13, the next write to a file whose time was asked for has to update its inode.
+static bool wantsTime;
+// A Blob remembers that when it is read. It goes in front of the errno, as to_js_time makes it.
+static void addTime(Value& reply)
+{
+    if (auto* list = std::get_if<List>(&reply.held); list && !std::get<double>(list->back().held)) {
+        uint64_t time = timeSeen ? static_cast<uint64_t>(timeSeen->tv_sec) * 1000 + timeSeen->tv_nsec / 1000000 : -1;
+        list->back() = static_cast<double>(time % (1ull << 52));
+        list->emplace_back(0);
+    }
 }
 
 // Empty if there is no memory for it. The usual way to read reports that.
@@ -325,6 +341,7 @@ int openCached(const char* path, size_t& size)
     // With O_NONBLOCK, it does not wait for the holder of a lease.
     if (close(fd); !fits || (fd = find(AT_FDCWD, path, inCache, O_RDONLY | O_NONBLOCK | O_NOCTTY)) < 0)
         return -1;
+    timeSeen = s.stx_mtime;
     return mayLackPages(fd, size = s.stx_size) ? (close(fd), -1) : fd;
 }
 bool readCached(int fd, Bytes bytes)
@@ -350,7 +367,7 @@ static Value cachedContent(const Argument& file, const Argument& encoding)
         return text.isEmpty() ? Value() : Value(List { std::move(text), 0 });
     }
     List reply;
-    return reply.reserve(2), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);
+    return reply.reserve(3), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);
 }
 
 // As in files.js.
@@ -362,11 +379,14 @@ enum Use { Name,
     Waiting };
 // With one of those: the call may free the blocks of its file, always or if that has no name left. That takes time for each.
 constexpr int Freeing = 8, Closing = 16;
+// Of the last file that was looked at in order to be read whole, or 0. Those of the kernel have no blocks.
+static size_t knownSize;
 static bool mayWaitAt(int fd, const char* path, int use)
 {
     struct statx s;
-    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK, &s))
+    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | STATX_BLOCKS | (wantsTime ? STATX_MTIME : 0), &s))
         return errno != ENOENT && errno != ENOTDIR;
+    knownSize = use == Whole && S_ISREG(s.stx_mode) && s.stx_blocks ? s.stx_size : 0;
     if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))
         return true;
     use %= Freeing;
@@ -375,6 +395,7 @@ static bool mayWaitAt(int fd, const char* path, int use)
         return true;
     if (use < Opening)
         return false;
+    timeSeen = s.stx_mtime;
     return !(S_ISREG(s.stx_mode) || S_ISDIR(s.stx_mode)) || (use > Opening && isOn(mounts().generated)) || (use == Whole && s.stx_size > 1 << 20);
 }
 static bool mayWait(const Argument& file, int use, bool onlyReads = false)
@@ -407,6 +428,24 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
         return true;
     bool result = mayWaitAt(fd, "", use);
     return close(fd), result;
+}
+
+// With its size, a file takes one read and no spare room. Returns nothing if it has to be read in the usual way.
+static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encoding)
+{
+    bool isText = encoding == "utf8"_s || encoding == "utf-8"_s;
+    if (file.text.isNull() || !(isText || encoding == "buffer"_s))
+        return {};
+    std::string path = file.utf8();
+    int fd = path.contains('\0') || path.starts_with("/$") ? -1 : syscall(SYS_openat, AT_FDCWD, path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0)
+        return {};
+    List reply;
+    reply.reserve(2);
+    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, knownSize, isText, isText);
+    if (syscall(SYS_close, fd); !isRead)
+        return {};
+    return reply.emplace_back(0), std::move(reply);
 }
 
 // Nor may the calls add up, or go on once the disk has turned out to be slow.
@@ -485,17 +524,26 @@ static Value fileTry(Arguments given)
     bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]) && Loop::isServing();
     if (!inlineTime.begin(given[0].as<int>() & First, triesCache || given[0].as<int>() & EvenInServers))
         return {};
+    SetForScope scope(wantsTime, name == "readPart"_s);
+    timeSeen.reset();
     if (triesCache) {
         Value reply = cachedContent(given[2], given[3]);
         inlineTime.end();
+        if (wantsTime)
+            addTime(reply);
         return reply;
     }
+    knownSize = 0;
     // This can wait for the disk too, so its time counts either way.
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
         || (use == TwoNames && mayWait(given[3], use | Freeing));
     inlineTime.gainsFromThread |= needsThread;
-    Value reply = needsThread ? Value() : callNative(fileJob, given.subspan(1));
+    Value reply = !needsThread && knownSize && !flags && name == "readFile"_s ? knownContent(given[2], given[3].text) : Value();
+    if (!needsThread && !reply.held.index())
+        reply = callNative(fileJob, given.subspan(1));
     inlineTime.end();
+    if (wantsTime)
+        addTime(reply);
     return reply;
 }
 

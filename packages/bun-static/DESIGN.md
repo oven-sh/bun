@@ -90,7 +90,7 @@ that executable comes from `bun compile` of the bridge and the units, which star
 At run time:
 
 1. Bun checks for an image before its C++ initializers run (`Bun__StaticTier__runBeforeInitializers`), so **the runtime must not depend on one**. With `BUN_BE_BUN` or `BUN_FEATURE_FLAG_NO_ORPHANS` set, and under AddressSanitizer, `main` does that (`src/runtime/cli/static_tier.rs` of the repository).
-2. `BunStaticTier.cpp` maps the image at a fixed address and runs it on a stack of its own.
+2. `BunStaticTier.cpp` maps the image at a fixed address and runs it on a stack of its own. The image is also in segments of the file (`src/segments.ts`), so tools keep it, and if the file cannot be opened, what the system has loaded is moved there.
 3. If the program never needs the engine, the process exits there.
 4. Otherwise the program is suspended and the call of step 1 **returns**. Bun starts as usual and runs `runtime/engine.js`, which takes the pending request.
 5. From then on the two stacks take turns on one thread.
@@ -99,6 +99,7 @@ At run time:
 
 A program becomes one script in one of two ways. Bun's bundler always runs first, and its script is taken unless the program's own files could tell it from Bun's loader:
 by a cycle, a module on demand, an import of CommonJS, a computed name or a look at a module object, for example (`src/modules/signs.ts`). The tier's own **linker** then makes the script, with the packages in it.
+A program that stays a bundle gets calls that run its CommonJS files ahead of the first ES module that could tell, or where a later graph is asked for (`src/modules/order.ts`).
 Above 1 MB only the strong signs count, because the outline of parts knows the bundler's modules. A bundle above 16 MB stays, and so does one with something that only the bundler has, such as an addon, a macro or CSS.
 
 | File                | Does                                                                                                                                          |
@@ -187,7 +188,7 @@ method lookups into direct calls.
 A dead one would still be a root, and the first node of a linked queue would keep all later ones. So the image lists its _pieces_: storage, and the objects that are not constants anywhere.
 Each time the heap has grown fourfold, or at a full collection once allocation has paid for it, a conservative search from all other roots clears the pieces that point at the heap and are not reached (`static_tier/mortal.h`).
 It ends once it has reached them all, which mostly takes none of the heap. With `--check`, it runs often and clears any dead piece.
-A program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, has no pieces, since the image lacks the fields and variables that only the build uses.
+A program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, only clears a piece that starts a chain of thousands of cells, and none that a field or a variable leads to which only the build uses (`keepUnread`).
 
 **Where the snapshot stops decides how well a program compiles.** Most classes and prototypes that are made at run time are dynamic,
 and the whole of a CommonJS dependency is inside one top-level statement. Two things push the stop later:
@@ -309,8 +310,9 @@ The input or the output of a program is often the largest thing in its memory, s
 
 ### Address space
 
-Everything is in the low 4 GB, so a stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`).
+A stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`). Only [a heap that outgrows them](#the-upper-heap) leaves the low 4 GB.
 
+<<<<<<< HEAD
 | Address      | Contents                                                            |
 | ------------ | ------------------------------------------------------------------- |
 | `0x2f8b0000` | The runtime's large tables                                          |
@@ -320,27 +322,87 @@ Everything is in the low 4 GB, so a stored reference is 32 bits, and the image n
 | `0x47800000` | Allocator state, and the table of runtime functions                 |
 | `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
 | `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
+||||||| d37daaf72e
+| Address      | Contents                                                            |
+| ------------ | ------------------------------------------------------------------- |
+| `0x2f8e0000` | The runtime's large tables                                          |
+| `0x30000000` | The snapshot's heap, copied on write                                |
+| `0x38000000` | Machine code, and somewhere behind it the desk                      |
+| `0x45800000` | The cards of a program that traces                                  |
+| `0x47800000` | Allocator state, and the table of runtime functions                 |
+| `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
+| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
+=======
+| Address       | Contents                                                            |
+| ------------- | ------------------------------------------------------------------- |
+| `0x2e460000`  | The runtime's large tables                                          |
+| `0x30000000`  | The snapshot's heap, copied on write                                |
+| `0x38000000`  | Machine code, and somewhere behind it the desk                      |
+| `0x45800000`  | The cards of a program that traces                                  |
+| `0x55800000`  | Allocator state, and the table of runtime functions                 |
+| `0x59800000`  | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
+| `0x5d800000`  | The heap, 2.5 GB. About 400 MB under AddressSanitizer               |
+| `0xfe000000`  | [Shared shapes](#long-strings), 32 MB                               |
+| `0x100000000` | The upper heap, up to 20 GB. It is not reserved                     |
+>>>>>>> pr
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
-Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
+Under AddressSanitizer all of them lie between `0x4f000000` and 2 GB, and there is no upper heap. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
 
 The heap has pages of 8 KB, each with cells of one size. Anything above 8 KB takes whole pages.
+Those of the system may have up to 64 KB, as on some kernels for ARM64, and one is only given back if all of it is free. A huge page then has 32 or 512 MB, so the open end of the heap gets those from 240 MB on, or never.
+
+### The upper heap
+
+A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). Nothing moves, and no object changes its size.
+A register, a `P` and a `V` always have the address. Only words of 32 bits in memory have other forms, which no lower address has (`references.h`):
+
+| Word                          | Below 4 GB  | Above                                                                                                                         |
+| ----------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| A cell or a key (`R`, `Key`)  | The address | Bit 1 is set, and it counts steps of 16 bytes. Strings and storage are at multiples of 32, which leaves odd keys for integers |
+| The slots of an object        | The address | Like a cell. Those within the object are odd, and count from the word itself                                                  |
+| The data of a string or array | The address | The high bits, which make a number below all that is mapped. The header has the other 14                                      |
+
+- **An access is a _site_:** an ordinary load or store that a jump fits into. The first step makes each a jump to a stub that knows all forms (`sites.h`). Nothing else changes, so frames stay valid. Comparing, hashing and copying take only the word.
+- **Generated code** has one operation for each access (`src/words.ts`), so the optimizer treats it like any load. `lowering.h` makes it a site. With a back end that has none, it gets a test instead.
+- **The runtime** has sites in inline assembly. For a word that may be in a register, that is an instruction that does nothing, or a move on ARM64. There a branch goes only 128 MB, so its stubs lie in front of the executable. A position-independent build, and a debug build for ARM64, test a bit instead.
+- **The stubs of generated code** follow it. Where that leaves them without room or out of reach, those for its first part come in front of it, at the end of the room for symbols. If that is not enough, equal sites on ARM64 call one routine.
+- **No code is ever writable.** A copy of its pages is patched, made executable and moved over them with `mremap`. Where `mprotect` may not do that, the copy is a `memfd`, or without a free descriptor a System V segment. If none is allowed, the step is refused.
+- **Conservative scans** try each reading of a word (`each_upper_reading`). Many ordinary numbers have one, so small cells keep away from the pages that those point at (`is_shunned`), below 4 GB too.
+- **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
+- **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
+
+### Under a limit
+
+A process usually reserves all of its addresses at once, and makes the whole heap writable. `ulimit -v`, `ulimit -d` and `vm.overcommit_memory=2` count that, so with any of them, or if the reservation fails, it is _lean_ (`lean.h`). The addresses and the code are the same.
+
+- Nothing is reserved. The kernel hands out these addresses last, and one page keeps `brk` away from them. No mapping replaces another.
+- The heap is mapped up to `state.heap_end`. It grows by a sixteenth, and the collector's tables with it (`growth.h`). Its gap is at most 1/32 of what is left.
+- Collections are planned for `last_heap_end()`, which comes from the limits and `/proc`. It leaves room for the mark stack and a little for the rest of the process. Moves and tours only happen while there is room for their tables.
+- The stack, the cards and the state are mapped as stacks, which are not data. Where addresses are short, the kernel extends them as they are touched.
+- Free pieces of 2 MB become _vacant_ once they are much of what is left, or when anything else needs the room: the engine as it starts, a long text, or a cell that fits no hole. They are such stacks too, so they can still be read, and the kernel puts nothing else there. Where it does not extend stacks, the heap keeps them.
+- The space for [bytes outside](#bytes-outside) never shrinks, so it only gets the addresses that the lower heap has no use for.
+- A long array or text that cannot double grows by less. If the stack of texts cannot grow, the text is too long. In parts, so is a list that cannot take one more element.
+- The allocator, glibc and the engine take less ahead of time.
+
+The process that evaluates declarations for a build is never lean.
 
 ### Mitigations
 
 These make a bug of memory a little harder to use, and cost a few system calls (`static_tier/chance.h`). They are no substitute for ASLR.
 
 - The top of the stack is lower by up to 4 MB (18 bits), and the heap starts behind a gap of up to 512 MB.
-  That is made of huge pages, so that time and memory do not depend on it. It has only 8 bits, but what counts against input is its width: a guess hits at best 1 run in 256, or 1 in 512 for each MB that the input and its copies take.
+  That is made of huge pages, less up to 63 of the heap's own, so that time and memory do not depend on it. It has 14 bits (8 behind a large prebuilt heap), but what counts against input is its width: a guess hits 1 run in 512 for each MB that the input and its copies take.
   A store to either gap faults. A load must not, since [hoisted loads](#7-code-generation) may go anywhere in the stack or the heap. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
 - The runtime's buffers for text, JSON, paths and reads from pipes are on the _desk_, at any page that the code has left. Put new ones there (`Desk` in `layout.h`).
+- The executable binds its imports as it starts (`bindAtOnce`), and then makes the GOT and the rest of Bun's `src/relocated.lds` read-only.
 - The table of runtime functions is read-only. No page is both writable and executable, and as in AOT, `PR_SET_MDWE` keeps it so from the start (Linux 6.7; children do not inherit it).
 - **Still fixed:** the code, the snapshot, the prebuilt heap, the cards and the allocator's state. All but the code are writable, and hold addresses of code or of the heap.
   So one read at a chosen address reveals the rest, and so much data that it spans the gap needs no address. Nor does what a program writes to a buffer from the build.
   Bun's own code and variables are fixed too, and in reach of a 32-bit reference. So the code is not put at a random base.
 - Hashes are in the image, and so have no seed. After 64 neighbors, a search in an index goes on in steps that depend on the key and a secret of the process (`Probe` in `object.h`).
   So keys that were chosen to collide cost a constant factor. That covers properties, and `Map` and `Set` in parts. An index from the build gets it once it has grown.
-  With inference, a `Map` or a `Set` has chains, and hashes its strings with the secret once a chain has 32 entries.
+  With inference, a `Map` or a `Set` has chains, and hashes its strings, numbers and BigInts with the secret once a chain has 32 entries.
   Its numbers have no such defense. They are hashed by one multiplication, whose factor spreads consecutive integers but not every stride (`hash_bits` and `hashOfBits`, which have to agree).
   If it is dynamic, the usual lookups and steps are in C++ (`chained_tables.h`), which relies on the order of its slots and leaves the rest to the prelude.
 
@@ -355,7 +417,7 @@ Each value gets the narrowest representation of its type.
 | `f64`            | `f64`                     | A double                                                                 |
 | `N`              | `N32` if the range allows | An integer, or a special value such as `undefined` or `NaN`              |
 | `P`              | `R`, 4 bytes              | A pointer, or 0 to 4 for `undefined`, `null`, `false`, `true` and a hole |
-| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^32                       |
+| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^36                       |
 | `S<id>`, `O<id>` | In place                  | A value class, and its optional form                                     |
 
 A field that always has the same value takes no space. `V` has no tag for integers, so an integer among doubles or references is converted on each access.
@@ -374,8 +436,8 @@ The tag is the class. Dispatch is a switch on it. Only parts use the bits above 
 - **Dynamic properties** are in a side table in insertion order. Every name that the program mentions is interned in the image and compares by address. Classes that are
   enumerated or accessed by computed key have a `Description` for `static_tier/object.h`.
 - **Arrays** have one representation of elements per class. Keys that are no index go to the side table. So do elements far past the end, in a class that gets a store under something other than a counter.
-  They come back when there are enough of them, or for a built-in whose result is as long anyway. The others say `"use sparse"`. Gaps of up to 2^17 elements are filled with holes, until the program has made two million that way.
-- **Symbols** are behind the image. When there are many, a conservative scan of the heap, the image and the stack finds those that can be used again (`static_tier/symbols.h`). A shared shape would keep one for good, so all but the first few thousand get none for their first eight objects. One that a ninth asks for doubles that allowance.
+  They come back when there are enough of them, or for a built-in whose result is as long anyway. The others say `"use sparse"`. Gaps of up to 2^17 elements are filled with holes, until the program has made two million that way. A `length` above 2^25, or a long one in a large heap, leaves the array sparse until one element in 512 is there.
+- **Symbols** are behind the image. When there are many, a conservative scan of the heap, the image and the stack finds those that can be used again (`static_tier/symbols.h`). A shared shape would keep one for good, so all but the first few thousand get none for their first eight objects. One that a ninth asks for doubles that allowance. When that room is full, new ones are cells of the heap that never move. The same scan finds those for reuse, and they get no shared shape and no cache. The bridge forgets a symbol that the scan does not find, and a weak entry goes if only such entries lead to its symbol (`drop_symbol_entries`).
   So C++ must not hold the only reference to one.
 - **Strings** are in Latin-1 or UTF-16, and flat unless they are ropes. A long slice is a view. A string that keeps growing is a view of a buffer with room at its ends. `a + b + c` is one operation. One that can keep growing checks the length (`measuredOperands`). `s[i]` is never allocated, and compares by address.
 - **Ropes** (`ropes.h`, `--without ropes`) are the sums of more than 8 KB that cannot be written in place, for example since a dead sum has taken the room. Reading one makes it a view, along with the earlier states that it was built from, and grows their buffer as the sums would have. That never collects, so it can happen anywhere. The first few short reads do without it, as does taking back the last characters. A sum flattens its operand by chance, which bounds the nodes and gets a growing string back into a buffer. A rope has a null address of characters: the runtime reads strings with `CHARS`, `--check` ends a program in which `DATA` meets a rope, and `parts/audit.ts` wants a test of it in generated code. `join` makes none, since that keeps pieces which would have died young. A long source finds the pattern that a profile has for it while it stays a rope (`re_recorded`).
@@ -400,14 +462,14 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   Only [code in parts](#large-programs) has unwind tables.
 - **The message of an error** is put together when it is thrown (`static_tier/wording.h`). Code only has its form, and the source that it quotes is found by return address (`src/wording.ts`).
   The build asks the real built-in how it refuses a receiver.
-- **Stack overflow** is checked at one call on each cycle of the call graph.
-- **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own. A sealed program has no such loop.
+- **Stack overflow** is checked at one call on each cycle of the call graph. In parts, the program's own checks fail 1 MB before those of the system library (`LIBRARY_STACK`), so that a call of that from a full stack is not left half done.
+- **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own, which takes the place of the check of the stack. In a sealed program, an object that may go round a ring is only in a frame above that depth, and on the heap below it. The loop releases the region to the collector. A call that may find an object of its frame inside of another is no tail call. The functions of a ring that never returns are inferred to return `undefined`, so that they can get back to the loop.
 - **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. Operands of arithmetic that may be anything, such as dynamic values or parts of JSON, are guessed in the same way to be numbers.
 - **What does not change in an innermost loop is hoisted** in closed and open programs (`src/hoisting.ts`, `--without hoisting`). The usual paths are copied into a _track_, and a _ramp_ in front of it computes what is the same in each round, tests included. A rare path or a failed test leads to the original loop.
   The loop may never get to a load that the ramp makes, whose address may then be anything. So the ramp checks that it can be read, and the value is only used where the load was. There is no hoisting under ASan.
 - **A tail call of the function itself is a jump** in parts, if the function is not cold and has nothing in its frame that the next round would overwrite (`canStartAgain` in `src/parts/tails.ts`). It checks that the callee is the same closure. With [held variables](#held-variables), it only jumps once the stack is deep.
 - **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
-- **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Both skip the starts that lead into a first repetition that has failed, and machine code keeps the last failed stretch of a few more. Neither remembers anything else, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups and runs that may be read again spend it, over all attempts. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. It is asked to keep a table of failures from the start. Much earlier, it is asked where the texts of every match leave room for one, and takes over only if it can skip some. The budget grows with the whole text because Yarr's table does, and only the early part is left for the later matches in a text that has used it up.
+- **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Both skip the starts that lead into a first repetition that has failed, and machine code keeps the last failed stretch of a few more. Neither remembers anything else, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups, returns to one of many choices, and runs that may be read again spend it, over all attempts. So does a stack that is larger than Yarr's would be. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. It is asked to keep a table of failures from the start. Much earlier, it is asked where the texts of every match leave room for one, and the search skips to there. The budget grows with the whole text because Yarr's table does, and only the early part is left for the later matches in a text that has used it up. The interpreter is no faster than Yarr, so it gets less, and hardly anything at the start for the few patterns that Yarr keeps compiled since they were handed over. Where Yarr counts turns, it is asked for a quick answer first, and the interpreter gets a whole budget if there is none. Machine code gets further budgets while it advances, if the text is too long for Yarr's table.
   A search that goes on for long skips to a text that every match has (`re_require`).
   If every match ends with the text and has no letter, it skips to the few characters at the end that a match can have (`tail`), so `/\s+$/` does not read the rest.
   In machine code, a loop of alternatives skips the characters that only lead around it (`idle`), which still count as rounds. A lookaround without choices needs no entry on the stack.
@@ -554,6 +616,7 @@ They are traced. `static_tier/dynamic.h` has the common operations, and calls `H
 - **An array is regular** if its storage says everything about it, which is all that the fast paths handle. One flag of its shape says that it is sparse, has elements with attributes, may inherit some,
   or has a `constructor`, an iterator or a `length` of its own. `runtime/open/arrays.js` then follows the specification. The prototypes above regular arrays are guarded: an element there, or a change to a member in `GUARDS`,
   makes **all** arrays irregular for the rest of the run. Where inference sees that coming, the program's arrays escape. In the prelude, `length` is that of the storage, and `lengthOfAny` is the property.
+  A `delete` near the end of a long array that has hardly any elements left makes it sparse (`is_thin`).
 - **A read** is a loan until any code runs. What a getter returned is parked in the runtime for that long.
 - **A member of a built-in** is a constant, unless inference sees something that may change it. If it misses a change, that change throws a `TypeError` at run time. Besides the types, it goes by what the abandoned snapshot has changed, and by how polyfills spell their way to a built-in (`src/open/roads.ts`). The prelude goes on with the originals, except under `"use visible"`.
 
@@ -561,8 +624,8 @@ They are traced. `static_tier/dynamic.h` has the common operations, and calls `H
 
 A key that the program does not mention is a string of the heap, and compares by its text. No cache has one. A shape says whether it has any, so that a lookup passes most prototypes without a search (`static_tier/heap_keys.h`).
 
-- **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. A shared shape has a **lasting key**: the one permanent copy of that text.
-- **A step has to be earned,** since anyone may have chosen the keys and a shared shape is never freed. An object gets a shape of its own until the same step has been asked for 32 times. That number doubles with every 16 KB of such shapes and keys, so they stay below half a megabyte, and a step that is really frequent still gets its shape after any flood.
+- **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. So do those of an open program while its heap fills up. A shared shape has a **lasting key**: the one permanent copy of that text.
+- **A step has to be earned,** since anyone may have chosen the keys and a shared shape is never freed. An object gets a shape of its own until the same step has been asked for 32 times. That number doubles with every 16 KB of such shapes and keys, so they stay below half a megabyte, and a step that is really frequent still gets its shape after any flood. A heap that fills up may spend a 256th of its size on them besides, up to 2 MB.
 - **A name that is put together from constants** is replaced by a string of the image, if its variables are what the compiler expects (`src/parts/names.ts`).
 - **An object that loses a key** keeps a shared shape. A private name that no code has takes the place, since the slots of parts must not move. That step is earned in the same way, and so are those that follow it once they have taken 2 MB.
 - **A `for...in` over inherited keys** borrows a list that is kept by shape and prototype, until one of the prototypes changes (`static_tier/for_in.h`).
@@ -641,6 +704,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
   The lowest bit of a counter marks such a run. The codes and tables of matchers are in the order of their use, and many columns overlap.
   Patterns share their long classes, and the strings that no run has looked up have a table of their own behind a Bloom filter.
   What many runs need is read from the disk ahead, the code into huge pages, and other data only page by page (`pages.h`), so it does not take the page cache either.
+  The kernel evicts such pages however hot they are, so a process that loses them twice in a minute leaves its reads to the kernel from then on.
   A run from the disk cuts its other code into mappings of 32 KB, past which the kernel does not read. In the rarer zones, the kinds of data that one function needs are mixed.
   If the file is cached in large folios, the mappings are cut so that none fits in one. That changes what is counted, not what is used, and so does `--map-by-page`.
   A _rehearsal_ (`rehearse.ts`) watches the page tables of the finished executable, and lists what its starts touch, in order: at a terminal, elsewhere, and for the engine. A thread (`ahead.h`) reads that if the file is not cached, maps it, and only then does the above. It then stays 512 KB ahead of the heap, for up to 300 ms.
@@ -731,7 +795,7 @@ What has no proven owner is freed by a generational collector that marks (`stati
 The runtime has to keep to these rules:
 
 1. **A reference is stored with a barrier**: `STORED`, `SLOT`, `ELEMENT`, `CAPTURE` or `part_store`, or `note_stores` after a copy. So is a pointer to new storage. Only filling a new cell needs none.
-2. **Only the roots keep anything alive.** A reference in memory from `malloc`, or in one of the `PROCESS_VARIABLES`, has to be marked in `mark_roots`. An address that is not marked is used again. What passes through `state` is read before the next allocation, as `new.target` is, or is kept by whoever lends it, as the list of the arguments is.
+2. **Only the roots keep anything alive.** A reference in memory from `malloc`, or in one of the `PROCESS_VARIABLES`, has to be marked in `mark_roots`. An address that is not marked is used again. What passes through `state` is read before the next allocation, as `new.target` is, or is kept by whoever lends it, as the list of the arguments is. On the stack, `new.target` also counts in its packed form (`each_packed_target`).
 3. **A collection may start wherever an object, a string or much storage is allocated**, but not in `alloc`. Storage from that lives while its object does, or by `make_permanent`.
 4. **Whatever has a tag and is no string is in a page for objects**, as from `part_alloc`.
 5. **An address that outlasts a job is one that the marker sees**, even if something else keeps its cell alive. So a cache in the image needs the barrier too. See "Moving".
@@ -821,7 +885,29 @@ The mover compresses old strings of 768 bytes to 2 MB (`cold.h`, `--without comp
 
 With `--without cold`, only a rest compresses, and every read expands.
 
+### Long strings
+
+A string has up to 2^31 - 1 characters. Its length is where an object has its shape, and many tests of a shape do not look at the tag.
+
+- **Shared shapes are above all lengths,** at `SHAPES`. Those of the image and of a prebuilt heap are mapped there.
+- **Unique shapes are cells,** so a length can equal one. `note_length` runs before any string or view that long exists. It clears the caches, and from then on they refuse what such a one could spell (`may_be_spelled`). Only caches compare with unique shapes.
+- **Closed and open programs stop 2^16 earlier** (`tooLong` in `snapshot.ts`). Half of that lets a short addition go without a check, and the other half keeps a position plus a small constant in 32 bits. A program that mentions `MAX_STRING_LENGTH` has the exact limit.
+- **A sum that grows very long stays in pieces** (`grows_in_pieces`), since doubling a buffer would take three times its size.
+- **An array still ends at 2^29 elements.** What makes one in a single step throws (`needList`).
+
+### Bytes outside
+
+A typed array has a pointer of 64 bits where a list has its data and its capacity, so its bytes may be anywhere (`outside.h`).
+
+- **They are cells while the heap is small.** From 512 MB in use, new ones above 8 KB go to a space of their own, and from 1.5 GB so do those from 512 bytes. That space has a random address, is mapped as it grows, and ends at 1 TB. A build and an inspection never use it. Under stress, half the arrays do.
+- **A keeper stands for each block.** It is a cell of 16 bytes that never moves. The owner of the bytes marks it, and so does any word of 64 bits among the roots that points into the block. So ages, cards and tours need nothing new. The keepers are swept before the pages.
+- **Blocks are paced as large cells are.** They count for what is live and for rests (`pages_in_use`), but not for the room in the heap.
+- **Free blocks are joined,** and the smallest hole that fits is taken. Short blocks are cut from a run of up to 1 MB. Dirty holes go back to the system when there are too many, when they have long been of no use, and in a rest.
+- **Lengths.** An `ArrayBuffer` ends at 4 GB, and a view at 2^29 elements. A closed or open program that mentions narrow views may have those up to 4 GB. Such a length may equal a shape. So no site is filled for a layout that a long view spells (`note_long_view`), and a guess of the shape alone also tests the tag. In parts they end at 2 GB, [below the shapes](#long-strings), and a longer view is the engine's, over the same bytes.
+
 ### A full heap
+
+The heap is full at 22 GB, or when the system refuses more. Shelving and eviction come earlier, to put off [the upper heap](#the-upper-heap).
 
 In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). `--without` `compression`, `moving` or `ropes` turns that off.
 
@@ -834,7 +920,63 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 - **Output that waits for a peer leaves the heap** once 256 MB of that are in use (`system/backlogs.js`). It goes to memory from `malloc`, where connections share equal pieces.
 - **A server resets clients** once a full collection leaves about an eighth of the heap (`shedding.h`). That frees what only the program holds for them, such as the chunks of a `Writable` or of an upload. It only takes connections that this thread has accepted and has not shared (`disownClient`). The kernel measures and breaks them, so each kind of server sees an ordinary reset. A Unix socket can only be ended, so its protocol has to show the cut (`markFramed`). That of HTTP/2 does not count, since a client of `node:http2` then emits `end` and no error.
   First go those whose output waits and those that have sent most, and in the last 120 MB all. Another round takes further growth, so a heap that is merely large costs no clients. It is checked between events, and a loop that takes on much work in one event stops when the count of `shedLoad` changes.
-- **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
+- **Sums** with one operand of more than 256 characters become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again, and one of long slices whose text has been copied four times over. A `length` without room makes the array sparse.
+
+### Little memory
+
+The limit is that of the tightest control group, or else the machine's memory (`natives/StaticMemory.h`). What other processes and sockets of the group use counts against it, and so does what this one has in swap. The pages of files do not, nor those that have been freed lazily. A process looks again after using a quarter of its room, and a small one that ends soon never looks. All of the following happens in the last eighth.
+
+- **It frees what it can** (`pressure.h`): first free pages, then the garbage of both heaps. That is repeated whenever half of the rest is used, so data that is alive costs a few collections. Garbage among live cells gives no pages back, so later collections come before its holes are used up (`ceiling_bytes`).
+- **It avoids second copies.** A large array gives up its old pages as it moves, and a large record of the engine stays a handle.
+- **Clients wait** (`natives/StaticAdmission.h`), also when the heap is nearly full. Both event loops pass over the events that would accept a TCP client or read from a client. Writes, timers, closes and the program's own connections go on, since they free memory. For a second afterwards, only one client at a time may send more than its share, so that uploads end. The one that has got furthest comes first.
+- **A client that has waited starts its timeouts again** (`wasKeptWaiting`): those of sockets, handshakes, requests and HTTP/2. The program's own timers know nothing of it.
+- **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left. If less than 1 KB has stayed for each event, as with a cache that grows slowly, clients neither wait nor are reset. A pause also ends if the buffers of the sockets are what grows.
+- **A load that fits stops waiting.** After each pause, the next one begins later, as long as that leaves twice what the program has still taken during the last (`ceiling`).
+- **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. Those that have had their answer are spared until the last quarter of that. That needs a limit at which the process would be killed, and a process that uses most of it.
+
+Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
+
+### Twins
+
+A long string that crosses from the engine would be in both heaps. If a copy would take more than a 16th of the memory that is left, the two share their pages instead (`twins.h`): the characters move to shared memory in steps of 2 MB, and that is mapped both at the engine's address and into a cell. The cell keeps the engine's string alive. When it is freed, malloc gets private pages again. The system counts such pages twice in the RSS, but once against a limit. There are no twins with a sanitizer, with fences, or where `mremap` is refused. A step that fails makes a copy, and no new ones are made in a process with 32,768 mappings.
+
+By the same measure, other long texts are not there twice:
+
+- A result of native code gives up its pages while it is copied, and the engine reads a string of the program where it is.
+- Decoders read the engine's bytes in place.
+- The result of a replacement stays on the stack of `text.h`, which hands over its pages.
+- A text that grows gets room for all the memory that is left, which takes none until it is used.
+
+### Many steps
+
+A peer decides how many chunks a body has, and how many entries a form (`stepping.h`).
+
+- **A step of a stream** is one request and one callback, if only `for await` or, outside of parts, `await reader.read()` gets its promise. The promise and the result are static, so only the chunk has a handle.
+- **A step of a form** runs no code, so most need no request. In an open program, neither does waiting for a pending promise.
+- **A new chunk** of up to 1000 bytes crosses as a copy, if the argument of `enqueue` or `write` is itself the call of the built-in that makes it. Any other view shares its bytes, which takes two wrappers.
+- **Such a chunk comes back as a copy** if the pipes from where it went in lead only to the step or the callback that gets it. Otherwise it gets a handle, and later chunks are shared again if they are long or, in a closed program, kept.
+- **Small views among very many handles** weigh next to nothing, and the search for cycles leaves them out.
+
+### Many handles
+
+The bridge has a pointer for each handle, and an index of ids by address (`hosts.h`). A marking constraint keeps the objects alive, and a young collection only visits those that have been added since the last one.
+
+- **Parking.** If memory is short, a collection takes the Buffers and Uint8Arrays of less than 512 bytes that only their handles lead to, and their bytes stay in the table. Static code reads them there. One that is written or sent gets a new object. Nothing can tell, since weak keys are left out, and nothing is parked in a program that has loaded an addon or `bun:ffi`.
+- **New handles have sweeps of their own** in a large table, except in parts.
+- **The search for cycles** then leaves out handles whose objects lead to no others.
+- **A gift is taken apart as it is read.** Its long lists lose what the program has got, and the engine collects between two portions. If that does not make up for the copies, the rest stays in the engine.
+
+### Trays
+
+A side table has a key for each value. While the heap of a closed program fills up and takes much of the memory, a new record gets a **tray** in its place: only the values, and a pointer to a table of keys that never changes (`trays.h`). A cache of 2,048 steps leads from such a table to the one with a further key, once that has been asked for eight times. The tables are collected like other storage. A tray looks both empty and full, so the usual reads and stores have no test for it. It becomes a table if a step is refused. Of the arrays, only a match gets one, until it has an element there.
+
+In other programs, `{}` has room for four values. At such times, a place whose objects nearly all outgrow that gives them room for up to 16 (`fitted_object`).
+
+### Spans
+
+A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move, so the holes of a span that is half empty are given back when the heap grows or rests (`purge_spans`). A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used, unless the memory will run out first.
+
+Purging gives no addresses back, and hardly any memory if the pages of the system are larger than 4 KB. So once two thirds of the heap are used, or the heap grows past many such holes on such a system, the sweep breaks sparse spans up (`break_spans`). Only the pages of their survivors remain, and get no new cells. While there are many of those, new cells are ordinary ones.
 
 ### Turns
 
@@ -1100,10 +1242,13 @@ A module that the program does not name is left to the engine, and so is a file 
   In its first second, and after `unref()`, a listening socket of any kind only counts during a turn in which a client has had an event, and for 100 ms after it. Without `unref()`, a client in the queue is enough.
   The engine reports none of this. The tier asks its servers about `unref()`, and looks at the events of its last wait (`lookAtEngine`). Those do not tell clients from the engine's other sockets, so all count once it has had a client.
   The loop copies what a thread has read for a server (`hasServer`), once, and only when its callback is due (`takeFile`). The threads stay about 8 MB ahead of a loop that is copying, but hardly wait for one that is busy otherwise. On AMD they write past the cache while that is faster (`Detour`). A closed or open program does such a read on a thread of the engine, but outside its heap (`readOnThread`).
-- **`fetch` is a second HTTP/1.1 client** (`exchange.js`), on the main thread.
+- **`fetch` is a second HTTP/1.1 client** (`exchange.js`), on the main thread. A call that blocks goes on connecting and sending for it (`hooks.requests`), and a connection that the server has given up before the request is made again.
 - **The classes of the web are thin, over states that the library uses directly:** `Fields` for `Headers`, `Body`, `Part` for `Blob`, and `Source` for `ReadableStream`. The public object of a state is only made when the program asks for it. A stream of known content stays a _feed_ until it has a reader, so whatever wants all of it takes it whole.
   Types, forms, `data:` URLs, decoders and compression streams use Bun's native code (`src/runtime/webcore/static_tier.rs`).
-- **The engine gets its own object for one of those,** once. A `Blob` is copied. An unread body, a feed, a form and both ports of a channel move, and their members then call the engine. A stream that has begun stays, and the engine's reads from it (`Mirror`). `test/system/web-members.js` compares the lists of members with Bun's.
+- **Both tiers have the modules of the network, and keep a few members the same** (`MIRRORED` in `protocol.js`). Once the engine has loaded one, static code tells of what differs and of each later store (`system/mirrors.js`). Until then its objects are not watched, which would slow them. The engine's objects stay ordinary ones, so once it has run other code, `check_watched` compares their words before static code goes on. A module only counts from when something other than a built-in module asks for it. A store to the engine's `process.env` is passed on at once.
+- **The engine gets its own object for one of those,** once. A `Blob` is copied. An unread body, a feed, a form and both ports of a channel move, and their members then call the engine. Of a stream that has begun, the source or sink stays. Its queue and its lock move once static code has let go of them, so a native reader gets each chunk as it is enqueued, and a short queue comes back when static code locks it (`mirrors.js`). Added properties stay static. Once the engine runs scripts, both objects are watched for new ones (`OwnProperties`, `watch_real`). A change to the prototype of an interface is repeated on the engine's. Where AOT has locked that, static code reads the replacement instead (`replacements`). `test/system/web-members.js` compares the lists of members with Bun's.
+- **Stdin has one stream and one reader,** which `process.stdin`, the console and the engine share (`standardInput.js`). `fileReader.js` has to follow Bun's `FileReader`: when it reads decides which input is left for others. It also reads other pipes and devices.
+  Their locks pause and hold the reader, so these streams have no mirror. The engine gets a native stream that goes on where the static one is (`fileStream.js`).
 - **A server of `node:http` takes Bun's own path through its module.** `connections.js` and `responses.js` stand for uWS and the native handles, over the same parser of requests. So they have to follow changes to those.
   The parser lists the events of one request at a time, and never calls back. `serve.js` is on top of that server.
 - **`ws.js` is under Bun's own `ws`,** with Bun's reader of frames (`frames.js`, `static_frames.rs`).
@@ -1114,6 +1259,10 @@ A module that the program does not name is left to the engine, and so is a file 
 - **`websocket.js` is a second client,** with the connections of `fetch` (`--without wss`). `handshake.js` leaves invalid arguments to the engine, and all of `wss:` once that leads.
 - **`printer.js` is a second version of the formatter of `console` and `Bun.inspect`,** and `equality.js` one of `deepEquals`. Bun's own are written against the engine's objects, so they cannot be shared. Frames and the differences of assertions come from Bun's code. A class counts as native, with getters that are printed as their values and objects that cannot be cloned, if its functions are in `runtime/system` (`$isOfLibrary`).
   A message is put together before any of it is written. A value that only the engine can print throws `NEEDS_ENGINE`, and the engine gets the whole call. The report of an uncaught error abridges such a value instead.
+- **The library and the loader go on with the original of a member that the program replaces,** as native code does (`replaced.js`, `static_tier/replaced.h`). Such a member has no memo, and the library shares no site with the program.
+  The functions of modules from `src/js` see the replacement, as in Bun, except of what has a private name there. So does a function whose name ends in `ForCaller`.
+  A read that misses looks at its return address. The prelude gets the original too, unless the language lets a built-in read that member for its caller. A program that replaces nothing only pays a test on the slow paths.
+- **Once the engine runs, it has the listeners of `process`.** Static code emits an event itself while its own list is the same, which it compares again after the engine has counted a change.
 - **Looking at a built-in does not start the engine.** The snapshot has the keys of the global object and of modules, and a function for each that the engine's has, which makes a request only when it is called.
   `loading.js` fails to find a package by itself where no directory could have it.
 - **An invalid argument gets its error from the library** if `refusals.js` knows both the function and the fault. It looks at a call only once that is on its way to the engine, so a valid call pays nothing.
@@ -1162,6 +1311,7 @@ A profile also orders what AOT compiles: the half of the bridge, built-in module
 
 A message is a flat list of numbers and strings, followed by a switch of stacks. Each side serves requests while it waits for its reply, so calls nest in both directions.
 `static_tier/bridge.h` converts the values, keeps the tables, and does reads, stores and calls itself. `runtime/engine.js` has the other requests. An element, a data property that was read before, and the value of a fulfilled promise need no request (`services.h`).
+A job settles the engine's copy of a pending promise, and the reactions of that copy then move to the front of the engine's queue (`overtake`), so that they come in that job's turn.
 Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than eight elements, static code runs `map`, `forEach` and six others itself (`walkHost`), and a stack trace lacks their frame.
 
 | Value                                                    | Crosses as                                                                                                     |
@@ -1179,6 +1329,7 @@ Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than e
 
 Bun's printers, its deep equality and its serializer read an object's internals, so they ask for a wrapper's **likeness** (`BunStaticTierLikeness.h`): a shallow copy of the right class, which keeps its identity and crosses back as the original.
 That of a plain object takes one request (`literalSender` in `runtime/host.js`). Its size counts towards the next collection.
+A getter may change what has yet to be cloned, so the serializer takes the members of a likeness in runs that end where code may run (`readerOf`).
 
 A built-in that static code has too must be recognized when the engine sends it. Looking up all of them at the start would load most of Bun's modules. So each has a **mark**, which is the name of its class or else its longest key, and is looked up when something with that mark first crosses (`identify`).
 All are looked up before the program changes one or gets another realm, and before the engine can run any code but Bun's own, which might put a polyfill in the place of one.
@@ -1186,15 +1337,19 @@ All are looked up before the program changes one or gets another realm, and befo
 A global variable of the program is told to the engine at each store. One that is set often becomes an accessor there, and one that evaluated text seems to set moves there.
 
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
-A handle is released when only the table still has it. In a closed program, a cycle through both heaps is never freed.
-In an open one, the forced collection first asks which static objects only the tables hold (`dyn_trace`), and copies the edges among them into the engine's heap. Its collector then decides for both.
+A handle is released when only the table still has it.
+For cycles through both heaps, the forced collection first asks which static objects only the tables hold (`trace_listed`), and copies the edges among them into the engine's heap. Its collector then decides for both.
+A closed program that has shown no such cycles only asks once its heaps have doubled and it has more wrappers, or more handles as weak keys (`doesWithoutTrace`).
 Those objects may be most of the program's state, so the graph is first reduced to the paths among what is in the tables (`LooseGraph`): a cycle becomes one node, and so does all that only one node leads to, and dead ends are left out.
 While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
 A busy server gets several such pauses a second, so they are kept short: the program goes on a little between the young collection, the full one, and the engine's sweep.
-A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
+A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`).
 A buffer that static code gives to `ptr` of `bun:ffi` stays while the caller's frame does, as in Bun (`keep_addressed`). A frame that makes a tail call does not count. The latest megabyte of small ones stays until the turn ends (`keep_recent_bytes`), and the functions that lead to `ptr` [hold their variables](#held-variables). With `bun:ffi`, an object of the program that may lead to bytes is no value and is not on the stack, so that it keeps them.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
-Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, all stay, which takes about 500 bytes for each live object that has crossed.
+Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, or with `node:vm`, only a **joint collection** takes wrappers (`joint.h`, `relieveJointly`).
+It marks the static heap without the tables, copies the paths among what is left into the engine's heap, and collects that. Either half may be young, and takes what is old for alive, so that short-lived cycles and contexts go without a look at a large heap.
+A wrapper stays with its static object only if a new one could be told from it: if it is a weak key, has private fields or can be called. A full trace that the growth of a heap has not forced takes up to three entries that lead to very much for alive.
+Any program, also a closed one, changes to joint collections once its tables keep growing next to a heap that takes about 10 ms to mark. The static half of a full one is not incremental.
 
 Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and timer.
 While it has no other microtasks, static jobs run one after another without a switch.
@@ -1207,11 +1362,15 @@ With the system library, the engine hears of less:
 - **When the engine gives static code a turn,** it says whether it has ticks or jobs. If not, static code runs its own, and goes on with its next timer or event, up to its first request (`finishAlone`). The engine then ends the turn. If the request came from a job, it begins with the other jobs.
 - **The engine's ticks and jobs have no request below them,** as they have no script below them in Bun.
   So to run them in the middle of a turn, static code replies early and leaves its stack as it is (`pauseTurn`). The engine's loop runs them, and then resumes it (`Guest::finishTurn`). The entry and a timer that the engine has can pause too.
-- **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
+- **The turn in which the engine starts** goes on where it was. Static code serves the rest of its events and timeouts itself, and tells the engine which other steps are left (`Rest`, `run_static_entry`).
+  That works because the static loop has the steps of Bun's: `drainJobs` follows `Run::start`, `runBatches` follows `EventLoop::tick`, and `runTimers` follows `auto_tick_active`. They decide when a rejection counts as unhandled, and what still runs after a fatal error.
+- **Work that Bun does on another thread** is often done at once. Its callback is then a task (`soon`) that comes behind the next immediates. Unlike an immediate, it does not keep a loop going that has failed.
+  While the engine leads, a task of its own runs them (`runTasks` in `StaticLoop.cpp`), and the events of `fetch` too. If some have arrived when a timeout of either tier is due, the turn ends first (`putTasksFirst`).
+- **A dispatch** whose target crosses in a listener is finished by the engine, from the next listener on (`finish_dispatch`).
 
-Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
+Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. Wrappers are left to joint collections, since a context is found by one. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).
-In open programs as well, so do the loops of built-ins over iterators and array-likes (`stopIfLate`). They only stop 100,000 turns later, since the system library uses them.
+In open programs as well, so do the loops of built-ins over iterators, array-likes and sparse arrays (`stopIfLate`). They only stop 100,000 turns or 200 ms of CPU time later, since the system library uses them.
 And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.
 It hands out the usual trap only for an object that is known to inherit from the main realm's `Object.prototype`, which takes one request for each new wrapper.
 Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.
@@ -1303,7 +1462,13 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
+<<<<<<< HEAD
 16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped, and only `PROT_NONE` if a read wakes it (see "Dormant pages"). So there are no unreadable guard pages.
+||||||| d37daaf72e
+16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
+=======
+16. **Everything from `STACK_BOTTOM` to `mapped_end()` can be read, and that never falls.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
+>>>>>>> pr
 
 ## 12. Decisions, and what was rejected
 
@@ -1312,7 +1477,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 | Inferred owners and a collector, not a borrow checker that rejects programs | Existing packages alias and mutate freely                        | Most classes of a package are traced     |
 | Start the engine lazily                                                     | An empty AOT program takes about 30 MB, several times the target | A second implementation of the built-ins |
 | Layouts of its own, not `JSObject`                                          | Four-byte headers and references, and values in place            | Sharing an object needs a wrapper        |
-| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 2.8 GB          |
+| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 22 GB           |
 
 | Tried                                                                                         | Outcome                                                                                                                                             |
 | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |

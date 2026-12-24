@@ -59,13 +59,24 @@ function $runWorker(table, evaluate) {
 }
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
+$prelude.hooks.takeMirrored = $takeMirrored;
+/** See Op.ACCEPT. A class is only loaded for this if the function is named after it. */
+$prelude.hooks.acceptClasses = (module, name, replaced) => {
+  for (const key of Object.getOwnPropertyNames(module)) {
+    if (key < "A" || key > "[") continue;
+    const C = replaced.endsWith(key) ? module[key] : Reflect.getOwnPropertyDescriptor(module, key).value;
+    if (typeof C !== "function" || $prelude.isInBoth(C)) continue;
+    if (Object.isExtensible(C) && !Object.hasOwn(C, Symbol.hasInstance)) $standsFor(C, `${name}.${key}`);
+  }
+};
 function $start() {
   $startProcess();
   $firstEnv = process.env;
   $optional("./external");
   $optional("./threads")?.start();
   if ($hasEngineOptions()) $startWithEngine();
-  if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
+  if ($sys.startupVariable("NODE_USE_ENV_PROXY")) $makeGlobalAgents();
+  $optional("./clustered");
 }
 
 /** These two start the engine, the second when its result is called. */
@@ -105,9 +116,42 @@ function $optionOf(options, key) {
   for (let o = options; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
     if (Object.hasOwn(o, key)) return options[key];
 }
+/** Unlike a function, a native class gives its own prototype to the instance if `new.target` has none. */
+function $nativeInstance(o, target, C) {
+  return target === C || (target && $isObject(target.prototype)) ? o : Object.create(C.prototype);
+}
+/** See module-graphs.js. */
+function $isInModuleGraph() {
+  return !!$optional("./module-graphs")?.graphOf($sys.context());
+}
+/** For a callback that gives the program an answer. "drop" gets that instead. */
+function $unlessDisposed(f, drop) {
+  return $optional("./module-graphs")?.unlessDisposed(f, drop) ?? f;
+}
 /** A deprecation's code warns once, whoever warns under it. */
 function $codesWarned() {
   return $prelude.codesWarned;
+}
+
+// For what the program passes in. A function with such a name sees what the program has put in the place of a built-in.
+
+function $iteratorForCaller(x) {
+  return x?.[Symbol.iterator];
+}
+function $asyncIteratorForCaller(x) {
+  return x?.[Symbol.asyncIterator];
+}
+function $nextForCaller(iterator) {
+  return iterator.next;
+}
+/** Up to the first for which the function returns true. */
+function $itemsForCaller(x, isLast) {
+  const items = [];
+  for (const item of x) if (($addItem(items, item), isLast?.(item))) break;
+  return items;
+}
+function $addItem(items, item) {
+  items.push(item);
 }
 
 // Intrinsics
@@ -143,7 +187,9 @@ function $isPromise(x) {
   return x instanceof Promise;
 }
 function $isTypedArrayView(x) {
-  return ArrayBuffer.isView(x) && !(x instanceof DataView);
+  return $prelude.isHost(x)
+    ? ArrayBuffer.isView(x) && !(x instanceof DataView)
+    : $prelude.isTypedArray(x) || !!$prelude.wordsOf(x);
 }
 function $isUndefinedOrNull(x) {
   return x == null;

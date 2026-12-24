@@ -6,7 +6,8 @@
 // Without a function, that kind is of own keys whose positions are learned, and "answer" is 1 once they have been.
 struct Roster {
   struct Listed { Key key; u16 position, kind; };
-  R answer, zero, function, entries;
+  Stored answer;
+  R function, entries;
   u16 count, misses;
   std::span<Listed> keys() const { return { (Listed*)(this + 1), count }; }
   B learns() const { return keys()[0].kind & CLAIMS_ANSWER; }
@@ -36,7 +37,7 @@ static B learn_positions(Shape* s, Roster* roster) {
   for (auto listed : roster->keys()) if (!has_plainly(s, found_in(listed))) return false;
   R* entries = (R*)R_P(roster->entries);
   if (std::exchange(roster->answer, 1))
-    for (u32 n = 0; n < COLUMN; n++) if (entries[n] < REFUSED_ENTRY && entries[n] / 4 % COLUMN == n) entries[n] = REFUSED_ENTRY;
+    for (u32 n = 0; n < COLUMN; n++) if (entries[n].word < REFUSED_ENTRY && entries[n].word / 4 % COLUMN == n) entries[n] = REFUSED_ENTRY;
   for (auto& listed : roster->keys()) listed = found_in(listed);
   return true;
 }
@@ -57,7 +58,7 @@ static B has_own_keys(Shape* s, Roster* roster, R& entry) {
 // Or 0. The entry is emptied when that may change.
 static V watched_member(Shape* s, Claim claim, R& entry) {
   if (!is_of_struct(s) || s->flags & DECLARED || relied_keys.length > 2 * MAX_RELIED_KEYS || !holds(claim, s, true)) return 0;
-  Inherited member = inherited_by(s, claim.key, claim.kind & CLAIMS_ANSWER ? 0 : claim.where);
+  Inherited member = inherited_by(s, claim.key, claim.kind & CLAIMS_ANSWER ? R(0) : claim.where);
   if (u32 n = member.is_plain ? key_hash(claim.key) % BUCKETS : 0; member.is_plain && buckets_of_stores[n]) buckets_of_stores[n] = false, clear_bucket(n);
   return rely_on(claim.key, P_R((P)&entry)), member.function;
 }
@@ -66,7 +67,7 @@ static B inherits_member(Shape* s, Roster* roster, R& entry) {
   V f = watched_member(s, { key, position, kind, roster->function }, entry);
   if (f && kind & CLAIMS_ANSWER) {
     if (roster->answer ? f != roster->answer : (u64)INFO(f) != roster->function) return false;
-    roster->answer = f, note_store(&roster->answer);
+    roster->answer = f;
   }
   return f;
 }
@@ -74,7 +75,7 @@ OUTLINE void enroll(V v, Roster* roster) {
   R& entry = roster->entry_for(v);
   Shape* s = SHAPE((Body*)(v + 4));
   if (entry == NO_ENTRY) entry = REFUSED_ENTRY;
-  if (!is_packed(V_P(v)) && (roster->function ? inherits_member(s, roster, entry) : has_own_keys(s, roster, entry))) entry = P_R((P)s);
+  if (!is_packed(V_P(v)) && !may_be_length(P_R((P)s)) && (roster->function ? inherits_member(s, roster, entry) : has_own_keys(s, roster, entry))) entry = P_R((P)s);
 }
 
 // Generated code has missed.
@@ -91,12 +92,26 @@ template<auto store> INLINE V store_with_spares(V v, V key, V value, V, V, V) { 
 // "f" is the roster of a method.
 template<u32 n> INLINE V invoke_claimed(SIX) { TAIL invoke_with<n>(((Roster*)f)->keys().data()->key, self, a, b, c, d); }
 constexpr auto part_get_unlisted = unlisted<part_get, 0, 2>, part_set_unlisted = unlisted<store_with_spares<part_set>, 0, 3>, part_offer_unlisted = unlisted<store_with_spares<part_offer>, 0, 3>;
-constexpr auto part_get_at_unlisted = unlisted<part_get_at, 0, 2>, part_get_accessor_at_unlisted = unlisted<part_get_accessor_at, 0, 2>;
+constexpr auto part_get_accessor_at_unlisted = unlisted<part_get_accessor_at, 0, 2>;
 template<u32 n> constexpr auto invoke_unlisted_with = unlisted<invoke_claimed<n>, 1, 0>;
 BY_COUNT(invoke_unlisted)
 
-// The same where it has tried a site too.
-constexpr auto part_set_at_unlisted = unlisted<store_with_spares<part_set_at>, 0, 3>, part_offer_at_unlisted = unlisted<store_with_spares<part_offer_at>, 0, 3>;
+// The same where it has tried a site too. That stays empty until the roster refuses a shape.
+// Code that finds an evicted shape there would not come here again, and so would keep to its slow way for good.
+template<auto with_site, auto without_site, u32 roster> OUTLINE V before_first_answer(SIX) {
+  V all[] = { f, self, a, b };
+  R& entry = ((Roster*)all[roster])->entry_for(f);
+  if (is_due(entry))
+    if (enroll(f, (Roster*)all[roster]); entry.word != LEN(f)) TAIL with_site(f, self, a, b, c, d);
+  TAIL without_site(f, ((Site*)self)->answer.key, a, b, c, d);
+}
+template<auto with_site, auto without_site, u32 roster> static V unlisted_at(SIX) {
+  if (UNLIKELY(((Site*)self)->answer.shape == NO_SHAPE) && is_tagged(f, OBJECT_TAG, OBJECT_TAG)) TAIL before_first_answer<with_site, without_site, roster>(f, self, a, b, c, d);
+  TAIL unlisted<with_site, 0, roster>(f, self, a, b, c, d);
+}
+constexpr auto part_get_at_unlisted = unlisted_at<part_get_at, part_get, 2>;
+constexpr auto part_set_at_unlisted = unlisted_at<store_with_spares<part_set_at>, store_with_spares<part_set>, 3>;
+constexpr auto part_offer_at_unlisted = unlisted_at<store_with_spares<part_offer_at>, store_with_spares<part_offer>, 3>;
 
 // A menu has the method that each shape inherits under one key.
 struct MenuEntry { R shape, method; };

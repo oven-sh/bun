@@ -2,8 +2,8 @@
 
 const { optionsFrom, planOf, Handshake } = require("./handshake");
 
-/** Interim responses may take this much more than a head, all together. */
-const INTERIM_ALLOWANCE = 1024;
+/** A head may take this much more than node:http allows, and so may all interim responses together. */
+const ALLOWANCE = 1024;
 
 /** Undefined for what the engine has to do or to refuse. */
 function planUpgrade(target, options) {
@@ -23,7 +23,8 @@ function requestUpgrade(plan, handlers) {
   const { HTTPParser, defaultHeaderSize } = require("./http");
   const parser = new HTTPParser();
   let [size, fields, pieces, isComplete, hasResponse, head] = [0, [], [], false, false];
-  parser.initialize(HTTPParser.RESPONSE);
+  const limit = defaultHeaderSize() + ALLOWANCE;
+  parser.initialize(HTTPParser.RESPONSE, undefined, limit);
   parser[HTTPParser.kOnHeaders] = more => fields.push(...more);
   parser[HTTPParser.kOnHeadersComplete] = (major, minor, more = [], method, url, ...rest) => {
     fields.push(...more);
@@ -45,8 +46,8 @@ function requestUpgrade(plan, handlers) {
     if (!head) return void (typeof used === "number" || refuse(used.code === "HPE_HEADER_OVERFLOW"));
     const [status, text, isUpgrade] = head;
     if (status < 200 && status !== 101) {
-      if (size > defaultHeaderSize() + INTERIM_ALLOWANCE) return refuse(true);
-      (([fields, isComplete, head] = [[], false]), parser.initialize(HTTPParser.RESPONSE));
+      if (size > limit) return refuse(true);
+      (([fields, isComplete, head] = [[], false]), parser.initialize(HTTPParser.RESPONSE, undefined, limit));
       return used < bytes.length && bytes.subarray(used);
     }
     if (status === 101 && isUpgrade) {

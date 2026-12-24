@@ -2,14 +2,15 @@
 // The patterns that a program with the system library makes at run time. Yarr compiles and matches them, which needs no VM.
 
 // The program of one. Its source is behind this, in UTF-16.
-struct YarrProgram { u32 groups, mark, serial, flags, length; };
+struct __attribute__((packed, aligned(4))) YarrProgram { u32 groups, mark; u64 serial : 48, flags : 16; u32 length; };
+static_assert(sizeof(YarrProgram) == 20);
 // In place of a length. A long source is not copied: the string is the only property of the program's typed array.
 constexpr u32 SOURCE_APART = ~0u;
 // Null if it is behind the program.
 static StringView source_apart(YarrProgram* p, P code) { return p->length == SOURCE_APART ? view_of(V_P(SLOT(body_of(code), 0))) : StringView(); }
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
-// The second is the nanoseconds that compiling has taken.
-struct YarrEntry { u32 serial, time; JSC::Yarr::BytecodePattern* forms[2]; };
+// The second is the microseconds that compiling has taken.
+struct YarrEntry { u64 serial : 48, time : 16; JSC::Yarr::BytecodePattern* forms[2]; };
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
 
@@ -37,7 +38,7 @@ static void delete_form(JSC::Yarr::BytecodePattern* form) {
   delete form;
 }
 // They are compiled again when they are next used.
-static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), yarr_allocator = nullptr; }
+static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), std::ranges::fill(re_handed, Handed {}), yarr_allocator = nullptr; }
 
 // Yarr reads a few options.
 INLINE void with_yarr_options(auto run) {
@@ -87,7 +88,8 @@ static std::pair<String, OptionSet<JSC::Yarr::Flags>> yarr_source(YarrProgram* p
 }
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringView apart = {}) {
   using namespace JSC::Yarr;
-  static u32 serials;
+  // A lasting pattern keeps its number, so none may come again.
+  static u64 serials;
   if (!yarr_allocator) yarr_allocator = new YarrAllocator;
   YarrEntry* entry = yarr_entries + (p->serial & (yarr_room - 1));
   if (!p->serial || entry->serial != p->serial) {
@@ -106,7 +108,7 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringVie
   auto* form = byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release();
   // Those characters may move or be freed. "yarr_interpret" lends them again.
   if (form && !apart.isNull() && source.length() == apart.length()) form->m_source = {};
-  entry->time = i64_min((MonotonicTime::now() - start).nanoseconds(), UINT32_MAX);
+  entry->time = i64_min((MonotonicTime::now() - start).microseconds(), UINT16_MAX);
   return entry->forms[sticky] = share_ranges(form);
 }
 // A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.
@@ -160,7 +162,7 @@ RARE void record_search(P pattern, P s) {
   B is_first = !cost;
   if (state.counting.cause || cost >= BUSY || ((cost += LEN(s) + 16) < BUSY && !is_first)) return;
   u32 crc = ~0u;
-  for (u64 at = 0, end = 4 * re_end((i32*)DATA(pattern), LEN(pattern)); at < end + 4; at++) crc = add_to_crc(crc, at < end ? DATA(pattern)[at] : 0);
+  for (u64 at = 0, end = 4 * re_end((i32*)BYTES_OF(pattern), LEN(pattern)); at < end + 4; at++) crc = add_to_crc(crc, at < end ? BYTES_OF(pattern)[at] : 0);
   note_use(~crc + (cost < BUSY)), note_use((IS_WIDE(s) ? crc : ~crc) + (cost < BUSY));
 }
 INLINE void note_search(P pattern, P s) {
@@ -169,7 +171,7 @@ INLINE void note_search(P pattern, P s) {
 // Fills in a program that has room for the source and for a last word of 0. Returns whether it compiles.
 // In parts, a program without room for the source keeps the string instead.
 static B re_compile(P code, P source, P flags) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   auto parsed = JSC::Yarr::parseFlags(view_of(flags));
   B has_room = 4ul * LEN(code) >= sizeof *p + 2ul * LEN(source) + 4;
   if (!parsed || (!has_room && (!HAS_PARTS || 4ul * LEN(code) < sizeof *p + 4 || shape_of(code)->count))) return false;
@@ -226,7 +228,7 @@ INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky, P code = 0) {
 }
 // One that keeps Yarr busy is known by its source.
 RARE void record_yarr_search(P code) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   static auto* counts = new HashMap<YarrProgram*, u8>;
   if (++counts->add(p, 0).iterator->value) return;
   u32 crc = ~0u;
@@ -236,7 +238,7 @@ RARE void record_yarr_search(P code) {
 }
 static i64 yarr_search(P code, P s, i64 from, B sticky) {
   if (UNLIKELY(marks)) record_yarr_search(code);
-  return yarr_run((YarrProgram*)DATA(code), s, from, sticky, code);
+  return yarr_run((YarrProgram*)BYTES_OF(code), s, from, sticky, code);
 }
 // The first position that the texts of every match leave for one.
 static i64 yarr_first_start(JSC::Yarr::BytecodePattern& form, P s, i64 from) {
@@ -244,7 +246,10 @@ static i64 yarr_first_start(JSC::Yarr::BytecodePattern& form, P s, i64 from) {
     if (auto* flat = form.m_flatProgram.get(); flat && flat->textOfEveryMatch)
       if (!flat->textOfEveryMatch->allowsEmptyMatchAtEnd && !holdsRequiredText(*flat->textOfEveryMatch, units, from)) return LEN(s) + 1l;
     JSC::Yarr::RequiredTextPlaces places {};
-    return form.m_requiredTexts.isEmpty() ? from : nextStartWithRequiredTexts(form.m_requiredTexts, units, from, places);
+    if (form.m_requiredTexts.isEmpty()) return from;
+    // The first answer allows for the alternatives that begin with "^".
+    if (from && form.m_requiredTexts[0].isFirstAttemptAlwaysMade) nextStartWithRequiredTexts(form.m_requiredTexts, units, 0, places);
+    return nextStartWithRequiredTexts(form.m_requiredTexts, units, from, places);
   };
   return view_of(s).is8Bit() ? find(view_of(s).span8()) : find(view_of(s).span16());
 }
@@ -257,10 +262,30 @@ static i64 yarr_remembered_start(JSC::Yarr::FlatProgram* flat, P s, i64 from) {
   auto result = matchFlatProgram(*flat, view_of(s), from, (u32*)state.re_registers, FlatMatchPolicy::RemembersFromStart);
   return result == JSRegExpResult::NoMatch ? LEN(s) + 1l : result == JSRegExpResult::Match ? state.re_registers[0] : from;
 }
+// Whether Yarr would have to do without its table. As in "matchRemembering".
+static B yarr_lacks_table(JSC::Yarr::FlatProgram* flat, u64 length) {
+  return flat && flat->positionKeyedMemoRows * (length + 1) > 8 << 20;
+}
+// Where the match is, if Yarr finds out in a few steps for each character. It is behind the text if there is none.
+static std::optional<i64> yarr_quick_start(JSC::Yarr::FlatProgram* flat, P s, i64 from) {
+  using namespace JSC::Yarr;
+  // Such a program stops after those steps. Any other starts over.
+  B counted = std::exchange(flat->jitCountsTurns, true);
+  auto result = matchFlatProgram(*flat, view_of(s), from, (u32*)state.re_registers);
+  flat->jitCountsTurns = counted;
+  if (result == JSRegExpResult::NoMatch) return LEN(s) + 1l;
+  return result == JSRegExpResult::Match ? std::optional<i64>(state.re_registers[0]) : std::nullopt;
+}
+static void delete_program(YarrProgram* p) {
+  if (YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)]; p->serial && entry.serial == p->serial)
+    for (auto* form : std::exchange(entry, {}).forms) delete_form(form);
+  fastFree(p);
+}
 // The rest of a search that has spent its budget. Yarr remembers what has failed, and gives up only where the engine does.
 // The low bits say that the text is wide, and that this is early. Then Yarr only takes over if it can skip some of the text.
-RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last) {
-  u32 size = size_and_bits / 4, count = code[size - 3];
+RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last) {
+  u32 size = size_and_bits / 4, count = code[size - 3], length = origin_and_length;
+  if (Vector& stack = state.re_stack; stack.capacity > 8 * re_max_stack(0)) advise((u64)(stack.items + stack.length), (u64)(stack.items + stack.capacity), MADV_DONTNEED);
   // See "withSharedSets" of src/patterns.ts.
   P source = code[size - 2] < 0 ? R_P(code[size - 4]) : 0;
   if (source) count = LEN(source);
@@ -268,13 +293,27 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i6
   for (char flag : { 'i', 'm', 's', 'u', 'v' }) if (code[size - 2] >> (flag - 'a') & 1) flags.append(flag);
   auto* p = new (fastMalloc(sizeof(YarrProgram) + 2 * count)) YarrProgram { 0, YARR_MARK, 0, JSC::Yarr::parseFlags(flags.toString())->toRaw(), count };
   for (u32 n = 0; n < count; n++) ((u16*)(p + 1))[n] = source ? str_code(source, n) : UNTYPED(u16, (P)(code + re_end(code, size)) + 2 * n);
+  B is_interpreted = size_and_bits & RE_IS_INTERPRETED;
+  B was_patient = std::exchange(re_is_patient, false);
+  Handed known = std::exchange(handed_at(code), {});
+  if (known.yarr) {
+    B is_same = known.yarr->length == count && known.yarr->flags == p->flags && !memcmp(known.yarr + 1, p + 1, 2 * count);
+    delete_program(is_same ? std::exchange(p, known.yarr) : known.yarr);
+    // It has had the small budget of another pattern.
+    if (!is_same && known.code == code && is_interpreted) return delete_program(p), re_is_patient = true, RE_GO_ON;
+    if (!is_same || length >= known.hard_below) known = {};
+  }
   Sequence text { { IMMORTAL | STRING_TAG }, length, P_R(data), size_and_bits / 2 & WIDE };
   // After one match that took the whole budget, the next one in that text is likely to. The addresses are only compared.
   static struct { const i32* code; P data; u64 length; i64 from; } spent;
   B follows = spent.code == code && spent.data == data && spent.length == length && spent.from < from;
   B is_early = size_and_bits & 1 && !follows, sticky = from == last;
+  if (is_interpreted && was_patient && !(size_and_bits & 1)) known.hasty = 31;
   B takes_over = !is_early;
   i64 start = from;
+  // How far the search had come when it got its latest budget, and the lengths of all that it has got.
+  static struct { i64 from; u64 granted; } progress;
+  if (size_and_bits & 1) progress = { from, 0 };
   in_yarr([&] {
     // A sticky one has no texts.
     auto* form = yarr_form(p, sticky && !is_early);
@@ -282,13 +321,38 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i6
     auto* flat = form->m_flatProgram.get();
     // Where Yarr counts turns, it may give up on a match that this search would find. So that is put off as long as possible.
     B is_thorough = flat && !flat->jitCountsTurns;
-    if (!is_early && is_thorough) spent = { code, data, length, from };
-    start = is_early ? yarr_first_start(*form, (P)&text, from) : from = yarr_remembered_start(flat, (P)&text, from);
-    takes_over |= is_thorough && !sticky && (start > from + 64 || flat->skipsStartsBehindFailedRuns);
+    // It is not worth waiting with hardly any of the text left.
+    B is_near_end = length - from < length / 256;
+    auto flat_of_search = [&] { return (form = yarr_form(p, sticky)) ? form->m_flatProgram.get() : nullptr; };
+    if (is_early && is_thorough && is_near_end) is_early = false, takes_over = true, flat = flat_of_search();
+    if (is_early) {
+      start = yarr_first_start(*form, (P)&text, from);
+      takes_over = is_thorough && !sticky && (start > from + 64 || flat->skipsStartsBehindFailedRuns);
+      // If it counts turns, an answer that is not quick may take a million of them.
+      if (!is_thorough && start <= last && (is_interpreted || is_near_end)) {
+        if (!known.hard_below && (flat = flat_of_search()))
+          if (auto found = yarr_quick_start(flat, (P)&text, start)) return takes_over = true, (void)(start = from = *found);
+        known.hard_below = known.hard_below ?: is_interpreted * (2 * length + 16);
+        re_is_patient = !known.hasty, known.hasty -= !!known.hasty;
+      }
+      if (!takes_over) return;
+    } else if (!is_interpreted && from > progress.from && progress.granted < 1 << 22 && yarr_lacks_table(flat, length)) {
+      // Yarr would make much the same search as compiled code, but slowly.
+      if (auto found = progress.granted ? std::nullopt : yarr_quick_start(flat, (P)&text, from)) return (void)(start = from = *found);
+      return takes_over = false, (void)(progress = { from, progress.granted + length + 512 });
+    } else if (is_thorough) spent = { code, data, length, from };
+    // Yarr always tries such a pattern where a search starts, and the engine may never get to this place.
+    if (!sticky && std::ranges::any_of(form->m_requiredTexts, &JSC::Yarr::RequiredText::isFirstAttemptAlwaysMade)) from = origin_and_length >> 32;
+    if (!is_early) start = from = yarr_remembered_start(flat, (P)&text, from);
   });
-  i64 at = start > length ? -1 : !takes_over ? RE_GO_ON : yarr_run(p, (P)&text, from, sticky);
-  if (p->serial) for (auto* form : std::exchange(yarr_entries[p->serial & (yarr_room - 1)], {}).forms) delete_form(form);
-  return fastFree(p), at;
+  i64 at = start > length ? -1 : !takes_over ? RE_GO_ON - (start - from) : yarr_run(p, (P)&text, from, sticky);
+  // The latest one always stays, since compiling it takes far less than another budget.
+  constexpr u64 MAX_KEPT_SOURCE = 1 << 15;
+  u64 kept = count;
+  for (Handed& other : re_handed)
+    if (other.yarr && kept + other.yarr->length > MAX_KEPT_SOURCE) delete_program(std::exchange(other, {}).yarr);
+    else if (other.yarr) kept += other.yarr->length;
+  return handed_at(code) = { code, p, known.hard_below, known.hasty }, at;
 }
 // Why a pattern is invalid.
 static P re_problem(P source, P flags) {

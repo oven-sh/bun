@@ -85,6 +85,7 @@
 #include "BunModuleSource.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
+#include "BunStaticTierLikeness.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
 #include "GeneratedGlobalScope.h"
@@ -335,6 +336,7 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 #endif
 
 extern "C" bool Bun__StaticTier__isRunning();
+extern "C" size_t Bun__StaticTier__writableBytesLeft();
 
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
@@ -367,7 +369,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
 #if OS(LINUX)
-        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit() || Bun__StaticTier__writableBytesLeft());
 #endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {
@@ -402,6 +404,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             // A static program keeps little in the engine, so that would be nearly all garbage.
             if (Bun__StaticTier__isRunning())
                 JSC::Options::largeHeapSize() = 2 * 1024 * 1024;
+            // It would take most of what the static heap could still get.
+            if (size_t left = Bun__StaticTier__writableBytesLeft())
+                JSC::Options::structureHeapSizeInKB() = std::bit_floor(std::clamp<size_t>(left / 16, 16 * MB, 4 * GB)) / KB;
             JSC::Options::useAsyncStackTrace() = true;
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
@@ -1883,6 +1888,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
     } else {
         thisObject->m_errorConstructorPrepareStackTraceValue.set(vm, thisObject, value);
     }
+    Bun__StaticTier__noteStore(thisObject->errorConstructor(), property);
 
     return true;
 }
@@ -1911,15 +1917,17 @@ JSC_DEFINE_CUSTOM_GETTER(globalOnError, (JSC::JSGlobalObject * lexicalGlobalObje
     return JSValue::encode(JSGlobalScope::onerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName property))
 {
     JSGlobalScope::setOnmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    Bun__StaticTier__noteStore(defaultGlobalObject(lexicalGlobalObject)->globalThis(), property);
     return true;
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName property))
 {
     JSGlobalScope::setOnerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    Bun__StaticTier__noteStore(defaultGlobalObject(lexicalGlobalObject)->globalThis(), property);
     return true;
 }
 
@@ -4087,6 +4095,8 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
 
+extern "C" void Bun__StaticTier__takeRejections(GlobalObject*);
+
 void GlobalObject::handleRejectedPromises()
 {
     if (m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
@@ -4128,6 +4138,7 @@ void GlobalObject::handleRejectedPromises()
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
+        Bun__StaticTier__takeRejections(this);
     } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
 }
 
@@ -4494,6 +4505,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+        Bun__StaticTier__noteImport(key.string());
+        RETURN_IF_EXCEPTION(scope, nullptr);
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForUncompiledImportCall(sourceOriginStringHolder));
         JSC::JSPromise* imported = Bun::importCompiledModule(globalObject, key.string(), parameters.get(), referrerAsyncOrder);
         if (scope.exception()) [[unlikely]]
@@ -4587,6 +4600,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
         // The loader keeps parameters of the type alone for an import() without attributes, and fetches with them where a require() takes over a load in flight.
         bool hasImportAttributes = parameters && (parameters->type() != ScriptFetchParameters::Type::JavaScript || !parameters->attributes().isEmpty());
+        Bun__StaticTier__noteImport(moduleKey);
+        RETURN_IF_EXCEPTION(scope, nullptr);
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForImporter(referrer));
         JSC::JSPromise* compiled = Bun::compiledModuleSource(static_cast<Zig::GlobalObject*>(globalObject), moduleKey, hasImportAttributes ? parameters.get() : nullptr, referrer);
         RETURN_IF_EXCEPTION(scope, nullptr);

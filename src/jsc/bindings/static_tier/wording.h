@@ -6,6 +6,7 @@ static P joined_views(std::initializer_list<StringView> parts) {
   u64 length = 0, at = 0;
   B is_wide = false;
   for (auto part : parts) length += part.length(), is_wide |= !part.is8Bit() && !WTF::charactersAreAllLatin1(part.span16());
+  if (length >= TOO_LONG) return str_ascii("Out of memory");
   P out = str_new(length, is_wide);
   for (auto part : parts)
     if (!is_wide && part.is8Bit()) copy_bytes(DATA(out) + at, (P)part.span8().data(), part.length()), at += part.length();

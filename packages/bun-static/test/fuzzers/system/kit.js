@@ -149,10 +149,14 @@ export function show(x, depth = 0) {
 }
 /** Sorts what was logged since the last argument, where the order is free. */
 export const sortLatest = () => lines.push(...lines.splice(lines.findLastIndex(line => line[0] === ">") + 1).sort());
+/** Says when the latest lines were logged, if there are new ones. */
+export const markLatest = time => lines.at(-1)?.[0] === "@" || lines.push(`@${time}`);
 export function log(label, ...values) {
   lines.push(`${label} ${values.map(x => show(x)).join(" ")}`);
-  if (!isTame && seed % 5 === 4 && settings.startsEngine && chanceOfEngine()) new FormData();
+  if (!isTame && seed % 5 === 4 && settings.startsEngine && chanceOfEngine()) throughEngine();
 }
+/** Gives the engine the value, and returns it. Simpler text is interpreted without the engine. */
+export const throughEngine = x => new Function("x", "/* bun:jsc */ return x")(x);
 /** In some cases the engine starts in the middle of a step. */
 export const settings = { startsEngine: true, logsErrors: true };
 let logsInStep = 0;

@@ -1,6 +1,6 @@
 // What a Blob or a body holds, as Blob in src/jsc/webcore_types.rs. What is only true of files is in bunfile.js.
 
-const { decodeText, copyOf } = require("./interfaces");
+const { decodeText, copyOf, newInEngine, readInEngine } = require("./interfaces");
 
 /** What is known about the bytes of a body. They were a string, or they come through a stream that the program has not made. */
 const [WAS_TEXT, NATIVE_STREAM] = [1, 2];
@@ -71,11 +71,11 @@ class Part {
     return this.range?.describe();
   }
   /** A promise of all of it. */
-  read(how) {
+  read(how, convert = valueOfBlobBytes) {
     if (how === "blob") return Promise.resolve(require("./blobs").blobOf(this));
     if (this.range) return this.range.read(bytes => valueOfBlobBytes(bytes, how, true), how === "text");
     try {
-      const value = valueOfBlobBytes(this.bytes, how, false);
+      const value = convert(this.bytes, how, false);
       if (how === "text") this.isAscii ||= value.length === this.bytes.length && !!value && !value.includes("\ufffd");
       return Promise.resolve(value);
     } catch (error) {
@@ -97,6 +97,8 @@ const [FIRST_CHUNK, USUAL_CHUNK, LARGEST_CHUNK] = [2 ** 14, 2 ** 18, 2 ** 21];
 class MemoryFeed {
   #part;
   #chunkSize;
+  /** Nothing else has them. */
+  ownsBytes = false;
   constructor(part, chunkSize) {
     this.#part = new Part(part.bytes);
     if (part.typeWasSet && part.type) this.#part.typed(part.mime);
@@ -121,12 +123,13 @@ class MemoryFeed {
     return this.#part;
   }
   lift() {
-    return this.#part;
+    return this.ownsBytes ? this.#part.bytes : this.#part;
   }
   read(how) {
-    return this.#part.read(how);
+    return this.#part.read(how, this.ownsBytes ? valueOfBytes : valueOfBlobBytes);
   }
   makeReal() {
+    if (this.ownsBytes) return readInEngine("Response", "body", newInEngine("Response", this.#part.bytes));
     return require("./blobs").realBlobOf(this.#part).stream(this.#chunkSize);
   }
 }
@@ -149,7 +152,7 @@ function valueOfBytes(bytes, how, isOwn) {
   const from = hasMark(bytes) ? 3 : 0;
   const value =
     how === "text"
-      ? decodeText(bytes, from)
+      ? (isOwn && bytes.length >= 2 ** 24 && $sys.joinAscii([bytes], true)) || decodeText(bytes, from)
       : ($prelude.parseBytes(bytes, from, bytes.length) ?? jsonOf(decodeText(bytes, from), !bytes.length));
   return (isOwn && $sys.freeBytes(bytes), value);
 }

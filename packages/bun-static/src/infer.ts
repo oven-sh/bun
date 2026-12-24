@@ -18,9 +18,10 @@ import {
   WALKERS,
   type Code,
 } from "./lower";
-import { COUNT_BYTES, NATIVES } from "./natives";
+import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
+import { ACTIONS, places, TAIL_CALL } from "./places";
 import { RUNTIME } from "./runtime";
-import { HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
+import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -101,6 +102,8 @@ export class Class {
   reflected = false;
   enumerated = false;
   deletesComputed = false;
+  /** It may get a property in front of an accessor that it inherits, under a computed key. */
+  hidesAccessors = false;
   frozen = false;
   /** Property attributes are set or asked for at run time. */
   attributed = false;
@@ -264,7 +267,7 @@ const CLASSES_PER_WORK = 32;
 const READERS =
   /^(console\.\w+|structuredClone|Bun\.(inspect|deepEquals)|node:util\.(inspect|format|isDeepStrictEqual))$/;
 /** Under the `closed` rule, printing can still start the engine, which then has the event loop. */
-const LOOP_REQUESTS = /^(return|endTopLevel|prepareTicks|(start|stop|change)Timer|error|raise|throw|handle)$/;
+const LOOP_REQUESTS = /^(return|(end|fail)TopLevel|prepareTicks|(start|stop|change)Timer|addTask|error|throw|handle)$/;
 const MAX_KEY_ARMS = 4;
 /** As the key of an arm: any string or symbol that is no index. */
 export const ANY_NAME = Symbol("any name");
@@ -283,6 +286,9 @@ const isChosen = (key: Instr) => base(key).op === "phi" && base(key).args.every(
 /** Whether such a key may name a property in the side table of an array. A typed array ignores the numbers. */
 export const mayBeFar = (key: Type) => !!(key.bits & (T.DOUBLE | T.STR) || key.hi > T.MAX_LENGTH);
 export const mayPassDense = (key: Type) => mayBeFar(key) || key.hi > RUNTIME.MIN_FAR;
+/** Whether this may delete the elements under ever new ids, which makes the array sparse. */
+export const mayThin = ({ instance, args: [, { type }] }: Instr, c: Class) =>
+  !instance.fn.prelude && !c.isArguments && !!(type.bits & (T.DOUBLE | T.STR) || type.hi >= 2 ** 30 - 1);
 /** Whether it goes in small steps from a small number or a length, and so leaves no large gaps. */
 function isCounter(position: Instr) {
   const sources = new Set([position]);
@@ -394,6 +400,14 @@ export function parts(t: Type): Type[] {
   return all;
 }
 
+const seemsConstructor = ({ prelude, classNode, node }: Fn): boolean =>
+  !prelude &&
+  !classNode &&
+  /^Function/.test(node.type) &&
+  !!(node.parent?.init === node ? node.parent.id : node.id)?.v?.refs.some(
+    ({ node: { parent: p } }: Node) => p?.type === "NewExpression" || p?.property?.name === "prototype",
+  );
+
 export class Inference {
   /** For a second attempt: past MAX_COPIES, calls of a built-in on mixed operands share an instance. */
   sharesCopies = false;
@@ -428,6 +442,7 @@ export class Inference {
 
   constructor(public snapshot: Snapshot) {
     T.forgetClasses();
+    T.limitTexts(snapshot.maxText);
     // How far an earlier attempt got must not show in the image.
     [this.thrown.id, this.#definesAccessors.id, nextSlot] = [0, 1, 2];
     this.#environment = snapshot.prelude("ENVIRONMENT");
@@ -458,8 +473,27 @@ export class Inference {
     this.roots.uncaught.params[2] = this.thrown;
     if (this.roots.main.params[1]) this.roots.main.params[1].type = UNDEFINED;
     do this.solve();
-    while (this.#findShrunkWalks());
+    while (this.#findShrunkWalks() || this.#findEndlessRings());
     return this;
+  }
+  /** A ring of tail calls may only end by a throw or an exit. Its functions still need a way to return, to the loop of tails.ts. */
+  #findEndlessRings() {
+    const callees = new Map<Instance, Instance[]>();
+    for (const f of this.instances.values()) {
+      if (!isNever(f.result.type)) continue;
+      const calls = f.blocks
+        .flatMap(b => (b.reached && b.instrs[b.length - 1]) || [])
+        .filter(i => i.op === "call" && (f.fn.prelude || places[i.site] % ACTIONS === TAIL_CALL));
+      callees.set(
+        f,
+        calls.flatMap(i => i.arms.flatMap(arm => arm.target ?? [])),
+      );
+    }
+    for (let size = 0; size !== (size = callees.size);)
+      for (const [f, next] of callees) if (!next.some(g => callees.has(g))) callees.delete(f);
+    const found = [...callees.keys()].filter(f => !f.fn.prelude);
+    for (const f of found) this.write(f.result, UNDEFINED);
+    return found.length > 0;
   }
   #walks = new Set<Instr>();
   /** The result of `map` only gets holes for lost elements if its callback can remove some. */
@@ -537,7 +571,7 @@ export class Inference {
     if (this.snapshot.mixed && !this.snapshot.isSigned) this.#lookout.check();
     // Unless the build is strict, there is another way.
     if (
-      this.snapshot.work > (this.snapshot.mixed && !this.snapshot.isSigned ? MAX_WORK / 10 : MAX_WORK) ||
+      this.snapshot.work > (this.snapshot.mixed && !this.snapshot.isSigned ? MAX_WORK / 9 : MAX_WORK) ||
       this.hasTooManyCopies
     )
       throw new Error(`unsupported: a program this large or this polymorphic\n${this.advice()}`);
@@ -1125,6 +1159,8 @@ export class Inference {
           );
         if (i.op === "set" && !i.x && c)
           for (const [k, d] of others) if (d.set && k !== "stack" && k !== "__proto__") special.push(k);
+        if (i.op === "set" && !i.x && !this.snapshot.open && c?.code && seemsConstructor(c.code.fn))
+          special.push("prototype");
         if (isSequence && (i.op !== "get" || inherits || !i.instance.fn.prelude)) special.push("length");
         // These are own properties, which the prelude has as accessors of the prototype.
         if (i.op === "get" && !i.instance.fn.prelude && c && !c.singleton)
@@ -1224,8 +1260,10 @@ export class Inference {
             : c && (this.read(c.facts), c.sparse) && this.seesSparse(i)
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
-                ? T.int(0, Math.max(T.MAX_LENGTH, this.snapshot.maxBytes / (/32|64/.test(c.name) ? 4 : 1)))
-                : T.LENGTH;
+                ? T.int(0, this.maxLength(c))
+                : type.bits & T.STRING
+                  ? T.int(0, Math.min(this.snapshot.maxText, T.INT32.hi))
+                  : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
         const slot = key === undefined ? undefined : c?.tuple?.[key as any];
@@ -1298,18 +1336,42 @@ export class Inference {
       this.fail("an array with a prototype or protocol of its own", arm);
     return arm.how !== "trap" && arm.how !== "host";
   }
+  maxLength({ kind, name }: Class) {
+    if (kind !== "typed") return T.MAX_LENGTH;
+    if (name === "Bytes") return T.MAX_BUFFER;
+    return Math.max(T.MAX_LENGTH, this.snapshot.maxBytes / (+(/\d+/.exec(name)?.[0] ?? 8) / 8));
+  }
   /** Whether a read of `length` may give more than the storage has. Any other makes the array dense. */
   seesSparse({ instance: { fn } }: Instr) {
     return !fn.prelude || hasDirective(fn, "use inherited") || hasDirective(fn, "use sparse");
+  }
+  /** Whether it may make an array dense, which throws if that is too long. */
+  mayGather(i: Instr) {
+    return (
+      i.op !== "set" &&
+      i.arms.some(arm => arm.how === "length" && arm.type.cls[0]?.sparse) &&
+      !this.seesSparse(i) &&
+      !hasDirective(i.instance.fn, "use dense")
+    );
   }
   /** For a store under this key, or of this length. */
   #makeSparse(c: Class, position: Instr) {
     const t = position.type;
     // Most other ranges come from the length of another array.
-    const { x } = base(position);
-    const isReduced = x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const { x, args } = base(position);
+    // A number from outside, divided by so little that the holes would take gigabytes.
+    const isScaled =
+      (x === ">>" || x === ">>>") &&
+      t.hi >= 2 ** 26 &&
+      (args[0].type.bits & (T.DOUBLE | T.STR) || args[0].type.hi === 2 ** 32 - 1) &&
+      !isCounter(args[0]);
+    const isOfViews = t.hi < 2 ** 34 - 2 ** 20 && (t.hi + 2 ** 12) % T.MAX_BYTES < 2 ** 13;
+    const isReduced = isScaled || x === "&" || (x !== ">>" && !isOfViews && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const isOfText = x !== "&" && T.seemsPosition(t.hi, T.MAX_TEXT);
     const isLikely =
-      t.bits & (T.DOUBLE | T.STR) || t.hi >= 2 ** 31 - 1 || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
+      t.bits & (T.DOUBLE | T.STR) ||
+      (!isOfText &&
+        ((t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t))));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);
@@ -1327,6 +1389,19 @@ export class Inference {
       !singleton &&
       code?.fn.prelude === false &&
       !code.fn.classNode
+    );
+  }
+  #mayHide(c: Class, key: Key) {
+    this.read(c.facts);
+    return c.hidesAccessors && this.#unwritableAbove(c).includes(key);
+  }
+  /** The keys of the accessors and read-only properties of those of its prototypes that the program made. */
+  #unwritableAbove(c: Class): Key[] {
+    if (this.snapshot.open) return [];
+    return this.#chain(c).flatMap(p =>
+      p === c || !p.singleton
+        ? []
+        : [...this.snapshot.properties(p.singleton)].flatMap(([k, d]) => (d.writable ? [] : [k])),
     );
   }
   #set(i: Instr): Type {
@@ -1365,6 +1440,8 @@ export class Inference {
           if (isNever(t) || (c.indexed && (name === "length" || isIndex(name)))) continue;
           c.indexed && changesProtocol(name) ? this.write(c.computed, t) : this.#assign(this.field(c, name), t);
         }
+        if (i.x && !c.hidesAccessors && this.#unwritableAbove(c).some(name => admits(keys, name)))
+          this.#learn(c, "hidesAccessors", true);
         // A key such as undefined reads the same entry as its name.
         if (c.kind === "typed") this.write(c.unconverted, value);
         if (open || !c.indexed) this.write(open ? c.computed : c.elements, rest);
@@ -1373,7 +1450,9 @@ export class Inference {
       } else {
         let d = c.accessors.get(key!) ?? (c.singleton && this.snapshot.properties(c.singleton).get(key!));
         const isInherited = !d;
-        for (let o = c.proto; o && !d && !i.x; o = Object.getPrototypeOf(o)) d = this.snapshot.properties(o).get(key!);
+        const isOwn = i.x || (this.current.fn.prelude && this.current.fn.name.startsWith("storeOverAccessor"));
+        for (let o = c.proto; o && !d && !isOwn; o = Object.getPrototypeOf(o))
+          d = this.snapshot.properties(o).get(key!);
         if (key === "stack" && d === this.snapshot.properties(this.snapshot.realm.Error.prototype).get(key))
           d = undefined;
         // The build may have defined it in front of what they inherit.
@@ -1386,7 +1465,15 @@ export class Inference {
           d.configurable &&
           c.has(key!) &&
           (this.read(c.facts), c.attributed);
-        if (mayBeUnlocked) this.fail("a store to a property that may have become writable", arm);
+        if (
+          arm.key === "prototype" &&
+          !index.type.atoms &&
+          !this.snapshot.open &&
+          c.code &&
+          seemsConstructor(c.code.fn)
+        )
+          this.#refuse(arm, "throwFixedPrototype");
+        else if (mayBeUnlocked) this.fail("a store to a property that may have become writable", arm);
         else if (isShadowed && key !== "__proto__")
           this.fail("a store to a property that may hide an inherited one", arm);
         else if (d?.set && !i.x && this.#chain(c).some(p => (this.read(p.facts), p.fields.get(key!)?.defined)))
@@ -1395,6 +1482,8 @@ export class Inference {
           (arm.key === undefined || isChosen(index)) && (value.cls.length || value.bits & T.NULL)
             ? this.fail("changing a prototype at run time", arm)
             : this.#refuse(arm, "storePrototype");
+        else if (isInherited && (d?.set || (d && !d.writable && this.snapshot.mixed)) && this.#mayHide(c, key!))
+          this.call(arm, this.typeOf(this.snapshot.prelude("hidingSetter")(d, key, !!isQuiet(i))), type, [value], c);
         else if (d?.set && !i.x) this.call(arm, this.typeOf(d.set), type, [value], c);
         else if (d && !d.writable && !i.x && this.snapshot.mixed && !c.fields.get(key!)?.defined && !c.unsure.has(key!))
           this.#refuse(arm);
@@ -1438,9 +1527,11 @@ export class Inference {
       if (arm.how === "computed") {
         this.#reflect(c, keys, false);
         this.#learn(c, "deletesComputed", true);
-      } else if (arm.how === "element")
-        c.kind === "array" ? this.#changeElements(c, make(T.HOLE)) : this.#refuse(arm, "deleteFromPrimitive");
-      else if (arm.how === "length" || c.accessors.get(key!)?.configurable === false) this.#refuse(arm);
+      } else if (arm.how === "element") {
+        if (c.kind !== "array") return this.#refuse(arm, "deleteFromPrimitive");
+        if (mayThin(i, c)) (this.#learn(c, "strays", true), this.#learn(c, "sparse", true));
+        this.#changeElements(c, make(T.HOLE), mayThin(i, c));
+      } else if (arm.how === "length" || c.accessors.get(key!)?.configurable === false) this.#refuse(arm);
       else if (c.accessors.has(key!)) this.fail("deleting an accessor", arm);
       else {
         this.#assign((arm.field = this.field(c, key!)), NEVER);
@@ -1713,7 +1804,12 @@ export class Inference {
   /** Transpiled classes take `Error.call(this) || this` and give it their prototype. A closed program can only do that to `this`. */
   #restoresPrototype({ node }: Instr) {
     if (this.snapshot.open || !this.snapshot.realm.__mentions.restoresPrototype) return false;
-    return this.current.fn.prelude || /^(Logical|Call)Expression$/.test(node.parent.type);
+    if (!this.current.fn.prelude && !/^(Logical|Call)Expression$/.test(node.parent.type)) return false;
+    let user = this.current;
+    while (user.fn.prelude && user.caller) user = user.caller;
+    const setsOne = (n: Node) => /setPrototypeOf|^__proto__$/.test(n.name);
+    const callsHelper = (n: Node) => !!n.callee?.v?.value && contains(n.callee.v.value, setsOne);
+    return (user.fn.node.setsPrototype ??= contains(user.fn.node, n => setsOne(n) || callsHelper(n)));
   }
   #new(i: Instr): Type {
     const args = i.args.slice(2).map(a => a.type);
@@ -2120,11 +2216,11 @@ export class Inference {
       case "tonumber":
         return T.toNumber(a);
       case "position": {
-        const { maxBytes } = this.snapshot;
-        const limit = (n: number) => Math.max(-maxBytes, Math.min(n, maxBytes));
+        const { maxPosition } = this.snapshot;
+        const limit = (n: number) => Math.max(-maxPosition, Math.min(n, maxPosition));
         const integers = a.bits & T.INT ? T.int(limit(a.lo), limit(a.hi)) : NEVER;
         return a.bits & T.DOUBLE
-          ? T.int(-maxBytes, maxBytes)
+          ? T.int(-maxPosition, maxPosition)
           : a.bits & ~T.INT
             ? join(integers, T.primitive(0))
             : integers;
@@ -2194,6 +2290,8 @@ export class Inference {
       case "hash":
         return T.int(0, 2 ** 29 - 1);
       case "native":
+        if (countsCharacters(i.x))
+          return T.int(NATIVES[i.x].result.lo, Math.min(NATIVES[i.x].result.hi, this.snapshot.maxText));
         if (COUNT_BYTES.has(i.x)) return T.int(NATIVES[i.x].result.lo, this.snapshot.maxBytes);
         return i.x.startsWith("symbol_") ? join(instanceOf(a.cls[0]), NATIVES[i.x].result) : NATIVES[i.x].result;
       case "prototypeOf":
@@ -2363,7 +2461,7 @@ export class Inference {
         return create(c, []);
       }
       case "typed":
-        if (b.lo > T.LENGTH.hi) return this.fail("a typed array this long");
+        if (b.lo > this.snapshot.maxBytes) return this.fail("a typed array this long");
         return create(this.typedClass(a.only), []);
       case "call":
         return this.#callInstr(i);

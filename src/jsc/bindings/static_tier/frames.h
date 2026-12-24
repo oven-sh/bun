@@ -3,7 +3,7 @@
 
 enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
 enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
-  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, OF_TEXT = 1 << 30 };
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, OF_TEXT = 1 << 30 };
 struct [[gnu::packed, gnu::may_alias]] Frame {
   const u8 *name, *file;
   u32 flags, end, line, column, action;
@@ -30,7 +30,9 @@ static InText place_in_text(const Evaluation&), place_in_text(V frame);
 static Frame frame_in_text(InText);
 static V without_variables(V function);
 
-INLINE const u32* frame_table(void) { return (const u32*)(notes + program.frames); }
+// Where code of the system library starts and ends, in turn.
+INLINE std::span<const u32> library_borders(void) { return { (const u32*)(notes + program.frames) + 1, UNTYPED(u32, notes + program.frames) }; }
+INLINE const u32* frame_table(void) { return library_borders().data() + library_borders().size(); }
 INLINE const u8* frame_bytes(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
 // A place in the table, and the sums up to there.
 struct FrameCursor {
@@ -174,7 +176,7 @@ static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
+    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : R(0);
   });
   for (u32 n = count; n < count + waiting; n++)
     if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
@@ -253,7 +255,9 @@ template<typename Room, typename Action> static void each_shown(const u8* keys, 
       // A tail call that is refused has not left its frame.
       if (f.flags & REFUSES && left) add(*left), outer_action = DOES_OTHER;
       if (!key) return void((add(f), below_awaits = count));
-      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM) || (f.flags |= IS_AWAITING, f.callee = f.flags & OF_TEXT ? f.callee : 0, add(f), true));
+      // The error that native code rejects with only has those that await it, by the names that they were written with.
+      if (u32 first = UNTYPED(u32, keys); f.flags & BORROWS_NAME && (program.parts ? first & AWAITS_THERE : first < CODE)) f.name = (const u8*)"";
+      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM | GENERATES) || (f.flags |= IS_AWAITING, f.callee = f.flags & OF_TEXT ? f.callee : 0, add(f), true));
       // Those that await only count if a job has resumed what they wait for.
       if (!(f.flags & (UNSEEN | OF_BUILTIN)) && std::exchange(is_outermost, false) && (!(f.flags & RESUMES) || f.action == DOES_START)) count = below_awaits;
       // The first call of an async function has two frames, and only the outer one knows the function.
@@ -340,7 +344,7 @@ static P dyn_frames_text(P list, u64 is_report) {
     if (!f || !(is_fixed = is_function(f) && count < 30 && (n < 3 || (KEY_AT(trace, n - 3) & ~AWAITS_THERE) < IN_TEXT))) continue;
     P name = own_text(f, "name");
     is_fixed = P_V(name) < HEAP && !own_text(f, "displayName");
-    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = P_R(name), facts[count++] = INFO(f)->to;
+    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = word_for(P_R(name)), facts[count++] = INFO(f)->to;
   }
   for (auto& known : recent)
     if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);
@@ -367,10 +371,11 @@ static P dyn_sites(P list) {
 
 INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinNames(vm).bunNativePtrPrivateName(); }
 static B host_runs_ticks(void);
+INLINE u32 engine_trace_limit(void) { return std::min(engine_realm()->stackTraceLimit().value_or(0), 1000u) ?: 10; }
 static String waiting_returns(void) {
   WTF::Vector<u32, 64> keys;
   const Relay* relay = innermost_relay;
-  u64 depth = depth_for(10);
+  u64 depth = depth_for(engine_trace_limit());
   each_return(depth, [&](u32 pc, u64 fp) {
     for (; relay && keys.size() < depth && relay->frame < fp; relay = relay->outer) keys.append(relay->key);
     if (keys.size() < depth) keys.append(pc);
@@ -385,30 +390,69 @@ OUTLINE void note_crossing(JSC::JSObject* error, B is_new) {
   if (!uncheckedDowncast<JSC::ErrorInstance>(error)->hasMaterializedErrorInfo() && !error->getDirect(vm, trace_name(vm)))
     error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
 }
+// Error.captureStackTrace replaces those too.
+static void note_capture(JSC::JSObject* error) {
+  auto& vm = error->vm();
+  // A StaticTierError has its proxy under that name.
+  if (auto noted = error->getDirect(vm, trace_name(vm)); noted && noted.isString()) error->putDirect(vm, trace_name(vm), JSC::jsString(vm, waiting_returns()), (unsigned)JSC::PropertyAttribute::DontEnum);
+}
+static String engine_text(const u8* at) {
+  u32 length = next_number(at);
+  return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length });
+}
+// Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
+template<typename Action> static void each_static_frame(JSC::JSObject* error, u32 kept, B is_cut, B shows_ticks, Action action) {
+  JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
+  String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  // Otherwise they have processTicksAndRejections already.
+  if (!is_cut && keys.endsWith(StringView("\0\0\0\0"_span8))) keys = keys.left(keys.length() - 4);
+  WTF::Vector<Frame, 32> frames;
+  B is_first = true;
+  u32 limit = engine_trace_limit();
+  each_shown((const u8*)keys.span8().data(), keys.length() / 4, limit + 1, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
+    // That is the engine's function once more. Of the built-ins, only processTicksAndRejections has a later line.
+    if (!(std::exchange(is_first, false) && f.flags & OF_BUILTIN && (f.line <= 1 || shows_ticks)) && kept++ < limit) action(f);
+  });
+}
 static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
   constexpr auto start = "\n    at "_s;
   size_t end = stack.length(), kept = count;
   for (size_t at, to = end; count-- && to && (at = stack.reverseFind(start, to - 1)) != notFound; to = at)
     if (is_of_bridge(StringView(stack).substring(at, to - at))) end = at, kept = count;
-  JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
-  String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
-  // Unless the engine's frames are cut off, they have processTicksAndRejections already.
-  if (end == stack.length() && keys.endsWith(StringView("\0\0\0\0"_span8))) keys = keys.left(keys.length() - 4);
   StringBuilder out { OverflowPolicy::RecordOverflow };
   out.append(StringView(stack).left(end));
-  auto text = [](const u8* at) { u32 length = next_number(at); return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length }); };
-  WTF::Vector<Frame, 32> frames;
-  B is_first = true;
-  each_shown((const u8*)keys.span8().data(), keys.length() / 4, 11, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
-    // That is the engine's function once more. Of the built-ins, only processTicksAndRejections has a later line.
-    if ((std::exchange(is_first, false) && f.flags & OF_BUILTIN && (f.line <= 1 || StringView(stack).left(end).contains("at processTicksAndRejections ("_s))) || kept++ >= 10) return;
+  each_static_frame(error, kept, end < stack.length(), StringView(stack).left(end).contains("at processTicksAndRejections ("_s), [&](const Frame& f) {
     out.append(start);
-    if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, text(f.name), " ("_s) : out.append("<anonymous> ("_s);
-    *f.file ? out.append(text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);
+    if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, engine_text(f.name), " ("_s) : out.append("<anonymous> ("_s);
+    *f.file ? out.append(engine_text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);
     if (f.line) out.append(':', +f.line, ':', +f.column);
     if (!(f.flags & OF_MODULE)) out.append(')');
   });
   return out.hasOverflowed() ? stack : out.toString();
+}
+// The same for Error.prepareStackTrace.
+static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& sites) {
+  using enum Zig::CallSite::Flags;
+  auto text = [](JSC::JSValue x) { return x.isString() ? JSC::asString(x)->tryGetValue().data : emptyString(); };
+  u32 count = sites.size(), kept = 0;
+  B shows_ticks = false;
+  for (; kept < count; kept++) {
+    auto* site = uncheckedDowncast<Zig::CallSite>(sites.at(kept));
+    if (is_of_bridge(site->displayPath(text(site->sourceURL())))) break;
+    shows_ticks |= text(site->functionName()) == "processTicksAndRejections"_s;
+  }
+  while (sites.size() > kept) sites.removeLast();
+  each_static_frame(error, kept, kept < count, shows_ticks, [&](const Frame& f) {
+    WTF::OptionSet flags { IsStrict };
+    flags.set(IsFunction, !(f.flags & OF_MODULE)), flags.set(IsConstructor, f.flags & IS_CONSTRUCTING), flags.set(IsNative, f.flags & OF_BUILTIN && !*f.file);
+    // As "fileOfSite" of open/traces.js.
+    String file = *f.file ? engine_text(f.file) : f.line ? "[unknown]"_s : "[native code]"_s;
+    u32 at = 0;
+    while (file.hasInfixStartingAt("../"_s, at) || file.hasInfixStartingAt("./"_s, at)) at = file.find('/', at) + 1;
+    auto* site = Zig::CallSite::create(error->globalObject(), engine_text(f.name), at ? makeString("/$bunfs/root/"_s, file.substring(at)) : file, flags);
+    if (f.line) site->setLineNumber(OrdinalNumber::fromOneBasedInt(f.line)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(f.column));
+    sites.appendWithCrashOnOverflow(site);
+  });
 }
 
 // Tail calls on a deep stack. See src/tails.ts.

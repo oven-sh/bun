@@ -5,8 +5,9 @@ import { createRequire, isBuiltin } from "node:module";
 import { dirname, join } from "node:path";
 import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
-import { awaitsIn, type Node, type Var } from "../scope";
+import { awaitsIn, isFunction, type Node, type Var } from "../scope";
 import type { Undeclared } from "../sloppy";
+import { unitsIn, unitsReached } from "./awaits";
 import {
   compilerOptionsFor,
   constantOf,
@@ -19,13 +20,16 @@ import {
   typeIn,
   type Request,
 } from "./file";
-import { subpathsOf } from "./subpaths";
+import { filesBefore, patchesCopy, patchesIn } from "./patches";
+import { bareNamesOf } from "./subpaths";
 
 export interface Host {
   entry: string;
   /** What `Bun.main` is at run time. */
   script: string;
   readsDisk: boolean;
+  /** `--allow-code-from-disk` */
+  runsDisk: boolean;
   /** Edits the paths of workers and data, and what a package computes. */
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */
@@ -90,6 +94,14 @@ export function resolveName(name: string, from: string, isRequired = false) {
     if (!/^[./#]|^file:/.test(name) && !hasPackages(from) && !isLocal()) return;
     return isRequired ? createRequire(from).resolve(name) : Bun.resolveSync(name, dirname(from));
   } catch {}
+}
+
+/** Whether its exports lead to a variable that gets its value behind an await. */
+function exportsLate({ text, body, exports }: File) {
+  const [units, functions] = [unitsIn(text, body), new Set(body.filter(isFunction).map(f => f.start))];
+  const words = [...exports.values()].filter(local => typeof local === "string");
+  const reached = unitsReached([{ names: [], words }], units);
+  return units.slice(units.findIndex(unit => unit.awaits)).some(u => reached.has(u) && !functions.has(u.start));
 }
 
 export class Graph {
@@ -205,7 +217,7 @@ export class Graph {
     for (const file of this.files.filter(file => file.isOwn && file.origins))
       for (const kind of ["import", "require"] as const)
         if ((kind === "import" ? file.computedImports : file.loaders).length)
-          for (const name of subpathsOf(file.path, contents))
+          for (const name of bareNamesOf(file.path, contents, kind === "require"))
             if (!this.guesses.get(file)?.some(other => other.name === name && other.kind === kind))
               this.guesses.getOrInsert(file, []).push({ name, kind, target: await this.#follow(file, { name, kind }) });
     const isRead = new Set(this.files.map(file => file.path));
@@ -252,7 +264,7 @@ export class Graph {
     const requests = [...file.requests, ...(this.guesses.get(file) ?? [])];
     return requests.flatMap(({ kind, target }) => (kinds.includes(kind) && target.format !== "host" ? target : []));
   }
-  /** By built-in module, the members that the program's own files may replace before its first import copies them. */
+  /** By built-in module, the members that the program may replace before its first import copies them. */
   findReplaced() {
     const replaced = new Map<string, Set<string>>();
     if (this.spells(/syncBuiltinESMExports/)) return replaced;
@@ -267,10 +279,39 @@ export class Graph {
         if (kind === "require" && node && target.format === "host" && isBuiltin(`node:${hostName(target)}`))
           for (const key of keysStoredIn(node))
             if (key !== "default") replaced.getOrInsert(hostName(target), new Set()).add(key);
+    const required = files.flatMap(file =>
+      file.requests.filter(r => r.kind === "require" && r.target.format === "host"),
+    );
+    const modules = new Set(required.map(({ target }) => hostName(target)));
+    const known = new Map<string, Set<File>>();
+    const before = (module: string) =>
+      filesBefore(
+        files.filter(file => file.requests.some(r => r.kind === "statement" && hostName(r.target) === module)),
+        this.entry,
+        (file, kinds) => this.targetsOf(file, ...(["statement", "require", "import"] as const).slice(0, kinds)),
+      );
+    for (const file of files.filter(file => file.origins))
+      for (const [module, key] of patchesIn(file.text, modules))
+        if (known.getOrInsertComputed(module, before).has(file)) replaced.getOrInsert(module, new Set()).add(key);
     for (const file of replaced.size ? files : [])
       for (const { kind, target } of file.requests)
-        if (kind === "import" || (kind === "statement" && eager.has(file))) replaced.delete(hostName(target));
+        if (kind === "statement" && eager.has(file)) replaced.delete(hostName(target));
     return replaced;
+  }
+  /** By built-in module that has an import(), the members that the program may replace at any time. */
+  findPatched(replaced: Map<string, Set<string>>) {
+    const files = this.spells(/syncBuiltinESMExports/) ? [] : this.files.filter(file => file.origins);
+    const modules = new Set(
+      files.flatMap(file =>
+        file.requests.flatMap(r => (r.kind === "import" && r.target.format === "host" ? hostName(r.target) : [])),
+      ),
+    );
+    const patched = new Map(
+      replaced.entries().flatMap(([name, keys]) => (modules.has(name) ? [[name, new Set(keys)]] : [])),
+    );
+    for (const { text } of files.filter(file => !patchesCopy(file.path)))
+      for (const [module, key] of patchesIn(text, modules, true)) patched.getOrInsert(module, new Set()).add(key);
+    return patched;
   }
   /** The data of which statements only take members. The rest is not for the executable, so no computed name finds it. */
   findPartial() {
@@ -295,13 +336,28 @@ export class Graph {
     return this.#cyclic.getOrInsertComputed(file, () => reach(next(file), next).has(file));
   }
 
+  /** Whether it matters that a CommonJS file may be imported while it runs. In a package, only its top level counts. */
+  mayBeReentered(file: File) {
+    if (file.format !== "cjs" || file.isOwn) return file.format === "cjs" && this.isCyclic(file);
+    const isOutside = (n?: Node): boolean => !n || (!isFunction(n) && isOutside(n.parent));
+    const next = ({ requests }: File) =>
+      requests.flatMap(r =>
+        r.kind === "statement" || (r.kind === "require" && r.node && isOutside(r.node)) ? r.target : [],
+      );
+    return this.#reentered.getOrInsertComputed(file, () => {
+      const modules = [...reach([file], next)].filter(other => other.format === "esm");
+      return reach(modules, next).has(file);
+    });
+  }
+  #reentered = new Map<File, boolean>();
+
   #nesting?: File[];
-  /** The program's own CommonJS files that may load a module while they are being imported. */
+  /** The CommonJS files that may load a module while they are being imported. */
   get nesting() {
     const required = (file: File) => this.targetsOf(file, "require");
     return (this.#nesting ??= [...new Set(this.files.flatMap(file => this.targetsOf(file, "statement")))].filter(
       file =>
-        file.isOwn &&
+        (file.isOwn || this.mayBeReentered(file)) &&
         file.format === "cjs" &&
         reach([file], required)
           .values()
@@ -349,15 +405,22 @@ export class Graph {
   findFlat(twins: Map<File, File>) {
     const { entry, files } = this;
     const order = inOrder([entry]).filter(file => file.format === "esm");
-    const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require"))).union(this.#ofWorkers());
+    const deferred = files.flatMap(file => file.requests.flatMap(r => (r.isDeferred ? r.target : [])));
+    if (deferred.length && order.some(file => file !== entry && (file.awaits || file.disposes))) return new Set<File>();
+    const required = withDependencies([...deferred, ...files.flatMap(file => this.targetsOf(file, "require"))]).union(this.#ofWorkers());
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));
+    // Its own import()s never do.
+    const mayWaitForEntry = () =>
+      imported.has(entry) &&
+      withDependencies(files.flatMap(file => (file === entry ? [] : this.targetsOf(file, "import")))).has(entry) &&
+      exportsLate(entry);
     const isOvertaken = (file: File, n: number) =>
       file.awaits &&
       (required.has(file) ||
         (file === entry
-          ? files.some(other => this.targetsOf(other, "import").includes(entry))
+          ? files.some(other => this.targetsOf(other, "import").includes(entry)) || mayWaitForEntry()
           : this.isCyclic(file) ||
             order.slice(n).some(later => imported.has(later) || !reach([later], awaitedBy).has(file))));
     let end =

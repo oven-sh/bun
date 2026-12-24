@@ -2,11 +2,15 @@
 
 const nothing = () => {};
 $provide("NodeAsyncHooks.cpp:jsSetAsyncHooksEnabled", () => $prelude.trackContexts());
-$provide("ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph", nothing);
-$provide("ModuleGraph.cpp:jsFunctionModuleGraphOfFrame", nothing);
-$provide("ModuleGraph.cpp:jsFunctionModuleGraphFrameOfFrame", nothing);
+$provide("ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph", context =>
+  $optional("./module-graphs")?.isDisposed(context),
+);
+$provide("ModuleGraph.cpp:jsFunctionModuleGraphOfFrame", context => $optional("./module-graphs")?.graphOf(context));
+$provide("ModuleGraph.cpp:jsFunctionModuleGraphFrameOfFrame", context =>
+  $optional("./module-graphs")?.firstContextOf(context),
+);
 $provide("BunProcess.cpp:jsFunctionReportUncaughtException", $prelude.report);
-$provide("reportError", $prelude.reportAndGoOn);
+$provide("reportError", $prelude.report);
 $provide("Bun.pathToFileURL", function pathToFileURL(path) {
   return require("./urls").urlOfPath(path) ?? $inEngine("Bun.pathToFileURL")(...arguments);
 });

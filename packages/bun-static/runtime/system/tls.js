@@ -41,6 +41,7 @@ class SecureContext {
   #isPrivate;
   #changes = [];
   #built;
+  #isTelling = false;
   constructor(options, isPrivate) {
     [this.#options, this.#isPrivate, this.#built] = [options, isPrivate, contextFor(options, isPrivate, true)];
     $prelude.crossesAs(this, this.#makeReal);
@@ -49,10 +50,27 @@ class SecureContext {
   #makeReal() {
     const real = realClass()[this.#isPrivate ? "createPrivate" : "intern"](this.#options);
     for (const [name, value] of this.#changes) real[name](value);
+    if (this.#isPrivate && this.#built) $prelude.engine("followContext", real, SecureContext.#follow);
     return real;
   }
+  /** Behind a change to the engine's. */
+  static #follow(context, name, value) {
+    if ($prelude.isHost(context) || context.#isTelling) return;
+    const [{ id }, given] = [context.#built, ArrayBuffer.isView(value) ? ownBytes(value) : value];
+    if (name === "addCACert") $sys.tlsAddAuthority(id, ArrayBuffer.isView(given) ? given : `${given}`);
+    else if (name === "setTicketKeys") $sys.tlsTicketKeys(id, given);
+    else $sys.tlsNameSessions(id, given);
+  }
+  #tell(name, value) {
+    this.#isTelling = true;
+    try {
+      return realClass().prototype[name].call(this, value);
+    } finally {
+      this.#isTelling = false;
+    }
+  }
   #change(name, value, needsEngine) {
-    if (needsEngine || $prelude.crossed(this)) return realClass().prototype[name].call(this, value);
+    if (needsEngine || $prelude.crossed(this)) return this.#tell(name, value);
     if (name !== "addCACert") this.#changes = this.#changes.filter(other => other[0] !== name);
     this.#changes.push([name, value]);
   }
@@ -110,6 +128,20 @@ $isSecureContext = o =>
 $provide("SecureContext.bind.ts:SecureContext", SecureContext);
 function makeSecureContext() {
   return Object.assign($inEngine("node:tls.createSecureContext")(), this);
+}
+
+/** Takes a createSecureContext of the engine's code. The sockets here cannot use what that returns, so it is made again. */
+function withOwnContexts(create, { prototype }) {
+  function apply(_, self, args) {
+    const made = Reflect.apply(create, self, args);
+    const [options, ...changes] = ($prelude.isHost(made) && $prelude.engine("contextSteps", made)) || [];
+    if (!options) return made;
+    const context = SecureContext.createPrivate({ __proto__: null, ...options });
+    for (const [name, value] of changes) context[name](value);
+    const own = { __proto__: prototype, ...made, context };
+    return ($prelude.crossesAs(own, makeSecureContext), own);
+  }
+  return new Proxy(create, { __proto__: null, apply });
 }
 
 const releaser = id => () => $sys.serverNamesFree(id);
@@ -332,8 +364,8 @@ class SecureHandle extends Handle {
     if (this.#isServer && this.channel?.fd >= 0) $prelude.runJobs();
   }
   onEvent(isSession, x) {
-    if (isSession) ((this.#session = x), this.#isServer || this.handlers.session(this, Buffer.from(x)));
-    else this.handlers.keylog(this, Buffer.from(`${x}\n`));
+    if (isSession) ((this.#session = x), this.#isServer || this.tell(this.handlers.session, Buffer.from(x)));
+    else this.tell(this.handlers.keylog, Buffer.from(`${x}\n`));
     if (isSession && !this.#isServer) this.finishEvent();
   }
   onFailure(error) {
@@ -444,4 +476,4 @@ class SecureHandle extends Handle {
 }
 $hidesFields(SecureHandle, "TLSSocket");
 
-module.exports = { SecureHandle, addServerName, makeSecureContext, optionsOfListener };
+module.exports = { SecureHandle, addServerName, withOwnContexts, makeSecureContext, optionsOfListener };

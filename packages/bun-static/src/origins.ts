@@ -23,6 +23,20 @@ const NUMBERED = /(?<![\w$])[A-Za-z_$][\w$]*(?<=\d)(?![\w$])/g;
 const NAMED_FUNCTION =
   /\b(?:function\*? |class )([\w$]*(?:\d|_default))(?![\w$])|(?<![\w$.])([\w$]*(?:\d|_default)) (?:\?\?|\|\|)?= (?=async |function\b|class\b|\(.*=>)/dg;
 
+/** Those of dead zones, as modules/zones.ts and modules/bindings.ts write them. What they guard is most often just a variable. */
+const CHECK =
+  /(\(|\{ )(?:[^\s()]+ \|\| __isReady_*|[^\s()]+ < \d+ && __tooEarly)\("([^"]*)"\), (?:([^\s()]+)\)(?<![+-]\))(?<!, [+-]\S*)|0; )?/g;
+/** The text of a function may be run elsewhere. A file that is a bundle itself, or quotes one, has such names of its own. */
+function withoutHelpers(text: string, isSpelled: (name: string, at: number) => boolean) {
+  text = text.replace(/__(?<![\w$.]__)(?:require|module)(?=\(")/g, (name, at) =>
+    isSpelled(name, at) ? name : "require".padEnd(name.length, UNWRITTEN),
+  );
+  if (!text.includes("__isReady") && !text.includes("__tooEarly")) return text;
+  return text.replace(CHECK, (all, opening, written, name) =>
+    (name ? (name.startsWith(written) ? written : name) : opening).padEnd(all.length, UNWRITTEN),
+  );
+}
+
 /** The index of the last one that is at most `value`, or -1. */
 export function lastUpTo(sorted: ArrayLike<number>, value: number) {
   let n = -1;
@@ -240,6 +254,17 @@ export class Origins {
     const [positions, files] = this.#columns;
     return files[lastUpTo(positions, position)];
   }
+  lineAt(position: number) {
+    const [positions, , lines] = this.#columns;
+    return lines[lastUpTo(positions, position)];
+  }
+  /** The name that the program has in that place. */
+  wordAt(position: number) {
+    const [positions, files] = this.#columns;
+    const n = lastUpTo(positions, position);
+    const word = Object.assign(/[\w$]*/y, { lastIndex: this.#offsetOf(n) });
+    return (positions[n] === position && word.exec(this.map.sourcesContent[files[n]] ?? "")?.[0]) || "";
+  }
   /** For each file, the lines of the text that have something of it. */
   linesByFile() {
     const [{ text }, [positions, files]] = [this, this.#columns];
@@ -258,6 +283,13 @@ export class Origins {
     if (positions[n] !== position) return;
     const at = this.#offsetOf(n);
     return /\b(let|const) ?$/.exec(this.map.sourcesContent[files[n]]?.substring(at - 7, at))?.[1];
+  }
+  /** Whether the program has a variable there, and not a member of something. */
+  isVariableAt(position: number) {
+    const [positions, files] = this.#columns;
+    const n = lastUpTo(positions, position);
+    const variable = Object.assign(/(?<![^.]\.\s*)[\w$]+\s*(?:[(`<)]|(?:\?\.|!)\()/y, { lastIndex: this.#offsetOf(n) });
+    return variable.test(this.map.sourcesContent[files[n]] ?? "");
   }
   /** What the functions and classes that the bundler has renamed were called. */
   names() {
@@ -326,7 +358,12 @@ export class Origins {
       pieces.push(edited.slice(at, from - shifts[run]), UNWRITTEN.repeat(to - from));
       at = to - shifts[run];
     }
-    return pieces.join("") + edited.slice(at);
+    const [[positions, files], spelled] = [this.#columns, new Map<string, boolean>()];
+    return withoutHelpers(pieces.join("") + edited.slice(at), (name, index) => {
+      const run = lastUpTo(starts, index);
+      const file = files[lastUpTo(positions, Math.min(index, ends[run]) + shifts[run])];
+      return spelled.getOrInsertComputed(name + file, () => !!this.map.sourcesContent?.[file]?.includes(name + "("));
+    });
   }
 
   /**
@@ -343,7 +380,9 @@ export class Origins {
       const run = lastUpTo(starts, position);
       const gap = (starts[run + 1] ?? edited.length) - ends[run];
       if (run < 0 || (position > ends[run] && gap > MAX_REPLACEMENT)) return;
-      const n = lastUpTo(positions, Math.min(position, ends[run]) + shifts[run]);
+      const at = Math.min(position, ends[run]) + shifts[run];
+      // A function that is called on the spot ends in front of its parenthesis.
+      const n = lastUpTo(positions, at + +this.text.startsWith("})(", at - 1));
       if (n < 0 || files[n] < 0) return null;
       return (
         finders[files[n]]?.(this.#offsetOf(n)) ?? {

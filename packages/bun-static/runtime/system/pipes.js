@@ -1,10 +1,10 @@
-// The reading end of standard streams and of the pipes to children. sinks.js has the other.
+// The reading end of the pipes to children. sinks.js has the other.
 
 const { Watch, READABLE } = require("./loop");
 
 /** As "StreamKind". */
 const [FILE, PIPE, SOCKET, TERMINAL] = [0, 1, 2, 3];
-const [EPERM, EAGAIN] = [-1, -11];
+const EAGAIN = -11;
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
 /** Closes a descriptor whose owner is gone. */
 const guardOf = fd => $prelude.whenUnused(() => $sys.closeDescriptor(fd));
@@ -15,49 +15,31 @@ class Source {
   #watch;
   #guard;
   #isHeld = true;
-  /** The most that a read takes. */
-  limit;
-  lastSize = 0;
-  /** It gets "noteLag" for input without a read, and "goOn" for a read that does not keep the process alive. */
-  observer;
-  constructor(fd, isShared) {
+  constructor(fd) {
     this.fd = fd;
-    this.isShared = isShared;
     this.#watch = new Watch(fd, () => this.#read());
     if (fd) this.#guard = guardOf(fd);
   }
-  /** Asks for "noteLag" before the first read. */
-  watch() {
-    if (!this.#callback && this.fd >= 0) this.#watch.hold(false).want(READABLE);
-  }
-  isReadable() {
-    return this.fd >= 0 && !!$sys.awaitChild(0, this.fd, -1, -1);
-  }
-  /** Whether there is a read that does not keep the process alive. */
-  get waitsInBackground() {
-    return !!this.#callback && !this.#isHeld;
-  }
-  /** Calls back once, with bytes, null at the end, or null and an error. Without a callback, it withdraws the last. */
+  /** Calls back once, with bytes, null at the end, or null and an error. */
   pull(callback) {
     this.#callback = callback;
-    if (this.fd < 0) return void (callback && $prelude.soon(callback, null));
-    const errno = this.#watch.hold(this.#isHeld).want(callback ? READABLE : 0);
-    if (errno) $prelude.soon(() => this.#read(errno === EPERM ? undefined : errno));
-    if (!this.#isHeld) this.observer?.goOn();
+    if (this.fd < 0) return $prelude.soon(callback, null);
+    const errno = this.#watch.hold(this.#isHeld).want(READABLE);
+    if (errno) $prelude.soon(() => this.#read(errno));
   }
   #read(errno) {
     const callback = this.#callback;
-    if (!callback) return (this.#watch.want(0), this.observer?.noteLag());
-    const result = errno ?? $sys.readSome(this.fd, this.isShared, false, this.limit);
+    if (!callback) return this.#watch.want(0);
+    const result = errno ?? $sys.readSome(this.fd);
     if (result === EAGAIN) return this.pull(callback);
     // The next pull mostly comes before the next event.
     this.#callback = void this.#watch.hold(false);
-    if (typeof result !== "number" && (this.lastSize = result.length)) return callback(result);
+    if (typeof result !== "number" && result.length) return callback(result);
     (this.close(), callback(null, typeof result === "number" ? failure(result, "read") : undefined));
   }
   /** Whether there was something for a reader that waits. */
   readNow() {
-    return !!this.#callback && this.isReadable() && (this.#read(), true);
+    return !!this.#callback && this.fd >= 0 && !!$sys.inputEvents(this.fd) && (this.#read(), true);
   }
   hold(isHeld) {
     this.#watch.hold((this.#isHeld = isHeld) && !!this.#callback);
@@ -88,6 +70,7 @@ function readableOf(source) {
 
 function bytesOf(data) {
   if (typeof data === "string") return Buffer.from(data);
+  if (!$prelude.isHost(data)) return $readableBytes(data);
   const view =
     data instanceof Uint8Array
       ? data

@@ -52,7 +52,10 @@ class BunRequest extends Request {
     const cookies = (this.#cookies || !copy) && require("./cookies").copyOf(this.#cookies ?? this.cookies);
     // The engine has its body.
     if (!copy)
-      return Object.defineProperties(super.clone(), { params: { value: params }, cookies: { value: cookies } });
+      return Object.defineProperties(super.clone(), {
+        params: { __proto__: null, value: params },
+        cookies: { __proto__: null, value: cookies },
+      });
     [copy.#params, copy.#cookies] = [params, cookies];
     return copy;
   }

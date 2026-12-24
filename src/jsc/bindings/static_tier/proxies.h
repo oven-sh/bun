@@ -36,7 +36,7 @@ static V get_in_proxy(P o, Key key, V receiver) {
   ProxySlots proxy = proxy_slots(o);
   V trap = trap_in(proxy.handler, parts.get_key);
   if (trap == HOLE || key == parts.last_index_key) return HOLE;
-  return trap ? call_get_trap(trap, proxy, key, receiver) : dyn_get_above(proxy.target, key & 1 ? i64_V((i32)key >> 1) : key, receiver);
+  return trap ? call_get_trap(trap, proxy, key, receiver) : dyn_get_above(proxy.target, key & 1 ? i64_V((i32)key.word >> 1) : +key, receiver);
 }
 OUTLINE V get_exotic(V v, V key, V site, V, V, V) {
   ProxySlots proxy = proxy_slots(V_P(v));
@@ -100,7 +100,7 @@ static Shape* proxy_shape(void) {
   return known = P_R((P)s), s;
 }
 SHORTCUT(proxy_new) {
-  NEED(state.call >> 32 == f && is_object(a) && !is_callable(a) && is_object(b) && proxy_shape());
+  NEED(new_target() == f && is_object(a) && !is_callable(a) && is_object(b) && proxy_shape());
   return new_object(P_R((P)proxy_shape()), 2, with(a, b), 0);
 }
 
@@ -150,12 +150,18 @@ OUTLINE V construct_reflected(V f, V list, V target) {
   for (u32 n = 0; n < LEN(list); n++) given[n] = ELEMENT(list, n);
   return call_on(f, 0, LEN(list), given, target);
 }
+// A target without a prototype needs `afterConstruction`.
+OUTLINE V construct_without_mold(V f, V self, V a, V b, V c, V d) {
+  NEED(is_tagged(look(c, REALM->prototype_key), OBJECT_TAG, OBJECT_TAG));
+  TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, c, d);
+}
 SHORTCUT(reflect_construct) {
   V target = state.call > 2 ? c : a;
   NEED(is_of_part(a) && dyn_is_constructor(a) && dyn_is_constructor(target) && !is_stack_low());
   NEED(is_tagged(b, ARRAY_TAG, ARGUMENTS_TAG) && !(list_flags(V_P(b)) & IRREGULAR));
   NEED(LEN(b) <= MAX_REFLECTED);
   for (u32 n = 0; n < LEN(b); n++) NEED(ELEMENT(b, n) != HOLE);
+  if (UNLIKELY(target != a && !fits(mold_of(target), target))) TAIL construct_without_mold(f, self, a, b, c, d);
   TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, target, d);
 }
 

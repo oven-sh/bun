@@ -4,7 +4,7 @@
 // The kind of the key is told once, and each kind has a path of its own that saves no register. What is left goes to "access_any_entry".
 
 #define ACCESS template<TableOp op, u32 kind>
-ACCESS OUTLINE V access_any_entry(V o, V key, V value) { return on_table(op, kind, o, key, value); }
+ACCESS OUTLINE V access_any_entry(V o, V key, V value) { return op == TABLE_PUT ? put_entry(o, kind, key, kind == WEAK_SET_TABLE ? 0 : value) : on_table(op, kind, o, key, value); }
 OUTLINE V narrow_table(V o, u32 kind) { return rebuild_table(o, kind, 2 * TABLE_SIZE(FIELD(o, 0))), boolean(true); }
 ACCESS INLINE V use_entry(V o, P at, V value) {
   if (op == TABLE_DELETE) {
@@ -115,7 +115,7 @@ ACCESS INLINE V access_by_bits(V o, V t, V key, V value) {
   return lack_entry<op, kind>(o, t, key, value, [](u32) {});
 }
 ACCESS OUTLINE V access_by_reference(V o, V key, V value, V t) {
-  __builtin_assume(key == (R)key);
+  if (!V_is_ref(key)) __builtin_unreachable();
   return UNLIKELY(SHORT_TAG(key) >= BIGINT_TAG) ? access_any_entry<op, kind>(o, key, value) : access_by_bits<op, kind>(o, t, key, value);
 }
 ACCESS OUTLINE V access_by_number(V o, V key, V value, V t) {

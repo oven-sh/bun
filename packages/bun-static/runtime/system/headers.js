@@ -2,7 +2,7 @@
 // Spelled: \b(set)?Headers\b
 
 // prettier-ignore
-const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, hide, checkGrowth } = require("./interfaces");
+const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, withOwnProperties, hide, checkGrowth } = require("./interfaces");
 const { flatPairs, iteratorClass, forEachEntry } = require("./records");
 
 const KNOWN = $data.knownHeaders;
@@ -124,8 +124,9 @@ class Fields {
   }
   /** Removes it behind the back of the program, whose iterators then skip nothing else. */
   withdraw(key) {
-    if (this.#listing && this.has(key)) this.#listing.isOutdated = true;
+    const before = this.#listing;
     this.remove(key);
+    if (before && !this.#listing) this.listing().beforeWithdrawal = before.beforeWithdrawal ?? before;
   }
   cookies() {
     if (this.#arrival) this.#takeLines();
@@ -220,7 +221,7 @@ const fieldsOfEngine = headers => require("./enginebodies").fieldsOfEngine(heade
 const toText = x => `${x}`;
 /** New ones for an object that the constructor takes. */
 function fieldsFrom(init) {
-  const iterate = init[Symbol.iterator];
+  const iterate = $iteratorForCaller(init);
   const other = iterate === entries && isHeaders(init) && (fieldsIn(init)?.copy() ?? fieldsOfEngine(init));
   if (other) return other;
   if ($isEngineInstance(init, "Headers") && iterate === readInEngine("Headers", "entries", init))
@@ -232,9 +233,17 @@ function fieldsFrom(init) {
   }
   return out;
 }
-function pairsOf(fields) {
+/** Unless they are to be normalized, they make the same values again. */
+function pairsOf(fields, areNormalized) {
   const [pairs, list] = [[], fields.forResponse()];
-  for (let n = 0; n < list.length; n += 2) pairs.push([list[n].spelling, list[n + 1]]);
+  for (let n = 0; n < list.length; n += 2) {
+    const pair = [list[n].spelling, list[n + 1]];
+    pairs.push(pair);
+    if (areNormalized) continue;
+    // An empty last value leaves a space, which would be trimmed.
+    const separator = list[n].key === "cookie" ? "; " : ", ";
+    for (; pair[1].endsWith(separator); pair[1] = pair[1].slice(0, -2)) pairs.push([pair[0], ""]);
+  }
   return pairs;
 }
 /** What the engine's constructors take. */
@@ -318,7 +327,7 @@ class Headers {
       (o.#fields.listing().isOutdated = true),
       (o.#fields.movedWith = o),
       (o.#fields = undefined),
-      real
+      withOwnProperties(real, o)
     );
     Object.defineProperty(asBareInterface(this).prototype, "count", { configurable: false });
   }

@@ -10,7 +10,9 @@ const { post, postOwn, postNextTurn } = require("./mail");
 const [MESSAGES_PER_TURN, MIN_MESSAGES_BEFORE_CLOSE] = [1024, 1000];
 const inEngine = (port, key, ...args) => callInEngine("MessagePort", key, port, args);
 
-/** One end of a channel. A transfer gives it to another port. */
+/** What the owner of an end is told of. */
+const [NOTHING, CLOSE_ONLY, IDLE, DRAIN_SCHEDULED] = [0, 1, 2, 3];
+/** One end of a channel, as in src/jsc/webcore/message_pipe.rs. A transfer gives it to another port. */
 class End {
   /** Each has "data" and "ports". */
   messages = [];
@@ -18,7 +20,37 @@ class End {
   /** A State. */
   owner;
   isClosed = false;
+  delivery = NOTHING;
+  /** The task is for whoever is the owner by then. */
+  #post(tell) {
+    const task = () => this.delivery !== NOTHING && !this.owner.hasMoved && tell(this.owner, task);
+    post(task);
+  }
+  drainSoon() {
+    if (this.delivery === IDLE) ((this.delivery = DRAIN_SCHEDULED), this.#post(drain));
+  }
+  endDrain() {
+    if (this.delivery === DRAIN_SCHEDULED) this.delivery = IDLE;
+  }
+  attach() {
+    if (this.delivery < IDLE) this.delivery = IDLE;
+    if (this.messages.length) this.drainSoon();
+    this.tellIfOtherHasClosed();
+  }
+  watchOther() {
+    if (this.delivery === NOTHING) ((this.delivery = CLOSE_ONLY), this.tellIfOtherHasClosed());
+  }
+  tellIfOtherHasClosed() {
+    if (this.other.isClosed && this.delivery !== NOTHING) this.#post(hearOfClose);
+  }
+  close() {
+    [this.isClosed, this.delivery] = [true, NOTHING];
+    this.messages.splice(0).forEach(discard);
+    this.other.tellIfOtherHasClosed();
+  }
 }
+const drain = (owner, task) => owner.drain(task);
+const hearOfClose = owner => owner.hearOfClose();
 class State {
   context = $sys.context();
   handlers = new Map();
@@ -28,11 +60,8 @@ class State {
   isClosing = false;
   isDetached = false;
   hasMoved = false;
-  /** It is in a message that has yet to be received. */
-  #isOnItsWay = false;
   #isDispatching = false;
-  #isDrainDue = false;
-  #hasListener = false;
+  #messageListeners = 0;
   #hasToldOfClose = false;
   /** What was last asked for, if anything. */
   #wantsRef;
@@ -45,39 +74,37 @@ class State {
   }
   listenersChanged() {
     if (this.hasMoved) return;
-    this.#hasListener = $prelude.listenersOf(this.port, "message").length > 0;
-    if (this.#hasListener) this.start();
+    const before = this.#messageListeners;
+    this.#messageListeners = $prelude.listenersOf(this.port, "message").length;
+    if (!this.isDetached && this.#messageListeners > before) ((this.isStarted = true), this.end.attach());
+    if (!this.isDetached && $prelude.mayHaveListener(this.port, "close")) this.end.watchOther();
     this.#updateHold();
   }
   #updateHold() {
-    const isHeld = !this.hasMoved && (this.#wantsRef ?? this.#hasListener);
+    const isHeld = !this.hasMoved && (this.#wantsRef ?? this.#messageListeners > 0);
     if (isHeld !== this.isHeld) $prelude.hold((this.isHeld = isHeld) ? 1 : -1);
   }
   ref(isWanted) {
     if (this.hasMoved) return inEngine(this.port, isWanted ? "ref" : "unref");
     if (isWanted && (this.isDetached || this.end.other.isClosed)) return;
-    this.#wantsRef = isWanted;
+    if ((this.#wantsRef = isWanted)) this.end.watchOther();
     this.#updateHold();
   }
   start() {
-    if (!this.isDetached) ((this.isStarted = true), this.drainSoon());
+    if (!this.isDetached && !this.isStarted) ((this.isStarted = true), this.end.attach());
   }
   get #canTake() {
     return (
       !this.isDetached &&
       !this.hasMoved &&
-      (this.isClosing || (this.isStarted && this.#hasListener)) &&
+      (this.isClosing || (this.isStarted && this.#messageListeners > 0)) &&
       this.end.messages.length > 0
     );
   }
-  drainSoon() {
-    if (this.#isDrainDue || !this.#canTake) return;
-    this.#isDrainDue = true;
-    post(() => this.#drain());
-  }
-  #drain() {
+  drain(task) {
     this.#dispatch(MESSAGES_PER_TURN);
-    if ((this.#isDrainDue = this.#canTake)) postNextTurn(() => this.#drain());
+    if (this.#canTake) postNextTurn(task);
+    else if (!this.isDetached) this.end.endDrain();
   }
   #fire(event) {
     const outer = $sys.context();
@@ -93,16 +120,11 @@ class State {
     }
   }
   receive() {
-    const message = this.end?.messages.shift();
-    message?.ports?.map(stateOf).forEach(state => {
-      state.#isOnItsWay = false;
-      if (state.end.other.isClosed) post(() => state.#hearOfClose());
-    });
-    return message;
+    return this.end?.messages.shift();
   }
   /** Of the other port. */
-  #hearOfClose() {
-    if (!this.hasMoved && !this.#isOnItsWay) (this.#dispatchRest(), this.#tellOfClose(), this.ref(false));
+  hearOfClose() {
+    (this.#dispatchRest(), this.#tellOfClose(), this.ref(false));
   }
   #dispatchRest() {
     if (this.#canTake) this.#dispatch(Math.max(this.end.messages.length, MIN_MESSAGES_BEFORE_CLOSE));
@@ -130,10 +152,10 @@ class State {
     const copy = clone(message, list, ports, check);
     if (!copy) return false;
     // A getter may have done anything.
-    if (this.hasMoved) return (inEngine(this.port, "postMessage", copy[0]), true);
+    if (this.hasMoved || copy.length > 1) return (inEngine(this.port, "postMessage", ...copy), true);
     states.forEach((state, n) => {
       stateOf(ports[n]).adopt(state.end);
-      stateOf(ports[n]).#isOnItsWay = true;
+      state.end.delivery = NOTHING;
       [state.isDetached, state.end] = [true];
       (state.ref(false), state.#removeListeners());
     });
@@ -142,7 +164,7 @@ class State {
   #send(data, ports) {
     const to = this.end?.other;
     if (this.isDetached || to.isClosed) discard({ ports });
-    else (to.messages.push({ data, ports }), to.owner.drainSoon());
+    else (to.messages.push({ data, ports }), to.drainSoon());
     return true;
   }
   close() {
@@ -150,10 +172,8 @@ class State {
     this.isClosing = true;
     if (this.#isDispatching) this.#dispatchRest();
     if (this.hasMoved) return inEngine(this.port, "close");
-    const { end } = this;
-    this.isDetached = end.isClosed = true;
-    end.messages.splice(0).forEach(discard);
-    post(() => end.other.owner.#hearOfClose());
+    this.isDetached = true;
+    this.end.close();
     this.ref(false);
     postOwn(() => (this.#tellOfClose(), this.#removeListeners()));
   }
@@ -171,13 +191,13 @@ class State {
   #moveTo(real) {
     this.hasMoved = true;
     this.#updateHold();
-    if (this.#hasToldOfClose) $prelude.removeListeners(this.port, "close");
-    $prelude.moveListeners(this.port, real, MessagePort.prototype);
+    if (this.#hasToldOfClose) real.addEventListener("close", event => event.stopImmediatePropagation(), true);
+    $prelude.moveListeners(this.port, real, MessagePort.prototype, +this.#hasToldOfClose);
     if (this.isStarted) inEngine(this.port, "start");
     if (this.#wantsRef !== undefined) this.ref(this.#wantsRef);
   }
 }
-const discard = ({ ports }) => ports?.forEach(port => stateOf(port).close());
+const discard = ({ ports }) => ports?.forEach(port => stateOf(port).end.close());
 
 let stateOf;
 function makeRealPort() {
@@ -232,7 +252,8 @@ class MessagePort extends EventTarget {
 /** So that the engine refuses to clone it. */
 function makeRealChannel() {
   const real = constructInEngine(MessageChannel, MessageChannel, []);
-  for (const key of ["port1", "port2"]) Object.defineProperty(real, key, { value: this[key], configurable: true });
+  for (const key of ["port1", "port2"])
+    Object.defineProperty(real, key, { __proto__: null, value: this[key], configurable: true });
   return withOwnProperties(real, this);
 }
 class MessageChannel {
@@ -243,6 +264,7 @@ class MessageChannel {
     [first.other, second.other] = [second, first];
     (stateOf(this.#port1).adopt(first), stateOf(this.#port2).adopt(second));
     $prelude.crossesAs(this, makeRealChannel);
+    if ($isInModuleGraph()) stateOf(this.#port1).move();
   }
   get port1() {
     return this.#port1;

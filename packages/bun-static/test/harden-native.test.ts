@@ -40,7 +40,7 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     check(
       "a size that no buffer can have is a RangeError, wherever it comes from",
       `import { randomBytes } from "node:crypto";
-      for (const make of [() => randomBytes(2 ** 30 + zero), () => Buffer.from({ length: 2 ** 33 + zero }), () => new Float64Array(new Uint8Array(4e8 + zero))])
+      for (const make of [() => randomBytes(2 ** 31 + zero), () => Buffer.from({ length: 2 ** 33 + zero }), () => new Float64Array(new Uint8Array(6e8 + zero))])
         try {
           console.log(make().length);
         } catch (error) {
@@ -151,15 +151,43 @@ check(
 );
 describe.each(Object.entries(MODES))("%s", (_, flags) => {
   check(
-    "an array that is too large for the engine leaves no half of a message",
+    "the engine takes an array of more than 512 MB",
     `import { runInThisContext } from "node:vm";
     const [large, size, result] = [new Float64Array(2 ** 26 + 1 + zero), runInThisContext("x => x.length"), runInThisContext("f => f().length")];
     for (const work of [() => size(large), () => size("abc"), () => result(() => large), () => result(() => new Uint8Array(4))])
       try { console.log(work()); } catch (error) { console.log(error.name); }`,
     flags,
-    "RangeError\n3\nRangeError\n4\n",
+    "67108865\n3\n67108865\n4\n",
   );
+  if (!isASAN)
+    check(
+      "the largest arrays leave no half of a message, whether or not they can be made",
+      `import { runInThisContext } from "node:vm";
+      const [size, result] = [runInThisContext("(a, x, b) => a + x.length + b"), runInThisContext("f => f().length")];
+      for (const length of [2 ** 28, 2 ** 29 - 1, 2 ** 29 + 1]) {
+        const large = () => new Float64Array(length + zero);
+        for (const work of [() => size("<", large(), ">"), () => size(1, "abc", 2), () => result(large), () => result(() => new Uint8Array(4))])
+          try { console.log(work()); } catch (error) { console.log(error.name); }
+      }`,
+      flags,
+    );
 });
+
+for (const without of ["parts", "closed,parts"])
+  check(
+    "the engine copies a long array in portions, without " + without,
+    `const { port1, port2 } = new MessageChannel();
+    for (const length of [2 ** 20, 2 ** 21 + 1, 7e6]) {
+      const all = [];
+      for (let n = zero; n < length; n++) all.push(n);
+      port1.postMessage(all);
+      const copy = await new Promise(resolve => void (port2.onmessage = event => resolve(event.data)));
+      console.log(copy.length, copy[2 ** 20 - 1], copy[2 ** 20], copy[length - 1]);
+    }
+    console.log(${isASAN} || process.resourceUsage().maxRSS < 550e3);
+    port2.close();`,
+    ["--without", without],
+  );
 
 check(
   "what the engine has seen is read and sorted without a copy",
@@ -261,6 +289,7 @@ if (!isASAN)
     }`,
     ["--without", "closed"],
     "Z_MEM_ERROR 67108864\n",
+    ["env", "BUN_STATIC_BYTES_INSIDE=1"],
   );
 if (!isASAN)
   check(

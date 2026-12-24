@@ -1,7 +1,7 @@
 // Bun.serve. A server with options that are invalid or unknown here, such as HTML routes or HTTP/2, is the engine's.
 // Spelled: \bserve\b
 
-const { Request, Response, arrivalOf } = require("./bodies");
+const { Request, Response, arrivalOf, noteServerOfEngine } = require("./bodies");
 const { OF_TLS, TLS_DEFAULTS, hasNoTLS, mayBeProxyOfList } = require("./tlsOptions");
 const { Exchange } = require("./exchanges");
 const { bytesIn, codedTypeError, copyOf } = require("./interfaces");
@@ -51,7 +51,7 @@ function certificatesOf(tls) {
     const name = options.serverName ?? options.servername ?? "";
     if (!(options.cert || options.certFile)) return;
     if (!isText(name) || name.includes("\0") || (certificates.length && !name)) return;
-    const context = require("./contexts").contextFor(options, true, true, [...contextsInUse.values()].flat());
+    const context = require("./contexts").contextFor(options, true, true, () => [...contextsInUse.values()].flat());
     for (const key in options) options[key] = snapshotOf(options[key]);
     if (!context) return;
     certificates.push({ context, name, options });
@@ -255,15 +255,23 @@ class Listener {
     withTrialServer(options, trial => trial.reload(given));
     if (!this.isListening) return;
     const [{ port }, isHeld] = [this, this.#isHeld];
-    this.stop(false);
     const converted = require("./movedserver").optionsForEngine(this, options);
-    this.real = $inEngine("Bun.serve")({ __proto__: converted, ...this.place, port });
+    noteServerOfEngine();
+    let real;
+    try {
+      $sys.serverLend(this.id, true);
+      real = $inEngine("Bun.serve")({ __proto__: converted, ...this.place, port });
+    } finally {
+      $sys.serverLend(this.id, false);
+    }
+    this.stop(false, "");
+    this.real = real;
     if (!isHeld) this.real.unref();
     this.#reloadInEngine(given);
   }
   /** The connections that are still here get the new handlers too. */
   #reloadInEngine(given) {
-    const { optionsForEngine, onlyHandlers, refuse } = require("./movedserver");
+    const { optionsForEngine, onlyHandlers, reconnect } = require("./movedserver");
     const converted = optionsForEngine(this, given);
     this.real.reload(converted);
     const { error, webSocket, websocket } = $optionsIn(given);
@@ -273,12 +281,12 @@ class Listener {
     if (!this.isOpen) return;
     const { fetch, routes = converted.static } = converted;
     const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
-    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": refuse }));
+    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": reconnect }));
   }
   closeIdle() {
     return this.#isClosing ? 0 : call($sys.serverCloseIdle, [this.id]);
   }
-  stop(closesAll) {
+  stop(closesAll, fileToRemove = this.place.unix) {
     const closed = this.isOpen ? (this.#closed ??= Promise.withResolvers()).promise : Promise.resolve();
     if (this.isListening || (closesAll && !this.isTerminated && !this.#isClosing)) {
       if (this.isListening) $sys.noteListener(this.#fd, false, false);
@@ -287,7 +295,7 @@ class Listener {
       if (closesAll) this.hold(false);
       this.#isClosing = true;
       try {
-        call($sys.serverStop, [this.id, closesAll, this.place.unix]);
+        call($sys.serverStop, [this.id, closesAll, fileToRemove]);
       } finally {
         this.#isClosing = false;
       }
@@ -332,7 +340,7 @@ function exchangeOf(request, complaint) {
 }
 function requestFor(listener, input, init) {
   if (input instanceof Request) return input.bodyUsed ? new Request(input) : Request.prototype.clone.call(input);
-  const text = $isObject(input) ? URL.parse(input)?.href : input;
+  const text = $isObject(input) ? $prelude.hrefFor(input) : input;
   if (!isText(text)) {
     const type = input === null ? "null" : typeof input;
     throw invalid(
@@ -483,6 +491,6 @@ function create(options) {
   if (listener.configure(options) && listener.listen()) return listener.server;
 }
 $provide("Bun.serve", function serve(given) {
-  const options = readOptions(given);
-  return (options && start() && create(options)) || $inEngine("Bun.serve")(...arguments);
+  const options = !$isInModuleGraph() && readOptions(given);
+  return (options && start() && create(options)) || (noteServerOfEngine(), $inEngine("Bun.serve")(...arguments));
 });

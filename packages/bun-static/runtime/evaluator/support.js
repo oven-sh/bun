@@ -145,10 +145,11 @@ const resolveCall = (promise, value) => void resolvePromise(promise, value);
 const rejectCall = (promise, error) => void rejectPromise(promise, error);
 /** In parts, there are instructions for these two. */
 function resumeAfter(value, frame) {
-  const promise = toPromise(value);
+  const promise = toAwaited(value);
   subscribe(promise, frame);
   return promise;
 }
+const noteAwaiter = (promise, owner) => void noteLead(promise, owner);
 function outcomeOf(promise, isStep) {
   adoptContext(isStep, promise);
   return settledValue(promise);
@@ -184,14 +185,16 @@ const requestedValue = generator => (__inParts ? generator.$$given : generator.$
 
 const TYPEOF_NAMES = ["undefined", "boolean", "number", "string", "symbol", "bigint", "function", "object"];
 /** As a Frame of static_tier/frames.h has it. */
-function fileOfFrames() {
-  const [url, bytes] = [`file://${__inParts ? textOnly(PROGRAM.encodedScript) : encodeURI(__script)}`, []];
-  addNumber(bytes, url.length);
-  for (let at = 0; at < url.length; at++) addTo(bytes, url.charCodeAt(at));
+function namedFile(name) {
+  const bytes = [];
+  addNumber(bytes, name.length);
+  for (let at = 0; at < name.length; at++)
+    addTo(bytes, typeof name === "string" ? name.charCodeAt(at) : name[at] & 255);
   const file = new Uint8Array(bytes.length);
   for (let at = 0; at < bytes.length; at++) file[at] = bytes[at] & 255;
   return file;
 }
+const fileOfFrames = () => namedFile(`file://${__inParts ? textOnly(PROGRAM.encodedScript) : encodeURI(__script)}`);
 /** Its index in FOR_RUNTIME. In parts, the script is not known yet while the prelude is compiled. */
 const FILE_OF_FRAMES = 6;
 /** For evaluator.h. It takes the shapes of functions from `stepper` and from the empty one. */

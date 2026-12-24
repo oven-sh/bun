@@ -152,6 +152,8 @@ export class Summary {
   isPruned = false;
   /** It may have to be left to the collector after all, so it cannot be in a frame. */
   needsRegion = false;
+  /** Another object may have it. */
+  isInside = false;
   /** It needs the operand until the promise that it returns is settled. */
   lasts = false;
 
@@ -169,6 +171,7 @@ export class Summary {
     this.grows ||= other.grows;
     this.isPruned ||= other.isPruned;
     this.needsRegion ||= other.needsRegion;
+    this.isInside ||= other.isInside;
   }
   assign(sort: Sort, key: Key) {
     if (sort.methods?.get(key as string) === 0 || key === ELEMENTS) return;
@@ -333,6 +336,7 @@ export class Walk {
     this.prover.steps += known ? known.push(hold) >> 3 : (this.holds.set(r, [hold]), 0);
     this.#pending.push([r, hold]);
     this.add(r, hold.exit);
+    this.summary.isInside ||= !!hold.inner;
     if (known) return;
     // A frame is a root, so the first node of a queue would keep all later ones.
     this.summary.needsRegion ||= this.body.isCursor(r);

@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -25,6 +26,7 @@ import { product } from "./dist";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
+  caveatsOfHeap,
   engineSource,
   exposesHash,
   IGNORED_RULES,
@@ -39,8 +41,8 @@ import { CODE_FILE, forkedBy, otherSpellings, seemsToFork } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
 import { Inference } from "./infer";
-import { withCompiledModules } from "./library";
-import { homeOf, virtualPath } from "./loader";
+import { runsText, withCompiledModules } from "./library";
+import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
 import { OF_ENVIRONMENT } from "./modules/file";
 import { resolveName } from "./modules/graph";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
@@ -61,6 +63,7 @@ import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
+import { addSegments, bindAtOnce, keepVersions } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
@@ -279,6 +282,7 @@ async function tryInParts(
     foreseen: foreseen.texts.length,
   };
 }
+const READS_INPUT = /\b(readFile(Sync)?\d*|Bun\.file|fetch)\(|\bstdin\b/;
 /** Some objects are dynamic. */
 function planOpen(
   flat: string,
@@ -330,7 +334,7 @@ function reasonForSystem(source: string, plan: Plan, options: CompileOptions) {
 /** The plan of a program that is better off open, although it may then start the engine. */
 function planIfComputing({ source, origins }: Bundle, signatures: string, options: CompileOptions, made: Made) {
   if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource || syncsExports(source)) return;
-  const flat = captureScopesForEval(withCompiledModules(source), origins);
+  const flat = captureScopesForEval(withCompiledModules(source, options.allowCodeFromDisk), origins);
   const mayNeedLibraryOften = mayNeedItOften(source, wholeLibrary(options), made);
   delete made.snapshot;
   try {
@@ -403,8 +407,8 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const { record, profile, foresee, sealed, withWorkers } = options;
-  const wantsParts = record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
+  const { noFunctionNames, record, profile, foresee, sealed, withWorkers } = options;
+  const wantsParts = noFunctionNames || record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
   if (withWorkers && refusesSystem(options)) throw new Error("--with workers needs the system library");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
@@ -446,7 +450,9 @@ export async function compileProgram(entry: string, signatures: string, options:
   const isSmall = bundle.source.length <= SMALL_SOURCE;
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
   const allowsSystem = allowsParts && !refusesSystem(options);
-  const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
+  // Only the system library adds the static heap to these.
+  const weighsHeap = isSmall && bundle.source.includes('"bun:jsc"') && /\bheapSize\b/.test(bundle.source);
+  const wantsSystem = allowsSystem && (wantsParts || forSystem || weighsHeap || !isSmall || options.execArgv?.length);
   const asked: Made = {};
   const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, wholeLibrary(options), asked);
   const computing = usesSystem ? planIfComputing(bundle, signatures, options, asked) : undefined;
@@ -454,7 +460,11 @@ export async function compileProgram(entry: string, signatures: string, options:
   if (usesSystem && !computing) await releaseAttempts();
   const hasSystem = wantsSystem || (usesSystem && !computing);
   const flat = captureScopesForEval(
-    hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
+    hasSystem
+      ? withNamespaces(bundle.source)
+      : hasModules
+        ? withCompiledModules(bundle.source, options.allowCodeFromDisk)
+        : bundle.source,
     bundle.origins,
   );
   progress(`bundled ${flat.length} characters`);
@@ -470,7 +480,15 @@ export async function compileProgram(entry: string, signatures: string, options:
     bundle.source.length > MIN_DYNAMIC_SOURCE &&
     hasMuchDynamicCode(plan) &&
     !mostlyComputes(plan, false);
-  const attempt = async (runsNothing?: boolean, plan = planOpen(flat, signatures, options, runsNothing)) =>
+  // A program that computes needs its constants. If text replaces one, there is a warning.
+  const planForInput = (runsNothing?: boolean) => {
+    const plan = planOpen(flat, signatures, options, runsNothing);
+    const { own } = plan.inference.snapshot.text;
+    return runsText(own) && own.has(READS_INPUT) && !USES_NO_HEAP.test(flat) && !mostlyComputes(plan, false)
+      ? planOpen(flat + "\n" + FOLDS_NO_METHOD, signatures, options, runsNothing)
+      : plan;
+  };
+  const attempt = async (runsNothing?: boolean, plan = planForInput(runsNothing)) =>
     isFasterInParts(plan) ? undefined : compileImage(bundle, plan, options);
   try {
     const image = await attempt(options.without?.includes("snapshot"), computing).catch(error =>
@@ -519,6 +537,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
   const quotes = new QuoteTable();
   const {
     code: inferred,
+    sites,
     live,
     starts,
   } = linkProcedures([await assembling], order, (address, note) => {
@@ -545,6 +564,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     {
       data,
       code,
+      sites,
       notes: Buffer.alloc(0),
       kinds: emitter.image.kinds(data.length),
       live: live.finish(),
@@ -591,7 +611,7 @@ function embed(
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 56)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 72)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -609,19 +629,26 @@ function embed(
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  fields[48] = +(hasColdReads(image) || !!(fieldOf(image, "reads") && fieldOf(image, "has_system")));
-  function write(plansReads: number, startsZygote: boolean) {
+  fields[64] = +(hasColdReads(image) || !!(fieldOf(image, "reads") && fieldOf(image, "has_system")));
+  function write(plansReads: number, isComplete = false) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    fields.fill(0, 32, 48)[40] = +startsZygote;
+    fields.fill(0, 32, 64);
+    if (isComplete) {
+      fields[56] = +hasWorkers;
+      bindAtOnce(fd);
+      keepVersions(fd, at + name.length + fields.length, 64);
+      const code = size + padding.length + image[0].length + image[1].length;
+      const loaded = addSegments(fd, at, [size + padding.length, code, code + fieldOf(image, "code_size")], alignment);
+      loaded.forEach((value, n) => fields.writeBigUInt64LE(BigInt(value), 40 + 8 * n));
+    }
     writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
-  write(0, false);
+  write(0);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
-  const plansReads = fieldOf(image, "reads") ? 1 + +mapsByPage : 0;
-  return plansReads || hasWorkers ? () => write(plansReads, hasWorkers) : undefined;
+  return () => write(fieldOf(image, "reads") ? 1 + +mapsByPage : 0, true);
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */
@@ -710,9 +737,12 @@ async function buildEngine(
   const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
   if (given.isRepeated) rmSync(home, { recursive: true, force: true });
   const copying: Promise<unknown>[] = [];
-  const write = (name: string, contents: string | Buffer | Blob) => {
+  // AOT embeds the time of each asset. A copy has that of its original, and a directory the latest of its files.
+  const times = new Map<string, number>();
+  const write = (name: string, contents: string | Buffer | Blob, time = 0) => {
     const path = resolve(home, name);
     mkdirSync(dirname(path), { recursive: true });
+    for (let at = path; at.startsWith(home); at = dirname(at)) times.set(at, Math.max(time, times.get(at) ?? 0));
     return (
       typeof contents === "string" || Buffer.isBuffer(contents)
         ? writeFileSync(path, contents)
@@ -730,12 +760,13 @@ async function buildEngine(
     return [virtualPath(path, realpathSync(entry)), ...(knowsPath ? [path] : [])];
   }
   const shortNames = shortNamesOfWorkers(entry, bundle);
-  for (const [n, path] of bundle.workers.entries()) {
+  for (const path of bundle.workers.toSorted()) {
     // Most are imported by a file that has their name.
     const code = readFileSync(path, "utf8");
     const isEntry = ASKS_IF_ENTRY.test(code);
-    isEntry ? unwrapped.push(path) : workers.set(workerName(n), path);
-    const name = EMBEDDED + workerName(n);
+    const wrapper = workerName(path, realpathSync(entry));
+    isEntry ? unwrapped.push(path) : workers.set(wrapper, path);
+    const name = EMBEDDED + wrapper;
     const keys = [name, ...pathsOf(path), ...shortNames.flatMap(({ key, file }) => (file === path ? key : []))];
     for (const [name, asset] of files)
       if (extname(name) === extname(path) && (await asset.text()) === code) keys.push(EMBEDDED + name);
@@ -799,7 +830,7 @@ async function buildEngine(
   for (const [path, hasContents] of data) {
     const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
     if (name === script) continue;
-    write(name, hasContents ? Bun.file(path) : "");
+    hasContents ? write(name, Bun.file(path), statSync(path).mtimeMs) : write(name, "");
     if (hasContents) await copying.pop();
     roots.add(`--asset=${join(home, name.split("/")[0])}`);
   }
@@ -838,8 +869,10 @@ async function buildEngine(
     ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
     ...ordering,
   ];
-  const build = (...naming: string[]) =>
-    compileWithRuntime(
+  function build(...naming: string[]) {
+    // Half a millisecond survives the conversion to seconds.
+    for (const [path, time] of times) utimesSync(path, 0, (Math.floor(time) + 0.5) / 1000);
+    return compileWithRuntime(
       [
         ...(unwrapped.length ? [`--root=${home}`] : []),
         ...(hasOtherCode ? GIVEN_FLAGS : [`--loader=${extname(script)}:js`]),
@@ -854,6 +887,7 @@ async function buildEngine(
       given.noFunctionSource ? dirname(home) : undefined,
       given.check,
     );
+  }
   progress("starts on the engine");
   const hasFiles = hasOtherCode || namesFiles || files.size || roots.size || forks.size || libraries.length;
   const copied = !hasFiles && !options.length && !given.check && copyEngine(file, script, bridge);
@@ -964,16 +998,18 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");
-      const slow = await prebuild(
+      const { slow, caveats } = await prebuild(
         file,
         result.image.reduce((size, bytes) => size + bytes.length, 0),
         result.toPrebuild,
         { ...given, verify: given.verify || !!given.record },
       );
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
+      if (!given.without?.includes("caution")) result.caveats.push(...caveats);
       progress("evaluated the declarations");
     }
-    result.caveats.push(...caveatsOfListings(result, given.assets));
+    if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));
+    result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

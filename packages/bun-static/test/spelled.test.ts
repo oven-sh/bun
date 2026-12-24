@@ -134,3 +134,22 @@ test
     const env = { FORCE_COLOR: undefined };
     expect(await run([exe], env)).toEqual({ stdout: "TypeError\nTypeError\n", stderr: "", exitCode: 0 });
   });
+
+test.skipIf(!hasTier).concurrent.each(Object.keys(WITHOUT))("Buffer.copyBytesFrom needs no engine, %s", async kind => {
+  const path = join(directory, `copies-${kind}.mjs`);
+  await Bun.write(
+    path,
+    `const view = new Uint8Array([1, 2, 3, process.argv.length]).subarray(1);
+    const copies = [Buffer.copyBytesFrom(view), Buffer.copyBytesFrom(view, 1), Buffer.copyBytesFrom(view, 1, 1)];
+    console.log(copies.map(copy => copy.toString("hex")).join());`,
+  );
+  const [cli, exe] = [join(import.meta.dir, "../cli.ts"), path + ".exe"];
+  expect(await run([process.execPath, cli, path, "-o", exe, "--without", WITHOUT[kind]])).toMatchObject({
+    exitCode: 0,
+  });
+  expect(await run([exe], { BUN_STATIC_STATS: "1" })).toEqual({
+    stdout: "020302,0302,03\n",
+    stderr: expect.not.stringContaining("starting the engine"),
+    exitCode: 0,
+  });
+});

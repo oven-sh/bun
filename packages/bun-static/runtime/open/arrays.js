@@ -34,7 +34,7 @@ function lengthOfAny(o) {
 }
 const lengthOfList = o => ($is(o, "indexed") && $isRegular(o) ? o.length : lengthOfAny(o));
 function listOf(x) {
-  if ($is(x, "typed") && $isRegular(x)) return tail(x, 0);
+  if ($is(x, "typed") && $isRegular(x) && x.length <= 2 ** 27) return tail(x, 0);
   const [out, length] = [[], lengthOfList(objectOnly(x))];
   if (length > 2 ** 27) throw newStackOverflow();
   for (let i = 0; i < length; i++) $push(out, x[i]);
@@ -48,12 +48,14 @@ function numbersInView(handle) {
   return $c_dyn_append_view(out, handle) && out;
 }
 function spreadInto(out, source) {
+  if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) throwTooLong();
   if (
     $state(source) & IRREGULAR &&
     $c_dyn_length(source) > 2 ** 28 &&
     source[Symbol.iterator] === Array.prototype.values
   )
     throw new RangeError("Out of memory");
+  if ($is(source, "indexed")) needList(out.length + source.length);
   if ($is(source, "indexed") && areDynamic(out, source) && $isUntouched(source) && source.length)
     return ($c_dyn_append(out, source, 0, source.length, 0), out);
   const numbers = $is(source, "host") && numbersInView(source);
@@ -67,6 +69,7 @@ function spreadInto(out, source) {
       $hasOwn(source, "$$searched")
     )
       needRoomForNext(out.length);
+    if (!$is(source, "indexed")) needList(out.length + 1);
     $push(out, item);
   }
   return out;
@@ -81,8 +84,18 @@ class IndexSteps extends Steps {
   $$step() {
     const list = this.$$list;
     const next = this.$$index + 1;
-    if (!(next < 2147483647)) return false;
-    const more = next < ($is(list, "typed") ? (checkAttached(list), list.length) : lengthOfList(list));
+    if (!(next < 2147483647))
+      return $isSparse(list) && next === 2147483647 && SPARSE.length(list) > next && throwTooLong();
+    const more =
+      next <
+      ($is(list, "typed")
+        ? (checkAttached(list), list.length)
+        : $isSparse(list)
+          ? (stopIfLate(), SPARSE.length(list))
+          : lengthOfList(list));
+    // If a getter of the length has finished this, only the present item is left.
+    if (more && this.$$index === 2147483647)
+      this.$$list = { length: 0, [next]: this.$$kind !== "keys" && $item(list, next) };
     if (__mentions.transfer && !more && !$is(list, "indexed") && hasWords(list)) checkAttached(viewOnly(list.$$words));
     this.$$index = more ? next : 2147483647;
     return more;
@@ -97,7 +110,9 @@ function filled(count, value) {
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
   if (!$isRegular(out)) return ((out.length = length), ANY_LIST.fill(out, $any([value])), out);
+  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
+  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
@@ -111,6 +126,12 @@ const listCallback = (f, name) =>
 /** Reading past the end could find an element of a prototype. */
 const nth = (args, n) => (n < args.length ? args[n] : undefined);
 const listPosition = (x, length, fallback) => (x === undefined ? fallback : startIn(length, toInteger(x)));
+/** An array that has found no room for its length grows as it is filled. */
+function needRoomToFill(o, i) {
+  "use shared";
+  "use rare";
+  if ($is(o, "array") && !isProxy(o) && !$hasOwn(o, i)) needRoomForNext(i);
+}
 /** A loop over an array ends by itself, and must not leave its elements half moved. */
 function stopUnlessArray(o) {
   "use inline";
@@ -157,14 +178,17 @@ function replaceElements(o, length, start, count, items) {
   for (let n = 0; n < items.length; n++) o[start + n] = items[n];
   return setListLength(o, length + growth);
 }
+/** Of a receiver and its object, below the length. That of a string would make a property for each of its characters. */
+const hasItem = (x, o, i) => typeof x === "string" || i in o;
+const itemIn = (x, o, i) => (typeof x === "string" ? x[i] : o[i]);
 function walkList(x, args, name) {
   "use shared";
   const o = listReceiver(x, name);
   const [length, f, self] = [lengthOfAny(o), listCallback(nth(args, 0), name), nth(args, 1)];
   const out = name === "map" || name === "filter" ? newOfSpecies(o, name === "map" ? length : 0) : undefined;
   for (let i = 0, count = 0; (i = pastHoles(o, i, 1)) < length; i++) {
-    if (!(i in o)) continue;
-    const item = o[i];
+    if (!hasItem(x, o, i)) continue;
+    const item = itemIn(x, o, i);
     const result = $call(f, self, item, i, o);
     if (out) name === "map" ? $define(out, i, result) : result && $define(out, count++, item);
     else if (result ? name === "some" : name === "every") return true;
@@ -177,7 +201,7 @@ function findInList(x, args, name, step, wantsIndex) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step) {
     stopIfLate();
-    const item = o[i];
+    const item = itemIn(x, o, i);
     if ($call(f, nth(args, 1), item, i, o)) return wantsIndex ? i : item;
   }
   if (wantsIndex) return -1;
@@ -188,7 +212,7 @@ function reduceList(x, args, name, step) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   let [sum, hasSum] = [nth(args, 1), args.length > 1];
   for (let i = step > 0 ? 0 : length - 1; (i = pastHoles(o, i, step)) >= 0 && i < length; i += step)
-    if (i in o) ((sum = hasSum ? f(sum, o[i], i, o) : o[i]), (hasSum = true));
+    if (hasItem(x, o, i)) ((sum = hasSum ? f(sum, itemIn(x, o, i), i, o) : itemIn(x, o, i)), (hasSum = true));
   return hasSum ? sum : throwTypeError(`${name} of empty array with no initial value`);
 }
 function searchList(o, length, args, step) {
@@ -237,7 +261,7 @@ function joinList(o, length, separator, locale) {
   "use shared";
   const between = separator === undefined ? "," : `${separator}`;
   if (isJoining($c_address_of(o))) return "";
-  if ((length - 1) * between.length >= 2 ** 29) throw new RangeError("Out of memory");
+  if ((length - 1) * between.length >= TOO_LONG) throw new RangeError("Out of memory");
   let [text, last] = ["", 0];
   // A getter may come back here too.
   $push(joining, $c_address_of(o));
@@ -288,6 +312,8 @@ const ANY_LIST = {
   values: x => new IndexSteps(toObject(x), "values"),
   entries: x => new IndexSteps(toObject(x), "entries"),
   push(x, args) {
+    const pushed = args.length === 1 && $c_dyn_push_far(x, args[0]);
+    if (pushed) return pushed;
     const o = toObject(x);
     let length = lengthOfAny(o);
     if (length + args.length > MAX_INDEX)
@@ -365,8 +391,23 @@ const ANY_LIST = {
   fill(x, args) {
     const o = toObject(x);
     const length = lengthOfAny(o);
-    for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      (stopUnlessArray(o), (o[i] = nth(args, 0)));
+    const [start, end] = [listPosition(nth(args, 1), length, 0), listPosition(nth(args, 2), length, length)];
+    const value = nth(args, 0);
+    for (let i = start; i < end; i++) {
+      // A sparse array turns dense on the way.
+      if (
+        (i & 0xffff) === 0xffff &&
+        $is(o, "array") &&
+        !isProxy(o) &&
+        $isRegular(o, "prototype changes") &&
+        end <= o.length
+      ) {
+        for (let n = i & 0x3fffffff, stop = end & 0x3fffffff; n < stop; n++) $put(o, n, value);
+        break;
+      }
+      if ((i & 16383) === 16383) needRoomToFill(o, i);
+      (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = value));
+    }
     return o;
   },
   copyWithin(x, args) {
@@ -433,7 +474,7 @@ implement(Array.prototype, {
     for (const item of items) isPlain &&= isPlainItem(item);
     if (!isPlain) return ANY_LIST.concat($any(this), $any(items));
     const out = copyRange([], this, 0, this.length);
-    for (const item of items) $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
+    for (const item of items) addListOrItem(out, item);
     return out;
   },
   toString() {
@@ -471,7 +512,13 @@ implement(Array, {
   },
   from(source, f, self) {
     checkFrom("Array", source, f);
-    if ((this && this !== Array) || !$isRegular(source)) return listFrom($any(this), $any(source), $any(f), $any(self));
+    // The function may part the length of `arguments` from its elements.
+    if (
+      (this && this !== Array) ||
+      !$isRegular(source) ||
+      (f !== undefined && $is(source, "list") && !$is(source, "array"))
+    )
+      return listFrom($any(this), $any(source), $any(f), $any(self));
     return arrayFrom(source, self === undefined ? f : withReceiver(f, self));
   },
 });
@@ -519,6 +566,24 @@ const speciesOfView = view => binarySpecies(view, VIEWS[view.$$kindOfArray]);
 const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(length), length);
 const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
+/** A view that is too long for parts is the engine's. An element of it costs far less than a call from there. */
+const isLongView = x => $is(x, "host") && !$c_host_view_size(idOf(x) | 0, 2) && $c_host_view_size(idOf(x) | 0, 0) < 0;
+function walkView(name, view, args) {
+  "use shared";
+  const [length, f, second] = [view.length >>> 0 || 2 ** 32, nth(args, 0), nth(args, 1)];
+  const step = name === "reduceRight" || name === "findLast" || name === "findLastIndex" ? -1 : 1;
+  if (name[0] === "f" && name !== "forEach")
+    return findInList(view, args, name, step, name === "findIndex" || name === "findLastIndex");
+  if (name[0] === "r") {
+    let [sum, hasSum] = [second, args.length > 1];
+    for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step, hasSum = true)
+      (stopIfLate(), (sum = hasSum ? f(sum, view[i], i, view) : view[i]));
+    return sum;
+  }
+  const last = name === "forEach" ? undefined : name === "some";
+  for (let i = 0; i < length; i++) if ((stopIfLate(), !!$call(f, second, view[i], i, view) === last)) return last;
+  return last === undefined ? last : !last;
+}
 const ANY_VIEW = {
   slice(x, args) {
     if (hasWords(x)) return callOnWords(TypedArray.prototype.slice, "slice", x, ...args);
@@ -557,7 +622,11 @@ const ANY_VIEW = {
   filter(x, args) {
     if (hasWords(x)) return callOnWords(TypedArray.prototype.filter, "filter", x, ...args);
     const [{ length }, f, items] = [attachedView(x), viewCallback(nth(args, 0), "filter"), []];
-    for (let i = 0, item; i < length; i++) if ($call(f, nth(args, 1), (item = x[i]), i, x)) $push(items, item);
+    let [kept, count] = [undefined, 0];
+    for (let i = 0, item; i < length; i++)
+      if ($call(f, nth(args, 1), (item = x[i]), i, x) && ($push(items, item), items.length === MOST_FILTERED))
+        count = moveItems(items, (kept ??= viewLike(viewOnly(x), length)), count);
+    if (kept) return withFirstOf(kept, viewOfSpecies(viewOnly(x), moveItems(items, kept, count)));
     const out = viewOfSpecies(viewOnly(x), items.length);
     for (let i = 0; i < items.length; i++) out[i] = items[i];
     return out;
@@ -645,7 +714,7 @@ implement(ArrayBuffer.prototype, {
     const from = relative(start, length, 0);
     const count = $max(relative(end, length, length) - from, 0);
     const C = binarySpecies(this, ArrayBuffer);
-    const out = C === ArrayBuffer ? new ArrayBuffer(count) : new C(count);
+    const out = C === ArrayBuffer ? ownBuffer(count) : new C(count);
     if (!(out instanceof ArrayBuffer) || !$hasOwn(out, "$$bytes"))
       return throwTypeError("Species construction does not create ArrayBuffer");
     if (out === this) throwTypeError("Species construction returns same ArrayBuffer to a receiver");

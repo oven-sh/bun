@@ -11,6 +11,7 @@ const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
 const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
+const [TCP, TCP_INFO, TCP_CLOSE] = [6, 11, 7];
 const isSocket = fd => $sys.socketOption(fd, 1, 3, -1) > 0;
 
 const PLAIN = {};
@@ -92,6 +93,7 @@ class Channel {
     this.watch = new Watch(fd, events => this.#onEvents(events));
     this.isSocket = this.watch.takesStaleInput = !!isConnecting || isSocket(fd);
     this.#update();
+    if (fd > 2) $optional("./module-graphs")?.own(this, channel => channel.close(false));
   }
   /** Whether native code may write to the descriptor. */
   get isReady() {
@@ -129,11 +131,16 @@ class Channel {
   }
   /** The event comes again for as long as this does not close it. */
   #onReset() {
-    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd, false, this.isSocket);
+    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd, this.isSocket);
     if (bytes === EAGAIN) this.#finish(pendingError(this.fd) || ECONNRESET);
     else if (typeof bytes === "number") this.#finish(bytes);
     else if (bytes.length) this.owner.onData(bytes, true);
     else this.#onEnd();
+  }
+  /** Even in a pause, passes on the next event of a connection that has been reset. Returns whether it has been. */
+  readAfterReset() {
+    const wasReset = this.fd >= 0 && $sys.socketOption(this.fd, TCP, TCP_INFO, -1) % 256 === TCP_CLOSE;
+    return wasReset && (this.#onReset(), true);
   }
   #onEnd() {
     if (this.wantsEnd && !this.unsent) this.#finish(0);
@@ -155,7 +162,7 @@ class Channel {
     }
     // Input comes first: a peer that refuses the rest of a request may have said why.
     if (events !== WRITABLE && !this.hasEnded && !this.isPaused) {
-      const bytes = $sys.readSome(this.fd, false, this.isSocket);
+      const bytes = $sys.readSome(this.fd, this.isSocket);
       if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
       else if (bytes.length) this.owner.onData(bytes, true);
       else this.#onEnd();
@@ -205,6 +212,7 @@ class Channel {
   }
   close(resets) {
     if (this.fd < 0) return;
+    $optional("./module-graphs")?.disown(this);
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
@@ -349,7 +357,7 @@ class SecureChannel {
     if (!this.hasReadGoodbye && !this.hasFailed) $sys.tlsFeed(this.id, input);
     if (input && has(this.owner, "onRecords")) this.owner.onRecords(input.length);
     // A stream below may answer inside a write, and that must not overtake what has been read.
-    if (!this.hasBegun || this.feeds++) return;
+    if (!this.hasBegun || this.isClosed || this.feeds++) return;
     try {
       this.isInEvent = !!isEvent;
       do ((this.feeds = 1), this.#read());
@@ -369,7 +377,7 @@ class SecureChannel {
     // The end of the handshake leaves in one segment with what has been written before.
     const sendsLater = isFirst && this.waiting && end === undefined && this.below.isReady;
     // A connection of node:http stops reading while there is any output, even if that is not its own.
-    if (!sendsLater && !this.#send() && this.owner.isHttp) this.owesDrain = true;
+    if (!sendsLater && !this.#send() && has(this.owner, "leaveHttp")) this.owesDrain = true;
     if (renegotiation && !this.isClosed && has(this.owner, "onRenegotiated"))
       this.owner.onRenegotiated(errorOf(renegotiation));
     this.#report();
@@ -450,6 +458,9 @@ class SecureChannel {
   }
   pause(isPaused) {
     this.below.pause(isPaused);
+  }
+  readAfterReset() {
+    return this.below.readAfterReset();
   }
   hold(isHeld) {
     this.below.hold(isHeld);

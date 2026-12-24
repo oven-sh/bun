@@ -60,12 +60,18 @@ function automaticLines(bits, seconds) {
 
 /** A chunk that waits without a copy, because one read can bring thousands of requests for the same large body. */
 class Borrowed {
+  /** See attached.js. */
+  place = -1;
+  get views() {
+    return this.chunk;
+  }
   constructor(chunk, encoding) {
     [this.chunk, this.encoding] = [chunk, encoding];
     if (typeof chunk !== "string") this.length = $prelude.sizeOfView(chunk);
     else this.length = encoding === "utf8" ? Buffer.byteLength(chunk) : Buffer.from(chunk, encoding).length;
   }
 }
+const hasBuffer = data => data instanceof Borrowed && typeof data.chunk !== "string";
 /** Bun copies from a resizable buffer and from the memory of WebAssembly. A view of the engine's may be either, and has no size here. */
 const isForBorrowing = chunk =>
   (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 && !$prelude.followWasmBytes(chunk);
@@ -133,13 +139,15 @@ class NodeHTTPResponse {
     try {
       ($sys.setContext(context), (this.#isAwaited = !!listener()));
     } catch (error) {
-      // The response is ended even if the process is.
-      ($prelude.reportAndGoOn(error), (hasThrown = true));
+      ($prelude.report(error), (hasThrown = true));
     }
     ($sys.setContext(outer), (this.#flags &= ~IN_LISTENER));
     if (hasThrown) this.#afterThrow();
     if (!this.#isAwaited) this.#stopUnreadBody();
-    ((this.#isInFirstJobs = true), $prelude.runJobs(), (this.#isInFirstJobs = false));
+    this.#isInFirstJobs = true;
+    $prelude.runJobs();
+    if (this.#isAwaited) $prelude.reportRejections($sys.engineHasRejections());
+    this.#isInFirstJobs = false;
   }
   #afterThrow() {
     if (!(this.#flags & CURRENT)) return void (this.#flags |= THREW);
@@ -177,8 +185,13 @@ class NodeHTTPResponse {
   }
   #complete(flags) {
     this.#flags |= flags | COMPLETED;
-    [this.#awaitsDrain, this.#held, this.#onabort] = [false, undefined, undefined];
-    this.#connection?.updateHold();
+    [this.#awaitsDrain, this.#onabort] = [false, undefined];
+    (this.#dropHeld(), this.#connection?.updateHold());
+  }
+  #dropHeld() {
+    const held = this.#held;
+    this.#held = undefined;
+    if (held) for (const part of held) if (hasBuffer(part[1])) require("./attached").releaseViews(part[1]);
   }
   #stopUnreadBody() {
     if (this.#flags & ENDED && !this.#ondata) this.#leaveBody(BODY_DONE);
@@ -223,7 +236,8 @@ class NodeHTTPResponse {
     if (!(this.#flags & COMPLETED)) this.onClosed();
     if (this.#flags & ENDED) this.#complete(0);
     this.#flags &= ~CURRENT;
-    this.#connection = this.#held = this.#ondata = this.#onwritable = this.#onabort = undefined;
+    this.#dropHeld();
+    this.#connection = this.#ondata = this.#onwritable = this.#onabort = undefined;
   }
 
   // The request
@@ -291,6 +305,7 @@ class NodeHTTPResponse {
     if (this.#connection.resetIfOverloaded()) return;
     const held = (this.#held ??= []);
     const isCopy = ArrayBuffer.isView(data);
+    if (hasBuffer(data)) require("./attached").holdViews(data);
     for (const piece of isCopy ? copiesOf(data, 0)[0] : [data]) (held.push([before, piece, "", isCopy]), (before = ""));
     held.at(-1)[2] = after;
     this.#heldSize += data.length;
@@ -401,9 +416,11 @@ class NodeHTTPResponse {
     if ((flags & (HOLDS | CLOSED | COMPLETED)) !== HOLDS || (flags & (THREW | ENDED)) === THREW) return false;
     for (const part of held ?? []) {
       const data = part[1];
-      // A buffer that has been detached no longer fits its framing.
-      if (data instanceof Borrowed && (part[1] = dataOf(data.chunk, data.encoding)).length !== data.length)
-        return false;
+      if (!(data instanceof Borrowed)) continue;
+      part[1] = dataOf(data.chunk, data.encoding);
+      if (hasBuffer(data)) require("./attached").releaseViews(data);
+      // Code in the engine can still detach a buffer, which then no longer fits its framing.
+      if (part[1].length !== data.length) return false;
     }
     if (!connection.startResponse(this, this.#isLast)) return false;
     [this.#flags, this.#held] = [(flags & ~HOLDS) | CURRENT, undefined];

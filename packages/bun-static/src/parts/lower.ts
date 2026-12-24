@@ -13,10 +13,12 @@ import {
   type Args,
   type Reg,
 } from "../lower";
-import { OpenLowering, usesTarget } from "../open/lower";
+import { loaderDeclarations } from "../modules/output";
+import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
+  AHEAD,
   boundNames,
   contains,
   HIDDEN,
@@ -34,6 +36,7 @@ import {
 } from "../scope";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
+import { OWN_BODY, SYSTEM_BODY } from "../system";
 import { mayBeDeclared, type Struct } from "./annotations";
 import { breachIn } from "./breaches";
 import { operandsOfCopy } from "./copies";
@@ -64,15 +67,14 @@ const BUILTINS = new Map<unknown, Link>(
 /** The system library goes on with these, with the functions of Math and with ArrayBuffer.isView if the program replaces them. */
 const KEPT_GLOBALS =
   `setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask Promise URL
-  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer`.split(
-    /\s+/,
-  );
+  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer
+  structuredClone`.split(/\s+/);
 /** The prelude is compiled meanwhile, for these values and keys. A part that needs another makes that start again. */
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
   appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasOwn hasPrivateField importModule
-  imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
-  prototypeToExtend readGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
+  leadsOf nextLead swapContext imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
+  prototypeToExtend readGlobal holderOfGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
   METHODS.sent Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
     /\s+/,
@@ -137,12 +139,13 @@ function numberOfNative(name: string) {
   return SYSTEM_NATIVES.get(name)!;
 }
 /** What the classes above ask of a snapshot. */
-export const standInFor = (script: string) =>
+export const standInFor = (script: string, runsScripts = false) =>
   ({
     open: true,
     mixed: true,
     script,
     seesGlobalObject: true,
+    runsScripts,
     realm: globalThis,
     prelude: ofPrelude,
     hasGlobal: (name: string) => name in globalThis,
@@ -156,6 +159,8 @@ export interface Part {
   outline: SharedOutline;
   /** It is of the system library. */
   isSystem: boolean;
+  /** See LIMITS_FROM_DISK. */
+  countsLoops?: boolean;
   textOf(n: Node): string;
   /** See ../constants.ts. */
   constants: Map<Var, string>;
@@ -172,6 +177,8 @@ export interface Part {
   /** For records/: the functions that other parts or the runtime may call, and the links of the variables that those cannot name. */
   exposed: Set<Fn>;
   hidden: Set<string>;
+  /** For --no-function-names. */
+  hidesNames: boolean;
   /** Bun.deepMatch reads private fields. */
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
@@ -188,6 +195,22 @@ export interface Part {
 /** Each operand takes room in the frame until the last one is there. */
 const MAX_JOINED_SUMS = 11;
 
+const [OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES] = [0, 1, 2];
+/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
+function readerOf(fn: Fn, { isSystem, outline }: Part) {
+  let top = fn.node;
+  while (top.parent?.parent) top = top.parent;
+  const name: string = (top.id ?? top.declarations?.[0].id)?.name ?? "";
+  if (name.endsWith("ForCaller") || fn.node.id?.name.endsWith("ForCaller")) return OF_PROGRAM;
+  if (!isSystem) {
+    const isOfLoader = name.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
+    return isOfLoader ? FOR_NATIVE : OF_PROGRAM;
+  }
+  if (!name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support") return FOR_NATIVE;
+  // A module loads later than in Bun, so what it keeps then has to be the original.
+  return fn.node === top || name.endsWith("primordials") ? FOR_NATIVE : OF_BUNS_MODULES;
+}
+
 export class PartLowering extends OpenLowering {
   captured: Var[] = [];
   /** The one that it constructs. */
@@ -200,6 +223,8 @@ export class PartLowering extends OpenLowering {
   modestClosures = new Set<Reg>();
   /** As in "a && b", whose result is only "a" if that is no object. */
   falsyMoves?: Set<RegInstr> = undefined;
+  /** See `readerOf`. */
+  reader: number;
 
   constructor(
     public part: Part,
@@ -207,6 +232,7 @@ export class PartLowering extends OpenLowering {
   ) {
     super(part.snapshot, { fn, root: {} as any, allocates: !!fn.classNode }, 0);
     part.captures.set(fn, (this.captured = this.captures(fn)));
+    this.reader = readerOf(fn, part);
   }
   /** With the fields of flow.ts, so that all have one shape. */
   override newBlock() {
@@ -221,6 +247,7 @@ export class PartLowering extends OpenLowering {
       preds: undefined,
       inShortLoop: false,
       isTight: false,
+      isCounted: !!this.isInCountedLoop,
       scan: undefined,
     };
   }
@@ -334,6 +361,8 @@ export class PartLowering extends OpenLowering {
 
   override get(object: Reg, key: Reg) {
     const [holder, name] = [this.#builtins.get(object), this.#names.get(key)];
+    if (this.part.sealed && !this.part.isSystem && name && this.part.outline.replaced.has("." + String(name)))
+      this.#atRunTime(String(name));
     const code = holder && name && sealedMember(holder, name);
     if (!code) return this.emit("get", [object, key]);
     this.#builtins.set(this.nextReg, code);
@@ -605,7 +634,7 @@ export class PartLowering extends OpenLowering {
     else this.#incoming = params.map((p, n) => this.emit(p === rest ? "rest" : "argument", [], n));
     if (fn.classNode)
       this.if(this.is(this.emit("target"), "undefined"), () =>
-        this.helper("throwNeedsNewFor", this.const(fn.classNode.id ? fn.name : "")),
+        this.helper("throwNeedsNewFor", this.const(fn.classNode.id && !this.part.hidesNames ? fn.name : "")),
       );
     this.receiver = this.checkThis();
     if (this.#coerces) {
@@ -780,7 +809,19 @@ export class PartLowering extends OpenLowering {
     const breach = !this.fn.parent && !this.part.isSystem && breachIn(n);
     if (breach) throw new Error(`the program changes ${breach}, which --sealed does not allow`);
   }
+  isInCountedLoop = false;
   override statement(n: Node, labels?: string[]) {
+    // With nothing in front of it, its head may become that of an outer loop too.
+    if (
+      this.part.countsLoops &&
+      !this.isInCountedLoop &&
+      isCountedLoop(n) &&
+      (n.init || n.right || this.block?.instrs.length)
+    ) {
+      this.isInCountedLoop = true;
+      this.statement(n, labels);
+      return void (this.isInCountedLoop = false);
+    }
     if (n.type === "Progress") return void this.emit("reach", [this.const(new Link("m" + n.after[0]))], n.after[1]);
     const { parent, node } = this.fn;
     const isOfModule = !this.#isInStep && (!parent || (node.module && n !== node.body));
@@ -812,6 +853,8 @@ export class PartLowering extends OpenLowering {
     const n = /^(globalThis|global|self)$/.test(id.name) && id.parent?.object === id ? id.parent : id;
     const { name } = n.property ?? n;
     if (name === "Reflect" && maySeePolyfill(n)) return true;
+    if (n.parent?.operator === "in" && n.parent.right === n && replaced.has(`${name}.${n.parent.left.value}`))
+      return true;
     return replaced.has(name) || (n.parent?.object === n && replaced.has(`${name}.${n.parent.property.name}`));
   }
   /** A function is an object too. Inside of another, just passing it on is too common to be watched. */
@@ -856,7 +899,7 @@ export class PartLowering extends OpenLowering {
     const { parent, node, scope } = this.fn;
     const { operator, left, callee } = n.expression ?? {};
     if (this.part.isSystem || callee?.name === "__later") return callee ? UNRELATED : DECLARATION;
-    if (callee && syncedImport(n.expression)) return UNRELATED;
+    if ((callee && syncedImport(n.expression)) || n.label?.name === AHEAD) return UNRELATED;
     if (node.async || n.kind?.includes("using") || (parent && scope.vars.values().some(v => v.refs.length)))
       return UNTRIED;
     if (n.declarations && !n.declarations[0].init) return UNRELATED;

@@ -11,13 +11,14 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
-/** Closing makes an error for each at once, and those have to fit into a heap that is nearly full. */
-const MAX_WAITING = 2 ** 17;
+/** Of requests that wait. Closing makes an error for each at once, and those have to fit into the heap. That always has room for some. */
+const areTooMany = count => count > 2 ** 17 && !$prelude.hasFreeKilobytes(2 * count);
 const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
 const corkable = new Set();
 $prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
+$prelude.hooks.mayCork?.();
 
 class NodeHTTPServerSocket {
   #server;
@@ -85,7 +86,8 @@ class NodeHTTPServerSocket {
     [this.#socket, this.#isIdle] = isSecure ? [channel.below, false] : [channel, true];
     [this.#server, this.#handle, this.#channel] = [server, handle, channel];
     handle.channel = channel.owner = this;
-    [this.#socket.watch.context, this.#socket.drainsOnReset] = [undefined, false];
+    this.#socket.watch.context = $optional("./module-graphs")?.contextOfOwner(this.#socket);
+    this.#socket.drainsOnReset = false;
     this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
     (channel.hold(false), this.updateHold(), corkable.add(this), $sys.markFramed(channel.fd, true));
   }
@@ -129,8 +131,8 @@ class NodeHTTPServerSocket {
   }
   onData(bytes) {
     this.#read(bytes);
-    // Before any other input, which may be that of a client in this process.
-    if (this.#closing) ($prelude.runJobs(), this.#reportClose());
+    // Before any other input, which may be that of a client in this process. It is a task in Bun, and so may not follow a fatal error.
+    if (this.#closing && ($prelude.runJobs(), !$prelude.hasFailed() && !$prelude.engineLeads())) this.#reportClose();
   }
   #read(bytes) {
     const handle = this.#handle;
@@ -388,7 +390,8 @@ class NodeHTTPServerSocket {
     this.#channel.close(resets);
     this.#closeError = errno;
     this.#closing = this.#release();
-    $prelude.soon(() => this.#reportClose());
+    const report = () => this.#reportClose();
+    $prelude.engineLeads() ? require("./mail").postOwn(report) : $prelude.soon(report);
   }
   #reportClose() {
     const responses = this.#closing;
@@ -492,7 +495,7 @@ class NodeHTTPServerSocket {
     if (!this.#waiting.length) return false;
     const sheddings = $prelude.shedLoad();
     if (!this.isCrowded) this.#sheddings = sheddings;
-    const isOverloaded = sheddings !== this.#sheddings || this.#waiting.length > MAX_WAITING;
+    const isOverloaded = sheddings !== this.#sheddings || areTooMany(this.#waiting.length);
     return isOverloaded && $sys.mayResetClients() && (this.#finish(0, true), true);
   }
   pauseBody(isPaused) {
@@ -553,7 +556,8 @@ class NodeHTTPServerSocket {
   isRequestTimedOut(forHead, forAll) {
     if (this.closed || this.#isDetached || this.#hasTimedOut || !this.#since) return false;
     const age = $prelude.clock(1) - this.#since;
-    return (this.#hasTimedOut = (forHead >= 1 && !this.#hasHead && age > forHead) || (forAll >= 1 && age > forAll));
+    const isOver = timeout => timeout >= 1 && age > timeout && !$sys.wasKeptWaiting(this.fd, timeout);
+    return (this.#hasTimedOut = (!this.#hasHead && isOver(forHead)) || isOver(forAll));
   }
   setRawReads(isOn) {
     this.#passesReads = isOn;
@@ -600,7 +604,7 @@ class NodeHTTPServerSocket {
 function isQueueOverloaded(state) {
   const [count, sheddings] = [state.outgoing.length, $prelude.shedLoad()];
   if (count <= 2) state.sheddings = sheddings;
-  return (sheddings !== state.sheddings || count > MAX_WAITING) && $sys.mayResetClients();
+  return (sheddings !== state.sheddings || areTooMany(count)) && $sys.mayResetClients();
 }
 
 const isolated = callback => error => {

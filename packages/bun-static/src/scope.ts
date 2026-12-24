@@ -76,6 +76,9 @@ export interface PrivateName {
   own?: Node;
 }
 
+/** The label of a statement that runs a CommonJS file ahead of its place in a bundle. */
+export const AHEAD = "__ahead";
+
 export const isFunction = (n: Node) =>
   n?.type === "ArrowFunctionExpression" || n?.type === "FunctionExpression" || n?.type === "FunctionDeclaration";
 export const isAwait = (n: Node) => n.type === "AwaitExpression" || n.await || n.kind === "await using";
@@ -682,7 +685,9 @@ const ONLY_CALLS = /^(some|every|find\w*|map|flatMap|filter|reduce|sort|replace)
 
 /** Creates each hoisted function as late as possible, so that it can copy what it captures. */
 function sinkFunctions(scope: Scope) {
-  const declared = scope.functions;
+  // Of several with one name, the last counts.
+  const last = new Map(scope.functions.map(f => [f.id.v, f]));
+  const declared = scope.functions.filter(f => last.get(f.id.v) === f);
   if (!declared.length) return;
   const statements: Node[] = scope.node.cases ? [] : (scope.node.body.body ?? scope.node.body);
   const needs = new Map<Node, Node[]>();
@@ -705,6 +710,12 @@ function sinkFunctions(scope: Scope) {
   for (const f of declared) place(f, scope.node.end + 1);
 }
 
+/** A call by which the loader uses a function of the prelude. It does without that where the engine runs it. */
+export function loaderCall({ type, expression: call }: Node): Node | undefined {
+  const holder = type === "ChainExpression" && call.callee?.object;
+  if (holder?.name === "__later" && !holder.v && /^(leadsOf|nextLead|swapContext)$/.test(call.callee.property.name))
+    return call;
+}
 /** The assignment in a call that `withNamespaces` has made of an import. */
 export const syncedImport = ({ callee, arguments: args }: Node) =>
   callee?.object?.name === "__later" &&

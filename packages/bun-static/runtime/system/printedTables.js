@@ -62,7 +62,7 @@ function columnsOf(printer, table, names, items) {
 
 function printTable(printer, table, names) {
   if ($prelude.isHost(table)) throw NEEDS_ENGINE;
-  const items = typeof table[Symbol.iterator] === "function" ? [...table] : undefined;
+  const items = typeof $iteratorForCaller(table) === "function" ? $itemsForCaller(table) : undefined;
   if (!items) ordinary(table);
   const columns = columnsOf(printer, table, names, items);
   const rule = joint => columns.map(column => "─".repeat(column.width + 2)).join(joint);

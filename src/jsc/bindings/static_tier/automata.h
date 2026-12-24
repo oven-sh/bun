@@ -5,16 +5,16 @@
 // A move says which earlier way each one comes from, and what that has captured. A search notes those origins, and follows them back from its match.
 // The body of a lookaround has states of its own. A few lookaheads at a time go along with the search. For any other, it stops and asks.
 
-// All automata share one mapping, in blocks. An Address counts its units.
-typedef u16 Address;
+// All automata share one mapping, in blocks. A Spot is an address there, and counts its units.
+typedef u16 Spot;
 constexpr u64 ADDRESS_UNIT = 32, AUTOMATA_SIZE = ADDRESS_UNIT << 16, AUTOMATON_BLOCK = 1024, MAX_AUTOMATON = AUTOMATA_SIZE / 4;
 static P automata_room;
 template<typename T> INLINE T* at_address(u64 address) { return (T*)(automata_room + ADDRESS_UNIT * address); }
-INLINE Address address_of(const void* p) { return ((P)p - automata_room) / ADDRESS_UNIT; }
+INLINE Spot address_of(const void* p) { return ((P)p - automata_room) / ADDRESS_UNIT; }
 // The first blocks have the automaton of each.
-INLINE std::span<Address> owners_of_blocks(void) { return { at_address<Address>(0), AUTOMATA_SIZE / AUTOMATON_BLOCK }; }
+INLINE std::span<Spot> owners_of_blocks(void) { return { at_address<Spot>(0), AUTOMATA_SIZE / AUTOMATON_BLOCK }; }
 // They are cleared. Null if there is no room. Without an owner, they are for a new automaton.
-static P take_blocks(u64 size, Address owner) {
+static P take_blocks(u64 size, Spot owner) {
   if (!automata_room) automata_room = map_room(AUTOMATA_SIZE);
   auto owners = owners_of_blocks();
   auto first = std::search_n(owners.begin() + owners.size_bytes() / AUTOMATON_BLOCK, owners.end(), size / AUTOMATON_BLOCK, 0);
@@ -25,11 +25,11 @@ static P take_blocks(u64 size, Address owner) {
 
 struct TableMove {
   // In place of a state. With the second, the origins are a LookQuestion. With the last two, the first way has come to its end.
-  enum : Address { UNKNOWN, ASKS, GIVES_UP, FAILS, DOUBTS, MATCHES };
+  enum : Spot { UNKNOWN, ASKS, GIVES_UP, FAILS, DOUBTS, MATCHES };
   // In place of origins: each way keeps its place and captures nothing, or there is none but the search for a start.
   // Origins are at an even address if only the last of several such moves in a row matters.
-  enum : Address { UNCHANGED = 1, IDLE = 3 };
-  Address next, origins;
+  enum : Spot { UNCHANGED = 1, IDLE = 3 };
+  Spot next, origins;
 };
 // The move depends on whether the body of a LOOK matches.
 struct LookQuestion { TableMove answers[2]; u16 look; };
@@ -37,9 +37,9 @@ struct LookQuestion { TableMove answers[2]; u16 look; };
 struct Origin { u16 way, saves; };
 constexpr u16 NEW_WAY = 0xffff;
 // What is made only once for the same words, in a tree by the bits of their hash. A state has its moves behind this, and then the words. Origins are the words.
-struct Unique { Address children[2]; u16 length; Address loop; };
+struct Unique { Spot children[2]; u16 length; Spot loop; };
 // The characters with which a state leads to itself, as "re_skip" takes them, and the origins of that move.
-struct SelfLoop { u8 members[48]; Address origins; };
+struct SelfLoop { u8 members[48]; Spot origins; };
 
 struct Automaton {
   using enum PatternStep::Kind;
@@ -51,7 +51,7 @@ struct Automaton {
   i64 reach;
   static constexpr i64 SHORT_REACH = 256, FULL_REACH = 1l << 40;
   // The first states of a search and of a sticky one, by the letter in front.
-  Address starts[2];
+  Spot starts[2];
   // The sieve is used while this is positive. It goes by how far that gets.
   i32 luck;
   u32 races;
@@ -64,7 +64,7 @@ struct Automaton {
   PatternStep* steps;
   Letters* sets;
   u32 step_count;
-  Address states, origins;
+  Spot states, origins;
   // The rest of its latest blocks, and the size of all.
   P room, end_of_room;
   u64 size;
@@ -86,7 +86,7 @@ struct Automaton {
     }
     return std::exchange(room, room + bytes);
   }
-  template<typename T> T* make(Address& address, u64 count = 1) {
+  template<typename T> T* make(Spot& address, u64 count = 1) {
     if (LIKELY(address)) return at_address<T>(address);
     P made = allocate(count * sizeof(T));
     return address = made ? address_of(made) : 0, (T*)made;
@@ -117,14 +117,14 @@ struct Automaton {
     return wide_letters[at];
   }
 
-  static TableMove* moves_of(Address at) { return (TableMove*)(at_address<Unique>(at) + 1); }
+  static TableMove* moves_of(Spot at) { return (TableMove*)(at_address<Unique>(at) + 1); }
   // The first has the letter that has been read, and these. Then come the states of the lookaheads that are under way, and the ways.
   // A way is its step, and above that the number of the word with the lookahead that it depends on, or 0.
   enum { IN_LOOK = 256, BACKWARD = 512, NEGATED = 1024, FIRST_WAY = 4 };
-  std::span<u16> words_of(Address at) { return { (u16*)(moves_of(at) + letter_count), at_address<Unique>(at)->length }; }
-  static Origin* origins_at(Address at) { return (Origin*)(at_address<Unique>(at) + 1); }
+  std::span<u16> words_of(Spot at) { return { (u16*)(moves_of(at) + letter_count), at_address<Unique>(at)->length }; }
+  static Origin* origins_at(Spot at) { return (Origin*)(at_address<Unique>(at) + 1); }
   // Or 0 if there is no room. A new one may have to be at an even or an odd address.
-  Address find(Address* link, std::span<const u16> words, u64 gap, std::optional<B> is_odd = {}) {
+  Spot find(Spot* link, std::span<const u16> words, u64 gap, std::optional<B> is_odd = {}) {
     u64 hash = 0;
     for (u16 word : words) hash = (std::rotl(hash, 5) + word + 1) * 0x9e3779b97f4a7c15;
     for (Unique* known; *link; link = known->children + (hash >> 63), hash *= 2)
@@ -136,21 +136,21 @@ struct Automaton {
     return *link = address_of(made);
   }
   // Fills in the first word.
-  Address find_state(std::span<u16> words, u32 kind, u32 letter) {
+  Spot find_state(std::span<u16> words, u32 kind, u32 letter) {
     words[0] |= kind | (std::ranges::any_of(words.subspan(FIRST_WAY), [&](u16 way) { return steps[way % PatternGraph::MAX_STEPS].needs_context; }) ? contexts[letter] : 0);
     return find(&states, words, letter_count * sizeof(TableMove));
   }
-  [[gnu::noinline, gnu::cold]] Address learn_start(Address& table, u16 step, u32 kind, u32 letter) {
-    Address* all = credit < 0 ? 0 : make<Address>(table, letter_count);
+  [[gnu::noinline, gnu::cold]] Spot learn_start(Spot& table, u16 step, u32 kind, u32 letter) {
+    Spot* all = credit < 0 ? 0 : make<Spot>(table, letter_count);
     u16 words[FIRST_WAY + 1] {};
     words[FIRST_WAY] = step;
     return all ? all[letter] = find_state(words, kind, letter) : 0;
   }
-  ALWAYS_INLINE Address start(Address& table, u16 step, u32 kind, u32 letter) {
-    return (LIKELY(table) ? at_address<Address>(table)[letter] : 0) ?: learn_start(table, step, kind, letter);
+  ALWAYS_INLINE Spot start(Spot& table, u16 step, u32 kind, u32 letter) {
+    return (LIKELY(table) ? at_address<Spot>(table)[letter] : 0) ?: learn_start(table, step, kind, letter);
   }
   // Also after the state has got a new move.
-  [[gnu::noinline, gnu::cold]] SelfLoop* learn_loop(Address at, Address origins) {
+  [[gnu::noinline, gnu::cold]] SelfLoop* learn_loop(Spot at, Spot origins) {
     SelfLoop* loop = credit < 0 ? 0 : make<SelfLoop>(at_address<Unique>(at)->loop);
     if (!loop) return 0;
     for (u32 c = 0; c < 256; c++)
@@ -181,7 +181,7 @@ class MoveFinder {
   u32 sides[2];
   // The lookaheads that are still under way behind the letter, from 1 on. A way's condition is the number of one, or one of these.
   static constexpr i32 HOLDS = 0, IS_BROKEN = -1;
-  struct Lookahead { Address now; B is_negated; B operator==(const Lookahead&) const = default; } lookaheads[FIRST_WAY];
+  struct Lookahead { Spot now; B is_negated; B operator==(const Lookahead&) const = default; } lookaheads[FIRST_WAY];
   u32 lookahead_count = 0, count = 0, save_count = 0, depth = 0;
   // No later way matters once one is done, or once the move has turned out to be this.
   B is_over = false;
@@ -219,11 +219,11 @@ class MoveFinder {
   }
   // These three return a condition.
   i32 ask(u32 look) {
-    Address question = 0;
+    Spot question = 0;
     if (a.make<LookQuestion>(question)) at_address<LookQuestion>(question)->look = look;
     return end_with({ question ? TableMove::ASKS : TableMove::UNKNOWN, question }), IS_BROKEN;
   }
-  i32 advance(Address now, B is_negated) {
+  i32 advance(Spot now, B is_negated) {
     if (!now) return end_with({}), IS_BROKEN;
     TableMove* move = a.moves_of(now) + letter;
     for (Answers own;;) {
@@ -272,7 +272,7 @@ class MoveFinder {
     }
   }
   // Or 0 if there is no room.
-  Address find_origins(void) {
+  Spot find_origins(void) {
     B is_unchanged = true, is_repeatable = true;
     for (u32 n = 0; n < count; n++) {
       auto& [from, list] = origins[n];
@@ -285,7 +285,7 @@ class MoveFinder {
     return a.find(&a.origins, { (u16*)origins, 2 * count + save_count }, 0, !is_repeatable);
   }
   // It keeps the lookaheads that a way depends on, in the order of the ways.
-  Address find_state(B searches) {
+  Spot find_state(B searches) {
     u32 numbers[FIRST_WAY] {}, kept = 0;
     std::fill_n(words, FIRST_WAY, 0);
     for (u16& next : std::span(words + FIRST_WAY, count)) {
@@ -315,7 +315,7 @@ class MoveFinder {
   }
 public:
   // It stays unknown if there is no room.
-  [[gnu::noinline]] static TableMove find(Automaton& a, Address from, u32 letter, const Answers& answers) {
+  [[gnu::noinline]] static TableMove find(Automaton& a, Spot from, u32 letter, const Answers& answers) {
     return MoveFinder(a, answers, a.words_of(from)[0], letter).find(a.words_of(from));
   }
 };
@@ -343,30 +343,30 @@ template<typename Unit> class AutomatonSearch {
   ALWAYS_INLINE u32 peek(i64 at, B is_backward) { return read(at, is_backward); }
 
   // Whether the body matches, as the last move.
-  ALWAYS_INLINE Address look(PatternStep& step, i64 at) {
+  ALWAYS_INLINE Spot look(PatternStep& step, i64 at) {
     B is_backward = step.is_backward;
-    Address now = a.start(step.starts, step.other, a.IN_LOOK | is_backward * a.BACKWARD, peek(at, !is_backward));
+    Spot now = a.start(step.starts, step.other, a.IN_LOOK | is_backward * a.BACKWARD, peek(at, !is_backward));
     // The lookarounds inside this one use up the same patience.
     i64 count = 0;
     for (; now > TableMove::MATCHES && patience > 0; patience--, count++) {
       i64 here = at;
       u32 letter = read(at, is_backward);
-      Address next = a.moves_of(now)[letter].next;
+      Spot next = a.moves_of(now)[letter].next;
       now = LIKELY(next > TableMove::ASKS) ? next : decide(now, letter, here).next;
     }
     return a.until_race -= count, now > TableMove::MATCHES ? +TableMove::GIVES_UP : now;
   }
   // For a move that is unknown or asks.
-  [[gnu::noinline]] TableMove decide(Address now, u32 letter, i64 at) {
+  [[gnu::noinline]] TableMove decide(Spot now, u32 letter, i64 at) {
     Answers answers;
     for (TableMove* move = a.moves_of(now) + letter;;) {
       if (UNLIKELY(move->next == TableMove::UNKNOWN)) {
         if (a.credit < 0 || (*move = MoveFinder::find(a, now, letter, answers)).next == TableMove::UNKNOWN) return { TableMove::GIVES_UP };
-        if (Address loop = at_address<Unique>(now)->loop; loop && move->next == now) a.learn_loop(now, at_address<SelfLoop>(loop)->origins);
+        if (Spot loop = at_address<Unique>(now)->loop; loop && move->next == now) a.learn_loop(now, at_address<SelfLoop>(loop)->origins);
       }
       if (move->next != TableMove::ASKS) return *move;
       LookQuestion& question = *at_address<LookQuestion>(move->origins);
-      Address answer = answers.count < answers.MOST ? look(a.steps[question.look], at) : +TableMove::GIVES_UP;
+      Spot answer = answers.count < answers.MOST ? look(a.steps[question.look], at) : +TableMove::GIVES_UP;
       if (answer != TableMove::MATCHES && answer != TableMove::FAILS) return { TableMove::GIVES_UP };
       answers.all[answers.count++] = { question.look, answer == TableMove::MATCHES }, move = question.answers + (answer == TableMove::MATCHES);
     }
@@ -393,8 +393,8 @@ template<typename Unit> class AutomatonSearch {
     return at = i64_min(at, last), at + splits_pair(at);
   }
   // The position behind the characters with which a state goes on making this move.
-  [[gnu::noinline]] i64 skip(Address now, Address origins, i64 at) {
-    Address known = at_address<Unique>(now)->loop;
+  [[gnu::noinline]] i64 skip(Spot now, Spot origins, i64 at) {
+    Spot known = at_address<Unique>(now)->loop;
     SelfLoop* loop = known ? at_address<SelfLoop>(known) : a.learn_loop(now, origins);
     return !loop || loop->origins != origins || at >= limit ? at : (sizeof(Unit) == 1 ? re_skip : re_skip_wide)((P)loop->members, (P)units, at, i64_min(length, limit));
   }

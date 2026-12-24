@@ -3,7 +3,7 @@
 
 #define OPERATIONS(X) \
   X(Const) X(Parameters) X(Mark) X(Get) X(Set) X(Slot) X(Frame) X(Invoke) X(Jump) X(Branch) X(Switch) X(Select) X(Return) X(Oops) \
-  X(Load) X(Load8Z) X(Load8S) X(Load16Z) X(Load16S) X(Store) X(Store8) X(Store16) \
+  X(Load) X(LoadCell) X(LoadSlots) X(LoadData) X(Load8Z) X(Load8S) X(Load16Z) X(Load16S) X(Store) X(StoreCell) X(Store8) X(Store16) \
   X(Equal) X(NotEqual) X(Below) X(LessThan) X(LessEqual) X(GreaterThan) X(GreaterEqual) \
   X(Trunc) X(ZExt32) X(SExt32) X(DToI) X(IToD) X(FloatToDouble) X(DoubleToFloat) X(Floor) X(Ceil) X(FTrunc) \
   X(Add) X(Sub) X(Mul) X(Div) X(Mod) X(BitAnd) X(BitOr) X(BitXor) X(Shl) X(SShr) X(ZShr) X(Clz) X(BitwiseCast) X(Abs) X(Sqrt) \
@@ -35,6 +35,9 @@ constexpr bool is_comparison(Op op) { return op >= Equal && op <= GreaterEqual; 
 
 // Ranges are unsigned. A bound from HUGE_BOUND on is not exact: the lower one stays there, and the upper one is infinite.
 constexpr double HUGE_BOUND = 0x1p52, WORD = 0x1p32, ENDLESS = INFINITY;
+// As in layout.h.
+constexpr int ADDRESS_BITS = 36;
+constexpr double BOX = u64(1) << ADDRESS_BITS;
 constexpr int MAX_DEPTH = 200;
 struct Range {
   double min = 0, max = ENDLESS;
@@ -79,7 +82,7 @@ struct Value : Subject, Range, Bounds {
   // It keeps no more alive if it is computed where it is used. So a number is only boxed on the ways that need that.
   bool floats() const { return integer || (a && (!b || b->op == Const || max == 1) && op != Div && op != Mod); }
   // Whether it is a number that has been boxed here.
-  bool is_box() const { return op == Add && min == WORD; }
+  bool is_box() const { return op == Add && min == BOX; }
   void bound(Bounds to) {
     if (kind == 'w' ? to.low >= -WORD / 2 && to.high < WORD / 2 : to.is_exact()) low = to.low, high = to.high;
   }
@@ -196,7 +199,7 @@ class Values {
     if (op == NotEqual && a->is_exact() && b->text == "-9223372036854775808") return constant('w', 1);
     // An integer that has only been boxed to be compared with a constant.
     if (Value* boxed = op == Equal && a->is_box() && b->op == Const && b->min == HUGE_BOUND ? integer_in(a->a->a) : nullptr)
-      if (double other = std::bit_cast<double>(b->bits - u64(WORD)); other && is_integer(other, -WORD / 2, WORD / 2 - 1))
+      if (double other = std::bit_cast<double>(b->bits - u64(BOX)); other && is_integer(other, -WORD / 2, WORD / 2 - 1))
         return spared++, make(op, boxed, constant('i', other));
     if (a == b && op != BitAnd) return constant('w', op == Equal);
     double n = b->min;
@@ -217,7 +220,7 @@ class Values {
     } else if (op == BitwiseCast) {
       if (a->op == op) return spared++, a->a;
       // A constant that is a boxed number.
-      if (a->kind == 'i' && a->op == Sub && a->b->number == WORD && a->a->op == Const && a->a->min >= WORD) return constant('d', a->a->bits - u64(WORD));
+      if (a->kind == 'i' && a->op == Sub && a->b->number == BOX && a->a->op == Const && a->a->min >= BOX) return constant('d', a->a->bits - u64(BOX));
     } else if (op == Add || op == Sub) {
       if (a->b == b && a->op == (op == Add ? Sub : Add)) return a->a;
     } else if (op == GreaterEqual) {
@@ -246,7 +249,7 @@ class Values {
     Value* v = intern(op, kind_of(op, a->kind), a, b).first;
     if (is_comparison(op)) v->bound({0, v->max = 1});
     // A boxed number.
-    else if (op == Add && v->kind == 'i' && a->op == BitwiseCast && b->number == WORD) v->min = WORD;
+    else if (op == Add && v->kind == 'i' && a->op == BitwiseCast && b->number == BOX) v->min = BOX;
     else if (a->kind == 'w' || a->kind == 'i') {
       v->bound(bounds_of(op, *a, *(b ?: a)));
       if (op == ZExt32) v->max = WORD - 1;
@@ -264,7 +267,8 @@ public:
     if (!is_new) return v;
     char* copy = (char*)arena.take(text.size());
     v->text = {copy, std::ranges::copy(text, copy).out};
-    if (text.starts_with('@')) return v->min = links.min, v->max = links.max, v;
+    // With a sign, it may be a shape.
+    if (text.starts_with('@')) return v->min = links.min, v->max = text[1] == '+' ? UINT32_MAX : links.max, v;
     bool is_negative = text.starts_with('-');
     auto [end, error] = std::from_chars(text.data() + is_negative, text.data() + text.size(), v->bits);
     if (error != std::errc() || end != text.data() + text.size()) return v;
@@ -290,8 +294,8 @@ public:
     if (v->op == IToD) return v->a->kind == 'i' ? v->a : nullptr;
     return is_integer(v->number, 1 - 0x1p53, 0x1p53 - 1) && (v->number || !std::signbit(v->number)) ? constant('i', v->number) : nullptr;
   }
-  Value* box(Value* number) { return make(Add, make(BitwiseCast, number), constant('i', WORD)); }
-  Value* unbox(Value* v) { return make(BitwiseCast, make(Sub, v, constant('i', WORD))); }
+  Value* box(Value* number) { return make(Add, make(BitwiseCast, number), constant('i', BOX)); }
+  Value* unbox(Value* v) { return make(BitwiseCast, make(Sub, v, constant('i', BOX))); }
   Value* make(Op op, Value* a, Value* b = nullptr) { return simpler(op, a, b) ?: plain(op, a, b); }
 };
 

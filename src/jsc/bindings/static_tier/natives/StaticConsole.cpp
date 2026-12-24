@@ -31,6 +31,8 @@ static String consoleFrames(StringView stack, bool hasColors)
 // For the message of a failed assertion: the text and whether lines were skipped. Undefined if it is too long.
 static Value consoleDifference(StringView actual, StringView expected, bool byLines, bool ignoresCommas, std::string green, std::string red, std::string white, std::string blue)
 {
+    if (!WTF::isValidCapacityForVector<char16_t>(std::max(actual.length(), expected.length())))
+        return {};
     auto first = actual.upconvertedCharacters(), second = expected.upconvertedCharacters();
     auto spanOf = [](const std::string& color) { return Span<char> { color.data(), color.size() }; };
     Value result;

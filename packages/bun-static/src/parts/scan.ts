@@ -59,13 +59,13 @@ export const HELPERS: [RegExp, RegExp][] = [
     /^\(fn,res,err\)=>\(\)=>\{if\(fn\)try\{res=fn\(fn=0\);\}catch\(e\)\{err=\[e\];\}if\(err\)throwerr\[0\];returnres;\}$/,
   ],
   [/^__commonJS\d*$/, /^\(cb,(mod\)=>\(\)=>(\(mod\|\||\{if\(!mod\)try\{)cb\(|file,mod\)=>\(parent=null\))/],
-  [/^__export\d*$/, /^\(target,all\)=>\{for\(varnameinall\)__defProp\(target,name,\{get:all\[name\],/],
+  [/^__export\d*$/, /^\(target,all(,isOpen)?\)=>\{for\(varnameinall\)__defProp\(target,name,\{get:all\[name\],/],
   [/^__exportCjs\d*$/, /^\(target,getters,setters\)=>\{for\(varnameingetters\)__defProp\(target,name,\{get:/],
 ];
 const [ESM, COMMON_JS, EXPORT] = HELPERS.keys();
 const TOP_LEVEL_AWAIT = ["beginTopLevel", "endTopLevel", "rejectModule", "runParts"];
 /** The values of the prelude that it may find a use of, besides BigInts. */
-export const FOUND_VALUES = [...TOP_LEVEL_AWAIT, "ownStack", "importMeta", "__evalIn"];
+export const FOUND_VALUES = [...TOP_LEVEL_AWAIT, "ownStack", "hasRealStack", "importMeta", "__evalIn"];
 /** As bundle.ts writes one. */
 const IMPORT = /^(?:\(m=>\(\{\.\.\.m,default:m\}\)\)\()?__module\("([^"]+)"\)\)?(?:\.([\w$]+))?$/;
 
@@ -204,6 +204,9 @@ export function scan(source: string, from: number, to: number, impostors: string
         if (n.operator === "delete" && (n.argument.expression ?? n.argument).property?.name === "stack")
           values.add("ownStack");
         break;
+      case "BinaryExpression":
+        if (n.operator === "in" && n.left.value === "stack") values.add("hasRealStack");
+        break;
       case "ThisExpression":
         return void (usesThis = true);
       case "MetaProperty":
@@ -315,8 +318,10 @@ export function scan(source: string, from: number, to: number, impostors: string
   function declarator(d: Node, kind: string) {
     const [{ name }, { init }] = [d.id, d];
     const isImport = name && init && noteImport(name, d, init);
+    // It gives the prototype of namespaces (loader.ts), and runs none of the program's code.
+    const isOurs = name === "__aboveExports";
     // The modules of library.ts cannot see the program.
-    if (!isImport && !d.id.elements?.[0]?.name?.startsWith("__compiled_")) noteRunning(d);
+    if (!isImport && !isOurs && !d.id.elements?.[0]?.name?.startsWith("__compiled_")) noteRunning(d);
     for (const id of boundNames(d.id)) declare(id.name, kind, name ? d : id);
     if (name && !init && kind === "var") tell("bare", name, true);
     if (name && init && !isImport) tell("define", name, claimant.claimOf(init));
@@ -336,7 +341,7 @@ export function scan(source: string, from: number, to: number, impostors: string
     if (!name || !init || kind.includes("using")) return;
     const constant = literal(init);
     if (constant && survivesJSON(constant.value)) hope(name, d, "dropped", { kind: "constant", ...constant });
-    else if (isInert(init)) lazily(name, d);
+    else if (isOurs || isInert(init)) lazily(name, d);
   }
 
   let previous: Node | undefined;

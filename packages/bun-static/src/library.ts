@@ -22,6 +22,8 @@ export const OPEN_PRELUDE = files(
 /** Bun also has its own versions of a few packages. */
 const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|vercel_fetch|utf-8-validate";
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
+/** The build cannot see what that code spells, and it seldom sets one. So only loops and recursions check, where that costs next to nothing. */
+export const LIMITS_FROM_DISK = "/* Disk code may set a time limit. */";
 export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =
@@ -61,6 +63,8 @@ export const evaluates = (text: ProgramText) =>
   text.has(
     /(?<![\w$.])(eval[()]|__evalIn|extends Function\b|Function(\((?!"return this")|\.apply\([^,)]*,))|[^=!]= (Function|eval)[,;]/,
   );
+/** The same, or a script of node:vm that has the program's built-ins. */
+export const runsText = (text: ProgramText) => evaluates(text) || text.has(/\b(runInThisContext|compileFunction)\b/);
 /** Whether it gets hold of a constructor of functions, other than to look at it. */
 export const mayEvaluate = (text: ProgramText) =>
   evaluates(text) ||
@@ -68,6 +72,13 @@ export const mayEvaluate = (text: ProgramText) =>
     /Function(?<=([^=!]=|[?:(,]|\|\||=>|return|new) ?([a-z_$][\w$]*\.)?Function)(?<!\btype: Function)([,;)]| :|$|\((?!"return this"))/m,
   ) ||
   text.has(/\.constructor\b(?!\.)(?<=(\{\s*|\b(async|function)\b[^{}]{0,30}\{[^{}]{0,30})\}\)*\.constructor)/);
+/** The paths and keys of that table in runtime/protocol.js. */
+export const MIRRORED = () =>
+  /MIRRORED = `([^`]*)/
+    .exec(readFileSync(ownFile("../runtime/protocol.js"), "utf8"))![1]
+    .split(/(?<!\\)\n/)
+    .map(line => line.split(":"))
+    .flatMap(([paths, keys]) => paths.split(" ").map((path): [string, string[]] => [path, keys.match(/\w+/g) ?? []]));
 /** The Unicode properties that a pattern can have which is made at run time. */
 export const propertiesIn = (text: ProgramText) => text.all(/\\[pP]\{([\w=]+)\}/g).slice(0, 64);
 /** A system library that has this needs runtime/open/hashes.js. */
@@ -102,7 +113,7 @@ export const postsMessages = (text: ProgramText) =>
 /** See static_tier/gifts.h. */
 export const takesGifts = (text: ProgramText) =>
   text.has(/"(bun|node):sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||
-  (text.has(/\.(json|bytes|arrayBuffer)\(\)/) &&
+  (text.has(/\.(json|bytes|arrayBuffer|formData)\(\)/) &&
     text.has(/\b(fetch\(|new (Response|Request|Blob)\b|Bun\.s(erve|pawn|3))/)) ||
   giversOfBun(text).length > 0;
 
@@ -211,7 +222,7 @@ export function replaceInCode(source: string, pattern: RegExp, replace: (...matc
 }
 
 /** Puts the modules that a bundle uses in front of it, where the build initializes them. */
-export function withCompiledModules(source: string) {
+export function withCompiledModules(source: string, readsDisk = false) {
   const identifier = (name: string) => `__compiled_${name.replace(/\W/g, "_")}`;
   const used = new Set<string>();
   const rest = replaceInCode(source, COMPILED_MODULES, (call, id) => {
@@ -229,6 +240,11 @@ export function withCompiledModules(source: string) {
     .replace(/^ *\/[/*].*/gm, "");
   let code = `const support = once(module => {${support}})();\n`;
   for (const name of all) code += `const ${identifier(name)} = once(module => {\n${translate(name, load)}\n});\n`;
+  // Other code may change the engine's versions.
+  if (readsDisk || NAMES_VM.test(source) || /(?<![\w$])(eval\b|Function\((?!"return this"))/.test(source))
+    for (const name of all)
+      if (name.startsWith("node/"))
+        code += `__annotations.own("${name.replace("/", ":").replace(".", "/")}", ${load(name)});\n`;
   // The program's top level may have variables with these names.
   const globals = [...new Set(code.match(/(?<![\w.$"])\w+/g))].filter(
     name => Object.hasOwn(globalThis, name) && !/^(undefined|NaN|Infinity|self|on\w+)$/.test(name),

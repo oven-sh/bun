@@ -1,3 +1,7 @@
+/** A module may first be used inside a Bun.ModuleGraph, which must not own what it makes for everyone. */
+function $newForAll(C, options) {
+  return $prelude.outsideContexts(() => new C(options));
+}
 /** Makes members of a module that get their values when they are first read. */
 function $lazyMembers(exports, keys, valueOf) {
   for (const key of keys) {
@@ -18,6 +22,53 @@ function $lazyMembers(exports, keys, valueOf) {
 function $isClusterWorker() {
   return !!($sys.startupVariable("NODE_UNIQUE_ID") || process.env.NODE_UNIQUE_ID);
 }
+/** They take their proxies when their modules are imported, and the program may remove the variables before it uses those. */
+function $makeGlobalAgents() {
+  for (const id of "http https".split(" ")) {
+    const proxy = $sys.startupVariable(id + "_proxy") || $sys.startupVariable(id.toUpperCase() + "_PROXY");
+    if (proxy && $prelude.isImported(id)) $prelude.knownModule(id)?.globalAgent;
+  }
+}
+/** Those of contexts.js, once that is loaded. */
+var $tlsDefaults;
+/** The last of the objects of MIRRORED in protocol.js that have been loaded. Each has the one before. */
+var $mirrored;
+/** Which of those the engine may have: "sockets" or "all". The others stay ordinary objects, which are faster. */
+var $wantedMirrors;
+/** The exports of mirrors.js. */
+var $mirrors;
+function $mirror(path, o, keys, first, load) {
+  $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
+  if ($wantedMirrors) $startMirrors($wantedMirrors);
+}
+function $startMirrors(wanted) {
+  $wantedMirrors = wanted;
+  for (let it = $mirrored; it; it = it.earlier)
+    if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
+}
+function $takeMirrored(path, key, d) {
+  if (path === "start") return $startMirrors(key);
+  if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
+  // A program may only have "fetch".
+  if (d && "setting" in d) {
+    const defaults = () => $optional("./contexts")?.defaults ?? {};
+    if (key === "setDefaultCACertificates") return void (defaults().ca = [...d.setting]);
+    if (key === "DEFAULT_CIPHERS") return void (defaults().ciphers = d.setting);
+    if (key === "maxHeaderSize") return void $optional("./http")?.takeHeaderSize();
+    if (key === "setDefaultResultOrder") return void $optional("internal/dns")?.setDefaultResultOrder(d.setting);
+  }
+  const [id] = path.split(".");
+  // Its named imports keep what it has now.
+  $prelude.knownModule(id);
+  if (id === "net") $optional("node:net");
+  if (id === "tls") $optional("node:tls");
+  if (id === "dns") $optional("node:dns");
+  if (id === "dns/promises") $optional("node:dns/promises");
+  if (id === "http") $optional("node:http");
+  if (id === "https") $optional("node:https");
+  if (id === "_http_agent") $optional("node/_http_agent");
+  return $mirrors?.take(path, key, d);
+}
 /** See sharing.js. */
 function $sharesObjects() {
   return !!$optional("./sharing");
@@ -29,9 +80,6 @@ function $leavesTlsServers() {
 function $leavesHttpClasses(makesPlainServer = false) {
   const sharing = $optional("./sharing");
   return $isClusterWorker() || (!!sharing && !(sharing.ownsHttpClasses ??= makesPlainServer));
-}
-function $isInModuleGraph() {
-  return !!$optional("./module-graphs")?.isInside();
 }
 /** Frameworks put the prototypes of a module under each request, so they have to see the classes that their servers use. */
 function $classOfServers(key, Ours) {

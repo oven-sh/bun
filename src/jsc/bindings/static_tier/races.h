@@ -9,7 +9,7 @@ struct alignas(64) PatternAid {
   u32 serial;
   // At the same gate, or among the free ones.
   u16 next;
-  Address automaton;
+  Spot automaton;
   // How often its clues have lately ruled it out, and how many searches the texts that it has noted have spared, both beyond their cost.
   i16 merit, luck;
   B is_used;
@@ -55,7 +55,8 @@ static struct {
   u32 chance;
 } racing;
 INLINE u64 chance_below(u64 end) { return (racing.chance += 0x9e3779b9) * end >> 32; }
-INLINE u64 gate_of(R pattern) { return pattern * GATE_FACTOR >> (32 - GATE_BITS); }
+// It goes by the low half of the address, and not by its word.
+INLINE u64 gate_of(Address pattern) { return (u32)pattern * GATE_FACTOR >> (32 - GATE_BITS); }
 INLINE B takes_detour(P code, P s) { return UNLIKELY(++pattern_gates->counts[gate_of(P_R(code))] == DETOUR) || STRESSING || (pattern_gates->text = s, false); }
 // In nanoseconds: the least that a search takes with an automaton and with clues, what each has to be worth, and what it takes to get to them.
 constexpr i64 LEAST_SEARCH = 32, LEAST_TEST = 8, COST_OF_AUTOMATON = 200000, COST_OF_CLUES = 16000, COST_OF_DETOUR = 5;
@@ -63,19 +64,19 @@ constexpr u32 FIRST_RACES = 32, ROUND_OF_RACES = 16, SEARCHES_PER_SAMPLE = 64, M
 
 // Tells a pattern from the others that have had its address. Instructions have it in place of the bound of their first set, which is 1 until they are watched.
 INLINE u32 serial_of(P code) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   return p->mark == YARR_MARK ? 2 * p->serial : ((u32*)p)[4];
 }
 INLINE u32 new_serial(P code) {
   // Those of the image and of the build stay for good.
   B is_lasting = P_R(code) < CODE || (P_R(code) >= HEAP && P_R(code) < first_own());
-  return serial_of(code) != 1 || is_lasting ? serial_of(code) : ((u32*)DATA(code))[4] = std::max(2 * ++racing.serials + 1, 3u);
+  return serial_of(code) != 1 || is_lasting ? serial_of(code) : ((u32*)BYTES_OF(code))[4] = std::max(2 * ++racing.serials + 1, 3u);
 }
-static PatternWatch* find_watch(R pattern, u32 serial) {
+static PatternWatch* find_watch(Address pattern, u32 serial) {
   for (auto& watch : pattern_gates->watches[gate_of(pattern) >> 3]) if (watch.pattern == pattern && watch.serial == serial) return &watch;
   return 0;
 }
-static PatternWatch& watch_of(R pattern, u32 serial) {
+static PatternWatch& watch_of(Address pattern, u32 serial) {
   if (PatternWatch* watch = find_watch(pattern, serial)) return *watch;
   auto& all = pattern_gates->watches[gate_of(pattern) >> 3];
   // In the end, one that is no longer used makes room.
@@ -130,7 +131,7 @@ static void report_pattern_aids(void) {
 
 // All of these take the address of the pattern's matcher, or 0 if it may have none.
 INLINE i64 re_backtrack(P code, P s, i64 from, i64 sticky, u32 matcher) {
-  if (!matcher) matcher = UNTYPED(u32, DATA(code) + 4ul * (LEN(code) - 1));
+  if (!matcher) matcher = UNTYPED(u32, BYTES_OF(code) + 4ul * (LEN(code) - 1));
   return matcher ? generated<i64>(matcher, s, from, sticky) : re_interpret(code, s, from, sticky);
 }
 INLINE i64 re_by_automaton(P code, P s, i64 from, i64 sticky, u32 matcher, Automaton& a) {
@@ -145,7 +146,7 @@ INLINE i64 time_of_search(auto search) {
 // With --check, backtracking makes each search as well. Takes the other result, and the registers of its match.
 RARE i64 re_confirm(P code, P s, i64 from, i64 sticky, u32 matcher, i64 other) {
   const i32* registers = state.re_registers;
-  WTF::Vector<i32> others(std::span(registers, other < 0 ? 0 : 2 * UNTYPED(u32, DATA(code))));
+  WTF::Vector<i32> others(std::span(registers, other < 0 ? 0 : 2 * UNTYPED(u32, BYTES_OF(code))));
   i64 at, time = time_of_search([&] { at = re_backtrack(code, s, from, sticky, matcher); });
   B differs = at != other;
   for (u64 n = 0; n < others.size(); n++) differs |= others[n] != registers[n] && (others[n | 1] >= 0 || registers[n | 1] >= 0);
@@ -197,7 +198,7 @@ OUTLINE i64 re_race_far(P code, P s, i64 from, i64 sticky, u32 matcher, Automato
 }
 // A guess.
 static B seems_anchored(P code) {
-  auto* p = (YarrProgram*)DATA(code);
+  auto* p = (YarrProgram*)BYTES_OF(code);
   return p->mark != YARR_MARK ? ((i32*)p)[1 + ((i32*)p)[2]] == RE_START : (p->length == SOURCE_APART ? source_apart(p, code)[0] : *(char16_t*)(p + 1)) == '^';
 }
 OUTLINE i64 re_sample(P code, P s, i64 from, i64 sticky, u32 matcher, B is_same_text) {
@@ -215,8 +216,8 @@ OUTLINE i64 re_sample(P code, P s, i64 from, i64 sticky, u32 matcher, B is_same_
     if (gain_of_clues > 0 && lacks_clues && !clues.losses) pause = before / 2;
     if (gain_of_automaton > 0) pause = std::min<u32>(pause, 2 * automaton.losses);
     // About how long it takes to make the graph. Its size goes by that too.
-    auto* p = (YarrProgram*)DATA(code);
-    i64 reading = p->mark == YARR_MARK ? yarr_entries[p->serial & (yarr_room - 1)].time : 16l * LEN(code), searches = SEARCHES_PER_SAMPLE << before;
+    auto* p = (YarrProgram*)BYTES_OF(code);
+    i64 reading = p->mark == YARR_MARK ? 1000l * yarr_entries[p->serial & (yarr_room - 1)].time : 16l * LEN(code), searches = SEARCHES_PER_SAMPLE << before;
     // The clock is too coarse to tell much about a short search. The clues may leave an automaton little to do.
     if (lacks_clues && clues.earns(i64_min(searches, 2 * SEARCHES_PER_SAMPLE) * gain_of_clues, COST_OF_CLUES + 4 * reading)) {
       if (u32 losses = add_aid(code, 0)) clues.losses += losses;
@@ -233,7 +234,7 @@ OUTLINE i64 re_without_clues(P code, P s, i64 from, i64 sticky, u32 matcher, Pat
     if (!aid->automaton) drop_aid(*aid);
   }
   // Even if the serials have come around, each register of a match is filled in.
-  if (aid && aid->automaton && LIKELY(at_address<Automaton>(aid->automaton)->groups == UNTYPED(u32, DATA(code)))) {
+  if (aid && aid->automaton && LIKELY(at_address<Automaton>(aid->automaton)->groups == UNTYPED(u32, BYTES_OF(code)))) {
     Automaton& a = *at_address<Automaton>(aid->automaton);
     if (STRESSING) a.reach = chance_below(5) ? a.FULL_REACH : mix(racing.chance) % 40;
     if (STRESSING) return a.credit += 1000, re_confirm(code, s, from, sticky, matcher, re_by_automaton(code, s, from, sticky, matcher, a));

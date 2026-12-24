@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "BunProcess.h"
 #include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"
@@ -23,6 +24,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
 #include <wtf/MainThread.h>
@@ -33,11 +35,12 @@
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
-extern "C" bool Bun__StaticTier__hasSystem();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" void Bun__StaticTier__runJobs();
+extern "C" void Bun__StaticTier__queueSignals();
+extern "C" void Bun__StaticTier__noteEnding(bool hasFailed, bool hasPrintedError, bool hasDrained, bool isCommonJS);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
@@ -96,7 +99,12 @@ void describe()
     }
 }
 
+#include "StaticMemory.h"
+#include "StaticAdmission.h"
+
 namespace Loop {
+
+static int admitsPoll(us_poll_t*);
 
 static int poller()
 {
@@ -117,7 +125,11 @@ constexpr uint64_t ownMark = 1ull << 63;
 static int lodger;
 static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
-extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller()); }
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd)
+{
+    us_loop_set_doorman(loop, admitsPoll);
+    return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller());
+}
 // Returns how many it has.
 static int putLodgerFirst(std::span<epoll_event> events)
 {
@@ -133,7 +145,7 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
 {
     bool hasMore = eventsOfLodger && std::to_address(unserved.end()) == std::to_address(batch.end());
     us_loop_run_events(loop, batch.data(), std::exchange(eventsOfLodger, 0));
-    for (int left = 48; hasMore && left; left--) {
+    for (int left = 48; hasMore && left && !Admission::hasRefused; left--) {
         std::span room(std::max(&roomForEvents[1023], unserved.data()) - 1023, unserved.data());
         auto events = room.first(std::max(epoll_wait(poller(), room.data(), room.size(), 0), 0));
         size_t count = putLodgerFirst(events);
@@ -175,8 +187,11 @@ static std::span<const Listener> ownListeners() { return listeners ? listeners->
 // Whether a client has had an event since the last wait, and until when the earlier ones count.
 static bool turnHasTraffic;
 static uint64_t quietFrom;
+static uint32_t turns;
+static int64_t turnOfLoop() { return turns; }
 static void endTurn()
 {
+    turns++;
     if (std::exchange(turnHasTraffic, false))
         quietFrom = us_internal_coarse_ms() + afterTraffic;
 }
@@ -189,6 +204,28 @@ void noteClient(int fd)
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
     turnHasTraffic = true;
 }
+
+static int admitsPoll(us_poll_t* poll)
+{
+    int type = us_internal_poll_type(poll);
+    if (type == POLL_TYPE_SEMI_SOCKET)
+        return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
+    auto* socket = reinterpret_cast<us_socket_t*>(poll);
+    if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
+        return true;
+    // It is not the client that is idle.
+    socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2);
+    return false;
+}
+// Returns those of the events that are to be served now.
+static uint32_t admitted(int fd, uint32_t events)
+{
+    bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
+    return mayWait && !Admission::admits(fd, false) ? events & ~POLLIN : events;
+}
+using Admission::wasKeptWaiting;
+bool admitsClient(int listener) { return Admission::admits(listener, true); }
+void reviewAdmission() { Admission::beforeWait(); }
 
 // The newest comes first. A loop has a group for each server and each kind of client.
 static bool someListener(us_loop_t* loop, auto test)
@@ -214,6 +251,8 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
     static bool hasHadClient;
     if (!listens(loop))
         return void(hasHadClient = false);
+    if (!std::exchange(Network::servingInEngine, loop))
+        us_loop_set_doorman(loop, admitsPoll);
     someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
     // The socket of an event may have been freed. So after the first client, outgoing ones count too.
     for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {
@@ -229,7 +268,7 @@ void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
     if (!std::exchange(loopOfEngine, uws_get_loop()))
-        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), beginTick(loop); });
+        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), reviewAdmission(), beginTick(loop); });
 }
 
 bool isServing()
@@ -300,6 +339,8 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         pollfd now { unserved[0].data.fd, static_cast<short>(unserved[0].events), 0 };
         bool isTrusted = unserved[0].data.u64 & takesStaleInput && now.events == POLLIN;
         unserved = unserved.subspan(1);
+        if (!(now.events = admitted(now.fd, now.events)))
+            continue;
         if (isTrusted)
             return now.fd * 65536.0 + POLLIN;
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
@@ -320,7 +361,8 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     unserved = unserved.subspan(std::max(eventsOfLodger, 1));
     if (eventsOfLodger)
         return lodger * 65536.0;
-    return batch[0].data.fd * 65536.0 + (batch[0].events & 65535);
+    uint32_t events = admitted(batch[0].data.fd, batch[0].events & 65535);
+    return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
 }
 
 static bool startThread(void* (*run)(void*))
@@ -331,7 +373,12 @@ static bool startThread(void* (*run)(void*))
     for (int fault : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS })
         sigdelset(&all, fault);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    bool hasStarted = !pthread_create(&thread, nullptr, run, nullptr) && !pthread_detach(thread);
+    // As in Bun's pool. The default is whatever "ulimit -s" says.
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 4 << 20);
+    bool hasStarted = !pthread_create(&thread, &attributes, run, nullptr) && !pthread_detach(thread);
+    pthread_attr_destroy(&attributes);
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     return hasStarted;
 }
@@ -725,16 +772,22 @@ void awaitOutbox(int fd)
 }
 
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.
-static Value readSome(int fd, bool isShared, bool isSocket, double limit)
+static Value readSome(int fd, bool isSocket)
 {
     auto chunk = roomForInput();
-    if (limit >= 1 && limit < chunk.size())
-        chunk = chunk.first(limit);
-    // Another process may have taken what was announced.
-    iovec whole { chunk.data(), chunk.size() };
-    int64_t count = isShared ? checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); }) : -ENOTSUP;
-    if (count == -ENOTSUP || count == -ENOSYS || count == -EPERM || count == -EINVAL)
-        count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
+    // One read of a Unix socket goes on while the writer adds to it. After such a one, reads take what is queued. See TurnBudget in PipeReader.rs.
+    static uint64_t chasesWriter;
+    uint64_t bit = isSocket ? 0 : uint64_t(1) << (fd & 63);
+    if (int queued; chasesWriter & bit) {
+        if (ioctl(fd, FIONREAD, &queued) || queued >= 64 << 10)
+            chasesWriter &= ~bit;
+        else if (queued > 0 && std::cmp_less(queued, chunk.size()))
+            chunk = chunk.first(queued);
+    }
+    auto start = bit ? MonotonicTime::now() : MonotonicTime();
+    int64_t count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
+    if (bit && count > 1024 && MonotonicTime::now() - start > 2_ms)
+        chasesWriter |= bit;
     if (std::cmp_greater(count, keptRoom))
         roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));
@@ -769,12 +822,13 @@ static int closeDescriptor(int fd)
     return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0;
 }
 static bool postToEngine(int queue);
+static bool engineHasRejections();
 
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile) };
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop) };
     return natives;
 }
 
@@ -788,6 +842,11 @@ enum class Turn {
     Immediates,
     MoreImmediates,
     Mail = 8,
+    Tasks,
+    Rejections,
+    Results,
+    EarlyTasks = 16,
+    Arrivals,
 };
 // Added to one of those.
 constexpr int IsIdle = 4;
@@ -857,8 +916,122 @@ static void runTurn(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJS
 
 static void give(Turn turn, double detail = 0) { runTurn(callback, encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail)); }
 
+// The program does at once much that Bun does on another thread. The tasks with those results wait for the next immediates.
+// With the system library, each counts for a run of them.
+static thread_local unsigned newTasks;
+// Those that were there at the end of the poll only wait for the timers.
+static thread_local unsigned tasksOfPoll;
+// Since the last poll.
+static thread_local bool hasRunTasks;
+static bool putsTasksFirst;
+// In this turn.
+static thread_local bool hasArrivals, isCatchingUp;
+// How often they have come before the timeout that is due.
+static thread_local unsigned stepsOfArrivals;
+// How many of the tasks in the engine's queue are these.
+static unsigned postedBatches;
+static JSC::EncodedJSValue taskCallback;
+
+static void addTask()
+{
+    if (!newTasks++)
+        Bun__StaticTier__holdLoop(true);
+}
+static void runTasks(unsigned count)
+{
+    hasRunTasks |= count > 0;
+    if (!isHere) {
+        while (count--)
+            Bun__EventLoop__runCallback2(realm, taskCallback, JSC::encodedJSUndefined(), encode(0), encode(0)), Bun__StaticTier__runJobs();
+        return;
+    }
+    give(Turn::Tasks, count);
+    Bun__StaticTier__runJobs();
+    if (realm->hasRejectedPromisesToReport()) [[unlikely]]
+        give(Turn::Results);
+}
+static auto takeTasks(unsigned count)
+{
+    tasksOfPoll = 0;
+    if (!(newTasks -= count))
+        Bun__StaticTier__holdLoop(false);
+    return [count](WebCore::ScriptExecutionContext&) { runTasks(count); };
+}
+static void postTasks(unsigned count)
+{
+    // As in a refill, they come before what other threads have sent.
+    Bun__StaticTier__queueSignals();
+    postedBatches++;
+    realm->scriptExecutionContext()->postTask([run = takeTasks(count)](auto& context) { postedBatches--, run(context); });
+}
+void addTask(JSC::JSGlobalObject* global, JSC::JSValue f, bool isDue)
+{
+    if (!std::exchange(taskCallback, JSC::JSValue::encode(f)))
+        JSC::gcProtect(f), realm = defaultGlobalObject(global);
+    addTask();
+    if (isDue)
+        postTasks(newTasks);
+}
+extern "C" bool Bun__StaticTier__hasNewTasks() { return newTasks; }
+// Returns whether they may come before the poll.
+extern "C" bool Bun__StaticTier__postTasks()
+{
+    postTasks(newTasks);
+    return !hasRunTasks && !realm->hasRejectedPromisesToReport();
+}
+extern "C" void Bun__StaticTier__afterPoll() { hasRunTasks = false, tasksOfPoll = newTasks; }
+extern "C" void Bun__StaticTier__afterTimers()
+{
+    hasArrivals = false;
+    if (!std::exchange(isCatchingUp, false))
+        stepsOfArrivals = 0;
+    if (tasksOfPoll) [[unlikely]]
+        postTasks(tasksOfPoll);
+}
+// As awaitsReport in runtime/open/system.js. A task gives the loop another turn.
+extern "C" void Bun__StaticTier__awaitReport(Zig::GlobalObject* global, bool hasOtherMode)
+{
+    if (!global->hasRejectedPromisesToReport())
+        return;
+    if (hasOtherMode || global->processObject()->wrapped().listenerCount(JSC::Identifier::fromString(global->vm(), "unhandledRejection"_s)))
+        global->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
+}
+
+// Those of the listeners of "unhandledRejection" do not wait for any job.
+extern "C" void Bun__StaticTier__takeRejections(Zig::GlobalObject* global)
+{
+    if (!isHere || global != realm || global->vm().hasTerminationRequest())
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(global->vm());
+    JSC::JSValue f = JSC::JSValue::decode(callback);
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::jsNumber(static_cast<int>(Turn::Rejections)));
+    args.append(JSC::jsNumber(0));
+    JSC::call(global, f, JSC::getCallData(f), JSC::jsUndefined(), args);
+    // If the stack is full, they wait for the next checkpoint.
+    (void)scope.tryClearException();
+}
+RestOfTurn restOfTurn;
+static NEVER_INLINE void takeRareNews(unsigned news)
+{
+    if (news & (HasFailed | HasPrintedError | HasDrained | IsCommonJS))
+        Bun__StaticTier__noteEnding(news & HasFailed, news & HasPrintedError, news & HasDrained, news & IsCommonJS);
+    if (news & IsAmongTasks)
+        defaultGlobalObject()->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) { runTasks(0); });
+    if (news & HasNewTasks)
+        addTask();
+    if (news & HasPosted && newTasks)
+        WebCore::ScriptExecutionContext::postTaskTo(realm->scriptExecutionContext()->identifier(), takeTasks(newTasks));
+    if (news & PutsTasksFirst)
+        putsTasksFirst = true;
+    if (news & HasArrivals)
+        hasArrivals = true;
+}
+
 void wakeAt(double due, unsigned news)
 {
+    if (news >= HasFailed) [[unlikely]]
+        takeRareNews(news);
     firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates, hasAskedToCollect = news & HasAskedToCollect;
     if (news & IsAmongJobs)
         isAmongJobs = true;
@@ -916,7 +1089,7 @@ extern "C" void Bun__StaticTier__expectTimeouts(bool hasUncaughtError)
 }
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return isHere && !std::isinf(firstDue) ? static_cast<uint64_t>(firstDue * 1e6) : 0; }
 // Referenced or not, it may still settle a top-level await.
-extern "C" bool Bun__StaticTier__hasWorkLeft() { return isHere && (hasSources || !std::isinf(firstDue)); }
+extern "C" bool Bun__StaticTier__hasWorkLeft() { return isHere && hasSources; }
 extern "C" bool Bun__StaticTier__hasPoll() { return isHere && isWatched; }
 // Whether the program waits for that descriptor, which a worker of a cluster must then not be given.
 extern "C" bool Bun__StaticTier__watches(int fd)
@@ -928,19 +1101,43 @@ extern "C" bool Bun__StaticTier__watches(int fd)
         return errno == EEXIST;
     return epoll_ctl(Loop::poller(), EPOLL_CTL_DEL, fd, nullptr), false;
 }
-// If the program does get to run, it names the next one.
-extern "C" void Bun__StaticTier__fireTimeouts(uint64_t spare) { firstDue = INFINITY, give(Turn::Timeouts, spare / 1e6); }
-// The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine.
-extern "C" void Bun__StaticTier__runEntry(Zig::GlobalObject* global)
+// Returns whether the tasks of the program are to come first.
+extern "C" bool Bun__StaticTier__fireTimeouts(uint64_t spare)
 {
-    if (!Bun__StaticTier__hasSystem() || !isMainThread() || isHere)
-        return;
+    // If the program does get to run, it names the next one.
+    firstDue = INFINITY;
+    give(Turn::Timeouts, spare / 1e6);
+    return std::exchange(putsTasksFirst, false);
+}
+extern "C" bool Bun__StaticTier__hasArrivals() { return hasArrivals; }
+// The same before a timeout of the engine.
+extern "C" bool Bun__StaticTier__takeArrivals()
+{
+    give(Turn::Arrivals, stepsOfArrivals++);
+    if (!(hasArrivals = std::exchange(putsTasksFirst, false)))
+        stepsOfArrivals = 0;
+    return isCatchingUp = hasArrivals;
+}
+// Returns whether the turn is to end for that. Otherwise they run now, so that nothing else overtakes the timeouts with them.
+extern "C" bool Bun__StaticTier__putTasksFirst(size_t waiting, bool hasUncaughtError)
+{
+    if (waiting > postedBatches || hasUncaughtError || realm->hasRejectedPromisesToReport())
+        return give(Turn::EarlyTasks, hasUncaughtError), false;
+    tasksOfPoll = newTasks;
+    return true;
+}
+// The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine. Returns what is left of that.
+extern "C" RestOfTurn Bun__StaticTier__runEntry(Zig::GlobalObject* global)
+{
+    if (isHere || restOfTurn.steps)
+        return {};
     Bun__EventLoop__enter(global);
     isCalledByLoop = true;
     Bun__StaticTier__runJobs();
     isCalledByLoop = false;
     finishTurn(JSC::jsUndefined());
     Bun__EventLoop__exit(global);
+    return restOfTurn;
 }
 // Returns whether the function is that of the timers that the program has given to the engine, and has been called.
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue f, JSC::EncodedJSValue id, JSC::EncodedJSValue repeats)
@@ -948,10 +1145,10 @@ extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue f, JSC::EncodedJSV
     return isHere && f == timerCallback && !realm->vm().entryScope && (runTurn(f, id, repeats), true);
 }
 // Returns whether there are more.
-extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
+extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive, bool hasUncaughtError)
 {
     hasDueImmediates = false;
-    give(isFirst ? Turn::Immediates : Turn::MoreImmediates, isAlive);
+    give(isFirst ? Turn::Immediates : Turn::MoreImmediates, hasUncaughtError ? -1 : isAlive);
     return hasDueImmediates;
 }
 
@@ -962,6 +1159,8 @@ void Loop::postPollToEngine()
     if (auto context = Guest::joinedContext.load())
         WebCore::ScriptExecutionContext::postTaskTo(context, [](auto&) { Guest::give(Guest::Turn::Events, 0); });
 }
+
+bool Loop::engineHasRejections() { return Guest::isHere && Guest::realm->hasRejectedPromisesToReport(); }
 
 // For mail.js. Returns whether the program will get a turn for it.
 bool Loop::postToEngine(int queue)

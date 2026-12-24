@@ -162,6 +162,8 @@ const EARLY_SHIFT = 4;
 const [RETRY_COST, RUN_SHIFT] = [8, 3];
 /** The same for a run that is read in chunks or has a bound, and for a reference to a group. */
 const CHEAP_SHIFT = 8;
+/** With more places to go back to, the ways between two rounds multiply, so each return is paid for. */
+const FEW_CHOICES = 2;
 /** So many runs of a pattern remember where they have failed. */
 const MAX_KEPT = 3;
 /** A run of up to so many characters costs nothing. */
@@ -181,8 +183,13 @@ const isEarly = variable("isEarly");
 const failedStretch = (run: number) => variable(`failed${run}`);
 const findEntry = set(entry, add(load(state("re_stack")), shl(top, 2)));
 const word = (n: number) => place("i32", entry, 4 * n, "backtracking");
-const pushEntry = (...words: Operand[]): Code => [
-  when(unlikely(gt(add(top, 3), load(state("re_stack.capacity")))), native("vector_grow", RUNTIME["&state.re_stack"])),
+/** As re_max_stack of text.h. */
+const maxStack = (flags: number) => 2 ** ((flags >> 26) & 1 ? 27 : 21);
+const pushEntry = (giveUp: Code, ...words: Operand[]): Code => [
+  when(unlikely(gt(add(top, 3), load(state("re_stack.capacity")))), [
+    giveUp,
+    native("vector_grow", RUNTIME["&state.re_stack"]),
+  ]),
   findEntry,
   words.map((value, n) => store(word(n), value)),
   set(top, add(top, 3)),
@@ -557,16 +564,18 @@ export class Patterns {
     const dispatched = new Set<number>();
     /** The registers that a failed attempt may leave set. */
     const stale = new Set<number>();
+    const hasLoop = code.at(-3) !== 0 && positions.some(pc => code[pc] === JUMP && code[pc + 1] < 0);
+    const giveUp = () => hasLoop && when(gt(top, maxStack(code.at(-2)!)), [set(isEarly, 0), goto("limit")]);
     const push = (name: string, position = at, ...end: Node[]) => (
       pushes++,
-      pushEntry([...resumed.add(name)].indexOf(name), position, ...end)
+      pushEntry(giveUp(), [...resumed.add(name)].indexOf(name), position, ...end)
     );
     const expect = (condition: Node) => when(not(condition), fail());
     const moveTo = (position: Node) => [set(at, position), expect(ge(at, 0))];
     // If a pattern fails whose first choice is a repetition, it does from wherever it gets into that repetition again.
     const [lead, leadOffset] = program.firstChoice();
     const skipsLead =
-      !program.refersBack && (code[lead] === RUN ? code[lead + 3] >= 2 ** 29 : program.repeatsSet(lead));
+      !program.refersBack && (code[lead] === RUN ? code[lead + 3] === 2 ** 29 : program.repeatsSet(lead));
     const start = program.next(positions[0], true);
     const isAnchored = start && !start.ends && !start.ranges.length;
     const spend = (cost: Operand) => [set(budget, sub(budget, cost)), when(unlikely(lt(budget, 0)), goto("limit"))];
@@ -663,8 +672,8 @@ export class Patterns {
             most > FEW_ROUNDS &&
             (isAnchored ? goesBack() : pc !== lead || !skipsLead) &&
             (looks.length > 0 || !program.cannotFail(pc + x));
-          const isCheap = most < 2 ** 29 || (isChunked(runOf(ranges)) && (!retries || leapsBack));
-          const isKept = mayRescan && most >= 2 ** 29 && kept.size < MAX_KEPT && program.failsForGood(pc);
+          const isCheap = most !== 2 ** 29 || (isChunked(runOf(ranges)) && (!retries || leapsBack));
+          const isKept = mayRescan && most === 2 ** 29 && kept.size < MAX_KEPT && program.failsForGood(pc);
           if (isKept) kept.set(pc, looks.at(-1)?.pc);
           return [
             isKept &&
@@ -685,7 +694,7 @@ export class Patterns {
             set(lowest, add(at, least)),
             most === 1
               ? when(comes({ ranges, ends: false }), advance)
-              : skip(ranges, true, most >= 2 ** 29 ? length : min(length, add(at, most)), most >= 2 ** 29),
+              : skip(ranges, true, most === 2 ** 29 ? length : min(length, add(at, most)), most === 2 ** 29),
             pc === lead && set(tried, at),
             least > 0 && expect(ge(at, lowest)),
             mayRescan &&
@@ -745,7 +754,7 @@ export class Patterns {
           const undoes = program.conditional.has(pc) || program.refersBack || op === UNSET;
           if (undoes) (stale.add(x), pushes++);
           return [
-            undoes && when(ne(top, 0), pushEntry(~x, load(register(x)))),
+            undoes && when(ne(top, 0), pushEntry(giveUp(), ~x, load(register(x)))),
             store(register(x), op === SAVE ? at : -1),
           ];
         }
@@ -768,7 +777,8 @@ export class Patterns {
 
     const body = positions.map(pc => [label(`L${pc}`), instruction(pc)]);
     const hasSource = code.at(-3) !== 0;
-    const isLimited = hasSource && ticks.size > 0 && (goesBack() || !isAnchored);
+    const hasManyChoices = resumed.size > FEW_CHOICES;
+    const isLimited = hasSource && (ticks.size > 0 || hasManyChoices) && (goesBack() || !isAnchored);
     if (isLimited && goesBack()) for (const [place, payment] of ticks) place.push(payment);
     // As in `(a){0}`.
     for (let n = 2; n < 2 * code[0]; n++)
@@ -810,6 +820,7 @@ export class Patterns {
       ]);
     const saved = { ...register(0), base: add(shl(bitXor(load(word(0)), -1), 2), RUNTIME.STATE) };
     const backIntoRun = () => [set(lowest, load(word(2))), isLimited && spend(RETRY_COST)];
+    const backToChoice = () => isLimited && hasManyChoices && spend(2);
     const grant = (early: boolean) => [
       set(isEarly, +early),
       [...kept.keys()].map(pc => set(failedStretch(pc), 0)),
@@ -822,7 +833,7 @@ export class Patterns {
       set(at, load(word(1))),
       select(
         low(load(word(0))),
-        [...resumed].map((name, n) => [[name[0] === "R" && backIntoRun(), goto(name)], [n]]),
+        [...resumed].map((name, n) => [[name[0] === "R" ? backIntoRun() : backToChoice(), goto(name)], [n]]),
         OOPS,
       ),
     ];
@@ -872,7 +883,7 @@ export class Patterns {
       isAnchored
         ? ret(int(-1))
         : [set(at, skipsLead ? max(sub(tried, leadOffset), add(from, 1)) : add(from, 1)), goto("search")],
-      isLimited && [
+      (isLimited || (hasLoop && pushes > 0)) && [
         label("limit"),
         set(
           at,
@@ -881,13 +892,14 @@ export class Patterns {
             this.image.dataOf(code),
             add(isEarly, 4 * (this.image.lengthOfCode?.(code) ?? code.length) + 2 * +wide),
             data,
-            length,
+            isAnchored ? length : add(shl(max(first, int(0)), 32), length),
             from,
             isAnchored ? from : last,
           ),
         ),
         when(ge(at, -1), ret(at)),
-        [grant(false), set(at, from), goto("search")],
+        // See RE_GO_ON of text.h.
+        [grant(false), set(at, isAnchored ? from : sub(from, add(at, 2))), goto("search")],
       ],
     );
   }

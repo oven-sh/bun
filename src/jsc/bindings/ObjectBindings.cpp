@@ -88,6 +88,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStaticTierRunning, (JSGlobalObject*, CallFr
     return JSValue::encode(jsBoolean(Bun__StaticTier__isRunning()));
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionWasKeptWaiting, (JSGlobalObject*, CallFrame* callFrame))
+{
+    JSValue fd = callFrame->argument(0), time = callFrame->argument(1);
+    return JSValue::encode(jsBoolean(Bun__StaticTier__isRunning() && fd.isInt32AsAnyInt() && time.isNumber() && Bun__StaticTier__wasKeptWaiting(fd.asInt32AsAnyInt(), time.asNumber())));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLikenessOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     return JSValue::encode(likenessOf(globalObject, callFrame->argument(0)));

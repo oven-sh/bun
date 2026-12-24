@@ -6,9 +6,9 @@ import { places } from "../places";
 import { isFunction, type Node } from "../scope";
 import { quotedNode, quoteOf } from "../wording";
 import { Flow, type Block } from "./flow";
-import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, RUNS_ONCE } from "./ir";
+import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, READER, RUNS_ONCE } from "./ir";
 import { calleeOf, idOf, Link } from "./lower";
-import { addMember, noteMembers, type Member, type Members } from "./members";
+import { addMember, mayBeBuiltin, noteMembers, type Member, type Members } from "./members";
 import { nameOfArray } from "./numbers";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
@@ -100,7 +100,7 @@ export function newShelf(hasMembers = false, hasClasses = hasMembers) {
     let lastQuoted: Node;
     for (const b of blocks) {
       // Those of a coroutine are from before it was cut at its suspensions.
-      words[at++] = 4 * b.preds.length + 2 * +!!b.isTight + +!!b.inShortLoop;
+      words[at++] = 8 * b.preds.length + 4 * +!!b.isCounted + 2 * +!!b.isTight + +!!b.inShortLoop;
       if (resume) for (const from of b.preds) words[at++] = from.id;
       for (const i of b.instrs) {
         const { op, x, node } = i;
@@ -119,7 +119,9 @@ export function newShelf(hasMembers = false, hasClasses = hasMembers) {
         const quote = quoteOf(quoted);
         const callee = node?.callee;
         const isElement = (node?.left ?? node?.argument ?? node)?.computed;
-        const object = (counts || /^(Math|Number)$/.test(callee?.object?.name)) && (callee ?? node)?.object;
+        const holder = (callee ?? node)?.object;
+        const isBuiltin = lowering.reader > 0 && mayBeBuiltin((holder?.property ?? holder)?.name);
+        const object = (counts || isBuiltin || /^(Math|Number)$/.test(callee?.object?.name)) && holder;
         words[at++] = (text(node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
         words[at++] = node?.start ?? 0;
         words[at++] = quote[0];
@@ -204,7 +206,7 @@ class Sketch {
     const name = this.shelf.text(this.shelf.words[this.at + 4]);
     if (name?.[0] === "/") return { flags: name.slice(1) };
   }
-  /** The last name in it, if the function has run, if that is "Math" or "Number", or if this is an element. */
+  /** The last name in it, if the function has run, if that is "Math", "Number" or a built-in in the library, or if this is an element. */
   get object() {
     return { name: this.shelf.text(this.shelf.words[this.at + 5]) };
   }
@@ -271,7 +273,8 @@ export function flowOf(id: number, sealed: boolean): Flow {
     const head = words[at++];
     b.inShortLoop = !!(head & 1);
     b.isTight = !!(head & 2);
-    if (resume) for (b.preds = []; b.preds.length < head >> 2;) b.preds.push(blocks[words[at++]]);
+    b.isCounted = !!(head & 4);
+    if (resume) for (b.preds = []; b.preds.length < head >> 3;) b.preds.push(blocks[words[at++]]);
     for (const i of b.instrs) {
       i.site = words[at++];
       const word = words[at++];
@@ -296,6 +299,7 @@ export function flowOf(id: number, sealed: boolean): Flow {
   const lowering = {
     fn,
     part: { sealed, isSystem: !!(flags & IS_SYSTEM) },
+    reader: (flags / READER) & 3,
     runsOnce: flags & RUNS_ONCE ? always : never,
     modestClosures: new Set(modest),
     nextReg: registers,

@@ -1,6 +1,7 @@
 // What packages ask about their surroundings while they load.
 
-$provide("navigator.platform", $data.navigatorPlatform);
+$provideAccessor("navigator.platform", () => $data.navigatorPlatform);
+$provideAccessor("navigator.userAgent", () => $data.userAgent);
 $provideLazily("process.config", () => Object.freeze($data.processConfig));
 
 /** A worker has to load the engine's module, which connects it. */

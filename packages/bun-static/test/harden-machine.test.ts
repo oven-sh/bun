@@ -104,7 +104,8 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
         const heaps = layouts.map(l => l.heap!);
         expect(new Set(heaps).size).toBeGreaterThan(isASAN ? 2 : 4);
         if (!isASAN) expect(Math.max(...heaps) - Math.min(...heaps)).toBeGreaterThan(64 << 20);
-        expect(new Set(heaps.map(start => start % (2 << 20))).size).toBe(1);
+        expect(new Set(heaps.map(start => start % (2 << 20))).size).toBeGreaterThan(2);
+        expect(Math.max(...heaps.map(start => -start & ((2 << 20) - 1)))).toBeLessThanOrEqual(512 << 10);
       }
       await run(cwd, [bunExe(), CLI, "main.mjs", "-o", "main", ...flags], { BUN_STATIC_INSPECT: "1" });
       expect(await layoutOf(chosen("7"))).toEqual(await layoutOf(chosen("7")));
@@ -146,6 +147,44 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
       const [first, ...others] = await Promise.all(Array.from({ length: 5 }, places));
       expect(first.filter(at => others.every(other => other.includes(at)))).toEqual([]);
       expect(first.some(at => at > RUNTIME.CODE && at < RUNTIME.CARDS)).toBe(true);
+    });
+
+  test("behind a large prebuilt heap, the heap starts with a huge page", async () => {
+    const { RUNTIME } = await import("../src/runtime");
+    const rows = Array.from({ length: 2000 }, (_, n) => `const r${n} = [${"{ a: [1, 2], b: {} },".repeat(24)}];`);
+    const all = `const all = [${rows.map((_, n) => "r" + n)}];`;
+    using cwd = tempDir("bun-static-machine", {
+      "main.mjs": rows.join("\n") + all + MAPS + "console.log(all[process.argv[2]].length);",
+    });
+    await build(cwd, "main.mjs", "--sealed", "--without=inference", "--record", "profile");
+    await mapsOf(cwd);
+    await build(cwd, "main.mjs", "--sealed", "--without=inference", "--profile", "profile");
+    for (let n = 0; n < 6; n++) {
+      const maps = (await mapsOf(cwd)).filter(m => m.from >= RUNTIME.HEAP && m.to <= RUNTIME.HEAP_END);
+      expect(maps[0].to - maps[0].from).toBeGreaterThan(2 << 20);
+      expect(maps.findLast(m => m.rights === "r--")!.to % (2 << 20)).toBe(0);
+    }
+  });
+
+  for (const [name, flags] of Object.entries({ ...MODES, sealed: ["--sealed"] }))
+    test("what ld.so has filled in is read-only, " + name, async () => {
+      using cwd = tempDir("bun-static-relocated", { "main.mjs": MAPS });
+      await build(cwd, "main.mjs", ...flags);
+      const [file, maps] = [Buffer.from(await Bun.file(join(cwd, "main")).arrayBuffer()), await mapsOf(cwd)];
+      const word = (at: number) => file.readUIntLE(at, 6);
+      let dynamic = word(32);
+      while (file.readUInt32LE(dynamic) !== 2) dynamic += 56;
+      const tags: Record<number, number> = {};
+      for (let at = word(dynamic + 8); word(at); at += 16) tags[word(at)] = word(at + 8);
+      const { 2: sizeOfRelocations, 3: got, 25: initializers, 26: finalizers } = tags;
+      const addresses = [word(dynamic + 16), got, got + 16 + sizeOfRelocations / 3, initializers, finalizers];
+      expect(addresses.map(at => maps.find(m => m.to > at)!.rights)).toEqual(addresses.map(() => "r--"));
+      // The data that trimming may take comes last. See src/relocated.lds.
+      const { from, to } = maps.find(m => m.to > got)!;
+      expect(got - from).toBeLessThan(to - got);
+      if (isASAN || !Bun.which("patchelf")) return;
+      await run(cwd, ["patchelf", "--set-rpath", "/opt/lib", "main"]);
+      expect((await mapsOf(cwd)).find(m => m.to > got)!.rights).toBe("r--");
     });
 
   for (const [name, flags] of Object.entries(MODES))
@@ -198,7 +237,7 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
           struct sock_fprog program = { 4, filter };
           if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(9);
         }`,
-      "large.c": `int getpagesize(void) { return 65536; }`,
+      "large.c": `int getpagesize(void) { return 262144; }`,
     });
     for (const name of ["old", "large"]) await run(cwd, ["cc", "-shared", "-fPIC", `${name}.c`, "-o", `${name}.so`]);
     await build(cwd, "main.js");

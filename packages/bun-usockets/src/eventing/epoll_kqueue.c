@@ -258,6 +258,9 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
              * are down and is level-triggered, so tag it for the dispatch to close. */
             const int eof = (events & EPOLLHUP) ? LIBUS_POLL_HANGUP : 0;
             events &= us_poll_events(poll);
+            if ((events & LIBUS_SOCKET_READABLE) && !error && !eof && !us_internal_admits(loop, poll)) {
+                events &= ~LIBUS_SOCKET_READABLE;
+            }
             if (events || error || eof) {
                 us_internal_dispatch_ready_poll(poll, error, eof, events);
             }

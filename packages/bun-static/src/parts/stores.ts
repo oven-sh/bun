@@ -20,6 +20,8 @@ export type Statement = [link: string, module: number];
 export type Stores = [Statement | string, effects: string][];
 /** All functions that may be called other than by their names. */
 const ANYONE = "(";
+/** Those that a method or a closure hands its objects to. What they may change is only a precaution. */
+const CALLBACKS = "%(";
 /** Keys, as in prebuilt.h. The second leads from a method to the objects that have it, and the third ends the path unless it is at a record. */
 const [ANY_KEY, RECEIVERS, IF_RECORD] = [1, 2, 3];
 /** Any key, where the elements of an array may be the fields of embedded records. */
@@ -61,6 +63,9 @@ function isTarget(n: Node) {
   if (p.value === n) return p.parent.type === "ObjectPattern";
   return p.operator === "delete" || /^(UpdateExpression|ArrayPattern|RestElement)$/.test(p.type);
 }
+/** `(0, a.f)()` calls `a.f` too. */
+const calleeOf = ({ callee }: Node): Node =>
+  callee.type === "SequenceExpression" ? callee.expressions.at(-1) : callee;
 const isStatement = ({ parent: p }: Node): boolean =>
   p.type === "ExpressionStatement" || (/^(Await|Chain|Logical|Conditional|Sequence)/.test(p.type) && isStatement(p));
 /** Of a member expression, a property or a method. */
@@ -210,7 +215,7 @@ export function storesOf(
       return hold(call, fn, key === "entries" ? ".*.*" : ".*", path + ".*", out);
     if (key === "then") bind(first, path, out);
     if (!BUILT_IN.has(key)) followResult(call, fn, path + "." + key, out);
-    const hidden: Node | undefined = call.callee.property.private?.functions.method?.v?.value;
+    const hidden: Node | undefined = calleeOf(call).property.private?.functions.method?.v?.value;
     if (hidden) for (const effect of effectsOnThis(hidden.fn)) out(path + effect);
     // A record has no methods to be found by, and does not leave its part.
     for (const method of methods.get(key)?.slice(0, MAX_PATHS) ?? [])
@@ -219,7 +224,7 @@ export function storesOf(
     if (isStatement(call) && !WALKS.includes(key) && !callerOf(fn)) out(path + "?");
   }
   function pass(call: Node, n: Node, fn: Fn, path: string, out: Out): unknown {
-    const { callee } = call;
+    const callee = calleeOf(call);
     const [{ object }, key, at] = [callee, keyOf(callee), call.arguments.slice(0, MAX_PATHS).indexOf(n)];
     if (/^(Object|Reflect)$/.test(object?.name)) {
       if (!at && key === "freeze") return follow(call, fn, path, out);
@@ -268,6 +273,8 @@ export function storesOf(
         if (p.object !== n) return;
         if (isTarget(p)) return out(path);
         if (p.parent.callee === p) return callMethod(p.parent, fn, keyOf(p), path, out);
+        if (p.parent.parent?.callee && calleeOf(p.parent.parent) === p)
+          callMethod(p.parent.parent, fn, keyOf(p), path, out);
         return follow(p, fn, bounded(path + "." + keyOf(p)), out);
       case "CallExpression":
       case "NewExpression":
@@ -334,6 +341,19 @@ export function storesOf(
   for (const fn of withThis)
     if (!/^[A-Z]/.test(fn.name))
       for (const effect of effectsOnThis(fn)) add(ANYONE, `@i${idOf(fn)}.${RECEIVERS}${effect}`);
+  // Nothing is known of what a callback, or the user of a getter, does to what it is handed.
+  const handedOut = (n: Node, fn: Fn, path = ""): string | undefined => {
+    const p = n.parent;
+    if (!p || without.includes("caution")) return;
+    if (p.object === n) return handedOut(p, fn, path + "." + keyOf(p));
+    if (p.type === "ReturnStatement" ? fn.node.parent?.kind === "get" : p.callee !== n && p.callee?.v?.kind === "param")
+      return path;
+  };
+  for (const method of withThis)
+    for (const { node, fn } of /^[A-Z]/.test(method.name) ? [] : implicitVar(method, "this")!.refs) {
+      const path = handedOut(node, fn);
+      if (path) add(CALLBACKS, `@i${idOf(method)}.${RECEIVERS}${path}${LOOSE}`);
+    }
   // Such a path has no root, since it starts at the receiver.
   for (const fn of withThis)
     for (const effect of effectsOn(implicitVar(fn, "this")!))
@@ -343,15 +363,16 @@ export function storesOf(
     for (const { node, fn } of v.refs) {
       if (fn === v.fn || !node.parent) continue;
       const inCell = v.record ? "." + (VARIABLES + 8 * v.position!) : needsCell(v) ? "." + VARIABLES : "";
-      const out = (effect: string) => {
+      const out = (effect: string, owner = ANYONE) => {
         if (isFarFetched(effect) && !(watched.has(v) && isReturned(effect))) return;
         if (watched.has(v)) return note(ownerOf(node, fn), "@" + watched.get(v)!.replaceAll(" ", ",") + effect);
         for (let f = fn, at; (at = captures.get(f)?.indexOf(v.record ?? v)!) >= 0; f = f.parent!)
-          add(ANYONE, "@i" + idOf(f) + "." + (CAPTURES + 8 * at) + effect);
+          add(owner, "@i" + idOf(f) + "." + (CAPTURES + 8 * at) + effect);
       };
       if (watched.has(v)) noteLoose(node, fn, "@" + watched.get(v)!.replaceAll(" ", ","));
       else if (isTarget(node)) out("");
-      follow(node, fn, watched.has(v) ? "" : inCell, out);
+      else if (handedOut(node, fn) !== undefined) out(inCell + handedOut(node, fn) + LOOSE, CALLBACKS);
+      follow(node, fn, watched.has(v) ? "" : inCell, effect => out(effect));
     }
   return Array.from(found, ([owner, effects]) => [owner, [...effects].join(" ")]);
 }
@@ -376,13 +397,13 @@ function pathsFromParameters(effects: Map<string, string>) {
 }
 
 /**
- * Three lists for prebuilt.h: statements, edges and paths. Each target has an odd number, which no address is. That of ANYONE is 1. A doubtful path has the next one.
+ * Three lists for prebuilt.h: statements, edges and paths. Each target has an odd number, which no address is. Those of ANYONE and CALLBACKS come first. A doubtful path has the next one.
  * A negative word is the complement of an index of the names, which are links or top-level variables (behind a space).
  */
 export function resolveStores(texts: string[], embeds: boolean) {
   const stores: Stores = texts.flatMap(text => JSON.parse(text));
   const [statements, edges, paths] = [[] as number[], [] as number[], [] as number[]];
-  const [effects, numbers] = [new Map<string, string>(), new Map([[ANYONE, 1]])];
+  const [effects, numbers] = [new Map<string, string>(), new Map([[ANYONE, 1]]).set(CALLBACKS, 3)];
   const names = new Map<string, number>();
   const named = (name: string) => names.getOrInsert(name, ~names.size);
   for (const [owner, all] of stores)

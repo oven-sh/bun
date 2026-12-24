@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { HOME } from "./home";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
 import type { PackedSource } from "./source";
+import { tableOfSites } from "./words";
 
 export const seedOfInspector = () => parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0;
 
@@ -70,25 +71,32 @@ export const HUGE_PAGE = 2 << 20;
 export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & {
   kinds?: Uint8Array;
   live?: Uint8Array;
+  sites?: number[];
   source: PackedSource;
 };
 /** "fields" are those of `Program` in layout.h. The first of the result is the header. */
 export function imageOf(
   fields: Record<string, number>,
-  { data, code, notes, kinds, live, quotes, source, frames }: Sections,
+  { data, code, sites = [], notes, kinds, live, quotes, source, frames }: Sections,
   coldReads: number[] = [],
 ) {
-  progress(`assembled ${code.length} bytes`);
+  progress(`assembled ${code.length} bytes with ${sites.length / 2} sites`);
   if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
   // An offset of 0 means that there is no table.
-  const table = Buffer.concat([Buffer.alloc(4 - (notes.length & 3)), kinds, live].filter(bytes => !!bytes));
+  const table = Buffer.concat(
+    [Buffer.alloc(4 - (notes.length & 3)), kinds, live, tableOfSites(sites)].filter(bytes => !!bytes),
+  );
   const start = (notes.length + 4) & ~3;
   const header: Record<string, number> = {
     ...fields,
     interface: RUNTIME.INTERFACE,
     inspects: seedOfInspector(),
+    // For tests: bytes and symbols go where those of a large program would.
+    acts_large: +!!process.env.BUN_STATIC_ACT_LARGE,
     data_size: data.length,
     code_size: code.length,
+    site_count: sites.length / 2,
+    sites: notes.length + table.length - 2 * sites.length,
     notes_size: notes.length + table.length + quotes.length + source.bytes.length + frames.length,
     word_kinds: kinds ? start : 0,
     live_words: live ? start + (kinds?.length ?? 0) : 0,

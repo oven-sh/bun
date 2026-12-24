@@ -23,7 +23,9 @@ function converted(mode, data, options = {}) {
     [windowBits, level, memLevel, strategy].forEach((x, n) =>
       $c_bytes_set(parameters, 4 * (n & 3), 4, 0, numberOnly(x) | 0),
     );
-  const [input, codec] = [bytesOf(data), nativeNumber(Native.codecOpen, mode, parameters, -1)];
+  const input = bytesOf(data);
+  if (isTooLongForNatives(input)) return;
+  const codec = nativeNumber(Native.codecOpen, mode, parameters, -1);
   let output = nativeBytes(Native.codecWhole, codec, input, maxOutputLength);
   if (!output) {
     callNative(Native.codecReset, codec);
@@ -44,7 +46,7 @@ function converted(mode, data, options = {}) {
     HOST[`node:zlib.${name}`] = takesCallback(function convert(data, ...rest) {
       const [options, callback] = typeof rest[0] === "function" ? [undefined, rest[0]] : rest;
       const output = ($runtimeOnly(), typeof callback === "function" && !engineLeads && converted(mode, data, options));
-      output ? newTimer(() => void callback(null, output), -1, false) : fallBack(convert, undefined, data, ...rest);
+      output ? soon(() => void callback(null, output)) : fallBack(convert, undefined, data, ...rest);
     });
   });
 HOST["node:zlib.crc32"] = function crc32(data, start = 0) {

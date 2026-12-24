@@ -8,12 +8,12 @@ function changed(result, text) {
 function stringWidth(input, options) {
   const text = input === undefined ? "" : `${input}`;
   if (!text || !$isObject(options)) return text ? $sys.textWidth(text) : 0;
-  const { countAnsiEscapeCodes, ambiguousIsNarrow, perCodePoint } = options;
+  const { countAnsiEscapeCodes, ambiguousIsNarrow, perCodePoint } = $optionsIn(options);
   return $sys.textWidth(
     text,
-    !!countAnsiEscapeCodes,
-    !(ambiguousIsNarrow ?? true) && ambiguousIsNarrow !== "",
-    !!perCodePoint,
+    !!countAnsiEscapeCodes && !$prelude.isAddition(options, "countAnsiEscapeCodes"),
+    !(ambiguousIsNarrow ?? true) && ambiguousIsNarrow !== "" && !$prelude.isAddition(options, "ambiguousIsNarrow"),
+    !!perCodePoint && !$prelude.isAddition(options, "perCodePoint"),
   );
 }
 $provide("Bun.stringWidth", stringWidth);

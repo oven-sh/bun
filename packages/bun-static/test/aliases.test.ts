@@ -6,7 +6,8 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
-const PROGRAMS: Record<string, { source: string; input?: string; without?: string; entry?: string }> = {
+type Program = { source: string; input?: string; without?: string; entry?: string };
+const PROGRAMS: Record<string, Program> = {
   "os.cpus under another name": {
     source: `const { cpus: list } = require("os"); console.log(typeof list()[0].model);`,
   },
@@ -50,7 +51,7 @@ const PROGRAMS: Record<string, { source: string; input?: string; without?: strin
       `return /(b)/.test("abc") && RegExp.$1`,
       `var o = {}; o[Symbol.split] = () => "own"; return "a".split(o)`,
       `var log = console.log; console.log = () => {}; console.log("hidden"); console.log = log`,
-      `var trim = String.prototype.trim; String.prototype.trim = function () { return trim.call(this) }; return " a".trim()`,
+      `var trim = String.prototype.trim; String.prototype.trim = function () { console.log("trims"); return trim.call(this) }; return " a".trim()`,
       `console.group("a"); console.log("b"); console.groupEnd()`,
     ]),
   },

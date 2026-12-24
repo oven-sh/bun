@@ -7,8 +7,8 @@ import { ownFile, TARGET } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours,workers,dormancy]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,bargains,stretches,predictions,foresight,training,precompiled,bootstrap,ffi]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,caution]] [--with tours,workers,dormancy]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,bargains,stretches,predictions,foresight,training,precompiled,bootstrap,ffi]
   [--record <profile>] [--profile <profile> [--save-profile <file>]] [--foresee <profile>] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`;
 const SYNTAX = {
@@ -31,6 +31,7 @@ const SYNTAX = {
     "no-bundle": { type: "boolean" },
     "map-by-page": { type: "boolean" },
     "no-function-source": { type: "boolean" },
+    "no-function-names": { type: "boolean" },
     "exec-argv": { type: "string", multiple: true },
     "signatures": { type: "string" },
     "asset": { type: "string", multiple: true },
@@ -74,10 +75,10 @@ if (values.rehearse && positionals.length) {
 if (
   !positionals.length ||
   !values.outfile ||
-  extras.some(name => !["tours", "workers", "dormancy"].includes(name) && (name !== "records" || !values.sealed)) ||
+  extras.some(name => !["tours", "workers", "dormancy"].includes(name) && (!/^(records|caution)$/.test(name) || !values.sealed)) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi)$/.test(
         name,
       ),
   )
@@ -108,11 +109,13 @@ try {
     assumeEnv: values["assume-env"],
     sealed: values.sealed,
     withRecords: extras.includes("records"),
+    withCaution: extras.includes("caution"),
     withTours: extras.includes("tours"),
     withWorkers: extras.includes("workers"),
     withDormancy: extras.includes("dormancy"),
     verify: values["verify-prebuilt"],
-    noFunctionSource: values["no-function-source"],
+    noFunctionSource: values["no-function-source"] || values["no-function-names"],
+    noFunctionNames: values["no-function-names"],
     execArgv: values["exec-argv"],
     signatures: values.signatures,
     assets: values.asset,
@@ -140,6 +143,9 @@ try {
   for (const [name, value] of Object.entries(process.env))
     if (value && /^BUN_STATIC_(PLANT_|LIES$)/.test(name))
       console.error(`warning: ${name} is for tests of the compiler, and makes the executable wrong on purpose`);
+  if (values["no-function-names"])
+    for (const path of new Set([...result.workers, ...result.forked, ...positionals.slice(1)]))
+      if (!path.endsWith(".node")) console.error(`warning: ${path} runs in AOT, where its functions keep their names`);
   for (const caveat of result.caveats) console.error(`warning: ${caveat}`);
   for (const name of IGNORED_SETTINGS) console.error(`warning: the build ignores "${name}" of bunfig.toml`);
   if (values.explain && emitter) console.log((await import("./src/report")).explain(emitter, source));

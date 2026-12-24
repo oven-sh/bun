@@ -20,7 +20,8 @@ function checkedBytes(name, view, from, count, isForLater) {
   if (!isView && !require("node:util/types").isAnyArrayBuffer(view))
     throw refusal(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be a TypedArray or DataView`);
   let bytes = view;
-  if (!(view instanceof Uint8Array) || $prelude.isHost(view)) {
+  if (!$prelude.isHost(view)) bytes = $readableBytes(view);
+  else {
     const buffer = isView ? view.buffer : view;
     if (isForLater && buffer.resizable) throw resizableError(name);
     if (!buffer.byteLength) bytes = NOTHING;
@@ -114,7 +115,8 @@ class Handle {
   }
   /** "result" is what "native" returned if that was quick. The two views stay attached meanwhile. */
   #answer(use, input, out, isQuick, result, native, ...args) {
-    const call = holdViews({ views: [input, out], place: 0 });
+    const call = holdViews({ views: [originals?.get(input) ?? input, out], place: 0 });
+    use = $unlessDisposed(use);
     const finish = result => {
       releaseViews(call);
       ((this.#isBusy = false), $sys.setContext(this.#context));
@@ -232,6 +234,8 @@ class Handle {
   writeAll(input, limit, callback) {
     this.#checkIdle();
     if (this.#hasBegun || $hugeBytes(input)) return false;
+    // The first step refuses it. To ask a static view would make its buffer.
+    if ($prelude.isHost(input) && input.buffer?.resizable) return false;
     const bytes = lastingBytes(input);
     if (this.#mayExceed(bytes, limit)) return false;
     const isQuick = bytes.length <= this.#quickLength;
@@ -258,10 +262,13 @@ class Handle {
       this.#succeeded(streamError("Failed to set parameters"));
   }
 }
+/** The engine's input, by its copy. */
+let originals;
 /** A memory of WebAssembly detaches its buffer when it grows. */
 function lastingBytes(input) {
   const bytes =
     input === null || ($prelude.isHost(input) && !(input.buffer ?? input).byteLength) ? NOTHING : $steadyBytes(input);
+  if (bytes.length && $prelude.isHost(input)) (originals ??= new WeakMap()).set(bytes, input);
   return bytes.length && isOfWasm(bytes) ? new Uint8Array(bytes) : bytes;
 }
 /** The engine words the error. */

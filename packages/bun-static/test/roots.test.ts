@@ -200,6 +200,14 @@ describe.concurrent.skipIf(!hasTier || isASAN)("these are no roots:", () => {
     expect(+foreign).toBeLessThanOrEqual(1);
   }, 600_000);
 
+  test("the padding of cells in the upper heap", async () => {
+    const [, , source] = CASES.find(([name]) => name === "the spare room of a function's keys")!;
+    using cwd = tempDir("bun-static-roots", { "main.mjs": source() });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...MODES.parts];
+    await run(cwd, "env", "BUN_STATIC_LOWER_HEAP=0.01", ...command);
+    expect(+(await run(cwd, "./main", "3000"))[1]).toBeLessThan(120);
+  }, 600_000);
+
   test("what earlier cells have left in the spare room of arrays, in a large heap", async () => {
     using cwd = tempDir("bun-static-roots", {
       "main.mjs": `

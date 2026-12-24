@@ -6,6 +6,14 @@ enum { END_OF_JSON = -1, BAD_JSON = 0 };
 // The keys of records come in the same order. These are roots, as those of "key_slice" are. They are short and have no escapes, and a guess is compared in full.
 static R next_keys[256];
 static u8 last_key;
+// Whether the next array of a function with "use expected lengths" only needs room for two elements. It is just a hint.
+static B is_next_list_short;
+static B expects_short_list(void) { return is_next_list_short; }
+// How many fewer than four elements it has room for.
+NO_ROOT u8 unwanted_room;
+static B expects_one_element(void) { return unwanted_room == 3; }
+static P dyn_expected_array(void) { return empty_array(4 - unwanted_room); }
+static void expect_length(u64 length) { is_next_list_short = is_frugal && (length <= 2 || length > 6), unwanted_room = is_next_list_short ? 3 - (length == 2) : 0; }
 template<typename Unit> struct Tokens {
   P s;
   const Unit* units = (Unit*)DATA(s);
@@ -69,6 +77,7 @@ template<typename Unit> struct Tokens {
     u64 from = ++at;
     P out;
     if (skip_plain(); UNLIKELY(here() != '"')) std::tie(out, at) = unescaped(s, from);
+    else if (!is_key && sizeof(Unit) == 1 && UNLIKELY(is_frugal) && at - from - 2 < 15) out = shared_short_text((P)(units + from), at - from);
     else out = is_key ? key_slice(s, from, at) : at - from <= 24 ? str_slice(s, from, at) : str_excerpt(s, from, at);
     return at++, out;
   }
@@ -94,10 +103,16 @@ template<typename Unit> struct Tokens {
     for (u64 n = 0; n < size - 1; n++, at++) if (here() != text[n]) return false;
     return true;
   }
+  // Of a list that ends soon. Otherwise 3.
+  OUTLINE u64 guess_length(const Unit* units, u64 rest) {
+    u64 length = 1;
+    for (u64 n = 1; n < std::min<u64>(rest, 48) && length < 3 && units[n] != ']';) length += units[n++] == ',';
+    return length;
+  }
   OUTLINE V leaf(P s) {
     Tokens t { s };
     i32 c = t.peek();
-    if (c == '[' || c == '{') return t.take(), 0;
+    if (c == '[' || c == '{') return expect_length(UNLIKELY(is_frugal) && c == '[' ? guess_length(t.units + t.at, t.length - t.at) : 3), t.take(), 0;
     V value = c == '"' ? P_V(t.template string<false>()) : c <= '9' ? t.number() : c == 't' ? 3 * t.word("true") : c == 'f' ? 2 * t.word("false") : t.word("null");
     return value ? (t.take(), keep(P_V(s)), value) : t.fail();
   }
@@ -108,7 +123,7 @@ template<typename Unit> struct Tokens {
     P key = R_P(guess), from = (P)(t.units + t.at + 1);
     if (sizeof(Unit) == 1 && key && t.at + 1 + LEN(key) < t.length && from[LEN(key)] == '"' && !hits_of((Chunk)(CHUNK(from) != CHUNK(DATA(key))) & first_bytes(LEN(key)))) t.at += LEN(key) + 2;
     else if (u64 start = t.at; (key = t.template string<true>()) && LEN(key) <= 16 && t.at - start == LEN(key) + 2 && !(EXTRA(key) & 7) && (!HAS_PARTS || (u64)key < HEAP)) guess = P_R(key);
-    last_key = P_R(key) * 0x9e3779b1 >> 24;
+    last_key = (u32)P_R(key) * 0x9e3779b1 >> 24;
     return key && t.take() == ':' ? (keep(P_V(s)), key) : 0;
   }
 };
@@ -126,7 +141,7 @@ INLINE B takes_narrow(u64 at, u64 more) { return LIKELY(!text_wide && at + more 
 OUTLINE i64 text_number_any(u64 at, f64 value) {
   WTF::NumberToStringBuffer buffer;
   auto digits = isfinite(value) ? WTF::numberToStringAndSize(value, buffer) : std::span("null", 4);
-  if (at + digits.size() >= MAX_LENGTH) return MAX_LENGTH;
+  if (is_beyond_text(at + digits.size())) return TOO_LONG;
   text_reserve(at, digits.size(), false);
   text_wide ? (void)std::ranges::copy(digits, (u16*)text + at) : copy_bytes(text + at, digits.data(), digits.size());
   return text_top = at + digits.size();

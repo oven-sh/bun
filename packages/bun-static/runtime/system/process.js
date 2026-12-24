@@ -1,4 +1,4 @@
-// The events of the process, and its end. Once the engine leads, it has a listener of its own for each event that has one here.
+// The events of the process, and its end. Once the engine leads, it has the listeners, and the lists here only save trips.
 
 // The program may have replaced the global variable.
 const process = $prelude.process();
@@ -10,14 +10,17 @@ const listOf = name => events.get(typeof name === "symbol" ? name : `${name}`) ?
 
 /** Unlike that of node:events, it goes on after a listener that throws. */
 function emit(name, ...args) {
+  if (isHeardInEngine(name)) return $leaveToEngine("process.emit", name, ...args);
   const list = listOf(name);
   if (name === "error" && !list.length) uncaught(args[0]);
   for (const entry of list) {
-    if (entry.isOnce) removeEntry(name, entry);
+    // An earlier listener may have started the engine.
+    if (entry.isOnce) entry.keptAt < 0 ? removeEntry(name, entry) : $sys.removeKeptListener(entry.keptAt);
     try {
       Reflect.apply(entry.listener, process, args);
     } catch (error) {
-      name === "error" ? uncaught(error) : emit("error", error);
+      // Bun does not pass it to the listeners of "error".
+      uncaught(error);
     }
   }
   return list.length > 0;
@@ -26,10 +29,9 @@ function replaceList(given, list) {
   const name = typeof given === "symbol" ? given : `${given}`;
   if (events.has(name) === list.length > 0) return void (list.length && events.set(name, list));
   list.length ? events.set(name, list) : events.delete(name);
-  if (SIGNALS[name] && $ofWorker) return;
+  if (isShared || isNeverHeard(name)) return;
   if (SIGNALS[name]) signalContexts.set(name, list.length ? $sys.context() : undefined);
-  if (forwarders) forward(name);
-  else if (SIGNALS[name]) watchSignal(SIGNALS[name]);
+  if (SIGNALS[name]) watchSignal(SIGNALS[name]);
   else if (name === "memoryPressure") require("./facts").watchPressure(list.length > 0 && emit);
 }
 const removeEntry = (name, entry) =>
@@ -40,12 +42,21 @@ const removeEntry = (name, entry) =>
 const adder = (method, isOnce, isFirst) =>
   function (name, listener) {
     if (typeof listener !== "function") return $leaveToEngine(`process.${method}`, ...arguments);
-    emit("newListener", name, listener);
-    const entry = { listener, isOnce };
+    if (isShared && !isNeverHeard(name)) $leaveToEngine(`process.${method}`, name, listener);
+    else {
+      emit("newListener", name, listener);
+      // One of those listeners may have started the engine.
+      if (isShared && !isNeverHeard(name)) addQuietly(method, name, listener);
+    }
+    if (isShared && name === "exit") uncorkLast();
+    // Such a one is not kept here, so the engine emits that event.
+    if (isShared && !isNeverHeard(name) && (isOnce || $isObject(name))) return process;
+    const entry = { listener, isOnce, keptAt: -1 };
     return (replaceList(name, isFirst ? [entry, ...listOf(name)] : [...listOf(name), entry]), process);
   };
 function removeListener(name, listener) {
   if (typeof listener !== "function") return $leaveToEngine("process.off", ...arguments);
+  if (isShared) $leaveToEngine("process.off", name, listener);
   return (
     removeEntry(
       name,
@@ -54,22 +65,21 @@ function removeListener(name, listener) {
     process
   );
 }
-const listeners = name => listOf(name).map(entry => entry.listener);
+const listeners = name => (isHeardInEngine(name) ? listenersInEngine(name) : listOf(name).map(entry => entry.listener));
 let listenerLimit = 10;
 function removeAllListeners(...names) {
   for (const name of names.length ? [names[0]] : [...events.keys()]) replaceList(name, []);
-  if (!forwarders) return process;
-  $leaveToEngine("process.removeAllListeners", ...names);
-  if (!names.length || names[0] === "newListener") heard = undefined;
-  ENDINGS.filter(name => !names.length || name === names[0]).forEach(catchInEngine);
+  if (isShared) $leaveToEngine("process.removeAllListeners", ...names);
+  if (isShared) ENDINGS.filter(name => !names.length || name === names[0]).forEach(catchInEngine);
   return process;
 }
 function setMaxListeners(n) {
   if (typeof n !== "number" || !(n >= 0)) return $leaveToEngine("process.setMaxListeners", ...arguments);
   listenerLimit = n >>> 0;
 }
-const listenerCount = name => listOf(name).length;
-const eventNames = () => [...events.keys()];
+const listenerCount = name => (isHeardInEngine(name) ? listenersInEngine(name) : listOf(name)).length;
+const eventNames = () =>
+  [...new Set([...(isShared ? $leaveToEngine("process.eventNames") : []), ...events.keys()])].filter(listenerCount);
 const getMaxListeners = () => listenerLimit;
 
 /** For any other receiver, the engine makes an emitter and keeps it in `_events`. */
@@ -86,7 +96,7 @@ function asMethod(name, f, length = f.length) {
 const { emit: emitAsMethod } = {
   emit(name, ...args) {
     if (this !== process) return onOther("emit", this, [name, ...args]);
-    return forwarders && isHeardInEngine(name) ? $leaveToEngine("process.emit", name, ...args) : emit(name, ...args);
+    return emit(name, ...args);
   },
 };
 $provide("process.on", asMethod("on", adder("on", false, false)));
@@ -107,55 +117,89 @@ $provide("process.setMaxListeners", asMethod("setMaxListeners", setMaxListeners)
 
 // The engine
 
-let forwarders;
-function forward(name) {
-  if (name === "newListener" || (SIGNALS[name] && $ofWorker)) return;
-  const known = forwarders.get(name);
-  if (known) return (forwarders.delete(name), $leaveToEngine("process.off", name, known));
-  const forwarder = (...args) => {
-    if (name === "exit") emitExit(args[0]);
-    else if (name === "uncaughtException" || name === "uncaughtExceptionMonitor") whileHandling(name, ...args);
-    else (SIGNALS[name] ? emitSignal : emit)(name, ...args);
-  };
-  (forwarders.set(name, forwarder), $leaveToEngine("process.on", name, forwarder));
-}
-const KEPT_EVENTS = ["exit", "newListener", "uncaughtException", "uncaughtExceptionMonitor"];
-const hasOtherListener = name => $leaveToEngine("process.listenerCount", name) > +forwarders.has(name);
-/** The events that it is worth asking the engine about. */
-let heard;
-/** Whether the engine's own code listens too, to an event that a forwarder would pass on as it is. */
+let isShared = false;
+/** A worker gets no signals. The engine would take them for it, so it does not learn of their listeners. */
+const isNeverHeard = name => !!$ofWorker && typeof name === "string" && name in SIGNALS;
+/** By event, whether the engine's list was the same as the one here, when its lists had been changed so many times. */
+let [sameLists, comparedAt] = [undefined, -1];
+/** Whether only the engine knows the listeners. */
 function isHeardInEngine(given) {
-  const name = typeof given === "number" ? `${given}` : given;
-  if (KEPT_EVENTS.includes(name)) return false;
-  if (!heard) {
-    heard = new Set([...$leaveToEngine("process.eventNames")].filter(hasOtherListener));
-    $leaveToEngine("process.on", "newListener", (added, f) => void (f === forwarders.get(added) || heard.add(added)));
-  }
-  return heard.has(name) && hasOtherListener(name);
+  if (!isShared || (isExiting && given === "exit" && !sharesExit) || isNeverHeard(given)) return false;
+  if (typeof given !== "string" && typeof given !== "symbol") return true;
+  const changes = $sys.listenerChanges();
+  if (changes !== comparedAt || sameLists.size > 256) [sameLists, comparedAt] = [new Map(), changes];
+  return !sameLists.getOrInsertComputed(given, hasSameList);
 }
-hooks.handOver = () => {
-  if (forwarders) return;
-  forwarders = new Map();
+function hasSameList(name) {
+  const [ours, theirs] = [listOf(name), listenersInEngine(name)];
+  return ours.length === theirs.length && ours.every((entry, n) => entry.listener === theirs[n]);
+}
+const listenersInEngine = name =>
+  [...$leaveToEngine("process.listeners", name)].filter(f => f !== uncork && !catchers?.has(f));
+const uncork = () => hooks.uncork?.();
+/** A listener of "exit" may write to a connection. */
+function uncorkLast() {
+  // The engine's code sees this listener, so only a program with a server has it.
+  if (!hooks.uncork) return;
+  $leaveToEngine("process.off", "exit", uncork);
+  addQuietly("on", "exit", uncork);
+}
+/** Without emitting "newListener". */
+function addQuietly(method, name, listener) {
+  const key = typeof name === "symbol" ? name : `${name}`;
+  $sys.addQuietly(true);
+  try {
+    $leaveToEngine(`process.${method}`, key, listener);
+  } finally {
+    $sys.addQuietly(false);
+  }
+}
+let sharesExit = false;
+hooks.mayCork = () => void (sharesExit && listenerCount("exit") && uncorkLast());
+/** Whether the engine's code has added or removed one before this file was loaded. */
+function hasChangedWarningListeners() {
+  const theirs = listenersInEngine("warning");
+  return theirs.length !== listOf("warning").length || theirs.some(f => f.name !== "onWarning");
+}
+hooks.handOver = isLate => {
+  if (isShared) return;
+  [isShared, sharesExit] = [true, !isExiting];
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
-  $leaveToEngine("process.removeAllListeners", "warning");
+  if (isLate && hasChangedWarningListeners()) events.delete("warning");
+  else $leaveToEngine("process.removeAllListeners", "warning");
+  // The engine may have some of its own.
+  $sys.keepLastListeners();
+  const outer = $sys.context();
+  for (const [name, list] of [...events]) {
+    if ((name === "exit" && !sharesExit) || isNeverHeard(name)) continue;
+    $sys.setContext(signalContexts.get(name));
+    for (const entry of list) {
+      addQuietly(entry.isOnce ? "once" : "on", name, entry.listener);
+      if (entry.isOnce) (removeEntry(name, entry), (entry.keptAt = $sys.keepLastListeners() - 1));
+    }
+    if (name === "exit") uncorkLast();
+  }
+  $sys.setContext(outer);
   ENDINGS.forEach(catchInEngine);
-  for (const name of [...events.keys()]) forward(name);
 };
 
 const ENDINGS = ["uncaughtException", "unhandledRejection", "exit"];
+let catchers;
 
 /** The engine does not know that it is in a static worker. It would print an error, and does not wait for the script. */
 function catchInEngine(name) {
   if (!$ofWorker) return;
-  $leaveToEngine("process.prependListener", name, error => {
-    if (name !== "exit") events.has(name) || fail(error, 1);
+  const catcher = error => {
+    if (name !== "exit") listenerCount(name) || failInWorker(error);
     else if ($prelude.awaitsAtTopLevel()) process.exitCode ??= 13;
-  });
+  };
+  ((catchers ??= new WeakSet()).add(catcher), addQuietly("prependListener", name, catcher));
 }
 /** The engine talks to a parent that has forked this process. Children must not take the channel for theirs. */
 function openChannel() {
   $inEngine("process.connected");
+  $prelude.expectHandles();
   for (const name of ["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"]) delete process.env[name];
 }
 const ofChannel = (key, otherwise) =>
@@ -171,7 +215,7 @@ $provideAccessor(
 
 // Signals
 
-const namesOf = number => Object.keys(SIGNALS).filter(name => SIGNALS[name] === number && events.has(name));
+const namesOf = number => Object.keys(SIGNALS).filter(name => SIGNALS[name] === number && listenerCount(name));
 /** The listeners of a signal run in the asynchronous context that the first was added in. */
 const signalContexts = new Map();
 function emitSignal(name, ...args) {
@@ -186,15 +230,21 @@ function watchSignal(number) {
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
-    signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number)));
+    let waiting = 0;
+    // As in Bun, it comes before what other threads have sent.
+    function post(f) {
+      waiting++;
+      require("./mail")[$prelude.engineLeads() ? "post" : "postOwn"](() => (waiting--, f()));
+    }
+    signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => post(() => deliver(number))));
     signalWatch.context = undefined;
-    hooks.takeSignals = signalWatch.callback;
+    hooks.takeSignals = () => ($sys.hasHadSignal() && signalWatch.callback(), waiting > 0);
     signalWatch.inBackground().want(READABLE);
   }
   $sys.listenToSignal(number, namesOf(number).length > 0);
 }
 $provide("process._kill", function _kill(pid, signal) {
-  if (forwarders || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
+  if (isShared || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
   return $sys.sendSignal(pid | 0, signal | 0);
 });
 $provide("process.kill", function kill(pid, signal) {
@@ -214,35 +264,36 @@ $provide("process.kill", function kill(pid, signal) {
 
 // Exiting
 
-let [isExiting, isHandling, isExitCalled, hasDrained] = [false, false, false, false];
+let [isExiting, isExitCalled, isHandling] = [false, false, false];
+/** An error only changes `process.exitCode` if the program has set that. */
+const presentCode = () => process.exitCode ?? +$prelude.hasFailed();
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
-  (emit("exit", code), hooks.uncork?.());
+  (emit("exit", code), hooks.uncork?.(), hooks.requests?.catchUp());
 }
 function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
   $prelude.engineLeads() ? $leaveToEngine("process.reallyExit", code) : $prelude.exit(code);
 }
-let hasOutlasted = false;
 function exit(code) {
   hooks.uncork?.();
-  if (hasOutlasted) process.exitCode ??= 1;
-  if ($prelude.engineLeads() && !isExiting) return $leaveToEngine("process.exit", code);
+  if ($prelude.engineLeads() && !isExiting) return (hooks.requests?.catchUp(), $leaveToEngine("process.exit", code));
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
-  isExitCalled = !isExiting && !hasDrained;
-  emitExit(process.exitCode ?? 0);
-  isExitCalled = false;
-  process.reallyExit(process.exitCode ?? 0);
+  else if (presentCode()) process.exitCode = presentCode();
+  ((isExitCalled ||= !isExiting), emitExit(presentCode()));
+  const { reallyExit } = process;
+  if (typeof reallyExit !== "function") throw new TypeError("process.reallyExit is not a function");
+  reallyExit.call(process, presentCode());
 }
 $provide("process.exit", exit);
 $provide("process.reallyExit", reallyExit);
 $provideAccessor(
   "process._exiting",
-  () => isExiting,
+  () => isExiting || (isShared && $inEngine("process._exiting")),
   () => {},
 );
-hooks.drained = () => void ((hasDrained = true), emit("beforeExit", process.exitCode ?? 0));
+hooks.drained = () => void emit("beforeExit", process.exitCode ?? 0);
 hooks.finish = () => {
   emitExit(process.exitCode ?? 0);
   // A listener has started it, and it would run what they have left behind.
@@ -257,52 +308,42 @@ function whileHandling(...args) {
     isHandling = false;
   }
 }
+hooks.isHandling = () => isHandling;
+const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
+/** As `Bun__Process__exit`. */
+const quit = code => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
 let hasReported = false;
-
-function printReport(error) {
-  if (!$ofWorker) $prelude.printError(require("./printedErrors").reportOf(error));
-  else if (!hasReported) ((hasReported = true), $ofWorker.reportUncaught(error));
+/** An error ends a worker at once, and its parent hears of the first. */
+function failInWorker(error) {
+  if (isExiting && !isExitCalled) return reallyExit(process.exitCode);
+  if (!hasReported) ((hasReported = true), $ofWorker.reportUncaught(error));
+  quit(1);
 }
-
-const endAsFailed = () => (emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
-function outlasts(error) {
-  if (isExiting || !$prelude.outlastsError(endAsFailed)) return false;
-  printReport(error);
-  // Only a program that has set the code sees it change.
-  if (process.exitCode !== undefined) process.exitCode = 1;
-  // An engine that starts later has not heard of the error.
-  if (!hasOutlasted) process.prependListener("beforeExit", endAsFailed);
-  return (hasOutlasted = true);
-}
-function fail(error, code, goesOn) {
-  if ($ofWorker && isExiting && !isExitCalled) return reallyExit(process.exitCode);
-  printReport(error);
-  if ($ofWorker) return endAsFailed();
-  if (isExitCalled && code === 1) return void (process.exitCode = code);
-  const end = () => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
-  goesOn && !isExiting ? $prelude.soon(end) : end();
-}
-function uncaught(error, origin = "uncaughtException", goesOn) {
-  if (isHandling) return fail(error, 7);
-  if (typeof process._fatalException !== "function") reallyExit(6);
-  if (forwarders && $leaveToEngine("process.hasUncaughtExceptionCaptureCallback")) return $prelude.report(error);
+/** As `VirtualMachine::uncaught_exception`. */
+function uncaught(error, origin = "uncaughtException", isOfEntry) {
+  if (isHandling) return $ofWorker ? failInWorker(error) : (printReport(error), quit(7));
+  if (isShared) return $prelude.report(error);
+  if (typeof process._fatalException !== "function") quit(6);
   whileHandling("uncaughtExceptionMonitor", error, origin);
   if (whileHandling("uncaughtException", error, origin)) return;
-  if (origin !== "uncaughtException" || !outlasts(error)) fail(error, 1, goesOn);
+  if ($ofWorker) return failInWorker(error);
+  printReport(error);
+  isOfEntry || $prelude.hasDrained() ? quit(1) : $prelude.noteError(true);
 }
-hooks.hearsRejections = () => events.has("unhandledRejection");
-hooks.handled = promise => void emit("rejectionHandled", promise);
-hooks.rejected = (reason, promise) => {
-  if (emit("unhandledRejection", reason, promise) || outlasts(reason)) return;
-  ($sys.setContext(undefined), printReport(reason), endAsFailed());
-};
+function rejected(reason, promise) {
+  if (emit("unhandledRejection", reason, promise)) return;
+  if ($ofWorker) return failInWorker(reason);
+  ($sys.setContext(undefined), $prelude.noteError(true), printReport(reason));
+}
+hooks.ignoresRejections = () => !listenerCount("unhandledRejection");
+hooks.handled = promise => require("./mail").postOwn(() => emit("rejectionHandled", promise));
 
 // Warnings
 
 const unlisted = (o, key, value) =>
   value === undefined
     ? o
-    : Object.defineProperty(o, key, { value, writable: true, configurable: true, enumerable: false });
+    : Object.defineProperty(o, key, { __proto__: null, value, writable: true, configurable: true, enumerable: false });
 $provide("process.emitWarning", function emitWarning(warning, ...rest) {
   let [type = "Warning", code] = rest;
   let detail;
@@ -331,7 +372,7 @@ function onWarning(warning) {
   (printWarning ??= require("builtins/ProcessObjectInternals").createOnWarning(process))(warning);
 }
 if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
-  events.set("warning", [{ listener: onWarning, isOnce: false }]);
+  events.set("warning", [{ listener: onWarning, isOnce: false, keptAt: -1 }]);
 
-module.exports = { SIGNALS, uncaught, openChannel };
-if ($prelude.engineLeads()) hooks.handOver();
+module.exports = { SIGNALS, uncaught, rejected, openChannel };
+if ($prelude.engineLeads()) hooks.handOver(true);

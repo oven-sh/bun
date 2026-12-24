@@ -33,7 +33,7 @@ const isUtf8 = x => isText("isUtf8", x, false);
 const isAscii = x => isText("isAscii", x, true);
 $provide("node:buffer.isUtf8", isUtf8);
 $provide("node:buffer.isAscii", isAscii);
-const isOwnBytes = x => !$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x);
+const isOwnBytes = x => $prelude.isBytes(x) && x instanceof Uint8Array;
 const isOffset = x => x === undefined || (typeof x === "number" && x >>> 0 === x);
 $provide("Buffer.prototype.compare", function compare(other, otherFrom, otherTo, from, to) {
   const isOurs =

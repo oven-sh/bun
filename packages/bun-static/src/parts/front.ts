@@ -1,7 +1,8 @@
 // Takes a large program to lowered parts and a compiled prelude, on all cores. link.ts does the rest.
 
 import { findAddressings } from "../addresses";
-import { NAMES_VM } from "../library";
+import { LIMITS_FROM_DISK, NAMES_VM } from "../library";
+import { runsScripts } from "../loader";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
@@ -20,6 +21,7 @@ import { idsOf, inOrder } from "./ir";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
 import { explainGuesses, useGuesses } from "./packing";
+import { patchesIn } from "./patches";
 import { solve } from "./phases";
 import type { Needs } from "./prelude";
 import { roomFor, type Summary } from "./profile";
@@ -44,10 +46,12 @@ export interface PartOptions {
   foresee?: string;
   /** Leave the source out, as Bun's --no-compile-function-source does. The engine then loads no code from the disk either. */
   noFunctionSource?: boolean;
+  noFunctionNames?: boolean;
   /** The program keeps the rules of `lint/`. Implies a build in parts. */
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  withCaution?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** Less memory while the program waits, for some time. See static_tier/dormant.h. */
@@ -72,6 +76,8 @@ export interface PartOptions {
 
 /** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
 const MAX_SMALL_SOURCE = 16e6;
+/** Up to here, a program can afford all the precautions of prebuilt.h. */
+const MAX_MODEST_SOURCE = 1e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
 export const FIXED_LINKS = [
@@ -90,6 +96,7 @@ const groupsOf = (ids: Int32Array, size: number) =>
   Array.from({ length: Math.ceil(ids.length / size) }, (_, n) => ids.subarray(size * n, size * (n + 1)));
 
 export class Front {
+  takesAllPrecautions = false;
   helpers: Helper[];
   /** Reads the profile and compiles the patterns. */
   assistant: Helper;
@@ -101,6 +108,7 @@ export class Front {
   training?: Summary;
   outline!: Outline;
   hasTimeLimits = false;
+  mayHaveTimeLimits = false;
   /** The functions that have the top-level code. */
   starts: number[] = [];
   stores!: Promise<ResolvedStores>;
@@ -214,9 +222,12 @@ export class Front {
     const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length, this.foreseen.start))));
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
+    this.takesAllPrecautions = options.withCaution || source.length - system.length < MAX_MODEST_SOURCE;
+    const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
+    this.mayHaveTimeLimits = this.hasTimeLimits || source.includes(LIMITS_FROM_DISK, system.length);
     this.outline = (await scanning) ?? (await this.#scan(withSystem([0, ...parsed()])))!;
     const { variables, treatments, ends, graph, modules, members, ...rest } = this.outline;
     progress(`found ${variables.size} top-level variables in ${ends.length} parts`);
@@ -251,13 +262,14 @@ export class Front {
     const treated = shared(Array.from(treatments, ([position, how]) => 4 * position + TREATMENTS.indexOf(how))).sort();
     const table = tableOf(entries.join(""));
     const setup = {
-      outline: { ...rest, variables: new Map(), treatments: new Map() },
+      outline: { ...rest, replaced: rest.replaced.union(patches), variables: new Map(), treatments: new Map() },
       script: this.script,
       names: originalNames,
       foreseenFrom: this.foreseen.from,
       symbolsOfLibrary: this.system?.symbols,
       records: !!options.record,
       sealed: !!options.sealed,
+      runsScripts: runsScripts(source.slice(this.system?.source.length)),
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
       isSmall: source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE,
@@ -265,6 +277,7 @@ export class Front {
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
       checks: !!this.options.check,
+      hidesNames: !!options.noFunctionNames,
       quotes: !options.noFunctionSource || !!options.record,
       without: this.options.without ?? [],
       guesses,
@@ -274,6 +287,7 @@ export class Front {
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,
+      mayHaveTimeLimits: this.mayHaveTimeLimits,
     };
     this.training = await training;
     await Promise.all(helpers.map(helper => helper.ask("prepare", setup, table, treated, profile, this.training)));

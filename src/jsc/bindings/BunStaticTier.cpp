@@ -8,24 +8,41 @@
 
 #include "BunStaticTierArray.h"
 #include "BunStaticTierGuard.h"
+#include "BunStaticTierLikeness.h"
 #include "RemovableFeatures.h"
 #include "BunSignalActions.h"
 #include "BunString.h"
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "GeneratedDOMURL.h"
+#include "GeneratedEventTarget.h"
+#include "GeneratedTextEncoder.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
+#include "CallSite.h"
+#include "ZeroStack.h"
+#include "streams/JSReadableStreamAsyncIterator.h"
+#include "streams/JSReadableStreamDefaultController.h"
+#include "streams/JSStreamPipeToOperation.h"
+#include "streams/JSTransformStream.h"
+#include "streams/JSTransformStreamDefaultController.h"
+#include "streams/JSWritableStreamDefaultController.h"
+#include <JavaScriptCore/HeapObserver.h>
+#include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <bitset>
 #include <wtf/HashCountedSet.h>
+#include <wtf/Bag.h>
 #include <wtf/Box.h>
+#include <wtf/Deque.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTObject.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/AOTWasmInterface.h>
+#include <JavaScriptCore/ChainedWatchpoint.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
+#include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -40,6 +57,7 @@
 #include <JavaScriptCore/JSWebAssemblyInstance.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/IntlObjectInlines.h>
+#include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
@@ -50,6 +68,7 @@
 #include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
+#include <JavaScriptCore/WaiterListManager.h>
 #include <JavaScriptCore/WeakInlines.h>
 #include <JavaScriptCore/YarrFlatProgram.h>
 #include <JavaScriptCore/YarrInterpreter.h>
@@ -63,6 +82,7 @@
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
 #include <wtf/FastFloat.h>
+#include <wtf/RAMSize.h>
 #include <wtf/SIMDUTF.h>
 #include <wtf/Scope.h>
 #include <wtf/StackPointer.h>
@@ -76,6 +96,7 @@
 #include <fcntl.h>
 #include <fenv.h>
 #include <map>
+#include <set>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -84,6 +105,7 @@
 #include <link.h>
 #include <linux/userfaultfd.h>
 #include <sys/auxv.h>
+#include <malloc.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -92,6 +114,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/resource.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -116,6 +139,8 @@ extern "C" char __start_static_tier_bss[], __stop_static_tier_bss[], __start_sta
 extern "C" char __start_static_tier_checked_bss[], __stop_static_tier_checked_bss[], __start_static_tier_checked_data[], __stop_static_tier_checked_data[];
 extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
+extern "C" uint64_t Bun__Timer__reserveId(uint64_t least);
+extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
 extern "C" bool Bun__StaticCodec__expand(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
@@ -127,6 +152,9 @@ extern "C" void Bun__StaticWasm__image(std::pair<const uint8_t*, size_t>* found)
 extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::pair<const uint8_t*, size_t>* found);
 extern "C" void mi_on_thread_idle() noexcept;
 extern "C" void mi_collect(bool force) noexcept;
+extern "C" bool mi_is_in_heap_region(const void*) noexcept;
+extern "C" long mi_option_get(int option) noexcept;
+extern "C" void mi_option_set(int option, long value) noexcept;
 extern "C" char* mi_heap_dump_json(bool withBlocks, bool hideAddresses) noexcept;
 extern "C" void* mi_zalloc(size_t) noexcept;
 extern "C" void mi_free(void*) noexcept;
@@ -189,14 +217,40 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
+    char overcommit[32] = "/proc/sys/vm/overcommit_memory";
 } names;
 static thread_local bool awaitsEngine;
+// The engine cannot start without a few descriptors. With the system library, Natives::Processes keeps those.
+static struct {
+    int all[8];
+    unsigned count;
+    bool isSettled;
+} spareDescriptors;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
+static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
+static bool (*isNamespace)(JSC::JSObject*);
 // Only an open program has this.
 static void (*noteSource)();
+static void (*noteDisposal)();
+static bool hasGraphs;
+static bool (*passTimer)(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*);
+// For a call of engine.js in the middle of other code, which may be about to read RegExp.$1.
+struct KeepLastMatch {
+    JSC::JSGlobalObject* realm;
+    JSC::RegExpCachedResult match { realm->regExpGlobalData().cachedResult() };
+    ~KeepLastMatch()
+    {
+        realm->regExpGlobalData().cachedResult() = match;
+        realm->vm().writeBarrier(realm);
+    }
+};
+static void (*noteModule)(JSC::JSValue, const WTF::String&);
+static void (*noteStore)(JSC::JSObject*, const JSC::PropertyName&);
+// The same goes for "observe" of engine.js.
+static JSC::JSObject* observer;
 
 // Leaves the caller's registers on its stack, calls `run` below `stack` or else in place, and returns on the stack that `run` names.
 // Calls and returns pair up, so a round trip leaves the processor's prediction of returns intact.
@@ -220,6 +274,7 @@ static void (*noteSource)();
 // Where, in words, a stack that has been left has its frame pointer and return address.
 constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
+#include "static_tier/lean.h"
 #include "static_tier/pages.h"
 #include "static_tier/reads.h"
 #include "static_tier/ahead.h"
@@ -262,6 +317,7 @@ template struct CounterOfAssertNoGC<&JSC::AssertNoGC::s_scopeReentryCount>;
 static NEVER_INLINE pid_t callFork() { return fork(); }
 static pid_t fork_process() { return JSC::callRemovable<Bun::Feature::Spawn, JSC::RemovedFeatureStub::Abort, callFork>(); }
 
+#include "static_tier/sites.h"
 #include "static_tier/chance.h"
 
 // The variables in these sections go from the build to each run, and are roots. See prebuilt.h and tracing.h.
@@ -294,7 +350,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -303,20 +359,6 @@ static constexpr struct CheckedEntries {
 // Every executable keeps this function. If only the first copy did, the second would be kept with it.
 static NEVER_INLINE const CheckedEntries* entriesOfChecked() { return IF_CHECKED(addressInRuntime<&checkedEntries>)(); }
 #define OF_RUNTIME(name) (program.checking ? entriesOfChecked()->name : REMOVABLE(addressInRuntime<Fast::name>)())
-
-// Returns 0 or an errno.
-static int reserveAddresses()
-{
-    static bool isReserved;
-    if (isReserved)
-        return 0;
-    constexpr u64 size = (BLANK ?: HEAP_END) + MAX_SYSTEM_PAGE - LARGE_TABLES;
-    void* base = mmap((P)LARGE_TABLES, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (base == MAP_FAILED)
-        return errno;
-    isReserved = base == (P)LARGE_TABLES;
-    return isReserved ? 0 : (munmap(base, size), EADDRINUSE);
-}
 
 // Bun's crash handler is on other pages, so it is only set up for a crash.
 RARE void reportCrash(int number, siginfo_t* info, void* context)
@@ -338,16 +380,82 @@ static ALWAYS_INLINE void expectCrashes()
         sigaction(number, &action, nullptr);
 }
 
-RARE const char* explainRefusal(int error, bool isReserved)
+RARE const char* explainRefusal(int error)
 {
     if (error == ENOEXEC)
-        return "this file has lost it, or is for another version of Bun. Tools like strip remove it";
+        return "this file has lost it, or is for another version of Bun";
+    if (error == EEXIST)
+        return "something else is mapped at its addresses";
     if (error != ENOMEM)
         return strerror(error);
-    // Only what is writable counts as data. The engine fits what it reserves to the other limit, but not to this one.
-    if (struct rlimit limit; !getrlimit(isReserved ? RLIMIT_DATA : RLIMIT_AS, &limit) && limit.rlim_cur != RLIM_INFINITY)
-        return isReserved ? "the limit on data (ulimit -d) is too low. Raise it to 12 GB or more" : "the limit on address space (ulimit -v) is too low. Raise it to 6 GB or more";
-    return "the system has refused 3 GB of address space for its heap. See ulimit -v and vm.overcommit_memory";
+    if (limit_on(RLIMIT_AS) < UNLIMITED && still_allowed().addresses < still_allowed().writable)
+        return "the limit on address space (ulimit -v) is too low. Raise it";
+    return limit_on(RLIMIT_DATA) < UNLIMITED ? "the limit on data (ulimit -d) is too low. Raise it" : "the system has refused the memory. See vm.overcommit_memory";
+}
+
+// All but the first part of the heap, which depends on its gap.
+RARE bool provideLeanly(const Program& header)
+{
+    return provide(IMAGE, header.data_size, PROT_NONE) && provide(CODE, header.code_size, PROT_NONE) && provide(HEAP, header.heap_size, PROT_NONE)
+        && provide(SHAPES, first_room_for_shapes(header))
+        && provide_on_touch(STACK_BOTTOM, HEAP - STACK_BOTTOM, STACK_SLIDE) && provide_on_touch(CARDS, roundUpToMultipleOf(SEGMENT, STATE + sizeof(State) - CARDS), 0);
+}
+static bool provideAddresses(const Program& header)
+{
+    claim_addresses();
+    // What a build leaves in the executable must not depend on its limits.
+    bool mayBeLean = header.prebuilt != PREBUILDS;
+    if (!mayBeLean && std::exchange(lean.is_on, false) && !reserve_addresses())
+        return false;
+    if (!lean.is_on) {
+        // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
+        madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
+        // Without /proc, this is the first sign of a limit on commits.
+        if (!provide(STACK_BOTTOM, LOWER_END + MAX_SYSTEM_PAGE - STACK_BOTTOM)) {
+            if (!mayBeLean)
+                return false;
+            munmap((P)LARGE_TABLES, std::exchange(lean.bytes, 0)), become_lean();
+        }
+    }
+    return (lean.is_on ? provideLeanly(header) : provide(CARDS, STATE + sizeof(State) - CARDS)) && provide(LARGE_TABLES, sizeof(LargeTables)) && provide(WIDE_UNITS, CODE - WIDE_UNITS)
+        && (!BLANK || map_at(BLANK, MAX_SYSTEM_PAGE, PROT_READ));
+}
+
+static bool isHeaderOfImage(const Program& header, i64 size)
+{
+    return header.interface == INTERFACE && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE && header.heap_size <= HEAP_END - HEAP
+        && (u64)header.shapes + header.shapes_size <= header.data_size && (u64)header.shapes_size + header.built_shapes_size <= LOWER_END - SHAPES
+        && size > 0 && header.heap_offset + header.heap_size + header.built_shapes_size <= size && SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= size;
+}
+
+// The image as the system has loaded it with the executable. It is for when the file cannot be read, since not every sandbox can move a mapping.
+static std::span<char> imageInMemory;
+RARE bool canMoveMappings()
+{
+    SetForScope keeps(errno, +errno);
+    P room = (P)mmap(0, 2 * SEGMENT, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (room == MAP_FAILED)
+        return false;
+    bool hasMoved = mremap(room + SEGMENT, SEGMENT, SEGMENT, MREMAP_MAYMOVE | MREMAP_FIXED, room) == room;
+    return munmap(room, hasMoved ? SEGMENT : 2 * SEGMENT), hasMoved;
+}
+RARE bool moveLoadedImage(Program& header)
+{
+    // The file may have been cut short.
+    if (!can_read((u64)&imageInMemory.back() - 7))
+        return errno = ENOEXEC, false;
+    if (memcpy(&header, &imageInMemory[HEADER_OFFSET], sizeof header); !isHeaderOfImage(header, imageInMemory.size()))
+        return errno = ENOEXEC, false;
+    auto move = [](u64 offset, u64 size, u64 to, bool isWritable) {
+        return !size || (mremap(&imageInMemory[offset], size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to) != MAP_FAILED && (!isWritable || !mprotect((P)to, size, PROT_READ | PROT_WRITE)));
+    };
+    if (header.notes_size)
+        notes = (u8*)&imageInMemory[SEGMENT + header.data_size + header.code_size];
+    if (!provideAddresses(header))
+        return false;
+    memcpy((P)SHAPES, imageInMemory.data() + SEGMENT + header.shapes, header.shapes_size);
+    memcpy((P)SHAPES + header.shapes_size, imageInMemory.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
+    return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
 }
 
 // Returns why it cannot be mapped, or null.
@@ -356,41 +464,40 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     if (getpagesize() > MAX_SYSTEM_PAGE)
         return "the page size of this kernel is too large";
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    if (fd < 0 && (imageInMemory.empty() || !canMoveMappings()))
         return strerror(errno);
     Program header;
-    bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && header.interface == INTERFACE
-        && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE
-        && header.heap_size <= HEAP_END - HEAP && offset + header.heap_offset + header.heap_size <= lseek(fd, 0, SEEK_END)
-        && offset + SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= lseek(fd, 0, SEEK_END);
-    int refusal = isValid ? reserveAddresses() : ENOEXEC;
-    // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
-    if (!refusal)
-        madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
-    errno = refusal;
-    bool isMapped = !errno
+    bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && isHeaderOfImage(header, lseek(fd, 0, SEEK_END) - offset);
+    if (isValid && lean.is_on && !imageInMemory.empty())
+        munmap(imageInMemory.data(), imageInMemory.size());
+    errno = isValid ? 0 : ENOEXEC;
+    bool isMapped = isValid && provideAddresses(header)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
-        && !mprotect((P)LARGE_TABLES, sizeof(LargeTables), PROT_READ | PROT_WRITE)
-        && !mprotect((P)WIDE_UNITS, CODE - WIDE_UNITS, PROT_READ | PROT_WRITE)
-        && !mprotect((P)STATE, sizeof(State), PROT_READ | PROT_WRITE)
-        && (!BLANK || !mprotect((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ))
-        && !mprotect((P)STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE)
+        && (!header.shapes_size || mmap((P)SHAPES, header.shapes_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.shapes) != MAP_FAILED)
+        && (!header.built_shapes_size || mmap((P)SHAPES + header.shapes_size, header.built_shapes_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset + header.heap_size) != MAP_FAILED)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
-    const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
+    // Otherwise another path may lead to the file.
+    if (!isValid && !imageInMemory.empty() && canMoveMappings())
+        isMapped = moveLoadedImage(header), ahead.file = 0;
+    const char* failure = isMapped ? nullptr : explainRefusal(errno);
     ColdRead coldReads[32];
-    bool hasColdReads = sparing.is_cold && pread(fd, coldReads, sizeof coldReads, offset + HEADER_OFFSET + sizeof header) == sizeof coldReads;
+    bool hasColdReads = sparing.is_cold && isValid && pread(fd, coldReads, sizeof coldReads, offset + HEADER_OFFSET + sizeof header) == sizeof coldReads;
     close(fd);
     if (failure)
         return failure;
     // The next file would get that number too, and with it what the program prints.
-    for (; fd <= STDERR_FILENO; fd++)
+    for (fd = std::max(fd, 0); fd <= STDERR_FILENO; fd++)
         openDevNullIfStdioIsClosed(fd);
     program = header;
+    argumentCount = argc;
+    arguments = argv;
+    protect_relocated();
     choose_layout();
     // Nor would a small heap fill one.
-    madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
+    u64 ownHeap = roundUpToMultipleOf(MAX_SYSTEM_PAGE, HEAP + header.heap_size);
+    madvise((P)ownHeap, std::min(state.gap + 2 * HUGE_PAGE + delay_of_huge_pages(), HEAP_END - ownHeap), MADV_NOHUGEPAGE);
     if (hasColdReads)
         read_image_sparingly(coldReads);
     if (header.reads)
@@ -399,8 +506,6 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         map_all_sparsely();
     if (ahead.file)
         start_ahead(offset, argc == 2 && (!strcmp(argv[1], "--version") || (!strcmp(argv[1], "--help") && !paging.began_cold)));
-    argumentCount = argc;
-    arguments = argv;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGXFSZ, SIG_IGN);
     if (isBeforeMain)
@@ -426,6 +531,8 @@ static void enterImage(decltype(&Fast::start) start)
 #endif
     if (program.has_system)
         Natives::Foreign::beforeEngine(), Natives::Processes::beforeEngine();
+    for (spareDescriptors.isSettled = true; spareDescriptors.count;)
+        close(spareDescriptors.all[--spareDescriptors.count]);
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
 }
@@ -439,7 +546,7 @@ static ALWAYS_INLINE const char* runImage(const char* path, u64 offset, int argc
     return failure;
 }
 
-size_t Natives::Processes::heapSize() { return state.used_pages * PAGE; }
+size_t Natives::Processes::heapSize() { return (state.used_pages - (program.checking ? Checked::enclosed_pages : Fast::enclosed_pages)) * PAGE + state.outside_bytes; }
 
 // For a build that records. See src/parts/orders.ts.
 extern "C" const char* Bun__StaticTier__newOrderFile()
@@ -458,9 +565,28 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
 {
     if (!std::exchange(awaitsEngine, false))
         return nullptr;
+    Natives::Processes::keepEnvironment();
     if (program.has_system)
         Natives::Processes::afterEngineStarted();
     return OF_RUNTIME(new_binding)(globalObject);
+}
+
+extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject* globalObject, JSC::JSObject* object)
+{
+    if (object->classInfo() != StaticTierArray::info() || object->getArrayLength() <= 1024)
+        return object;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSC::JSValue handler = StaticTierArray::proxyOf(object)->handler();
+    JSC::JSValue method = handler.get(globalObject, JSC::Identifier::fromString(globalObject->vm(), "withoutElements"_s));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSValue copy = JSC::call(globalObject, method, handler, JSC::ArgList(), "not a wrapper"_s);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return JSC::asObject(copy);
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
+{
+    return JSC::JSValue::encode(readerOf(JSC::asObject(JSC::JSValue::decode(wrapper)), epoch));
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value)
@@ -476,13 +602,36 @@ extern "C" void Bun__StaticTier__expectRealms(bool hasTimeout)
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
 {
-    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key))) : 0;
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), false)) : 0;
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
+{
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), true)) : 0;
 }
 
 extern "C" void Bun__StaticTier__noteSource()
 {
     if (likenessOf && noteSource)
         noteSource();
+}
+
+extern "C" void Bun__StaticTier__noteStore(JSC::JSObject* object, const JSC::PropertyName& key)
+{
+    if (likenessOf && noteStore)
+        noteStore(object, key);
+}
+
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject* globalObject, const WTF::String& name, JSC::EncodedJSValue module, bool isNested)
+{
+    if (!likenessOf || !observer || observer->globalObject() != globalObject)
+        return;
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::jsString(globalObject->vm(), name));
+    args.append(JSC::JSValue::decode(module));
+    args.append(JSC::jsBoolean(isNested));
+    KeepLastMatch kept { globalObject };
+    JSC::call(globalObject, observer, JSC::getCallData(observer), JSC::jsUndefined(), args);
 }
 
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
@@ -496,14 +645,30 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuff
     return JSC::JSValue::encode(likenessOf ? OF_RUNTIME(lasting_wasm_buffer)(buffer) : JSC::JSValue());
 }
 
+// "nativeHooks" of engine.js, if the program of this thread has a static tier.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks()
+{
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(native_hooks)()) : 0;
+}
+
 extern "C" bool Bun__StaticTier__isRunning()
 {
     return arguments;
 }
 
-extern "C" bool Bun__StaticTier__hasSystem()
+// The engine fits what it reserves to a limit on addresses, but not to one on what is writable. This is what the latter leaves, or 0 if it does not matter.
+extern "C" size_t Bun__StaticTier__writableBytesLeft()
 {
-    return arguments && program.has_system;
+    if (!arguments || !lean.is_on)
+        return 0;
+    auto [addresses, writable] = still_allowed();
+    return writable < std::min(addresses, UNLIMITED / 2) ? writable + 1 : 0;
+}
+
+// Under a limit, a program that has yet to start is not refused for what the engine would need.
+extern "C" bool Bun__StaticTier__mayDoWithoutEngine()
+{
+    return lean.is_on && !arguments;
 }
 
 extern "C" bool Bun__StaticTier__hasFrames()
@@ -515,6 +680,47 @@ extern "C" void Bun__StaticTier__addFrames(JSC::JSObject* error, WTF::String* st
 {
     if (likenessOf)
         *stack = OF_RUNTIME(with_static_frames)(error, *stack, count);
+}
+
+extern "C" void Bun__StaticTier__addCallSites(JSC::JSObject* error, JSC::MarkedArgumentBuffer* sites)
+{
+    if (likenessOf)
+        OF_RUNTIME(add_static_sites)(error, *sites);
+}
+
+extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject* error)
+{
+    if (likenessOf)
+        OF_RUNTIME(note_capture)(error);
+}
+
+extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue module, const WTF::String& name)
+{
+    if (likenessOf && noteModule)
+        noteModule(JSC::JSValue::decode(module), name);
+}
+
+extern "C" void Bun__StaticTier__noteImport(const WTF::String& key)
+{
+    if (likenessOf && noteModule && key.startsWith("node:"_s))
+        noteModule(JSC::jsNull(), key);
+}
+
+extern "C" void Bun__StaticTier__noteGraph()
+{
+    if (likenessOf)
+        hasGraphs = true;
+}
+
+extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame* frame, WTF::ASCIILiteral name, JSC::EncodedJSValue* result)
+{
+    return likenessOf && passTimer && passTimer(frame, name, result);
+}
+
+extern "C" void Bun__StaticTier__noteDisposal()
+{
+    if (likenessOf && noteDisposal)
+        noteDisposal();
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject* wrapper, JSC::EncodedJSValue key, JSC::EncodedJSValue receiver)
@@ -532,6 +738,11 @@ extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject* wrapper)
     return isOrdinary(wrapper);
 }
 
+extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject* object)
+{
+    return Bun__StaticTier__isWrapper(JSC::JSValue::encode(object)) && isNamespace(object);
+}
+
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue value)
 {
     return likenessOf && OF_RUNTIME(has_likeness)(JSC::asObject(JSC::JSValue::decode(value)));
@@ -540,6 +751,11 @@ extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue value)
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue value)
 {
     return likenessOf && OF_RUNTIME(handler_of)(JSC::asObject(JSC::JSValue::decode(value)));
+}
+
+extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue value)
+{
+    return likenessOf && OF_RUNTIME(is_pristine)(JSC::asObject(JSC::JSValue::decode(value)));
 }
 
 template<typename T> constexpr char letterOf = std::is_void_v<T> ? 'v' : std::is_same_v<T, f64> ? 'd'
@@ -577,6 +793,7 @@ static void describe(void* const* checked)
 }
 
 #include "static_tier/engines.h"
+#include "static_tier/lowering.h"
 
 static std::string readInput()
 {
@@ -596,6 +813,16 @@ static void assemble(bool links)
     WTF::Vector<std::string_view> functions;
     for (size_t at = 0, end; (end = text.find("\n\n", at)) != text.npos; at = end + 2)
         functions.append(std::string_view(text).substr(at, end - at));
+#if defined(JSC_STATIC_CODE_HAS_SITES)
+    bool makesSites = !links && !getenv("BUN_STATIC_NO_SITES");
+#else
+    bool makesSites = false;
+#endif
+    WTF::Vector<std::string> lowered(functions.size(), [&](size_t n) { return WordLowering(makesSites).run(functions[n]); });
+    for (size_t n = 0; n < functions.size(); n++) {
+        if (lowered[n].size())
+            functions[n] = lowered[n];
+    }
     auto code = links ? JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileStaticCode>(functions.span(), (u32)CODE)
                       : JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileUnlinkedStaticCode>(functions.span());
     fwrite(code.span().data(), 1, code.size(), stdout);
@@ -604,8 +831,16 @@ static void assemble(bool links)
 // The build finds this in the executable by its name and fills it in.
 [[gnu::used]] static volatile struct {
     char name[24];
-    u64 offset, hasPayload, hasSystem, plansReads, rehearsal, hasWorkers, readsSparingly;
-} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0 };
+    u64 offset, hasPayload, hasSystem, plansReads, rehearsal;
+    // How far behind this the system has loaded the image, if it has. See src/segments.ts.
+    u64 distance, size;
+    u64 hasWorkers, readsSparingly;
+    // Only ld.so reads this. See "keepVersions" there.
+    char versions[64];
+} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0, 0, 0, {} };
+static P loadedImage() { return embedded.distance ? (P)&embedded + embedded.distance : nullptr; }
+// A tool may have moved it.
+static u64 offsetOfImage() { return (embedded.distance ? offset_in_file(loadedImage()) : 0) ?: embedded.offset; }
 
 // A program with runtime/system uses threads, signals and the terminal, so it waits until Bun has set up the process and parsed its options.
 extern "C" bool Bun__StaticTier__isEmbedded(bool isProcessReady)
@@ -618,22 +853,44 @@ extern "C" bool Bun__StaticTier__hasNoOptions() { return embedded.hasSystem == 1
 // What an executable without a payload compiles has the offset too, but is another program.
 static bool hasOwnImage() { return embedded.offset && embedded.hasPayload == !!*Bun__getStandaloneModuleGraphELFVaddr(); }
 
-#if !ASAN_ENABLED
-// The arguments of a compiled executable are its program's. It is too early for getenv().
-static bool mayHaveCommandLineOfBun(char** variables)
+// As env_var.rs reads a feature flag. It may be too early for getenv().
+static bool isToBeBun(char** variables)
 {
-    for (; *variables; variables++) {
-        if (!strncmp(*variables, names.beBun, strlen(names.beBun)))
-            return true;
+    for (size_t length = strlen(names.beBun); *variables; variables++) {
+        if (strncmp(*variables, names.beBun, length) || (*variables)[length] != '=')
+            continue;
+        auto value = StringView::fromLatin1(*variables + length + 1);
+        return std::ranges::none_of(std::array { ""_s, "0"_s, "false"_s, "no"_s, "off"_s }, [&](ASCIILiteral no) { return equalIgnoringASCIICase(value, no); });
     }
-    return !*Bun__getStandaloneModuleGraphELFVaddr();
+    return false;
+}
+// Only the payload tells which module fork() has asked for.
+static bool mayRunOtherEntry(int argc, char** argv) { return embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1); }
+
+// The plans are for the pages that the static program uses.
+static void planPages()
+{
+    static bool isDone;
+    if ((!embedded.plansReads && !embedded.readsSparingly) || Natives::Threads::pidOfProgram || std::exchange(isDone, true))
+        return;
+    // A rehearsal goes by offsets in the file, and maps all of that once more.
+    bool isRehearsed = embedded.rehearsal && offsetOfImage() == embedded.offset && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal);
+    if (embedded.readsSparingly && !isRehearsed)
+        begin_sparing(names.self, offsetOfImage(), !!embedded.plansReads);
+    if (embedded.plansReads)
+        plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, isRehearsed);
+    if (isRehearsed)
+        load_rehearsal(names.self, embedded.rehearsal);
 }
 
+#if !ASAN_ENABLED
 // The heap of libc starts anywhere in the gigabyte behind the executable, unless that place is taken. The initializer of any library may use it.
 extern "C" void Bun__StaticTier__reserveAddresses(int argc, char** argv, char** variables)
 {
-    if (hasOwnImage() || (argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-' && mayHaveCommandLineOfBun(variables)))
-        reserveAddresses();
+    // The arguments of a compiled executable are its program's.
+    bool namesImage = argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-';
+    if (hasOwnImage() ? namesImage || !isToBeBun(variables) : namesImage && (isToBeBun(variables) || !*Bun__getStandaloneModuleGraphELFVaddr()))
+        claim_addresses();
 }
 [[gnu::used, gnu::section(".preinit_array")]] static auto* reserveFirst = Bun__StaticTier__reserveAddresses;
 #endif
@@ -662,16 +919,15 @@ static void Bun__StaticTier__denyWriteExecute()
 
 extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntryKnown)
 {
-    if (arguments || !hasOwnImage())
+    if (arguments || !hasOwnImage() || (!isEntryKnown && mayRunOtherEntry(argc, argv)))
         return;
-    // Only the payload tells which module fork() has asked for.
-    if (!isEntryKnown && embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1))
-        return;
+    planPages();
     Bun__StaticTier__denyWriteExecute();
-    const char* failure = runImage(names.self, embedded.offset, argc, argv);
+    imageInMemory = { loadedImage(), embedded.size };
+    const char* failure = runImage(names.self, offsetOfImage(), argc, argv);
     // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
     if (failure && (errno == ENOENT || errno == ENOEXEC) && !getauxval(AT_SECURE))
-        failure = runImage((const char*)getauxval(AT_EXECFN), embedded.offset, argc, argv);
+        failure = runImage((const char*)getauxval(AT_EXECFN), offsetOfImage(), argc, argv);
     if (failure) {
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
@@ -689,12 +945,8 @@ extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
     // The main thread has read all that.
     if (Natives::Threads::pidOfProgram)
         return;
-    if (embedded.readsSparingly && !embedded.rehearsal && !getenv(names.beBun))
-        begin_sparing(names.self, embedded.offset, !!embedded.plansReads);
-    if (embedded.plansReads)
-        plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
-    if (embedded.rehearsal)
-        load_rehearsal(names.self, embedded.rehearsal);
+    if ((embedded.plansReads || embedded.readsSparingly) && hasOwnImage() && !isToBeBun(environ) && !mayRunOtherEntry(argc, argv))
+        planPages();
     if (Bun__StaticTier__isEmbedded(false) && !getenv(names.beBun) && !getenv(names.noOrphans)) {
         isBeforeMain = true;
         Bun__StaticTier__runEmbedded(argc, argv, false);
@@ -741,26 +993,53 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
+extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject*, JSC::JSObject* object) { return object; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
+extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject*) { return false; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
+extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource() {}
+extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
+extern "C" void Bun__StaticTier__noteStore(JSC::JSObject*, const JSC::PropertyName&) {}
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String&, JSC::EncodedJSValue, bool) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
+extern "C" bool Bun__StaticTier__hasArrivals() { return false; }
+extern "C" bool Bun__StaticTier__takeArrivals() { return false; }
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }
-extern "C" void Bun__StaticTier__fireTimeouts(uint64_t) {}
-extern "C" void Bun__StaticTier__runEntry(JSC::JSGlobalObject*) {}
+extern "C" bool Bun__StaticTier__fireTimeouts(uint64_t) { return false; }
+extern "C" bool Bun__StaticTier__putTasksFirst(size_t, bool) { return false; }
+extern "C" bool Bun__StaticTier__hasNewTasks() { return false; }
+extern "C" bool Bun__StaticTier__postTasks() { return false; }
+extern "C" void Bun__StaticTier__afterPoll() {}
+extern "C" void Bun__StaticTier__afterTimers() {}
+extern "C" void Bun__StaticTier__awaitReport(JSC::JSGlobalObject*, bool) {}
+extern "C" void Bun__StaticTier__takeRejections(JSC::JSGlobalObject*) {}
+extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; }
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
-extern "C" bool Bun__StaticTier__runImmediates(bool, bool) { return false; }
+extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
+extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
+extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
+extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}
+extern "C" void Bun__StaticTier__addCallSites(JSC::JSObject*, JSC::MarkedArgumentBuffer*) {}
+extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject*) {}
+extern "C" void Bun__StaticTier__noteDisposal() {}
+extern "C" void Bun__StaticTier__noteGraph() {}
+extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*) { return false; }
+extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue, const WTF::String&) {}
+extern "C" void Bun__StaticTier__noteImport(const WTF::String&) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }
 extern "C" void Bun__StaticTier__runEmbedded(int, char**, bool) {}
 extern "C" void Bun__StaticTier__runBeforeInitializers(int, char**) {}

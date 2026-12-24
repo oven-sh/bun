@@ -12,9 +12,11 @@
 import { REACH } from "./image";
 import type { Instance } from "./infer";
 import type { Line } from "./linearize";
+import { VOLATILE } from "./lir";
 import { RUNTIME } from "./runtime";
 import type { Instr } from "./ssa";
 import { constantOf } from "./types";
+import { WORD_OPERATION } from "./words";
 
 const MAX_LINES = 4000;
 /** With more, the back end keeps them in memory. */
@@ -46,7 +48,7 @@ const UNDERSTOOD = /^(Load((8|16)[SZ])?|Store(8|16)?|Get|Set|Frame|Jump|Branch|S
 const changesAnything = ([op, , effects]: Line) =>
   op === "CCall"
     ? effects !== "reads" && effects !== "none"
-    : !PURE.has(op as string) && !UNDERSTOOD.test(op as string);
+    : !PURE.has(op as string) && !UNDERSTOOD.test(op as string) && !WORD_OPERATION.test(op as string);
 const calleeOf = (line: Line) =>
   line[0] === "CCall" ? line[3] : line[0] === "Invoke" && !line[2] ? line[6] : undefined;
 const COMPARISON = /^(Equal|NotEqual|Less|Greater|Below|Above)/;
@@ -64,6 +66,7 @@ const KINDS: Record<string, string> = {
 function kindOf(line: Line): string {
   const op = line[0] as string;
   if (typeof line[1] === "string") return line[1];
+  if (WORD_OPERATION.test(op)) return op.startsWith("Narrow") ? "w" : "i";
   if (isLoad(line) || COMPARISON.test(op)) return "w";
   if (op === "BitwiseCast") return kindOf(line[1] as Line) === "d" ? "i" : "d";
   return KINDS[op] ?? kindOf(line[op === "Select" ? 2 : 1] as Line);
@@ -83,7 +86,7 @@ function redirected(line: Line, to: (target: number) => number): Line {
 const integerIn = (line: Line) =>
   line[0] === "Const" && line[1] !== "d" && line[1] !== "f" && typeof line[2] === "bigint" ? line[2] : undefined;
 const operandOf = (op: string, line?: Line) => (line?.[0] === op ? (line[1] as Line) : undefined);
-const BOX = 2n ** 32n;
+const BOX = 2n ** BigInt(RUNTIME.ADDRESS_BITS);
 const isBoxed = (line: Line) => operandOf("Add", line)?.[0] === "BitwiseCast" && integerIn(line[2] as Line) === BOX;
 /** What a line comes to where no rare path joins: a number is boxed, tested and unboxed, or converted and converted back. */
 function simplified(line: Line): Line {
@@ -386,14 +389,26 @@ class Track {
     const kind = kindOf(whole);
     const constant = (n: number) => this.#hoist("Const", kind, BigInt.asIntN(kind === "w" ? 32 : 64, BigInt(n)));
     const start = isNear ? 0 : offset;
-    const isWithin = (from: number, to: number, add: (...line: Line) => Line) =>
-      add("Below", add("Sub", whole, constant(from - start)), constant(to - from - REACH - 8));
-    const inHeap = isWithin(RUNTIME.STACK_BOTTOM, RUNTIME.HEAP_END, (...line) => this.#hoist(...line));
+    const isWithin = (from: number, size: Line, add: (...line: Line) => Line) =>
+      add("Below", add("Sub", whole, constant(from - start)), size);
+    // It only ever rises.
+    const heapEnd = this.#hoist("Load", kind, this.#hoist("Const", "i", BigInt(RUNTIME["&state.heap_end"])), 0, 0);
+    const heapSize = this.#hoist("Sub", heapEnd, constant(RUNTIME.STACK_BOTTOM + REACH + 8));
+    const inHeap = isWithin(RUNTIME.STACK_BOTTOM, heapSize, (...line) => this.#hoist(...line));
     const aside: Line[] = [];
-    const inImage = isWithin(RUNTIME.IMAGE, this.imageEnd, (...line) => (aside.push(line), line));
+    const add = (...line: Line) => (aside.push(line), line);
+    let elsewhere = isWithin(RUNTIME.IMAGE, constant(this.imageEnd - RUNTIME.IMAGE - REACH - 8), add);
+    const shapesEnd = add("Load", kind, add("Const", "i", RUNTIME["&state.shapes_end"]), 0, 0);
+    const shapesSize = add("Sub", shapesEnd, constant(RUNTIME.SHAPES + REACH + 8));
+    elsewhere = add("BitOr", elsewhere, isWithin(RUNTIME.SHAPES, shapesSize, add));
+    if (kind === "i") {
+      const size = add("Load", "i", add("Const", "i", RUNTIME["&state.upper_size"]), 0, 0);
+      const isUpper = add("Below", add("Sub", whole, add("Const", "i", 2 ** 32 - REACH - 8 - start)), size);
+      elsewhere = add("BitOr", elsewhere, isUpper);
+    }
     const [other, next] = [this.graph.nextBlock++, this.graph.nextBlock++];
     this.#ramp.push(["Branch", inHeap, next, -other], ["Block", other], ...aside);
-    this.#ramp.push(["Branch", inImage, next, -this.#original], ["Block", next]);
+    this.#ramp.push(["Branch", elsewhere, next, -this.#original], ["Block", next]);
     return true;
   }
   /** Whether the line can be in the ramp, which then tests what it needs. */
@@ -403,7 +418,7 @@ class Track {
     if (isLoad(line)) {
       // Heap 0 overlaps all others.
       const [base, offset, heap] = line.slice(-3);
-      if (this.#heaps.has(0) || (heap ? this.#heaps.has(heap) : this.#heaps.size)) return false;
+      if (heap === VOLATILE || this.#heaps.has(0) || (heap ? this.#heaps.has(heap) : this.#heaps.size)) return false;
       return this.#canRead(base as Line, offset as number, b);
     }
     return !/^U?(Div|Mod)$/.test(line[0] as string) || kindOf(line) === "d" || this.#canDivide(line, b);

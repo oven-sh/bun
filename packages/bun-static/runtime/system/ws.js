@@ -94,7 +94,8 @@ class Served extends Peer {
   isServed = true;
   constructor(owner, handlers, handle) {
     super(owner, handlers);
-    [this.#handle, this.#channel, this.context] = [handle, handle.channel, undefined];
+    [this.#handle, this.#channel] = [handle, handle.channel];
+    this.context = $optional("./module-graphs")?.contextOfOwner(this.#channel.below ?? this.#channel);
     [handle.channel, this.#channel.owner] = [new Bypass(this, this.#channel), this];
     (this.#channel.pause(false), this.#channel.hold(true), $sys.markFramed(this.#channel.fd, true));
   }
@@ -296,7 +297,7 @@ class Client extends Dialled {
       drain: () => this.tell(this.handlers.drain),
       close: () => (this.#deliverRest(), this.#finish()),
     };
-    ((this.readyState = OPEN), this.hold(this.#isHeld));
+    ((this.readyState = OPEN), this.hold(this.#isHeld), this.#connection.watchInPause());
     this.#rest = rest;
     (this.tell(this.handlers.open), $prelude.runJobs());
     if (!this.#isPaused || this.readyState !== OPEN) this.#deliverRest();

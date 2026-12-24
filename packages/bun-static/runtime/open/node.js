@@ -19,11 +19,14 @@ Object.assign(HOST["node:util"], {
       return new.target ? Reflect.construct(f, args, new.target) : callWith(f, this, ...args);
     };
     Object.setPrototypeOf(
-      Object.defineProperties(deprecated, { name: { value: "deprecated" }, length: { value: f.length } }),
+      Object.defineProperties(deprecated, {
+        name: ownFields({ value: "deprecated" }),
+        length: ownFields({ value: f.length }),
+      }),
       f,
     );
     return f.prototype
-      ? Object.defineProperty(deprecated, "prototype", { value: f.prototype, writable: true })
+      ? Object.defineProperty(deprecated, "prototype", ownFields({ value: f.prototype, writable: true }))
       : deprecated;
   },
   debuglog: function debuglog(section) {
@@ -87,6 +90,7 @@ __native(
 const PUBLIC_ANNOTATIONS = { region: __annotations.region, noHeap: __annotations.noHeap };
 Object.assign(__annotations, {
   twin: (o, module, path) => void (markTwin(o, module, path), twins.push(o)),
+  own: (name, module) => void (OWN_MODULES[name] = module),
   realm: () => globalThis,
   symbol: symbolOfModule,
   engineModule: name => ($runtimeOnly(), engine("module", name)),
@@ -218,12 +222,35 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
     (options ? undefined : isSameData($any(a), $any(b), 0)) ?? !!forward(isDeepStrictEqual, undefined, a, b, options)
   );
 };
+const isBareNamespace = o => false;
+/** See "__exoticParts" in loader.js. The program's own proxy has a frozen namespace for its target. */
+function isLoadersProxy(handler, target) {
+  if (!$is(handler, "object") || isExotic(handler) || $c_dyn_flags(handler, "ownKeys") < 0) return false;
+  const names = Object.keys(target);
+  return !names.length || $c_dyn_flags(target, names[0]) === PERMANENT;
+}
+/** See "__namespace" in loader.js, and EXPORT_HELPER in src/loader.ts. */
+function isNamespace(x) {
+  "use shared";
+  const o = isProxy(x) ? x.$$target : x;
+  if (!$is(o, "object") || isExotic(o) || (o !== x && !($state(o) & CLOSED))) return false;
+  const flags = $c_dyn_flags(o, Symbol.toStringTag);
+  if ((flags | READ_ONLY) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
+  if ($c_dyn_own(o, Symbol.toStringTag) !== "Module") return false;
+  if (o !== x && !(flags & READ_ONLY && isLoadersProxy(x.$$handler, o))) return false;
+  const above = $prototypeOf(o);
+  if (!above) return (flags & READ_ONLY) !== 0 && isBareNamespace(o);
+  return (
+    !$prototypeOf(above) &&
+    ($c_dyn_flags(above, "__esModule") >= ACCESSOR || (o === x && $c_dyn_flags(above, CUSTOM_INSPECT) >= 0))
+  );
+}
 HOST["node:util.types"].isProxy = function test(x) {
   return (
     $runtimeOnly(),
     $is(x, "host")
       ? !!forward(test, undefined, x)
-      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !hasWords(x)
+      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !isNamespace(x) && !hasWords(x)
   );
 };
 function hasOnlyElements(x) {
@@ -240,9 +267,13 @@ function isLiteral(x) {
     $prototypeOf(x) === Object.prototype &&
     (x.$$time ?? x.$$pattern ?? x.$$error ?? x.$$primitive ?? x.$$handled ?? x.$$bytes ?? x.$$view) === undefined &&
     !isMap(x) &&
-    !isSet(x)
+    !isSet(x) &&
+    !isWeakTable(x) &&
+    !(__inParts && $hasOwn(x, "$$firstPrototype"))
   );
 }
+const isWeakTable = x =>
+  __inParts ? $hasOwn(x, "$$weakMap") || $hasOwn(x, "$$weakSet") : isWeakMap(x) || isWeakSet(x);
 for (const kind of "RegExp Date Promise NativeError BoxedPrimitive StringObject NumberObject BooleanObject BigIntObject SymbolObject ArrayBuffer AnyArrayBuffer SharedArrayBuffer ArrayBufferView DataView WeakMap WeakSet".split(
   " ",
 ))
@@ -259,17 +290,19 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
     : ($runtimeOnly(), engine("construct", this.constructor, Segmenter, locales, options));
 };
 class Segments {
-  #items;
-  #more;
+  #input;
+  #known;
   constructor(input) {
-    const items = (this.#items = newSegments());
-    this.#more = fillGraphemes(items, input);
+    this.#input = input;
   }
   containing(at) {
-    return segmentAt(this.#items, this.#more, at);
+    const { items, more } = (this.#known ??= knownSegments(this.#input));
+    return segmentAt(items, more, at);
   }
   [Symbol.iterator]() {
-    return this.#more ? new SegmentSteps(this.#items, this.#more) : this.#items.values();
+    const items = newSegments();
+    const more = fillGraphemes(items, textOnly(this.#input));
+    return more ? new SegmentSteps(items, more) : items.values();
   }
 }
 delete Segments.prototype.constructor;
@@ -306,13 +339,20 @@ const [{ get: MAP_GET, set: MAP_SET, forEach: MAP_WALK }, { forEach: SET_WALK }]
   FIRST_METHODS.Set,
 ];
 const hasSlotsOfBuiltin = x =>
-  $hasOwn(x, "$$keys") ||
-  $hasOwn(x, "$$values") ||
-  $hasOwn(x, "$$error") ||
-  $hasOwn(x, "$$pattern") ||
-  $hasOwn(x, "$$bytes") ||
-  $hasOwn(x, "$$primitive") ||
-  $hasOwn(x, "$$time");
+  $c_dyn_has_slots(objectOnly(x)) &&
+  ($hasOwn(x, "$$keys") ||
+    $hasOwn(x, "$$values") ||
+    $hasOwn(x, "$$error") ||
+    $hasOwn(x, "$$pattern") ||
+    $hasOwn(x, "$$bytes") ||
+    $hasOwn(x, "$$view") ||
+    $hasOwn(x, "$$primitive") ||
+    $hasOwn(x, "$$time") ||
+    $hasOwn(x, "$$handled") ||
+    $hasOwn(x, "$$step") ||
+    $hasOwn(x, "$$isCopied") ||
+    $hasOwn(x, "$$timerState") ||
+    kindOf(x) !== "Object");
 /** Undefined unless it is an array or a literal that the runtime can copy. */
 const clonePlainly = (x, copies, depth) => {};
 /** The objects that the latest clone has met. */
@@ -340,12 +380,13 @@ function cloneOf(x, copies, depth) {
     (base === Map.prototype || base === Set.prototype) &&
     $prototypeOf(x) === base &&
     (isMap(x) || isSet(x)) &&
-    $c_dyn_first_key(x) === undefined;
+    $c_dyn_is_bare(x);
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);
+  if ($is(x, "array") && isFullList(x)) return cloneElements(x, copies, depth);
   const out = $any(
-    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
+    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+timeOf(x)) : isMap(x) ? new Map() : new Set(),
   );
   let isPlain = !!$call(MAP_SET, copies, x, out);
   const inner = value => {
@@ -361,6 +402,19 @@ function cloneOf(x, copies, depth) {
       $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;
+}
+function cloneElements(list, copies, depth) {
+  "use expected lengths";
+  $c_expect_length(list.length);
+  const out = [];
+  needRoomToCopy(list.length, true);
+  ($reserve(out, list.length), $call(MAP_SET, copies, list, $any(out)));
+  for (let i = 0; i < list.length; i++) {
+    const copy = cloneOf($at(list, i), copies, depth + 1);
+    if (copy === copies) return copies;
+    $push(out, copy);
+  }
+  return out;
 }
 const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {

@@ -2,7 +2,7 @@
 
 const { Fields, nameOf, trimmed, fieldsFrom, pairsOf } = require("./headers");
 // prettier-ignore
-const { authorizationOf, linesOf, missingLines, connectRequest, cannotStartHead, parseHead, isExempt } = require("./heads");
+const { authorizationOf, linesOf, missingLines, connectRequest, cannotStartHead, parseHead, isExempt, parseURL } = require("./heads");
 const { isWatched, tlsFrom, noProxyList } = require("./fetch");
 const crypto = require("node:crypto");
 
@@ -10,12 +10,12 @@ const HANDSHAKE_TIME = 120e3;
 const CHANNELS = "websocket:open websocket:close websocket:socket_error websocket:ping websocket:pong";
 const OFFER = "permessage-deflate; client_max_window_bits";
 
-const textsOf = x => ($isObject(x) ? Array.from([...x], item => `${item}`) : [`${x}`]);
+const textsOf = x => ($isObject(x) ? Array.from($itemsForCaller(x), item => `${item}`) : [`${x}`]);
 /** They may not be valid. */
 function pairsFrom(headers) {
   if (!$isObject(headers)) return headers;
-  if (headers[Symbol.toStringTag] === "Headers") return pairsOf(fieldsFrom(headers));
-  const list = require("./records").flatPairs(headers, headers[Symbol.iterator], x => `${x}`);
+  if (headers[Symbol.toStringTag] === "Headers") return pairsOf(fieldsFrom(headers), true);
+  const list = require("./records").flatPairs(headers, $iteratorForCaller(headers), x => `${x}`);
   return list.flatMap((name, n) => (n & 1 ? [] : [name === undefined ? [] : [name, list[n + 1]]]));
 }
 /** The engine takes the result too, so that nothing is read twice. */
@@ -59,7 +59,7 @@ function settingsOf(tls) {
     try {
       return ($sys.setContext(context), check(name, certificate));
     } catch (error) {
-      return ($prelude.reportAndGoOn(error), true);
+      return ($prelude.report(error), true);
     }
   }
   return check ? { ...settings, checkServerIdentity } : settings;
@@ -75,7 +75,7 @@ function proxyFrom(given, usualTLS) {
   const fields = fieldsOfPairs(headers);
   if (!fields || (tls && tls !== true && !($isObject(tls) && settingsOf(tls)))) return false;
   if (!text) return;
-  const url = URL.parse(text);
+  const url = parseURL(text);
   const isSecure = url?.protocol === "https:";
   if (!isSecure && url?.protocol !== "http:") return false;
   const settings = isSecure ? settingsOf(tls || usualTLS) : null;
@@ -84,10 +84,11 @@ function proxyFrom(given, usualTLS) {
 }
 /** Undefined for what the engine has to do or to refuse. */
 function planOf(address, options) {
-  const url = URL.parse(address);
+  const url = parseURL(address);
   if (!url || url.href.includes("#") || isWatched(CHANNELS) || $isInModuleGraph()) return;
+  if ($optional("./name-statistics")?.counts(url.hostname)) return;
   if (process.env.BUN_CONFIG_WS_HANDSHAKE_TIMEOUT || process.env.BUN_CONFIG_WS_CLOSE_TIMEOUT) return;
-  if (/^https?:$/.test(url.protocol)) url.protocol = url.protocol.replace("http", "ws");
+  if (/^https?:$/.test(url.protocol)) url.href = url.href.replace("http", "ws");
   const [isKnown, isSecure, isLocal] = /^ws(s)?(\+unix)?:$/.exec(url.protocol) ?? [];
   if (!isKnown || (isSecure && ($sys.isWithout("wss") || $prelude.engineLeads()))) return;
 
@@ -196,7 +197,7 @@ class Handshake {
     this.#key = /^[A-Za-z\d+/]{21}[AQgw]==$/.test(key) ? key : crypto.randomBytes(16).toString("base64");
     [this.#plan, this.#owner, this.#isWithProxy] = [plan, owner, !!proxy];
     const peer = proxy ? { host: proxy.url.hostname, port: proxy.port, tls: proxy.tls } : { host, port, path, tls };
-    this.connection = require("./sockets").connect({ ...peer, sendsProbes: false }, this);
+    this.connection = require("./sockets").connect({ ...peer, sendsProbes: false, namesRefusals: false }, this);
     this.timer = $prelude.setTimeout(() => owner.fail("Timeout"), HANDSHAKE_TIME);
   }
   open() {

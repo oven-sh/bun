@@ -14,11 +14,17 @@ const tests = {
   GeneratorObject: x => $hasOwn(x, "$$frame"),
   MapIterator: x => iterates(x, isMap),
   SetIterator: x => iterates(x, isSet),
-  WeakMap: x => (__open ? ($is(x, "remote") || x instanceof WeakMap) && undefined : x instanceof WeakMap),
-  WeakSet: x => (__open ? ($is(x, "remote") || x instanceof WeakSet) && undefined : x instanceof WeakSet),
-  ModuleNamespaceObject: x => hasTag(x, "Module") && undefined,
+  WeakMap: x => (__open ? (!$is(x, "remote") ? isWeakMap(x) : undefined) : x instanceof WeakMap),
+  WeakSet: x => (__open ? (!$is(x, "remote") ? isWeakSet(x) : undefined) : x instanceof WeakSet),
+  ModuleNamespaceObject: x =>
+    (__open && isNamespace(x)) ||
+    (!(__open && isProxy(x)) && hasTag(x, "Module") && (typeof x[CUSTOM_INSPECT] === "function" || undefined)),
   AsyncFunction: x =>
-    typeof x === "function" && (tagOfFunction(x) === "AsyncFunction" || tagOfFunction(x) === "AsyncGeneratorFunction"),
+    typeof x === "function" &&
+    ((__open
+      ? !$hasOwn(x, "$$boundTarget") && $prototypeOf(x) === FUNCTION_PROTOTYPES[1]
+      : tagOfFunction(x) === "AsyncFunction") ||
+      tagOfFunction(x) === "AsyncGeneratorFunction"),
   GeneratorFunction: x => typeof x === "function" && tagOfFunction(x).endsWith("GeneratorFunction"),
 };
 for (const name of ["External", "CryptoKey", "KeyObject", "Float16Array", "BigInt64Array", "BigUint64Array"])

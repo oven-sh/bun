@@ -56,12 +56,26 @@ for (const name of ["Hash", "Hmac"])
           : !ArrayBuffer.isView(data) && !($is(data, "host") && $c_host_view_size(idOf(data) | 0, 2) >= 0)
       )
         refuse("hash", "update", data, encoding);
-      // A view of the engine may be too large to copy at once.
+      // A view may have more bytes than a Buffer can.
       const size =
-        $is(data, "host") && $c_host_view_size(idOf(data) | 0, 0) >>> 0 > 2 ** 29 ? numberOnly(data.byteLength) : 0;
+        $is(data, "host") && $c_host_view_size(idOf(data) | 0, 0) >>> 0 > 2 ** 29
+          ? numberOnly(data.byteLength)
+          : __inParts && $is(data, "typed") && data.length * data.$$size > MAX_BYTES
+            ? data.length * data.$$size
+            : 0;
       let at = 0;
       do {
-        const part = size > PIECE && $is(data, "host") ? pieceOf(data, at, Math.min(PIECE, size - at)) : data;
+        const part =
+          size > PIECE && $is(data, "host")
+            ? pieceOf(data, at, Math.min(PIECE, size - at))
+            : __inParts && size && $is(data, "typed")
+              ? attach(
+                  $typed("Buffer", 0),
+                  bufferOf(data),
+                  $c_bytes_offset(data, bufferOf(data).$$bytes) + (at >>> 0),
+                  $min(PIECE, size - at) | 0,
+                )
+              : data;
         const bytes = bytesOf(part, typeof encoding === "string" && Buffer.isEncoding(encoding) ? encoding : "utf8");
         hasMovedToEngine(this, bytes)
           ? forward(update, this, bytes)
@@ -170,10 +184,10 @@ provide("node:crypto", {
   },
   randomBytes: takesCallback(function randomBytes(size, callback) {
     if (typeof callback === "function" && isUpTo(size, 2 ** 20) && !engineLeads)
-      return void newTimer(() => void callback(null, randomized($typed("Buffer", size >>> 0))), -1, false);
+      return soon(() => void callback(null, randomized($typed("Buffer", size >>> 0))));
     if (callback !== undefined) return fallBack(randomBytes, undefined, size, callback);
     if (typeof size === "number" && size > HUGE && size < 2 ** 31)
-      size > MAX_BYTES ? refuseLength(0, "") : needRoom(size);
+      size > MAX_BYTES ? refuseLength(0, "") : needRoomForBytes(size);
     return randomized(
       $typed(
         "Buffer",
@@ -189,10 +203,16 @@ provide("node:crypto", {
     else if (
       $is(view, "typed") &&
       isBytes(view) &&
-      isUpTo(from, view.length) &&
+      isOffset(from, view.length) &&
       isUpTo(count === undefined ? 0 : count, view.length - from)
     )
-      $c_bytes_move(view, from | 0, randomized($typed("Buffer", (count ?? view.length - from) >>> 0)), 0, view.length);
+      $c_bytes_move(
+        view,
+        from >>> 0,
+        randomized($typed("Buffer", (count ?? view.length - from) >>> 0)),
+        0,
+        view.length,
+      );
     else fallBack(randomFillSync, undefined, view, ...range);
     return view;
   },

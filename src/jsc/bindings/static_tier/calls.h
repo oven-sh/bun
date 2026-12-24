@@ -4,7 +4,7 @@
 // The caller fills all of them.
 static V new_bytes(u32 tag, R prototype, u64 count) {
   P bytes = part_alloc(32);
-  *(Sequence*)bytes = Sequence { { tag }, 0, P_R(bytes + 32), 0 };
+  *(Typed*)bytes = Typed { { tag }, 0, bytes + 32 };
   set_body(bytes + 16, REALM->empty_shape, prototype, 0, 0);
   return array_typed(bytes, count, 1, false), P_V(bytes);
 }
@@ -13,9 +13,9 @@ INLINE B is_bytes(V v) { return V_is_ref(v) && (SHORT_TAG(v) == U8_TAG || SHORT_
 static V part_copy_of_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end)) return 0;
   i64 to = clamped(end, LEN(bytes), 0), from = clamped(start, to, 0);
-  if (!has_room(to - from)) return 0;
+  if (!has_room_for_bytes(to - from)) return 0;
   V copy = new_bytes(U8_TAG, parts.bytes_prototype, to - from);
-  return memcpy(DATA(copy), DATA(bytes) + from, to - from), keep(bytes), copy;
+  return memcpy(BYTES_OF(copy), BYTES_OF(bytes) + from, to - from), keep(bytes), copy;
 }
 // Bytes, or the UTF-8 of a short text.
 INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? str_utf8(V_P(v)) : nullptr; }
@@ -24,31 +24,32 @@ static V part_join_bytes(V list) {
   u64 size = 0;
   for (u32 n = 0; n < LEN(list); n++) {
     P piece = bytes_of_chunk(ELEMENT(list, n));
-    if (!piece || !LEN(piece) || (size += LEN(piece)) >= MAX_LENGTH / 2 || !has_room(size)) return 0;
+    if (!piece || !LEN(piece) || (size += LEN(piece)) >= MAX_LENGTH / 2 || !has_room_for_bytes(size)) return 0;
   }
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
   for (u64 n = 0, at = 0; n < LEN(list); n++) {
     P piece = bytes_of_chunk(ELEMENT(list, n));
-    memcpy(DATA(whole) + at, DATA(piece), LEN(piece)), at += LEN(piece);
+    memcpy(BYTES_OF(whole) + at, start_of_bytes(piece), LEN(piece)), at += LEN(piece);
   }
   return whole;
 }
 // The system takes back the pages of that range, so what they have had is lost.
 static V part_discard_bytes(V bytes, V start, V end) {
-  if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)DATA(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
-  return advise((u64)DATA(bytes) + clamped(start, LEN(bytes), 0), (u64)DATA(bytes) + clamped(end, LEN(bytes), 0), MADV_DONTNEED), 0;
+  if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
+  u64 page = getpagesize(), from = ((u64)BYTES_OF(bytes) + clamped(start, LEN(bytes), 0) + page - 1) & -page, to = ((u64)BYTES_OF(bytes) + clamped(end, LEN(bytes), 0)) & -page;
+  return from < to && madvise((P)from, to - from, MADV_DONTNEED), 0;
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
 // Empties a long array that the library is done with, so that its pages need not wait for a collection. One that has had a view does not own them.
 static V part_free_bytes(V bytes) {
-  if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || (EXTRA(bytes) & 3) != OWNS_DATA || is_prebuilding) return 0;
-  P data = DATA(bytes);
+  if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || !owns_bytes(V_P(bytes)) || is_prebuilding) return 0;
+  P data = BYTES_OF(bytes);
   // A program that observes a prototype may have got the array, and given it to a native.
   Natives::Bytes all((u8*)data, +LEN(bytes));
   for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return 0;
   if (Natives::Loop::someJobMayHave(all)) return 0;
-  return LEN(bytes) = EXTRA(bytes) = 0, set_data(V_P(bytes), V_P(bytes) + 32), dealloc(data), 0;
+  return set_bytes(V_P(bytes), 0, V_P(bytes) + 32, 0), dealloc_bytes(data), 0;
 }
 // Fills the bytes with the UTF-8 of a well-formed text from "start" on, and leaves a rope as it is. Returns where it has got to in both.
 static V part_encode_piece(V text, V start, V bytes) {
@@ -58,7 +59,7 @@ static V part_encode_piece(V text, V start, V bytes) {
   auto take = [&](P s, u64 from = 0) {
     for (u64 to; from < LEN(s) && room() >= 6; at += to - from, from = to) {
       to = std::min<u64>(LEN(s), from + room() / 3), to -= is_pair(s, to - 1);
-      size += IS_WIDE(s) ? simdutf::convert_utf16_to_utf8((char16_t*)DATA(s) + from, to - from, DATA(bytes) + size) : simdutf::convert_latin1_to_utf8(DATA(s) + from, to - from, DATA(bytes) + size);
+      size += IS_WIDE(s) ? simdutf::convert_utf16_to_utf8((char16_t*)DATA(s) + from, to - from, BYTES_OF(bytes) + size) : simdutf::convert_latin1_to_utf8(DATA(s) + from, to - from, BYTES_OF(bytes) + size);
     }
     return room() >= 6;
   };
@@ -77,9 +78,10 @@ static V buffer_with(std::span<const u8> given, B is_plain = false) {
   // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
   NO_ROOT MonotonicTime last_huge;
   B drops = given.size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(given.size() / 250e6) < MonotonicTime::now();
+  drops = drops || (given.size() >= 64 * MB && is_much(given.size()));
   for (u64 at = 0, step = 8 * MB; at < given.size(); at += step) {
     const u8* from = given.data() + at;
-    if (memcpy(DATA(bytes) + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
+    if (memcpy(BYTES_OF(bytes) + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
   }
   return bytes;
 }
@@ -102,7 +104,7 @@ OUTLINE V list_of_items(std::span<const u64> words) {
     u64 kind = item[0], size = item[1];
     V value = f64_V(purify(std::bit_cast<f64>(size)));
     if (kind == Natives::Items::Latin1) value = P_V(str_of(std::span((const Latin1Character*)(item + 2), size)));
-    else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(DATA(value), item + 2, size);
+    else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(BYTES_OF(value), item + 2, size);
     else if (kind == Natives::Items::Group) {
       RELEASE_ASSERT(size <= LEN(list));
       for (value = new_list(size); size; size--) part_push(value, ELEMENT(list, LEN(list) - size));
@@ -126,13 +128,14 @@ static V value_of(const Natives::Value& value) {
   return list;
 }
 INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
+INLINE V take_value(Natives::Value& value) { return std::holds_alternative<String>(value.held) ? P_V(take_text(*std::get_if<String>(&value.held))) : value_or_number(value); }
 static B exceeds_lengths(const Natives::Value& value) {
-  if (auto* x = std::get_if<String>(&value.held)) return x->length() >= MAX_LENGTH;
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() >= TOO_LONG;
   if (auto x = value.bytes()) return x->size() > MAX_BYTES;
   auto* items = std::get_if<Natives::List>(&value.held);
   return items && std::ranges::any_of(*items, exceeds_lengths);
 }
-INLINE std::span<u8> bytes_in(V x) { return { (u8*)DATA(x), (u64)LEN(x) * "\1\1\1\2\2\4\4\4\10\1"[SHORT_TAG(x) - I8_TAG] }; }
+INLINE std::span<u8> bytes_in(V x) { return { (u8*)BYTES_OF(x), (u64)LEN(x) * "\1\1\1\2\2\4\4\4\10\1"[SHORT_TAG(x) - I8_TAG] }; }
 // Bun.hash of a string or a typed array. A seed that is a number must be an integer.
 static V part_quick_hash(V kind, V input, V seed, V is_short) {
   Natives::Argument given;
@@ -146,8 +149,8 @@ static V part_quick_hash(V kind, V input, V seed, V is_short) {
 // Roughly what "value_of" takes. A small cell is rounded up.
 static u64 room_for(const Natives::Value& value) {
   auto cell = [](u64 size) { return 32 + size + std::min(size, PAGE); };
-  if (auto* x = std::get_if<String>(&value.held)) return x->length() < MAX_LENGTH ? cell(x->sizeInBytes()) : HEAP_END;
-  if (auto x = value.bytes()) return cell(x->size());
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() < TOO_LONG ? cell(x->sizeInBytes()) : UPPER_END;
+  if (auto x = value.bytes()) return cell(goes_outside(x->size()) && makes_room_outside(x->size()) ? 0 : x->size());
   auto* items = std::get_if<Natives::List>(&value.held);
   u64 size = items ? cell(8 * items->size()) : 0;
   if (items) for (auto& item : *items) size += room_for(item);
@@ -157,11 +160,11 @@ static u64 room_for(const Natives::Value& value) {
 INLINE B may_lack_room(const Natives::Value& value) {
   if (std::holds_alternative<double>(value.held)) return false;
   auto* text = std::get_if<String>(&value.held);
-  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + PAGE_LIMIT;
+  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + last_heap_end() / PAGE;
 }
 // A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
 OUTLINE B refuses_result(u32 number, Natives::Value& value) {
-  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "markdownToHTML", "escapedHTML" };
+  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "variablesIn", "markdownToHTML", "escapedHTML" };
   u64 size = room_for(value);
   if (LIKELY(has_room(size))) return false;
   auto name = Natives::nameOf(number);
@@ -170,6 +173,14 @@ OUTLINE B refuses_result(u32 number, Natives::Value& value) {
   if (name == "fileJob" || name == "takeFile" || name == "codecWhole" || name == "decoderStep") value = -ENOMEM;
   if (name == "subtleUse") value = String("OperationError:Out of memory"_s);
   return std::ranges::find(throwers, name) != std::end(throwers);
+}
+// A view that is too long for static code is the engine's. Only natives that send bytes of any length, and keep none, are lent those.
+RARE B lend_host_bytes(u32 number, V handle, Natives::Bytes& bytes) {
+  static constexpr std::string_view senders[] = { "writeSome", "sendBetween", "tlsWrite", "backlogAdd" };
+  auto* view = view_at(id_of_handle(handle));
+  if (!view || view->isResizableOrGrowableShared() || view->byteLength() <= MAX_LENGTH || std::ranges::find(senders, Natives::nameOf(number)) == std::end(senders)) return false;
+  // A callback could detach it.
+  return !Natives::callback && (bytes = { (u8*)view->vector(), view->byteLength() }, true);
 }
 // Those that give the same in every process, and keep nothing.
 static WTF::Vector<u32>* pure_natives;
@@ -184,8 +195,7 @@ static V call_native(V number, u64 count, P values) {
     if (V_is_number(x)) given[n].number = V_f64(x);
     else if (is_text(x)) given[n].text = view_of(V_P(x));
     else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = bytes_in(x);
-    // Bytes that have no room in this heap are the engine's, and a native would see none.
-    else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG))) return std::destroy_n(given, n + 1), too_long();
+    else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG)) && !lend_host_bytes(number, x, given[n].bytes)) return std::destroy_n(given, n + 1), too_long();
     else given[n].number = x == boolean(true);
   }
   if (Natives::callback) lending->given = { given, count };
@@ -195,7 +205,7 @@ static V call_native(V number, u64 count, P values) {
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
   } made { Natives::call(number, { given, count }) };
   if (UNLIKELY(may_lack_room(made.value)) && refuses_result(number, made.value)) return std::destroy_n(given, count), too_long();
-  V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : value_or_number(made.value);
+  V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : take_value(made.value);
   return std::destroy_n(given, count), result;
 }
 OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }

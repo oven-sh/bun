@@ -73,7 +73,7 @@ class Coder extends Transformer {
     this.#isBusy = true;
     if (this.#usesThread) {
       const finish = result => (this.#take(result) ? this.#run(NOTHING, false) : (this.#isBusy = false));
-      return require("./loop").inThread(finish, $sys.coderStep, this.#id, input, isLast);
+      return require("./loop").inThread($unlessDisposed(finish), $sys.coderStep, this.#id, input, isLast);
     }
     while (this.#take($sys.coderStep(this.#id, input, isLast))) input = NOTHING;
     this.#isBusy = false;

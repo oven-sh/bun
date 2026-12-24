@@ -12,17 +12,19 @@ typedef uint64_t u64;
 typedef float f32;
 typedef double f64;
 typedef bool B;
-// A pointer, or 0 undefined, 1 null, 2 false, 3 true, 4 hole. R is the same in storage.
+// A pointer, or 0 undefined, 1 null, 2 false, 3 true, 4 hole. R is the same in storage. See references.h.
 typedef char* P;
-typedef u32 R;
+typedef u64 Address;
 // An integer, or the minimum plus one of the codes above, 5 for NaN or 6 for -0. N32 is the same in storage.
 typedef i64 N;
 typedef i32 N32;
-// Anything: a P, or the bits of a double plus 2^32.
+// Anything: a P, or the bits of a double plus 2^36.
 typedef u64 V;
 
 #define INLINE static inline __attribute__((always_inline))
 #define OUTLINE static __attribute__((noinline))
+// The sanitizer would add a report of the missing "return", whose argument may be loaded in front of the assembly.
+#define NAKED static __attribute__((naked, noinline, no_sanitize("return")))
 #define PURE static __attribute__((pure))
 #define RARE static __attribute__((noinline, cold))
 #define LIKELY(x) __builtin_expect(!!(x), 1)
@@ -31,30 +33,44 @@ template<typename T> struct __attribute__((packed, may_alias)) Untyped { T v; };
 #define UNTYPED(type, p) (((Untyped<type>*)(p))->v)
 #define SAFE 9007199254740991
 
-// Every object is in the low 4 GB, so a stored reference takes 32 bits. Bun itself is below IMAGE, and so is the length of any dynamic value.
-constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 248) << 20);
-constexpr u64 STACK_BOTTOM = STATE + (24 << 20), HEAP = STACK_BOTTOM + (64 << 20);
-// The sanitizer's shadow memory begins at 2 GB.
-constexpr u64 HEAP_END = ASAN_ENABLED ? 0x7ff00000 : 0xffff0000;
+// A stored reference takes 32 bits, and in the low 4 GB it is the address. Bun itself is below IMAGE.
+constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 472) << 20);
+constexpr u64 STACK_BOTTOM = STATE + ((ASAN_ENABLED ? 24 : 64) << 20), HEAP = STACK_BOTTOM + (64 << 20);
+// From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
+constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
+// The pages of the system may be up to this large.
+constexpr u64 MAX_SYSTEM_PAGE = 1 << 16;
+// The program's own functions overflow this much sooner than the library, which then has room to finish what they have asked for.
+constexpr u64 LIBRARY_STACK = 1 << 20;
+// Behind the heap come a page that can be used and one that cannot. The sanitizer's shadow memory begins at 2 GB.
+constexpr u64 LOWER_END = ASAN_ENABLED ? 0x7ff00000 : (1ul << 32) - 2 * MAX_SYSTEM_PAGE;
+// Shared shapes are above the length of any string, which is where an object has its shape. An image may take half of their room.
+constexpr u64 SHAPES = ASAN_ENABLED ? 0x7f800000 : 0xfe000000, MAX_IMAGE_SHAPES = (LOWER_END - SHAPES) / 2, HEAP_END = SHAPES - (1 << 16);
+// A heap that outgrows that goes on above 4 GB, where ASan has its shadow. See upper.h and references.h.
+constexpr u64 UPPER = 1ul << 32, UPPER_END = ASAN_ENABLED ? HEAP_END : 24ul << 30, UPPER_BIAS = 8 * HEAP + 16 - UPPER;
+static_assert((UPPER_END + UPPER_BIAS) / 8 < HEAP_END || ASAN_ENABLED);
+constexpr u32 ADDRESS_BITS = 36, LEAST_DATA = 1 << 21, DATA_BITS = 14, TARGET_SHIFT = 64 - ADDRESS_BITS;
+// See sites.h.
+constexpr u64 SITE_NOTE = 1 << 30;
 // An empty array of owned.h has room for so many elements.
 constexpr u64 OWNED_ROOM = 12;
 // A page of zeros, which is where the number 0 points. A check of a tag or a shape need not rule that out first.
-constexpr u64 BLANK = ASAN_ENABLED ? 0 : 1ul << 32;
+constexpr u64 BLANK = ASAN_ENABLED ? 0 : 1ul << ADDRESS_BITS;
 constexpr u64 SHADOW = !ASAN_ENABLED ? 0 : JSC::isX86_64() ? 0x7fff8000 : 1ul << 36;
 // See stress.h. It works without the sanitizer too, whose frames pin more than those of a release.
 #ifndef STATIC_TIER_STRESS
 #define STATIC_TIER_STRESS ASAN_ENABLED
 #endif
 constexpr B CAN_STRESS = STATIC_TIER_STRESS;
-// The pages of the system may be up to this large.
-constexpr u64 MAX_SYSTEM_PAGE = 1 << 15;
-constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = HEAP_END >> PAGE_BITS;
+constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
 // Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.
 constexpr u64 ALL_BINS = 3 * BINS;
 constexpr u64 MAX_ARGUMENTS = 1 << 20;
 // No index up to the first, and no length up to the second, makes an array sparse.
-constexpr u64 MIN_FAR = 1 << 10, MAX_PADDED = 1 << 27;
+constexpr u64 MIN_FAR = 1 << 10, FREELY_PADDED = 1 << 17, MAX_PADDED = 1 << 27;
+// From this length on, deleting nearly all of its elements does.
+constexpr u64 MIN_THINNED = 1 << 19;
 // An array that loses so many elements to a new length may give up its room.
 constexpr u64 MIN_TRIMMED = 64;
 // The size of a jump to the runtime, and the numbers of reads, of runs and of hashes that a profile can tell apart.
@@ -63,6 +79,8 @@ constexpr u32 VENEER = 16, FACT_ROWS = 1 << 20, SHAPE_BITS = 11, INHERITS_ROOM =
 constexpr u32 ABSENT = 255, COLUMN = 2048, COLUMN_ABSENT = 127;
 // Where the header of a packed object has the number of its struct, and whether it has no Body of its own. See declared.h.
 constexpr u32 STRUCT_SHIFT = 17, MAX_DECLARED = 1 << 14, IS_BODILESS = 1 << 16;
+// In the header of a typed array: whether it owns its bytes. A detached one keeps the allocation that it points into, whoever owns that by now.
+constexpr i32 OWNS_BYTES = 1 << 17, KEEPS_BYTES = 1 << 18;
 // What a claim says besides the position of a key. See structs.h.
 constexpr u32 CLAIMS_WRITES = 1, CLAIMS_INSIDE = 2, CLAIMS_METHOD = 4, CLAIMS_GETTER = 8, CLAIMS_NOTHING_ABOVE = 12, CLAIMS_ABOVE = 12, CLAIMS_ORIGIN = 16, CLAIMS_ANSWER = 32;
 // An image is a segment that has a Program at HEADER_OFFSET, then segments of data, then the code, then the notes of parts.h.
@@ -72,10 +90,12 @@ constexpr u64 SOURCE_BLOCK = 4096;
 // The strings of one wide character are made on demand, but behave as those of the image.
 constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 
+#include "references.h"
+
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
-  X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(aids_patterns) X(compresses) X(compresses_at_work) X(trims) X(sleeps) X(lanes) X(tours) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
+  X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(sees_deaths) X(run) X(set_globals) \
+  X(outlines) X(tags) X(regions_hold) X(moves) X(aids_patterns) X(compresses) X(compresses_at_work) X(trims) X(sleeps) X(lanes) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -115,7 +135,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, and) Y(X, or) Y(X, xor) Y(X, shl) Y(X, sar) Y(X, shr) Y(X, increment) Y(X, decrement) Y(X, negate) Y(X, invert) Y(X, tonumber) Y(X, tonumeric) Y(X, tostring) \
   Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, extend_tightly) Y(X, wide_letter) Y(X, numeral) Y(X, extend_by) Y(X, extend_by2) Y(X, extend_by3) Y(X, extend_by4) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
   Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, take_turn) Y(X, go_on_to_yield) Y(X, forget) \
-  Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
+  Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, check_own_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
   Y(X, get_method) Y(X, get_at_unlisted) Y(X, get_accessor_at_unlisted) Y(X, set_at_unlisted) Y(X, offer_at_unlisted) Y(X, get_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
@@ -291,12 +311,13 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(new_stage, "pnewStage") X(advance_stage, "padvanceStage") X(read_stage, "preadStage") \
   X(code_key, "scode") X(lifted_keys, "k$$lifted $$next") X(lifted_prototype, "pLiftedSteps.prototype") X(lifted_next, "pLiftedSteps#next") X(unwrapper, "qunwrapper 5 0") \
   X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") X(async_generator_prototype, "pAsyncGenerator.prototype") \
+  X(generator_function_prototype, "pFUNCTION_PROTOTYPES[2]") X(async_generator_function_prototype, "pFUNCTION_PROTOTYPES[3]") \
   /* In the order of their tags. */ \
   X(i8_prototype, "pInt8Array.prototype") X(bytes_prototype, "pUint8Array.prototype") X(clamped_prototype, "pUint8ClampedArray.prototype") \
   X(i16_prototype, "pInt16Array.prototype") X(u16_prototype, "pUint16Array.prototype") X(i32_prototype, "pInt32Array.prototype") \
   X(u32_prototype, "pUint32Array.prototype") X(f32_prototype, "pFloat32Array.prototype") X(f64_prototype, "pFloat64Array.prototype") \
   X(data_view_prototype, "pDataView.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
-  X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") \
+  X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") X(interface_key, "h$$interface") \
   X(foreign_function, "qforeign_function 3 0") X(foreign_ptr, "qforeign_ptr 3 0") X(foreign_reader, "qforeign_reader 3 0") X(foreign_cstring, "qforeign_cstring 3 1") \
   X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
 
@@ -310,75 +331,75 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(wasm_global, writes) X(wasm_set_global, writes) X(wasm_share_global, writes) X(wasm_new_instance, writes) X(wasm_link, writes) X(wasm_copy_global, writes) X(wasm_link_function, writes) \
   X(wasm_new_function, writes) X(wasm_read_text, writes) X(wasm_find_module, writes) X(wasm_read_source, writes) X(wasm_leave_source, writes) X(wasm_new_type, writes) X(wasm_signature, writes) \
   X(word_error, writes) X(quoted_text, writes) X(json_problem, writes) X(dyn_is_bare, reads) X(dyn_distrust_patterns, writes) X(dyn_changes_builtin, writes) X(dyn_note_module, writes) \
-  X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
+  X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_leads, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
   X(dyn_find_key, writes) X(dyn_entry_steps, writes) X(dyn_next_entry, writes) \
-  X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
+  X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(reflect_trim, writes) X(expect_length, writes) X(dyn_expected_array, writes) X(expects_one_element, writes) X(dyn_blank_handle, writes) X(expects_short_list, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
   X(math_cbrt, none) X(math_sin, none) X(math_cos, none) X(math_tan, none) X(math_asin, none) X(math_acos, none) X(math_atan, none) \
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
   X(f64_max, none) X(f64_N, none) X(round_half_up, none) X(wrap_int32, none) X(num_clamp, none) X(clamp_byte, none) X(str_flatten, writes) X(str_rope_code, writes) X(str_matches, reads) \
-  X(str_compare, reads) X(str_find, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) \
+  X(str_compare, reads) X(str_find, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(far_thin, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) \
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(str_offset, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
-  X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) \
-  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(is_nearly_full, writes) X(shed_load, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
-  X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) \
+  X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_is_dead, reads) X(weak_next_dead, writes) X(weak_link, writes) X(weak_trace, writes) \
+  X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(allow_refusal, writes) X(has_room_for_bytes, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_can_be_flat, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
+  X(arena_refill, writes) X(arena_own, writes) X(lists_fill_heap, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) X(bytes_free, writes) X(bytes_lengthen, writes) \
   X(array_grow, writes) X(array_trim, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
   X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(str_split, writes) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) \
   X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(str_add_up, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
-  X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
+  X(str_map_case, writes) X(str_is_well_formed, writes) X(str_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(str_unescape, writes) X(str_decode_form, writes) X(text_escape, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
   X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_interpret, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
-  X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(str_secret_hash, writes) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
+  X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(relink_chains, writes) X(str_secret_hash, writes) X(num_secret_hash, reads) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
   X(table_put, writes) X(table_delete, writes) X(reflect_get, writes) X(reflect_get_at, writes) X(reflect_has_at, writes) X(reflect_set_at, writes) \
   X(reflect_has, writes) X(reflect_set, writes) X(reflect_delete, writes) X(reflect_copy, writes) X(reflect_keys, writes) \
   X(refuses_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(close_object, writes) X(assume_unset, writes) X(sys_argc, writes) \
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
   X(sys_random, writes) \
   X(bytes_fill, writes) X(bytes_compare, reads) X(bytes_hash, writes) X(bytes_text, writes) X(bytes_move, writes) X(bytes_write, writes) X(str_utf8, writes) X(sys_is_terminal, writes) X(sys_hostname, writes) X(sys_directory, writes) X(sys_zone_offset, writes) \
-  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_foreseen, writes) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
+  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_foreseen, writes) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_empty_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
   X(dyn_array, writes) X(dyn_list, writes) X(dyn_flags, writes) X(dyn_own, writes) \
   X(dyn_put, writes) X(dyn_put_accessor, writes) X(dyn_remove, writes) X(dyn_close, writes) X(dyn_prototype, writes) X(dyn_set_prototype, writes) \
-  X(dyn_exotic, writes) X(dyn_big_view, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_is_stopping, writes) X(host_stops_loop, writes) X(host_allow_timeouts, writes) X(host_cancel_stop, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \
+  X(dyn_exotic, writes) X(dyn_big_view, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_has_graphs, writes) X(host_is_stopping, writes) X(host_has_realms, writes) X(host_free_turn, writes) X(host_sync_time, writes) X(host_stops_loop, writes) X(host_allow_timeouts, writes) X(host_cancel_stop, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \
   X(dyn_instanceof, writes) X(dyn_instanceof_at, writes) X(typed_get, reads) X(array_append, writes) X(array_find_integer, reads) X(re_back, reads) \
   X(bytes_move_within, writes) X(wasm_fill, writes) X(dyn_instance, writes) X(dyn_set_at, writes) X(dyn_offer, writes) X(dyn_drop_unheld, writes) X(dyn_used_pages, reads) X(dyn_buffer_pages, reads) X(dyn_private_fields, writes) X(dyn_offer_at, writes) X(dyn_define_at, writes) X(dyn_set, writes) X(dyn_delete, writes) \
   X(dyn_member, writes) X(dyn_spread, writes) X(dyn_assign, writes) X(dyn_entries, writes) X(dyn_define_plainly, writes) X(dyn_operate, writes) X(dyn_add, writes) X(dyn_is_constructor, reads) X(dyn_state, reads) \
   X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_compare_data, writes) X(dyn_detach, writes) X(dyn_transfer, writes) X(dyn_view_epoch, reads) \
-  X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
+  X(array_expect, writes) X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
   X(dyn_get, writes) X(dyn_note_accessor, writes) X(dyn_index_slot, writes) X(dyn_define_all, writes) X(dyn_has_at, writes) X(dyn_internal_at, writes) \
   X(host_end_message, writes) X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
-  X(dyn_hold_owned, writes) X(host_collected, writes) X(host_tidy, writes) X(host_release, writes) X(host_microtasks, writes) X(host_may_pause, writes) X(host_has_ticks, writes) X(host_runs_ticks, writes) X(host_context, writes) X(host_masks, writes) X(host_enter, writes) \
-  X(host_wake, writes) X(host_has_other_zone, writes) X(host_has_server, writes) X(host_is_serving, writes) \
-  X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
+  X(dyn_trace_tables, writes) X(dyn_name_loose, writes) X(dyn_dead_handle, writes) X(host_collected, writes) X(host_tidy, writes) X(host_release, writes) X(host_microtasks, writes) X(host_may_pause, writes) X(host_has_ticks, writes) X(host_runs_ticks, writes) X(host_context, writes) X(host_masks, writes) X(host_enter, writes) \
+  X(host_wake, writes) X(host_leave_turn, writes) X(host_has_other_zone, writes) X(host_has_server, writes) X(host_is_serving, writes) \
+  X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(host_view_lend, writes) X(host_is_traced, writes) X(host_note_key, writes) X(host_expect_returns, writes) X(str_utf8_into, writes) X(text_is_much, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
   X(big_of_number, writes) X(big_number, reads) X(big_text, writes) X(big_parse, writes) X(sys_file, writes) X(sys_transfer, writes) X(sys_open_cached, writes) X(sys_read_cached, writes) \
   X(sys_status, writes) X(sys_status_field, writes) X(sys_entries, writes) X(sys_link, writes) X(sys_file_text, writes) X(sys_real_path, writes) X(sys_fact, writes) X(sys_sleep, writes) X(sys_until_rest, writes) X(sys_begin_rest, writes) X(sys_rest, writes) \
   X(bytes_hash_key, writes) X(bytes_hash_text, writes) X(sys_uuid, writes) X(date_text, writes) X(re_skip_wide, reads) X(re_seek_wide, reads) \
   X(bytes_random, writes) X(num_radix, writes) X(bytes_find, reads) X(str_utf16, writes) X(bytes_utf16, writes) X(str_normalize, writes) X(str_collate, writes) \
   X(native_number, writes) X(native_text, writes) X(native_bytes, writes) X(native_call, writes) X(native_take_number, writes) X(native_take_text, writes) \
   X(native_take_bytes, writes) X(bytes_encode, writes) X(num_half, none) X(num_fused, none) X(sys_zone_offset_anywhen, writes) \
-  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_move_word, writes) \
+  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_runs_code, writes) X(host_poll_stream, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
   X(dyn_plan_copy, writes) X(dyn_offer_plan, writes) X(dyn_show_tables, writes) X(host_serializes, writes) X(host_is_leaf, writes) \
-  X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
-  X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
-  X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
-  X(typed_sort, writes) X(typed_sort_words, writes) X(typed_find_words, reads) X(typed_reverse_words, writes) X(typed_join_words, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
-  X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
-  X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
+  X(dyn_note_instance_test, writes) X(dyn_note_replaced, writes) X(dyn_is_for_library, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_copy_pair, writes) X(typed_atomically, writes) X(host_atomically, writes) \
+  X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_take_more, writes) X(host_read_result, writes) X(host_watch, writes) X(host_takes_copy, writes) X(host_is_stream_step, writes) X(host_is_usual_iterator, writes) X(host_is_form_step, writes) X(host_step_in_form, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
+  X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(sys_has_usual_locale, writes) X(url_parse, writes) X(url_part, writes) \
+  X(typed_sort, writes) X(typed_sort_words, writes) X(typed_find_words, reads) X(typed_reverse_words, writes) X(typed_join_words, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(sort_by_difference, writes) X(exceeds_limit, writes) X(str_pad, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
+  X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_push_far, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
+  X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(symbol_behind, writes) X(symbol_weaken, writes) X(symbol_pair, writes) X(symbol_with_id, writes) X(host_symbol, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 
 // See "memos" in dynamic.h.
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
-  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(SHAPES) X(MAX_IMAGE_SHAPES) X(MAX_SYSTEM_PAGE) X(LOWER_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
+  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) X(GATES) X(GATE_BITS) X(GATE_FACTOR) X(DETOUR) \
-  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
-  X(MIN_FAR) X(MAX_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
+  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
+  X(MIN_FAR) X(FREELY_PADDED) X(MAX_PADDED) X(MIN_THINNED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.heap_end) X(&state.shapes_end) X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.
 enum { PREBUILDS = 1, RESTORES, VERIFIES };
@@ -387,10 +408,11 @@ struct Program {
   PROGRAM_FIELDS(X)
 #undef X
 };
-typedef struct Vector { u32* items; u64 length, capacity; } Vector;
+template<typename T> struct VectorOf { T* items; u64 length, capacity; };
+typedef VectorOf<u32> Vector;
 typedef struct Page {
   u8 bin;
-  // In a string of at least HUGE_TEXT characters, or in so many bytes.
+  // In a string of at least HUGE_TEXT characters.
   B starts_view : 1;
   // In the head of a large cell. What a cell holds says nothing, since the numbers of a program can spell any header.
   B is_string : 1, is_bytes : 1, has_only_numbers : 1;
@@ -410,9 +432,9 @@ typedef struct Page {
   union { u32 next, count, copied; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
-constexpr u64 CARD = 128, CARDS = STATE - (1ul << 32) / CARD;
+constexpr u64 CARD = 128, CARDED = std::bit_ceil(std::max(UPPER, UPPER_END)), CARDS = STATE - CARDED / CARD;
 // It allocates from up to 64 neighboring cells, with a bit for each one that is free.
-struct Run { u64 free; R first; u32 size; };
+struct Run { u64 free; Address first; u64 size; };
 
 // Where the runtime puts text for a while. That may be a stranger's, so its address differs from run to run. See chance.h.
 struct Desk {
@@ -439,6 +461,8 @@ struct State {
   alignas(32) u8 mask[32];
   Page* current[ALL_BINS];
   u64 used_pages;
+  // See outside.h.
+  u64 outside_bytes, outside_dice;
   // See "wants_answer".
   u8 site_misses;
   // What a program that records does to a counter. "cause" is the module, the step or the lazy variable that a build will evaluate.
@@ -457,7 +481,7 @@ struct State {
   uintptr_t stack_limit;
   // While the program writes or reads a message, all of the prelude may use the reserve of the stack.
   u64 is_in_message;
-  // The number of arguments, plus new.target << 32. If there are more than four, all of them are in memory.
+  // The number of arguments, plus new.target << TARGET_SHIFT. If there are more than four, all of them are in memory.
   // It outlasts the call, so it is no root. A callee reads new.target before it allocates.
   u64 call;
   // See region.h.
@@ -470,12 +494,18 @@ struct State {
   Vector re_stack;
   // Of the block of cold.h that is on the desk.
   u64 cold_key;
+  // HEAP_END, unless the process is lean. See growth.h.
+  u64 heap_end;
+  // Of what is mapped from SHAPES on. The last segment is only there to be read.
+  u64 shapes_end;
   i32 re_registers[RE_REGISTERS];
   // Where each field was last found.
   u32 table_hints[4096];
   alignas(64) Page pages[PAGE_LIMIT];
   // For six of the runtime's own vectors, which then seldom need `malloc`.
   char first_storage[6][FIRST_STORAGE];
+  // A copy for generated code.
+  u64 upper_size;
   // For a run in which nothing moves.
   Desk fixed_desk;
   // The rest is read-only once the program runs.
@@ -483,7 +513,7 @@ struct State {
   alignas(SEGMENT) void* functions[RUNTIME_FUNCTIONS(X)];
 #undef X
   // See chance.h.
-  u64 stack_top, gap, secrets[2];
+  u64 stack_top, gap, head_start, secrets[2];
   Desk* desk;
   const void* memos;
 };
@@ -491,20 +521,23 @@ static_assert(STATE + sizeof(State) + STACK_GUARD < STACK_BOTTOM);
 #define state (*(State*)STATE)
 #define program state.header
 #define DESK (*state.desk)
+// From SHAPES on come those of the image, those of the build, and then those of this process.
+INLINE u64 end_of_mapped_shapes(void) { return SHAPES + program.shapes_size + program.built_shapes_size; }
 
 // Room for the runtime's largest variables. In .bss, they would take as much of the file of every executable that Bun compiles.
 struct LargeTables {
-  typedef char ByPage[(1ul << 32) / PAGE];
+  typedef char ByPage[(PAGE_LIMIT + SEGMENT) & -SEGMENT];
   // These go from the build to each run, as KEPT_VARIABLES do, but are no roots.
   ByPage page_state, page_contents, has_views;
   char dependents[4 << 16], yarr_entries[24 << 16];
   // Each process has its own.
   ByPage card_ages;
   char view_epochs[4 * sizeof(ByPage)], dangling_visits[2 << 18], live_rows[5 << 16], pattern_gates[3 << 16];
+  char shunned_pages[(PAGE_LIMIT / 8 + SEGMENT) & -SEGMENT];
   char signal_stack[8 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
-static_assert(LARGE_TABLES % SEGMENT == 0);
+static_assert(LARGE_TABLES % SEGMENT == 0 && SEGMENT % MAX_SYSTEM_PAGE == 0);
 // See races.h.
 constexpr u32 GATES = LARGE_TABLES + offsetof(LargeTables, pattern_gates), GATE_BITS = 11, GATE_FACTOR = 0x9e3779b1, DETOUR = 32;
 #define LARGE_TABLE(Item, name, count) \

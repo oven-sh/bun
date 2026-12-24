@@ -135,7 +135,7 @@ class Watcher {
 }
 function watch(given, options, listener) {
   const path = pathOf(given);
-  if (typeof options !== "object" || options.verbose || `${path}`.startsWith("file:")) unusual();
+  if (typeof options !== "object" || options.verbose || `${path}`.startsWith("file:") || $isInModuleGraph()) unusual();
   const [isHeld, isRecursive, signal] = [
     booleanOf(options.persistent ?? true),
     booleanOf(options.recursive ?? false),
@@ -148,7 +148,7 @@ function watch(given, options, listener) {
     isRecursive,
   );
   if (errno) throw watchError(errno, `${path}`);
-  signal?.addEventListener("abort", watcher.abort);
+  signal?.addEventListener("abort", watcher.abort, { $kFollows: true });
   return (isHeld && watcher.ref(), watcher);
 }
 

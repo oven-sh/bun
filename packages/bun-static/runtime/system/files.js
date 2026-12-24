@@ -17,7 +17,7 @@ function pathOf(x) {
   if (x instanceof URL)
     return pathOf(x.href.startsWith("file:///") && !/%2f/i.test(x.pathname) ? Bun.fileURLToPath(x) : unusual());
   const bytes = x instanceof Uint8Array && $steadyBytes(x);
-  return !bytes || bytes.includes(0) ? unusual() : bytes.length ? Buffer.from(bytes) : "";
+  return !bytes?.length || bytes.includes(0) ? unusual() : Buffer.from(bytes);
 }
 const integer = (x, least, most = Infinity) => (Number.isSafeInteger(x) && x >= least && x <= most ? x : unusual());
 const fdOf = x => (typeof x === "number" && (x & 0x7fffffff) === x ? x : unusual());
@@ -62,7 +62,7 @@ function partOfHostView({ buffer, byteOffset, byteLength }, from, count) {
 /** The bytes themselves, and never a copy. */
 const targetOf = x => (!$prelude.isHost(x) && ArrayBuffer.isView(x) ? $readableBytes(x) : unusual());
 const viewsOf = (list, convert) =>
-  Array.isArray(list) ? Array.from(list, x => (ArrayBuffer.isView(x) && convert(x)) || unusual()) : unusual();
+  Array.isArray(list) ? Array.from(list).map(x => (ArrayBuffer.isView(x) && convert(x)) || unusual()) : unusual();
 const UTIME_NOW = 2 ** 30 - 1;
 /** Seconds and nanoseconds. */
 function timeOf(given) {
@@ -120,8 +120,14 @@ function stat(file, options) {
     booleanOf(throwIfNoEntry, true),
   );
 }
+/** As in Bun, a long ASCII text is not copied. Many calls may wait with the same one. See fileJob. */
+const contentOf = (x, encoding) =>
+  typeof x === "string" && x.length >= 2 ** 15 && encoding === "utf8" && Buffer.byteLength(x) === x.length
+    ? x
+    : dataOf(x, encoding);
 function write(file, data, options, usualFlag) {
-  const [bytes, { flag, mode, signal, flush }] = [dataOf(data, encodingOf(options, "utf8")), optionsOf(options)];
+  const [encoding, { flag, mode, signal, flush }] = [encodingOf(options, "utf8"), optionsOf(options)];
+  const bytes = contentOf(data, encoding);
   const use = booleanOf(flush ?? false) ? WAITING : moving(bytes.length);
   const call = newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush);
   return withSignal(withData(call, data), signal);
@@ -265,7 +271,9 @@ const OPERATIONS = {
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
     const views = viewsOf(list, $readableBytes);
-    const bytes = staticOnly(Buffer.concat(views));
+    // The engine makes no copy.
+    if (views.reduce((sum, view) => sum + view.length, 0) > 2 ** 29) unusual();
+    const bytes = staticOnly(Buffer.concat(views.filter(view => view.length)));
     const count = bytes.length || (list.length ? 0 : unusual());
     return withViews(transfer(fd, bytes, 0, count, positionOf(position)), views);
   },
@@ -300,6 +308,7 @@ const FIRST = 32;
 function deliverFirst(reply) {
   const callback = firstCallback;
   firstCallback = undefined;
+  $prelude.noteFileTask();
   callback(reply);
 }
 const deliver = (callback, reply) =>
@@ -316,14 +325,18 @@ function request(name, call, callback) {
   if (changes) changes.count++;
   function finish(reply) {
     if (changes && !--changes.count) changing.delete(file);
+    $prelude.noteFileTask();
     callback(typeof reply === "number" ? [name, "", "", reply] : reply);
   }
   // Only a thread can find a pipe in the place of a Blob's file.
   require("./loop").inThread(finish, $sys.fileJob, name === "readPart" ? "awaitPart" : name, file, other, a, b, c, d);
 }
+const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;
+  resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
+  reject = $unlessDisposed(reject);
   request(name, call, reply => {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
@@ -343,8 +356,21 @@ function start(name, call, resolve, reject, key) {
   });
   if (call.views) holdViews(call);
 }
+/** Whether reading it as options may call the program. */
+function mayHaveGetters(o) {
+  if (typeof o !== "object" || ArrayBuffer.isView(o)) return false;
+  for (; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) if (!$prelude.hasOnlyData(o)) return true;
+  return false;
+}
 /** Undefined if the arguments are for the engine. */
 function parsed(parse, args) {
+  // That keeps the bytes of a path which a getter detaches or resizes.
+  if (
+    typeof args[0] === "object" &&
+    !(args[0] instanceof URL) &&
+    args.some((x, n) => n && !(x instanceof URL || x instanceof Date) && mayHaveGetters(x))
+  )
+    return;
   try {
     return parse(...args);
   } catch (error) {
@@ -467,7 +493,10 @@ for (const [key, syscall, ask] of [
     if (!found) return slowly(...args);
     $sys.fileIsDone();
     return new Promise((resolve, reject) =>
-      deliver(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve, found),
+      deliver(
+        $unlessDisposed(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve),
+        found,
+      ),
     );
   };
 }
@@ -488,10 +517,14 @@ class HandleRegistry {
     const report = held => (clearTimeout(timers.get(held)), timers.delete(held), onLost(held));
     const reportAll = () => timers.forEach((_, held) => report(held));
     this.releaser = held => () => {
-      timers.set(held, setTimeout(report, 30e3, held).unref());
+      timers.set(
+        held,
+        $prelude.afterInBackground(() => report(held), 30e3, false),
+      );
       if (timers.size === MAX_LOST_HANDLES) $prelude.soon(reportAll);
     };
-    $prelude.hooks.afterDemandedCollection = () => timers.size && $prelude.soon(reportAll);
+    const { afterDemandedCollection: other } = $prelude.hooks;
+    $prelude.hooks.afterDemandedCollection = () => (other?.(), timers.size && $prelude.soon(reportAll));
   }
   register(handle, held) {
     this.#tokens.set(handle, $prelude.whenUnused(this.releaser(held)));
@@ -502,13 +535,21 @@ class HandleRegistry {
   }
 }
 /** Bun has not opened a URL or the bytes of a path. */
-const appenderTo = fd =>
-  typeof fd !== "number"
-    ? Bun.file(fd).writer()
-    : {
-        write: data => binding.appendFile(fd, data).then(() => Buffer.byteLength(data)),
-        end() {},
-      };
+function appenderTo(fd) {
+  const file = parsed(fileOf, [fd]);
+  if (file === undefined) return Bun.file(fd).writer();
+  const { FileSink, writerOf } = require("./sinks");
+  const writer = writerOf(file);
+  const sink = new FileSink(writer);
+  // A small chunk is only written at the end of the turn.
+  let failure;
+  writer.onError = error => (failure ??= error);
+  function checked(result) {
+    if (failure) throw failure;
+    return result;
+  }
+  return { write: chunk => checked(sink.write(chunk)), end: () => checked(sink.end()) };
+}
 
 module.exports = {
   OPERATIONS,

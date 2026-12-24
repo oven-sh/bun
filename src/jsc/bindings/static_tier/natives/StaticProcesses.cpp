@@ -4,8 +4,10 @@
 #ifdef HAS_STATIC_TIER
 #include "Foreign.h"
 
+#include "BunProcess.h"
 #include "BunSignalActions.h"
 #include "BunTTYState.h"
+#include "ZigGlobalObject.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -49,7 +51,6 @@ bool CrashHandler__isCrashSignal(int);
 void bun_restore_stdio();
 int uv_tty_reset_mode();
 int getRSS(size_t*);
-int open_as_nonblocking_tty(int fd, int mode);
 }
 
 static char directory[PATH_MAX];
@@ -117,8 +118,10 @@ void start()
     noteDirectory();
     // Away from the numbers that a parent passes.
     int model = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    for (int& fd : spareDescriptors)
-        fd = fcntl(model, F_DUPFD_CLOEXEC, 56);
+    for (int& fd : spareDescriptors) {
+        if ((fd = fcntl(model, F_DUPFD_CLOEXEC, 56)) < 0)
+            fd = fcntl(model, F_DUPFD_CLOEXEC, 24);
+    }
     close(model);
     Loop::start();
     signalPipe();
@@ -140,10 +143,9 @@ void finish()
 
 static Value startupVariable(std::string name)
 {
-    name += '=';
-    for (char** it = Foreign::firstEnvironment(); *it; it++) {
-        if (!strncmp(*it, name.c_str(), name.size()))
-            return Value(decode(*it + name.size()));
+    for (char** it = startupEnvironment(); *it; it++) {
+        if (**it == name[0] && !strncmp(*it, name.data(), name.size()) && (*it)[name.size()] == '=')
+            return decode(*it + name.size() + 1);
     }
     return Value();
 }
@@ -270,6 +272,7 @@ static Value interfaceAddresses()
 // Signals
 
 static int signalEnds[2] = { -1, -1 };
+static std::atomic<bool> hasNotedSignal;
 static struct sigaction earlierActions[32];
 static void noteSignal(int number, siginfo_t* info, void* context)
 {
@@ -282,6 +285,7 @@ static void noteSignal(int number, siginfo_t* info, void* context)
     int saved = errno;
     uint8_t byte = number;
     [[maybe_unused]] auto written = write(signalEnds[1], &byte, 1);
+    hasNotedSignal = true;
     errno = saved;
 }
 static bool isNoted(int number)
@@ -291,6 +295,8 @@ static bool isNoted(int number)
 }
 // It gets a byte for each signal.
 static int signalPipe() { return signalEnds[0] < 0 && pipe2(signalEnds, O_CLOEXEC | O_NONBLOCK) ? -errno : signalEnds[0]; }
+// Since the last call. This takes no call of the kernel.
+static bool hasHadSignal() { return hasNotedSignal && hasNotedSignal.exchange(false); }
 extern "C" bool Bun__AOT__isRecordingOrder();
 static void listenToSignal(unsigned number, bool listens)
 {
@@ -342,12 +348,6 @@ static int streamKind(int fd)
 static int duplicateStream(int fd)
 {
     return checked([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
-}
-// A descriptor of its own for stdin, which the program may close.
-static int openInput()
-{
-    int fd = isatty(0) ? open_as_nonblocking_tty(0, O_RDONLY) : -1;
-    return fd > 0 ? fd : std::max(duplicateStream(0), 0);
 }
 static int setStreamBlocking(int fd, bool blocks)
 {
@@ -490,7 +490,7 @@ static std::vector<const char*> piecesOf(const std::string& text)
 static Value startChild(std::string path, std::string cwd, std::string arguments, bool inherits, std::string variables, Bytes stdio, bool detached, int64_t uid, int64_t gid, std::string cgroup)
 {
     auto argv = piecesOf(arguments), envp = piecesOf(variables);
-    for (char** it = Foreign::firstEnvironment(); inherits && *it; it++) {
+    for (char** it = startupEnvironment(); inherits && *it; it++) {
         if (!std::string_view(*it).starts_with("NODE_CHANNEL_"))
             envp.push_back(*it);
     }
@@ -527,15 +527,48 @@ static int awaitChild(int timeout, int process, int output, int errors)
     return poll(all, 3, timeout) <= 0 ? 0 : !!all[0].revents + 2 * !!all[1].revents + 4 * !!all[2].revents;
 }
 
+// How often the listeners of the engine's process have changed.
+extern "C" size_t Bun__Process__listenerChanges;
+static double listenerChanges() { return Bun__Process__listenerChanges; }
+extern "C" std::atomic<bool> Bun__Process__addsQuietly;
+static void addQuietly(bool isOn) { Bun__Process__addsQuietly.store(isOn, std::memory_order_relaxed); }
+
+// Listeners for one event only that were handed to the engine. A static "emit" that is under way still has to remove them.
+// The same function may be listed several times, so "off" could remove the wrong one.
+static auto& keptListeners()
+{
+    static NeverDestroyed<Vector<std::pair<JSC::Identifier, RefPtr<WebCore::SimpleRegisteredEventListener>>>> listeners;
+    return listeners.get();
+}
+static WebCore::EventEmitter& emitterOfProcess() { return defaultGlobalObject()->processObject()->wrapped(); }
+// Keeps those that are last in their lists. Returns how many are kept in all.
+static int keepLastListeners()
+{
+    static NeverDestroyed<HashSet<void*>> known;
+    for (auto& [event, list] : emitterOfProcess().eventListenerMap().entries()) {
+        if (!list.isEmpty() && list.last()->isOnce() && known->add(list.last().get()).isNewEntry)
+            keptListeners().append({ event, list.last() });
+    }
+    return keptListeners().size();
+}
+static void removeKeptListener(int index)
+{
+    auto [event, listener] = keptListeners().at(index);
+    auto& emitter = emitterOfProcess();
+    if (emitter.eventListenerMap().remove(event, *listener))
+        emitter.onDidChangeListener(emitter, event, false);
+}
+
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
-        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(listenToSignal),
-        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
+        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
+        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
-        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild) };
+        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly),
+        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener) };
     return natives;
 }
 

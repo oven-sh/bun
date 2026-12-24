@@ -27,7 +27,7 @@ const COPIES = [
   "src/parts/profile.ts parts.h -IS_OWN -IS_ABSENT -IS_ELSEWHERE -HAS_MOVED -IS_PACKED",
   "src/parts/proposals.ts declared.h",
   "src/parts/solver.ts solver/builtins.h",
-  "src/parts/stores.ts prebuilt.h -ANYONE -BELOW -LOOSE",
+  "src/parts/stores.ts prebuilt.h -ANYONE -CALLBACKS -BELOW -LOOSE",
   "src/rehearse.ts ahead.h",
   "src/source.ts source.h",
   "src/tools.ts pages.h",

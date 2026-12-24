@@ -72,7 +72,7 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
     ).toMatchObject({ code: 0 });
     await using terminal = new Bun.Terminal({ data() {} });
     const { localFlags } = terminal;
-    await using proc = Bun.spawn([exe], { terminal });
+    await using proc = Bun.spawn([exe], { terminal, env: { ...process.env, BUN_STATIC_BYTES_INSIDE: "1" } });
     expect([await proc.exited, terminal.localFlags]).toEqual([70, localFlags]);
   },
   900_000,
@@ -389,7 +389,7 @@ for (const [mode, flags] of Object.entries(MODES))
 
 for (const flags of [[], ["--without", "closed"]])
   check(
-    "a buffer or an encoding that does not fit throws, " + (flags.length ? "open" : "closed"),
+    "long encodings and many large buffers fit, " + (flags.length ? "open" : "closed"),
     `const attempt = f => { try { console.log(f().length); } catch (error) { console.log(error.name); } };
     const size = 5e8 + zero, kept = [Buffer.alloc(size)];
     for (const encoding of ["hex", "base64"]) attempt(() => kept[0].toString(encoding));
@@ -399,7 +399,7 @@ for (const flags of [[], ["--without", "closed"]])
     attempt(() => new TextDecoder().decode(kept[0]));
     console.log(kept.every(bytes => !bytes[zero]));`,
     flags,
-    "RangeError\n".repeat(6) + "true\n",
+    "1000000000\n666666668\n9\n62500000\n500000000\n500000000\ntrue\n",
   );
 
 for (const without of ["parts", "closed,parts"])

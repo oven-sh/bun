@@ -21,8 +21,6 @@ void call(uint64_t* words, uint64_t address, uint64_t countOnStack, std::atomic<
 
 // Does what a library could tell of Bun's own start.
 void prepareProcess();
-// "environ" without the changes of libraries.
-char** firstEnvironment();
 
 // Around the start of the engine, which would replace the handlers that a library has set, and read its variables.
 void beforeEngine();

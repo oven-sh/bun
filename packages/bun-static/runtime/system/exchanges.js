@@ -97,7 +97,7 @@ class Exchange {
   afterCrossing(real, request) {
     for (const key of ["params", "cookies"])
       if (key in request && !(key in real))
-        Object.defineProperty(real, key, { get: () => request[key], configurable: true });
+        Object.defineProperty(real, key, { __proto__: null, get: () => request[key], configurable: true });
   }
 
   // Events
@@ -120,8 +120,12 @@ class Exchange {
     if (this.ownsBytes && outcome !== NEEDS_UNSENT) $sys.freeBytes(this.unsent);
     if (outcome === GOES_ON) this.unsent = undefined;
     else if (outcome !== NEEDS_UNSENT) this.onEnd();
-    // Slow clients must not fill the heap.
-    else if ($sys.processFact(HEAP_SIZE) > 2 ** 30) this.advance($sys.exchangeKeep, [this.id, this.unsent]);
+    // Slow clients must not fill the heap. Very many bytes are outside of it.
+    else if (
+      !(typeof this.unsent === "object" && this.unsent.length > 2 ** 29) &&
+      $sys.processFact(HEAP_SIZE) > 2 ** 30
+    )
+      this.advance($sys.exchangeKeep, [this.id, this.unsent]);
   }
   onEnd() {
     if (this.isOver) return;
@@ -214,7 +218,7 @@ class Exchange {
     const outer = $sys.context();
     let result;
     try {
-      $sys.setContext(onError.context ?? outer);
+      $sys.setContext(onError.context);
       result = Reflect.apply(onError.callback, server, [error]);
     } catch (second) {
       return this.#giveUp(second, 500);

@@ -16,6 +16,7 @@ const pure = (params: string, result: Result) => ({ params, result, runs: false 
 const runs = (params: string, result: Result) => ({ params, result, runs: true });
 
 export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
+  dyn_blank_handle: pure("", OBJECT),
   dyn_create: pure("v", OBJECT),
   dyn_like: pure("oo", OBJECT),
   dyn_is_like: pure("vo", BOOLEAN),
@@ -47,6 +48,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_view_like: pure("oi", (_, { args: [model] }) => model.type.cls.map(c => T.instanceOf(c)).reduce(T.join, T.NEVER)),
   dyn_copy_numbers: pure("oia", () => T.LENGTH),
   dyn_append: pure("ooiii", VOID),
+  dyn_push_far: runs("vv", () => T.ARRAY_LENGTH),
   dyn_reverse: pure("a", VOID),
   dyn_fill: runs("avii", VOID),
   dyn_move: runs("aiii", VOID),
@@ -106,7 +108,6 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_is_constructor: pure("v", BOOLEAN),
   dyn_apply: runs("fvav", ANY),
   dyn_evaluate: runs("aavv", ANY),
-  dyn_hold_owned: runs("a", VOID),
   dyn_may_evaluate: pure("", BOOLEAN),
   dyn_foreseen: pure("vi", ANY),
   dyn_is_atom: pure("v", BOOLEAN),
@@ -114,6 +115,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_trace: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames: pure("iviv", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_awaits: pure("vi", ({ any }) => any),
+  dyn_leads: pure("v", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames_text: pure("ai", () => T.make(T.STR)),
   dyn_sites: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_table: runs("iivvv", ANY),
@@ -142,6 +144,8 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_show_tables: pure("oo", VOID),
   dyn_copy_pattern: pure("v", ANY),
   dyn_note_instance_test: pure("o", VOID),
+  dyn_note_replaced: pure("oov", VOID),
+  dyn_is_for_library: pure("", BOOLEAN),
   dyn_note_absent_global: pure("ov", VOID),
   dyn_forget_absent_globals: pure("", VOID),
   dyn_plain_copy: pure("v", ANY),

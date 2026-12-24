@@ -14,6 +14,8 @@ function indexIn(key) {
   if (typeof key === "string" && key < "a" && (`${+key}` === key || key === "-0")) return +key;
 }
 const plainElement = value => ({ __proto__: null, value, writable: true, enumerable: true, configurable: true });
+/** An element is read and written in one piece, since a thread of the engine may come to share it. */
+const PAIR = new Int32Array(2);
 
 class Handler {
   /** It has its first prototype and only elements. */
@@ -34,15 +36,15 @@ class Handler {
   load(at) {
     const { words } = this;
     if (this.shared) return this.shared.atomically("load", this.over(words), at);
-    const high = words[2 * at + 1];
-    return (BigInt(this.name === "BigInt64Array" ? high : high >>> 0) << 32n) + BigInt(words[2 * at] >>> 0);
+    $prelude.copyPair(PAIR, 0, words, at);
+    return (BigInt(this.name === "BigInt64Array" ? PAIR[1] : PAIR[1] >>> 0) << 32n) + BigInt(PAIR[0] >>> 0);
   }
   store(at, given) {
     const [{ words }, value] = [this, this.name === "Float16Array" ? +given : BigInt.asIntN(64, given)];
     if (!this.includes(at)) return true;
-    if (this.shared) this.shared.atomically("store", this.over(words), at, value);
-    else [words[2 * at], words[2 * at + 1]] = [Number(value & 0xffffffffn), Number(value >> 32n)];
-    return true;
+    if (this.shared) return (this.shared.atomically("store", this.over(words), at, value), true);
+    ((PAIR[0] = Number(value & 0xffffffffn)), (PAIR[1] = Number(value >> 32n)));
+    return ($prelude.copyPair(words, at, PAIR, 0), true);
   }
   over(words) {
     return viewOf(this.C, this.name, words);
@@ -290,7 +292,7 @@ function newBigView(C, source = 0, from = 0, count) {
   const size = $prelude.sizeOfBuffer(source);
   if (size === undefined || $prelude.isDetached(source) || typeof from !== "number" || from < 0 || from % 8 !== 0)
     return;
-  // A thread of the engine could see half of an element.
+  // Atomics on those are the engine's.
   if ($prelude.engineLeads() && isSharedArrayBuffer(source)) return;
   if (count === undefined) count = (size - from) / 8;
   if (Number.isInteger(count) && count >= 0 && from + 8 * count <= size)

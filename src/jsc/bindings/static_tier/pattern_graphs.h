@@ -306,7 +306,7 @@ struct PatternGraph {
   B read(P code) {
     memset((void*)this, 0, offsetof(PatternGraph, sets));
     for (auto kind : { SEARCH, ATTEMPT, DONE, DOUBT }) steps[add(kind)].next = FIRST_STEP;
-    auto* p = (YarrProgram*)DATA(code);
+    auto* p = (YarrProgram*)BYTES_OF(code);
     if (groups = p->groups; p->mark != YARR_MARK) add_instructions((i32*)p + 1 + ((i32*)p)[2]);
     else
       in_yarr([&, apart = source_apart(p, code)] {

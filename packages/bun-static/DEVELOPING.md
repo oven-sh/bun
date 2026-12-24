@@ -98,6 +98,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test --timeout 900000 ./test/training.test.ts`                    | What a program gets of the system library, and whether its profile fits         | 1 minute               |
 | `bun test --timeout 900000 ./test/hand-over.test.ts`                   | The order of turns and the identity of built-ins, with the engine               | 1 minute               |
 | `bun test --timeout 900000 ./test/system.test.ts`                      | The system library, without the engine and with it starting midway              | 2 minutes              |
+| `bun test --timeout 900000 ./test/utilities.test.ts`                   | Replaced built-ins, changed prototypes, processes and utilities                 | 1 minute               |
 | `bun test --timeout 900000 ./test/engine.test.ts`                      | `node:vm`, workers and addons in parts                                          | Under a minute         |
 | `bun test --timeout 300000 ./test/traces.test.ts`                      | Stack traces, names and tail calls                                              | A minute               |
 | `bun test --timeout 300000 ./test/safety.test.ts`                      | Ways out of a context, trusted instructions, a full stack and leaks             | A minute               |
@@ -128,7 +129,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 - A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
-- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory.
+- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory, and `scarcity` covers running near a limit.
 - In `test/fuzzers`, each `run.ts` begins with its usage. They leave out known differences, and fresh seeds still find a few minor ones an hour.
   What they found is in `test/found-*.test.ts`. A fix for a corner often slows correct code that no benchmark has, so count the instructions of a loop before and after.
 - Under load, the output of plain Bun varies for `processes.js` and `web-fetch.js` of `system.test.ts`.
@@ -167,6 +168,8 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Why is it open?                                                       | The build's note. `--strict` lists what is unsupported                                                                                                                                                                                                                              |
 | Where does run time start, where do types mix, why is a class traced? | `--explain`. In an open program, it also says why each class is dynamic                                                                                                                                                                                                             |
+| Does it work in the upper heap?                                       | Run any build, test or fuzzer with `BUN_STATIC_UPPER_HEAP=always`, or with `soon` for a change at a random point. At run time `BUN_STATIC_UPPER_SEED` repeats a layout: odd for the first, even for the second, 0 for neither, or the address to start at                           |
+| What happens at the end of the lower heap?                            | Build with `BUN_STATIC_LOWER_HEAP=0.01`, the megabytes that are left below 4 GB. `BUN_STATIC_NO_SITES=1` tests each word instead, and at run time `BUN_STATIC_BYTES_INSIDE=1` lets the heap fill up                                                                                 |
 | Did the engine start?                                                 | `BUN_STATIC_STATS=1`                                                                                                                                                                                                                                                                |
 | Why did it start, and what crosses the bridge?                        | `BUN_STATIC_STATS=requests`. Names in capitals are the engine's requests. This turns off the fast paths of `bridge.h`                                                                                                                                                               |
 | Is it a memory error?                                                 | `--check`. "Reached code that was inferred to be dead" means a type is too narrow                                                                                                                                                                                                   |
@@ -174,6 +177,10 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | Is the machine code wrong?                                            | `BUN_STATIC_VERIFY=1` during the build runs `src/verify.ts`. The back end's checkers always run                                                                                                                                                                                     |
 | What was generated?                                                   | `--keep <directory>` writes `program.ir`, `perf.map` and the engine's program                                                                                                                                                                                                       |
 | Where is the time?                                                    | `perf script -F ip`. Look up addresses from `0x38000000` in `perf.map`, and those below in `bun-profile`                                                                                                                                                                            |
+
+### Tail calls
+
+With `BUN_STATIC_DEEP=1`, a program that checks or is sanitized starts so deep in its stack that every tail call of a ring goes through the loop.
 
 ### Audit
 
@@ -263,6 +270,7 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------ |
 | `bun test/matrix.ts --sealed`             | Each fast path, trained on one kind of value, gives Bun's result for every other kind              | A guard in `src/parts/`  |
 | `bun test/reentry.ts <build directory>`   | The runtime uses no pointer, length or position from before a call that can run the program's code | `static_tier/`           |
+| `bun test/truncations.ts <build folder>`  | The runtime cuts no address to 32 bits without a cast                                              | `static_tier/`           |
 | `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
 
 ### Stress
@@ -281,7 +289,7 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 | 0       | Each collection overwrites what is free, and verifies the marks                                               |
 | Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
 
-With `--check` this needs no special build, and the seed is 1 unless one is given.
+With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
@@ -312,7 +320,7 @@ A large program interprets most of its patterns, so some builds get a small `BUN
 - A copy in chunks writes up to 16 bytes too many, and an escape up to `ESCAPE_SLACK`. Whoever asks for the room adds those.
 - A string of a pile has to pass `unowned` before anything keeps it. The room of a request is used again only once it has been sent.
 
-Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, each search of a pattern that backtracks badly spends a new budget for the whole text, a sum copies a long slice of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
+Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, each search of a pattern that backtracks badly spends a new budget for the whole text, a sum copies a slice of up to 64 KB of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
 
 ### Inspection
 
@@ -370,12 +378,12 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 
 ### 2. Aborts and wrong results
 
-`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and, outside parts, a string of 2^29 characters.
+`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and an array of 2^29 elements.
 
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), a loop over a buffer above 512 MB (10 to 20 ns for each access), and numbers that collide in a `Map` outside parts.
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 2 GB in parts (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.

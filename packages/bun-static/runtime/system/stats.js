@@ -22,19 +22,21 @@ function withMembers(C) {
   for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
     const key = `${name}Ms`;
     function set(value) {
-      Reflect.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+      if (!$isObject(this)) return;
+      const d = { value, writable: true, enumerable: true, configurable: true };
+      Reflect.defineProperty(this, name, $prelude.mayInheritOptions() ? { __proto__: null, ...d } : d);
     }
     function get() {
       if (!$isObject(this)) return;
       const date = new Date(Number(this[key]));
-      return (this !== C.prototype && set.call(this, date), date);
+      return (this !== C.prototype && !$prelude.partsOfProxy(this) && set.call(this, date), date);
     }
     Object.defineProperty(C.prototype, name, { get, set, enumerable: true, configurable: true });
   }
   return (tagged(C.prototype, C.name), C);
 }
 function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
-  const s = new.target ? this : Object.create(Stats.prototype);
+  const s = new.target === Stats ? this : $nativeInstance(this, new.target, Stats);
   ((s.dev = dev), (s.ino = ino), (s.mode = mode), (s.nlink = nlink), (s.uid = uid), (s.gid = gid), (s.rdev = rdev));
   ((s.size = size), (s.blksize = blksize), (s.blocks = blocks));
   ((s.atimeMs = atimeMs), (s.mtimeMs = mtimeMs), (s.ctimeMs = ctimeMs), (s.birthtimeMs = birthtimeMs));
@@ -48,10 +50,12 @@ const statsOf = r => new Stats(+r[0], r[2], r[3], r[4], r[5], +r[6], r[8], +r[1]
 const wholeMsAt = (r, n) => BigInt(r[n] * 1e3 + (r[n] < 0 ? Math.ceil : Math.floor)(r[n + 1] / 1e6));
 const nsAt = (r, n) => BigInt(r[n]) * 1000000000n + BigInt(r[n + 1]);
 function BigIntStats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...times) {
-  if (dev === undefined) return;
+  const s = $nativeInstance(this, new.target, BigIntStats);
+  if (dev === undefined) return s;
   const ms = times.map(ns => Number(ns) / 1e6);
-  Object.assign(this, new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...ms));
-  [this.atimeNs, this.mtimeNs, this.ctimeNs, this.birthtimeNs] = times;
+  Object.assign(s, new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...ms));
+  [s.atimeNs, s.mtimeNs, s.ctimeNs, s.birthtimeNs] = times;
+  return s;
 }
 withMembers(BigIntStats);
 function exactStatsOf(r) {
@@ -80,7 +84,7 @@ class Dirent {
   static {
     for (const [name, , kind] of KINDS)
       this.prototype[name] = function () {
-        return #kind in this && this.#kind === kind;
+        return $isObject(this) && #kind in this && this.#kind === kind;
       };
   }
 }

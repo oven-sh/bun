@@ -40,7 +40,7 @@ function planOf(first, second, isSync) {
   const command = Array.isArray(first) ? first : options.cmd;
   if (!Array.isArray(command) || !command.length || command.length > 1e6) return;
   const { argv0, cwd, env, signal, onExit, cgroup, stdio = [options.stdin, options.stdout, options.stderr] } = options;
-  if (options.ipc || options.terminal || options.onDisconnect) return;
+  if (options.ipc || options.terminal || options.onDisconnect || (!isSync && $isInModuleGraph())) return;
   const [uid, gid, killSignal] = [idOf(options.uid), idOf(options.gid), numberOf(options.killSignal)];
   const timeout = options.timeout === Infinity ? 0 : (options.timeout ?? 0);
   if (uid === undefined || gid === undefined || !killSignal || !Number.isSafeInteger(timeout) || timeout < 0) return;
@@ -116,7 +116,7 @@ function start(plan) {
   const [errno, call] = result;
   throw call ? systemError(errno, call, cgroup) : systemError(errno, "posix_spawn", words[0]);
 }
-const MAX_OUTPUT = 2 ** 29 - 2 ** 17;
+const MAX_OUTPUT = 2 ** 32 - 2 ** 17;
 const exitCodeOf = status => (status >= 0 && !(status & 127) ? status >> 8 : null);
 const signalCodeOf = status =>
   status >= 0 && status & 127
@@ -204,6 +204,8 @@ class Subprocess {
     const { signal, onExit, killSignal, timeout } = plan;
     let isStopped = false;
     const stop = () => void (this.killed || ((isStopped = true), $sys.sendSignal(pid, killSignal)));
+    // The program can dispatch that event too.
+    const abort = () => void (signal.aborted && stop());
     [this.#pid, this.#slots, this.#killSignal] = [pid, plan.slots, killSignal];
     this.#ends = Array.from(ends, (fd, n) =>
       fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : sinkToChild(fd, SOCKET),
@@ -211,7 +213,7 @@ class Subprocess {
     // Whoever reads "stdio" has to close those.
     this.#guards = this.#ends.filter((fd, n) => n > 2 && fd && plan.stdio[n] !== "socket-fd").map(guardOf);
     const timer = timeout ? setTimeout(stop, timeout) : undefined;
-    if (signal) signal.addEventListener("abort", stop);
+    if (signal) signal.addEventListener("abort", abort, { $kFollows: "natively" });
 
     const fd = $sys.childDescriptor(pid);
     const check = () => {
@@ -220,7 +222,7 @@ class Subprocess {
       [this.#status, this.#usage] = result;
       this.#waiter instanceof Watch ? this.#waiter.want(0) : clearInterval(this.#waiter);
       if (fd >= 0) $sys.closeDescriptor(fd);
-      if (signal) signal.removeEventListener("abort", stop);
+      if (signal) signal.removeEventListener("abort", abort);
       (clearTimeout(timer), (this.#waiter = undefined));
       if (isStopped) for (const n of [1, 2]) this.#ends[n]?.collect();
       // The exit destroys the stream that has to report a failed write.
@@ -343,7 +345,8 @@ Object.defineProperty(Subprocess.prototype[Symbol.asyncDispose], "displayName", 
 function spawnWith(first, options, stdio, members) {
   const changed = { ...options, terminal: undefined, stdio };
   const child = Array.isArray(first) ? spawn(first, changed) : spawn(changed);
-  for (const key in members) Object.defineProperty(child, key, { value: members[key], configurable: true });
+  for (const key in members)
+    Object.defineProperty(child, key, { __proto__: null, value: members[key], configurable: true });
   return child;
 }
 function spawnOnTerminal(first, options) {
@@ -380,20 +383,25 @@ function spawnToFile(first, options) {
     closeSync(fd);
   }
 }
+const ACCESSOR = 8;
+const hasWaiterThread = $sys.startupVariable("BUN_FEATURE_FLAG_FORCE_WAITER_THREAD") !== undefined;
+/** Only the engine calls each getter once, and in Bun's order. */
+function isForEngine(first, second) {
+  const options = Array.isArray(first) ? second : first;
+  if (hasWaiterThread || !$isObject(options) || $prelude.isHost(options)) return hasWaiterThread;
+  return (
+    !!$prelude.partsOfProxy(options) || Object.keys(options).some(key => $prelude.flagsOf(options, key) & ACCESSOR)
+  );
+}
 function spawn(first, second) {
-  const plan = planOf(first, second, false);
+  const plan = !isForEngine(first, second) && planOf(first, second, false);
   if (plan) return new Subprocess(plan);
   const options = optionsOf(first, second);
-  // To the engine, any static stream looks fresh.
-  const input =
-    !options.terminal && $readableStateOf?.(Array.isArray(options.stdio) ? options.stdio[0] : options.stdin);
-  if (input?.lock || input?.isDisturbed)
-    throw Object.assign(new Error("'stdin' ReadableStream has already been used"), { code: "ERR_INVALID_STATE" });
-  if (input) input.isForChild = true;
+  if (plan === undefined && options.ipc) $prelude.expectHandles();
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {
-  const plan = planOf(first, second, true);
+  const plan = !isForEngine(first, second) && planOf(first, second, true);
   if (!plan) return $leaveToEngine("Bun.spawnSync", first, second);
   const [pid, ends] = start(plan);
   const close = n => ends[n] >= 0 && ($sys.closeDescriptor(ends[n]), (ends[n] = -1));
@@ -405,10 +413,15 @@ function spawnSync(first, second) {
   ];
   let [isLate, isFull, lacksRoom] = [false, false, false];
   let result;
-  if (timeout) ends[0] = $sys.childDescriptor(pid);
-  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (timeout && !result))) {
+  const { requests } = $prelude.hooks;
+  let pause = requests?.advance() ?? Infinity;
+  const watchesEnd = timeout || pause < Infinity;
+  if (watchesEnd) ends[0] = $sys.childDescriptor(pid);
+  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (watchesEnd && !result))) {
     const left = Math.max(Math.ceil(deadline - process.uptime() * 1e3), 0);
-    const ready = $sys.awaitChild(!timeout ? -1 : ends[0] < 0 ? Math.min(left, 10) : left, ends[0], ends[1], ends[2]);
+    const time = Math.min(left, pause, watchesEnd && !result && ends[0] < 0 ? 10 : Infinity);
+    const ready = $sys.awaitChild(time < Infinity ? time : -1, ends[0], ends[1], ends[2]);
+    if (pause < Infinity) pause = requests.advance();
     for (const n of [1, 2]) {
       const bytes = ready & (1 << n) ? $sys.readSome(ends[n]) : EAGAIN;
       if (bytes.length)
@@ -416,7 +429,7 @@ function spawnSync(first, second) {
       else if (bytes !== EAGAIN) close(n);
       if (sizes[n] > 2 ** 20 && !isFull) isFull = lacksRoom = $prelude.isHeapNearlyFull();
     }
-    if (timeout && (result ??= $sys.reapChild(pid, false))) close(0);
+    if (watchesEnd && (result ??= $sys.reapChild(pid, false))) close(0);
     isLate = !left;
   }
   if (!result && (isLate || isFull)) $sys.sendSignal(pid, plan.killSignal);

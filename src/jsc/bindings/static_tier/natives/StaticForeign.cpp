@@ -79,8 +79,6 @@ static Vector<std::pair<int, struct sigaction>>* savedHandlers;
 // A library may change "environ", of which Bun has made a copy by then.
 static char **copiedEnvironment, **changedEnvironment;
 
-char** firstEnvironment() { return copiedEnvironment ? copiedEnvironment : environ; }
-
 static std::span<char*> variablesIn(char** list)
 {
     size_t count = 0;
@@ -92,8 +90,8 @@ static std::span<char*> variablesIn(char** list)
 void prepareProcess()
 {
     savedHandlers = new std::remove_pointer_t<decltype(savedHandlers)>;
-    auto variables = variablesIn(environ);
-    std::ranges::copy(variables, copiedEnvironment = new char*[variables.size() + 1]());
+    Processes::keepEnvironment();
+    copiedEnvironment = Processes::startupEnvironment();
     Processes::shareDirectory();
     expectCompiledCode();
     setvbuf(stdout, nullptr, _IONBF, 0);

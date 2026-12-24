@@ -2,6 +2,7 @@
 
 import * as fs from "node:fs";
 import { RUNTIME } from "./runtime";
+import { keepUpTo } from "./segments";
 
 const { STACK_BOTTOM, SEGMENT } = RUNTIME;
 const [READ, MAP, WRITE] = [0, 1, 2];
@@ -172,6 +173,7 @@ export async function rehearse(link: string, cmd: string[]) {
   // The file may be running.
   function replace(listed: number, size: number, more = new Uint32Array()) {
     bytes.writeBigUInt64LE(BigInt(listed), at + 32);
+    keepUpTo(bytes, size + more.byteLength);
     const copy = `${path}.${process.pid}`;
     const fd = fs.openSync(copy, "ax", mode);
     // Larger pieces would be cached as folios, all of which seem to be touched.

@@ -3,16 +3,25 @@
 const [READABLE, WRITABLE, FAILED, HUNG_UP] = [1, 4, 8, 16];
 const watches = [];
 
+/** Of the watch that was served last. A new one goes on from there, or a chain of them would keep a round from ending. */
+let [lastRound, lastTurns] = [0, 0];
+
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
   #events = 0;
   #isHeld = true;
   #isSource = true;
   context = $sys.context();
-  round;
-  turns = 0;
+  round = lastRound;
+  turns = lastTurns;
   /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
   takesStaleInput = false;
+  /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
+  isOfThread = false;
+  /** Those that wait for their task. */
+  #arrived = 0;
+  /** Whether a timeout waits for that task, which then takes all the turns of its round. */
+  #isLate = false;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -32,9 +41,28 @@ class Watch {
     watches[this.fd] = events ? this : undefined;
     return (this.#change(events, this.#isHeld), 0);
   }
-  /** Not even a top-level await waits for it then. This has to come before it wants anything. */
+  callInTask(events) {
+    if (this.#arrived) this.turns = Infinity;
+    else $prelude.afterPoll(Watch.#call, this);
+    [this.#arrived, this.#isLate] = [events, !!this.round];
+  }
+  static #call(watch) {
+    let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
+    watch.#arrived = 0;
+    for (let left = watch.#isLate ? MAX_TURNS : 0; events; left--) {
+      ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
+      if (!left) return;
+      $prelude.runJobs();
+      events = watch.#events && !(hasSent && $prelude.hasImmediates()) && $sys.socketEvents(watch.fd, watch.#events);
+    }
+  }
+  /** Whether a top-level await waits for it, even if it is not held. */
+  expect(isSource) {
+    if (isSource !== this.#isSource && this.#events) $prelude.expectEvents(isSource ? 1 : -1);
+    return ((this.#isSource = isSource), this);
+  }
   inBackground() {
-    return ((this.#isSource = false), this.hold(false));
+    return this.expect(false).hold(false);
   }
   /** Whether it keeps the process alive while it wants something. */
   hold(isHeld) {
@@ -49,31 +77,54 @@ const noteSent = () => void (hasSent = true);
 /** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
 let endedRound = -1;
 function serve(event, round) {
-  const watch = event >= 0 && watches[Math.floor(event / 65536)];
-  if (!watch) return event >= 0;
+  if (!(event >= 0)) return;
+  const watch = watches[Math.floor(event / 65536)];
+  if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
-  ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
+  [lastRound, lastTurns] = [round, watch.turns];
+  if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
+  else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }
+const polling = {
+  /** The round that has fetched the batch, or zero if that was the poll of a turn. */
+  round: 0,
+  /** Changes with each poll of a turn, and each that finds nothing. */
+  count: 0,
+  hasImmediates: false,
+};
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
+let isPollDue = false;
+$prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
-  if (!round) hasSent = false;
-  return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
+  polling.hasImmediates = !!hasImmediates;
+  if (!round) [hasSent, isPollDue, polling.round] = [hasSent && !!onlyOfBatch, false, 0];
+  else if (round !== polling.round) {
+    const event = $sys.nextEvent(0, true);
+    if (event >= 0) return serve(event, round);
+    isPollDue ? (isPollDue = false) : (polling.round = round);
+  }
+  onlyOfBatch ||= (hasSent && hasImmediates) || round === endedRound;
+  const event = $sys.nextEvent(timeout, onlyOfBatch);
+  if (!onlyOfBatch && !(round && event >= 0)) polling.count = (polling.count + 1) | 0;
+  return serve(event, round);
 });
 
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number));
 /** Returns whether any had finished. */
-function takeJobs() {
+function takeJobs(isOfPoll) {
   const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
   try {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
-      const { callback, context } = jobs.get(done[0]);
+      const { callback, context, peek } = jobs.get(done[0]);
       const task = done.length > 2 ? callback : withFile(callback);
-      ($sys.setContext(context), $prelude.soon(task, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
+      ($sys.setContext(context), isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]));
+      (jobs.delete(done[0]), $prelude.hold(-1));
+      peek?.(done[1]);
       if ($prelude.shedLoad() === sheddings) continue;
       // The other results stay outside the heap until the program has dealt with these.
       ((jobWatch.turns = Infinity), $sys.setJobSignal());
@@ -100,12 +151,17 @@ function inThread(callback, native, ...args) {
   if (!jobWatch) {
     const fd = $sys.jobSignal();
     const watch = new Watch(fd, takeJobs).inBackground();
-    if (fd < 0 || watch.want(READABLE)) return void setImmediate(callback, -24);
+    if (fd < 0 || watch.want(READABLE)) return $prelude.soon(callback, -24);
     (jobWatch = watch).context = undefined;
   }
-  jobs.set(++jobCount, { callback, args, context: $sys.context() });
+  jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
   $prelude.hold(1);
   $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
+/** The function gets the result as soon as it is taken, and so must not run any code of the program. */
+function peekAtLatestJob(f) {
+  const job = jobs.get(jobCount);
+  if (job) job.peek = f;
+}
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent };
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, peekAtLatestJob, noteSent, polling };

@@ -6,7 +6,6 @@ const { messageEvent, defineHandler } = require("./events");
 const { clone } = require("./cloning");
 const { post } = require("./mail");
 
-const { dispatchEvent } = EventTarget.prototype;
 /** Sets of the open channels, by their name. */
 const groups = new Map();
 
@@ -19,6 +18,8 @@ class BroadcastChannel extends EventTarget {
   #hasMoved = false;
   /** Functions that give the messages on their way here. */
   #waiting = [];
+  /** The event of such a message. */
+  #received;
   constructor(name) {
     if (arguments.length) name = `${name}`;
     if (!arguments.length || $prelude.engineLeads())
@@ -41,13 +42,13 @@ class BroadcastChannel extends EventTarget {
     const wasHeld = this.#isHeld;
     ((this.#hasMoved = true), this.#leave());
     const real = newInEngine("BroadcastChannel", this.#name);
-    const catchUp = ({ isTrusted }) => {
-      while (isTrusted && this.#waiting.length) this.#receive();
+    const catchUp = event => {
+      while (event !== this.#received && this.#waiting.length) this.#receive();
       if (!this.#waiting.length) real.removeEventListener("message", catchUp, true);
     };
-    // A later message of the engine's must not overtake those. They come by here too, but are not trusted.
+    // A later message of the engine's must not overtake those. They come by here too.
     if (this.#waiting.length) real.addEventListener("message", catchUp, true);
-    $prelude.moveListeners(this, real, BroadcastChannel.prototype);
+    $prelude.moveListeners(this, real, BroadcastChannel.prototype, +(this.#waiting.length > 0));
     if (!wasHeld) callInEngine("BroadcastChannel", this.#isClosed ? "close" : "unref", this, []);
   }
   #receive() {
@@ -55,7 +56,8 @@ class BroadcastChannel extends EventTarget {
     if (!take || this.#isClosed) return;
     const [outer, event] = [$sys.context(), messageEvent("message", take())];
     $sys.setContext(this.#context);
-    this.#hasMoved ? dispatchEvent.call(this, event) : $prelude.fire(this, event);
+    $prelude.fire(this, (this.#received = event));
+    this.#received = undefined;
     $sys.setContext(outer);
   }
   get name() {

@@ -5,7 +5,7 @@ function $loadFallbacks() {
 function $completeFromEngine(o, key, names) {
   for (const name of names) {
     const set = value =>
-      Object.defineProperty(o, name, { value, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(o, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
     if (Object.hasOwn(o, name)) continue;
     Object.defineProperty(o, name, {
       get: () => $inEngine(`${key}.${name}`),
@@ -22,7 +22,7 @@ function $typedArrayOf(x) {
   if ($prelude.isHost(x)) return $prelude.isHost((x = $prelude.localBytes(x))) ? undefined : x;
   if ($prelude.sizeOfBuffer(x) !== undefined) return new Uint8Array(x);
   if (!ArrayBuffer.isView(x)) return;
-  return $prelude.wordsOf(x) ?? (x instanceof DataView ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : x);
+  return $prelude.wordsOf(x) ?? ($prelude.isTypedArray(x) ? x : $prelude.plainViewOf(x));
 }
 /** For the helpers that copy a module. With an accessor, a member of a built-in is not read until it is used. */
 function $describeExport(module, key) {

@@ -243,7 +243,10 @@ export class Ownership {
       const stays =
         INSPECTS.includes(i.op) ||
         i.op === "keys" ||
-        (i.op === "native" && /^(str_join|str_split|text_order|array_find|reflect_count|address_of)$/.test(i.x)) ||
+        (i.op === "native" &&
+          /^(str_join|str_split|text_order|sort_by_difference|array_find|reflect_count|reflect_trim|address_of)$/.test(
+            i.x,
+          )) ||
         (ACCESSES.includes(i.op) && !n) ||
         i.op === "call" ||
         (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));
@@ -266,6 +269,7 @@ export class Ownership {
     if (
       this.plan.recursions.has(i) ||
       measuredOperands(i).length ||
+      this.plan.inference.mayGather(i) ||
       written(i).some(
         ([c]) =>
           c.attributed || (c.dynamic && c.kind === "array") || (c.kind === "typed" && i.op !== "set" && i.op !== "put"),

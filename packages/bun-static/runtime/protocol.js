@@ -26,8 +26,25 @@ const Tag = {
   /** A new object or array, and how many of the values behind it are for it. See `literalSender`. */
   RECORD: 40,
   LIST: 41,
+  /** A copy of a small chunk. See static_tier/stepping.h. */
+  BYTES: 42,
 };
-const Gift = { LIST: 0, RECORD: 1, FULFILLED: 2, PROMISE: 3, BUFFER: 4, BYTES: 5, ARRAY_BUFFER: 6 };
+const Gift = {
+  LIST: 0,
+  RECORD: 1,
+  FULFILLED: 2,
+  PROMISE: 3,
+  BUFFER: 4,
+  BYTES: 5,
+  ARRAY_BUFFER: 6,
+  MORE: 7,
+  DEEP: 8,
+  STARTED: 9,
+};
+/** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
+const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
+/** A shallow copy of an array has at most so many elements. A negated index in place of a Copy asks for the next ones. */
+const COPIED_ELEMENTS = 2 ** 20;
 /** What the engine says to the static program. */
 const Op = {
   RETURN: 0,
@@ -66,9 +83,12 @@ const Op = {
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,
+  JOINT: 71,
   /** Which of the engine's classes an object would have, and what that would hold. */
   KIND: 50,
   CONTENTS: 51,
+  /** Takes so many steps of an iterator. For an array, returns the first index of a range that is no hole. */
+  SKIP: 59,
   LEND: 52,
   ANCHOR: 53,
   RENEW: 54,
@@ -78,10 +98,56 @@ const Op = {
   DECORATIONS: 57,
   /** Reads or stores a data property of the object itself. See getOwn in engine.js. */
   OWN: 58,
-  /** Whether a transfer has to leave a buffer attached. */
-  STAYS: 59,
+  /** The engine's code has changed a member of MIRRORED. Takes the object or its path, the key, and the fields of the change. */
+  MIRROR: 60,
+  /** The engine is about to run code other than its own. */
+  SHARE: 80,
+  /** The engine's version of a built-in has changed, or its process.env has. */
+  CHANGED: 81,
+  CHANGED_VARIABLE: 82,
+  /** What static code has at that place of a module. */
+  OWN_VERSION: 83,
+  /** The engine's code has changed a setting of a module. */
+  REPEAT: 84,
+  /** The engine has made a standard stream. */
+  STREAM: 85,
+  /** Static code has called the replacement of a function for timers, which calls the original. With a number, whether that names a static timer, or with true behind it, that it has been read. */
+  PASS_TIMER: 86,
+  /** A function of a module has been replaced, and will return objects of the engine's classes. */
+  ACCEPT: 87,
   /** Native code calls the program. See static_tier/outings.h. */
-  VISIT: 60,
+  VISIT: 88,
 };
+/** What a member was before such a change. */
+const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
+/** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
+ * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
+const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
+/** What static code has made of it. After the last, each tier has its own value again. */
+const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
+const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
+/** The steps of a joint collection, for Op.JOINT. */
+const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
+/**
+ * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
+ * A line has the paths of objects and then their keys. No keys stand for all.
+ * A change has the fields of a descriptor, none for a deletion, or "setting" for what a setter is given.
+ * With "isOriginal", the value is the one that the tier itself began with.
+ */
+const MIRRORED = `net: connect createConnection
+net.Socket.prototype: connect
+net.Server.prototype: listen
+tls: connect createSecureContext checkServerIdentity
+http: request get ClientRequest
+https: request get globalAgent
+_http_agent: globalAgent
+_http_agent.Agent: defaultMaxSockets
+_http_agent.Agent.prototype https.Agent.prototype: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket
+_http_agent.globalAgent https.globalAgent: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket \
+options defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
+_http_agent.globalAgent.options https.globalAgent.options:
+http2: connect
+dgram: createSocket
+dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };

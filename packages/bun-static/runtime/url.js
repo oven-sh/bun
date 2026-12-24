@@ -32,8 +32,20 @@ function validURL(text, base) {
   if (base !== undefined) error.base = base;
   throw error;
 }
+/** As `sharesDates`. "$$syncedIn" is the turn in which one last agreed with its copy, or -1. */
+let sharesURLs = false;
+function syncURL(o, hasChanged) {
+  "use inline";
+  if (__open && __mentions.vm && sharesURLs && (o.$$syncedIn || o.$$query?.$$syncedIn)) syncText(o, hasChanged);
+}
+function sendAsText(o, kind, text) {
+  "use reserve";
+  if (__open && __mentions.vm) shareText(o, text);
+  sendCopy(kind, text);
+}
 function hrefOf(url) {
   "use shared";
+  syncURL(url, false);
   const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
   if (!query?.$$isChanged) return href;
   query.$$isChanged = false;
@@ -42,6 +54,7 @@ function hrefOf(url) {
 function changeURL(url, href) {
   if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
+  syncURL(url, true);
 }
 provideClass(
   "URL",
@@ -59,7 +72,9 @@ provideClass(
       return hrefOf(this);
     },
     set href(text) {
-      changeURL(this, validURL(wellFormed(text)));
+      if (__open && this.$$href === undefined) badReceiver();
+      const href = validURL(wellFormed(text));
+      (syncURL(this, false), changeURL(this, href));
     },
     get origin() {
       return $c_url_part(hrefOf(this), SEARCH + 1, 0, "");
@@ -82,7 +97,10 @@ URL_PARTS.forEach((name, part) =>
 );
 addMembers("URL.prototype", {
   get searchParams() {
-    return (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
+    const query = (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
+    if (__open && __mentions.vm && sharesURLs && this.$$syncedIn)
+      ((query.$$wholeURL = this), (query.$$syncedIn ||= -1));
+    return query;
   },
   toJSON() {
     return hrefOf(this);
@@ -93,7 +111,7 @@ addMembers("URL.prototype", {
 });
 addUnlisted("URL.prototype", "$$send", function () {
   "use reserve";
-  if (__open) return $hasOwn(this, "$$href") ? sendCopy("url", hrefOf(this)) : $c_host_text("object");
+  if (__open) return $hasOwn(this, "$$href") ? sendAsText(this, "url", hrefOf(this)) : $c_host_text("object");
   ($c_host_text("url"), sendPrimitive(hrefOf(this)));
   // node:http takes its options from these. The engine reads a value when it needs it.
   const values = [];
@@ -118,46 +136,63 @@ provide("URL", {
 
 function decodeForm(text) {
   "use shared";
-  if (!text.includes("%")) {
-    if (!text.includes("+")) return $c_str_excerpt(text, 0, text.length);
-    if (text.length < HUGE) return text.split("+").join(" ");
-  }
-  const binary = $c_str_utf8(text);
-  const bytes = new Uint8Array(binary.length);
-  let count = 0;
-  for (let i = 0; i < binary.length; i++) {
-    const c = $c_str_code(binary, i);
-    const [high, low] = [digitValue(binary.charCodeAt(i + 1)), digitValue(binary.charCodeAt(i + 2))];
-    bytes[count++] = c === 37 && high < 16 && low < 16 ? ((i += 2), 16 * high + low) : c === 43 ? 32 : c;
-  }
-  return fromUTF8(bytes, count);
+  if (!text.includes("%") && !text.includes("+")) return $c_str_excerpt(text, 0, text.length);
+  return $c_str_decode_form(text) ?? throwTooLong();
 }
-function encodeForm(text) {
-  "use shared";
-  const binary = $c_str_utf8(text);
-  let [out, from] = ["", 0];
-  for (let i = 0; i < binary.length; i++) {
-    const c = $c_str_code(binary, i);
-    if (digitValue(c) < 36 || c === 42 || c === 45 || c === 46 || c === 95) continue;
-    out += binary.slice(from, i) + (c === 32 ? "+" : `%${"0123456789ABCDEF"[c >> 4]}${"0123456789ABCDEF"[c & 15]}`);
-    from = i + 1;
-  }
-  return out + binary.slice(from);
-}
+/** Each name is followed by its text. */
 function newPairs() {
   "use shared";
   return [];
 }
 const pairsOf = query => query.$$pairs ?? badReceiver();
+const hasTooManyPairs = count => false;
 function pushPair(pairs, name, text) {
   "use shared";
-  $push(pairs, { name, text });
+  if (hasTooManyPairs(pairs.length >> 1)) throwTooLong();
+  ($push(pairs, name), $push(pairs, text));
 }
 function addPair(query, name, text) {
   "use shared";
   const pairs = pairsOf(query);
-  if ((pairs.length & 255) === 255 && !canGrowTo(16 * pairs.length)) throwTooLong();
+  if ((pairs.length & 511) === 510 && !canGrowTo(16 * pairs.length)) throwTooLong();
   pushPair(pairs, name, text);
+  query.$$isChanged = true;
+}
+function addRecord(query, record) {
+  let mayRepeat = false;
+  for (const key of __open ? ownKeys(record) : namesOf(record, false))
+    // The conversion of an earlier value may have changed that.
+    if (!__open || isListedKey(record, key)) {
+      const name = wellFormed(key);
+      mayRepeat ||= name !== key;
+      addPair(query, name, wellFormed(ownValue(record, key)));
+    }
+  if (mayRepeat) mergePairs(query);
+}
+/** Keys that only differ in lone surrogates become the same name. */
+function mergePairs(query) {
+  "use rare";
+  const [pairs, firsts] = [pairsOf(query), new Map()];
+  for (let i = 0; i < pairs.length; i += 2) {
+    const first = firsts.get($at(pairs, i));
+    first === undefined ? firsts.set($at(pairs, i), i) : $put(pairs, first + 1, $at(pairs, i + 1));
+  }
+  keepPairs(query, (pairs, i) => firsts.get($at(pairs, i)) === i);
+}
+const isListedKey = (o, key) => true;
+function setPair(query, name, text) {
+  "use shared";
+  const pairs = pairsOf(query);
+  let [count, isFound] = [0, false];
+  for (let i = 0; i < pairs.length; i += 2) {
+    if ($at(pairs, i) === name) {
+      if (isFound) continue;
+      ($put(pairs, i + 1, text), (isFound = true));
+    }
+    ($swap(pairs, count++, i), $swap(pairs, count++, i + 1));
+  }
+  if (!isFound) return addPair(query, name, text);
+  $truncate(pairs, count);
   query.$$isChanged = true;
 }
 function sequenceOnly(x) {
@@ -168,14 +203,15 @@ function sequenceOnly(x) {
 function keepPairs(query, test) {
   const pairs = pairsOf(query);
   let count = 0;
-  for (let i = 0; i < pairs.length; i++) if (test($at(pairs, i), i)) $swap(pairs, count++, i);
+  for (let i = 0; i < pairs.length; i += 2)
+    if (test(pairs, i)) ($swap(pairs, count++, i), $swap(pairs, count++, i + 1));
   $truncate(pairs, count);
   query.$$isChanged = true;
 }
 function needRoomForPairs(count) {
   "use shared";
   "use rare";
-  isHeapNearlyFull() ? throwTooLong() : needRoom($min(16 * count, 2 ** 32 - 1));
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(32 * count, 2 ** 32 - 1));
 }
 function parseQuery(pairs, text) {
   "use shared";
@@ -184,7 +220,7 @@ function parseQuery(pairs, text) {
   for (let from = +text.startsWith("?") | 0; from < text.length;) {
     const end = text.indexOf("&", from);
     const part = text.slice(from, end < 0 ? text.length : end);
-    from = (from + part.length + 1) | 0;
+    from = end < 0 ? text.length : end + 1;
     if (part && !(++count & 16383)) needRoomForPairs(count);
     const at = part.includes("=") ? part.indexOf("=") : part.length;
     if (part) pushPair(pairs, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
@@ -201,23 +237,30 @@ function replaceQuery(query, text) {
 }
 function textOfQuery(query) {
   "use shared";
-  let out = "";
-  for (const { name, text } of pairsOf(query)) out += `${out && "&"}${encodeForm(name)}=${encodeForm(text)}`;
-  return out;
+  syncURL(query, false);
+  const [pairs, start] = [pairsOf(query), $c_text_begin()];
+  let at = start;
+  for (let i = 0; i < pairs.length; i++)
+    at = $c_text_escape(i ? $c_text_unit(at, i & 1 ? 61 : 38) : at, textOnly($at(pairs, i)), 1);
+  return $c_text_end(start, at) ?? throwTooLong();
 }
 function pairTest(key, value) {
   const [name, text] = [wellFormed(key), optionalText(value)];
-  return pair => pair.name === name && (text === undefined || pair.text === text);
+  return (pairs, i) => $at(pairs, i) === name && (text === undefined || $at(pairs, i + 1) === text);
+}
+function findPair(pairs, test) {
+  for (let i = 0; i < pairs.length; i += 2) if (test(pairs, i)) return i;
+  return -1;
 }
 class PairSteps extends Steps {
   constructor(query, kind) {
     super();
     this.$$pairs = pairsOf(query);
     this.$$kind = kind;
-    this.$$index = -1;
+    this.$$index = -2;
   }
   $$step() {
-    return this.$$index + 1 < this.$$pairs.length && ((this.$$index = (this.$$index + 1) & 536870911), true);
+    return this.$$index + 2 < this.$$pairs.length && ((this.$$index = (this.$$index + 2) & 536870911), true);
   }
   next() {
     if (!(this instanceof PairSteps))
@@ -225,7 +268,7 @@ class PairSteps extends Steps {
     return this.$$step() ? { value: this.$$current(), done: false } : { value: undefined, done: true };
   }
   $$current() {
-    const { name, text } = this.$$pairs[this.$$index];
+    const [name, text] = [this.$$pairs[this.$$index] ?? "", this.$$pairs[this.$$index + 1] ?? ""];
     return this.$$kind === "keys" ? name : this.$$kind === "values" ? text : [name, text];
   }
 }
@@ -233,18 +276,14 @@ Object.defineProperty(PairSteps.prototype, Symbol.toStringTag, { value: "URLSear
 provideClass(
   "URLSearchParams",
   function (source = "") {
+    "use sparse";
     if (($runtimeOnly(), !(this instanceof URLSearchParams))) return refuse("globalThis", "URLSearchParams");
     if (this.constructor !== URLSearchParams) return subclassInEngine(this, URLSearchParams, source);
     this.$$isCopied = true;
     this.$$isChanged = false;
     this.$$pairs = newPairs();
     if (!$is(source, "object")) parseQuery(pairsOf(this), wellFormed(source));
-    else if (source[Symbol.iterator] == null)
-      for (const key of namesOf(source, false)) {
-        const value = ownValue(source, key);
-        // The conversion of an earlier value may have deleted it.
-        if (!__open || value !== undefined || hasOwn(source, key)) addPair(this, wellFormed(key), wellFormed(value));
-      }
+    else if (source[Symbol.iterator] == null) addRecord(this, source);
     else
       for (const entry of source) {
         const pair = arrayFrom($is(entry, "array") ? entry : sequenceOnly(entry), wellFormed);
@@ -257,30 +296,31 @@ provideClass(
     },
     delete(key, value = undefined) {
       const test = pairTest(key, value);
-      keepPairs(this, pair => !test(pair));
+      keepPairs(this, (pairs, i) => !test(pairs, i));
     },
     get(key) {
       const test = pairTest(key);
-      for (const pair of pairsOf(this)) if (test(pair)) return pair.text;
-      return null;
+      const at = findPair(pairsOf(this), test);
+      return at < 0 ? null : $at(pairsOf(this), at + 1);
     },
     getAll(key) {
       const [test, out] = [pairTest(key), []];
-      for (const pair of pairsOf(this)) if (test(pair)) $push(out, pair.text);
+      for (let i = 0, pairs = pairsOf(this); i < pairs.length; i += 2)
+        if (test(pairs, i)) $push(out, $at(pairs, i + 1));
       return out;
     },
     has(key, value = undefined) {
-      return pairsOf(this).some(pairTest(key, value));
+      return findPair(pairsOf(this), pairTest(key, value)) >= 0;
     },
     set(key, value) {
-      const [name, text] = [wellFormed(key), wellFormed(value)];
-      const at = pairsOf(this).findIndex(pair => pair.name === name);
-      if (at < 0) return addPair(this, name, text);
-      pairsOf(this)[at].text = text;
-      keepPairs(this, (pair, i) => i === at || pair.name !== name);
+      setPair(this, wellFormed(key), wellFormed(value));
     },
     sort() {
-      pairsOf(this).sort((a, b) => (a.name < b.name ? -1 : 0));
+      const [pairs, names, texts] = [pairsOf(this), [], []];
+      for (let i = 0; i < pairs.length; i += 2) (pushText(names, $at(pairs, i)), pushText(texts, $at(pairs, i + 1)));
+      const order = orderOfTexts(names);
+      $truncate(pairs, 0);
+      for (let n = 0; n < order.length; n++) pushPair(pairs, $at(names, order[n] | 0), $at(texts, order[n] | 0));
       this.$$isChanged = true;
     },
     entries() {
@@ -294,13 +334,14 @@ provideClass(
     },
     forEach(f, self = undefined) {
       if (typeof f !== "function") refuse("query", "forEach", f);
-      for (const { name, text } of pairsOf(this)) $call(f, self, text, name, this);
+      for (let i = 0, pairs = pairsOf(this); i < pairs.length; i += 2)
+        $call(f, self, $at(pairs, i + 1), $at(pairs, i), this);
     },
     toString() {
       return textOfQuery(this);
     },
     get size() {
-      return pairsOf(this).length;
+      return (syncURL(this, false), pairsOf(this).length >> 1);
     },
   },
 );
@@ -308,11 +349,15 @@ for (const [name, { value: run }] of Object.entries(
   Object.getOwnPropertyDescriptors(HOST["URLSearchParams.prototype"]),
 )) {
   const length = run?.length;
+  const changes = ["append", "delete", "set", "sort"].includes(name);
   const { [name]: method } = {
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
       if (!(this instanceof URLSearchParams)) return refuse("query prototype", name);
-      return args.length < length ? refuse("query", name, ...args) : $call(run, this, ...args);
+      if (args.length < length) return refuse("query", name, ...args);
+      const result = (syncURL(this, false), $call(run, this, ...args));
+      if (changes) syncURL(this, true);
+      return result;
     },
   };
   if (run) HOST["URLSearchParams.prototype"][name] = Object.defineProperty(method, "length", { value: length });
@@ -320,5 +365,5 @@ for (const [name, { value: run }] of Object.entries(
 addUnlisted("URLSearchParams.prototype", Symbol.iterator, HOST["URLSearchParams.prototype"].entries);
 addUnlisted("URLSearchParams.prototype", "$$send", function () {
   "use reserve";
-  __open && !$hasOwn(this, "$$pairs") ? $c_host_text("object") : sendCopy("query", textOfQuery(this));
+  __open && !$hasOwn(this, "$$pairs") ? $c_host_text("object") : sendAsText(this, "query", textOfQuery(this));
 });

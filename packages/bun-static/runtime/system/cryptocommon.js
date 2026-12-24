@@ -89,7 +89,7 @@ function inBackground(callback, native, ...args) {
   for (let n = 0; n < args.length; n++) if ($isObject(args[n])) args[n] = $sys.bytesCopy(args[n]);
   const finish = result =>
     callback(typeof result === "number" ? $sys.callNumbered(native, ...$prelude.elementsOf(args)) : result);
-  require("./loop").inThread(finish, native, ...$prelude.elementsOf(args));
+  require("./loop").inThread($unlessDisposed(finish), native, ...$prelude.elementsOf(args));
 }
 
 let binding;
@@ -120,7 +120,7 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
   const readInEngine = (key, o) => $prelude.engine("reflect", "get", holder(), key, o);
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor") continue;
-    const { value, get } = Object.getOwnPropertyDescriptor(prototype, key);
+    const { value, get } = { __proto__: null, ...Object.getOwnPropertyDescriptor(prototype, key) };
     const { [key]: member } = {
       [key](...args) {
         const result = isOurs(this) ? (get ?? value).apply(this, args) : undefined;

@@ -12,6 +12,7 @@ $provide("answer_jsc.bind.ts:canonicalizeIP", text =>
 const joined = new Map();
 /** As in Bun, equal lookups share an answer, and their promises are settled before any callback runs. */
 function askSystem(finish, name, family, flags, isPromise) {
+  finish = $unlessDisposed(finish);
   const key = `${family | 0} ${flags | 0} ${name}`;
   if (joined.has(key)) return void joined.get(key).push({ finish, isPromise, context: $sys.context() });
   const others = [];
@@ -82,6 +83,7 @@ class BlockList {
     for (const { name, args } of this.#rules) real[name](...args);
     // The engine's modules have to call the method of an heir, or one that the program stores later.
     return Object.defineProperty(real, "check", {
+      __proto__: null,
       value: (...args) => this.check(...args),
       writable: true,
       configurable: true,
@@ -119,15 +121,14 @@ class BlockList {
     return this.#rules.some(({ from, to }) => from <= key && key <= to);
   }
   get rules() {
-    return $prelude.engine("get", this, "rules");
-  }
-  toJSON() {
-    return onReal(this, "toJSON");
-  }
-  fromJSON(data) {
-    return onReal(this, "fromJSON", data);
+    return $prelude.engine("call", Reflect.get, undefined, $inEngine("node:net.BlockList").prototype, "rules", this);
   }
 }
+Object.defineProperty(BlockList.prototype, Symbol.toStringTag, {
+  __proto__: null,
+  value: "BlockList",
+  configurable: true,
+});
 $provide("BlockList.bind.ts:BlockList", $standsFor(BlockList, "node:net.BlockList"));
 
 /** The error of Bun's own sockets for a status of getaddrinfo. */

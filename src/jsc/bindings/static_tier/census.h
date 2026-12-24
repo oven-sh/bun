@@ -46,7 +46,7 @@ RARE UNSANITIZED void survey(void) {
       else if (page.head == n) action(PAGE_START(n), page.count * PAGE, false);
     }
   };
-  HashSet<R> strings;
+  HashSet<u32> strings;
   each_live([&](P p, u64 size, B is_object) {
     ((u64)p >> PAGE_BITS < first_own_page ? now.prebuilt : now.live) += size;
     if (!is_object) return;

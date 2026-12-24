@@ -25,13 +25,8 @@ const FILE_STATUSES = {
 const isSendable = ({ status }) => status >= 100 && status <= 999;
 const hasNoBody = status => status < 200 || status === 204 || status === 205 || status === 304;
 const printError = error => $prelude.printError(require("./printedErrors").reportOf(error));
-let hasFailed = false;
 /** For an error that no handler has taken. The server goes on, but a process that later ends by itself has failed. */
-function reportError(error) {
-  printError(error);
-  if (!hasFailed) process.once("beforeExit", () => (process.exitCode = 1));
-  hasFailed = true;
-}
+const reportError = error => (printError(error), $prelude.noteError(false));
 
 /** The natives take fields as one text, in which each name and each value ends in a line feed. */
 const line = (name, value) => (value.includes("\n") ? "" : `${name}\n${value}\n`);

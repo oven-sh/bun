@@ -39,7 +39,7 @@ function readInput() {
     const count = $c_sys_transfer(0, 0, bytes, length, bytes.length - length, -1);
     if (count === EAGAIN) $c_sys_sleep(1);
     else if (!succeeded(count, "read")) return resized(bytes, length);
-    else if ((length = (length + count) | 0) === bytes.length) bytes = resized(bytes, 2 * length);
+    else if ((length = (length + count) >>> 0) === bytes.length) bytes = resized(bytes, 2 * length);
   }
 }
 /** Undefined if that fails or takes long. */
@@ -85,7 +85,8 @@ const reader = (convert, convertText) =>
         ? readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine)
         : inEngine();
     const finish = () => {
-      if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();
+      if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length > 0))
+        return void inEngine();
       try {
         fulfill(
           promise,
@@ -96,7 +97,7 @@ const reader = (convert, convertText) =>
         rejectPromise(promise, error);
       }
     };
-    return (newTimer(finish, -1, false), promise);
+    return (soon(finish), promise);
   };
 const textOf = bytes =>
   textOnly(

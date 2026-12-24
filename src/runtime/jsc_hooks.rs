@@ -761,6 +761,9 @@ pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait_ms: Option<i64>
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    if timer::static_tasks_end_turn(vm) && !has_yielded_tasks {
+        return;
+    }
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -816,6 +819,7 @@ fn poll_and_drain_timers(
         // reflects next-tick immediates (queued during the caller's drain).
         // A started idle handle keeps the poll from blocking, like in libuv.
         let has_pending_immediate = has_work || uv_idle_started || el.immediate_task_count() > 0 || el.has_pending_tasks()
+            || timer::Bun__StaticTier__hasNewTasks()
             // `tick()` ends with the 'unhandledRejection' listeners, which can queue microtasks and buffer writes.
             || (vm.script_allowed()
                 && (el.deferred_tasks.may_have_unrun_tasks()
@@ -846,7 +850,27 @@ fn poll_and_drain_timers(
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
+    if runs_static_program() {
+        timer::Bun__StaticTier__afterPoll();
+    }
     state.timer.drain_timers(vm);
+    if runs_static_program() {
+        timer::Bun__StaticTier__afterTimers();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__hasResolver() -> bool {
+    dns_resolver().get().is_some()
+}
+
+#[inline(always)]
+fn runs_static_program() -> bool {
+    let is_running = bun_jsc::event_loop::Bun__StaticTier__isRunning();
+    if is_running {
+        core::hint::cold_path();
+    }
+    is_running
 }
 
 #[inline]
@@ -873,6 +897,18 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    #[inline(never)]
+    fn of_static_program(vm: &VirtualMachine) {
+        auto_tick_active_of::<true>(vm);
+    }
+    if runs_static_program() {
+        return of_static_program(vm);
+    }
+    auto_tick_active_of::<false>(vm);
+}
+
+#[inline(always)]
+fn auto_tick_active_of<const IS_STATIC: bool>(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
@@ -880,6 +916,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    if IS_STATIC && timer::static_tasks_end_turn(vm) && !has_yielded_tasks {
+        return;
+    }
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -896,6 +935,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
     poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
+    if IS_STATIC {
+        el.end_static_turn();
+    }
 }
 
 /// `printException` / `printErrorlikeObject` — formats `value` to stderr via

@@ -48,7 +48,7 @@ class Walk {
     [this.name, this.listOf, this.shown, this.owner, this.kind] = [name, listOf, shown, owner, kind];
   }
   #moveTo(list) {
-    if (this.#list?.isOutdated) {
+    if (this.#list && (list ? list.beforeWithdrawal === this.#list : this.#list.isOutdated)) {
       const seen = new Set(this.#list.filter((_, n) => !(n & 1) && n < this.#at));
       const names = list ? list.filter((_, n) => !(n & 1)) : [...callInEngine(this.name, "keys", this.owner, [])];
       this.#at = Math.min(this.#at, 2 * (names.findLastIndex(key => seen.has(key)) + 1));
@@ -91,11 +91,15 @@ function iteratorClass(traits) {
   listStatics(Object.setPrototypeOf(tag(prototype, `${name} Iterator`), Iterator.prototype), "next");
   return (delete prototype.constructor, Cursor);
 }
-/** The method "forEach". */
-function forEachEntry(traits, owner, f, self) {
+const { apply } = Reflect;
+/** The method "forEach". The callback may be a built-in, which reads for the program. */
+function forEachForCaller(traits, owner, f, self) {
   checkCallback(f);
   const walk = new Walk(traits, owner, "entries");
-  for (let step; !(step = walk.next()).done;) Reflect.apply(f, self, [step.value[1], step.value[0], owner]);
+  for (let step; !(step = walk.next()).done;) {
+    const { 0: name, 1: value } = step.value;
+    self === undefined ? f(value, name, owner) : apply(f, self, [value, name, owner]);
+  }
 }
 
-module.exports = { flatPairs, usvString, iteratorClass, forEachEntry };
+module.exports = { flatPairs, usvString, iteratorClass, forEachEntry: forEachForCaller };

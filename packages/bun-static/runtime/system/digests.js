@@ -94,12 +94,14 @@ class Hash {
     this.#state = original ? $sys.bytesCopy(original.#state) : newState(kind);
   }
   update(wrapper, data, encoding, isStrict) {
+    if (!$isObject(this) || !(#kind in this)) return endedInEngine().update.call(this, wrapper, data, encoding);
     if (this.#isFinished) return isStrict === false ? undefined : refuseFinished();
     if (this.#digest) return endedInEngine().update(wrapper, data, encoding);
     addOrRefuse(this.#state, this.#kind, data, encoding);
     return wrapper;
   }
   digest(given, finishes = true) {
+    if (!$isObject(this) || !(#kind in this)) return endedInEngine().digest.call(this, given);
     if (finishes && this.#isFinished) refuseFinished();
     const encoding = given && `${given}`;
     this.#digest ??= finish(this.#state, this.#kind);

@@ -16,10 +16,12 @@ export const patches: Area["patches"] = {
       /^module\.exports\.(?!getStdioWriteStream|getNodeWorkerStdioStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm,
       "",
     ],
-    ["Bun.stdin.stream()", `require("./stdio").input()`],
+    ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
+    ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
+    ["native.getReader()", `require("./standardInput").lockInputFor(stream)`],
     [`require("internal/worker/stdio")`, `$$optional("internal/worker/stdio")`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
-    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
+    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, "$$prelude.basename"],
   ],
   "internal/fs/streams": [
     ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd)`],
@@ -48,7 +50,6 @@ export const patches: Area["patches"] = {
       set WriteStream(value) { Reflect.defineProperty(tty, "WriteStream", { value, writable: true }); },`,
     ],
   ],
-  "node:readline": [[`require("internal/util/inspect")`, "nodeInspect"]],
   "internal/repl/node-inspect": [
     [`require("internal/util/inspect")`, `require("node:util")`],
     ["= Bun.stripANSI", "= text => Bun.stripANSI(text)"],

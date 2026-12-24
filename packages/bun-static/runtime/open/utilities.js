@@ -62,7 +62,7 @@ function finishPattern(pattern) {
 
 /** Only the engine follows a change of the zone. */
 const hasOtherZone = () =>
-  __mentions.timeZone
+  __mentions.timeZone || hasTakenZone
     ? (engineLeads && $c_host_has_other_zone()) ||
       changes.some(change => change[0] === "environment" && change[1] === "TZ")
     : __mentions.loadsEnvironment && !!environment && environment.TZ !== firstZone();
@@ -73,6 +73,8 @@ for (const name of ["createHash", "createHmac", "Hash.prototype", "Hmac.prototyp
 function addToDigest(state, size, data) {
   if (!$is(state, "typed")) return false;
   if (typeof data === "string") $c_bytes_hash_text(state, numberOnly(size) | 0, data);
+  else if (hasHugeBytes && $is(data, "typed") && isHuge(data))
+    for (let at = 0; at < data.length; at += 2 ** 24) addToDigest(state, size, data.subarray(at, at + 2 ** 24));
   else if ($is(data, "typed")) $c_bytes_hash(state, numberOnly(size) | 0, 1, data.$$size === 1 ? data : bytesOf(data));
   else return false;
   return true;
@@ -86,15 +88,24 @@ for (const key of ["get", "set", "delete", "forEach", "size"])
 
 const isSharedBuffer = x => $is(x, "object") && $hasOwn(x, "$$isShared");
 const unlessEmptyOrShared = x => ($is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer) ? x : undefined);
+function isHuge(x) {
+  "use shared";
+  "use rare";
+  return $is(x, "typed")
+    ? x.length * x.$$size > MAX_BYTES
+    : $is(x, "object") && $hasOwn(x, "$$bytes") && x.$$bytes.length > MAX_BYTES;
+}
 function ownBytesBehind(x) {
   "use shared";
   if (!$is(x, "object")) return;
   if ($hasOwn(x, "$$view")) return unlessEmptyOrShared(x.$$view);
-  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && !isSharedBuffer(x)) return new Uint8Array(x);
+  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && x.$$bytes.length <= MAX_BYTES && !isSharedBuffer(x))
+    return new Uint8Array(x);
 }
 /** For cloneOf: a view, a buffer or a pattern. */
 function cloneLeaf(x, copies) {
   "use shared";
+  if (__mentions.vm) stopIfAsked();
   const copy = $is(x, "typed")
     ? cloneOfView(x, copies)
     : $prototypeOf(x) === ArrayBuffer.prototype && $hasOwn(x, "$$bytes") && !isSharedBuffer(x) && !x.$$detached
@@ -111,14 +122,14 @@ function cloneOfView(view, copies) {
   if (buffer !== copies) return new C(buffer, $c_bytes_offset(view, view.$$buffer.$$bytes), view.length);
 }
 function cloneOfBytes(bytes) {
-  const copy = new ArrayBuffer(bytes.length);
+  const copy = ownBuffer(bytes.length);
   return ($c_typed_move(copy.$$bytes, 0, bytes, 0, bytes.length, 1), copy);
 }
 
 const storageOf = view => ($is(view, "object") && $hasOwn(view, "$$words") ? view.$$words : view);
 const kindOfBuffer = o => (isSharedBuffer(o) ? "shared" : "buffer");
 function newSharedBuffer(length) {
-  if (numberOnly(length) > HUGE) needRoom(numberOnly(length));
+  if (numberOnly(length) > HUGE) needRoomForBytes(numberOnly(length));
   const buffer = $create(SharedArrayBuffer.prototype);
   buffer.$$bytes = $typed("Bytes", arrayLength(numberOnly(length)));
   return ((buffer.$$isShared = true), buffer);
@@ -133,24 +144,35 @@ implement(ArrayBuffer, {
 
 // node:util
 
-const hasTag = (x, tag) => !isProxy(x) && x[Symbol.toStringTag] === tag;
+/** It runs none of the program's code. */
+function hasTag(x, tag) {
+  for (let o = x; o && !isExotic(o); o = $prototypeOf(o)) {
+    const flags = $c_dyn_flags(o, Symbol.toStringTag);
+    if (flags >= 0) return flags < ACCESSOR && $c_dyn_own(o, Symbol.toStringTag) === tag;
+  }
+  return false;
+}
+/** The loader of src/loader.ts leaves its own extensible. Rollup freezes its imitations. */
+const isBareNamespace = o => !($state(o) & CLOSED) || Object.values(NAMESPACES).includes(o);
 /** The library marks the function that it gives to "crossesAs". */
 const hasBrand = (x, brand) => __inParts && $hasOwn(x, "$$makeReal") && x.$$makeReal?.brand === brand;
-const flavorOfFunction = x =>
-  typeof x === "function" && !$hasOwn(x, "$$boundTarget") ? FUNCTION_PROTOTYPES.indexOf($prototypeOf(x)) : 0;
+const flavorOfFunction = x => (typeof x === "function" && !$hasOwn(x, "$$boundTarget") ? flavorOf(x) : 0);
 const iterates = (x, test) => $hasOwn(x, "$$map") && test(x.$$map);
 for (const [kind, test] of Object.entries({
   ArrayBuffer: x => $hasOwn(x, "$$bytes") && !isSharedBuffer(x),
   SharedArrayBuffer: x => isSharedBuffer(x),
   ArgumentsObject: x => $is(x, "list") && !$is(x, "array"),
-  AsyncFunction: x => flavorOfFunction(x) % 2 === 1,
+  // Bun goes by the prototype, unless it is an async generator.
+  AsyncFunction: x =>
+    flavorOfFunction(x) === 3 ||
+    (typeof x === "function" && !$hasOwn(x, "$$boundTarget") && $prototypeOf(x) === FUNCTION_PROTOTYPES[1]),
   GeneratorFunction: x => flavorOfFunction(x) >= 2,
   GeneratorObject: x => $hasOwn(x, "$$frame"),
   MapIterator: x => iterates(x, isMap),
   SetIterator: x => iterates(x, isSet),
   WeakMap: x => $hasOwn(x, "$$weakMap"),
   WeakSet: x => $hasOwn(x, "$$weakSet"),
-  ModuleNamespaceObject: x => !$prototypeOf(x) && hasTag(x, "Module"),
+  ModuleNamespaceObject: isNamespace,
   External: () => false,
   CryptoKey: x => hasBrand(x, "CryptoKey"),
   KeyObject: x => hasBrand(x, "KeyObject"),
@@ -210,6 +232,10 @@ Object.assign(SYSTEM, {
     SYSTEM_HOOKS.afterCollection?.()),
   /** Unlike that, it leaves what a WeakRef has shown in this turn. */
   collectFully: () => void $c_collect_all(),
+  collectYoung: () => void $c_settle(),
+  /** Once the engine has started, the timer of its collector calls the function. There is only one. */
+  eachTickOfEngine: f => void (engineLeads ? engine("eachTick", f) : $push(changes, $any(["eachTick", f]))),
+  usualLocale: () => usualLocale() || undefined,
   heapSize: () => 32768 * $c_dyn_used_pages(),
   /** Whatever has become of process.cwd. Undefined if only the engine knows. */
   directory: () => $c_sys_directory(),
@@ -270,6 +296,10 @@ Object.assign(SYSTEM, {
     $c_typed_find_words(viewOnly(words), low | 0, high | 0, from | 0, step > 0 ? 1 : -1),
   reverseWords: words => $c_typed_reverse_words(viewOnly(words)),
   joinWords: (words, isSigned) => $c_typed_join_words(viewOnly(words), isSigned ? 1 : 0),
+  copyPair(to, at, from, fromAt) {
+    if ($is(to, "typed") && $is(from, "typed") && to.$$size === 4 && from.$$size === 4)
+      $c_typed_copy_pair(to, numberOnly(at) | 0, from, numberOnly(fromAt) | 0);
+  },
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
   localBytes: x => localBytes(x, true),
@@ -277,16 +307,22 @@ Object.assign(SYSTEM, {
   isTypedArray: x => $is(x, "typed"),
   /** These three throw for a detached one. */
   attachedView: x => attachedView(x),
-  hexOf: x => textOfBytes(attachedView(x), 0, viewOnly(x).length, "hex"),
+  hexOf(x) {
+    const bytes = attachedView(x);
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "hex", true);
+    return textOfBytes(bytes, 0, bytes.length, "hex");
+  },
   base64Of(x, isURL, pads) {
     const bytes = attachedView(x);
-    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64");
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64", true);
     return $c_bytes_digits(bytes, 0, bytes.length, isURL ? BASE64_URL : BASE64, pads ? 1 : 0);
   },
   /** Such an array, or one for a static ArrayBuffer or DataView, unless it is empty or shared. */
   ownBytesOf: x => ($is(x, "typed") ? unlessEmptyOrShared(x) : ownBytesBehind(x)),
   /** It keeps the members that Map.prototype starts with. */
   newPrivateMap: () => Object.setPrototypeOf(new Map(), PRIVATE_MAPS),
+  /** None of its elements is an accessor. */
+  isRegularArray: list => $is(list, "array") && $isRegular(list),
   /** For a spread or a pattern that does not hand the array to an iterator of the program's. */
   elementsOf(list) {
     if (!$is(list, "array") || $isUntouched(list)) return list;
@@ -294,6 +330,8 @@ Object.assign(SYSTEM, {
     const next = () => (n < list.length ? { done: false, value: list[n++] } : { done: true, value: undefined });
     return { [Symbol.iterator]: () => ({ __proto__: null, next }) };
   },
+  isMapIterator: HOST["node:util.types"].isMapIterator,
+  isSetIterator: HOST["node:util.types"].isSetIterator,
   /** The count of the bytes of such an array, whatever it says of itself. */
   sizeOfView: x => ($is(x, "typed") ? x.length * x.$$size : 0),
   /** "ArrayBuffer.isView" does not know one that is too large to copy. */
@@ -305,7 +343,7 @@ Object.assign(SYSTEM, {
   /** The size must be one that a static Buffer may have. */
   newBuffer(size) {
     const length = numberOnly(size) >>> 0;
-    return (length > HUGE && needRoom(length), $typed("Buffer", length));
+    return (length > HUGE && needRoomForBytes(length), $typed("Buffer", length));
   },
   randomBelow: end => randomBelow(numberOnly(end)),
   /** It is no proxy, array, function or built-in, and has no accessors of its own. */
@@ -326,7 +364,13 @@ Object.assign(SYSTEM, {
   /** It leaves the bytes as they are for an encoding that is not one. */
   inEncoding: (bytes, encoding) => ($is(bytes, "typed") ? inEncoding(bytes, encoding) : bytes),
   /** It stands for an object with native state. */
-  isNative: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied"),
+  isNative(o) {
+    // "inspect" asks this of each object, and may come to the same ones without end.
+    stopIfLate();
+    return $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied");
+  },
+  /** Whether it is an ordinary object of the engine, of any class. */
+  isHostRecord: o => kindOfHost(o) === HostKind.RECORD,
   /** 0 while it is pending, 1 or 2 once it is fulfilled or rejected, and its result. */
   stateOfPromise: o => (o.$$state === FULFILLED ? [1, o.$$value] : o.$$state === REJECTED ? [2, rejectionOf(o)] : [0]),
   partsOfProxy: o =>

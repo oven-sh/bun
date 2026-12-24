@@ -2,7 +2,7 @@
 //
 // A signal of "any" has its sources and asks them. They only have it while it has listeners, so a lasting source keeps no others.
 
-const reportFromListener = error => report(error, undefined, true);
+const reportFromListener = error => void (isStopping() || report(error));
 function newException(message, name) {
   "use shared";
   const error = objectOnly(new (SYSTEM_HOOKS.supply("DOMException").value)(message, name));
@@ -43,34 +43,105 @@ function listenersChanged(target) {
 function abortSignal(signal, reason) {
   "use shared";
   if (signal.$$aborted) return;
+  if (signal.$$listeners.length || signal.$$isSource) $needStack();
+  (markAborted(signal, reason), announceAbort(signal));
+  if (signal.$$isSource) announceDependents(signal);
+}
+function markAborted(signal, reason) {
   [signal.$$aborted, signal.$$abortReason, signal.$$abortedAt] = [true, reason, ++signalClock];
-  if (!signal.$$isSource) return void (signal.$$real || announceAbort(signal));
+  if (!signal.$$isSource) return;
   signal.$$abortedAfter = lastDeadline;
   // Any listener may add the first ones to a dependent, which then joins these.
-  const followers = (signal.$$followers = $any([]));
+  signal.$$followers = $any([]);
   if (signal.$$dependents?.size) for (const dependent of signal.$$dependents) askSources(dependent);
-  if (!signal.$$real) announceAbort(signal);
+}
+function announceDependents(source) {
+  "use shared";
+  const followers = listOnly(source.$$followers);
   for (let sorted = 0, last = 0; followers.length;) {
     if (followers.length > sorted && followers.length > 1) followers.sort((a, b) => b.$$madeAt - a.$$madeAt);
-    const dependent = $pop(listOnly(followers));
+    const dependent = $pop(followers);
     if (((sorted = followers.length), dependent.$$madeAt < last)) continue;
     last = dependent.$$madeAt;
-    dependent.$$real ? dependent.dispatchEvent(new Event("abort")) : announceAbort(dependent);
+    announceAbort(dependent);
   }
-  signal.$$followers = undefined;
+  source.$$followers = undefined;
+}
+const isStopping = () => __mentions.vm && $c_host_is_stopping();
+/**
+ * What Bun's native code does at an abort is a listener with "$kFollows" here. It comes before the event, and does not hear of any other.
+ * It is "natively" for one that runs no code of the program, and so need not wait for the end of a script that has timed out.
+ */
+function announceAbort(signal, some) {
+  "use shared";
+  const entries = listOnly(some ?? signal.$$listeners);
+  let n = 0;
+  while (n < entries.length && !$at(entries, n).follows) n++;
+  if (n < entries.length)
+    for (const entry of entries.slice(n))
+      if (entry.follows && !entry.isRemoved && (entry.follows === "natively" || !isStopping()))
+        (removeEntry(signal, entry), runFollower(entry.callback));
+  removeDependents(signal);
+  if (!entries.length && !signal.$$real) return;
+  if (isStopping()) announceLater(signal, signal.$$real ? some : entries.slice());
+  else fireEvent(signal, new Event("abort"), some);
+}
+/** Dispatches a new event as a trusted one. */
+const fireEvent = (target, event, some) => void ((event.$$event.isTrusted = true), dispatch(target, event, some));
+/** Returns false if that is no signal, or an aborted one. */
+function addAbortAlgorithm(signal, f) {
+  "use shared";
+  if (signal.$$algorithms?.has(f)) return true;
+  const id = engine("addAbortAlgorithm", signal.$$real ?? signal, f);
+  if (id) (signal.$$algorithms ??= $any(new Map())).set(f, id);
+  return !!id;
+}
+function removeAbortAlgorithm(signal, f) {
+  "use shared";
+  const id = $is(signal, "object") && $hasOwn(signal, "$$algorithms") && signal.$$algorithms.get(f);
+  if (id) (signal.$$algorithms.delete(f), engine("removeAbortAlgorithm", signal.$$real ?? signal, id));
+  return !!id;
+}
+function runFollower(f) {
+  try {
+    f();
+  } catch (error) {
+    reportFromListener(error);
+  }
+}
+const announceLater = (signal, entries) => SYSTEM.post(() => announceAbort(signal, entries));
+/** After a timeout of node:vm, the remaining listeners of an abort are called in a task, and those of other events not at all. */
+function waitsForScript(target, state, entry) {
+  if (!$c_host_is_stopping()) return false;
+  if (!state.isTrusted || !signalOnly(target)) return true;
+  if (!state.remaining) announceLater(target, (state.remaining = []));
+  return ($push(listOnly(state.remaining), entry), true);
 }
 function controllerInEngine(signal) {
   if (signal.$$controller) return signal.$$controller;
   const sources = isStaticSignal(signal) && signal.$$sources;
+  // Their listeners may lead back to it.
+  if (sources && (listOnly(sources).forEach(source => realOf(source)), signal.$$real)) return;
   const controller = sources ? undefined : engine("new", AbortController);
   const real = linkReal(signal, sources ? forward(AbortSignal.any, AbortSignal, sources) : controller.signal);
   signal.$$controller = controller;
   listenersChanged(signal);
-  if (signal.$$aborted) controller.abort(signal.$$abortReason);
-  if (signal.$$isSource) real.addEventListener("abort", () => real.aborted && abortSignal(signal, real.reason), true);
-  if (signal.$$onAbort?.size) real.addEventListener("abort", () => real.aborted && removeDependents(signal), true);
-  return (moveListeners(signal, real), controller);
+  signal.$$sources = undefined;
+  if (signal.$$aborted) controller.abort(reasonOf(signal));
+  if (signal.$$isSource || signal.$$onAbort?.size)
+    engine("addAbortAlgorithm", real, reason => noteAbortOfEngine(signal, reason));
+  // A dependent has its turn behind the listeners of its source. This one stands for all that are static.
+  if (signal.$$isSource)
+    engine("addAbortAlgorithm", forward(AbortSignal.any, AbortSignal, [real]), finishAbortOfEngine);
+  return (moveListeners(signal, real, AbortSignal.prototype), controller);
 }
+/** Those whose listeners the engine is calling. */
+const abortingSources = [];
+function noteAbortOfEngine(signal, reason) {
+  (markAborted(signal, reason), removeDependents(signal));
+  if (signal.$$isSource) $push(abortingSources, signal);
+}
+const finishAbortOfEngine = () => void (abortingSources.length && announceDependents($pop(abortingSources)));
 HOST["AbortSignal.any"] = function any(given) {
   const signals = ($runtimeOnly(), $is(given, "object") && given[Symbol.iterator] ? $any([]) : undefined);
   if (signals)
@@ -85,20 +156,29 @@ HOST["AbortSignal.any"] = function any(given) {
   [signal.$$sources, signal.$$madeAt] = [sources, ++signalClock];
   return signal;
 };
+/** For each listener that stands for a property such as "onabort": the name of its class, and a function from a target to its value. */
+const HANDLERS = new Map();
+const handlerBehind = listener =>
+  listener === callAbortHandler ? ["AbortSignal", signal => signal.$$abortHandler] : HANDLERS.get(listener);
+function moveHandler(target, { type, callback }) {
+  const found = target.$$hasMovedHandlers && handlerBehind(callback);
+  if (found) inEngine("set", SYSTEM.original(found[0]).prototype, `on${type}`, found[1](target), target.$$real);
+  return !!found;
+}
 const signalOnly = o => ($is(o, "object") && !$is(o, "host") && $hasOwn(o, "$$aborted") ? o : undefined);
+const { addEventListener: listenToTarget, removeEventListener: stopListeningToTarget } = HOST["EventTarget.prototype"];
 function callAbortHandler(event) {
   const result = typeof this.$$abortHandler === "function" ? $call(this.$$abortHandler, this, event) : undefined;
   return result === false ? event.preventDefault() : result;
 }
 addMembers("AbortSignal.prototype", {
   get onabort() {
-    return (signalOnly(this) ?? $unsupported("this signal")).$$abortHandler ?? null;
+    return isStaticSignal(this) ? (this.$$abortHandler ?? null) : $unsupported("this signal");
   },
   set onabort(f) {
-    (signalOnly(this) ?? $unsupported("this signal")).$$abortHandler = $is(f, "object") ? f : null;
-    $is(f, "object")
-      ? this.addEventListener("abort", callAbortHandler)
-      : this.removeEventListener("abort", callAbortHandler);
+    if (!isStaticSignal(this)) return $unsupported("this signal");
+    this.$$abortHandler = $is(f, "object") ? f : null;
+    $call($is(f, "object") ? listenToTarget : stopListeningToTarget, this, "abort", callAbortHandler);
   },
 });
 
@@ -177,8 +257,10 @@ function setAwaited(signal, isAwaited) {
   if (!signals.length) awaitedSignals.delete(time);
 }
 HOST["AbortSignal.timeout"] = function timeout(delay) {
-  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)))
+  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)) || graphOf($c_dyn_context()))
     return forward(timeout, this, delay);
+  // A time stays until it is due, which may take days. The engine forgets that of a signal that is gone.
+  if (deadlines.length > 2 ** 23) return forward(timeout, this, delay);
   const [signal, time] = [newSignal(false, undefined), dueIn($max(delay | 0, 1)) - lostTime];
   [signal.$$deadline, signal.$$timeoutContext, signal.$$isAwaited] = [time, $c_dyn_context(), false];
   return (addDeadline(time), signal);
@@ -219,15 +301,14 @@ function loadArrivals() {
 }
 SYSTEM.canCross = o => $hasOwn(o, "$$makeReal");
 const otherDecoder = (label, options) => engine("construct", TextDecoder, TextDecoder, label, options);
+const { decode: firstDecode } = HOST["TextDecoder.prototype"];
+SYSTEM.decode = (decoder, input, options) => $call(firstDecode, decoder, input, options);
 // For "crossesAs" of a target and of an event. Both take the library's prototype, which the engine has its own version of.
-SYSTEM.moveListeners = (target, real, prototype) => moveListeners(target, real, prototype);
-SYSTEM.realEvent = (event, C, members, prototype) => {
-  const { type, bubbles, cancelable, composed, defaultPrevented, cancelBubble } = event.$$event;
-  const real = engine("new", C, type, { __proto__: null, bubbles, cancelable, composed, ...members });
-  if (defaultPrevented) real.preventDefault();
-  if (cancelBubble) real.stopPropagation();
-  return adoptReal(real, event, prototype);
-};
+SYSTEM.moveListeners = (target, real, prototype, count) => moveListeners(target, real, prototype, count | 0);
+SYSTEM.realEvent = (event, C, members, prototype) => realEvent(event, C, members, prototype);
+SYSTEM.noteHandler = (listener, name, valueOf) => void HANDLERS.set(listener, [name, valueOf]);
+/** Whether the engine's target has such properties of its own. */
+SYSTEM.hasMovedHandlers = target => !!target.$$hasMovedHandlers;
 /** For a subclass of the library's, which its "makeReal" stands for. */
 SYSTEM.extendEvent = (event, makeReal, members) => {
   const state = event.$$event;
@@ -244,24 +325,20 @@ SYSTEM.membersOfEvent = (o, makeReal) => {
 };
 /** The function gets the record of each listener that is removed. */
 SYSTEM.watchRemovals = (target, f) => void (objectOnly(target).$$onRemoval = $any(f));
-SYSTEM.showTargetAs = (target, face) => void (objectOnly(target).$$face = $any(face));
+SYSTEM.showTargetAs = (target, face) => {
+  objectOnly(target).$$face = $any(face);
+  SYSTEM_HOOKS.numberListeners = () => target.$$listeners.forEach((entry, id) => (entry.id = id));
+};
 SYSTEM.lastListener = target => target.$$listeners.at(-1);
 /** Undefined if it is being dispatched, or is the engine's. */
 SYSTEM.typeOfIdleEvent = event => (stateOfEvent(event)?.currentTarget === null ? event.$$event.type : undefined);
 SYSTEM.watchListeners = (target, watcher) => void (objectOnly(target).$$watcher = $any(watcher));
 /** They stay here when it crosses. */
 SYSTEM.keepListeners = target => void (objectOnly(target).$$keepsListeners = true);
-/** Of one type, or else of all. */
-SYSTEM.removeListeners = (target, type) => {
-  for (const entry of target.$$listeners.filter(entry => entry.type === (type ?? entry.type)))
-    removeEntry(target, entry);
+SYSTEM.removeListeners = target => {
+  for (const entry of target.$$listeners.slice()) removeEntry(target, entry);
 };
-/** Dispatches a new event as a trusted one. */
-SYSTEM.fire = (target, event) => {
-  if (!isStaticTarget(target)) return void forward(EventTarget.prototype.dispatchEvent, target, event);
-  event.$$event.isTrusted = true;
-  dispatch(target, event);
-};
+SYSTEM.fire = (target, event) => fireEvent(target, event);
 SYSTEM.mayHaveListener = (target, type) => {
   if (!isStaticTarget(target)) return true;
   for (const entry of listOnly(target.$$listeners)) if (entry.type === type) return true;
@@ -270,6 +347,6 @@ SYSTEM.mayHaveListener = (target, type) => {
 SYSTEM.listenersOf = (target, type) =>
   isStaticTarget(target)
     ? target.$$listeners
-        .filter(entry => entry.type === type)
-        .map(entry => (entry.callback === callAbortHandler ? target.$$abortHandler : entry.callback))
+        .filter(entry => entry.type === type && !entry.follows)
+        .map(entry => handlerBehind(entry.callback)?.[1](target) ?? entry.callback)
     : undefined;

@@ -27,10 +27,13 @@ function endedSource(error, hasFailed) {
   return (hasFailed ? source.fail(error) : source.finish(), source);
 }
 const sourceOfPart = part => part.source(0, part.range?.forBody());
-function plainText(text) {
-  const whole = text.toWellFormed();
-  return whole.charCodeAt(0) === 0xfeff ? whole.slice(1) : whole;
+/** Unlike the branches of "tee", those of a body that is at hand do not wait for each other to be cancelled. */
+function clonesInEngine(stream) {
+  const response = newInEngine("Response", stream);
+  const clone = callInEngine("Response", "clone", response, []);
+  return [readInEngine("Response", "body", response), readInEngine("Response", "body", clone)];
 }
+const plainText = text => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 class Body {
   #kind;
@@ -47,6 +50,7 @@ class Body {
   #hasConsumer = false;
   /** Its failure is that of a stream that the program has, and not one of a download. */
   hasFailedStream = false;
+  #isFetched = false;
   constructor(kind, content) {
     this.#kind = kind;
     this.content = content;
@@ -60,10 +64,16 @@ class Body {
     [body.#source, body.#stream, body.#facts] = [source, stream, source?.facts ?? 0];
     return body;
   }
+  static ofDownload(source) {
+    const body = Body.ofSource(source);
+    return ((body.#isFetched = true), body);
+  }
   get kind() {
     if (this.#inflow?.hasFailed && !this.#hasConsumer) this.#become(FAILED, this.#inflow.error);
-    else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable)
-      ((this.hasFailedStream = !!this.#stream && !this.isBroken), this.#become(FAILED, this.#source.error));
+    else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable) {
+      this.hasFailedStream = !!this.#stream && !this.isBroken && !this.#isFetched;
+      this.#become(FAILED, this.#source.error);
+    }
     return this.#kind;
   }
   #become(kind, content) {
@@ -125,7 +135,7 @@ class Body {
     if (this.#hasConsumer || this.#inflow) return this.#hasConsumer;
     return this.isForeign
       ? readInEngine("ReadableStream", Symbol.for("nodejs.stream.disturbed"), this.#stream)
-      : this.#source.isDisturbed || !!this.#source.mirror?.isDisturbed();
+      : this.#source.isDisturbed;
   }
   get isLocked() {
     return this.isForeign ? readInEngine("ReadableStream", "locked", this.#stream) : !!this.#source?.isLocked;
@@ -189,6 +199,7 @@ class Body {
       : kind === FAILED
         ? endedSource(this.content, true)
         : sourceOfPart(this.#takePart());
+    if (kind === BYTES && source.feed) source.feed.ownsBytes = true;
     this.#become(STREAM);
     [this.#source, this.#mime, this.#facts] = [source, mime, source.facts];
     return source;
@@ -235,14 +246,19 @@ class Body {
       return Promise.reject(error);
     }
   }
+  /** For a stream that the engine has only seen, so that its chunks need not cross. */
+  #takeBack() {
+    if (this.isForeign) this.#source = $readableStateOf?.(this.#stream, true) ?? this.#source;
+  }
   #readStream(how, mime, mayBeNull) {
+    this.#takeBack();
     const [source, facts] = [this.#source, this.#facts];
     this.#hasConsumer = true;
     if (this.#inflow) return this.#gather(how, mime);
-    if (this.isForeign)
-      return newInEngine("Response", this.#stream, { headers: mime?.header ? [["content-type", mime.header]] : [] })[
-        how
-      ]();
+    if (this.isForeign) {
+      const headers = mime?.header ? [["content-type", mime.header]] : [];
+      return callInEngine("Response", how, newInEngine("Response", this.#stream, { __proto__: null, headers }), []);
+    }
     const { consume, converted } = require("./consumers");
     const promise = mayBeNull
       ? converted(consume(source, "text"), text => (text ? jsonOf(text) : null))
@@ -271,23 +287,29 @@ class Body {
     return promise;
   }
 
-  clone() {
+  /** Of a download, which would otherwise only fail once it is read. */
+  showFailure() {
     this.#source?.feed?.showFailure?.();
-    if (this.kind === STREAM && !this.#source?.feed?.readsOnce?.()) this.lift();
+  }
+  clone() {
+    this.showFailure();
+    const feed = this.#source?.feed;
+    if (this.kind === STREAM && feed?.readsRepeatably?.() !== false) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;
     if (kind === USED) return new Body(EMPTY);
     if (kind !== STREAM) this.#stream = undefined;
     if (kind === BYTES) this.#become(BLOB, this.#takePart());
+    // Bun encodes it now.
+    if (kind === TEXT) this.content = this.content.toWellFormed();
     if (kind === STREAM || (kind === BLOB && this.content.range?.store.yieldsOnce())) return this.#tee();
     return new Body(this.#kind, this.#kind === BLOB ? this.content.copy() : this.content);
   }
   #tee() {
     if (this.isDisturbed || (this.#facts & NATIVE_STREAM && this.isLocked)) return new Body(USED);
+    this.#takeBack();
     const source = !this.isForeign && this.source();
-    const [ours, theirs] = source
-      ? require("./readable").tee(source, source.facts)
-      : callInEngine("ReadableStream", "tee", this.#stream, []);
+    const [ours, theirs] = source ? require("./readable").tee(source, source.facts) : clonesInEngine(this.#stream);
     [this.#source, this.#stream] = [$readableStateOf?.(ours), ours];
     const copy = Body.ofSource($readableStateOf?.(theirs), theirs);
     return ((copy.#mime = this.#mime), copy);
@@ -320,7 +342,7 @@ function bodyOfStream(stream) {
 function bodyFrom(x) {
   if (typeof x === "string") return x ? new Body(TEXT, x) : new Body(EMPTY);
   if (x == null) return NO_BODY;
-  const bytes = bytesIn(x);
+  const bytes = bytesIn(x) ?? $hugeBytes(x);
   if (bytes) return bytes.length ? new Body(BYTES, copyOf(bytes)) : new Body(EMPTY);
   if (isString(x)) return bodyFrom(`${x}`);
   if ($hasBlobBrand?.(x)) return new Body(BLOB, require("./blobs").partOf(x).copy());
@@ -329,7 +351,7 @@ function bodyFrom(x) {
   if (x instanceof URLSearchParams)
     return new Body(BLOB, new Part(encodeText(URLSearchParams.prototype.toString.call(x))).typed(FORM_TYPE));
   const isGenerator = typeof x === "function" && x[Symbol.toStringTag] === "AsyncGeneratorFunction";
-  const iterate = isGenerator ? x : $isObject(x) && x[Symbol.asyncIterator];
+  const iterate = isGenerator ? x : $isObject(x) && $asyncIteratorForCaller(x);
   if (typeof iterate === "function")
     return bodyOfStream(require("./direct").streamOfIterable(iterate, isGenerator ? undefined : x));
   if (!Array.isArray(x)) {

@@ -57,6 +57,17 @@ const cases = {
     const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));
     for (let n = 0; n < 200; n++) assert(kept[n].text === textOf(n, MB));
   },
+  "JSON of a long string in a heap of garbage"() {
+    const text = Buffer.alloc(20 * MB, "ab\n").toString();
+    Bun.gc(true);
+    leave(128);
+    assert(JSON.parse(JSON.stringify({ text })).text === text);
+  },
+  "JSON of long strings without room"() {
+    const text = Buffer.alloc(20 * MB, "ab\n").toString();
+    leaveExactly(32);
+    refuses(() => /x/.test(JSON.stringify([text, text, text, text])));
+  },
   "JSON without room"() {
     const json = (start, item, count, end) => Buffer.from(start + item.repeat(count) + end).toString();
     const texts = [
@@ -102,6 +113,8 @@ const cases = {
     const [name, kept] = [textOf(1, 8000), []];
     for (let n = 0; n < 300000; n++) kept.push(n % 2 ? name + "." + n : `${n}:${name}`);
     assert(kept.at(-1) === [name, 299999].join(".") && kept.at(-2) === [299998, name].join(":"));
+    // They have left room for other things.
+    assert(process.memoryUsage.rss() < 448 * MB);
   },
   "several appends to one long operand"() {
     leave(512);
@@ -206,19 +219,23 @@ const cases = {
   },
   "results that are too long"() {
     let text = "a".repeat(MB + zero);
-    for (let n = 0; n < 8; n++) text += text;
-    const bytes = Buffer.alloc(420 * MB);
+    for (let n = 0; n < 10; n++) text += text;
     refuses(
       () => `${text}-${text}`,
       () => `${text}-${text}`.indexOf("b"),
       () => `${text}1${text}2${text}3${text}4${text}5${text}6${text}7${text}8${text}9${text}`,
       () => text + text.slice(0, -2) + (12345 + zero),
-      () => Array(600).fill("a").join("b".repeat(MB)),
-      () => bytes.toString("hex"),
-      () => bytes.toString("base64"),
+      () => Array(2400).fill("a").join("b".repeat(MB)),
+    );
+  },
+  "encodings that are too long"() {
+    const bytes = Buffer.alloc(1600 * MB);
+    for (const encoding of ["hex", "base64"])
+      assert.throws(() => bytes.toString(encoding), { code: "ERR_STRING_TOO_LONG" });
+    assert.throws(() => new StringDecoder("hex").write(bytes), { code: "ERR_STRING_TOO_LONG" });
+    refuses(
       () => bytes.toBase64(),
-      () => new StringDecoder("hex").write(bytes),
-      () => Bun.escapeHTML('"'.repeat(90 * MB)),
+      () => Bun.escapeHTML('"'.repeat(360 * MB)),
     );
   },
   "results without room"() {
@@ -430,7 +447,7 @@ const cases = {
   },
   "stores to a buffer of the engine"() {
     const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];
-    const huge = new Uint8Array(600 * MB);
+    const huge = new Uint8Array(2100 * MB);
     for (const View of [
       Int8Array,
       Uint8Array,

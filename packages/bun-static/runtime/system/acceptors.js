@@ -23,6 +23,7 @@ class Acceptor {
     });
     this.#watch.want(READABLE);
     $sys.noteListener(fd, true, true);
+    $optional("./module-graphs")?.own(this, acceptor => acceptor.stop());
   }
   getsockname(out) {
     const name = $sys.socketName(this.fd, false);
@@ -41,6 +42,7 @@ class Acceptor {
   }
   stop() {
     if (!this.#watch) return;
+    $optional("./module-graphs")?.disown(this);
     if (this.unix?.charCodeAt(0)) $sys.socketUnlink(this.unix);
     (this.#watch.want(0), $sys.closeDescriptor(this.fd));
     $sys.noteListener(this.#watch.fd, false, false);

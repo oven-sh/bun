@@ -21,8 +21,10 @@ export interface Bridge {
   usesOperators: 0 | 1 | 2;
   /** The text of the functions that could not be static. */
   units: string[];
-  /** The members of Bun that do, if the program takes gifts at all. */
+  /** The members of Bun that do, if the program takes gifts at all. FormData stands for the steps of its iterators. */
   givers?: string[];
+  /** The members of Bun that only read plain data. */
+  readers: string[];
   open?: {
     loadsCode: boolean;
     postsMessages: boolean;
@@ -46,9 +48,16 @@ const OPERATIONS = {
 const spelled = (name: string) => name.replace(/^node:(?=(ws|undici)$)/, "");
 const rootAt = (name: string) => (name.includes(":") ? `require(${JSON.stringify(spelled(name))})` : name);
 
-function callOfBridge(givers: string, usesOperators: string, roots: string, units: string[], open: string) {
+function callOfBridge(
+  givers: string,
+  readers: string,
+  usesOperators: string,
+  roots: string,
+  units: string[],
+  open: string,
+) {
   const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(ownFile("../runtime", f), "utf8"));
-  return `const __givers = ${givers}, __usesOperators = ${usesOperators};
+  return `const __givers = ${givers}, __readers = ${readers}, __usesOperators = ${usesOperators};
 const __later = f => f();
 const __module = name => process.getBuiltinModule(name);
 const __running = (() => {
@@ -61,7 +70,7 @@ export {};
 }
 
 /** The program for AOT that is only good for this one. */
-export function sourceOfBridge({ roots, required, hasPlugins, usesOperators, units, givers, open }: Bridge) {
+export function sourceOfBridge({ roots, required, hasPlugins, usesOperators, units, givers, readers, open }: Bridge) {
   const entries = [
     ...roots.map(name => `[${JSON.stringify(name)}, () => ${rootAt(name)}]`),
     ...(hasPlugins ? [`["", () => Bun.plugin]`] : []),
@@ -73,6 +82,7 @@ export function sourceOfBridge({ roots, required, hasPlugins, usesOperators, uni
   ];
   return callOfBridge(
     givers ? `[${givers}]` : "false",
+    `[${readers}]`,
     `${usesOperators}`,
     `new Map([${entries}])`,
     units,
@@ -117,13 +127,13 @@ const PAGES = Array.from(
  * It begins with lists of words, each behind its size, since JSON would make the engine start slower.
  * Where the built-ins of each mark begin comes next, and then those. Both stay in the file until they are needed.
  */
-function settingsOf({ roots, givers, usesOperators, open }: Bridge) {
+function settingsOf({ roots, givers, readers, usesOperators, open }: Bridge) {
   const { named = [], keys = [], movers = [], operations = [] } = open ?? {};
   const flags = [givers, usesOperators, open, open?.loadsCode, open?.postsMessages].map(flag =>
     flag === 2 ? "2" : flag ? "1" : "0",
   );
   const marks = named.map(([mark]) => mark);
-  const lists = [flags, roots, givers ?? [], marks, keys, movers, operations];
+  const lists = [flags, roots, givers ?? [], readers, marks, keys, movers, operations];
   if (!lists.flat().every(word => /^[ -~]{1,126}$/.test(`${word}`))) return;
   const escape = (c: string) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0");
   let rest = "";
@@ -143,7 +153,8 @@ function generalSource(roots: string[], modules: string[], operations: object) {
     ([name, code]) => `if (__movers.includes("${name}")) postMessage.push(${code});`,
   );
   const bridge = callOfBridge(
-    '__hasGivers === "1" && __giverPaths.map(path => path.split(".").reduce((o, key) => o[key], { Bun }))',
+    '__hasGivers === "1" && __giverPaths.map(__atPath)',
+    "__readerPaths.map(__atPath)",
     '__hasOperators === "2" ? 2 : __hasOperators === "1"',
     "{ has: name => __roots.includes(name), get: name => (__rootName = name, __root) }",
     [],
@@ -170,7 +181,8 @@ function __list() {
   __lists++;
   return words;
 }
-const [__flags, __roots, __giverPaths, __marks, __keys, __movers, __operations] = [${"__list(),".repeat(7)}];
+const [__flags, __roots, __giverPaths, __readerPaths, __marks, __keys, __movers, __operations] = [${"__list(),".repeat(8)}];
+const __atPath = path => path === "FormData" ? FormData : path.split(".").reduce((o, key) => o[key], { Bun });
 const [__hasGivers, __hasOperators, __isOpen, __loadsCode, __postsMessages] = __flags;
 function __numberAt(at) {
   let number = 0;

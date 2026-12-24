@@ -102,7 +102,7 @@ $provide("process.chdir", function chdir(path) {
 });
 $provide("Bun.sleepSync", function sleepSync(ms) {
   typeof ms === "number" && ms >= 0 && ms < 2 ** 31
-    ? $sys.sleepFor(ms | 0)
+    ? $sys.sleepFor($prelude.hooks.requests?.sendDuring(ms | 0) ?? ms | 0)
     : $leaveToEngine("Bun.sleepSync", ...arguments);
 });
 $provide("Bun.which", function which(name, options) {
@@ -169,6 +169,7 @@ $provide("node:os.cpus", () => {
         require("./processors").readProcessors() ??
         $prelude.parseJSON($prelude.stringify($leaveToEngine("node:os.cpus"))))[n];
     const member = key => ({
+      __proto__: null,
       get: () => toJSON()[key],
       set: x => void (toJSON()[key] = x),
       enumerable: true,

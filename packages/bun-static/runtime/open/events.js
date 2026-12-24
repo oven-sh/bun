@@ -74,22 +74,43 @@ function adoptReal(real, o, usual) {
   linkReal(o, real);
   const prototype = $prototypeOf(o);
   if (!isBuiltin(prototype) && prototype !== usual) Object.setPrototypeOf(real, prototype);
-  for (const key of ownKeys(o)) Reflect.defineProperty(real, key, describe(o, key));
+  for (const key of ownKeys(o)) {
+    const d = describe(o, key);
+    if (d.get !== isTrusted) Reflect.defineProperty(real, key, { __proto__: null, ...d });
+  }
   return real;
 }
 const hasMoved = o => !!o.$$real && !(__inParts && o.$$keepsListeners);
 const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !hasMoved(o);
-function moveListeners(target, real, usual) {
+/** The engine numbers the listeners of a target. "count" is how many it has had. */
+function moveListeners(target, real, usual, count = 0) {
   adoptReal(real, target, usual);
   if (target.$$listenerLimit !== undefined)
     forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
-  for (const { type, callback, capture, once, passive } of target.$$listeners)
-    forward(EventTarget.prototype.addEventListener, target, type, callback, { capture, once, passive });
-  // A dispatch that is under way goes on with this list.
-  if (!target.$$isDispatching) target.$$listeners = [];
+  // A dispatch that is under way keeps the old list.
+  const entries = target.$$listeners;
+  [target.$$listeners, target.$$hasMovedHandlers] = [[], !!usual];
+  for (const entry of entries)
+    if (!entry.follows) ((entry.id = count++), moveHandler(target, entry) || moveEntry(target, entry));
+    else if (!addAbortAlgorithm(target, entry.callback)) target.$$listeners.push(entry);
 }
+function moveEntry(target, entry) {
+  const { type, callback, capture, once, passive, resists, signal } = entry;
+  if (resists) return void engine("addResistingListener", target.$$real, type, callback, once);
+  const options = { capture, once, passive, signal: undefined };
+  // Otherwise it is about to remove the listener.
+  if (
+    signal &&
+    !(isStaticSignal(signal) ? signal.$$aborted : inEngine("get", AbortSignal.prototype, "aborted", signal))
+  )
+    (signal.$$onAbort.delete(entry), listenersChanged(signal), (options.signal = realOf(signal)));
+  forward(EventTarget.prototype.addEventListener, target.$$real, type, callback, options);
+}
+const moveHandler = (target, entry) => false;
+const addAbortAlgorithm = (signal, f) => false;
+const removeAbortAlgorithm = (signal, f) => false;
 function makeRealTarget() {
-  moveListeners(this, engine("new", EventTarget));
+  inGraphOf(this, target => moveListeners(target, engine("new", EventTarget)));
 }
 const capturesIn = options => !!($is(options, "object") ? options.capture : options);
 /** The latest is mostly the first to go. */
@@ -107,7 +128,8 @@ function reporterBeside(listener) {
   "use shared";
   "use rare";
   const f = (0, error => reportFromListener(error));
-  return (changePrototype(f, engine("prototypeBeside", listener, true)), f);
+  const blank = (f.$$boundTarget = engine("blankBeside", listener, false));
+  return (changePrototype(f, inEngine("getPrototypeOf", blank)), f);
 }
 function removeEntry(target, entry) {
   "use shared";
@@ -129,24 +151,59 @@ function listenersFor(listeners, type, captures) {
   let found;
   for (let n = 0; n < listeners.length; n++) {
     const entry = listeners[n];
-    if (entry.capture === captures && entry.type === type) found ? $push(found, entry) : (found = [entry]);
+    if (entry.capture === captures && entry.type === type && entry.follows === undefined)
+      found ? $push(found, entry) : (found = [entry]);
   }
   return found;
 }
-function dispatch(target, event) {
+const waitsForScript = (target, state, entry) => false;
+/** The last comes first. With "slice", the list would become dynamic, and each dispatch slower. */
+function entriesBehind(found, entry) {
+  "use rare";
+  const rest = $any([]);
+  for (let n = found.length - 1; found[n] !== entry; n--) $push(listOnly(rest), found[n]);
+  return rest;
+}
+/** The engine goes on with these listeners, and then with the phases that have not begun. */
+function dispatchInEngine(event, entries, capturing, bubbling) {
   "use shared";
+  "use rare";
+  const { target } = event.$$event;
+  let [first, end] = [Infinity, 0];
+  for (const { id } of entries) if (id !== undefined) [first, end] = [$min(first, +id), $max(end, id + 1)];
+  const endOf = phase => (phase === Phase.UNDER_WAY ? end : phase);
+  return engine("finishDispatch", realTarget(target), realOf(event), first, endOf(capturing), endOf(bubbling));
+}
+const Phase = { TO_COME: -1, OVER: 0, UNDER_WAY: 1 };
+/** Undefined for the face of the global one. */
+const realTarget = target => (isProxy(target) ? undefined : realOf(target));
+const hasGraphs = () => __mentions.moduleGraphs && engineLeads && $c_host_has_graphs();
+// Only the system library knows about Bun.ModuleGraph.
+const isInDisposedGraph = () => false;
+function joinGraph(target) {}
+function dispatchInGraph(target, event, some) {}
+const inGraphOf = (target, f) => f(target);
+/** To all of its listeners, unless some are given. */
+function dispatch(target, event, some) {
+  "use shared";
+  const inOtherGraph = hasGraphs() ? dispatchInGraph(target, event) : undefined;
+  if (inOtherGraph !== undefined) return !!inOtherGraph;
   const state = event.$$event;
   // Only the global target has one. A listener cannot get it as its receiver.
   const face = target.$$face;
   state.target = state.currentTarget = face ?? target;
-  const [listeners, wasDispatching] = [target.$$listeners, target.$$isDispatching];
-  target.$$isDispatching = true;
+  if (engineLeads && hasMoved(target)) {
+    const phases = some ? Phase.UNDER_WAY : Phase.TO_COME;
+    return dispatchInEngine(event, some ?? [], phases, phases);
+  }
+  const listeners = some ?? target.$$listeners;
   for (let phase = 0; phase < 2; phase++) {
     const found = listenersFor(listOnly(listeners), state.type, !phase);
     if (!found) continue;
     for (const entry of found) {
       const { callback } = entry;
       if (entry.isRemoved || (state.isStopped && !entry.resists)) continue;
+      if (__mentions.vm && waitsForScript(target, state, entry)) continue;
       if (entry.once) removeEntry(target, entry);
       state.isPassive = entry.passive;
       // The call may revoke it.
@@ -162,11 +219,15 @@ function dispatch(target, event) {
       } catch (error) {
         reportFromListener(error);
       }
+      state.isPassive = false;
+      if (engineLeads && (face || hasMoved(target)) && !(__mentions.vm && $c_host_is_stopping()))
+        return phase
+          ? dispatchInEngine(event, entriesBehind(found, entry), Phase.OVER, Phase.UNDER_WAY)
+          : dispatchInEngine(event, entriesBehind(found, entry), Phase.UNDER_WAY, Phase.TO_COME);
     }
   }
-  if (!(target.$$isDispatching = wasDispatching) && hasMoved(target)) target.$$listeners = [];
   state.currentTarget = null;
-  state.cancelBubble = state.isStopped = state.isPassive = false;
+  state.cancelBubble = state.isStopped = false;
   return !state.defaultPrevented;
 }
 provideClass(
@@ -175,6 +236,7 @@ provideClass(
     if (($runtimeOnly(), !new.target)) return forward(EventTarget, undefined);
     this.$$listeners = [];
     this.$$makeReal = makeRealTarget;
+    if (hasGraphs()) joinGraph(this);
   },
   {
     addEventListener(type, callback, options = undefined) {
@@ -184,8 +246,13 @@ provideClass(
         typeof type !== "string" ||
         !$is(callback, "object") ||
         !(signal === undefined || isStaticSignal(signal))
-      )
+      ) {
+        if (options?.$kFollows && addAbortAlgorithm(this, callback)) return;
+        if (options?.$kResistStopPropagation)
+          return void engine("addResistingListener", this, type, callback, !!options.once);
+        if (arguments.length < 2) return forward(EventTarget.prototype.addEventListener, this);
         return $unsupported("these arguments");
+      }
       const entry = {
         type,
         callback,
@@ -193,53 +260,62 @@ provideClass(
         once: !!options?.once,
         passive: !!options?.passive,
         signal,
+        target: signal && this,
         resists: !!options?.$kResistStopPropagation,
+        follows: options?.$kFollows,
         isRemoved: false,
+        id: undefined,
       };
       if (signal?.$$aborted || findListener(this, type, callback, entry.capture)) return;
       this.$$listeners.push(entry);
-      if (signal) (signal.$$onAbort ??= new Map()).set(entry, this);
+      if (signal && (signal.$$onAbort ??= new Set()).add(entry).size > 64) dropLostTargets(signal);
       (listenersChanged(this), listenersChanged(signal));
     },
     removeEventListener(type, callback, options = undefined) {
       const entry = this?.$$listeners && findListener(this, type, callback, capturesIn(options));
       if (entry) removeEntry(this, entry);
-      else if (!isStaticTarget(this) || typeof type !== "string") return $unsupported("these arguments");
+      else if (arguments.length < 2) return forward(EventTarget.prototype.removeEventListener, this);
+      else if (!isStaticTarget(this) || typeof type !== "string" || !(callback == null || $is(callback, "object")))
+        return removeAbortAlgorithm(this, callback) ? undefined : $unsupported("these arguments");
     },
     dispatchEvent(event) {
-      if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null)
-        return ((event.$$event.isTrusted = false), dispatch(this, event));
+      if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null) {
+        // What a listener throws is reported from here, and an overflow in that would end the process.
+        $needStack();
+        event.$$event.isTrusted = false;
+        const goesOn = dispatch(this, event);
+        if (__mentions.vm) stopIfAsked();
+        return goesOn;
+      }
       if (stateOfEvent(event)?.currentTarget)
         throw withCode(new Error(`The event "${event.type}" is already being dispatched`), "ERR_EVENT_RECURSION");
       if (stateOfEvent(event)) [event.$$event.target, event.$$event.isTrusted] = [null, false];
-      return $unsupported("these arguments");
+      return arguments.length ? $unsupported("these arguments") : forward(EventTarget.prototype.dispatchEvent, this);
     },
   },
 );
 
-/** Undefined if the engine has the state. An event that a static target has had keeps it until the engine dispatches it. */
-function stateOfEvent(event) {
-  const state = $is(event, "object") && $hasOwn(event, "$$event") ? event.$$event : undefined;
-  if (
-    state &&
-    (!event.$$real || state.currentTarget || (state.target && !inEngine("get", Event.prototype, "target", event)))
-  )
-    return state;
-}
+/** Undefined if the engine has the state. */
+const stateOfEvent = event =>
+  $is(event, "object") && $hasOwn(event, "$$event") && !event.$$real ? event.$$event : undefined;
 function makeRealEvent() {
-  const { type, bubbles, cancelable, composed, detail, defaultPrevented, cancelBubble } = this.$$event;
-  const real = engine("new", detail === undefined ? Event : CustomEvent, type, {
-    bubbles,
-    cancelable,
-    composed,
-    detail,
-  });
-  if (defaultPrevented) real.preventDefault();
-  if (cancelBubble) real.stopPropagation();
-  return adoptReal(real, this);
+  const { detail } = this.$$event;
+  return realEvent(this, detail === undefined ? Event : CustomEvent, { detail });
+}
+/** The engine gets its target too. */
+function realEvent(event, C, members, prototype) {
+  const state = event.$$event;
+  const { type, bubbles, cancelable, composed, target, isStopped, isPassive } = state;
+  const real = engine("new", C, type, { __proto__: null, bubbles, cancelable, composed, ...members });
+  adoptReal(real, event, prototype);
+  if (state.defaultPrevented) forward(Event.prototype.preventDefault, real);
+  if (target) engine("adoptEvent", realTarget(target), real, state.isTrusted, !!state.currentTarget, isPassive);
+  if (state.cancelBubble)
+    forward(isStopped ? Event.prototype.stopImmediatePropagation : Event.prototype.stopPropagation, real);
+  return real;
 }
 function isTrusted() {
-  return !!this.$$event?.isTrusted;
+  return !!(this.$$real ? this.$$real.isTrusted : this.$$event?.isTrusted);
 }
 function startEvent(event, type, options, detail) {
   "use shared";
@@ -313,11 +389,27 @@ function controllerInEngine(signal) {
   const real = linkReal(signal, controller.signal);
   signal.$$controller = controller;
   if (signal.$$aborted) controller.abort(signal.$$abortReason);
-  if (signal.$$onAbort?.size) real.addEventListener("abort", () => real.aborted && removeDependents(signal), true);
+  if (signal.$$onAbort?.size) engine("addAbortAlgorithm", real, () => removeDependents(signal));
   return (moveListeners(signal, real), controller);
 }
 function removeDependents(signal) {
-  if (signal.$$onAbort) for (const [entry, target] of signal.$$onAbort) removeEntry(target, entry);
+  if (signal.$$onAbort) for (const entry of signal.$$onAbort) removeEntry(entry.target, entry);
+}
+let [dependentLimit, dependentPages] = [4096, 1024];
+/** A lasting signal must not keep the targets that it would remove listeners from. */
+function dropLostTargets(signal) {
+  "use shared";
+  "use rare";
+  const entries = signal.$$onAbort;
+  if (entries.size < dependentLimit && $c_dyn_used_pages() < dependentPages) return;
+  // Once the engine has the listeners, the target no longer leads to their entries.
+  const loose = listOnly($any([]));
+  for (const entry of entries) if (!entry.target.$$real) $push(loose, entry);
+  for (const entry of loose) entries.delete(entry);
+  $c_dyn_drop_unheld(loose);
+  for (const entry of loose) if (entry) entries.add(entry);
+  dependentLimit = 2 * entries.size + 64 * $c_dyn_used_pages() + 4096;
+  dependentPages = 2 * $c_dyn_used_pages() + 1024;
 }
 function announceAbort(signal) {
   removeDependents(signal);
@@ -328,14 +420,16 @@ function announceAbort(signal) {
 }
 function abortSignal(signal, reason) {
   if (signal.$$aborted) return;
+  // As in dispatchEvent.
+  if (signal.$$listeners.length) $needStack();
   [signal.$$aborted, signal.$$abortReason] = [true, reason];
   announceAbort(signal);
 }
 function makeRealSignal() {
-  controllerInEngine(this);
+  inGraphOf(this, controllerInEngine);
 }
 function makeRealController() {
-  return adoptReal(controllerInEngine(this.$$signal), this);
+  return adoptReal(inGraphOf(this.$$signal, controllerInEngine), this);
 }
 function newSignal(aborted, reason) {
   "use shared";
@@ -346,6 +440,7 @@ function newSignal(aborted, reason) {
     aborted,
     reason,
   ];
+  if (hasGraphs()) joinGraph(signal);
   return signal;
 }
 /** The default is a DOMException, which only the engine has. */
@@ -382,6 +477,7 @@ provideClass(
       const signal = this.$$signal;
       if (!isStaticSignal(signal)) return $unsupported("this controller");
       abortSignal(signal, reason);
+      if (__mentions.vm) stopIfAsked();
     },
   },
 );

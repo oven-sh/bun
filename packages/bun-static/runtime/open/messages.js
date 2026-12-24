@@ -14,7 +14,9 @@ const isLeafOfMessage = o =>
 function partsToPost(x, leaves) {
   if (typeof x === "bigint" || ($is(x, "object") && isLeafOfMessage(x))) return ($push(leaves, x), [CopyStep.LEAF]);
   if (typeof x !== "object" || !x || $is(x, "indexed") || !isOrdinaryData(x)) return;
-  if ($hasOwn(x, "$$time")) return [CopyStep.DATE, +x.$$time];
+  // It may have been marked as uncloneable.
+  if ($hasOwn(x, "$$anchor")) return;
+  if ($hasOwn(x, "$$time")) return [CopyStep.DATE, +timeOf(x)];
   // node:worker_threads calls their methods.
   if (isMap(x) ? $prototypeOf(x) !== Map.prototype : isSet(x) && $prototypeOf(x) !== Set.prototype) return;
   const names = listKeys(x, WITH_NAMES);

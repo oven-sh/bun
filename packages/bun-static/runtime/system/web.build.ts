@@ -48,7 +48,11 @@ export const patches: Area["patches"] = {
   ],
   "node:stream/consumers": [["new Blob(", `new (require("./blobs").Blob)(`]],
   "internal/fixed_queue": [[/\$newArrayWithSize/g, "new Array"]],
-  "node:timers/promises": [[/globalThis\.(\w+)/g, `require("./signals").timers.$1`]],
+  "internal/streams/native-readable": [
+    [/\$newCppFunction\([^)]*\)/, `require("./adapters").transferToNativeReadable`],
+    [/\$putByIdDirectPrivate\(.*/, `require("./adapters").handles.set(stream, bunNativePtr);`],
+    [/(\w+)\.\$bunNativePtr/g, `require("./adapters").handles.get($1)`],
+  ],
   "internal/webstreams_adapters": [
     [`require("internal/primordials")`, `require("./adapters")`],
     [/\$bindgen\([^)]*"normalizeEncoding"\)/, `require("./adapters").normalizeEncoding`],
@@ -56,7 +60,10 @@ export const patches: Area["patches"] = {
       "$processBindingConstants.zlib",
       JSON.stringify(Object.fromEntries(Object.entries(constants).filter(([, value]) => value < 0))),
     ],
-    [/const nativeReadable = .*/, "const nativeReadable = undefined;"],
+    [
+      "const nativeReadable =",
+      `$& require("./adapters").readableInEngine(readableStream, { highWaterMark, encoding, objectMode, signal }) ??`,
+    ],
     ["readableStream.$bunNativePtr !== undefined", `require("./adapters").claimNativeStream(readableStream)`],
     ["? readableStream.getReader() :", `? require("./adapters").readerOfNativeStream(readableStream) :`],
   ],

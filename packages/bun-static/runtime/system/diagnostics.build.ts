@@ -10,6 +10,7 @@ export const patches: Area["patches"] = {
     [
       /^function linkHook\([^]*?(?=^module.exports = )/m,
       `const publish = (message, name) => require("./diagnostics").passOn(findChannel(name), message, name);
+      $prelude.hooks.channelNamed = channel;
       function link(name) {
         linkBuiltinChannel(name);
         require("./diagnostics").hearEngine(name, findActiveChannel(name) && publish);

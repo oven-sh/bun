@@ -30,7 +30,7 @@ function digest(algorithm, source) {
   if (!name) return;
   // The copy that a thread would need takes about as long.
   const result = $sys.digestOf($sys.digestNamed(name), data).buffer;
-  return new Promise(resolve => $prelude.soon(resolve, result));
+  return new Promise(resolve => $prelude.soon($unlessDisposed(resolve), result));
 }
 $provide("SubtleCrypto.prototype.digest", subtleMethod("digest", digest));
 
@@ -46,7 +46,7 @@ const MESSAGES = {
 /** Unlike one that a program makes, it has a stack. That is empty if it comes from a thread. */
 function fail(message, name) {
   const error = new DOMException(message, name);
-  throw Object.defineProperty(error, "stack", { value: "", writable: true, configurable: true });
+  throw Object.defineProperty(error, "stack", { __proto__: null, value: "", writable: true, configurable: true });
 }
 /** Throws a result of StaticWebCrypto.cpp that is a failure. */
 function checked(result) {
@@ -94,7 +94,7 @@ function use(operation, key, parameters, finish, data, signature) {
     }
     const result = $sys.subtleUse(operation, key.sealed, data, signature, ...rest);
     if (key.name === "AES-KW") settle(result);
-    else $prelude.soon(settle, result);
+    else $prelude.soon($unlessDisposed(settle), result);
   });
 }
 function transformer(operation, algorithms) {

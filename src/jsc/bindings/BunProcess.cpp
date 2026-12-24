@@ -3,6 +3,7 @@
 
 #include "BunProcess.h"
 #include "static_tier/natives/StaticThreads.h"
+#include "BunStaticTierLikeness.h"
 #include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
@@ -1670,9 +1671,15 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
+// Of the main thread. A static program keeps copies of the lists.
+extern "C" {
+size_t Bun__Process__listenerChanges = 0;
+}
+
 static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     if (Bun__isMainThreadVM()) {
+        Bun__Process__listenerChanges++;
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
@@ -5932,7 +5939,7 @@ JSC_DEFINE_CUSTOM_GETTER(processTitle, (JSC::JSGlobalObject * globalObject, JSC:
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName key))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5945,6 +5952,7 @@ JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, J
     RETURN_IF_EXCEPTION(scope, false);
     BunString str = Bun::toString(wtfStr);
     Bun__Process__setTitle(globalObject, &str);
+    Bun__StaticTier__noteStore(thisObject, key);
     return true;
 }
 

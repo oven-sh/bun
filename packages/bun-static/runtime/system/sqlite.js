@@ -79,6 +79,7 @@ function give(to, index, value, isSafe) {
   return !!isTaken;
 }
 function giveUnusual(to, index, value, isSafe) {
+  if (typeof value === "string") throw new RangeError("Out of memory");
   if (typeof value === "bigint") {
     if (!isSafe) return $sys.sqliteBind(to.id, index, BigInt.asIntN(64, value));
     if (to !== RESULT_OF_CALL) $sys.sqliteUnbind(to.id);
@@ -309,7 +310,7 @@ class Handle {
         (connection.finalizeOrphans(this.callBack), connection.closeIfDrained());
       } catch (error) {
         // It has nothing to do with this call.
-        $prelude.reportAndGoOn(error);
+        $prelude.report(error);
       }
     return connection;
   }
@@ -351,7 +352,7 @@ class Handle {
       hook?.call(database, database, ...valuesOf(CURRENT_CALL, this.hasExactRowids ? WITH_BIGINTS : 0));
     } catch (error) {
       // SQLite goes on with the statement.
-      $prelude.reportAndGoOn(error);
+      $prelude.report(error);
     }
   }
 }

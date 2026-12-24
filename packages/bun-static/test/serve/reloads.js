@@ -1,0 +1,69 @@
+// No client is refused in a reload, even if that moves the server to the engine.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync } from "node:fs";
+import { key, leaf } from "../system/peers/network.json";
+import { ask, brief, head, open, serve, show, until } from "./common.js";
+
+/** Only the engine takes routes with a prototype. */
+const unusual = routes => (process.env.ENGINE_AT ? { __proto__: {}, ...routes } : routes);
+const answer = text => () => new Response(text);
+async function askAgain(client, path, end) {
+  client.text = "";
+  client.send(head(`GET ${path}`));
+  await Promise.race([client.closed, until(() => client.socket.closed || client.text.endsWith(end))]);
+  show(path, brief(client.text.replace(/^(last-modified|etag).*/gim, "")));
+}
+
+await Bun.write("file", "content");
+for (const start of [serve, options => Bun.serve({ unix: "socket", ...options })]) {
+  const slow = Promise.withResolvers();
+  const server = start({ fetch: () => slow.promise });
+  const busy = open(server, head("GET /slow"));
+  await until(() => server.pendingRequests);
+  // It has connected, but has not been accepted.
+  const waiting = open(server);
+  await new Promise(process.nextTick);
+  const routes = { "/bytes": new Response("bytes"), "/file": Bun.file("file"), "/get": { GET: new Response("got") } };
+  server.reload({ fetch: answer("new"), routes: unusual(routes) });
+  const clients = [waiting, open(server)];
+  for (const client of clients)
+    for (const [path, end] of Object.entries({ "/": "new", "/bytes": "bytes", "/file": "content", "/get": "got" }))
+      await askAgain(client, path, end);
+  show(server.pendingRequests, server.closeIdleConnections());
+  await Promise.all(clients.map(({ closed }) => closed));
+  const stopped = server.stop().then(() => show("stopped"));
+  await Bun.sleep(1);
+  show(existsSync("socket"), server.pendingRequests);
+  slow.resolve(new Response("slow"));
+  await stopped;
+  show(brief(await busy.closed));
+}
+{
+  using server = serve({ tls: { key, cert: leaf }, fetch: answer("old") });
+  const get = async keepalive =>
+    show(await (await fetch(server.url, { keepalive, tls: { rejectUnauthorized: false } })).text());
+  await get(false);
+  server.reload({ routes: unusual({ "/": new Response("new") }) });
+  for (const keepalive of [true, false]) await get(keepalive);
+}
+{
+  using server = serve({ routes: { "/": new Response(Buffer.alloc(2e7)) } });
+  const { socket } = open(server, head("GET /"));
+  await new Promise(resolve => socket.once("data", () => resolve(socket.pause())));
+  show(server.pendingRequests);
+  server.reload({ routes: { "/": new Response("small") } });
+  await ask(server, "GET /");
+  show(server.pendingRequests);
+  socket.destroy();
+  await until(() => !server.pendingRequests);
+}
+{
+  const storage = new AsyncLocalStorage();
+  using server = serve({
+    fetch() {
+      throw storage.enterWith("of the request");
+    },
+    error: () => new Response(`${storage.getStore()}`),
+  });
+  await ask(server, "GET /");
+}

@@ -135,6 +135,8 @@ static void markFramed(int fd, bool isFramed)
 }
 static int socketAccept(int listener)
 {
+    if (!Loop::admitsClient(listener))
+        return -EAGAIN;
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd < 0)
         return fd;
@@ -157,6 +159,12 @@ static bool socketHasData(int fd)
 {
     char byte;
     return checked([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); }) > 0;
+}
+// Those that it has now, without waiting. A failure and a hang-up always count.
+static int socketEvents(int fd, int events)
+{
+    pollfd now { fd, static_cast<short>(events), 0 };
+    return poll(&now, 1, 0) > 0 ? now.revents : 0;
 }
 // Whether the peer has yet to acknowledge something.
 static bool socketHasOutput(int fd)
@@ -660,6 +668,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketName),
         STATIC_NATIVE(socketHasInput),
         STATIC_NATIVE(socketHasData),
+        STATIC_NATIVE(socketEvents),
         STATIC_NATIVE(socketHasOutput),
         STATIC_NATIVE(responseParser),
         STATIC_NATIVE(responseParserFree),

@@ -1,9 +1,21 @@
 // Code from a string runs in runtime/evaluator, or in the engine's interpreter. A direct `eval` gets at the variables around it through accessors.
 
+import vm from "node:vm";
 import { loaderDeclarations } from "../modules/output";
 import type { Origins } from "../origins";
 import { parse, statementsOf } from "../parse";
-import { awaits, children, contains, isClass, privateMembers, resolve, type Node, type Scope } from "../scope";
+import {
+  awaits,
+  boundNames,
+  children,
+  contains,
+  isClass,
+  privateMembers,
+  resolve,
+  type Node,
+  type Scope,
+  type Var,
+} from "../scope";
 import { findInCode } from "../skim";
 import { accessorsOf, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
 
@@ -58,7 +70,7 @@ function lookIfHidden(object: string, id: Node): Edit[] {
   const choose = (use = (place: string) => place) => `(${isHidden} ? ${use(`${object}.${name}`)} : ${use(name)})`;
   if (p.type === "UpdateExpression")
     return [[p.start, p.end, choose(x => (p.prefix ? p.operator + x : x + p.operator))]];
-  if (!id.written && p.operator !== "delete" && !id.v.isUndeclared)
+  if (!id.written && p.operator !== "delete" && !id.v?.isUndeclared)
     return [[id.start, id.end, (p.shorthand ? `${name}: ` : "") + choose()]];
   if (
     p.type !== "AssignmentExpression" ||
@@ -76,15 +88,46 @@ function lookIfHidden(object: string, id: Node): Edit[] {
     edits.push([right.start, right.start, `{ ${name}: `], [right.end, right.end, ` }.${name}`]);
   return edits;
 }
-function shareDeclared(bodies: Set<Node>, program: Node) {
+/** The uses of names that the function or program `around` does not declare. */
+function freeNames(around: Node, n = around, found: Node[] = []) {
+  const home = n.v?.scope.node;
+  if (n.isUse && n.name && (!home || home.start < around.start || home.end > around.end)) found.push(n);
+  for (const child of children(n)) freeNames(around, child, found);
+  return found;
+}
+/** Parameters with defaults are in a scope of their own, so a `var` in the body is another variable. */
+function isApartFrom(body: Node, v: Var): boolean {
+  const params: Node[] = v.scope.node === body.parent ? (body.parent.params ?? []) : [];
+  const binds = (pattern: Node) => boundNames(pattern).some(id => id.v === v);
+  return (
+    params.some(binds) &&
+    params.some(p => contains(p, n => n.type === "AssignmentPattern" || n.computed)) &&
+    !contains(body, n => !!n.id && binds(n.id))
+  );
+}
+const listOf = (ids: Node[]) => `",${[...new Set(ids.map(id => id.name))]},"`;
+/** Code would be slow if it had to look for these, so it only does if the source has a declaration. Otherwise one is warned of. */
+function fixedBuiltins(source: string) {
+  const fixed = new Set<string>(vm.runInNewContext("Object.getOwnPropertyNames(this)"));
+  for (const name of "Bun Buffer URL Worker console global performance process".split(" ")) fixed.add(name);
+  for (const name of ["escape", "unescape"]) fixed.delete(name);
+  for (const [, name] of source.matchAll(/\b(?:var|function) (\w+)(?<=["'`].{0,200})/g)) fixed.delete(name);
+  return fixed.add("eval").add("globalThis");
+}
+function shareDeclared(bodies: Set<Node>, program: Node, source: string) {
+  if (!bodies.size) return [];
   const edits: Edit[] = [];
+  const fixed = fixedBuiltins(source);
   function visit(n: Node, objects: string[], body?: Node) {
     if (bodies.has(n)) {
       const { start } = n.body.find((s: Node) => !s.directive);
+      const free = freeNames(n.parent ?? n);
+      const isNested = (p: Node): boolean => !!p && p !== n && (!!p.fn || isNested(p.parent));
+      const lists = `__fixed: ${listOf(free.filter(id => !id.v && fixed.has(id.name)))}, __nested: ${listOf(free.filter(isNested))}`;
       edits.push([
         start,
         start,
-        `var __stored, ${declaredIn(n)} = { __proto__: ${objects[0] ?? "null, __hides: false"} };`,
+        `var __stored, ${declaredIn(n)} = { __proto__: ${objects[0] ?? "null, __hides: false"}, ${lists} };`,
       ]);
       [objects, body] = [[declaredIn(n)], n];
     }
@@ -92,13 +135,17 @@ function shareDeclared(bodies: Set<Node>, program: Node) {
       objects.length &&
       n.isUse &&
       n.name &&
-      (n.v ? isAround(n.v.scope, body!) : !(n.name in globalThis)) &&
+      (n.v ? isAround(n.v.scope, body!) || isApartFrom(body!, n.v) : !fixed.has(n.name)) &&
       !/^(__|require(_|$)|init_|arguments$)/.test(n.name)
     )
-      edits.push(...(n.v ? lookIfHidden(objects[0], n) : lookFirstIn(objects, n)));
+      edits.push(
+        ...(n.v || (n.name in globalThis && n.parent.operator !== "typeof")
+          ? lookIfHidden(objects[0], n)
+          : lookFirstIn(objects, n)),
+      );
     for (const child of n.shorthand ? [n.value] : children(n)) visit(child, objects, body);
   }
-  if (bodies.size) visit(program, []);
+  visit(program, []);
   // Of those that end at the same place, the inner one closes first.
   return edits.reverse();
 }
@@ -170,13 +217,25 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   for (; !(around.scope ?? around.fn); around = around.parent)
     if (isClass(around) && (isInClass = true) && around.id) names.add(around.id.name);
   const first: Scope = around.scope ?? around.fn.scope;
+  const body = first.fn.parent ? first.fn.node.body : first.fn.node;
   for (let scope: Scope | null = first; scope; scope = scope.parent)
     for (const { name, kind, ready } of scope.vars.values())
       if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored|topScope\w+))$/.test(name)) {
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
+        if (call.end <= scope.node.discriminant?.end) continue;
+        // A default value does not see the variables of the body.
+        if (
+          scope.node.params &&
+          call.end <= scope.node.body.start &&
+          /^(var|let|const|function)$/.test(kind) &&
+          !scope.node.params.flatMap(boundNames).some((id: Node) => id.name === name) &&
+          !name.startsWith("__")
+        )
+          continue;
         if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
         if (scope.node.type === "Program" && mayUse(name) && !sees(name)) continue;
-        if (scope.fn !== first.fn && !names.has(name) && mayUse(name)) outer.push(name);
+        const isOuter = scope.fn !== first.fn || (body?.start < call.start && isApartFrom(body, scope.vars.get(name)!));
+        if (isOuter && !names.has(name) && mayUse(name)) outer.push(name);
         if (scope.fn === first.fn && mayUse(name) && isLexical(kind, scope)) lexical.push(name);
         if (scope.node.type !== "Program") local.push(name);
         else if (!names.has(name)) ofProgram.add(name);
@@ -205,13 +264,9 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
     : owner?.fn?.classNode?.superClass
       ? "(() => { try { return this; } catch {} })()"
       : "this";
-  const body = first.fn.parent ? first.fn.node.body : first.fn.node;
-  const declares =
-    isSloppy &&
-    /^(BlockStatement|Program)$/.test(body.type) &&
-    body.start < call.start &&
-    (mayUse("var") || mayUse("function"));
-  if (declares) bodies.add(body);
+  const declares = isSloppy && (mayUse("var") || mayUse("function"));
+  const hasBody = declares && /^(BlockStatement|Program)$/.test(body.type) && body.start < call.start;
+  if (hasBody) bodies.add(body);
   const shared = [...bodies].findLast(({ start, end }) => start < call.start && call.end < end);
   const context = isSloppy
     ? `, { isSloppy: true, declares: ${declares}, outer: "${declares || shared ? outer : ""}", lexical: "${declares ? [...new Set(lexical)] : ""}" }`
@@ -219,11 +274,21 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const cache = `__topScope${source.length}_${call.start}`;
   if (lasting.length) caches.push(cache);
   const above = lasting.length ? `(${cache} ??= { __proto__: null, ${lasting.map(accessors)} })` : null;
-  return [
-    callee.start,
-    callee.end,
-    `__evalIn({ __proto__: ${declares || shared ? declaredIn(declares ? body : shared) : above}, ${members} }, ${self}${context})`,
-  ];
+  let declared = hasBody ? declaredIn(body) : shared ? declaredIn(shared) : above;
+  // In a default value or an arrow function without a block, only the text itself sees what it declares.
+  if (declares && !hasBody) {
+    const later = freeNames(first.fn.node).filter(id => id.start < call.start || id.start >= call.end);
+    declared = `{ __proto__: ${declared}, __fixed: ${listOf(later)}, __nested: "" }`;
+  }
+  return [callee.start, callee.end, `__evalIn({ __proto__: ${declared}, ${members} }, ${self}${context})`];
+}
+
+/** Only a block has a place for what the text declares, which the rest of the function may use. */
+function arrowThatNeedsBlock(call: Node) {
+  let n = call;
+  while (n && !n.fn) n = n.parent;
+  if (call.callee.v || !n?.expression || !n.fn.isSloppy || call.start < n.body.start) return;
+  if (freeNames(n).some(id => id.start < call.start || id.start >= call.end)) return n;
 }
 
 export function captureScopesForEval(source: string, origins: Origins): string {
@@ -238,12 +303,21 @@ export function captureScopesForEval(source: string, origins: Origins): string {
   const program: Node = parse(source);
   find(program);
   resolve(program, false);
+  const arrow = calls.map(arrowThatNeedsBlock).find(Boolean);
+  if (arrow) {
+    const start = source.lastIndexOf("=>", arrow.body.start) + 2;
+    const block: Edit[] = [
+      [start, start, " { return ("],
+      [arrow.end, arrow.end, "); }"],
+    ];
+    return captureScopesForEval(applyEdits(source, block), origins);
+  }
   const [bodies, caches] = [new Set<Node>(), [] as string[]];
   let sight: Sight | undefined;
   const sees: Sight = name => (sight ??= sightOf(origins, calls.length))(name);
   const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, caches, source, sees));
   for (const { arguments: args } of calls.filter(renamedFor)) edits.push([args.at(-1).start, args.at(-1).end, ""]);
-  edits.push(...shareDeclared(bodies, program));
+  edits.push(...shareDeclared(bodies, program, source));
   const edited = applyEdits(source, edits) + (caches.length ? `\nvar ${caches};\n` : "");
   if (edits.some(edit => CALL.test(edit[2]))) return captureScopesForEval(edited, origins);
   return edited.replaceAll(NAMES_IN_TEXT, scan => `__evalIn.namesIn(__text, __text => ${scan})`);

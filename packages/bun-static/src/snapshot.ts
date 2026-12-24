@@ -17,6 +17,7 @@ import {
   evaluatorPrelude,
   homesOfOverrides,
   HOST_DATA,
+  LIMITS_FROM_DISK,
   mayEvaluate,
   MOSTLY_STATIC,
   NAMES_VM,
@@ -30,12 +31,13 @@ import {
   TWINS,
   USES_HASHES,
 } from "./library";
-import { COMMON_JS_ENTRY } from "./loader";
+import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
+import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
   awaits,
@@ -59,13 +61,18 @@ import {
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
 import { clock, ToolFailure } from "./tools";
-import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
+import { forgetClasses, MAX_BYTES, MAX_LENGTH, MAX_TEXT } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
 import { conform, finerNodes, refusals } from "./wording";
 
+const MAKES_BYTES = /\b(Buffer|DataView|(Int|Uint)(8|8Clamped|16)Array)\b/;
+/** These take the bytes of any view. */
+const passesBytes = (source: string) =>
+  /(32|64)Array\b/.test(source) && /\b(crypto|zlib|fs|TextDecoder)\b/.test(source);
+/** Also on the way to a text, or from one. */
 const READS_BYTES =
-  /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
+  /\b((read|write|append)File|(read|write)Sync|createReadStream|TextEncoder|btoa|createH(ash|mac)|crypto|zlib|Bun\.write)|\.(bytes|arrayBuffer|text|json)\(\)|\bprocess\.stdin\b/;
 
 /** A direct `eval` in the scope where a function was created. */
 export type Env = (code: string, value?: unknown) => any;
@@ -102,6 +109,8 @@ export interface Global {
 export type Key = string | symbol;
 /** Keys, by the path of a built-in. */
 export type Changes = Map<string, Key[]>;
+const NAMES_ASYNC_FUNCTION =
+  /\b(\w+) = (?:Object\.getPrototypeOf)?\(?async (?:function ?\(\)|\(\) =>) \{\s*\}\)?\.constructor\b/g;
 /** The build has made something that the image cannot hold. Made at run time, it would be fine. */
 export class NeedsRunTime extends Error {
   constructor(
@@ -170,6 +179,7 @@ const SPELLINGS = {
   iteratorPrototypes:
     /PrototypeOf\((.*(\.iterator\]|\.(values|keys|entries|matchAll))\(|\w*\b[iI]t(er\w*)?\d*\))|\(\)\.__proto__|\bIterator\.prototype(?!\.\w+[.;,)])|Object\.prototype(\.|, ")return/,
   testRunner: (text: ProgramText) => text.has(/\buseFakeTimers\b/) && text.has(/"bun:test"\)|\bBun\.jest\(/),
+  tracedTimers: /\bnode\.async_hooks\b/,
   indices: /\bindices\b/,
   rawJSON: /\brawJSON\b/,
   lastMatch:
@@ -180,7 +190,7 @@ const SPELLINGS = {
   closing: /preventExtensions|\.seal\b/,
   keptArguments: /(return|=) arguments[;,]/,
   uncaught: /uncaughtException/i,
-  unhandled: /unhandledRejection/,
+  unhandled: /unhandledRejection|\bModuleGraph\b/,
   emitterOptions:
     /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|\bsetMaxListeners\([^,)]+\)(?<!\.setMaxListeners\([^,)]+\))|(events|Emitter)\d*\.setMaxListeners|"warning"/,
   weak: /\bnew (\w+\.)?(WeakRef|FinalizationRegistry)\b/,
@@ -196,26 +206,37 @@ const SPELLINGS = {
     (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||
     runsWebAssembly(text),
   wasm: runsWebAssembly,
-  moduleGraphs: /\bModuleGraph\b/,
+  nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|(?<!(With\(|[=!]== )")\.node["`]/,
+  moduleGraphs: (text: ProgramText) => text.has(/\bModuleGraph\b/) || text.has(READS_DISK),
   sendsJSON: (text: ProgramText) => text.has(/\bResponse\.json\b/) && !text.has("rawJSON"),
   stack: /\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/,
   stackKey: /"stack"/,
   frameNames:
     /\bstack\b.{0,9}\.(split|match|replace|includes)\(|\.(exec|test)\(.*\bstack\)|prepareStackTrace|getCallSites/i,
   errorPlace: /\.(line|column|sourceURL)\b/,
-  hooksTraces: /prepare|StackTrace\b(?<!captureStackTrace)/,
+  hooksTraces: (text: ProgramText) => text.has(/prepare|StackTrace\b(?<!captureStackTrace)/) || text.has(READS_DISK),
   embedded: (text: ProgramText) =>
     text.has(/"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)/) ||
     // Without looking ahead, this would take quadratic time on a long line of arrays.
     (text.has(".argv;") && text.has(/^(?=.*\.argv;).*\[\w*, \w+\b.*\] = \w+\.argv;/m)),
   gifts: takesGifts,
+  makesStreams: /\bnew (Readable|Transform)Stream\(/,
+  forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
+  // Neither a call of that method nor prose.
+  thenables: /(?<!\.)\bthen\b(?! \w)|\.then\s*[?|&]*=(?!=)/,
+  stringLimit: /ERR_STRING_TOO_LONG|MAX_STRING_LENGTH|kStringMaxLength|Cannot create a string longer/,
+  readers: /\.getReader\(/,
+  writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,
+  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)\(|\[|")/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
+  showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
-  context: /"(node:)?(async_hooks|domain)"/,
+  context: /"(node:)?(async_hooks|domain)"|\bModuleGraph\b/,
+  leads: /\b__later\.leadsOf\b/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),
   importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
@@ -246,6 +267,7 @@ export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 export const SMALL_SPELLINGS = {
   timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
+  limitsFromDisk: new RegExp(RegExp.escape(LIMITS_FROM_DISK)),
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };
@@ -671,9 +693,30 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  #maxText?: number;
+  /**
+   * Every string is shorter. The engine has 2 ** 31, but where types are inferred, a little less keeps the neighbors of a
+   * position in 32 bits and tells them from other integers. That will not do for a program that asks for the limit.
+   */
+  get maxText() {
+    return (this.#maxText ??=
+      this.parts || /MAX_STRING_LENGTH|kStringMaxLength/.test(this.source) ? 2 ** 31 : MAX_TEXT);
+  }
+  /** What throws. Short additions cannot, and may go on from here. Only with the sanitizer are the shapes lower than that. */
+  get tooLong() {
+    const most = Math.min(this.maxText, RUNTIME.SHAPES);
+    return most < 2 ** 31 ? most - 2 ** 15 : most;
+  }
+  get maxPosition() {
+    return Math.max(this.maxText, this.maxBytes);
+  }
   #maxBytes?: number;
   get maxBytes() {
-    return (this.#maxBytes ??= !this.open && READS_BYTES.test(this.source) ? MAX_BYTES : MAX_LENGTH);
+    return (this.#maxBytes ??= this.parts
+      ? Math.min(MAX_TEXT, this.tooLong)
+      : MAKES_BYTES.test(this.source) || passesBytes(this.source) || READS_BYTES.test(this.source)
+        ? MAX_BYTES
+        : MAX_LENGTH);
   }
   open = false;
   script = "";
@@ -681,6 +724,7 @@ export class Snapshot {
   parts?: SnapshotOptions["parts"];
   /** The program may add to or change the global variables. */
   seesGlobalObject: boolean;
+  runsScripts: boolean;
   /** Accessors for those that the system library has. */
   suppliedGlobals = new Map<string, PropertyDescriptor>();
   /** Functions that run the code of another, which tells them apart by its callee. */
@@ -722,7 +766,14 @@ export class Snapshot {
       ? [
           "open/parts.js",
           ...(this.parts.hasSystem
-            ? ["open/system.js", "open/signals.js", "open/utilities.js", "open/printing.js", "open/requests.js"]
+            ? [
+                "open/system.js",
+                "open/signals.js",
+                "open/utilities.js",
+                "open/printing.js",
+                "open/requests.js",
+                "open/replaced.js",
+              ]
             : []),
           ...(postsMessages(this.text) ? ["open/messages.js"] : []),
           ...(this.parts.hasSystem && this.text.has(USES_HASHES) ? ["open/hashes.js"] : []),
@@ -734,7 +785,9 @@ export class Snapshot {
       open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, top]) : read(...PRELUDE) + spelled
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true, open);
+    this.runsScripts = runsScripts(source);
     this.seesGlobalObject =
+      source.includes(READS_DISK) ||
       /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
         source,
       );
@@ -798,6 +851,16 @@ export class Snapshot {
     for (const [, name] of runsNothing ? [] : source.matchAll(/\b(?:globalThis|global|window)\.((?:\$|__)\w+)/g))
       if (Object.hasOwn(this.library.get(this.realm), name) && !this.hasGlobal(name) && !this.missingGlobals.has(name))
         this.refuse("a global whose name the build has a use for");
+    // Such a function would not stop the build at its first await.
+    for (const [, name] of runsNothing ? [] : source.matchAll(NAMES_ASYNC_FUNCTION))
+      if (
+        program.statements
+          .slice(0, count)
+          .some((s: Node) => !isFunction(s) && RegExp(`\\b${name}\\(`).test(source.slice(s.start, s.end)))
+      )
+        this.refuse("an async function from a string");
+    for (const [o, { keys, isPassedOn }] of this.iteratorPrototypes)
+      if (Reflect.ownKeys(o as object).length !== keys && (open || !isPassedOn)) this.refuse("changing a built-in");
     this.#findHostChanges();
     if (!open) this.#passOnToGenerators();
     for (const [f, { fn }] of open ? [] : (this.closures as Map<any, Closure>)) {
@@ -829,6 +892,8 @@ export class Snapshot {
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
   }
 
+  /** Those of the build's realm, with how many keys they had at first. The iterators of run time have the prelude's. */
+  iteratorPrototypes = new Map<unknown, { keys: number; isPassedOn: boolean }>();
   /** The generators of a closed program are of the prelude's classes, which do not inherit what it has added for the engine's. */
   #passOnToGenerators() {
     const [, , { prototype: plain }, { prototype: async }] = this.prelude("FUNCTION_PROTOTYPES");
@@ -900,6 +965,10 @@ export class Snapshot {
   get text() {
     if (this.parts) return this.parts.text;
     return this.#text?.source === this.source ? this.#text : (this.#text = new ProgramText(this.source));
+  }
+  #definesApply?: boolean;
+  get definesApply() {
+    return (this.#definesApply ??= !this.parts && /(?<![\w$.])apply[(:]|\.apply = /.test(this.source));
   }
   /** A large program in parts spells too much for some guesses. */
   get isSmall() {
@@ -1047,6 +1116,10 @@ export class Snapshot {
       return ((stopped = true), new Promise(() => {}));
     };
     vm.runInContext(WATCH_JOBS, context)(never);
+    const unnamedPrototypes = vm.runInContext(
+      `[(async function* () {}).prototype.__proto__, [].keys().take(0), "".matchAll(/a/g)].map(o => o.__proto__)`,
+      context,
+    );
     const originalEval = realm.eval;
     this.#texts.clear();
     if ((this.#evaluates ??= !this.parts && evaluates(this.text)))
@@ -1312,6 +1385,10 @@ export class Snapshot {
       __leavesBytes: this.leavesBytes,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
+      __maxPosition: this.maxPosition,
+      __catches: !!this.parts || /\b(try|catch|then|async|Promise|uncaughtException|serve)\b/.test(this.source),
+      __maxText: this.maxText,
+      __tooLong: this.tooLong,
       __maxId: 2 ** +(process.env.BUN_STATIC_ID_BITS ?? 31) - 1,
       __readsBytes: !this.parts && READS_BYTES.test(this.source),
       __mentions: (this.#mentions ??=
@@ -1478,6 +1555,10 @@ export class Snapshot {
       context,
     );
     const generator = vm.runInContext("(function* () {}).prototype.__proto__", context);
+    const [ofAsync, ...others] = unnamedPrototypes;
+    this.iteratorPrototypes = new Map(
+      [ofAsync, ...others, ...iterators].map(o => [o, { keys: Reflect.ownKeys(o).length, isPassedOn: o === ofAsync }]),
+    );
     const library = [
       realm,
       realm.Math,
@@ -1598,7 +1679,7 @@ export class Snapshot {
     const made = { id: this.#nextGlobal++, v, env, value, initialized, constant };
     let found: Global | undefined;
     if (constant && value !== 0) known.set(value, (found = known.get(value) ?? made));
-    else if (key === env && v.reassigned && initialized && v.kind !== "const") {
+    else if (key === env && v.reassigned && initialized && v.kind !== "const" && v.kind !== "self") {
       // Two closures share a variable if a write through one shows through the other.
       found = known.get(value);
       if (!found) env(`${v.name}=__build_value`, made);
@@ -1620,6 +1701,16 @@ export class Snapshot {
     const stack = Object(o) === o && !types.isProxy(o) && Object.getOwnPropertyDescriptor(o, "stack")?.value;
     if (typeof stack === "string" && stack.includes(BUILD_SCRIPT))
       (this.#mender ??= stackMender(this.origins!, this.#script, BUILD_SCRIPT))(o);
+  }
+  /** Also of an object that the image could not have. */
+  *valuesIn(o: any) {
+    if (types.isProxy(o) || ArrayBuffer.isView(o) || this.isOfHost(o)) return;
+    const fields = {};
+    for (const read of this.#privateFields) read(o, fields);
+    for (const from of [o, fields])
+      for (const key of Reflect.ownKeys(from)) yield Object.getOwnPropertyDescriptor(from, key)!.value;
+    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) yield* entry;
+    if (types.isSet(o)) yield* Set.prototype.values.call(o);
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);

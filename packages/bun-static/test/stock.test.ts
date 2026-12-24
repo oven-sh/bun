@@ -56,6 +56,10 @@ describe.concurrent.skipIf(!hasTier)("a stock of the prelude", () => {
     }
   });
 
+  test.each(["e instanceof RangeError;", "__publicField;", "o.runInThisContext;"])("fits %s", async program => {
+    expect((await link(program)).linked).toBeObject();
+  });
+
   test("has no shortcut for the ticks of a program with hooks", async () => {
     const [plain, hooked] = [(await link("")).linked.data, (await link("createHook;")).linked.data];
     expect([...plain.shortcuts.values()]).toContain("next_tick");

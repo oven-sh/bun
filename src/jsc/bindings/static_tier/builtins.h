@@ -33,7 +33,7 @@ INLINE B is_usual(V v) {
 INLINE B has_usual_protocol(V v) { return LIKELY(is_plain_list(v)) || (is_regular(v) && ((Body*)(v + 16))->proto == REALM->array); }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
 // Whether a shortcut may make so many elements, and a copy of them. Otherwise the prelude asks for room.
-INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < HEAP_END; }
+INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (count <= MAX_LENGTH && (page_top + 4) * PAGE + 16 * count < heap_end()); }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;
@@ -73,7 +73,7 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 RARE V call_at_limit(V f, V self, u64 count, const V* args, V target) {
   static u32 depth, calls;
   calls = depth ? calls + 1 : 0;
-  if (is_stack_low() || (calls > 100000 && !setups && is_stopping())) return overflow_counted(0);
+  if (is_stack_low() || (!setups && is_stopping() && (calls > 100000 || (!state.is_in_message && is_overdue())))) return overflow_counted(0);
   SetForScope deeper(depth, depth + 1);
   V result = call_unchecked(f, self, count, args, target);
   return keep((V)args), result;
@@ -168,12 +168,15 @@ SHORTCUT(bind) {
   TAIL bind_any(f, self, a, b, c, d);
 }
 // To be read before anything is allocated: state.arguments is no root, and nothing else may point at their list.
-INLINE const V* all_arguments(const V* first) { return (u32)state.call > 4 ? state.arguments : first; }
+INLINE const V* all_arguments(const V* first) { return argument_count() > 4 ? state.arguments : first; }
 COUNTED(bound, SIX) {
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  V callee = CAPTURE(f, 0), target = state.call >> 32, list = new_list((u32)state.call + 4);
+  V callee = CAPTURE(f, 0), target = new_target();
+  // Or it would only be shifted later on, and the collector would not know it until then.
+  asm volatile("" : "+r"(target));
+  V list = new_list(argument_count() + 4);
   for (u32 n = 2; n < INFO(f)->captures; n++) part_push(list, CAPTURE(f, n));
-  for (u32 n = 0, count = state.call; n < count; n++) part_push(list, UNTYPED(V, args + n));
+  for (u32 n = 0, count = argument_count(); n < count; n++) part_push(list, UNTYPED(V, args + n));
   V result = call_on_list(callee, target ? 0 : +CAPTURE(f, 1), list, target == f ? callee : target);
   return keep(list), result;
 }
@@ -191,7 +194,7 @@ static V part_stoppable_bound(SIX) {
 OUTLINE V new_wrapper(SIX);
 // For all but a plain call of String or Number.
 template<B is_primitive(V)> OUTLINE V wrap_if_new(SIX) {
-  NEED(state.call == (f << 32 | 1) && is_primitive(a));
+  NEED(state.call == (f << TARGET_SHIFT | 1) && is_primitive(a));
   TAIL new_wrapper(f, self, a, b, c, d);
 }
 MAKER(to_object) {
@@ -258,15 +261,32 @@ SHORTCUT(is_array) {
   NEED(!is_tagged(a, OBJECT_TAG, HOST_TAG) || !(SHAPE(BODY(a))->flags & EXOTIC));
   return boolean(is_tagged(a, ARRAY_TAG, ARRAY_TAG));
 }
+OUTLINE V push_far(SIX) {
+  i64 length = state.call == 1 ? dyn_push_far(self, a) : 0;
+  NEED(length);
+  return f64_V(length);
+}
+OUTLINE V push_to_long_list(SIX) {
+  if (!list_can_grow(V_P(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+  return part_push(self, a), f64_V(LEN(self));
+}
 SHORTCUT(array_push) {
-  NEED(is_changeable(self));
+  if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
+  if (UNLIKELY(LEN(self) >= EXTRA(self) >> 2) && LEN(self) >= 1 << 17 && state.call == 1) TAIL push_to_long_list(f, self, a, b, c, d);
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  array_reserve(V_P(self), (u64)LEN(self) + (u32)state.call, 8);
-  for (u32 n = 0, count = state.call; n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
+  array_reserve(V_P(self), (u64)LEN(self) + argument_count(), 8);
+  for (u32 n = 0, count = argument_count(); n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
-SHORTCUT(array_pop) { NEED(is_changeable(self)); return LEN(self) ? element_or_undefined(self, --LEN(self)) : 0; }
+SHORTCUT(array_pop) {
+  NEED(is_changeable(self));
+  if (!LEN(self)) return 0;
+  u64 n = --LEN(self);
+  V last = element_or_undefined(self, n);
+  // If a word on the stack points at the storage, all of that is searched.
+  return UNTYPED(V, DATA(V_P(self)) + 8 * n) = 0, last;
+}
 SHORTCUT(array_shift) {
   NEED(is_changeable(self) && LEN(self) - 1 < 16);
   V first = element_or_undefined(self, 0);
@@ -319,6 +339,10 @@ MAKER(array_concat) {
 OUTLINE V sort_by_function(SIX);
 OUTLINE V sort_numbers(SIX) {
   u64 count = LEN(self), flipped = INFO(a)->kind()->direction < 0 ? ~0ul : 0, sign = 1ul << 63;
+  if (count > 1 << 24 || (count > 1 << 17 && lacks_pages_for(8 * count + (16 << 20)))) {
+    if (sort_by_difference(V_P(self), INFO(a)->kind()->direction, FORM_OF_VALUES)) return self;
+    TAIL sort_by_function(f, self, a, b, c, d);
+  }
   for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
   u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
   for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
@@ -335,7 +359,7 @@ OUTLINE V sort_numbers(SIX) {
   return self;
 }
 SHORTCUT(array_sort) {
-  if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) - 2 < 1u << 24) TAIL sort_numbers(f, self, a, b, c, d);
+  if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) > 1) TAIL sort_numbers(f, self, a, b, c, d);
   NEED(is_changeable(self) && (a ? is_callable(a) : LEN(self) < 256));
   if (a && LEN(self) > 1) TAIL sort_by_function(f, self, a, b, c, d);
   for (u32 n = 0; LEN(self) > 1 && n < LEN(self); n++) NEED(is_text(ELEMENT(self, n)));
@@ -344,11 +368,11 @@ SHORTCUT(array_sort) {
   u64 keys[256], count = LEN(self), wide = 0;
   for (u64 n = 0; n < count; n++) {
     V s = ELEMENT(self, n);
-    keys[n] = (__builtin_bswap64(UNTYPED(u32, CHARS(s))) & ~(~0ul >> 8 * i64_min(LEN(s), 4))) | s, wide |= IS_WIDE(s);
+    keys[n] = (__builtin_bswap64(UNTYPED(u32, CHARS(s))) & ~(~0ul >> 8 * i64_min(LEN(s), 4))) | word_for(s), wide |= IS_WIDE(s);
   }
-  std::sort(keys, keys + count, [wide](u64 x, u64 y) { return !wide && (x ^ y) >> 32 ? x < y : str_compare(R_P((R)x), R_P((R)y)) < 0; });
+  std::sort(keys, keys + count, [wide](u64 x, u64 y) { return !wide && (x ^ y) >> 32 ? x < y : str_compare(R_P(address_for(x)), R_P(address_for(y))) < 0; });
   note_stores(DATA(self), 8 * count);
-  for (u64 n = 0; n < count; n++) ELEMENT(self, n) = (R)keys[n];
+  for (u64 n = 0; n < count; n++) ELEMENT(self, n) = address_for(keys[n]);
   return self;
 }
 SHORTCUT(array_at) {
@@ -358,15 +382,18 @@ SHORTCUT(array_at) {
 }
 MAKER(array_new) {
   u64 length = V_i64(a);
-  NEED((state.call == 1 || state.call == (f << 32 | 1)) && length <= 1024 && i64_V(length) == a && !state.list_flags);
+  NEED((state.call == 1 || state.call == (f << TARGET_SHIFT | 1)) && length <= 1024 && i64_V(length) == a && !state.list_flags);
   V list = length <= 4 ? new_list<home>(4) : new_list<home>(length);
   // Across two cache lines, this loop takes twice as long.
 #pragma clang loop unroll(disable) vectorize(disable)
   [[clang::code_align(32)]] for (u64 n = 0; n < length; n++) ELEMENT(list, n) = HOLE;
   return LEN(list) = length, list;
 }
+// The frame of the library's version has slots that it seldom writes, and what they point at would grow old.
+[[clang::preserve_most]] OUTLINE void scrub_for_library(void) { scrub_stack(); }
 MAKER(filled) {
   u64 length = V_i64(a);
+  if (UNLIKELY(length > 4096)) scrub_for_library();
   NEED(length <= 1024 && i64_V(length) == a && !state.list_flags);
   V list = new_list<home>(i64_max(length, 4));
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = b;
@@ -511,7 +538,7 @@ static V part_copy_elements(V first, V end, V to, V to_offset, V from, V from_of
   i64 start = V_i64(first), count = V_i64(end) - start, a = start + V_i64(to_offset), b = start + V_i64(from_offset);
   if (count <= 0 || a + count > LEN(to) || b + count > LEN(from)) return boolean(false);
   i64 size = "\1\1\1\2\2\4\4\4\10"[SHORT_TAG(to) - I8_TAG];
-  P target = DATA(to) + a * size, source = DATA(from) + b * size;
+  P target = BYTES_OF(to) + a * size, source = BYTES_OF(from) + b * size;
   // There, the loop reads what it has written.
   if (target > source && target < source + count * size) return boolean(false);
   memmove(target, source, count * size);
@@ -524,7 +551,7 @@ SHORTCUT(typed_fill) {
   NEED(is_tagged(self, I8_TAG, F64_TAG) && LEN(self) && V_is_number(a) && is_position(b) && is_position(c));
   i64 from = relative(b, LEN(self), 0), size = "\1\1\1\2\2\4\4\4\10"[SHORT_TAG(self) - I8_TAG], total = (relative(c, LEN(self), LEN(self)) - from) * size;
   if (total > 0) typed_set(V_P(self), from, V_f64(a));
-  for (i64 done = size; done < total; done *= 2) copy_bytes(DATA(self) + from * size + done, DATA(self) + from * size, i64_min(done, total - done));
+  for (i64 done = size; done < total; done *= 2) copy_bytes(BYTES_OF(self) + from * size + done, BYTES_OF(self) + from * size, i64_min(done, total - done));
   return self;
 }
 // One that is detached is empty.
@@ -533,8 +560,7 @@ template<B is_backward, B wants_index> static V search_buffer(SIX) {
   NEED(has_bytes(self) && (!b || (V_is_number(b) && V_f64(b) >= 0)) && !c && !d);
   NEED(V_is_number(a) || has_bytes(a) || (is_text(a) && LEN(a) - 1 < MAX_COPIED && !IS_WIDE(a) && is_ascii(DATA(a), LEN(a))));
   P part = V_is_number(a) ? str_unit((u8)to_int32(V_f64(a))) : V_P(a);
-  Sequence wanted { { STRING_TAG }, LEN(part), P_R(DATA(part)), 0 };
-  i64 at = bytes_find(V_P(self), (P)&wanted, clamped(b, LEN(self), is_backward * LEN(self)), is_backward);
+  i64 at = find_in_bytes(V_P(self), start_of_bytes(part), LEN(part), clamped(b, LEN(self), is_backward * LEN(self)), is_backward);
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }
 constexpr auto part_buffer_index_of = search_buffer<false, true>, part_buffer_last_index_of = search_buffer<true, true>, part_buffer_includes = search_buffer<false, false>;
@@ -664,7 +690,7 @@ template<B keys, B values, Home home, Home inner> static V list_properties(SIX) 
   }
   for (u32 n = 0; n < s->count; n++)
     if (Property p = PROPERTIES(s)[n]; are_all_listed || is_listed(p)) {
-      V item = !values ? p.key : !keys ? FIELD(a, n) : (inner == IN_HEAP ? array_of<V, V> : owned_array_of<V, V>)((V)p.key, (V)FIELD(a, n));
+      V item = !values ? +p.key : !keys ? FIELD(a, n) : (inner == IN_HEAP ? array_of<V, V> : owned_array_of<V, V>)((V)p.key, (V)FIELD(a, n));
       ELEMENT(out, LEN(out)++) = item;
     }
   return keep(a), out;
@@ -709,7 +735,7 @@ PROCESS_VARIABLES
 // Whether a shared shape has an atom, in the lowest bit.
 static u64 owned_atoms[256];
 KEPT_VARIABLES
-INLINE u64 own_question(R shape, Key key) { return shape | (u64)key << 32; }
+INLINE u64 own_question(R shape, Key key) { return shape.word | (u64)key.word << 32; }
 INLINE u64& own_answer(u64 question) { return owned_atoms[question * 0x9e3779b97f4a7c15 >> 56]; }
 INLINE B has_atom(V o, Key key) {
   if (SHAPE(BODY(o))->flags & UNIQUE) return has_key(o, key);
@@ -745,7 +771,7 @@ template<B is_method> OUTLINE V search_own_in_dictionary(SIX) {
   V o = is_method ? self : a, name = is_method ? a : b;
   if (SHORT_TAG(name) != SYMBOL_TAG && UNLIKELY(!is_plain_name(name) || may_be_unseen(name))) TAIL search_own<is_method>(f, self, a, b, c, d);
   Shape* s = SHAPE(BODY(o));
-  i64 n = s->count <= MAX_UNINDEXED_KEYS ? search_by_address(s, name) : search_indexed(s, name, key_hash(name), [=](Key other) { return other == name; });
+  i64 n = s->count <= MAX_UNINDEXED_KEYS ? search_by_address(s, name) : search_indexed(s, name, long_key_hash(name), [=](Key other) { return other == name; });
   return keep(o), boolean(n >= 0);
 }
 template<B is_method> static V has_own(SIX) {
@@ -888,7 +914,7 @@ OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
 }
 alignas(64) static CopyPlan copy_plans[1024];
 INLINE CopyPlan* plan_of(R to, R from, R except) {
-  u32 at = (to + 7 * from + except) * 0x9e3779b1 >> 22;
+  u32 at = (to.word + 7 * from.word + except.word) * 0x9e3779b1 >> 22;
   auto fits = [=](CopyPlan* plan) { return plan->to == to && plan->from == from && plan->except == except; };
   CopyPlan* plan = copy_plans + at;
   if (UNLIKELY(!fits(plan)) && (std::swap(*plan, copy_plans[at ^ 1]), !fits(plan))) plan_copy(plan, to, from, except);
@@ -913,7 +939,7 @@ INLINE void copy_values(V to, const CopyPlan* plan, P values) {
 // The keys of "shape", for a literal or an instance.
 COUNTED(define_all, V to, V shape, V count, V values, V spare) {
   Body* b = BODY(to);
-  if (R filled = b->shape == REALM->empty_shape ? shape : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : 0) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
+  if (R filled = b->shape == REALM->empty_shape ? R(shape) : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : R(0)) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
   else if (CopyPlan* plan = SHORT_TAG(to) == OBJECT_TAG ? plan_of(b->shape, shape, FIELDS) : 0; LIKELY(plan && plan->result && (b->proto == object_prototype || plan->after <= b->room >> 1)))
     begin_copy(b, plan->result, plan->before, plan->after, spare), copy_values(to, plan, V_P(values));
   else for (u32 n = 0; n < count && !*throwing; n++) {
@@ -1098,8 +1124,9 @@ SHORTCUT(old_unescape) {
     else *to++ = *at++;
   return P_V(length == 1 ? str_unit((u8)*DATA(out)) : out);
 }
+static B sys_has_usual_locale(void);
 SHORTCUT(collate) {
-  i64 order = is_text(self) && is_text(a) && !b && !c && !is_prebuilding ? str_collate(V_P(self), V_P(a), 0) : 2;
+  i64 order = is_text(self) && is_text(a) && !b && !c && !is_prebuilding && sys_has_usual_locale() ? str_collate(V_P(self), V_P(a), 0) : 2;
   NEED(order < 2);
   return i64_V(order);
 }
@@ -1140,7 +1167,7 @@ SHORTCUT(starts_with) { NEED_TEXTS; return boolean(str_matches(V_P(self), V_P(a)
 SHORTCUT(ends_with) { NEED_TEXTS; return boolean(str_matches(V_P(self), V_P(a), clamped(b, LEN(self), LEN(self)) - LEN(a))); }
 SHORTCUT(last_index_of) {
   NEED(is_text(self) && is_text(a) && LEN(a) && (!b || V_f64(b) >= 0));
-  return i64_V(str_find_last(V_P(self), V_P(a), b ? num_clamp(V_f64(b)) : MAX_LENGTH));
+  return i64_V(str_find_last(V_P(self), V_P(a), b ? num_clamp(V_f64(b)) : LEN(self)));
 }
 MAKER(slice) { NEED(is_text(self) && is_position(a) && is_position(b)); return slice_of<home>(self, relative(a, LEN(self), 0), relative(b, LEN(self), LEN(self))); }
 MAKER(substring) {
@@ -1206,9 +1233,12 @@ SHORTCUT(number_text) {
 SHORTCUT(to_fixed) { NEED(V_is_number(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) <= 100); return P_V(num_fixed(V_f64(self), V_f64(a))); }
 template<B upper> OUTLINE V change_letters(SIX) {
   if (IS_WIDE(self)) {
-    String whole = text_of(V_P(self));
+    String whole = LEN(self) > HUGE_TEXT ? view_of(V_P(self)).toStringWithoutCopying() : text_of(V_P(self));
     whole = upper ? whole.convertToUppercaseWithoutLocale() : whole.convertToLowercaseWithoutLocale();
-    if (str_fits(whole.length(), WIDE)) return P_V(str_of(whole));
+    if (str_fits(whole.length(), WIDE)) {
+      P changed = take_text(whole);
+      return keep(self), P_V(changed);
+    }
   }
   if (IS_WIDE(self) || !has_room(LEN(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
   P changed = upper ? str_case(V_P(self), true) : str_new(LEN(self), 0);
@@ -1241,8 +1271,8 @@ SHORTCUT(normalize) {
   return self;
 }
 // Whether its pieces might not fit. With "is_tight", the list of them is 0 if they do not.
-INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (lacks_pages_for(64ul * LEN(s)) || STRESSING); }
-RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (!is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
+INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (LEN(s) >= MAX_LENGTH / 4 || lacks_pages_for(64ul * LEN(s)) || STRESSING); }
+RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (LEN(list) < MAX_LENGTH && !is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
 template<B is_tight> INLINE V with_piece(V list, V piece) {
   if (is_tight && UNLIKELY(!(u16)LEN(list) || LEN(list) == EXTRA(list) >> 2) && !has_room_for_piece(list)) return 0;
   return part_push(list, piece), list;
@@ -1283,7 +1313,7 @@ template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a,
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;
-  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
+  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : UINT32_MAX; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
     to = str_find_any(V_P(self), V_P(a), from);
     ADD_PIECE(slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
   }
@@ -1309,19 +1339,20 @@ static i64 size_in_utf8(V s, V encoding) {
 SHORTCUT(byte_length) { i64 size = size_in_utf8(a, b); NEED(size >= 0); return i64_V(size); }
 static V buffer_with(P data, u64 size) {
   P bytes = part_alloc(32);
-  *(Sequence*)bytes = Sequence { { BUFFER_TAG }, size, P_R(data), OWNS_DATA };
+  if (UNLIKELY(size >= IMAGE)) note_long_view(size, data);
+  *(Typed*)bytes = Typed { { BUFFER_TAG | OWNS_BYTES }, size, data };
   return set_body(bytes + 16, REALM->empty_shape, parts.buffer_prototype, 0, 0), P_V(bytes);
 }
 // A long text does not fit in the cache, so this reads it once and hopes that it is nearly all ASCII. Otherwise 0.
 static V encode_hopefully(P s) {
   constexpr u64 STEP = 2048;
   u64 room = usable_size(LEN(s) + LEN(s) / 32 + 3 * STEP), size = 0;
-  if (!has_room(room)) return 0;
-  P data = alloc_text(room, false);
+  if (!has_room_for_bytes(room)) return 0;
+  P data = try_outside(room, false) ?: alloc_text(room, false);
   for (u64 from = 0, to; from < LEN(s); from = to) {
     to = LEN(s) - from <= STEP ? LEN(s) : from + STEP - is_pair(s, from + STEP - 1);
     u64 written = size > from + LEN(s) / 32 ? 0 : simdutf::convert_utf16_to_utf8((const char16_t*)CHARS(s) + from, to - from, data + size);
-    if (!written) return dealloc(data), 0;
+    if (!written) return dealloc_bytes(data), 0;
     size += written;
   }
   return buffer_with(data, size);
@@ -1330,9 +1361,9 @@ SHORTCUT(buffer_from) {
   if (is_text(a) && IS_WIDE(a) && !is_rope(a) && LEN(a) >= 128 << 10 && LEN(a) < MAX_LENGTH / 2 && (!b || b == parts.utf8_text))
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);
-  NEED(size > 0 && size < MAX_LENGTH);
-  if (!has_room(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = alloc_text(size, false);
+  NEED(size > 0 && size < MAX_BYTES);
+  if (!has_room_for_bytes(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+  P data = try_outside(size, false) ?: alloc_packed_text(size, false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);
@@ -1358,7 +1389,7 @@ INLINE void keep_registers(u64 groups) {
 }
 INLINE void dyn_matched(V s, u64 groups) {
   keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2));
-  V whole = EXTRA(s) & VIEW ? (flatten(s), OWNER(s)) : s;
+  V whole = EXTRA(s) & VIEW ? +(flatten(s), OWNER(s)) : s;
   if (HEADER(whole) & IS_PILED) fits_text(LEN(s) << IS_WIDE(s)) ? whole = 0, copy_chunks(DESK.matched, DATA(s), LEN(s) << IS_WIDE(s)) : (void)unowned(V_P(whole));
   latest_match.piece = *(Sequence*)s;
   if (latest_match.text != whole) part_store((V)&latest_match.text, whole);
@@ -1435,8 +1466,8 @@ OUTLINE V prepare_pattern(SIX) {
   NEED(!(flags & (IS_FOREIGN | (refused))))
 OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   P code = V_P(FIELD(re, PATTERN_CODE));
-  if (auto* p = (YarrProgram*)DATA(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
-  u32 compiled = UNTYPED(u32, DATA(code) + 4ul * (LEN(code) - 1));
+  if (auto* p = (YarrProgram*)BYTES_OF(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
+  u32 compiled = UNTYPED(u32, BYTES_OF(code) + 4ul * (LEN(code) - 1));
   if (compiled && !is_prebuilding) FIELD(re, PATTERN_FLAGS) = (V)FIELD(re, PATTERN_FLAGS) + 256ul * compiled;
   return compiled ? generated<i64>(compiled, s, from, sticky) : re_interpret(code, s, from, sticky);
 }
@@ -1452,7 +1483,7 @@ INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) &&
 INLINE B advance(V re, V s, u32 flags) {
   B moves = flags & (IS_GLOBAL | IS_STICKY);
   i64 from = moves ? V_i64(FIELD(re, LAST_INDEX)) : 0;
-  if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_LENGTH, 0);
+  if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_TEXT, 0);
   if (UNLIKELY(flags & IS_UNICODE && from && is_pair(V_P(s), from - 1))) from--;
   B found = search(re, s, from, flags);
   if (moves) FIELD(re, LAST_INDEX) = f64_V(found ? state.re_registers[1] : 0);
@@ -1489,7 +1520,7 @@ MAKER(exec) {
   if (UNLIKELY(flags & HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return execute<home, inner>(self, a, flags);
 }
-INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1); }
+INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1l); }
 template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (!LEN(self) && search(a, self, 0, 0)) return out;
@@ -1522,7 +1553,7 @@ OUTLINE V all_matches(V re, V s) {
   return out;
 }
 MAKER(match) {
-  NEED(is_text(self));
+  NEED(is_text(self) && LEN(self) < MAX_LENGTH);
   if (UNLIKELY(is_text(a))) TAIL with_kept_pattern<make_match<home, inner>>(f, self, a, b, c, d);
   NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES);
   NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);

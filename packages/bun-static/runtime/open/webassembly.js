@@ -214,7 +214,7 @@ function setWindow(memory, window, room) {
 /** Unless only the engine has room for it. */
 function newBuffer(memory) {
   "use shared";
-  const [pages, most] = [$c_wasm_pages(memory), MAX_BYTES / PAGE];
+  const [pages, most] = [$c_wasm_pages(memory), 2 ** 29 / PAGE];
   // What has grown once is likely to go on.
   const room = $max(memory.window ? $min(2 * pages, most) : pages, 1);
   memory.hasRealBuffers ||= pages > most || (pages > memory.room && !widenWindow(memory, room));
@@ -655,6 +655,7 @@ const getExports = Object.getOwnPropertyDescriptor(INSTANCE, "exports").get;
 /** The engine would compile on another thread. */
 const inLaterTurn = (reject, step) =>
   SYSTEM.soon(() => {
+    if (isInDisposedGraph()) return;
     try {
       step();
     } catch (error) {

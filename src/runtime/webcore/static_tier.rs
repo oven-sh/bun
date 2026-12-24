@@ -16,7 +16,7 @@ use bun_resolver::data_url::DataURL;
 use bun_url::form_urlencoded;
 
 use super::blob::store::{Data, mime_from_path_ext};
-use super::body::Value;
+use super::body::{BodyMixin, Value, ValueError};
 use super::form_data::for_each_multipart_entry;
 use super::node_types::PathOrFileDescriptor;
 use super::{BlobExt as _, EncodingLabel, ReadableStream, Request, Response, TextDecoder};
@@ -305,8 +305,10 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
     Ok(out)
 }
 
-/// Gives a new Blob, Response or stream what its constructor does not take. The list is from `runtime/system`.
+/// Gives a new Blob, Response, histogram or stream what its constructor does not take. The list is from `runtime/system`.
 /// For a Headers, it has the new Response or Request that is to share them.
+/// For a new Response or Request, it may instead have the stream of its body, which may be in use,
+/// and whether the body has failed with the value that follows.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__amend(
     global: &JSGlobalObject,
@@ -316,9 +318,23 @@ extern "C" fn Bun__StaticWeb__amend(
     let list = Amendments { global, list };
     bun_jsc::to_js_host_call(global, || {
         if let Some(response) = value.as_class_ref::<Response>() {
-            list.apply_to_response(&response)?;
+            if !list.apply_to_body(&*response)? {
+                list.apply_to_response(&response)?;
+            }
+        } else if let Some(request) = value.as_class_ref::<Request>() {
+            list.apply_to_body(&*request)?;
         } else if let Some(blob) = value.as_class_ref::<Blob>() {
             list.apply_to_blob(&blob)?;
+            let data = blob.store().map(|store| &store.data);
+            return Ok(JSValue::from(matches!(data, Some(Data::File(_)))));
+        } else if let Some(histogram) = value.as_class_ref::<crate::node::histogram::Histogram>() {
+            let pairs = Amendments {
+                global,
+                list: list.at(0)?,
+            };
+            for at in (0..pairs.list.get_length(global)? as u32).step_by(2) {
+                histogram.record_repeatedly(pairs.number(at)?, pairs.number(at + 1)?);
+            }
         } else if let Some(headers) = HeadersRef::cast(global, value) {
             let owner = list.at(0)?;
             if let Some(response) = owner.as_class_ref::<Response>() {
@@ -331,6 +347,37 @@ extern "C" fn Bun__StaticWeb__amend(
         }
         Ok(value)
     })
+}
+
+/// Asks or tells a Blob of a file what has been seen of that. `step` is one of `Seen` in bunfile.js.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__seenOfFile(value: JSValue, step: u8, argument: JSValue) -> f64 {
+    let Some(blob) = value.as_class_ref::<Blob>() else {
+        return 0.0;
+    };
+    let Some(Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return 0.0;
+    };
+    let size = blob.size.get() as f64;
+    match step {
+        1 => super::blob::resolve_file_stat(file),
+        2 => file.set_last_modified(argument.get_number().unwrap_or(0.0) as u64),
+        3 => return file.max_size() as f64,
+        4 => return blob.offset.get() as f64,
+        5 => return size,
+        6 => {
+            let is_same = argument.as_class_ref::<Blob>().is_some_and(|other| {
+                matches!(other.store().map(|store| &store.data), Some(Data::File(it)) if core::ptr::eq(it, file))
+            });
+            return if is_same { size } else { -1.0 };
+        }
+        7 => {
+            super::blob::forget_size_of_file(&blob);
+            return 0.0;
+        }
+        _ => {}
+    }
+    file.seekable().map_or(0.0, |_| file.mode().into())
 }
 
 struct Amendments<'a> {
@@ -350,6 +397,22 @@ impl Amendments<'_> {
     }
     fn facts(&self, index: u32) -> JsResult<BodyFacts> {
         Ok(BodyFacts::from_bits_truncate(self.number(index)? as u8))
+    }
+
+    /// False unless the list is of a body.
+    fn apply_to_body(&self, owner: &impl BodyMixin) -> JsResult<bool> {
+        let Some(stream) = ReadableStream::from_js_direct(self.at(0)?) else {
+            return Ok(false);
+        };
+        let value = if self.flag(1)? {
+            let error = bun_jsc::strong::Optional::create(self.at(2)?, self.global);
+            Value::Error(ValueError::JSValue(error))
+        } else {
+            Value::from_readable_stream_without_lock_check(stream, self.global)
+        };
+        *owner.get_body_value() = value;
+        owner.check_body_stream_ref(self.global);
+        Ok(true)
     }
 
     fn apply_to_response(&self, response: &Response) -> JsResult<()> {
@@ -388,16 +451,27 @@ impl Amendments<'_> {
         blob.content_type_was_set.set(self.flag(3)?);
         blob.body_facts.set(self.facts(4)?);
         let (offset, size, is_slice) = (self.number(5)?, self.number(6)?, self.flag(7)?);
-        let (ends_like_stream, mode, file_size) =
-            (self.flag(8)?, self.number(9)?, self.number(10)?);
+        let (ends_like_stream, asked_size, sharer) = (self.flag(8)?, self.number(9)?, self.at(10)?);
+        let (mode, file_size) = (self.number(11)?, self.number(12)?);
+        let (time, mode_of_clone) = (self.number(13)?, self.number(14)?);
+        let sharer = sharer.as_class_ref::<Blob>();
+        if let Some(sharer) = &sharer {
+            blob.store.set(sharer.store().cloned());
+        }
         if let Some(Data::File(file)) = blob.store().map(|store| &store.data) {
             blob.offset.set(offset);
             blob.size.set(size);
             blob.is_file_slice.set(is_slice);
             blob.ends_like_stream.set(ends_like_stream);
-            blob.asked_size.set(self.number(11)?);
-            if mode != 0 {
+            blob.asked_size.set(asked_size);
+            if sharer.is_none() && mode != 0 {
                 file.set_stat(mode as bun_sys::Mode, file_size);
+            }
+            if sharer.is_none() && time != bun_jsc::INIT_TIMESTAMP {
+                file.set_last_modified(time);
+            }
+            if mode_of_clone != 0 {
+                file.set_mode_seen_by_clone(mode_of_clone as bun_sys::Mode);
             }
         }
         Ok(())

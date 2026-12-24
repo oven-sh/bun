@@ -104,6 +104,8 @@ const StringPrototypeStartsWith = String.prototype.startsWith;
 const ObjectPrototypeHasOwnProperty = Object.prototype.hasOwnProperty;
 
 const H2FrameParser = $bindgen("h2_frame_parser.bind.ts", "H2FrameParser");
+// Only in the static tier, which leaves the input of clients unread while memory is short.
+const wasKeptWaiting = $newCppFunction("ObjectBindings.cpp", "jsFunctionWasKeptWaiting", 2);
 
 const kSettingIds: Record<number, string> = {
   0x1: "headerTableSize",
@@ -5042,12 +5044,15 @@ function destroyTransportSoon(this: DuplexStream) {
 function closeDuplexTransportOnEnd(socket) {
   if (!(socket instanceof net.Socket)) socket.on("end", destroyTransportSoon);
 }
+function refreshIfKeptWaiting(owner: any, session: any) {
+  return wasKeptWaiting(session?.[bunHTTP2Socket]?._handle?.fd, owner.timeout) && owner[kTimeout]?.refresh();
+}
 // node callTimeout (lib/internal/http2/core.js): when the timer expires while writes are still in
 // flight and bytes have reached the wire since the previous expiry, the session is not idle —
 // refresh instead of emitting 'timeout' (a large flow-controlled response trickling out to a slow
 // peer must not be treated as an idle connection).
 function sessionTimerExpired(session: Http2Session) {
-  if (session.destroyed) return;
+  if (session.destroyed || refreshIfKeptWaiting(session, session)) return;
   const parser = session[bunHTTP2Native];
   if (parser) {
     // Node compares a monotonic chunks-sent counter, not instantaneous buffer
@@ -5082,7 +5087,7 @@ function sessionTimerExpired(session: Http2Session) {
 }
 // A stream whose pending write still reaches the wire isn't idle (node's callTimeout).
 function streamTimerExpired(stream: Http2Stream) {
-  if (stream.destroyed) return;
+  if (stream.destroyed || refreshIfKeptWaiting(stream, stream[bunHTTP2Session])) return;
   if (stream.writableLength > 0) {
     const bytesWritten = sessionBytesWritten(stream[bunHTTP2Session]);
     if (bytesWritten !== stream[kTimeoutWrittenSnapshot]) {

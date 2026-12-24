@@ -63,11 +63,20 @@ const isOfWord = c =>
   c === UNDERSCORE ||
   (c > 127 && !isNewline(c) && !isRareSpace(c));
 
+/** What a comment calls the text. */
+let sourceName = "";
+function skipLineComment() {
+  const from = at;
+  while (at + 1 < source.length && !isNewline(codeAt(at + 1))) at++;
+  if (!source.startsWith(" sourceURL=", from + 3) || !"#@".includes(source[from + 2])) return;
+  const name = source.slice(from + 14, at + 1).trim();
+  if (!hasAny(name, [" ", "\t", '"', "'"])) sourceName = name;
+}
 function skipSpace() {
   for (followsNewline = false; ; at++) {
     const c = codeAt(at);
     if (c === BLANK) continue;
-    if (c === SLASH && codeAt(at + 1) === SLASH) while (at + 1 < source.length && !isNewline(codeAt(at + 1))) at++;
+    if (c === SLASH && codeAt(at + 1) === SLASH) skipLineComment();
     else if (c === SLASH && codeAt(at + 1) === STAR) {
       const end = source.indexOf("*/", at + 2);
       for (need(end > 0); at <= end; at++) followsNewline ||= isNewline(codeAt(at));

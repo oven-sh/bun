@@ -213,6 +213,8 @@ void readableStreamAddReadRequest(JSGlobalObject* globalObject, JSReadableStream
         throwOutOfMemoryError(globalObject, scope);
         return;
     }
+    if (stream->m_isStaticInput) [[unlikely]]
+        setStaticInputAwaited(stream, true);
     auto* reader = static_cast<JSReadableStreamDefaultReader*>(stream->m_reader.get());
     WTF::Locker locker { reader->cellLock() };
     reader->m_readRequests.append(WriteBarrier<JSReadRequest>(vm, reader, readRequest));
@@ -249,6 +251,8 @@ void readableStreamFulfillReadRequest(JSGlobalObject* globalObject, JSReadableSt
         WTF::Locker locker { reader->cellLock() };
         readRequest = reader->m_readRequests.takeFirst().get();
     }
+    if (stream->m_isStaticInput) [[unlikely]]
+        setStaticInputAwaited(stream, !reader->m_readRequests.isEmpty());
     if (done)
         readRequest->closeSteps(globalObject);
     else
@@ -524,6 +528,8 @@ static void releaseNativeSourceRef(JSGlobalObject* globalObject, JSReadableStrea
     auto* handle = uncheckedDowncast<WebCore::JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get())->handle();
     if (!handle)
         return;
+    if (stream->m_isStaticInput) [[unlikely]]
+        return staticInputReleased(stream);
     nativeSourceReaderReleased(handle);
     JSValue updateRef = handle->getIfPropertyExists(globalObject, builtinNames(vm).updateRefPublicName());
     RETURN_IF_EXCEPTION(scope, void());

@@ -138,16 +138,29 @@ function fromInit(given) {
   const textOf = key => (key in init ? usv(init[key]) : "");
   return new State(required(textOf("name")), textOf("value")).readOptions(given);
 }
+/** A list of all parts could take many times the size of a long text, so that is split in stretches. */
+const STRETCH = 65536;
+function eachStretch(text, visit) {
+  for (let from = 0, end = 0; end >= 0; from = end + 1) {
+    end = text.indexOf(";", from + STRETCH);
+    visit(text.slice(from, end < 0 ? text.length : end));
+  }
+}
+function readMany(state, text) {
+  eachStretch(text, stretch => stretch.split(";").forEach(part => state.readAttribute(pairOf(part))));
+}
 function parse(text) {
   if (/^[ \t]|[ \t]$|[\0\n\r\u0100-\uffff]/.test(text))
     throw new TypeError("cookie string is not a valid HTTP header value");
   if (text.length < 2) throw new TypeError("Invalid cookie string: empty");
-  const parts = text.split(";");
+  const isLong = text.length > STRETCH;
+  const parts = isLong ? text.split(";", 1) : text.split(";");
   const [name, value] = pairOf(parts[0]);
   if (value === undefined) throw new TypeError("Invalid cookie string: no '=' found");
   if (!name) throw new TypeError("Invalid cookie string: name cannot be empty");
   const state = new State(name, value);
   for (let n = 1; n < parts.length; n++) state.readAttribute(pairOf(parts[n]));
+  if (isLong) readMany(state, text.slice(parts[0].length + 1));
   state.hasParsedValue = true;
   return state.check();
 }
@@ -157,10 +170,10 @@ const dateOf = time => (time === undefined ? time : new Date(time));
 /** Makes a state a view of a Cookie of the engine. */
 function follow(state, real) {
   for (const key of ["name", "value", ...ATTRIBUTES])
-    Object.defineProperty(state, key, { get: () => real[key], set: x => (real[key] = x) });
+    Object.defineProperty(state, key, { __proto__: null, get: () => real[key], set: x => (real[key] = x) });
   return Object.defineProperties(state, {
-    expires: { get: () => real.expires?.getTime(), set: time => (real.expires = dateOf(time)) },
-    serialize: { value: () => real.serialize() },
+    expires: { __proto__: null, get: () => real.expires?.getTime(), set: time => (real.expires = dateOf(time)) },
+    serialize: { __proto__: null, value: () => real.serialize() },
   });
 }
 function makeRealCookie() {
@@ -282,6 +295,14 @@ class Cookie {
   }
 }
 
+function entriesInLongHeader(header) {
+  const entries = [];
+  eachStretch(header, stretch => {
+    $prelude.needRoom(16 * entries.length + 2 ** 24);
+    for (const entry of entriesInHeader(stretch)) entries.push(entry);
+  });
+  return entries;
+}
 function entriesInHeader(header) {
   const entries = [];
   for (const part of header.split(";")) {
@@ -295,7 +316,7 @@ function entriesInHeader(header) {
 }
 function entriesOf(init) {
   if (init == null) return [];
-  if (typeof init === "string") return entriesInHeader(init);
+  if (typeof init === "string") return init.length > STRETCH ? entriesInLongHeader(init) : entriesInHeader(init);
   if (!$isObject(init)) throw new TypeError("Invalid initializer type");
   if (!Array.isArray(init)) return Object.keys(init).map(name => ({ name, value: `${init[name]}` }));
   return Array.from({ length: init.length }, (_, n) => {
@@ -398,12 +419,10 @@ class CookieMap {
     for (let entry; (entry = step());) Reflect.apply(callback, receiver, [entry.value, entry.name, this]);
   }
   toJSON() {
-    const [step, first] = [this.#walk(), new Map()];
-    for (let entry; (entry = step());)
-      if (!first.has(entry.name) && !(first.set(entry.name, entry.value).size & 16383))
-        $prelude.needRoomToCopy(first.size);
-    $prelude.needRoomToCopy(first.size);
-    return Object.fromEntries(first);
+    const [step, first] = [this.#walk(), {}];
+    for (let entry, count = 0; (entry = step());)
+      if (!Object.hasOwn(first, entry.name)) $prelude.addMember(first, entry.name, entry.value, ++count);
+    return first;
   }
   get size() {
     return this.#changed.filter(state => state.value).length + this.#original.length;

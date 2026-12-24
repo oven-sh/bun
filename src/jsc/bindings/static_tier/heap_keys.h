@@ -1,7 +1,7 @@
 // clang-format off
 // Keys that the program makes or reads while it runs, and does not mention. See "Keys on the heap" in DESIGN.md.
 //
-// No site has one, and only the memos that add one. In a program in parts, objects that keep getting the same ones share a shape all the same.
+// No site has one, and only the memos that add one. In a program in parts, or while a heap fills up, objects that keep getting the same ones share a shape all the same.
 // Such a shape only has lasting keys: copies that never move or die, and of which each text has only one.
 
 // Lasting keys
@@ -25,7 +25,7 @@ INLINE Key recognized_key(V name) {
 // Where the shape has that lasting key without attributes. Negative if a first look does not tell.
 INLINE i64 guess_lasting_key(const Shape* s, Key key, Key name) {
   for (u64 n : { recent_key(name).position, recent_key(name).earlier })
-    if (LIKELY(n < s->count && UNTYPED(u64, PROPERTIES(s) + n) == key)) return n;
+    if (LIKELY(n < s->count && UNTYPED(u64, PROPERTIES(s) + n) == key.word)) return n;
   return -1;
 }
 INLINE i64 note_position(Key lasting, u32 n) { return recent_key(lasting) = { lasting, (u16)n, recent_key(lasting).position }, n; }
@@ -34,19 +34,19 @@ INLINE void note_atom(V name, Key atom) {
 }
 // Where it is, or would go.
 static Key& place_of_lasting(Key key) {
-  Probe at { lasting_keys.index, lasting_keys.mask, hash_of_text(key) };
+  Probe at { (u32*)lasting_keys.index, lasting_keys.mask, hash_of_text(key) };
   while (*at && !same_key(key, *at)) at.next(key);
-  return *at;
+  return (Key&)*at;
 }
 [[clang::preserve_most]] OUTLINE Key search_lasting_keys(Key key) {
   Key found = place_of_lasting(key);
-  return found ? recent_key(key).key = found : 0;
+  return found ? recent_key(key).key = found : Key(0);
 }
 // The one with the same text, or 0.
 INLINE Key lasting_key(Key key) {
   Key recent = recent_key(key).key;
-  if (recent == key || (recent >= HEAP && hash_of_text(recent) == hash_of_text(key) && is_same_short_text(R_P(key), R_P(recent)))) return recent;
-  return lasting_keys.count && lasting_keys.index[hash_of_text(key) & lasting_keys.mask] ? search_lasting_keys(key) : 0;
+  if (recent == key || (recent.word >= HEAP && hash_of_text(recent) == hash_of_text(key) && is_same_short_text(R_P(key), R_P(recent)))) return recent;
+  return lasting_keys.count && lasting_keys.index[hash_of_text(key) & lasting_keys.mask] ? search_lasting_keys(key) : Key(0);
 }
 static void grow_lasting_keys(void) {
   std::span old(lasting_keys.index, lasting_keys.count ? lasting_keys.mask + 1 : 0);
@@ -100,30 +100,28 @@ INLINE i64 search_by_text(Shape* s, Key key) { return s->flags & UNIQUE ? search
 // Anyone may have chosen the keys, and a shared shape is never freed. So a step has to be asked for a number of times first,
 // and that number doubles with every few kilobytes that such shapes and their keys take. That leaves room for one more that is asked for often enough.
 
-constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 23, MAX_LASTING_LENGTH = 96;
+constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 24, MAX_LASTING_LENGTH = 96;
 static_assert(2 * MAX_LASTING_LENGTH <= MAX_SHORT_TEXT);
 // A shared shape has no index, so an object with more keys is better off with a shape of its own.
 constexpr u32 MAX_LATE_KEYS = 128;
 // For how many of so many values a new record has room in its own cell. "follow" in json.h needs as many as it has read.
 INLINE u32 room_for_record(u64 count) { return count <= MAX_LATE_KEYS ? count : 96; }
 PROCESS_VARIABLES
-static u32 bytes_of_late_shapes;
-// A step takes a vote from another that has the same entry, so those that never come again do not add up.
-// It gives itself several, or two that take turns would cancel each other forever.
-constexpr u32 VOTES_PER_REQUEST = 4;
+static u32 bytes_of_late_shapes, bytes_of_free_shapes;
+// A step takes a vote from another if both of its entries are taken, so those that never come again do not add up. With one entry, two steps could block each other for good.
 // Neither half is large enough to look like an address.
-static_assert(VOTES_PER_REQUEST * FIRST_PRICE << MAX_DOUBLINGS < HEAP);
 static struct { u32 step, count; } votes_for_steps[256];
 KEPT_VARIABLES
-static void charge_for_shape(u64 bytes) { bytes_of_late_shapes += bytes; }
+// A heap that fills up gets some for free.
+static void charge_for_shape(u64 bytes) { (is_frugal && bytes_of_free_shapes < i64_min(state.used_pages * PAGE / 256, 2 << 20) ? bytes_of_free_shapes : bytes_of_late_shapes) += bytes; }
 INLINE B earns_shape(Shape* from, Key key, u32 flags) {
   if (from->count >= MAX_LATE_KEYS && flags != GAP && (from->has_heap_keys || key_on_heap(key))) return false;
-  u32 step = ((P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
-  auto& votes = votes_for_steps[step >> 20];
+  u32 step = (((u32)P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
+  auto &first = votes_for_steps[step >> 20], &second = votes_for_steps[step >> 12 & 255], &votes = first.step == step || (second.step != step && !first.count) ? first : second;
   if (votes.step != step && votes.count) return votes.count--, false;
   // Where a step has only just been granted, the next one is most likely as regular.
   u32 price = STRESSING ? 1 + step % 2 : is_late(from) && !from->index ? FIRST_PRICE / 8 : FIRST_PRICE;
-  if (votes.step = step; doublings > MAX_DOUBLINGS || (votes.count += VOTES_PER_REQUEST) < VOTES_PER_REQUEST * price << doublings) return false;
+  if (votes.step = step; doublings > MAX_DOUBLINGS || ++votes.count < price << doublings) return false;
   return votes.count = 0, true;
 }
 // The key has to be earned first, like the step.

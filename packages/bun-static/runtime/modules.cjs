@@ -46,12 +46,13 @@ function domainToUnicode(_name) {
 /** The parser of hosts would cut a name at "/", decode "%" and take numbers for an address. Certificates are checked against the result. */
 function idnaToASCII(name) {
   if (/^[\0-@[-\x7f]*$/.test(name) && !name.includes("xn--")) return name;
-  let isValid = true;
-  const text = name.replace(/[\w.!"$&-\-;=`{}~\x80-\uffff]+/g, run => {
-    const found = domainToASCII(run + ".a");
-    return ((isValid &&= !!found), found.slice(0, -2));
-  });
-  return isValid ? text : "";
+  const CUTS = /[^\w.!"$&-\-;=`{}~\x80-\uffff]/g;
+  const masked = name.replace(CUTS, "_");
+  const text = domainToASCII(masked + ".a").slice(0, -2);
+  if (masked === name) return text;
+  // Punycode keeps ASCII in its order, and does not depend on which characters those are.
+  const hidden = name.split("").filter((_, at) => masked[at] === "_");
+  return text.split("_").length === hidden.length + 1 ? text.replace(/_/g, () => hidden.shift()) : "";
 }
 
 function adaptStream(C) {
@@ -126,7 +127,7 @@ module.exports = {
     },
     kEmptyObject: Object.freeze({ __proto__: null }),
     kWeakHandler: Symbol("kWeak"),
-    resistStopPropagation: options => options,
+    resistStopPropagation: options => ((options.$kResistStopPropagation = true), options),
     isInsideNodeModules: () => true,
     enabledHooksExist: () => false,
     get AsyncResource() {

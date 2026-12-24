@@ -31,6 +31,15 @@ export const patches: Area["patches"] = {
       "[kTransferList]() {",
       `[Symbol.for("::bunStaticTransfer::")](name, data) { return this[private_symbols[name]](data); } $&`,
     ],
+    // Each tier has its own FileHandle.
+    [
+      /if \((\w+)\?\.\[kFd\] !== undefined\)/g,
+      `if ($prelude.isHost($1) && $1.constructor?.name === "FileHandle") $1 = { [kFd]: $1.fd, handle: $1 }; $&`,
+    ],
+    [
+      /private_symbols\.FileHandle = FileHandle;/,
+      `$& $prelude.showToEngine(FileHandle.prototype, "kFd", o => o[kFd]);`,
+    ],
     ["Bun.file(fd).writer()", `require("./files").appenderTo(fd)`],
     [/\$data: private_symbols\s*\};/, `};\nObject.defineProperty(exports, "$$data", { value: private_symbols });`],
   ],
@@ -43,7 +52,7 @@ export const patches: Area["patches"] = {
       /\$ERR_BUFFER_TOO_LARGE\((\w+)\)/g,
       `require("./errors").codedError(RangeError, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than " + $1 + " bytes")`,
     ],
-    ["!input.buffer.resizable && ", ""],
+    ["input.buffer.resizable", "($prelude.isHost(input) && $&)"],
     // The pieces may fit into the heap where the whole does not.
     [/buf = .*Buffer\.concat\(bufs, this\.nread\);/, "try { $& } catch (error) { return void this.destroy(error); }"],
   ],

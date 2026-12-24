@@ -1,5 +1,5 @@
 // A buffer that is too large for the static heap is the engine's.
-const size = 2 ** 29 + process.argv.length;
+const size = 2 ** 31 + process.argv.length;
 const joined = Buffer.concat([Buffer.from("ab"), Buffer.alloc(300, 1)], size);
 console.log(joined.length, joined[1], joined[301], joined[302]);
 const { buffer } = Uint8Array.of(1, 2);

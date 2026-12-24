@@ -176,12 +176,13 @@ class Sink {
   constructor(load, socket, onEnd, onError) {
     [this.#load, this.#socket, this.#onEnd, this.#onError] = [load, socket, onEnd, onError];
   }
-  begin() {
+  /** "isBlocked" says that there may be no turn of the event loop for long, which a stream would need. */
+  begin(isBlocked) {
     this.#load.reopen();
-    const range = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range;
+    const range = (isBlocked || this.#socket.channel.isReady) && this.#load.framing && this.#load.file?.range;
     if (!range) return this.#drain(this.#load.takeSource());
     this.#file = range.store.target;
-    this.#sendFile();
+    this.sendFile();
   }
   #drain(source) {
     this.#flow = require("./readable").drain(source, this);
@@ -189,18 +190,19 @@ class Sink {
     if (this.#load.origin) this.#load.close();
     if (this.#reason) this.#flow.abort(this.#reason[0]);
   }
-  /** The kernel copies it, a piece in each turn. */
-  #sendFile() {
+  /** A piece in each turn, which the kernel copies unless there is TLS. Returns whether more can follow at once. */
+  sendFile() {
     if (this.#file === undefined) return;
     const [socket, { file, size }] = [this.#socket, this.#load];
     const [at, left] = [file.range.describe().from + this.#written, size - this.#written];
     if (!left) return ((this.#file = undefined), this.end());
-    if (!socket.channel.isReady) return;
-    const count = $sys.socketSendFile(socket.channel.fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE));
+    const { unsent, isReady, fd } = socket.channel;
+    if (unsent) return;
+    const count = isReady ? $sys.socketSendFile(fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE)) : 0;
     if (count > 0) this.#written += count;
     // The socket only waits for room while it has something to send.
     else if (!this.#copyPiece(at, count === EAGAIN ? 1 : Math.min(left, 2 ** 16))) return;
-    $prelude.soon(() => this.#sendFile());
+    return ($prelude.soon(() => this.sendFile()), true);
   }
   /** This also finds out what is wrong. Returns whether more can follow at once. */
   #copyPiece(at, most) {
@@ -260,7 +262,7 @@ class Sink {
   resume() {
     this.#unblock?.(0);
     this.blocked = this.#unblock = undefined;
-    this.#sendFile();
+    this.sendFile();
   }
   abort(reason) {
     this.#reason = [reason];

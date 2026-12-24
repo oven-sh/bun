@@ -3,6 +3,7 @@
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
 import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
+import { seesCoercion } from "./receivers";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   afterSuper,
@@ -15,6 +16,7 @@ import {
   isFunction,
   isInField,
   lasting,
+  loaderCall,
   needsCell,
   originalNames,
   privateMembers,
@@ -99,11 +101,6 @@ export function isOnlyPeekedAt(node: Node, anywhere = false) {
 export const isVariadic = (fn: Fn) =>
   !!implicitVar(fn, "arguments")?.refs.length || fn.node.params?.at(-1)?.type === "RestElement";
 export const usesThis = (fn: Fn) => !!implicitVar(fn, "this")?.refs.length;
-/** A constructor that starts by asking whether it was called with `new` has no use for the global object. */
-function coercesThis(fn: Fn) {
-  const first = fn.isSloppy && fn.parent && !fn.prelude && implicitVar(fn, "this")?.refs[0]?.node.parent;
-  return !!first && !(first.operator === "instanceof" && first.right.v);
-}
 function isSloppyFunction({ v, isCallee }: Node, lowering: Lowering) {
   const node: Node = v?.kind === "self" ? v.fn.node : v && lowering.keepsFunction(v) && v.value;
   return isCallee || (!!node && node.fn.isSloppy && /^Function/.test(node.type) && !node.async && !node.generator);
@@ -172,7 +169,7 @@ const spreadsIntoCall = (n: Node) =>
 const nestingOfSpreads = (n: Node): number =>
   children(n).reduce((most, c) => Math.max(most, nestingOfSpreads(c)), 0) + +!!spreadsIntoCall(n);
 const unbornKey = (fn: Fn) => `${HIDDEN}unborn${fn.id}`;
-/** Whether this `this` is in a closure that a derived constructor calls before `super()` or may make without it. One that it passes on would pay for the check. */
+/** Whether this `this` is in a closure that a derived constructor calls or passes on before `super()`, or may make without it. */
 function mayPrecedeSuper(use: Node) {
   const fn: Fn | undefined = use.v?.fn;
   if (!fn?.classNode?.superClass || fn.prelude) return false;
@@ -184,7 +181,15 @@ function mayPrecedeSuper(use: Node) {
   if (!closure) return false;
   const ready = afterSuper(fn.node.body);
   const mentions: Node[] = closure.parent.id?.v?.refs.map((r: Var["refs"][0]) => r.node) ?? [closure];
-  return ready === undefined || mentions.some(n => n.parent.callee === n && n.start < ready);
+  const isOnlyKept = (n: Node) => n.parent.callee?.type === "Super" && constructsQuietly(fn.classNode.superClass);
+  return ready === undefined || mentions.some(n => n !== closure.parent.id && n.start < ready && !isOnlyKept(n));
+}
+/** Whether it names a base class whose constructor calls nothing. */
+function constructsQuietly({ v }: Node) {
+  if (!v || v.reassigned) return false;
+  const C = v.initializer ?? v.scope.node.body?.find?.((s: Node) => s.id?.name === v.name);
+  if (!/^Class/.test(C?.type) || C.superClass) return false;
+  return !C.body.body.some((m: Node) => m.kind === "constructor" && contains(m, n => !!(n.callee ?? n.tag)));
 }
 /** Whether the body of a loop runs at most once. */
 function leavesAtOnce(body: Node) {
@@ -336,7 +341,8 @@ export class Lowering {
             ]),
       );
     }
-    if (coercesThis(fn)) this.coerceThis(given);
+    if (fn.isSloppy && fn.parent && !fn.prelude && implicitVar(fn, "this")?.refs.some(r => seesCoercion(r.node, fn)))
+      this.coerceThis(given);
     if (fn.shared || needsHolds(fn, this.addressings))
       this.#holds = { slots: new Map(), staying: new Map(), carried: new Map(), onlyIfRead: [] };
     if (fn.self) this.initialize(fn.self, this.self);
@@ -904,9 +910,14 @@ export class Lowering {
       () => this.read(id),
     );
   }
+  /** The heritage and the keys of a class are strict code in any function. */
+  classDepth = 0;
+  get isSloppy() {
+    return this.fn.isSloppy && !this.classDepth;
+  }
   writeName(id: Node, value: Reg) {
     const isFixed = id.v ? id.v.kind === "self" : /^(undefined|NaN|Infinity)$/.test(id.name);
-    if (!isFixed || !this.fn.isSloppy) this.write(id, value);
+    if (!isFixed || !this.isSloppy) this.write(id, value);
     if (!id.mapping || this.global(id.v)) return;
     const regs = this.lists.get(id.mapping.list.v);
     if (!regs) this.#ifMapped(id.mapping, (list, index) => this.emit("set", [list, index, value]));
@@ -1041,6 +1052,7 @@ export class Lowering {
       read: () => this.get(object, key, pair),
       write: value => {
         this.emit("nonnull", [object]);
+        if (this.fn.isSloppy && !this.isSloppy) return void this.helper("storeStrictly", object, key, value);
         // Across a suspension, the converted key would not be saved.
         if (this.suspensions.length === suspensions) pair.store = nextSite;
         this.emit("set", [object, key, value]);
@@ -1282,7 +1294,13 @@ export class Lowering {
       const onlyRead = ({ node }: Var["refs"][0]) => {
         const p = node.parent;
         if (p.type === "SpreadElement" || node.isMapping || p.isCallee) return true;
-        if (p.type === "CallExpression") return p.callee.property?.name === "apply" && p.arguments[1] === node;
+        // A method of that name may change the array, which a later use would see.
+        if (p.type === "CallExpression")
+          return (
+            p.callee.property?.name === "apply" &&
+            p.arguments[1] === node &&
+            (v!.refs.length < 2 || !target.type || !this.snapshot.definesApply)
+          );
         return isOnlyPeekedAt(node);
       };
       // The caller has made the array for this call.
@@ -1472,6 +1490,10 @@ export class Lowering {
   protected ifPlain(value: Reg, then: (plain: Reg) => void) {
     this.if(this.helper("lacksThen", value), () => void then(this.helper("notPromise", value)));
   }
+  #subscribe(promise: Reg) {
+    if (!this.fn.node.generator && this.snapshot.prelude("HAS_LEADS")) this.helper("noteLead", promise, this.promise);
+    this.helper("subscribe", promise, this.frame);
+  }
   await(value: Reg, mayGoOn = this.mayGoOn): Reg {
     const [result, settled, done] = [this.nextReg++, this.newBlock(), this.newBlock()];
     const whereAllowed = (attempt: () => void) => (mayGoOn ? attempt() : this.#ifAwaited(attempt));
@@ -1480,13 +1502,13 @@ export class Lowering {
         this.if(this.helper("goesOn", this.isJob), () => (this.emit("mov", [plain], null, result), this.jump(done))),
       ),
     );
-    const promise = this.helper("toPromise", value);
+    const promise = this.helper("toAwaited", value);
     whereAllowed(() => this.if(this.helper("goesOnWith", this.isJob, promise), () => this.jump(settled)));
     this.#ifAwaited(() => {
       this.#makePromise();
       this.move(this.frame, this.emit("closure", [this.const(0), this.const(undefined)], this.#lateFrame));
     });
-    this.helper("subscribe", promise, this.frame);
+    this.#subscribe(promise);
     this.suspend(true);
     this.fallInto(settled);
     this.emit("mov", [this.helper("settledValue", promise)], null, result);
@@ -1530,9 +1552,13 @@ export class Lowering {
     this.emit("store", [this.frame, value], VALUE);
     return this.afterYield(this.suspend());
   }
+  #receiverOfSteps(iterator: Reg) {
+    return this.snapshot.open ? iterator : this.helper("receiverOfSteps", iterator);
+  }
   delegateAsync(source: Reg): Reg {
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const iterator = this.helper("iterateAsync", source);
+    const receiver = this.#receiverOfSteps(iterator);
     const next = member(iterator, "next");
     const [mode, sent] = [this.const(0), this.const(undefined)];
     const returns = () => this.emit("seq", [mode, this.const(1)]);
@@ -1557,13 +1583,15 @@ export class Lowering {
           this.if(
             this.is(close, "%nullish"),
             undefined,
-            () => void this.await(this.call(close, iterator, { regs: [], spread: false })),
+            () => void this.await(this.call(close, receiver, { regs: [], spread: false })),
           );
+          const text = "The iterator, to which yield* delegated iteration, does not have a 'throw' method.";
+          this.helper("throwTypeError", this.const(text));
         },
       ),
     );
     let step!: Reg;
-    const given = this.call(method, iterator, { regs: [sent], spread: false });
+    const given = this.call(method, receiver, { regs: [sent], spread: false });
     const item = this.awaitStep(given, last => ((step = last), this.jump(done)));
     this.if(
       this.invoke(this.promise, HIDDEN + "yield", item),
@@ -1721,23 +1749,24 @@ export class Lowering {
     return this.snapshot.realm?.__mentions?.entersContext;
   }
   protected stepInContext(isDirect: Reg, given: Reg) {
-    const promise = this.helper("toPromise", given);
-    this.helper("subscribe", promise, this.frame);
+    const promise = this.helper("toAwaited", given);
+    this.#subscribe(promise);
     this.suspend();
     this.helper("adoptContext", isDirect, promise);
     return this.helper("iteratorResult", this.helper("settledValue", promise));
   }
   iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
     const iterator = this.helper("iterateAsync", source);
+    const receiver = this.#receiverOfSteps(iterator);
     const isDirect = this.entersContext && this.helper("stepsDirectly", source);
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const result = (method: Reg) =>
-      this.helper("iteratorResult", this.await(this.call(method, iterator, this.args([]))));
+      this.helper("iteratorResult", this.await(this.call(method, receiver, this.args([]))));
     const next = member(iterator, "next");
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
     if (this.#sharesJobs) this.helper("offerStep", this.isJob, next);
-    const given = this.call(next, iterator, this.args([]));
+    const given = this.call(next, receiver, this.args([]));
     if (this.#sharesJobs) this.helper("takeStep");
     const value = this.awaitStep(given, () => this.jump(done), isDirect || undefined, this.mayGoOn || this.#sharesJobs);
     const leave = () => {
@@ -2080,6 +2109,16 @@ export class Lowering {
     const method = this.optional(n, this.get(object, this.key(callee)));
     const [first, ...rest] = n.arguments;
     const ordinary = () => this.callMethod(name, method, object, this.args(n.arguments));
+    const mentions = !this.fn.prelude && !this.snapshot.parts && realm.__mentions;
+    if (mentions?.readers && name === "read" && !first && n.parent?.type === "AwaitExpression")
+      return this.if(
+        this.helper("isStepOfStream", method, object),
+        () => this.helper("stepInStream", method, object),
+        ordinary,
+      );
+    if (this.#makers.has(n)) this.#makers.set(n, method);
+    if (mentions?.makesStreams && (name === "enqueue" || name === "write") && single(n.arguments))
+      return this.#callWithChunk(method, object, first) ?? ordinary();
     const forwarded = name === "apply" && rest.length === 1 && this.lists.get(rest[0].v);
     if (name === "apply" && !forwarded && this.#appliesToHolder(n)) {
       const args = this.args(n.arguments);
@@ -2105,6 +2144,25 @@ export class Lowering {
           ? this.call(object, given.regs[0], { regs: given.regs.slice(1), spread: false }, true)
           : this.call(object, this.expr(first), forwarded ? { regs: forwarded, spread: false } : this.args(rest), true),
       given ? () => this.callMethod(name, method, object, given) : ordinary,
+    );
+  }
+  /** What the calls that make chunks have called. */
+  #makers = new Map<Node, Reg | undefined>();
+  /** Nothing else has the bytes that a built-in has just made. So the engine can have a copy, which takes far less than to share a few. */
+  #callWithChunk(method: Reg, object: Reg, chunk: Node) {
+    const { TextEncoder, Buffer, Uint8Array } = this.snapshot.realm;
+    const name = chunk.type === "NewExpression" ? chunk.callee.name : chunk.callee?.property?.name;
+    const holder = name === "encode" ? TextEncoder?.prototype : name === "from" ? Buffer : { Uint8Array };
+    const builtin = holder && Object.getOwnPropertyDescriptor(holder, name)?.value;
+    if (typeof builtin !== "function" || !this.snapshot.closure(builtin)?.fn.prelude) return;
+    this.#makers.set(chunk, undefined);
+    const [args, maker] = [this.args([chunk]), this.#makers.get(chunk)];
+    const ordinary = () => this.call(method, object, args);
+    if (maker === undefined) return ordinary();
+    return this.if(
+      this.helper("takesCopy", method, object, args.regs[0], this.emit("seq", [maker, this.const(builtin)])),
+      () => this.helper("callWithCopy", method, object, args.regs[0], this.const(name === "from")),
+      ordinary,
     );
   }
   /** The prelude's own tables may be dynamic. A method that the program has replaced must neither see nor answer for them. */
@@ -2240,6 +2298,12 @@ export class Lowering {
       this.if(this.is(b, "%object"), undefined, () =>
         this.refuse(`${OFFENDER} is not an Object.${left.slot ? QUOTES_NOTHING : QUOTES_IN}`, b),
       );
+      if (left.value === "stack" && this.snapshot.open && !this.fn.prelude)
+        return this.if(
+          this.emit("has", [b, a]),
+          () => this.helper("hasRealStack", b),
+          () => this.const(false),
+        );
       return left.slot ? this.hasPrivate(b, left.private) : this.emit("has", [b, a]);
     }
     return op in COMPARISONS ? this.emit(COMPARISONS[op], [a, b]) : this.emit("binary", [a, b], op);
@@ -2261,6 +2325,8 @@ export class Lowering {
     return value;
   }
   evaluate(n: Node): Reg {
+    const call = loaderCall(n);
+    if (call) return this.helper(call.callee.property.name, ...call.arguments.map((a: Node) => this.expr(a)));
     switch (n.type) {
       case "Literal": {
         if (!n.regex) return this.const(n.value);
@@ -2397,6 +2463,7 @@ export class Lowering {
         return this.callExpression(n);
       case "NewExpression": {
         const callee = this.expr(n.callee);
+        if (this.#makers.has(n)) this.#makers.set(n, callee);
         const { regs, spread } = this.args(n.arguments);
         this.emit("callable", [callee]);
         return this.emit("new", [callee, this.const(undefined), ...regs], { spread });
@@ -2405,13 +2472,15 @@ export class Lowering {
         const value = n.argument ? this.expr(n.argument) : this.const(undefined);
         if (!n.delegate) return this.yield(value, n.parent?.type !== "ExpressionStatement");
         if (this.fn.node.async) return this.delegateAsync(value);
+        // The test would make each result possibly undefined, and a call hardly gives a generator that has run.
+        const wasDone = n.argument.callee ? this.const(false) : this.helper("isFinishedGenerator", value);
         const inner = this.iterate(value, [], item => {
           this.emit("store", [this.frame, item], VALUE);
           const sent = this.suspend();
           this.helper("checkDelegated", this.sentMode, sent);
           this.afterYield(sent);
         });
-        return this.helper("delegatedResult", inner);
+        return this.helper("delegatedResult", inner, wasDone);
       }
       case "AwaitExpression": {
         const outer = this.#awaitedCall;

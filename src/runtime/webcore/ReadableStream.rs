@@ -231,6 +231,21 @@ impl ReadableStream {
         }
     }
 
+    /// If this stream reads from one of the static tier, it now shows a failure of that one's source.
+    /// Returns what `stat_file` would return for that one.
+    pub(crate) fn ask_static_tier(
+        &self,
+        global: &JSGlobalObject,
+    ) -> JsResult<Option<bun_sys::Stat>> {
+        let Some(hook) = global.bun_vm().static_tier_hook("beforeWrite")? else {
+            return Ok(None);
+        };
+        let fd = hook.call(global, JSValue::UNDEFINED, &[self.value])?;
+        Ok(fd
+            .get_number()
+            .and_then(|fd| bun_sys::fstat(bun_sys::Fd::from_crt(fd as i32)).ok()))
+    }
+
     /// The error of a stream that has failed before anybody has read it.
     pub(crate) fn error_if_failed(&self, global: &JSGlobalObject) -> Option<JSValue> {
         match self.source().get() {

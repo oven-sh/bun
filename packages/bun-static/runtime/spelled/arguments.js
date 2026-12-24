@@ -3,6 +3,12 @@
 
 /** An open program may have replaced the list. */
 const currentArguments = () => (__open ? $any(process) : process).argv;
+const EVALUATES = /^(-e|--eval|-p|--print)$/;
+/** No executable starts with such an option, but the program may say so. */
+const lacksScript = () =>
+  __mentions.changesOptions &&
+  (__open ? $any(process) : process).execArgv?.some?.(word => typeof word === "string" && EVALUATES.test(word));
+const defaultArguments = () => currentArguments().slice(lacksScript() ? 1 : 2);
 const isRecord = x => typeof x === "object" && !!x && !$is(x, "indexed") && !$is(x, "remote");
 const own = (o, key) => (hasOwn(o, key) ? o[key] : undefined);
 function isValid(option) {
@@ -84,7 +90,7 @@ function checkUsage(option, name, rawName, arg, value, isInline, allowsPositiona
 }
 function parse(config) {
   const [args, options, strict] = [
-    own(config, "args") ?? currentArguments().slice(2),
+    own(config, "args") ?? defaultArguments(),
     own(config, "options") ?? {},
     own(config, "strict") ?? true,
   ];
@@ -119,6 +125,6 @@ HOST["node:util.parseArgs"] = function parseArgs(config = {}) {
   if (($runtimeOnly(), !isRecord(config))) return hostOnly(fallBack(parseArgs, undefined, config));
   return (
     parse(config) ??
-    hostOnly(fallBack(parseArgs, undefined, { ...config, args: own(config, "args") ?? currentArguments().slice(2) }))
+    hostOnly(fallBack(parseArgs, undefined, { ...config, args: own(config, "args") ?? defaultArguments() }))
   );
 };

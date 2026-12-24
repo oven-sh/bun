@@ -114,6 +114,7 @@ function start() {
   ((watch.context = undefined), watch.want(READABLE));
   const { uncork } = $prelude.hooks;
   $prelude.hooks.uncork = () => (uncork?.(), call($sys.serverFlush, []));
+  $prelude.hooks.mayCork?.();
   // Unless process.js takes care of that.
   $prelude.hooks.finish ??= () => $prelude.hooks.uncork();
   $prelude.hooks.uncaught ??= (...args) => require("./process").uncaught(...args);

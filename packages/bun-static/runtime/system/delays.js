@@ -1,104 +1,163 @@
-// monitorEventLoopDelay of node:perf_hooks.
+// monitorEventLoopDelay of node:perf_hooks. The results are those of src/histogram/lib.rs.
 
-/** In nanoseconds, with three significant digits. */
-class ELDHistogram {
+const { OURS, amended, codedError, hide, withOwnProperties } = require("./interfaces");
+
+/** Of the slot that has this many nanoseconds. */
+function widthAt(value) {
+  let width = 512;
+  while (value >= 2048 * width) width *= 2;
+  return width;
+}
+const highestOf = slot => slot + widthAt(slot) - 1;
+const middleOf = slot => slot + widthAt(slot) / 2;
+
+/** It has the members of the engine's histogram, which takes its place for good once that is needed. */
+class Delays {
+  /** By the lowest value of each slot. */
   #counts = new Map();
-  #timer;
   #resolution;
+  #timer;
+  #last;
+  count = 0;
+  exceeds = 0;
+  exceedsBigInt = 0n;
   constructor(resolution) {
     this.#resolution = resolution;
-    $prelude.crossesAs(this, this.#makeReal);
   }
-  /** The engine's own kind cannot be given the delays so far. A clone shares the counts of this one. */
-  #makeReal() {
-    const real = this.#inEngine();
-    for (const key of ["enable", "disable", "reset", Symbol.dispose])
-      Object.defineProperty(real, key, {
-        __proto__: null,
-        value: () => this[key](),
-        writable: true,
-        configurable: true,
-      });
+  handOver() {
+    const real = $leaveToEngine("node:perf_hooks.monitorEventLoopDelay", { resolution: this.#resolution });
+    amended(real, [...this.#counts].flat());
+    if (this.disable()) real.enable();
     return real;
   }
-  #tellReal(name, delay) {
-    const real = $prelude.crossed(this);
-    if (real) Reflect.apply(Object.getPrototypeOf(real)[name], real, [delay]);
+  #sample() {
+    const delay = Math.round(-1e6 * (this.#last - (this.#last = $prelude.clock(1))));
+    if (!(delay >= 0)) return;
+    const slot = delay - (delay % widthAt(delay));
+    this.#counts.set(slot, (this.#counts.get(slot) ?? 0) + 1);
+    this.count++;
   }
   enable() {
     if (this.#timer) return false;
-    let last;
-    this.#timer = setInterval(() => {
-      const delay = +(-1e6 * (last - (last = performance.now()))).toPrecision(3);
-      if (!(delay > 0)) return;
-      this.#counts.set(delay, (this.#counts.get(delay) ?? 0) + 1);
-      this.#tellReal("record", Math.ceil(delay));
-    }, this.#resolution).unref();
+    this.#last = undefined;
+    this.#timer = $prelude.afterInBackground(() => this.#sample(), this.#resolution, true);
     return true;
   }
   disable() {
     return !!this.#timer && !(this.#timer = clearInterval(this.#timer));
   }
-  [Symbol.dispose]() {
-    this.disable();
-  }
   reset() {
     this.#counts.clear();
-    this.#tellReal("reset");
+    [this.count, this.#last] = [0, undefined];
   }
-  #sum(f) {
-    return [...this.#counts].reduce((sum, [delay, count]) => sum + count * f(delay), 0);
+  #slots() {
+    return [...this.#counts].sort(([a], [b]) => a - b);
   }
-  get count() {
-    return this.#sum(() => 1);
-  }
-  get exceeds() {
-    return 0;
+  #average(f) {
+    return this.#slots().reduce((sum, [slot, count]) => sum + f(middleOf(slot)) * count, 0) / this.count;
   }
   get min() {
     return Math.min(2 ** 63, ...this.#counts.keys());
   }
   get max() {
-    return Math.max(0, ...this.#counts.keys());
+    return this.count && highestOf(Math.max(...this.#counts.keys()));
   }
   get mean() {
-    return this.#sum(delay => delay) / this.count;
+    return this.#average(delay => delay);
   }
   get stddev() {
-    const { mean, count } = this;
-    return Math.sqrt(this.#sum(delay => (delay - mean) ** 2) / count);
+    const { mean } = this;
+    return Math.sqrt(this.#average(delay => (delay - mean) * (delay - mean)));
   }
   percentile(share) {
-    if (typeof share !== "number" || !(share > 0 && share <= 100)) return this.#inEngine().percentile(share);
-    let left = Math.round((share / 100) * this.count);
-    return [...this.#counts].sort(([a], [b]) => a - b).find(([, count]) => (left -= count) <= 0)?.[0] ?? 0;
+    let left = Math.floor((share / 100) * this.count + 0.5);
+    return this.count && highestOf(this.#slots().find(([, count]) => (left -= count) <= 0)[0]);
   }
-  #inEngine() {
-    const real = $leaveToEngine("node:perf_hooks.createHistogram");
-    for (let [delay, count] of this.#counts) while (count--) real.record(Math.ceil(delay));
-    return real;
+  get percentiles() {
+    const found = new Map();
+    let [target, step, seen] = [0, 50, 0];
+    for (const [slot, count] of this.#slots())
+      for (seen += count; target <= (100 * seen) / this.count && target < 100; target += step, step /= 2) {
+        found.set(target, target ? highestOf(slot) : slot);
+        if (seen === this.count) break;
+      }
+    return found.set(100, this.max);
+  }
+  get countBigInt() {
+    return BigInt(this.count);
+  }
+  get minBigInt() {
+    return this.count ? BigInt(this.min) : 0x7fffffffffffffffn;
+  }
+  get maxBigInt() {
+    return BigInt(this.max);
   }
   percentileBigInt(share) {
     return BigInt(this.percentile(share));
   }
-  toJSON() {
-    return this.#inEngine().toJSON();
+  get percentilesBigInt() {
+    return new Map([...this.percentiles].map(([share, delay]) => [share, BigInt(delay)]));
   }
-  static {
-    for (const key of "percentiles percentilesBigInt countBigInt exceedsBigInt minBigInt maxBigInt".split(" "))
-      Object.defineProperty(this.prototype, key, {
-        get() {
-          return this.#inEngine()[key];
-        },
-        configurable: true,
-      });
+  toJSON() {
+    const { count, min, max, mean, exceeds, stddev, percentiles } = this;
+    return { count, min, max, mean, exceeds, stddev, percentiles: Object.fromEntries(percentiles) };
   }
 }
+
+let delaysOf, realPrototype;
+class Histogram {
+  #delays;
+  #real;
+  constructor(...args) {
+    if (args[0] !== OURS) throw codedError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
+    this.#delays = args[1];
+    $prelude.crossesAs(this, this.#makeReal);
+  }
+  #makeReal() {
+    return withOwnProperties((this.#real ??= this.#delays.handOver()), this);
+  }
+  static {
+    delaysOf = o => $isObject(o) && #delays in o && !o.#real && o.#delays;
+  }
+}
+class ELDHistogram extends Histogram {
+  [Symbol.dispose]() {
+    this.disable();
+  }
+}
+function realMember(key, o) {
+  realPrototype ??= Object.getPrototypeOf($leaveToEngine("node:perf_hooks.monitorEventLoopDelay"));
+  return $prelude.engine("reflect", "get", realPrototype, key, o);
+}
+const isShare = x => typeof x === "number" && x > 0 && x <= 100;
+function addMembers({ prototype }, keys) {
+  for (const key of keys.split(/\s+/)) {
+    const method = Object.getOwnPropertyDescriptor(Delays.prototype, key)?.value;
+    const { get, [key]: value } = {
+      get() {
+        const delays = delaysOf(this);
+        return delays ? delays[key] : realMember(key, this);
+      },
+      [key](share) {
+        const delays = (!method.length || isShare(share)) && delaysOf(this);
+        return delays ? delays[key](share) : $prelude.engine("call", realMember(key, this), this, share);
+      },
+    };
+    if (method) hide(prototype, key, Object.defineProperty(value, "length", { value: method.length }));
+    else Object.defineProperty(prototype, key, { get, configurable: true });
+  }
+}
+addMembers(
+  Histogram,
+  `count countBigInt min minBigInt max maxBigInt mean exceeds exceedsBigInt stddev percentile percentileBigInt percentiles
+  percentilesBigInt reset toJSON`,
+);
+addMembers(ELDHistogram, "enable disable");
 $provide("node:perf_hooks.monitorEventLoopDelay", function monitorEventLoopDelay(options = {}) {
-  const { resolution = 10, ...others } = Object(options);
-  const isOurs =
-    options?.constructor === Object && Number.isInteger(resolution) && resolution > 0 && resolution < 2 ** 31;
-  return isOurs && !Object.keys(others).length && !$prelude.engineLeads()
-    ? new ELDHistogram(resolution)
-    : $leaveToEngine("node:perf_hooks.monitorEventLoopDelay", options);
+  if (typeof options !== "object" || !options || Array.isArray(options) || $prelude.engineLeads())
+    return $leaveToEngine("node:perf_hooks.monitorEventLoopDelay", options);
+  const { resolution = 10 } = options;
+  return Number.isInteger(resolution) && resolution > 0 && resolution < 2 ** 31
+    ? new ELDHistogram(OURS, new Delays(resolution))
+    : $leaveToEngine("node:perf_hooks.monitorEventLoopDelay", { resolution });
 });

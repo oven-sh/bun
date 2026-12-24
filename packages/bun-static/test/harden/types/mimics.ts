@@ -4,7 +4,7 @@
 import { choose, formsOf, type Random } from "./program";
 
 /** As in layout.h. */
-const [HEAP, REACH] = [0x4d000000, 256 << 20];
+const [HEAP, REACH] = [0x5d800000, 256 << 20];
 /** The cells of the build and those of a run each come after a gap, which is read-only. */
 const GAPS = '...(text§("/proc/self/maps", "latin1").match(/-[4-7]....... r--/g) ?? []).map(s => -parseInt(s, 16))';
 /** inspector.h may put them at one of the others. */
@@ -39,13 +39,13 @@ export function mimic(random: Random): string {
     `import { openSync as open§, readSync as read§, readFileSync as text§, closeSync as close§ } from "node:fs";
 class Real§ { constructor(mark) { «|this.a = [1];» this.mark = mark; } m() { return 1; } } class Heir§ extends Real§ {}
 let real§, copy§; const word§ = k => ~copy§[(k + ${below(2)}) % 16], pair§ = new Int32Array(2), double§ = new Float64Array(pair§.buffer);
-function number§(k) { «pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1) - 1|pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1) - 1|pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1)|return word§(k + 7)»; return double§[0]; }
+function number§(k) { «pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1) - 16|pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1) - 16|pair§[0] = word§(2 * k), pair§[1] = word§(2 * k + 1)|return word§(k + 7)»; return double§[0]; }
 const unit§ = k => «word§(k >> 2) >> 8 * k & 255|word§(k >> 1) >> 16 * k & 65535»;
 function find§(mark) {
   const fd = open§("/proc/self/mem", "r"), words = new Int32Array(1 << 16), [low, high] = (double§[0] = mark, pair§);
   for (let from = 0, skip = 20, starts = [${STARTS}]; from < ${REACH}; from += words.byteLength) for (const start of starts) {
     read§(fd, words, 0, words.byteLength, start + from);
-    for (let at = 14; (at = words.indexOf(low, at + 1)) > 0; ) if (words[at + 1] - high >>> 1 === 0 && !skip--) return close§(fd), words.slice(at - 13, at + 3).map(x => ~x);
+    for (let at = 14; (at = words.indexOf(low, at + 1)) > 0; ) if (!(words[at + 1] - high & ~16) && !skip--) return close§(fd), words.slice(at - 13, at + 3).map(x => ~x);
   }
   throw out += "the fuzzer has found no cell";
 }

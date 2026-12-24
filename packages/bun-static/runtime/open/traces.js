@@ -75,6 +75,7 @@ function textOfSite(site) {
 }
 // prettier-ignore
 const CALL_SITE = {
+  constructor: function CallSite() { throw new Error("Not supported"); },
   getThis() {},
   getTypeName: () => "undefined",
   getFunction() {},
@@ -98,6 +99,7 @@ const CALL_SITE = {
     return { sourceURL: fileOfSite(this), lineNumber: factOf(this, 2), columnNumber: columnOfSite(this), functionName: factOf(this, 0) };
   },
 };
+CALL_SITE.constructor.prototype = CALL_SITE;
 for (const key in CALL_SITE) Object.defineProperty(CALL_SITE, key, { enumerable: false });
 Object.defineProperty(CALL_SITE, Symbol.toStringTag, { value: "CallSite", configurable: true });
 function callSitesOf(o) {
@@ -191,12 +193,19 @@ function placeError(o) {
 let isPreparing = false;
 function captureStack(o) {
   "use shared";
+  try {
+    return (putStack(o), $c_dyn_own(o, "stack"));
+  } finally {
+    o.$$hadStack = true;
+  }
+}
+function putStack(o) {
   const prepare = __mentions.hooksTraces && !isPreparing && $c_dyn_own(Error, "prepareStackTrace");
   if (typeof prepare !== "function" || isBuiltin(prepare)) {
     const header = $hasOwn(o, "$$error")
       ? headerOf(plainMember(o, "name", o.$$errorCode ? 3 : 2, "Error"), plainMember(o, "message", 1, ""))
       : "Error";
-    if (__mentions.listsHidden && lacksStack(o)) placeError(o);
+    if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(o)) placeError(o);
     $c_dyn_put(
       o,
       "stack",
@@ -212,12 +221,23 @@ function captureStack(o) {
     } finally {
       isPreparing = false;
     }
-  o.$$hadStack = true;
-  return $c_dyn_own(o, "stack");
 }
 const lacksStack = o => $hasOwn(o, "$$error") && o.$$frames !== null && !o.$$hadStack && !$hasOwn(o, "stack");
 /** An error gets its `stack` when that is first looked for. */
 const ownStack = o => void ($is(o, "object") && lacksStack(o) && captureStack(o));
+function holderOfStack(start) {
+  let o = start;
+  while ($is(o, "object") && o !== Error.prototype && !$is(o, "host") && !isExotic(o) && !$hasOwn(o, "stack"))
+    o = $prototypeOf(o);
+  return o;
+}
+/** For `in`, which has found one. In Bun, `Error.prototype` has none. */
+function hasRealStack(start) {
+  "use shared";
+  if (holderOfStack(start) !== Error.prototype) return true;
+  for (let o = start; $is(o, "object"); o = $prototypeOf(o)) if (lacksStack(o)) return true;
+  return false;
+}
 const hasLazyStack = (o, key) => __mentions.stackKey && key === "stack" && $is(o, "object") && lacksStack(o);
 implement(Error, {
   captureStackTrace(o, above) {
@@ -245,6 +265,7 @@ for (const key of __mentions.errorPlace ? ["line", "column", "sourceURL"] : []) 
     if ($is(this, "object") && $hasOwn(this, "$$error")) return (placeError(this), $c_dyn_own(this, key));
   });
   __native(atBuild.set, function (value) {
+    if (!__inParts && __mentions.showsHidden && lacksStack(objectOnly(this))) placeError(this);
     defineOwn(objectOnly(this), key, {
       value,
       writable: true,
@@ -258,5 +279,6 @@ function leaveOutFrames(error, target) {
   if (error.$$frames && target !== CodedTypeError && target !== CodedRangeError) listOnly(error.$$frames)[1] = target;
 }
 __native(Object.getOwnPropertyDescriptor(Error.prototype, "stack").set, function (value) {
+  if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(objectOnly(this))) placeError(this);
   defineOwn(objectOnly(this), "stack", { value, writable: true, enumerable: !lacksStack(this), configurable: true });
 });

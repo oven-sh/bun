@@ -9,14 +9,16 @@ import {
   contentsByAOT,
   contentsOf,
   hasUnknownName,
+  listModules,
   READS,
   revealComputed,
   startsThread,
   type Contents,
+  type Listing,
 } from "./computed";
 import { MACROS } from "./home";
 import { bundlePages, pagesIn, type Pages } from "./html";
-import { isProvided, replaceInCode } from "./library";
+import { isProvided, LIMITS_FROM_DISK, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
   emulateLoader,
@@ -27,10 +29,13 @@ import {
   LINK,
   nearest,
   packageOf,
+  READS_DISK,
   returns,
 } from "./loader";
+import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import {
   assignsFields,
+  DEFERS,
   define,
   IMPORTS_MACRO,
   isTarget,
@@ -41,15 +46,20 @@ import {
   NeedsBundler,
   SOURCE_PHASE,
   transpile,
+  withMarkedPhase,
   withoutInjected,
   withoutWrapper,
   WRAPPED,
 } from "./modules/file";
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
-import { declaresReserved, showsLoader } from "./modules/signs";
-import { subpathsOf } from "./modules/subpaths";
+import { Order } from "./modules/order";
+import { editsOfReceivers } from "./modules/receivers";
+import { sectionsOf } from "./modules/sections";
+import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
+import { bareNamesOf } from "./modules/subpaths";
 import { MAY_START_ITSELF, NEEDS_THREADS } from "./modules/workers";
+import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -67,7 +77,9 @@ export const IMPORTS_STREAMS = "/* It imports streams. */";
 export const LOADS_OPERATORS =
   /(module|require|import)\("(node:)?(http[2s]?|stream(\/promises)?|zlib)"\)|__compiled_node_stream/;
 export const IMPORTS_OPERATORS = "/* It imports operators. */";
-export const workerName = (n: number) => `static-worker-${n}.mjs`;
+/** It goes by the path, since the bundler loads files in any order. */
+export const workerName = (file: string, entry: string) =>
+  `static-worker-${Bun.hash(relative(dirname(entry), file))}.mjs`;
 
 export interface Bundle {
   /** Without types, imports or exports. */
@@ -80,8 +92,9 @@ export interface Bundle {
   assets: (Blob & { path: string; isOfPage?: boolean })[];
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
-  /** Directories whose whole listings it uses. */
-  listed?: string[];
+  listed?: Listing[];
+  /** Where its modules will differ from Bun's. */
+  warnings?: string[];
   /** Those that no file names. They are loaded by their paths. */
   addons?: string[];
   /** The shared libraries that addons may need. */
@@ -177,7 +190,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
       )) &&
     (THIS_FILE.test(text(n.arguments[0])) || THIS_DIRECTORY.test(text(n.arguments[0])));
   const declaresRequire = (n: Node) => n.type === "VariableDeclarator" && (makesRequire(n.init) || isHolder(n));
-  const requires = new Set(["import.meta.require"]);
+  const requires = new Set(/import\.meta\.require\s*=[^=]/.test(source) ? [] : ["import.meta.require"]);
   const shadowed = new Map<number, Set<number>>();
   /** Minified code has many variables of each name. */
   const isShadowed = (callee: Node) =>
@@ -218,7 +231,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
           : named && resolve(dirname(path), named[2] ?? named[4] ?? named[6]);
       if (!file || !existsSync(file) || statSync(file).isDirectory()) continue;
       if (!workers.includes(file)) workers.push(file);
-      edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(workers.indexOf(file)))]);
+      edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(file, entry))]);
     } else if (text(n.callee ?? n) === "import.meta.require" && /^bun:/.test(first.value) && !isBuiltin(first.value))
       continue;
     else if (n.type === "CallExpression" && requires.has(text(n.callee)) && !isShadowed(n.callee))
@@ -275,6 +288,8 @@ export class Lessons {
   /** Modules that cannot be linked, and the statement that says so when one is loaded. */
   failing = new Map<string, string>();
   firstFailure?: Error;
+  /** A file with `import defer`, which the bundler takes for any other import. */
+  deferring?: string;
   hasAsked = false;
   contents?: Contents;
   bundled = new Set<string>();
@@ -296,6 +311,10 @@ export class Lessons {
   words?: Set<string>;
   /** The files that hide no imports and have no `eval`. Another attempt need not read them. */
   plain = new Set<string>();
+  /** The files that count as having side effects (modules/cycles.ts), and what an earlier bundle had. */
+  kept?: { paths: Set<string>; contents: Contents };
+  /** Short files that export what they require, and the names that they do that by. */
+  forwarding = new Map<string, string[]>();
   /** The HTML files that the program imports. */
   pages?: Pages;
   constructor(
@@ -367,7 +386,7 @@ class Revealer {
   data = new Map<string, boolean>();
   /** Those of the data that a file is seen to read. */
   read = new Set<string>();
-  listed = new Set<string>();
+  listed = new Set<Listing>();
   guessed = new Set<string>();
   /** What only AOT can say may be in the executable, and whether that was assumed. */
   doubts = new Map<string, boolean>();
@@ -396,18 +415,18 @@ class Revealer {
     if (!isCertain) this.doubts.set(file, fits);
     return (isCertain || (contents?.has(file) ?? (fits || bundled.has(file)))) && !!this.guessed.add(file);
   };
-  #named(path: string) {
+  #named(path: string, isRequired: boolean) {
     const { contents, bundled } = this.lessons;
     const names = contents?.get(path)?.flatMap(({ name, kind }) => (kind === "import-statement" ? [] : name)) ?? [];
-    if (contents) names.push(...subpathsOf(path, contents));
+    if (contents) names.push(...bareNamesOf(path, contents, isRequired));
     if (path.includes("/node_modules/")) return names;
     this.needsNames = true;
     for (const file of contents?.keys() ?? []) if (!bundled.has(file)) names.push(`./${relative(dirname(path), file)}`);
     return names;
   }
   addWorker = (file: string) => {
-    const { workers } = this;
-    return EMBEDDED + workerName(workers.includes(file) ? workers.indexOf(file) : workers.push(file) - 1);
+    if (!this.workers.includes(file)) this.workers.push(file);
+    return EMBEDDED + workerName(file, this.entry);
   };
   reveal(path: string, source: string, isLinked = false) {
     const { entry, workers, data } = this;
@@ -426,7 +445,7 @@ class Revealer {
       addWorker: this.addWorker,
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       listed: this.listed,
-      named: () => this.#named(path),
+      named: (isRequired = false) => this.#named(path, isRequired),
       admitsData: (file, isLikely) => {
         this.hasData = true;
         this.needsNames ||= !isLikely;
@@ -494,12 +513,57 @@ function withBlankData(source: string, { inputs }: Bun.BuildMetafile) {
   const before = `\\n// (?:${names.join("|")})\\n(?:[^\`\\n]+\\n)*?[^\`\\n]*(?:default\\d*|module\\.exports) = `;
   return replaceInCode(source, RegExp(`undefined(?=;\\n)(?<=${before}undefined)`, "g"), () => "{}");
 }
+function defersImports(path: string, text: string) {
+  if (!text.includes("defer") || text.search(DEFERS) < 0) return false;
+  try {
+    return hasInCode(new Bun.Transpiler({ loader: loaderOf(path), ...MACROS }).transformSync(text), DEFERS);
+  } catch {
+    return false;
+  }
+}
+function withEnums(source: string, metafile: Bun.BuildMetafile) {
+  const sections = source.includes(UNCOUNTED) ? sectionsOf(source, metafile) : [];
+  return applyEdits(
+    source,
+    sections.map(({ path, start, end }) => [start, end, withCountedMembers(source.slice(start, end), path)]),
+  );
+}
+
+const FORWARDS = /\bmodule\.exports\s*=\s*require\(\s*["'`]([^"'`]+)/g;
+const NAMED_IMPORT = /\b(?:im|ex)port\s*\{(?![^}]*\bdefault\b)[^}]*\}\s*from\s*["'][^"']*["']/g;
+/** The bundler puts the file that one of those requires in its place. If that is an ES module, the default is then not the namespace. */
+function forwardersOfModules(metafile: Bun.BuildMetafile, { forwarding }: Lessons) {
+  const formatOf = (path = "") => metafile.inputs[relative("", path)]?.format;
+  const couldTell = (target: string) =>
+    contentsOf(metafile)
+      .entries()
+      .some(([from, list]) =>
+        list.some(
+          ({ name, file, kind }) =>
+            file === target &&
+            kind !== "require-call" &&
+            forwarding.has(resolveName(name, from)!) &&
+            RegExp(`["'\`]${RegExp.escape(name)}["'\`]`).test(readFileSync(from, "utf8").replace(NAMED_IMPORT, "")),
+        ),
+      );
+  return forwarding.entries().flatMap(([path, names]) => {
+    const targets = formatOf(path) ? [] : names.flatMap(name => resolveName(name, path, true) ?? []);
+    return targets.some(target => formatOf(target) === "esm" && couldTell(target)) ? [path] : [];
+  });
+}
 
 async function bundle(entry: string, assetNaming: string | undefined, lessons: Lessons): Promise<Bundle> {
   const keepMissing = ({ path, importer, kind }: Bun.OnResolveArgs) => {
     if (lessons.missing.has(`${importer} ${path} ${kind}`)) return { path, external: true };
     if (kind === "require-call" && lessons.missing.has(`${importer} ${path} async`))
       return { path, namespace: "async" };
+  };
+  // The manifest does not count for a file that a plugin resolves.
+  const keepEffects = ({ path: name, importer, kind }: Bun.OnResolveArgs) => {
+    const { paths, contents } = lessons.kept!;
+    const known = contents.get(importer)?.find(i => i.name === name && i.kind === kind && contents.has(i.file));
+    const path = known?.file ?? (importer[0] === "/" && resolveName(name, importer, kind.startsWith("require")));
+    if (path && paths.has(path)) return { path };
   };
   const refuseAsync = ({ path }: Bun.OnLoadArgs) => {
     const message = `require() async module "${path}" is unsupported. use "await import()" instead.`;
@@ -518,6 +582,9 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       const isChanged = lessons.respelled.has(path) || lessons.returning.has(path) || lessons.wrapped.has(path);
       if (lessons.plain.has(path) && !isChanged) return;
       const text = await Bun.file(path).text();
+      if (defersImports(path, text)) lessons.deferring = path;
+      const forwarded = text.length < LARGE_FILE ? Array.from(text.matchAll(FORWARDS), match => match[1]) : [];
+      if (forwarded.length) lessons.forwarding.set(path, forwarded);
       const hidesHelper = lessons.helpers.values().some(name => text.includes(name)) && /\beval\s*\(/.test(text);
       const original =
         (lessons.respelled.has(path) || hidesHelper ? respell : String)(
@@ -584,6 +651,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
             build.onResolve({ filter: /./ }, keepMissing).onLoad({ filter: /./, namespace: "async" }, refuseAsync)
           ),
       },
+      { name: "cycles", setup: build => void (lessons.kept && build.onResolve({ filter: /./ }, keepEffects)) },
       {
         name: "conditions",
         setup: build => void (lessons.hasDevelopment && build.onResolve({ filter: /^[^./]/ }, resolveAsBun)),
@@ -598,7 +666,9 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       return bundle(entry, assetNaming, lessons);
     }
     const output = (await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "");
-    const source = withoutSourcePhase(withOneWrapper(withBlankData(output, metafile!)));
+    lessons.deferring ??= logs.find(log => log.message.startsWith("Bundling deferred imports"))?.position?.file;
+    const plain = withEnums(lessons.deferring ? withMarkedPhase(output) : output, metafile!);
+    const source = withoutSourcePhase(withOneWrapper(withBlankData(plain, metafile!)));
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
     const helpers = helpersOf(source);
@@ -619,6 +689,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       )
         lessons.wrapped.add(path);
     }
+    for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
+    for (const path of forwardersOfModules(metafile!, lessons)) lessons.wrapped.add(path);
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
@@ -691,6 +763,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     for (const path of libraries)
       if (!revealer.read.has(path) && linked.some(addon => addon.includes(basename(path)))) data.delete(path);
     const listed = [...revealer.listed];
+    listModules(listed, data, graph.keys(), entry);
     return { source, workers, assets, data, listed, addons: lessons.addons, libraries, origins, metafile };
   }
   failOnMacro(logs);
@@ -775,6 +848,7 @@ async function transpileAlone(entry: string, open: boolean) {
   const isMarked = MARKED.test(text);
   const needsBundler =
     (alone.includes("import.source(") && hasInCode(alone, SOURCE_PHASE)) ||
+    (alone.includes("defer") && hasInCode(alone, DEFERS)) ||
     loader === "tsx" ||
     WRAPPED.test(text) ||
     isUnfinished(alone) ||
@@ -792,6 +866,8 @@ async function transpileAlone(entry: string, open: boolean) {
     ((open || mayBeScript || /^module\.exports\b/m.test(alone)) &&
       /(?<![.\w$])(module|exports|__dirname|__filename)\b(?! (?!in)[a-z])/.test(alone)) ||
     transpiler.scanImports(alone).some(i => !isBuiltin(i.path) || i.kind !== "import-statement") ||
+    // That leaves out an import() whose name has an escape.
+    hasInCode(alone, /\bimport\(["'`][^"'`\\\n]*\\/g) ||
     // Last, since it parses all of the file.
     (mayBeScript &&
       (!isMarked || alone.length < LARGE_FILE) &&
@@ -827,7 +903,9 @@ function openDatabases(source: string) {
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false) {
   useNames(bundle.origins.names());
-  let source = openDatabases(emulateLoader(bundle, entry, isScript));
+  const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones));
+  if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   source = applyEdits(
@@ -892,6 +970,7 @@ async function link(
   const { origins, names } = await linkModules({
     entry,
     script: options.script,
+    runsDisk: !!options.allowCodeFromDisk,
     readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
     reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
     async embed(path) {
@@ -943,8 +1022,12 @@ async function link(
     },
   });
   useNames(names);
+  listModules([...revealer.listed], revealer.data, bundled.keys(), entry);
+  // The program's own files have all of theirs.
+  const zones = new DeadZones(origins.text, origins, /(^|\/)node_modules\//);
+  if (origins.text.includes(" = __esm(")) for (const s of statementsOf(origins.text)) zones.add(s);
   return withLinks({
-    source: origins.text,
+    source: applyEdits(origins.text, zones.edits(0)),
     workers: revealer.workers,
     hasStaticWorkers: hasWorkers,
     data: revealer.data,
@@ -970,9 +1053,19 @@ function assignsToEnum(source: string) {
     return "";
   });
   if (!members.size) return false;
+  if (storesThroughAlias(rest, members)) return true;
   return rest
     .matchAll(/(?<![\w$])((?:\\u\{\w+\}|[\w$])+)(?:\.((?:\\u\{\w+\}|[\w$])+)|\[["`](.*?)["`]\])/g)
     .some(([, name, key, quoted]) => members.has(`${name}.${decode(key ?? quoted)}`));
+}
+async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOptions, lessons: Lessons) {
+  for (let paths = new Set<string>(); ;) {
+    const ways = Order.waysIn(made.source, made.metafile!, entry);
+    if (ways.isSubsetOf(paths)) return made;
+    lessons.kept = { paths: (paths = paths.union(ways)), contents: contentsOf(made.metafile!) };
+    // It has files that the bundler did not look at before.
+    made = await bundle(entry, options.assetNaming, lessons).catch(() => made);
+  }
 }
 /** The linker takes a program that could tell a bundle from Bun's loader, or that the bundler refuses. */
 async function combine(entry: string, options: FlattenOptions) {
@@ -988,15 +1081,19 @@ async function combine(entry: string, options: FlattenOptions) {
     !!options.workerEntries &&
     !NEEDS_THREADS.test(made?.source ?? "") &&
     (!made || made.workers.length > 0 || lessons.entries.length > 1 || MAY_START_ITSELF.test(made.source));
-  async function choose(made?: Bundle) {
+  const warningsIf = (isLinked: boolean) => made && caveatsOfModules(made, lessons, isLinked);
+  async function choose(made?: Bundle): Promise<ReturnType<typeof load>> {
     const wantsLinker = !made || hasWorkers || without.includes("bundler");
     if (!without.includes("linker") && (wantsLinker || showsLoader(made, lessons)))
       try {
-        return await link(entry, options, lessons, made ?? {}, hasWorkers);
+        return { ...(await link(entry, options, lessons, made ?? {}, hasWorkers)), warnings: warningsIf(true) };
       } catch (error) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
-    return load(await bundling, entry);
+    return {
+      ...load(await withCyclesInOrder(await bundling, entry, options, lessons), entry),
+      warnings: warningsIf(false),
+    };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
   // The bundler lets a bad pattern through.
@@ -1030,7 +1127,10 @@ export async function flatten(
   refuseToReplace([...files.origins.map.sources, ...files.workers], options);
   const [imports, parts]: string[][] = [[], []];
   const isCopy = (name: string, module: string) =>
-    source.includes(`${name}.default`) || readsReplaced(source, name, module);
+    source.includes(`${name}.default`) ||
+    (/^(node:)?(assert|events|module|stream)$/.test(module) &&
+      RegExp(`typeof ${RegExp.escape(name)}(?![\\w$.[])`).test(source)) ||
+    readsReplaced(source, name, module);
   let at = /^(#!.*)?/.exec(source)![0].length;
   for (const s of links) {
     if (s.source && !open && !isBuiltin(s.source.value)) throw new Error(`unsupported: the module ${s.source.value}`);
@@ -1050,6 +1150,10 @@ export async function flatten(
   let mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
   const named = written.concat(links.map(s => `module("${s.source?.value}")`));
   if (LOADS_OPERATORS.test(named.join(""))) mark += `\n${IMPORTS_OPERATORS}\n`;
+  // These settings have their defaults in a program that does not spell them.
+  if (open && options.allowCodeFromDisk)
+    mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
+  if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   return { source: withDefaultMode(flat, files.origins), ...files };
 }
@@ -1149,7 +1253,7 @@ function readsReplaced(source: string, namespace: string, module: string) {
     .some(([, member]) => source.includes(namespace + member));
 }
 const CALLS_SYNC =
-  /\bsyncBuiltinESMExports\d*(\)?(\?\.)?\(| as |: [\w$]+[^{}]*\} = )|module"\)\.syncBuiltinESMExports\b/;
+  /\bsyncBuiltinESMExports\d*(\)?(\?\.)?\(| as |: [\w$]+[^{}]*\} = )|\.syncBuiltinESMExports\b|\["syncBuiltinESMExports"\]/;
 export const syncsExports = (source: string) => source.includes("syncBuiltinESMExports") && CALLS_SYNC.test(source);
 /** What `variablesFor` gives, with the name and the value of a named import. */
 const DECLARED_IMPORT =

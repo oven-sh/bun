@@ -1,6 +1,6 @@
 // A request of fetch over HTTP/1.1, with its redirects. It follows src/http/lib.rs.
 
-const { joinOwned } = require("./interfaces");
+const { joinOwned, nothing } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
 const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
@@ -15,6 +15,7 @@ const {
   cannotStartHead,
   parseHead,
   isExempt,
+  parseURL,
 } = require("./heads");
 
 const [MAX_HEAD, MAX_FIELDS, MAX_UNREAD, MAX_CHUNK, MAX_INLINE_COMPRESSION, MAX_WAITING] = [
@@ -82,6 +83,10 @@ function leaveRoom(room) {
   if (!(spareRoom()?.length > room.length)) spare = new WeakSet().add(room);
 }
 
+const LEAST_SHARED = 2 ** 14;
+/** By the length of its bytes, a weak set with the last exchange that has encoded a long text. */
+const lastOfLength = new Map();
+
 /** Bytes of output for each character of the last long text. */
 let lastRatio = 1;
 /** One small piece in each turn is deflated on this thread, whose cache has it. */
@@ -136,6 +141,7 @@ class Deflation {
   }
 }
 
+const inBackground = (f, time) => $prelude.afterInBackground(f, Math.ceil(time), false);
 /** A connection, and the handlers of its events. */
 class Link {
   user;
@@ -143,34 +149,37 @@ class Link {
   /** What arrives while a body waits for its reader. */
   missed;
   dozer;
+  /** How many sweeps there have been since the body was last read. */
+  sweeps = 0;
   /** When its request or its rest ends, and when the timer looks at that. Most requests leave the timer as it is. */
   #until = Infinity;
   #alarm = Infinity;
   #timer;
-  constructor(key, options) {
-    [this.key, this.isUnix] = [key, !!options.path];
-    const pass = name => value =>
-      this.user
-        ? ($prelude.noteTask(), this.user.hear(name, value))
-        : this.missed
-          ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
-          : (name === "data" && isLastChunk(value, 0)) || this.close();
-    this.socket = connect(options, {
-      open: pass("open"),
-      data: pass("data"),
-      drain: pass("drain"),
-      close: pass("close"),
-    });
+  /** Input and an end that have come during a blocking call, and those that would pass them. */
+  #deferred = [];
+  constructor(key, context, options) {
+    [this.key, this.context, this.isUnix] = [key, context, !!options.path];
+    const pass = name => value => {
+      const needsTask = name === "close" || (name === "data" && this.user?.stage !== TUNNEL);
+      if (!needsTask || !(isBlocked || this.#deferred.length)) return this.#hear(name, value);
+      this.#deferred.push([name, value]);
+      $prelude.soon(() => this.#hear(...this.#deferred.shift()));
+    };
+    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close") };
+    this.socket = connect(options, handlers, true);
     links.add(this);
+  }
+  #hear(name, value) {
+    if (this.user) ($prelude.noteTask(), this.user.hear(name, value));
+    else if (this.missed) (this.missed.push([name, value]), this.dozer?.deref()?.wake());
+    else if (name !== "data" || !isLastChunk(value, 0)) this.close();
   }
   /** From now on. Zero is no limit. */
   allow(time) {
     this.#until = time ? $prelude.clock(1) + time : Infinity;
     if (this.#until >= this.#alarm) return;
-    const context = $sys.context();
-    ($sys.setContext(undefined), clearTimeout(this.#timer));
-    [this.#timer, this.#alarm] = [setTimeout(() => this.#checkTime(), Math.ceil(time)).unref(), this.#until];
-    $sys.setContext(context);
+    clearTimeout(this.#timer);
+    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), time), this.#until];
   }
   #checkTime() {
     const left = this.#until - $prelude.clock(1);
@@ -179,8 +188,9 @@ class Link {
     else this.user ? this.user.expire() : this.close();
   }
   rest(pool, lifetime) {
-    [this.user, this.pool] = [undefined, pool];
-    this.socket.hold(false);
+    if (this.socket.isClosed || this.#deferred.length) return this.close();
+    [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
+    this.socket.expect(false);
     this.allow(lifetime);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
@@ -193,10 +203,11 @@ class Link {
   /** The loop may not have had a turn since the server closed it. */
   revive() {
     if ($prelude.clock(1) > this.#until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
-    return (this.#leave(), this.socket.hold(true), this);
+    return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
     (this.#leave(), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
+    if (!links.size) sweeper = clearTimeout(sweeper);
   }
 }
 const closerOf = link => () => link.close();
@@ -237,14 +248,14 @@ function preconnect(plan) {
   const tls = url.protocol === "https:" ? plan.tls() : null;
   if (tls === undefined || proxyFor(plan)) return;
   const key = keyOf(plan, tls);
-  const link = new Link(key, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
-  const timer = setTimeout(closerOf(link), pool.lifetime).unref();
+  const link = new Link(key, tls?.context, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
+  const timer = inBackground(closerOf(link), pool.lifetime);
   function hear(event) {
     clearTimeout(timer);
     event === "open" ? link.rest(pool, pool.lifetime) : link.close();
   }
   link.user = { hear: event => event === "drain" || hear(event), doze() {} };
-  link.socket.hold(false);
+  link.socket.expect(false);
 }
 
 /** What a signal and a connection have of an exchange that only its stream keeps. */
@@ -257,7 +268,8 @@ class Trace {
   }
   abort = () => {
     const [exchange, { reason }] = [this.reference.deref(), this.signal];
-    exchange ? exchange.fail(reason, true) : this.outcomes.forEach(outcome => outcome?.settle(() => reason));
+    if (exchange) return exchange.fail(reason, true);
+    (this.outcomes.forEach(outcome => outcome?.settle(() => reason)), this.link.close());
   };
   close = () => {
     if (!this.outcomes.some(outcome => outcome?.isWatched)) this.signal?.removeEventListener("abort", this.abort);
@@ -267,6 +279,62 @@ class Trace {
 const links = new Set();
 // The collection may find that nothing wants a body which is still coming.
 $prelude.hooks.loosen = () => links.forEach(link => link.user?.doze());
+
+// Bun's thread sends requests while the program waits for a child or sleeps. Here such a call has to do that, and a response waits in the kernel.
+
+/** No code of the program may run. */
+let isBlocked = false;
+const [MIN_LAG, MAX_LAG, MAX_PAUSE] = [10, 1000, 100];
+/** Returns the longest time for which one of them could have gone on, and how long the next call can wait. */
+function advanceLinks() {
+  const context = $sys.context();
+  let [lag, pause] = [0, Infinity];
+  if (isBlocked) return [lag, pause];
+  try {
+    isBlocked = true;
+    links.forEach(link => {
+      if (!link.user?.canSendAlone) return;
+      const time = $prelude.clock(1) - link.socket.since;
+      const hasAdvanced = link.socket.advance(link.user.stage === TUNNEL);
+      if (hasAdvanced === undefined) return;
+      if (hasAdvanced || link.user.upload?.sendFile()) [lag, pause] = [Math.max(lag, time), 0];
+      else pause = Math.min(pause, Math.ceil(time / 16), MAX_PAUSE);
+    });
+  } finally {
+    ((isBlocked = false), $sys.setContext(context));
+  }
+  return [lag, pause];
+}
+/** Sleeps for as much of that time as there is something to send. Returns the rest. */
+function sendDuring(time) {
+  const end = $prelude.clock(1) + time;
+  for (let pause; time > 0 && (pause = advanceLinks()[1]) < Infinity; time = end - $prelude.clock(1))
+    if (pause) $sys.sleepFor(Math.min(pause, time));
+  return Math.max(time, 0);
+}
+$prelude.hooks.requests = {
+  advance: () => advanceLinks()[1],
+  sendDuring,
+  /** Before an exit, for those that would have left while the program computed. */
+  catchUp() {
+    let isLate = false;
+    links.forEach(({ socket }) => (isLate ||= !socket.isOpen && $prelude.clock(1) > socket.since + MIN_LAG));
+    if (isLate) sendDuring(Math.min(advanceLinks()[0], MAX_LAG));
+  },
+};
+
+/** An upload behind an unread response keeps the process alive for so long after its latest progress. */
+const STALL_TIME = 500;
+const SWEEP_TIME = 5000;
+let sweeper;
+/** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
+function sweep() {
+  const neglected = [...links].filter(link => link.missed || link.user?.isNeglected);
+  const start = $prelude.clock(1);
+  if (neglected.map(link => ++link.sweeps).some(n => n > 1 && !(n & (n - 1)))) $prelude.collect();
+  const time = Math.max(SWEEP_TIME, 200 * ($prelude.clock(1) - start));
+  sweeper = neglected.length ? inBackground(sweep, time) : undefined;
+}
 
 /** Those that have no response yet, and those that wait for their turn. */
 let waiting = 0;
@@ -289,6 +357,7 @@ class Download {
   }
   /** A reader would first get what has arrived. */
   showFailure() {
+    this.#exchange.lookAhead();
     const { failure, plan } = this.#exchange;
     if (failure || plan.signal?.aborted) this.cancel(failure ? failure.error : plan.signal.reason);
   }
@@ -316,7 +385,7 @@ class Exchange {
   received = 0;
   source;
   decoder;
-  /** What was decoded before there was a reader. The decoder has more. */
+  /** What was decoded before a reader asked for it. */
   firstPiece;
   failure;
   /** What has the content, if that is for "leaveRoom". */
@@ -324,6 +393,7 @@ class Exchange {
   /** The body of the request, if it is a stream or a large file, and the Sink that is sending it. */
   load;
   upload;
+  stallTimer;
   /** After a redirect. */
   firstURL;
   // All have the same shape, however far they have got.
@@ -335,9 +405,12 @@ class Exchange {
   trace;
   isSent;
   isReused;
+  isPaused;
   isCutShort;
   hasBody;
   hasTurn;
+  /** Whether the handshake calls a function of the program. */
+  callsCheck;
   proxy;
   proxyLines;
   abort = () => this.fail(this.plan.signal.reason, true);
@@ -353,12 +426,12 @@ class Exchange {
     } catch (error) {
       return void this.fail(error);
     }
-    signal?.addEventListener("abort", this.abort, { $kResistStopPropagation: true });
+    signal?.addEventListener("abort", this.abort, { $kFollows: true });
     const compresses = compression.encoding && this.content?.length && !fields.has("content-encoding");
     const staysText =
       compresses && isZlib(compression.encoding) && compression.level && this.content.length > MAX_INLINE_COMPRESSION;
     if (typeof this.content === "string" && !staysText)
-      this.content = compresses ? Buffer.from(this.content) : this.encode(this.content);
+      this.content = compresses ? Buffer.from(this.content) : this.share(this.encode(this.content));
     const [type, Authorization] = [load?.type, credentialsOf(url)];
     if (type || Authorization || compresses)
       this.added = { "Content-Type": type, Authorization, "Content-Encoding": compresses && compression.encoding };
@@ -373,6 +446,18 @@ class Exchange {
     const size = Buffer.byteLength(text) + 8;
     const [read, written] = $sys.encodePiece(text, 0, (this.room = takeRoom(size, 3 * size)));
     return read === text.length ? this.room.subarray(0, written) : Buffer.from(text);
+  }
+  /** Bun does not copy a text, so any number of requests can have the same one. */
+  share(bytes) {
+    if (bytes.length < LEAST_SHARED) return bytes;
+    const known = lastOfLength.get(bytes.length);
+    const other = known && $prelude.firstKey(known);
+    if (lastOfLength.size > 63) lastOfLength.clear();
+    lastOfLength.set(bytes.length, new WeakSet().add(this));
+    if (other?.content?.length !== bytes.length || !$prelude.hasBytesAt(bytes, 0, other.content)) return bytes;
+    if (this.room) leaveRoom(this.room);
+    this.room = other.room = undefined;
+    return other.content;
   }
   compress({ encoding, level }) {
     const { content } = this;
@@ -417,8 +502,13 @@ class Exchange {
     try {
       if (this.stage !== DONE) this[event](value);
     } catch (error) {
-      this.fail(error, event === "data" && this.coding);
+      this.failInTurn(error, event === "data" && this.coding);
     }
+  }
+  failInTurn(error, isUrgent) {
+    if (!isBlocked) return this.fail(error, isUrgent);
+    this.link?.socket.close();
+    $prelude.soon(() => this.stage === DONE || this.fail(error));
   }
   error(code, message = MESSAGES[code] && `${code}: ${MESSAGES[code]}`, facts, Class = TypeError) {
     const { origin, href } = (!this.source && this.firstURL) || this.plan.url;
@@ -430,6 +520,10 @@ class Exchange {
 
   // Sending
 
+  /** Whether there is more to send, and that needs no code of the program. */
+  get canSendAlone() {
+    return !this.isSent && !this.streams && !this.source && !this.callsCheck;
+  }
   turn() {
     if (waiting >= MAX_WAITING) return queued.push(this);
     (waiting++, (this.hasTurn = true));
@@ -447,6 +541,7 @@ class Exchange {
     const hasSecurePeer = proxy ? proxy.protocol === "https:" : isSecure;
     const tls = isSecure || hasSecurePeer ? this.plan.tls() : null;
     if (tls === undefined) throw this.error("FailedToOpenSocket");
+    this.callsCheck = !!tls?.checkServerIdentity;
     this.proxyLines = proxy
       ? missingLines(proxies.fields, { "Proxy-Authorization": credentialsOf(proxy) }) + linesOf(proxies.fields)
       : "";
@@ -467,7 +562,7 @@ class Exchange {
         : withStrictCheck(tls, this.context);
     (this.link =
       link ??
-      new Link(key, {
+      new Link(key, tls?.context, {
         host: peer.hostname,
         port: portOf(peer),
         path: unix,
@@ -507,6 +602,7 @@ class Exchange {
     );
     [this.isSent, this.hasBody] = [false, !!load || content?.length > 0];
     const isLarge = !!content && content.length >= 16384;
+    if (isLarge || load) link.socket.since = $prelude.clock(1);
     const last = !content?.length
       ? head
       : isLarge
@@ -518,11 +614,16 @@ class Exchange {
   }
   startUpload() {
     const { load, link } = this;
-    const end = hasRoom => ((this.upload = undefined), this.source && load.close(), hasRoom && this.drain());
-    (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
+    const end = hasRoom => {
+      this.upload = undefined;
+      if (this.source) load.close();
+      if (hasRoom) this.drain();
+      if (this.link && this.isPaused) this.pause();
+    };
+    (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
   }
   drain() {
-    this.watchTime();
+    (this.watchTime(), this.stallTimer?.refresh());
     if (this.upload) this.upload.resume();
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
@@ -545,7 +646,28 @@ class Exchange {
     if (this.source) this.deliver();
     // The body could not be decoded.
     if (this.failure && link.pool) link.close();
-    if (this.link?.user && this.unreadSize > MAX_UNREAD) (this.letGo(), link.socket.pause());
+    if (this.upload && this.coding && this.unreadSize && !this.decoder) this.decodeFirstPiece();
+    if (this.link?.user && (this.unreadSize > MAX_UNREAD || (this.upload && this.decoder?.hasMore))) this.pause();
+  }
+  /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
+  pause() {
+    const { link } = this;
+    if (link.dozer) this.wake();
+    ((this.isPaused = true), link.socket.pause(), link.allow(0), link.socket.hold(false));
+    // The server may not read on until its response has been read.
+    if (this.upload) this.stallTimer ??= inBackground(nothing, STALL_TIME).ref();
+    else (this.stopStallTimer(), this.letGo());
+  }
+  stopStallTimer() {
+    this.stallTimer &&= clearTimeout(this.stallTimer);
+  }
+  /** Keeps the process alive if that is wanted, or there is an upload. */
+  hold(isWanted) {
+    this.link?.socket.hold(!this.isPaused && (isWanted || !!this.upload));
+  }
+  resume() {
+    const { socket } = this.link;
+    ((this.isPaused = false), this.stopStallTimer(), socket.hold(true), socket.resume(), this.watchTime());
   }
   /** Only the stream has this now, and the connection is closed if that goes. */
   letGo(needsTrace = this.plan.signal) {
@@ -553,24 +675,32 @@ class Exchange {
     if (needsTrace && !this.trace) {
       const { signal, abort, outcomes } = (this.trace = new Trace(this));
       signal?.removeEventListener("abort", this.abort);
-      signal?.addEventListener("abort", (this.abort = abort), { $kResistStopPropagation: true });
+      signal?.addEventListener("abort", (this.abort = abort), { $kFollows: true });
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
-    (link.socket.hold(false), link.allow(0));
+    link.allow(0);
   }
-  /** Lets go until more arrives, or a reader. */
+  /** Whether nothing waits for the body. */
+  get isNeglected() {
+    const { source } = this;
+    // Only the connection may have the code that waits to write more of a stream.
+    const canEnd = this.isSent || (this.isPaused && !this.streams);
+    if (!source || !canEnd || source.ending.isWatched) return false;
+    return !source.lock || (!source.lock.requests.length && !source.lock.closed.isWatched);
+  }
+  /** Lets go until more arrives, or something waits for that. */
   doze() {
     const { link, source } = this;
-    if (source && this.isSent && !source.lock && !source.ending.isWatched)
-      (this.letGo(true), (link.dozer = this.trace.reference));
+    if (!this.isNeglected) return;
+    (this.letGo(true), (link.dozer = this.trace.reference));
+    if (!source.lock && !this.upload) link.socket.hold(false);
   }
   wake() {
     const { link } = this;
     const { missed, dozer } = link;
     [link.user, link.missed, this.token.release] = [this];
-    dozer ? (link.dozer = undefined) : (link.socket.hold(true), link.socket.resume());
-    this.watchTime();
+    dozer ? ((link.dozer = undefined), this.watchTime()) : this.resume();
     for (const event of missed) link.missed ? link.missed.push(event) : this.hear(...event);
   }
   readHead(bytes, at) {
@@ -600,7 +730,7 @@ class Exchange {
     let location;
     for (let n = 0; n < lines.length; n += 2) {
       const [name, value] = [nameOf(lines[n]), lines[n + 1]];
-      if (name.key === "content-length" && status >= 200 && !/^0*\d{1,19}$/.test(value))
+      if (name.key === "content-length" && status >= (this.stage === TUNNEL ? 300 : 200) && !/^0*\d{1,19}$/.test(value))
         throw this.error("InvalidContentLength");
       if (name.key === "location") location = value;
       fields.put(name, value, true);
@@ -633,7 +763,8 @@ class Exchange {
     const lengths = tokensIn(fields.get("content-length"));
     const framing = tokensIn(fields.get("transfer-encoding"));
     const connection = tokensIn(fields.get("connection"));
-    if (lengths.length > 1 && lengths.some(other => +other !== +lengths[0])) throw this.error("InvalidContentLength");
+    if (lengths.length > 1 && plan.method !== "HEAD" && new Set(lengths.map(text => text.replace(/^0+/, ""))).size > 1)
+      throw this.error("InvalidContentLength");
     const isChunked = (this.isChunked = framing.length > 0 && framing.at(-1) === "chunked");
     const others = framing.length - (isChunked ? 1 : 0);
     if (others && framing.slice(0, others).some(name => !CODINGS[name] && name !== "identity"))
@@ -648,6 +779,8 @@ class Exchange {
       isDoubtful ||
       status === 407 ||
       status === 101 ||
+      plan.method === "CONNECT" ||
+      plan.method === "TRACE" ||
       connection.includes("close") ||
       (needsWord && !connection.includes("keep-alive"));
     const timeouts = fields.get("keep-alive")?.match(/\btimeout *= *\d+/gi);
@@ -673,17 +806,20 @@ class Exchange {
       reason => feed.cancel(reason),
       0,
     );
-    this.source.feed = feed;
+    this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
-    this.source.onWaitForEnd = () => this.link?.user === this && this.link.socket.hold(true);
+    this.source.onRelease = () => this.hold(false);
+    this.source.onWaitForEnd = () => {
+      if (this.link?.dozer) this.wake();
+      if (this.link?.user === this) this.hold(true);
+    };
     const hasBody = !isEmpty && !isHead && status !== 205;
     this.result = this.result.resolve(
       receivedResponse(
         status,
         statusText,
         fields,
-        hasBody ? Body.ofSource(this.source) : NO_BODY,
+        hasBody ? Body.ofDownload(this.source) : NO_BODY,
         plan.url.href,
         !!this.firstURL,
       ),
@@ -695,7 +831,7 @@ class Exchange {
     const { plan } = this;
     if (this.streams && status !== 303)
       throw new TypeError("Request body is a ReadableStream and cannot be replayed for this redirect");
-    const url = URL.parse(Buffer.from(location, "latin1").toString(), plan.url.href);
+    const url = parseURL(Buffer.from(location, "latin1").toString(), plan.url.href);
     if (!url || !/^https?:$/.test(url.protocol))
       throw this.error(url ? "UnsupportedRedirectProtocol" : "RedirectURLInvalid");
     const drop = (...names) =>
@@ -708,7 +844,8 @@ class Exchange {
     if (url.origin !== plan.url.origin)
       (drop("Authorization", "Proxy-Authorization", "Cookie", "Host"), (plan.unix = undefined));
     if (!plan.redirectsLeft--) throw this.error("TooManyRedirects");
-    [url.hash, plan.url, this.firstURL] = ["", url, this.firstURL ?? plan.url];
+    url.dropHash();
+    [plan.url, this.firstURL] = [url, this.firstURL ?? plan.url];
     // The server may be about to close it, and not every request can be sent twice.
     this.release(isClean && isIdempotent(plan.method));
     this.connect(true);
@@ -779,40 +916,71 @@ class Exchange {
   decode(bytes) {
     return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
   }
+  decodeFirstPiece() {
+    const bytes = joinOwned(this.unread.splice(0));
+    this.unreadSize = 0;
+    try {
+      this.firstPiece = this.decode(bytes);
+      if (this.stage === DONE) this.decoder.checkRest();
+    } catch {
+      this.firstPiece = undefined;
+      this.fail(this.decodingError());
+    }
+  }
   /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
   decodeAhead() {
     if (this.decoder || this.isCutShort) return false;
-    let bytes = joinOwned(this.unread.splice(0));
-    this.unreadSize = 0;
+    this.decodeFirstPiece();
+    if (this.failure || this.decoder.hasMore) return false;
+    if (this.firstPiece.length) this.unread.push(this.firstPiece);
+    [this.unreadSize, this.firstPiece] = [this.firstPiece.length];
+    this.coding = this.decoder = this.decoder.close();
+    return true;
+  }
+  /** Finds the failures that Bun has seen by now, since it decodes what arrives and watches a connection that it has paused. */
+  lookAhead() {
+    const [{ link }, context] = [this, $sys.context()];
+    if (this.isPaused)
+      while (this.link && (link.missed?.length || link.socket.readAfterReset())) if (link.missed) this.wake();
+    $sys.setContext(context);
+    if (!this.coding || this.failure || (this.stage === DONE && this.source.feed && this.decodeAhead())) return;
+    if (this.firstPiece?.length >= MAX_CHUNK || !(this.unreadSize || this.decoder?.hasMore)) return;
     try {
-      bytes = this.decode(bytes);
-      this.decoder.checkRest();
+      const piece = this.takePiece();
+      if (piece.length) this.firstPiece = this.firstPiece ? joinOwned([this.firstPiece, piece]) : piece;
     } catch {
-      return (this.fail(this.decodingError()), false);
+      this.fail(this.decodingError());
     }
-    if (this.decoder.hasMore) return ((this.firstPiece = bytes), false);
-    if (bytes.length) this.unread.push(bytes);
-    return (this.decoder.close(), true);
+  }
+  takePiece() {
+    let bytes;
+    if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
+    return this.coding ? this.decode(bytes) : bytes;
+  }
+  get hasDecoded() {
+    return !!(this.firstPiece || this.decoder?.hasMore);
   }
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
+    if (link?.dozer) this.wake();
     // For one job, the signal can still fail the next read.
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();
     try {
-      while (source.lock?.requests.length && (this.unreadSize || this.decoder?.hasMore)) {
-        let bytes;
-        if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
-        if (this.coding) [bytes, this.firstPiece] = [this.firstPiece ?? this.decode(bytes)];
+      while (source.lock?.requests.length && (this.unreadSize || this.hasDecoded)) {
+        const bytes = this.firstPiece ?? this.takePiece();
+        this.firstPiece = undefined;
         if (bytes.length) source.enqueue(bytes);
       }
       if (this.stage === DONE && !this.unreadSize && !this.failure) this.decoder?.checkRest();
     } catch {
       return this.fail(this.decodingError(), true);
     }
-    if (link?.user === this) link.socket.hold(!!source.lock || !!this.upload);
-    if (this.unreadSize || this.decoder?.hasMore || !source.accepts()) return;
+    if (link) sweeper ??= inBackground(sweep, SWEEP_TIME);
+    if (link && isAsked) link.sweeps = 0;
+    if (link?.user === this) this.hold(!!source.lock);
+    if (this.unreadSize || this.hasDecoded || !source.accepts()) return;
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
       if (this.isCutShort && this.decoder?.isFinished === false) return this.fail(this.error("ECONNRESET"), true);
@@ -820,6 +988,7 @@ class Exchange {
       return (this.decoder?.close(), source.close());
     }
     if (link?.missed) this.wake();
+    else if (this.link && this.isPaused) this.resume();
   }
   endSoon() {
     react(SETTLED, () => this.deliver());
@@ -829,7 +998,7 @@ class Exchange {
     return this.plan.keepsAlive && !(this.plan.hasOwnCheck && this.plan.url.protocol === "https:");
   }
   watchTime() {
-    if (this.link?.user === this) this.link.allow(this.plan.timeout);
+    if (this.link?.user === this && !this.isPaused) this.link.allow(this.plan.timeout);
   }
   expire() {
     $sys.setContext(this.context);
@@ -872,6 +1041,7 @@ class Exchange {
   release(isClean, reason) {
     const { link, upload } = this;
     this.link = this.upload = undefined;
+    this.stopStallTimer();
     // A proxy that has stopped reading notices the end at once, but a reset only when it writes.
     const isTunnel = this.proxy && this.plan.url.protocol === "https:";
     if (this.failure && this.plan.signal?.aborted && this.hasBody && this.isSent && !isTunnel) link?.socket.end();
@@ -886,6 +1056,8 @@ class Exchange {
   /** Unless it is urgent, the stream stays open until it is read. One that has had a reader first gives what has arrived. */
   fail(error, isUrgent) {
     this.failure = { error };
+    // In Bun, the thread that has the connection answers an abort with a task.
+    if (this.link && this.plan.signal?.aborted) $prelude.soon(() => {});
     this.finish(false, error);
     if (!this.source) return this.result.reject(error);
     if (!isUrgent && !this.source.feed) return this.deliver();

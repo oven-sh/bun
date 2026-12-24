@@ -4,23 +4,26 @@
 const Kind = { OTHER: 0, RECORD: 1, LIST: 2, MAP: 3, SET: 4, DATE: 5, PATTERN: 6, BYTES: 7 };
 /** It runs none of the program's code. */
 function kindOf(x) {
+  "use sparse";
   "use shared";
   if (typeof x !== "object" || !x || $is(x, "host") || $is(x, "shared") || !isOrdinaryData(x)) return Kind.OTHER;
   const proto = $prototypeOf(x);
   if (ownSymbols(x).length) return Kind.OTHER;
+  if ($isSparse(x) && SPARSE.length(x) >= 2 ** 24) return Kind.OTHER;
   if ($is(x, "array")) return proto === Array.prototype && x.length < 2 ** 24 ? Kind.LIST : Kind.OTHER;
   if ($is(x, "indexed"))
     return isBytes(x) && (proto === Buffer.prototype || proto === Uint8Array.prototype) ? Kind.BYTES : Kind.OTHER;
   if (isMap(x)) return proto === Map.prototype ? Kind.MAP : Kind.OTHER;
   if (isSet(x)) return proto === Set.prototype ? Kind.SET : Kind.OTHER;
-  if ($hasOwn(x, "$$time")) return proto === Date.prototype ? Kind.DATE : Kind.OTHER;
+  if ($hasOwn(x, "$$time")) return proto === Date.prototype ? (syncDate(x, false), Kind.DATE) : Kind.OTHER;
   if ($hasOwn(x, "$$pattern")) return proto === RegExp.prototype ? Kind.PATTERN : Kind.OTHER;
   const hasSlots =
     $hasOwn(x, "$$error") ||
     $hasOwn(x, "$$primitive") ||
     $hasOwn(x, "$$handled") ||
     $hasOwn(x, "$$bytes") ||
-    $hasOwn(x, "$$view");
+    $hasOwn(x, "$$view") ||
+    (__open && (isWeakTable(x) || $hasOwn(x, "$$frame")));
   return (!proto || proto === Object.prototype) && !hasSlots && !$hasOwn(x, "constructor") ? Kind.RECORD : Kind.OTHER;
 }
 /** Those of an array leave out its elements. */
@@ -198,7 +201,7 @@ class Inspector {
     if (!kind || this.hasGivenUp || above.length > 60 || above.includes(given)) return this.giveUp();
     const [x, names] = [staticOnly(given), namesIn(given)];
     if (kind !== Kind.RECORD && names.length) return this.giveUp();
-    if (x instanceof Date) return textOfDate(+x.$$time, x.$$time === x.$$time);
+    if (x instanceof Date) return (syncDate(x, false), textOfDate(+x.$$time, x.$$time === x.$$time));
     if (x instanceof RegExp) return `${x}`;
     if ($is(x, "typed")) return x instanceof Buffer ? this.bytes(x) : this.giveUp();
     const size = $is(x, "array") ? x.length : x instanceof Map || x instanceof Set ? x.size : names.length;
@@ -247,6 +250,7 @@ class Inspector {
     const line = isUngrouped && this.latest - above.length <= 3 ? rows.join(", ") : "\n";
     if (line.length + this.indent + start.length + 12 <= this.width && !line.includes("\n"))
       return `${start} ${line} ${end}`;
+    stopIfLate();
     const margin = `\n${" ".repeat(this.indent)}`;
     return `${start}${margin}  ${rows.join(`,${margin}  `)}${margin}${end}`;
   }

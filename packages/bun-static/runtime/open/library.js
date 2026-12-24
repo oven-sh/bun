@@ -89,6 +89,7 @@ const END_OF_STEPS = Symbol();
 class HostSteps extends ProtocolSteps {
   $$step() {
     const [source, next] = [this.$$hostList ?? this.$$iterator, this.$$next];
+    if (isStepOfForm(next) && $is(source, "host")) return stepInForm(this, source);
     if (!this.$$hostList || typeof next !== "number")
       return (this.$$last = engine("step", source, next, END_OF_STEPS)) !== END_OF_STEPS;
     this.$$next = next < source.length ? next + 1 : Infinity;
@@ -154,14 +155,18 @@ __native(ArrayBuffer, function (length, options) {
   "use new";
   if (options?.maxByteLength !== undefined) return engine("new", ArrayBuffer, length, options);
   const size = Math.trunc(length) || 0;
-  if (!(size >= 0 && size <= 2 ** 29))
-    return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
-  if (size > HUGE) needRoom(size);
+  if ($fold(isTooLarge, size, MAX_BYTES)) return engine("new", ArrayBuffer, size);
+  return size >= 0 && size <= (__inParts ? MAX_BYTES : MAX_BUFFER)
+    ? ownBuffer(size >>> 0)
+    : unusualView(ArrayBuffer, size);
+});
+function ownBuffer(size) {
+  "use inline";
   const buffer = $create(ArrayBuffer.prototype);
-  buffer.$$bytes = $typed("Bytes", size >>> 0);
+  buffer.$$bytes = newBytes(size);
   if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
   return buffer;
-});
+}
 const DECODING = { ArrayBuffer, Uint8Array, setFromHex: Uint8Array.prototype.setFromHex };
 const isAsForDecoding = (o, key) => $c_dyn_own(objectOnly(o), key) === DECODING[key];
 /** See src/open/probes.ts. */
@@ -200,7 +205,7 @@ for (const name of ["transfer", "transferToFixedLength"])
       if (__mentions.wasm && this.$$latestOfMemory)
         throwTypeError("Receiver cannot be detached because it is WebAssembly.Memory");
       if ($is(moved, "host"))
-        engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
+        engine("new", Uint8Array, moved).set(viewOfBuffer($typed("Uint8Array", 0), this).slice(0, moved.byteLength));
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
       // Native code may be using the bytes, and then they are only copied.
       if (staysAttached(this)) return moved;
@@ -244,6 +249,21 @@ function toPromise(given) {
   const promise = newPromise();
   return (resolvePromise(promise, value), promise);
 }
+function toAwaited(given) {
+  const value = ownPromise(given);
+  if (isPromise(value) && value.constructor === Promise) return value;
+  const promise = newPromise();
+  return (resolveAwaitedOfAny(promise, value), promise);
+}
+function resolveAwaitedOfAny(promise, value) {
+  "use shared";
+  resolveAwaited(promise, value);
+}
+const isPlainPromise = (value, then) =>
+  then === Promise.prototype.then &&
+  isPromise(value) &&
+  $prototypeOf(value) === Promise.prototype &&
+  !$hasOwn(value, "constructor");
 function newPromise() {
   "use shared";
   return $c_dyn_like(Promise.prototype, NEW_PROMISE);
@@ -258,6 +278,8 @@ const NEW_GENERATOR = { $$frame: undefined, $$ended: false, $$running: false };
 /** What is made from one of these has its shape, by which generated code knows where the slots are. */
 const MODELS = [NEW_PROMISE, NEW_GENERATOR];
 const noteLateHandler = promise => {};
+/** How many of the first ones stay where they are. */
+const olderRejections = () => 0;
 function subscribe(promise, given) {
   "use shared";
   const reaction = inCurrentContext(given);
@@ -266,7 +288,9 @@ function subscribe(promise, given) {
   if (promise.$$state === REJECTED && !promise.$$handled) noteLateHandler(promise);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
-    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) takeRejectionContext(rejections.pop());
+    if (promise.$$state === REJECTED)
+      while (rejections.length > olderRejections() && rejections.at(-1).$$handled)
+        takeRejectionContext(rejections.pop());
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
   else addReaction(promise, reaction);
@@ -284,14 +308,10 @@ function resolvePromise(promise, given) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else if (
-    method === Promise.prototype.then &&
-    isPromise(value) &&
-    $prototypeOf(value) === Promise.prototype &&
-    !$hasOwn(value, "constructor")
-  )
+  else if (isPlainPromise(value, method)) {
+    if (HAS_LEADS) noteLead(value, promise);
     $push(jobs, () => subscribe(value, () => follow(promise, value)));
-  else
+  } else
     $push(
       jobs,
       inCurrentContext(() => callThen(promise, method, value)),
@@ -336,13 +356,15 @@ function combine(C, items, kind) {
       waiting++;
       const next = ownPromise($call(wrap, C, item));
       if (__mentions.stack && C === Promise) noteFollower(next, promise);
+      let last;
       if (kind === "allSettled")
-        next.then(
+        last = next.then(
           // In parts, a stack trace finds the promise among the captures.
           value => promise && keep({ status: "fulfilled", value }),
           reason => keep({ status: "rejected", reason }),
         );
-      else next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
+      else last = next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
+      if (HAS_LEADS && kind !== "race" && kind !== "any" && isPromise(last)) noteLead(last, promise);
     }
     arrive();
   } catch (error) {
@@ -364,6 +386,7 @@ class Promise {
     const C = constructor === Promise && !speciesChanged ? Promise : speciesOfClass(constructor, Promise);
     const other = C === Promise ? undefined : capabilityOf(C);
     const next = other ? other.promise : newPromise();
+    if (HAS_LEADS) noteLead(this, next);
     subscribe(this, () => {
       try {
         const f = this.$$state === FULFILLED ? onValue : onError;

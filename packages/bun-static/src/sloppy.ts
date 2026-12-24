@@ -79,6 +79,7 @@ function evalInWith(call: Node, around: Node[]): Edit[] {
   const head = inner.length
     ? `const __inner = { __proto__: null, ${inner.map(accessorsOf)} }; ${objects}with (__inner) {`
     : objects + "{";
+  if (isStrict(call)) return strictEvalInWith(call, around, objects, inner);
   const isInner = scopeOf(call).fn !== scopeOf(around.at(-1)).fn;
   const { value } = call.arguments[0];
   // A constant only gets the variables that it names.
@@ -102,11 +103,31 @@ function evalInWith(call: Node, around: Node[]): Edit[] {
     [call.end - 1, call.end, "))"],
   ];
 }
+const OF_FUNCTION = /\b(arguments|super|new\.target)\b|\.#/;
+/** Strict text cannot have those statements. A function at the start of the last one makes them. */
+function strictEvalInWith(call: Node, around: Node[], objects: string, inner: string[]): Edit[] {
+  const name = `__strict${around.at(-1).start}`;
+  const head = JSON.stringify(`${objects}with (__inner) (function () { "use strict"; return `);
+  around.at(-1).helper = `const ${name} = function (__inner, __text) { return eval(${head} + ${NESTED} + "; })"); };`;
+  const isMember = `__name => ${around.map(w => hasMember("__name", w)).join(" || ")}`;
+  const needsThem = `typeof __text === "string" && ${NAMES_IN_TEXT}?.some(${isMember}) && !${OF_FUNCTION}.test(__text)`;
+  const variables = JSON.stringify(`({ __proto__: null, ${inner.map(accessorsOf)} })`);
+  // There may be no `this` yet.
+  const whole = `${name}(eval(${variables}), __text).call(/\\b(this|eval)\\b/.test(__text) ? this : void 0)`;
+  const callee = around.reduce((rest, { start }) => {
+    const o = `__with${start}`;
+    return `"eval" in ${o} && ${o}.eval !== eval ? (...args) => ${o}.eval(...args) : ${rest}`;
+  }, `__text => ${needsThem} ? ${whole} : eval(__text)`);
+  return [[call.callee.start, call.callee.end, `(${callee})`]];
+}
+const isHiddenAt = (n: Node, name: string): boolean =>
+  !!n && ((n.scope ?? n.fn?.scope)?.vars.has(name) || isHiddenAt(n.parent, name));
 export function lookFirstIn(objects: string[], id: Node): Edit[] {
   const { name, parent: p } = id;
   const key = JSON.stringify(name);
+  const symbols = isHiddenAt(id, "Symbol") ? "globalThis.Symbol" : "Symbol";
   const choose = (use: (object: string) => string, otherwise: string) =>
-    `(${objects.reduce((rest, o) => `${key} in ${o} && !${o}[Symbol.unscopables]?.[${key}] ? ${use(o)} : ${rest}`, otherwise)})`;
+    `(${objects.reduce((rest, o) => `${key} in ${o} && !${o}[${symbols}.unscopables]?.[${key}] ? ${use(o)} : ${rest}`, otherwise)})`;
   const accessors = `{ ${accessorsOf(name)} }`;
   const target = `${choose(o => o, accessors)}[${key}]`;
   if (p.operator === "typeof" || p.operator === "delete")
@@ -277,13 +298,13 @@ export function makeSloppy(file: Node, undeclared: Undeclared = new Map()): Edit
     if (n.kind === "var" && around.at(-1) && scopeOf(n).fn === scopeOf(around.at(-1)).fn) {
       const names: Node[] = n.declarations.flatMap((d: Node) => boundNames(d.id));
       (around.at(-1).declared ??= []).push(...names.map(id => id.name));
-      edits.push([n.start, n.declarations[0].start, n.parent.left ? "" : "0, "]);
+      edits.push([n.start, n.declarations[0].start, n.parent.left === n ? "" : "0, "]);
       for (const id of names)
-        if (id.parent.id === id && !id.parent.init && !n.parent.left) edits.push([id.start, id.end, "0"]);
+        if (id.parent.id === id && !id.parent.init && n.parent.left !== n) edits.push([id.start, id.end, "0"]);
         else id.isUse = id.written = true;
     }
     const text = around.length && n.name === "eval" && !n.v && n.parent.callee === n && n.parent.arguments[0];
-    if (text && text.type !== "SpreadElement" && !isStrict(n)) edits.push(...evalInWith(n.parent, around));
+    if (text && text.type !== "SpreadElement") edits.push(...evalInWith(n.parent, around));
     else if (around.length && n.isUse && n.type === "Identifier") edits.push(...withoutWith(n, around));
     for (const c of n.shorthand ? [n.value] : children(n))
       visit(c, n.type === "WithStatement" && c === n.body ? [...around, n] : around);
@@ -294,7 +315,7 @@ export function makeSloppy(file: Node, undeclared: Undeclared = new Map()): Edit
         n.start + "with".length,
         `{ ${n.declared?.length ? `var ${n.declared}; ` : ""}const __with${n.start} = {}.valueOf.call(`,
       ],
-      [n.body.start - 1, n.body.start, ");"],
+      [n.body.start - 1, n.body.start, ");" + (n.helper ?? "")],
       [n.end, n.end, "}"],
     );
   }

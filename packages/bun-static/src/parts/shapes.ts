@@ -1,9 +1,9 @@
 // The shapes that a profile has seen get their addresses before the program runs, so that code can compare with a constant.
 //
 // A shape's name is a hash of how it came about. What code expects of one is a "claim". The linker checks the claims about a literal's
-// shape. Any other has an empty place in the image, which `place_for` of dynamic.h gives to the first shape that lives up to them.
+// shape. Any other has an empty place among the shapes, which `place_for` of dynamic.h gives to the first shape that lives up to them.
 
-import { ACCESSOR, EXOTIC, LAZY, type ShapedImage } from "../open/image";
+import { ACCESSOR, EXOTIC, LAZY, LIST_OF_SHAPE, type ShapedImage } from "../open/image";
 import { RUNTIME } from "../runtime";
 import { children, HIDDEN, privateMembers, type Fn, type Node } from "../scope";
 import { fieldsOf } from "./literals";
@@ -44,7 +44,7 @@ export const wholeStruct = (id: number, room: number, flags: number) =>
 export function placeShapes(image: ShapedImage, claims: string[], addressOf: (link: string) => number) {
   const addresses = new Map<string, number>();
   const places: { name: number; at: number; words: number[] }[] = [];
-  const blank = (name: number) => [image.array([0, 0, 0, 0, 0, -1, 0, 0]), image.numbers([name])][0];
+  const blank = (name: number) => image.addShape([0, 0, 0, 0, 0, -1, 0, 0, name]);
   const never = blank(0);
   for (const [name, group] of Map.groupBy(claims, claim => parseInt(claim.slice(1)))) {
     const known = image.shapeNamed(name);
@@ -72,7 +72,7 @@ export function placeShapes(image: ShapedImage, claims: string[], addressOf: (li
   const filter = new Uint32Array((mask >> 4) + 1);
   for (let { name, at, words } of places) {
     filter[~name & (mask >> 4)] |= (1 << (name >>> 27)) | (1 << (name >>> 22));
-    image.words(at + 12, image.array([...words, 0]));
+    image.shapeAt(at)[LIST_OF_SHAPE] = image.array([...words, 0]);
     while (table[name & mask]) name++;
     table[name & mask] = at;
   }

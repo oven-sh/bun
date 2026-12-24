@@ -50,7 +50,9 @@ WITH_LANES void search_run(u32 bin) {
   Run& run = state.runs[bin];
   for (Page* page = state.current[bin]; !run.free;) {
     if (SWEPT(*page) >= page->carved) [[clang::always_inline]] page = next_page(bin);
-    u32 n = page - state.pages, size = page->size, first = n * PAGE + SWEPT(*page), count = std::min((page->carved - SWEPT(*page)) / size, 64u);
+    // The upper heap may have started with this very page.
+    u64 n = page - state.pages, first = n * PAGE + SWEPT(*page);
+    u32 size = page->size, count = std::min((page->carved - SWEPT(*page)) / size, 64u);
     __builtin_prefetch(R_P(first), 1);
     // A new page has no marks, and they are seldom in the cache.
     alignas(64) static constexpr PageBits none {};
@@ -70,45 +72,45 @@ WITH_LANES void search_run(u32 bin) {
 // Marking
 
 constexpr u32 AHEAD = 4 * LANE_COUNT;
-ON_LANES void fetch_heads(const R* objects) {
+ON_LANES void fetch_heads(const u32* objects) {
 #pragma unroll
   for (u32 n = 0; n < LANE_COUNT; n++) __builtin_prefetch(R_P(objects[n])), __builtin_prefetch(R_P(objects[n]) + 44);
 }
 // The first eight words of each object. A body starts at the second, or in an array at the fifth. A function has its info in the sixth, and a view its owner in the fifth.
-ON_LANES void read_heads(const R* objects, Lanes* words) {
-  static_assert(offsetof(Sequence, length) == 4 && offsetof(Sequence, data) == 8 && offsetof(Sequence, extra) == 12 && offsetof(Rope, left) == 16 && offsetof(Rope, right) == 20);
+ON_LANES void read_heads(const u32* objects, Lanes* words) {
+  static_assert(offsetof(Sequence, length) == 4 && offsetof(Sequence, data_word) == 8 && offsetof(Sequence, extra) == 12 && offsetof(Rope, left) == 16 && offsetof(Rope, right) == 20);
   static_assert(offsetof(Body, shape) == 0 && offsetof(Body, proto) == 4 && offsetof(Body, slots) == 8 && offsetof(Body, room) == 12);
   transpose(words, [&](u32 n) { return R_P(objects[n]); }), transpose(words + 4, [&](u32 n) { return R_P(objects[n]) + 16; });
   fetch_heads(objects + AHEAD);
 }
-ON_LANES R* append_inside(R* out, const R* at, const R* end, Bounds bounds) {
+ON_LANES u32* append_inside(u32* out, const u32* at, const u32* end, Bounds bounds) {
   for (; at + LANE_COUNT < end; at += LANE_COUNT) out = append_lanes(out, *(Lanes*)at, lanes_where(bounds.have(*(Lanes*)at)));
   return append_lanes(out, *(Lanes*)at, lanes_where(bounds.have(*(Lanes*)at)) & first_lanes(end - at));
 }
 // Of edges that are all inside.
-WITH_LANES R* flush_inside(Marker& m, R* end) {
+WITH_LANES u32* flush_inside(Marker& m, u32* end) {
   if (STRESSING) return m.flush(end);
   return m.mark_edges<16>(end), m.top = append_inside(m.top, m.edges, end, m), m.edges;
 }
-WITH_LANES R* flush(Marker& m, R* end) { return flush_inside(m, append_inside(m.edges, m.edges, end, m)); }
+WITH_LANES u32* flush(Marker& m, u32* end) { return flush_inside(m, append_inside(m.edges, m.edges, end, m)); }
 
 // The lists of a round. They come before the marker's own.
 struct Round {
   // An object has two lists of values at most, and two cells that lead nowhere else.
-  typedef R List[2 * Marker::ROUND + 4 * LANE_COUNT];
+  typedef u32 List[2 * Marker::ROUND + 4 * LANE_COUNT];
   List starts, counts, leaves, packed;
 };
-static_assert((5 * Marker::MAX_EDGES + 4 * Marker::ROUND) * sizeof(R) + sizeof(Round) <= SEGMENT);
+static_assert((5 * Marker::MAX_EDGES + 4 * Marker::ROUND) * sizeof(u32) + sizeof(Round) <= SEGMENT);
 // Of the first four values of two lists. It reads those even if a list has fewer.
-ON_LANES R* add_eight(R* out, R first, R second, Lanes counts, u32 lane, Bounds bounds) {
+ON_LANES u32* add_eight(u32* out, u32 first, u32 second, Lanes counts, u32 lane, Bounds bounds) {
   constexpr Lanes lists = { 0, 0, 1, 1, 0, 0, 1, 1 };
   constexpr Signed positions = { 0, 1, 0, 1, 2, 3, 2, 3 };
   Lanes a = *(Lanes*)R_P(first), b = *(Lanes*)R_P(second), low = __builtin_shufflevector(a, b, 0, 2, 8, 10, 4, 6, 12, 14), high = __builtin_shufflevector(a, b, 1, 3, 9, 11, 5, 7, 13, 15);
   return append_lanes(out, low, lanes_where((positions < (Signed)pick_lanes(counts, lane + lists)) & (high == 0) & bounds.have(low)));
 }
 // Four values of each list at a time, until none has any left. One that would take many more turns, or have them to itself, is finished at once.
-ON_LANES R* add_lists(Marker& m, R* out, Round& round, u64 length, Bounds bounds) {
-  R *full = m.edges + Marker::MAX_EDGES, *starts = round.starts, *counts = round.counts;
+ON_LANES u32* add_lists(Marker& m, u32* out, Round& round, u64 length, Bounds bounds) {
+  u32 *full = m.edges + Marker::MAX_EDGES, *starts = round.starts, *counts = round.counts;
   for (u64 left; length; length = left) {
     *(Lanes*)(starts + length) = Lanes {} + P_R(EMPTY), *(Lanes*)(counts + length) = Lanes {};
     for (u64 n = left = 0; n < length; n += LANE_COUNT) {
@@ -128,13 +130,13 @@ ON_LANES R* add_lists(Marker& m, R* out, Round& round, u64 length, Bounds bounds
   return out;
 }
 // Marks what the usual objects of a round hold. They lie above the marker's top. Returns how many others it has put into the batch.
-WITH_LANES u64 drain_round(Marker& m, R* batch, u64 length) {
+WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
   const Bounds bounds(m);
   const u32 idle_limit = m.idle_limit, weak_shape = parts.weak_table_shape;
   Round& round = ((Round*)(m.edges - 4 * Marker::ROUND))[-1];
-  R *out = m.edges, *others = batch, *leaves = round.leaves, *packed = round.packed, *end = m.top + length;
+  u32 *out = m.edges, *others = batch, *leaves = round.leaves, *packed = round.packed, *end = m.top + length;
   u64 lists = 0, all_values = 0;
-  auto add = [&](R*& to, Lanes cells, Signed wanted) LANES_LAMBDA { to = append_lanes(to, cells, lanes_where(wanted & bounds.have(cells))); };
+  auto add = [&](u32*& to, Lanes cells, Signed wanted) LANES_LAMBDA { to = append_lanes(to, cells, lanes_where(wanted & bounds.have(cells))); };
   // The length of a list is in the second word of something else, which takes its place for now.
   static_assert(offsetof(Shape, count) == 4 && offsetof(FunctionInfo, captures) == 4 && offsetof(Sequence, length) == 4);
   auto add_list = [&](Lanes start, Lanes holder, Signed wanted) LANES_LAMBDA {
@@ -144,8 +146,8 @@ WITH_LANES u64 drain_round(Marker& m, R* batch, u64 length) {
   *(Lanes*)end = Lanes {} + P_R(EMPTY);
   const u32* first = (u32*)R_P(*m.top);
   u32 differ = 0;
-  for (R* at = m.top + LANE_COUNT; at < std::min(m.top + AHEAD, end); at += LANE_COUNT) fetch_heads(at);
-  for (R* at = m.top; at < end; at += LANE_COUNT) {
+  for (u32* at = m.top + LANE_COUNT; at < std::min(m.top + AHEAD, end); at += LANE_COUNT) fetch_heads(at);
+  for (u32* at = m.top; at < end; at += LANE_COUNT) {
     Lanes w[8];
     read_heads(at, w);
     Lanes objects = *(Lanes*)at, tag = w[0] & 0xffff, count = w[1], data = w[2], extra = w[3];
@@ -169,7 +171,7 @@ WITH_LANES u64 drain_round(Marker& m, R* batch, u64 length) {
   for (u32& count : std::span(round.counts, lists)) all_values += count = UNTYPED(u32, R_P(count) + 4);
 #pragma nounroll
   for (u64* bits = live_bits; u64 p : std::span(round.leaves, leaves)) bits[p / 16 / 64] |= 1ul << p / 16 % 64;
-  for (R *declarations = (R*)R_P(parts.declarations), *full = m.edges + Marker::MAX_EDGES; R o : std::span(round.packed, packed)) {
+  for (u32 *declarations = (u32*)R_P(parts.declarations), *full = m.edges + Marker::MAX_EDGES; u32 o : std::span(round.packed, packed)) {
     const Declaration& d = *(Declaration*)R_P(declarations[struct_bits(R_P(o)) >> STRUCT_SHIFT]);
     u64 start = o + d.start, values = d.values;
     round.starts[lists] = start, round.counts[lists] = values, lists += !!values, all_values += values;
@@ -206,7 +208,7 @@ WITH_LANES u32* find_words(Marker& m, u32* out, P at, u64 count, u32 pattern) {
   return append_lanes(out, offsets, lanes_where(bounds.have(((Lanes*)(at + 4 * count))[-1])) >> (LANE_COUNT - count) & pattern);
 }
 // The marked cells of a page that a written granule may be part of. It writes up to three more.
-ON_LANES R* find_written_cells(R* out, u64 n, const PageBits* written) {
+ON_LANES u32* find_written_cells(u32* out, u64 n, const PageBits* written) {
   u32 size = state.pages[n].size, reach = (size - 1) / 16 + (size % 16 == 12);
   PageBits near = *written;
   auto spread = [&](u32 most) LANES_LAMBDA {
@@ -218,7 +220,7 @@ ON_LANES R* find_written_cells(R* out, u64 n, const PageBits* written) {
   typedef B Bits __attribute__((ext_vector_type(Marker::CARD_WORDS)));
   for (u64 words = __builtin_bit_cast(u8, __builtin_convertvector(hits != 0, Bits)), inverse = UINT32_MAX / size + 1ul; words; words &= words - 1) {
     u64 k = __builtin_ctzl(words), bits = hits[k];
-    R* at = std::exchange(out, out + std::popcount(bits));
+    u32* at = std::exchange(out, out + std::popcount(bits));
     do
 #pragma unroll
       for (u32 more = 4; more--; bits &= bits - 1) *at++ = n * PAGE + ((16 * (64 * k + std::countr_zero(bits)) + 15) * inverse >> 32) * size;
@@ -227,11 +229,11 @@ ON_LANES R* find_written_cells(R* out, u64 n, const PageBits* written) {
   return out;
 }
 ON_LANES void scan_written_cells(Marker& m, u64 n, const PageBits* written) {
-  R* end = find_written_cells(m.top, n, written);
+  u32* end = find_written_cells(m.top, n, written);
   if (has_objects(state.pages[n])) return (void)(m.top = end);
   auto clean_cards = [&](u32 half) LANES_LAMBDA -> u64 { return (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8((__m256i)((Lanes*)written)[half], __m256i {})); };
   u64 cards = ~(clean_cards(0) | clean_cards(1) << 32);
-  for (u32 size = state.pages[n].size; R cell : std::span(m.top, end)) {
+  for (u32 size = state.pages[n].size; u32 cell : std::span(m.top, end)) {
     if (size <= CARD) { m.scan_later(cell, cell + size); continue; }
     for (u64 left = cards & (~0ul << cell % PAGE / CARD) & ((2ul << (cell + size - 1) % PAGE / CARD) - 1), rest; left; left = rest) {
       rest = left & (left + (left & -left));
@@ -244,8 +246,8 @@ WITH_LANES void scan_pages(Marker& m, std::span<u32> pages) {
   for (PageBits written; u64 n : pages) if (m.take_cards(n, &written)) state.pages[n].size ? scan_written_cells(m, n, &written) : m.scan_page(n, &written);
 }
 // Moves the objects that surely have little storage and are not pinned to the marker's stack. The others go to its edges.
-WITH_LANES R* pass_small_objects(Marker& m, const R* at, const R* end) {
-  R *out = m.top, *others = m.edges;
+WITH_LANES u32* pass_small_objects(Marker& m, const u32* at, const u32* end) {
+  u32 *out = m.top, *others = m.edges;
   for (; at < end; at += LANE_COUNT) {
     Lanes objects = *(Lanes*)at, w[8];
     read_heads(at, w);
@@ -316,6 +318,7 @@ WITH_LANES void sweep_pages(Marker& m, Usage& all) {
       Pages p = read_pages(n, to);
       changed = append_lanes(changed, p.numbers, p.are_used & lanes_where(p.size != 0) & (lanes_where(p.swept != 0) | p.have_young | always));
       heads = append_lanes(heads, p.numbers, p.are_used & lanes_where((p.size == 0) & (p.head == p.numbers)));
+      medium_pages += std::popcount(p.are_used & lanes_where((p.size >= (u32)MIN_MEDIUM) & (p.used != 0)));
     }
     *(Lanes*)changed = Lanes {} + (u32)from;
     for (u32* at = pages; at < changed; at++) {

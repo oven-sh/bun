@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
+const FILLABLE = ["env", "BUN_STATIC_BYTES_INSIDE=1"];
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 async function run(...cmd: string[]) {
   using cwd = tempDir("bun-static-found", {});
@@ -27,9 +28,14 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["connections.js", ["--without", "inference", "--check"]],
     ["computed-modules.js", ["--without", "inference"]],
     ["other-ws.js", ["--without", "inference,sharing", "--allow-code-from-disk"]],
+    ["full-stack.js", ["--without", "inference"]],
+    ["promise-order.js", ["--without", "inference"]],
+    ["promise-order.js", ["--without", "parts"]],
     ["slow-peers.js", ["--without", "inference"]],
     ["added-names.js", ["--without", "inference"]],
     ["descriptors.js", ["--without", "inference"]],
+    ["native-environment.js", ["--without", "inference"]],
+    ["native-environment.js", ["--without", "parts"]],
     ["intervals.js", ["--without", "inference"]],
     ["intervals.js", ["--without", "parts"]],
     ["workers.js", ["--without", "inference"]],
@@ -46,7 +52,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       const expected = await run(bunExe(), source, name);
       expect({ name, ...expected }).toEqual({ name, stdout: expect.stringMatching(/./), stderr: "", exitCode: 0 });
       // Its connections alone take a fifth of the room that it leaves, and such growth costs clients.
-      const setting = name === "moreThanTheHeapHolds" ? ["env", "BUN_STATIC_KEEP_CLIENTS=1"] : [];
+      const setting = name === "moreThanTheHeapHolds" ? [...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1"] : [];
       expect({ name, ...(await run(...setting, output, name)) }).toEqual({ name, ...expected });
     }
   });
@@ -58,6 +64,80 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     expect(built).toMatchObject({ exitCode: 0 });
     return await run("env", ...variables, output);
   }
+
+  test.skipIf(isASAN)("a reload frees the bodies of the old routes", async () => {
+    const text = `const routes = size => ({ "/": new Response(Buffer.alloc(size, 1)) });
+      const server = Bun.serve({ port: 0, routes: routes(3e8) });
+      await Bun.sleep(1);
+      server.reload({ routes: routes(1) });
+      const isFree = () => (Bun.gc(true), process.memoryUsage.rss() < 2e8);
+      for (let n = 0; n < 100 && !isFree(); n++) await Bun.sleep(200);
+      (console.log(isFree()), server.stop());`;
+    expect(await printed(text, ["--without", "inference"])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  test("an await that never ends does not wait for a cancelled download", async () => {
+    const text = `const pull = controller => controller.enqueue(new Uint8Array(1e5));
+      const server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ pull })) });
+      const reader = (await fetch(server.url)).body.getReader();
+      (await reader.read(), await reader.cancel(), await server.stop(true));
+      const start = performance.now();
+      process.on("exit", () => console.log(performance.now() - start < 3000));
+      await new Promise(() => {});`;
+    expect(await printed(text, ["--without", "inference"])).toMatchObject({ stdout: "true\n", exitCode: 13 });
+  });
+
+  test("the statistics of another cache do not start the engine", async () => {
+    const text = `const cache = { getCacheStats: () => 1 };
+      using server = Bun.serve({ port: 0, fetch: () => Response.json(cache.getCacheStats()) });
+      console.log(await (await fetch(server.url)).text());`;
+    expect(await printed(text, ["--without", "inference"], "BUN_STATIC_STATS=1")).toEqual({
+      stdout: "1\n",
+      stderr: expect.not.stringContaining("starting the engine"),
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    `import { setDefaultResultOrder } from "node:dns/promises";
+    import http from "node:http";`,
+    `const { setDefaultResultOrder } = await import("dns");
+    const { default: http } = await import("http");`,
+    `const { setDefaultResultOrder } = require("node:dns").promises;
+    const http = (require("node:https"), require("node:_http_agent"));`,
+  ])("a module from the disk sets defaults after %s", async imports => {
+    using directory = tempDir("bun-static-found", {
+      "other.js": `${imports} setDefaultResultOrder("ipv6first"); http.globalAgent = new http.Agent({ maxSockets: 7 });`,
+    });
+    const text = `import dns from "node:dns";
+      import http from "node:http";
+      await import(process.env.OTHER);
+      console.log(dns.getDefaultResultOrder(), http.get({ port: 1 }).on("error", () => {}).agent.maxSockets);`;
+    const flags = ["--without", "inference", "--allow-code-from-disk"];
+    const result = await printed(text, flags, `OTHER=${directory}/other.js`);
+    expect(result).toEqual({ stdout: "ipv6first 7\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the statistics of Bun.dns count the lookups of fetch and of a WebSocket", async () => {
+    const text = `const server = Bun.serve({ port: 0, fetch: () => new Response() });
+      const count = () => console.log(Bun.dns.getCacheStats().totalCount);
+      (await fetch(server.url, { keepalive: false }), count());
+      (await new Promise(resolve => (new WebSocket(server.url).onerror = resolve)), count());
+      server.stop(true);`;
+    expect(await printed(text, ["--without", "inference"])).toEqual({ stdout: "1\n2\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    [`require("node:diagnostics_channel").subscribe("console.log", () => {});`, "publishes nothing"],
+    [`require("node:diagnostics_channel").tracingChannel("module.require").subscribe({});`, "publishes nothing"],
+    [`process.binding("http_parser").HTTPParser = class {};`, "a change to HTTPParser"],
+    [`import tls from "node:tls"; tls.TLSSocket.prototype.connect = null; require(process.argv[2]);`, "does not hold"],
+  ])("the build warns of %s", async (text, warning) => {
+    using directory = tempDir("bun-static-found", { "main.js": text });
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${directory}/main.js`, ...flags);
+    expect(built).toMatchObject({ stderr: expect.stringContaining(warning), exitCode: 0 });
+  });
 
   test("an import waits for its first use in a program that may sync it", async () => {
     const text = `import { syncBuiltinESMExports } from "node:module";
@@ -135,12 +215,12 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without=inference");
     expect(built).toMatchObject({ exitCode: 0 });
     for (const name of (await run(output)).stdout.trim().split(","))
-      expect({ name, ...(await run(output, name)) }).toEqual({
+      expect({ name, ...(await run(...FILLABLE, output, name)) }).toEqual({
         name,
         stdout: "goes on\n",
         stderr: /steady|gaps|unanswered/.test(name)
           ? ""
-          : expect.stringMatching(/^(warn: the heap is nearly full.*\n)*$/),
+          : expect.stringMatching(/^(warn: the (heap|memory) is nearly full.*\n)*$/),
         exitCode: 0,
       });
   });
@@ -160,7 +240,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     expect(built).toMatchObject({ exitCode: 0 });
     const names = ["response", "output", "unreadOutput"];
     const stdout = names.map(name => `${name} RangeError\n`).join("");
-    expect(await run("env", "BUN_STATIC_KEEP_CLIENTS=1", output, ...names)).toEqual({
+    expect(await run(output, "output")).toEqual({ stdout: "output RangeError\n", stderr: "", exitCode: 0 });
+    expect(await run(...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1", output, ...names)).toEqual({
       stdout,
       stderr: "",
       exitCode: 0,

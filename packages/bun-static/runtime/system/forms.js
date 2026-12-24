@@ -2,7 +2,7 @@
 // Spelled: FormData\b
 
 // prettier-ignore
-const { IN_ENGINE, OURS, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes, checkGrowth } = require("./interfaces");
+const { IN_ENGINE, OURS, constructInEngine, callInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes, checkGrowth } = require("./interfaces");
 const { usvString, iteratorClass, forEachEntry } = require("./records");
 const { NO_TYPE, newType, Part, partOfBytes } = require("./contents");
 
@@ -81,10 +81,11 @@ class FormData {
   }
   #makeReal() {
     const [real, list] = [constructInEngine(FormData, FormData, []), this.#list];
+    const append = (...args) => callInEngine("FormData", "append", real, args);
     for (let n = 0; n < list.length; n += 2) {
       const value = list[n + 1];
-      if (typeof value === "string" || value.file) real.append(list[n], shown(value));
-      else real.append(list[n], require("./blobs").realBlobOf(value.part), value.name);
+      if (typeof value === "string" || value.file) append(list[n], shown(value));
+      else append(list[n], require("./blobs").realBlobOf(value.part), value.name);
     }
     return ((this.#list = this.#positions = undefined), withOwnProperties(real, this));
   }
@@ -141,7 +142,7 @@ class FormData {
       return [name, all.length > 1 ? all : all[0]];
     };
     const out = Object.fromEntries(Array.from(positionsIn(list), valueOf));
-    return Object.defineProperty(out, Symbol.toStringTag, { value: "FormData", configurable: true });
+    return Object.defineProperty(out, Symbol.toStringTag, { __proto__: null, value: "FormData", configurable: true });
   }
   get length() {
     return this.#list.length / 2;

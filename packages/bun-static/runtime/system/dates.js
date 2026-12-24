@@ -65,7 +65,9 @@ function callMethod(time, name, ...given) {
   if (!isLocal) return words.join(" ");
   const minutes = Math.trunc(offset / 6e4);
   const day = `${words[0].slice(0, 3)} ${words[2]} ${words[1]} ${words[3]}`;
-  const clock = `${words[4]} GMT${minutes < 0 ? "-" : "+"}${digits(Math.trunc(minutes / 60), 2)}${digits(minutes % 60, 2)} (${$sys.icuZoneAt(hostZone(), time, false, true)})`;
+  const zoneName = $sys.icuZoneAt(hostZone(), time, false, true);
+  if (zoneName === undefined) return;
+  const clock = `${words[4]} GMT${minutes < 0 ? "-" : "+"}${digits(Math.trunc(minutes / 60), 2)}${digits(minutes % 60, 2)} (${zoneName})`;
   return name === "toString" ? `${day} ${clock}` : name === "toDateString" ? day : clock;
 }
 

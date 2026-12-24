@@ -14,6 +14,7 @@
 #include <wtf/text/CString.h>
 
 struct us_loop_t;
+struct us_socket_t;
 
 namespace Bun::StaticTier::Natives {
 
@@ -177,7 +178,7 @@ template<typename T> struct Handles {
 using Offer = Function<JSC::JSValue(JSC::JSGlobalObject*)>;
 inline uint64_t offer(Offer&& make) { return Handles<Offer>::add(std::make_unique<Offer>(WTF::move(make))); }
 
-#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Threads) X(Foreign)
+#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Input) X(Threads) X(Foreign)
 #define X(area)                    \
     namespace area {               \
     std::span<const Native> all(); \
@@ -203,8 +204,33 @@ inline double callBack(std::span<const Value> values, Arguments lent = {}) { ret
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
 
+namespace Memory {
+struct Level {
+    // In bytes. Memory is short once the first is below the second.
+    int64_t left, reserve;
+    // Whether this process ends if nothing is left.
+    bool isFatal;
+    // Of what is used: the part that is not this process's, and the part of that in the buffers of sockets.
+    int64_t others { 0 }, queued { 0 };
+};
+// Takes the bytes that are about to be used.
+Level measure(int64_t coming = 0);
+// Memory of its own that the kernel lists as shared.
+inline int64_t sharedBytes;
+// Whether it is time to measure again.
+bool isStale();
+// See pressure.h.
+inline const struct Runtime {
+    Level (*levelOfHeap)();
+    void (*check)();
+    void (*relieve)();
+}* runtime;
+}
 namespace Loop {
 void start();
+// See StaticAdmission.h. The second is for each turn of the loop, and may collect.
+bool admitsClient(int listener);
+void reviewAdmission();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
@@ -232,6 +258,9 @@ inline bool hasAccepted;
 // The descriptors of its clients, and the loop that has those of Bun.serve.
 inline BitVector* accepted;
 inline us_loop_t* serving;
+// The engine's, once that has listened.
+inline us_loop_t* servingInEngine;
+bool isClient(us_socket_t*);
 // Before it is closed, or something else may use it.
 inline int disownClient(int fd)
 {
@@ -239,7 +268,7 @@ inline int disownClient(int fd)
         accepted->clear(fd);
     return fd;
 }
-inline bool mayResetClients() { return (hasAccepted || serving) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
+inline bool mayResetClients() { return (hasAccepted || serving || servingInEngine) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
 enum class Clients {
     // Those whose output waits, and those that have sent most.
     Heaviest,
@@ -248,6 +277,13 @@ enum class Clients {
     All,
 };
 void resetClients(Clients);
+// Those that a listener has not accepted yet.
+unsigned queuedClients(int listener);
+// Roughly what a client has sent since it last got something, including the bytes that are unread.
+uint64_t unansweredBytes(int fd, unsigned unread);
+// An eighth of those that have sent much without an answer or whose output waits, also of the engine's. Returns whether there were any.
+// HTTP/2 answers each part of an upload, so at the very end an answer does not spare a client.
+bool resetSomeClients(bool sparesAnswered);
 }
 namespace Files {
 // Whether this thread runs a job that was started while the main thread was serving.
@@ -278,6 +314,18 @@ extern "C" const char* Bun__StaticTier__workingDirectory();
 const char* directoryForProgram();
 // From now on another thread may change it.
 void shareDirectory();
+// Bun has its own copy of the environment, which "setenv" and "clearenv" do not reach. This one is only made before foreign code can run.
+inline char** keptEnvironment;
+inline void keepEnvironment()
+{
+    if (keptEnvironment)
+        return;
+    size_t count = 0;
+    while (environ && environ[count])
+        count++;
+    std::copy_n(environ, count, keptEnvironment = new char*[count + 1]());
+}
+ALWAYS_INLINE char** startupEnvironment() { return keptEnvironment ?: environ; }
 void finish();
 inline void (*closeDatabases)();
 size_t heapSize();
@@ -310,6 +358,16 @@ Value call(unsigned number, Arguments);
 std::string_view nameOf(unsigned number);
 void describe();
 
+namespace Input {
+// As "claimInput" and "lendInput" in runtime/open/system.js.
+JSC::JSValue claim(JSC::JSGlobalObject*);
+JSC::JSValue lend(JSC::JSGlobalObject*, JSC::JSValue getStream);
+// Its "$bunNativePtr".
+JSC::JSValue handleOf(JSC::JSValue stream);
+// Takes a new native stream, whether it is disturbed, and the chunks that come before its own. Returns its handle.
+JSC::JSValue continueStream(JSC::JSGlobalObject*, JSC::CallFrame*);
+}
+
 // The static event loop as a guest of the engine's. Times are milliseconds of the monotonic clock.
 namespace Guest {
 void join(JSC::JSGlobalObject*, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls);
@@ -327,12 +385,33 @@ enum News : unsigned {
     IsDraining = 128,
     // The program has returned in the middle of its turn, and goes on when the engine has run the ticks and the jobs.
     Pauses = 256,
+    // These four are the arguments of Bun__StaticTier__noteEnding.
+    HasFailed = 512,
+    HasPrintedError = 1024,
+    HasDrained = 2048,
+    IsCommonJS = 4096,
+    // The program has started the engine in a batch of tasks.
+    IsAmongTasks = 8192,
+    HasNewTasks = 16384,
+    // The tasks so far do not wait for the immediates.
+    HasPosted = 32768,
+    // The tasks are to run before the timeout that is due.
+    PutsTasksFirst = 65536,
+    // A poll has found what would come from another thread in Bun, and so may be older than a timeout that is due.
+    HasArrivals = 131072,
 };
+// StaticTurn in src/jsc/event_loop.rs.
+extern struct RestOfTurn {
+    uint8_t steps, refills;
+    uint32_t immediates;
+} restOfTurn;
 // Whether the outermost request comes straight from the engine's loop. Only that one may pause.
 extern bool isCalledByLoop;
 // Whether the engine runs the ticks and the jobs of such a pause.
 bool isPaused();
 void wakeAt(double due, unsigned news);
+// For a program without the system library. The function runs its first task. "isDue" is for all so far.
+void addTask(JSC::JSGlobalObject*, JSC::JSValue runTask, bool isDue);
 void finishJobs();
 // The program runs ticks, or jobs that have followed one.
 bool isDraining();

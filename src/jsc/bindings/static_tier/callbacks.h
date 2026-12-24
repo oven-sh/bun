@@ -65,7 +65,7 @@ template<B makes_object> OUTLINE V grouped(V source, V key_for, V) {
     if (makes_object && !*throwing && !is_text(key)) key = is_simple(key) ? P_V(to_string(key)) : helper(TO_KEY, key);
     if (UNLIKELY(*throwing)) return;
     V list = on_table(TABLE_GET, MAP_TABLE, groups, key, 0);
-    list ? part_push(list, item) : put_entry(groups, MAP_TABLE, key, array_of(item));
+    list ? part_push(list, item) : put_entry(groups, MAP_TABLE, key, array_of(item)) ?: too_long();
   });
   if (!makes_object || *throwing) return groups;
   V out = P_V(dyn_create(1)), t = FIELD(groups, 0);
@@ -82,11 +82,11 @@ constexpr auto part_group_in_map = group_by<false>, part_group_in_object = group
 
 // The guess is the built-in, above the address of the cell for that member of Array.prototype. If this holds, its shortcut cannot give up.
 INLINE B is_right_guess(u64 guess, V list) {
-  return UNTYPED(V, (u64)(R)guess) == guess >> 32 && is_usual(list) && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD + SEGMENT / 2;
+  return UNTYPED(V, (u64)(u32)guess) == guess >> 32 && is_usual(list) && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD + SEGMENT / 2;
 }
 // Each of these gets the guess in place of the callee, and n arguments.
 template<u32 n> OUTLINE V walk_unexpectedly(SIX) {
-  u64 cell = (R)f;
+  u64 cell = (u32)f;
   Key key = ((BuiltinCell*)cell)->key;
   if (UNTYPED(V, cell) == HOLE) look(REALM->array, key), fill_builtin_cell(cell);
   TAIL invoke_other<n>(key, self, FIRST(n));

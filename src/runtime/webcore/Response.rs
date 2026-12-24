@@ -72,6 +72,7 @@ impl bun_jsc::JsClass for Response {
     }
     fn from_js_direct(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, Self>> {
         js::from_js_direct(value)
+            .or_else(|| super::is_pristine_in_static_tier(*value).then(|| js::from_js(value))?)
     }
     fn to_js(self, global: &JSGlobalObject) -> JSValue {
         RefPtr::new(self).to_js(global)

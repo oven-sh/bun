@@ -9,7 +9,7 @@ export interface Test extends Pick<RunOptions, "test" | "children"> {
   ms: number;
   /** A hash of its snapshots. */
   snapshots?: number;
-  /** Its name is not the same in each run. */
+  /** Its name is not the same in each run, or has the text of a function, which a bundler prints anew. */
   isRenamed?: boolean;
 }
 export interface Reference {
@@ -27,7 +27,7 @@ const MAY_START_BUN = /bunExe|bunRun|execPath|argv|fork|cluster|child_process|"b
 export const hashOf = ({ snapshots }: Details) =>
   snapshots?.length ? Bun.hash.crc32(snapshots.join("\n")) : undefined;
 export const childrenOf = ({ scripts }: Reference, copies: Copies) =>
-  Object.entries(scripts).map(([key, [path, text]]) => copies.ofText(key, path, text, true));
+  Object.entries(scripts).map(([key, script]) => copies.ofChild(key, script));
 export async function forEach<T>(items: T[], atOnce: number, f: (item: T) => Promise<unknown>) {
   const left = items.values();
   async function work() {
@@ -50,7 +50,7 @@ export async function findReference(program: Program, plain: Tree, copies: Copie
     const first = await alone.run(program, { test, limit: LIMIT });
     if (first.error === "timed out") timeouts++;
     if (first.error) return reference.errors.push(first.error.slice(0, 150));
-    const isRenamed = (first.name ?? "") !== name || undefined;
+    const isRenamed = (first.name ?? "") !== name || name.includes("() =>") || undefined;
     const found = { test, name, ms: first.ms, snapshots: hashOf(first), isRenamed };
     if (found.snapshots && found.snapshots !== hashOf(await alone.run(program, { test, limit: LIMIT })))
       return reference.errors.push("its snapshots vary");

@@ -15,6 +15,7 @@ import { packSource } from "../source";
 import type { LiveTable } from "../stale";
 import { imageOf, progress, writeSymbols } from "../tools";
 import { TYPEOF } from "../types";
+import { BOX, HEAP_FIELDS } from "../words";
 import { placeDeclaration, positionAt } from "./annotations";
 import { B, BL } from "./arm64";
 import {
@@ -28,12 +29,13 @@ import {
   NOTES,
   PIECE,
   PROCEDURE,
+  SITES,
   type Assembled,
 } from "./assemble";
 import { DOUBTS } from "./doubts";
 import { FIXED_LINKS, type CompiledPart, type Front } from "./front";
 import { BUILT, SPARE, UNUSED } from "./groups";
-import { Island } from "./island";
+import { Island, spread } from "./island";
 import { countersFor, LeadTable } from "./leads";
 import { checkLinked, originalsOf } from "./linked";
 import { markOf, placeMatchers, type CompiledPattern, type LoweredMatchers, type Matchers } from "./matchers";
@@ -430,17 +432,19 @@ export class Linker {
     const variable = (value: number) => variables[variables.push(image.holds(image.array([value, 0]), "V")) - 1];
     const wordsOf = (x: number | string | string[]) =>
       typeof x === "object"
-        ? [Number(BigInt(x[0]) & 0xffffffffn), Number(BigInt(x[0]) >> 32n) + 1]
+        ? [Number(BigInt(x[0]) & 0xffffffffn), Number(BigInt(x[0]) >> 32n) + BOX / 2 ** 32]
         : [typeof x === "string" ? place(this.#numbers.get(x)!) : x, 0];
     const { graph } = this.front.outline;
     const cells = new Map<string, number>();
-    /** A "BuiltinCell" of dynamic.h, for an object of the prelude and keys. */
-    function cellOf(path: string[]): number {
+    /** A "BuiltinCell" of dynamic.h, for an object of the prelude and keys. The library has its own. */
+    function cellOf(isOfLibrary: number, ...path: string[]): number {
       const words = () =>
         path.length === 1
           ? [prelude(path[0]), 0]
-          : [4, 0, cellOf(path.slice(0, -1)), image.dynamicKey(path.at(-1)!), 0];
-      return cells.getOrInsertComputed(JSON.stringify(path), () => image.holds(image.array(words()), "V"));
+          : [4, 0, cellOf(isOfLibrary, ...path.slice(0, -1)), image.dynamicKey(path.at(-1)!), 0, isOfLibrary];
+      return cells.getOrInsertComputed(isOfLibrary + JSON.stringify(path), () =>
+        image.holds(image.array(words()), "V"),
+      );
     }
     this.#section("modules");
     // There is no module 0, so it has run.
@@ -557,7 +561,7 @@ export class Linker {
         ]);
         // See static_tier/idioms.h.
         const matcher = new Uint32Array(image.slice(list + 8, list + 12).buffer)[0] + 32;
-        image.words(matcher, 0, 2 ** 30 + (code?.[0] ?? 0));
+        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code?.[0] ?? 0));
         if (isUsed) this.#literals.set(code!, matcher);
         return list;
       },
@@ -568,7 +572,7 @@ export class Linker {
         for (let n = 0; n < words.length; n += 2) image.holds(at + 4 * n, "V");
         return at;
       },
-      B: path => cellOf(JSON.parse(path)),
+      B: cell => cellOf(+cell[0], ...JSON.parse(cell.slice(1))),
       c: site => image.array([-1, 0, 0, 0, image.dynamicKey(site.slice(site.indexOf(" ") + 1)), 0]),
       // They overlap. An entry of another column differs in the bits of its shape above the position, and so is a miss.
       K: () => {
@@ -674,7 +678,7 @@ export class Linker {
       groups.push(mark ? this.#searched(mark) : UNUSED);
     });
     order.sort((a, b) => this.#placeOf(groups[b]) - this.#placeOf(groups[a]));
-    const { code, live, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
+    const { code, live, sites, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
     if (prelude.original) {
       const placed = new Set(order);
       const originals = originalsOf(prelude.original, names, starts, RUNTIME.CODE).filter((_, n) => placed.has(n));
@@ -687,7 +691,7 @@ export class Linker {
     const common = starts[order.find(n => this.#isCommon(groups[n]))!];
     const likely = starts[order.find(n => this.#isLikely(groups[n]))!];
     const used = starts[order.find(n => groups[n] < BUILT)!];
-    return { code, live, starts, common, likely, used, symbols: order.map(n => [starts[n], names[n]] as const) };
+    return { code, live, sites, starts, common, likely, used, symbols: order.map(n => [starts[n], names[n]] as const) };
   }
   /** Those that have all of their addresses by now. Shapes get theirs last. */
   #assemble() {
@@ -753,7 +757,7 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare, ...zones } = this.#join(inferred.code, inferred.live, gathered, traces);
+    const { code, notes, symbols, rare, ...zones } = this.#join(inferred.code, inferred.live, inferred.sites, gathered, traces);
     const coldReads = this.#coldReads;
     this.#readCodeSparingly(inferred, zones);
     this.#readDataSparingly(matchers, fields.atoms);
@@ -773,6 +777,7 @@ export class Linker {
         compresses: +!this.front.options.without?.includes("compression"),
         compresses_at_work: +!this.front.options.without?.includes("cold"),
         aids_patterns: +!this.front.options.without?.includes("automata"),
+        ...HEAP_FIELDS,
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         sleeps: +!!this.front.options.withDormancy,
@@ -787,6 +792,7 @@ export class Linker {
         code,
         notes,
         kinds: image.kinds(data.length),
+        sites: inferred.sites,
         live: inferred.live.finish(),
         quotes: Buffer.alloc(0),
         source: kept,
@@ -865,6 +871,7 @@ export class Linker {
     return {
       frames: this.#frames,
       modules: graph.length,
+      takesAllPrecautions: this.front.takesAllPrecautions,
       declared,
       zones: this.#profile && this.#savesPages ? this.#zones : [],
       unsteady: differing.flatMap(d => d.address || []),
@@ -927,7 +934,13 @@ export class Linker {
     }
     return all;
   }
-  #join(first: Buffer, live: LiveTable, { assembled, functions, leads, table }: Gathered, traces: FrameTable) {
+  #join(
+    first: Buffer,
+    live: LiveTable,
+    sites: number[],
+    { assembled, functions, leads, table }: Gathered,
+    traces: FrameTable,
+  ) {
     const [image, parts, checking] = [this.#image, this.#parts, !!this.front.options.check];
     // All that follows is by the number of a piece.
     const count = assembled.reduce((sum, { pieces }) => sum + pieces.length / COLUMNS - 1, 0);
@@ -984,6 +997,7 @@ export class Linker {
     let size = start;
     for (const n of order)
       size = (starts[n] = align(size, column(n, ALIGNMENT))) + column(n, COLUMNS + CODE) - column(n, CODE);
+    size = spread(starts, size);
     const island = new Island(starts, start, size, table.size, () =>
       assembled.reduce(
         (sum, { calls }) => calls.reduce((n, word) => n + +(word >= FIRST_PIECE), sum),
@@ -1049,6 +1063,8 @@ export class Linker {
       code.set(own.code.subarray(pieces[row + CODE], pieces[next + CODE]), at);
       for (let from = pieces[row + NOTES], to = noteStarts[n]; from < pieces[next + NOTES];)
         notes[to++] = own.notes[from++];
+      for (let site = pieces[row + SITES]; site < pieces[next + SITES]; site += 2)
+        sites.push(at + own.sites[site], own.sites[site + 1]);
       for (let call = pieces[row + CALLS]; call < pieces[next + CALLS]; call += 2) {
         const [end, callee, lead] = [at + calls[call], calls[call + 1], leadOfCall[call >> 1]];
         const target =
@@ -1087,9 +1103,19 @@ export class Linker {
       const [{ pieces, frames }, known] = [assembled[partOf[n]], functions[partOf[n]]];
       // The last addresses with a tail call, and with another frame that is left out. What remains of both is no tail call.
       let [tail, cut] = [0, 0];
+      const { reader } = described[n];
+      let innermost = reader;
+      traces.addReader(RUNTIME.CODE + starts[n], reader);
       for (let frame = pieces[rows[n] + FRAMES], end = pieces[rows[n] + COLUMNS + FRAMES]; frame < end; frame += 3) {
         const [address, number] = [RUNTIME.CODE + starts[n] + frames[frame], frames[frame + 1]];
-        const owner = number >= FIRST_FUNCTION && known[number - FIRST_FUNCTION]?.owner;
+        const f = number >= FIRST_FUNCTION ? known[number - FIRST_FUNCTION] : undefined;
+        // The program's code may be inlined in the library's, or the reverse.
+        if (f) innermost = f.reader;
+        if (innermost !== reader && (frame + 3 === end || frames[frame + 3] !== frames[frame])) {
+          traces.addReader(address - 1, innermost);
+          traces.addReader(address, (innermost = reader));
+        }
+        const owner = f?.owner;
         const isAdded = owner
           ? traces.addFrame(address, owner, frames[frame + 2])
           : number < FIRST_FUNCTION && traces.addFrame(address, ...SHORTCUT_FRAMES[number - 1]);

@@ -491,6 +491,10 @@ static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue re
     JSObject* object = result.getObject();
     if (object && !isSourcePhase && (object->inherits<JSModuleNamespaceObject>() || JSC::AOT::isModuleNamespace(object)))
         return JSValue::encode(object);
+    bool isStaticNamespace = object && !isSourcePhase && Bun__StaticTier__isNamespace(object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isStaticNamespace)
+        return JSValue::encode(object);
 
     bool isModule = object && isVMModule(globalObject, object);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1461,6 +1465,12 @@ static ALWAYS_INLINE bool isStaticTierWrapper(JSObject* object)
     return Bun__StaticTier__isWrapper(JSValue::encode(object));
 }
 
+// Empty unless the static tier can tell without running code.
+static JSValue peekAtWrapper(VM& vm, JSObject* wrapper, PropertyName name, decltype(Bun__StaticTier__peek)* peek)
+{
+    return name.isSymbol() ? JSValue() : JSValue::decode(peek(wrapper, JSValue::encode(jsOwnedString(vm, String(name.uid())))));
+}
+
 // Whether reading a property of an object may find more than its own ones and those of its prototypes.
 static bool interceptsReads(JSObject* object)
 {
@@ -1534,7 +1544,8 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
     bool isWrapper = isStaticTierWrapper(sandbox);
     PropertySlot getter(sandbox, isWrapper ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
-    bool isDeclaredOnSandbox = isWrapper ? getPropertySlotOfWrapper(globalObject, sandbox, propertyName, getter) : sandbox->getPropertySlot(globalObject, propertyName, getter);
+    JSValue dataFlags = isWrapper ? peekAtWrapper(vm, sandbox, propertyName, Bun__StaticTier__peekFlags) : JSValue();
+    bool isDeclaredOnSandbox = isWrapper ? (dataFlags && dataFlags.asNumber() >= 0) || getPropertySlotOfWrapper(globalObject, sandbox, propertyName, getter) : sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
 
     bool isDeclared = isDeclaredOnGlobalObject || isDeclaredOnSandbox;
@@ -1578,6 +1589,10 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
 
     while (true) {
         if (isStaticTierWrapper(object)) {
+            if (JSValue value = peekAtWrapper(vm, object, propertyName, Bun__StaticTier__peek)) {
+                slot.setValue(object, 0, value);
+                return true;
+            }
             JSObject* holder = findHolderFromWrapper(globalObject, object, propertyName);
             RETURN_IF_EXCEPTION(scope, false);
             if (!holder)

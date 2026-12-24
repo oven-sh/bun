@@ -2,7 +2,7 @@
 // Spelled: \b(Request|Response)\b
 
 // prettier-ignore
-const { OURS, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
+const { OURS, bytesIn, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
 const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, initOf } = require("./headers");
 const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
@@ -54,7 +54,7 @@ class Message {
   /** Only to be read. */
   currentFields() {
     if (!this.real || this.headers) return this.fields?.current();
-    return fieldsOfEngine(this.real.headers);
+    return fieldsOfEngine(readInEngine(this instanceof Reply ? "Response" : "Request", "headers", this.real));
   }
   get contentType() {
     return this.currentFields()?.get("content-type") ?? this.body.type;
@@ -77,39 +77,33 @@ class Message {
     return body.read(how, header ? typeOfHeader(header) : NO_TYPE, mayBeNull);
   }
   /** Makes the engine's object with the function, which takes the body and the headers. */
-  move(o, make) {
+  move(o, name, make) {
+    const headersOf = real => readInEngine(name, "headers", real);
     const { body, fields, headers } = this;
-    const [{ kind, isDisturbed }, isHeld] = [body, !body.isUsable];
-    const file = !fields && !isHeld && body.movableFile;
+    body.showFailure();
+    const { kind } = body;
+    const file = !fields && body.isUsable && body.movableFile;
     if (file) {
       // A server treats a file differently once there are headers.
       const real = (this.real = make(require("./blobs").realBlobOf(file.part)));
-      file.feed.makeReal = () => real.body;
+      file.feed.makeReal = () => readInEngine(name, "body", real);
       if (body.stream) $prelude.engine("list", body.stream);
       return withOwnProperties(real, o);
     }
-    // The engine takes no stream that is in use, and none has a type.
+    // No stream of the engine has a type.
     const own = kind === STREAM && body.type ? this.ensureFields() : fields;
     const pairs = own && !own.movedWith ? initOf(own) : undefined;
     const { stream, type } = body;
-    const real = (this.real =
-      isHeld && stream && !body.isForeign
-        ? require("./readable").whileUnclaimed(
-            stream,
-            () => make(stream, pairs),
-            () => usedUp(make("", pairs)),
-          )
-        : isHeld || isDisturbed
-          ? usedUp(make("", pairs))
-          : make(contentForEngine(body), pairs));
-    if (fields && pairs && type && !fields.has("content-type")) real.headers.delete("content-type");
+    const real = (this.real = withBodyInEngine(name, body, content => make(content, pairs)));
+    if (fields && pairs && type && !fields.has("content-type"))
+      callInEngine("Headers", "delete", headersOf(real), ["content-type"]);
     // The engine has a copy, and the two objects may be collected much later.
     if (kind === TEXT || kind === BYTES || kind === BLOB)
       this.body = Object.assign(new Body(USED), { mime: body.mime });
     // The engine then keeps showing this stream, even after it has taken its content.
-    if (stream) Reflect.get(real, "body");
+    if (stream) readInEngine(name, "body", real);
     if (fieldsIn(headers))
-      ($prelude.crossesAs(headers, () => moveHeaders(headers, real.headers)), $prelude.engine("list", headers));
+      ($prelude.crossesAs(headers, () => moveHeaders(headers, headersOf(real))), $prelude.engine("list", headers));
     return withOwnProperties(real, o);
   }
   /** For the engine's object. If the engine has the headers already, its constructor would only copy them. */
@@ -118,7 +112,14 @@ class Message {
     return real;
   }
 }
-const usedUp = real => (real.text(), real);
+function withBodyInEngine(name, body, make) {
+  const { kind, content, stream } = body;
+  // The engine's constructors take no stream that is in use.
+  if (!body.isUsable) return stream ? amended(make(null), stream) : usedUp(name, make(""));
+  if (kind !== FAILED || body.hasFailedStream) return make(contentForEngine(body));
+  return amended(make(null), body.asStream(), true, content);
+}
+const usedUp = (name, real) => (callInEngine(name, "text", real, []), real);
 function contentForEngine(body) {
   const { kind, content } = body;
   if (kind === STREAM || kind === FAILED) return body.asStream();
@@ -279,17 +280,25 @@ function makeRealResponse() {
   if (state.real) return state.real;
   const { status, statusText, method, url, redirected } = state;
   const { facts, sizeHint } = state.body;
-  return state.move(this, (body, headers) => {
-    const real = newInEngine("Response", body, { __proto__: null, statusText, headers, method });
+  return state.move(this, "Response", (body, headers) => {
+    const real = $prelude.engine("newResponse", body, statusText, headers, method);
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }
+let engineServes = false;
+const noteServerOfEngine = () => void (engineServes = true);
+/** A copy here would be copied again. */
+const isTooLargeToMove = body => $isObject(body) && (bytesIn(body) ?? $hugeBytes(body))?.length >= 2 ** 24;
 let stateOfResponse;
 class Response {
   #state;
   constructor(body = undefined, init) {
     if (body === OURS) this.#state = init;
-    else if (isBodyForEngine(body) || (init != null && !$isObject(init)))
+    else if (
+      (isBodyForEngine(body) && !$hugeBytes(body)) ||
+      (engineServes && isTooLargeToMove(body)) ||
+      (init != null && !$isObject(init))
+    )
       return constructInEngine(Response, new.target, [body, init]);
     else this.#state = newReply(body, init);
     $prelude.crossesAs(this, makeRealResponse);
@@ -380,7 +389,7 @@ function methodFrom(given) {
   return /^(delete|get|head|options|post|put)$/i.test(text) ? text.toUpperCase() : nameOf(text) ? text : "GET";
 }
 /** Undefined if it is not valid. */
-const hrefOf = text => URL.parse(text)?.href;
+const hrefOf = text => $prelude.hrefFor(text);
 
 class Query extends Message {
   #url;
@@ -514,7 +523,7 @@ function makeRealRequest() {
   const state = stateOfRequest(this);
   if (state.real) return state.real;
   const { url, method, redirect, signal, cache, mode, arrival } = state;
-  const real = state.move(this, (body, headers) => {
+  const real = state.move(this, "Request", (body, headers) => {
     const make = (...args) => newInEngine("Request", ...args);
     const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
     // A server may have got no host. An address is not checked if all else is from another request.
@@ -610,4 +619,4 @@ $provide("Request", Request);
 $provide("Response", Response);
 // prettier-ignore
 module.exports = { NULL, EMPTY, TEXT, BYTES, BLOB, STREAM, USED, FAILED, Request, Response, stateOfRequest, stateOfResponse, pristineState, isMessageOfEngine,
-  receivedRequest, receivedResponse, cloneAs, requestWithAnyURL, setURLOfResponse, arrivalOf, answerOf, bodyOf, knownMethod, methodFrom, choiceOf, fieldsOfOption };
+  receivedRequest, receivedResponse, cloneAs, requestWithAnyURL, setURLOfResponse, arrivalOf, answerOf, bodyOf, knownMethod, methodFrom, choiceOf, fieldsOfOption, noteServerOfEngine };

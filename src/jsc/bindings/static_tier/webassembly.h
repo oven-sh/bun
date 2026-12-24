@@ -219,7 +219,7 @@ static_assert((int)JSC::CallFrameSlot::codeBlock == 2 && (int)JSC::CallFrameSlot
 enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 
 // The results replace the arguments. A tail call may have moved the stack pointer, and them with it.
-[[gnu::naked, gnu::noinline]] static Outcome run_code(u64* words, u64 on_stack, const Row* row, void** frame) {
+NAKED Outcome run_code(u64* words, u64 on_stack, const Row* row, void** frame) {
 #if CPU(X86_64)
   ASSEMBLY("push %%rbp; mov %%rsp, %%rbp; push %%rbx; push %%r12; push %%r13; push %%r14; push %%r15; push %%rdi; push %%rsi; push %%rsi; mov %%rbp, (%%rcx);"
     "test %%rsi, %%rsi; jz 2f; 1: push 120(%%rdi, %%rsi, 8); dec %%rsi; jnz 1b;"
@@ -237,7 +237,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 #endif
 }
 // Returns from the function above.
-[[noreturn, gnu::naked, gnu::noinline]] static void leave_code(void* frame, i32 outcome) {
+[[noreturn]] NAKED void leave_code(void* frame, i32 outcome) {
 #if CPU(X86_64)
   ASSEMBLY("mov %%rdi, %%rbp; mov %%esi, %%eax;" LEAVE_FRAME);
 #else
@@ -245,7 +245,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 #endif
 }
 // The code of each function of JavaScript. It finds "call_import" in a member of the instance that the code does not use.
-[[gnu::naked, gnu::noinline]] static void imported_code(void) {
+NAKED void imported_code(void) {
 #if CPU(X86_64)
   asm("push %%rbp; mov %%rsp, %%rbp; sub $128, %%rsp; mov %%rsp, %%rax;" EACH_WORD(STORE_WORD)
     "mov %%rbx, %%rdi; mov 24(%%rbp), %%rsi; mov %%rsp, %%rdx; lea 48(%%rbp), %%rcx; call *%c0(%%rbx); mov %%rsp, %%rax;" EACH_WORD(LOAD_WORD) "leave; ret"
@@ -256,7 +256,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
     : : "i"(JSInstance::offsetOfModuleRecord()));
 }
 // As wasm_restore_frame_return. A tail call into another instance returns here.
-[[gnu::naked, gnu::noinline]] static void restore_frame(void) {
+NAKED void restore_frame(void) {
 #if CPU(X86_64)
   ASSEMBLY("mov 16(%%rbp), %%rbx;" LOAD_MEMORY "mov 8(%%rbp), %%r10; mov (%%rbp), %%rbp; jmp *%%r10");
 #else
@@ -347,7 +347,7 @@ INLINE V call_export(SIX) {
   const Type& type = *row.type;
   if (UNLIKELY(type.has_vectors || is_stack_low())) return throw_trap(type.has_vectors ? Trap::TypeErrorInvalidValueUse : Trap::StackOverflow);
   u64 few[FIRST_ON_STACK], *words = UNLIKELY(type.on_stack) ? (u64*)__builtin_alloca(8 * (FIRST_ON_STACK + type.on_stack)) : few;
-  u32 count = state.call;
+  u32 count = argument_count();
   const V first[] = { a, b, c, d }, *args = count > 4 ? state.arguments : first;
   // A conversion may change the list that has the arguments.
   for (u32 n = 0; auto at : type.parameters) words[at.word] = n < count ? UNTYPED(V, args + n++) : 0;
@@ -469,20 +469,9 @@ static void set_pointers(const void** pointers) {
 
 // The executable
 
-// Of what the system has loaded, or 0.
-static u64 offset_in_file(const void* address) {
-  u64 found = (u64)address;
-  dl_iterate_phdr([](dl_phdr_info* executable, size_t, void* found) {
-    u64 at = std::exchange(*(u64*)found, 0) - executable->dlpi_addr;
-    for (auto& segment : std::span(executable->dlpi_phdr, executable->dlpi_phnum))
-      if (segment.p_type == PT_LOAD && at - segment.p_vaddr < segment.p_filesz) *(u64*)found = segment.p_offset + at - segment.p_vaddr;
-    return 1;
-  }, &found);
-  return found;
-}
 static std::span<const u8> embedded_file(P path) {
   std::pair<const u8*, size_t> found {};
-  Bun__StaticWasm__file((const u8*)DATA(path), LEN(path), &found);
+  Bun__StaticWasm__file((const u8*)BYTES_OF(path), LEN(path), &found);
   return { found.first, found.second };
 }
 // The engine would take a fault in its own mapping of the code for one of its instances.
@@ -660,7 +649,7 @@ static i64 wasm_find_module(P bytes, u32 size, P path, P digest) {
   u64 offset = offset_in_file(file.data());
   if (!offset || file.size() != size) return -1;
   auto source = world->file.subspan(offset, file.size());
-  if (!read_source(source, [&](auto part, u64 at) { return !memcmp(part.data(), DATA(bytes) + at, part.size()); })) return -1;
+  if (!read_source(source, [&](auto part, u64 at) { return !memcmp(part.data(), BYTES_OF(bytes) + at, part.size()); })) return -1;
   if (auto known = world->modules.findIf([&](auto& module) { return module.source.data() == source.data(); }); known != notFound) return known;
   // It has no functions of its own.
   if (!LEN(digest)) return world->modules.append({ nullptr, source }), world->modules.size() - 1;
@@ -676,7 +665,7 @@ static void copy_source(P to, u32 module, u64 from, u64 count) {
   RELEASE_ASSERT(from + count <= source.size());
   read_source(source.subspan(from, count), [&](auto part, u64 at) { return !!memcpy(to + at, part.data(), part.size()); });
 }
-static void wasm_read_source(P bytes, u32 module) { copy_source(DATA(bytes), module, 0, LEN(bytes)); }
+static void wasm_read_source(P bytes, u32 module) { copy_source(BYTES_OF(bytes), module, 0, LEN(bytes)); }
 static void wasm_leave_source(u32 module) { drop_pages(world->modules[module].source); }
 // From the kinds of the parameters, a colon, and those of the results. Returns its number.
 static i64 wasm_new_type(P text) {
@@ -730,21 +719,21 @@ static B wasm_init_memory(P record, u32 to, u32 module, u32 from, u32 count) {
 static B wasm_open_window(P record, P window, u32 pages) {
   u64 size = pages * WASM_PAGE, count = size / PAGE, step = MAX_SYSTEM_PAGE / PAGE;
   // Enough for the largest memory, which has two windows while it grows. The other addresses are for objects.
-  if (!world->window_bytes.allows(size, (HEAP_END - HEAP) * 3 / 8) || !has_room(size + MAX_SYSTEM_PAGE)) return false;
+  if (!world->window_bytes.allows(size, (HEAP_END - HEAP) * 5 / 12) || !makes_room(size + MAX_SYSTEM_PAGE)) return false;
   u64 start = roundUpToMultipleOf(step, find_pages(count + step - 1));
   state.used_pages -= count, pages_since_rest -= count, until_collection += size;
   claim_pages(start, start, start + count, true), state.pages[start].is_bytes = true;
-  for (u64 n = start; n < start + count; n++) blank_pages[n] = true;
+  for (u64 n = start; n < std::min(start + count, LOWER_PAGES); n++) blank_pages[n] = true;
   world->windows.append(start * PAGE), world->window_bytes.used += size;
   if (!alias(thing_of<Memory>(record).base, PAGE_START(start), size)) return end_alias(PAGE_START(start), size), false;
-  return set_data(window, PAGE_START(start)), EXTRA(window) = OWNS_DATA, true;
+  return set_bytes(window, 0, PAGE_START(start), OWNS_BYTES), true;
 }
 // Its pages would count twice. They stay mapped, since native code may still write there.
-static void wasm_leave_window(P window) { madvise(DATA(window), size_of_cell(P_R(DATA(window))), MADV_DONTNEED); }
+static void wasm_leave_window(P window) { madvise(BYTES_OF(window), size_of_cell(P_R(BYTES_OF(window))), MADV_DONTNEED); }
 static void wasm_show_memory(P record, P window, P bytes) {
   u64 size = thing_of<Memory>(record).size;
-  RELEASE_ASSERT(size <= size_of_cell(P_R(DATA(window))) && size <= MAX_BYTES);
-  *(Sequence*)bytes = Sequence { { HEADER(bytes) }, size, P_R(DATA(window)), 0 };
+  RELEASE_ASSERT(size <= size_of_cell(P_R(BYTES_OF(window))) && size <= MAX_BYTES);
+  set_bytes(bytes, size, BYTES_OF(window), 0);
 }
 
 // It is empty, but has room for so many functions in its block. That is where the code expects those of a table that cannot grow.

@@ -19,6 +19,7 @@ function __addModule(path, imports, awaits, make, link, run) {
     isGone: false,
     isEmpty: false,
     hasRun: false,
+    isAskedFor: false,
     error: undefined,
     walk: 0,
     index: 0,
@@ -271,11 +272,13 @@ function __loadInside(n) {
     [__tasks, __isSync] = [outer, wasSync];
   }
 }
-async function __loadInSteps(n, gated) {
+async function __loadInSteps(n, gated, own) {
   if (__tasks && !__isSync) await 0;
   const outcome = __loadRoot(n, () => __isSync && __evaluate(n, gated));
   await __whenLoaded(outcome);
-  (__outcomeOf(outcome), __evaluate(n, gated));
+  __outcomeOf(outcome);
+  if (LEADS && __isInDoubt(own)) for (let job = 0; job < 256; job++) await 0;
+  LEADS ? __evaluateFor(own) : __evaluate(n, gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }
@@ -300,12 +303,13 @@ function __visit(n, stack, gated) {
   m.status = EVALUATING;
   m.index = m.ancestor = ++__visits;
   stack.push(n);
-  for (const k of m.imports) {
+  for (const k of DEFERS ? __prerequisites(n) : m.imports) {
     __visit(k, stack, gated);
     const other = __modules[__modules[k].root];
     if (other.hasFailed) throw other.error;
     if (other.ancestor < m.ancestor && stack.includes(k)) m.ancestor = other.ancestor;
-    if (AWAITS && other.order && !gated.includes(k)) (m.pending++, other.parents.push(n));
+    if (AWAITS && other.order && !gated.includes(k) && !(LEADS && gated.includes(other.root)))
+      (m.pending++, other.parents.push(n));
   }
   if (AWAITS && (m.pending || m.awaits)) m.order = ++__visits;
   if (!m.pending) __run(m);
@@ -320,9 +324,116 @@ function __run(m) {
   m.run = undefined;
   if (run) run();
 }
+/** The modules that have begun to await, by the promises of their bodies. */
+var __bodies = new Map();
+var __noteBody = (m, promise) => (__bodies.set(promise, __modules.indexOf(m)), promise);
+var __isUnderWay = n => __modules[n].order > 0 && !__modules[n].pending;
+/** How many import()s have been called, and the number of the latest that got to its modules. */
+var __asked = 0;
+var __arrived = 0;
+/** The referrer is listed first, and then the modules that seem to wait for the import(). */
+function __newRequest(n, listed) {
+  const referrer = listed.length > 0 && __modules[listed[0]].order > 0 ? listed[0] : -1;
+  return {
+    n,
+    referrer,
+    guessed: listed.slice(1),
+    number: ++__asked,
+    promise: undefined,
+    since: 0,
+    end: 0,
+    races: false,
+  };
+}
+function __waitingFor({ promise, guessed }, watches) {
+  const [leads, found] = [__later.leadsOf?.(promise, watches), []];
+  if (watches) __patience -= (leads?.length ?? 0) + 8;
+  if (leads) for (const lead of leads) if (__bodies.has(lead)) found.push(__bodies.get(lead));
+  if (!leads || leads.includes(promise)) for (const n of guessed) if (__isUnderWay(n)) found.push(n);
+  return found;
+}
+function __withParents(modules) {
+  const found = new Set(modules);
+  for (const n of found) for (const k of __modules[n].parents) found.add(k);
+  return found;
+}
+/** An import() waits neither for a referrer that was pending, nor for the modules that wait for it. */
+function __gatedBy(own) {
+  const gated = __withParents(__waitingFor(own, false));
+  return own.referrer >= 0 && __modules[own.referrer].root === own.referrer ? gated.add(own.referrer) : gated;
+}
+/** Whether it would wait for a module that only seems to wait for it. Bun reads files meanwhile, so that one gets some more jobs. */
+function __isInDoubt(own) {
+  if (__modules[own.n].status >= EVALUATING || !own.guessed.some(__isUnderWay)) return false;
+  const [gated, reached] = [__gatedBy(own), new Set([own.n])];
+  for (const k of reached) {
+    const m = __modules[k];
+    if (gated.has(k) || gated.has(m.root)) continue;
+    if (m.order && own.guessed.includes(k)) return true;
+    if (m.status < EVALUATING || __modules[m.root].order) for (const next of m.imports) reached.add(next);
+  }
+  return false;
+}
+
+// In Bun, it depends on the time that files take whether a module awaits an import() early enough. Here it is never too late.
+
+/** The import()s that wait for their modules, and how much work may go into looking at them again. */
+var __watched = new Set();
+var __patience = 0;
+var __isWatching = false;
+function __evaluateFor(own) {
+  own.races = __asked > own.number || __arrived + 1 !== own.number;
+  __arrived = Math.max(__arrived, own.number);
+  own.since = __visits;
+  __evaluate(own.n, __modules[own.n].status < EVALUATING ? [...__gatedBy(own)] : []);
+  own.end = __visits;
+  const root = __modules[__modules[own.n].root];
+  if (!root.order) return;
+  // A guess is not enough to undo what another import() has decided.
+  if (own.end === own.since) own.guessed = [];
+  // Of a crowd that asks for the same modules, most are only looked at once.
+  if (own.end > own.since || __watched.size < 256) {
+    __patience = __watched.size ? __patience + 1024 : 1 << 18;
+    __watched.add(own);
+    root.waiters.push(() => void __watched.delete(own));
+  }
+  if (!__isWatching) __followLeads();
+  __untie(own);
+}
+async function __followLeads() {
+  __isWatching = true;
+  for (let next; (next = __later.nextLead?.());) {
+    await next;
+    for (const own of __watched) {
+      if (__patience <= 0) break;
+      __untie(own);
+    }
+  }
+}
+/** Whether Bun might have begun the one module before an import() came to the other. */
+function __mightSkip(k, parent, isWaiting) {
+  for (const { since, end, races } of __watched)
+    if (parent.order > since && parent.order <= end) return __modules[k].order <= since || (races && isWaiting);
+  return false;
+}
+function __untie(own) {
+  const [waiting, freed] = [__waitingFor(own, true), []];
+  if (!waiting.length) return;
+  const [above, below] = [__withParents(waiting), new Set([__modules[own.n].root])];
+  for (const n of below) {
+    __patience -= above.size;
+    for (const k of above) {
+      const { parents } = __modules[k];
+      if (!parents.includes(n)) continue;
+      if (!__mightSkip(k, __modules[n], waiting.includes(k))) below.add(k);
+      else while (parents.includes(n)) (parents.splice(parents.indexOf(n), 1), freed.push(n));
+    }
+  }
+  __release(freed);
+}
 /** The body of a module that awaits. */
 var __awaiting = (n, body) => () =>
-  void body().then(
+  void (LEADS ? __noteBody(__modules[n], body()) : body()).then(
     () => __fulfill(__modules[n]),
     error => __reject(__modules[n], error),
   );
@@ -330,7 +441,9 @@ var __awaiting = (n, body) => () =>
 var __resumed = [];
 var __soon = job => void (__requiring ? __resumed.push(job) : Promise.resolve().then(job));
 /** A body that yields what it awaits. Under a `require`, Bun does not wait for a promise that has settled. */
-var __stepping = (n, body) => () => __step(__modules[n], body(), false, undefined);
+var __stepping = (n, body) => () => __goOn(__modules[n], body(), false, undefined);
+var __goOn = (m, steps, throws, value) =>
+  LEADS ? __noteBody(m, __step(m, steps, throws, value)) : __step(m, steps, throws, value);
 async function __step(m, steps, throws, value) {
   for (;;) {
     try {
@@ -343,7 +456,7 @@ async function __step(m, steps, throws, value) {
     const status =
       __requiring && value instanceof Promise && value.constructor === Promise ? Bun.peek.status(value) : "pending";
     if (status === "rejected") value.catch(() => {});
-    if (status !== "pending") return __soon(() => __step(m, steps, status === "rejected", Bun.peek(value)));
+    if (status !== "pending") return __soon(() => __goOn(m, steps, status === "rejected", Bun.peek(value)));
     try {
       ((value = await value), (throws = false));
     } catch (error) {
@@ -369,8 +482,11 @@ function __reject(m, error) {
 function __fulfill(m) {
   if (m.hasFailed) return;
   __settle(m);
+  __release(m.parents);
+}
+function __release(parents) {
   const ready = [];
-  __gather(m, ready);
+  __gather(parents, ready);
   for (const next of ready.sort((a, b) => a.order - b.order))
     try {
       if (next.hasFailed) continue;
@@ -380,12 +496,12 @@ function __fulfill(m) {
       __reject(next, error);
     }
 }
-function __gather(m, ready) {
-  for (const k of m.parents) {
+function __gather(parents, ready) {
+  for (const k of parents) {
     const parent = __modules[k];
     if (parent.hasFailed || __modules[parent.root].hasFailed || --parent.pending) continue;
     ready.push(parent);
-    if (!parent.awaits) __gather(parent, ready);
+    if (!parent.awaits) __gather(parent.parents, ready);
   }
 }
 function __completion(n) {
@@ -396,13 +512,85 @@ function __completion(n) {
   });
 }
 
+// A deferred module is loaded and linked like any other. It runs when its namespace is first used, except for what awaits.
+
+/** The imports of a module that defers some, with the complements of those. */
+var __phases = new Map();
+function __prerequisites(n) {
+  if (!__phases.has(n)) return __modules[n].imports;
+  const found = [];
+  for (const k of __phases.get(n)) k < 0 ? __findAwaiting(~k, found, ++__walks) : found.includes(k) || found.push(k);
+  return found;
+}
+var __hasFinished = m => m.status === EVALUATED && !__modules[m.root].order;
+function __findAwaiting(n, found, walk) {
+  const m = __modules[n];
+  if (m.walk === walk || m.status === EVALUATING || __hasFinished(m)) return;
+  m.walk = walk;
+  if (!m.awaits) for (const k of m.imports) __findAwaiting(k, found, walk);
+  else if (!found.includes(n)) found.push(n);
+}
+function __canRunNow(n, walk) {
+  const m = __modules[n];
+  if (m.walk === walk || __hasFinished(m)) return true;
+  m.walk = walk;
+  return m.status === LINKED && !m.awaits && m.imports.every(k => __canRunNow(k, walk));
+}
+function __evaluateDeferred(n) {
+  if (__hasFinished(__modules[n]) && !__modules[n].hasFailed) return;
+  if (!__canRunNow(n, ++__walks)) throw new TypeError("Unable to synchronously evaluate deferred module");
+  __evaluate(n, []);
+}
+function __importDeferred(n, namespace) {
+  const own = LEADS && __newRequest(n, []);
+  const promise = __loadDeferred(n, namespace, own);
+  if (LEADS) own.promise = promise;
+  return promise;
+}
+async function __loadDeferred(n, namespace, own) {
+  for (let job = 0; job < 8; job++) await 0;
+  if (NESTS) {
+    const outcome = __loadRoot(n, () => {});
+    (await __whenLoaded(outcome), __outcomeOf(outcome));
+  } else __finishLoad(__startLoad(n, false));
+  if (__modules[n].hasFailed) throw __modules[n].error;
+  const awaiting = [];
+  __findAwaiting(n, awaiting, ++__walks);
+  await Promise.all(awaiting.map(k => (LEADS ? __evaluateFor({ ...own, n: k }) : __evaluate(k, []), __completion(k))));
+  return __deferred(n, namespace);
+}
+var __deferredNamespaces = new Map();
+function __deferred(n, namespace) {
+  if (__deferredNamespaces.has(n)) return __deferredNamespaces.get(n);
+  const members = Object.create(null);
+  for (const name of Object.getOwnPropertyNames(namespace()))
+    if (name !== "then") Object.defineProperty(members, name, { get: () => namespace()[name], enumerable: true });
+  const [target, traps] = __exoticParts(members, "Deferred Module");
+  for (const name of ["get", "has", "ownKeys", "getOwnPropertyDescriptor", "defineProperty", "deleteProperty"]) {
+    const trap = traps[name] ?? Reflect[name];
+    traps[name] = (_, key, more) => (
+      typeof key === "symbol" || key === "then" || __evaluateDeferred(n),
+      trap(target, key, more)
+    );
+  }
+  return __deferredNamespaces.set(n, new Proxy(target, traps)).get(n);
+}
+
 /** The one that has run one of its imports and has yet to evaluate. The others wait, so that the files of two graphs do not mix. */
 var __leadingLoad;
 /** How many ES modules are being required. */
 var __requiring = 0;
-var __loadLater = (n, gated) => (NESTS ? __loadInSteps(n, gated) : __loadInLevels(n, gated));
+function __loadLater(n, gated) {
+  const outer = CONTEXTS && __later.swapContext?.(undefined);
+  const own = LEADS && __newRequest(n, gated);
+  if (NESTS) __modules[n].isAskedFor ||= __requiring > 0;
+  const promise = NESTS ? __loadInSteps(n, gated, own) : __loadInLevels(n, gated, own);
+  if (LEADS) own.promise = promise;
+  if (CONTEXTS) __later.swapContext?.(outer);
+  return promise;
+}
 /** This takes as many jobs as it does in an executable of AOT. */
-async function __loadInLevels(n, gated) {
+async function __loadInLevels(n, gated, own) {
   const load = __startLoad(n, false);
   const isUnderRequire = __requiring > 0;
   let jobs = 4;
@@ -426,9 +614,15 @@ async function __loadInLevels(n, gated) {
   while (__leadingLoad && __leadingLoad !== load) await 0;
   __leadingLoad = undefined;
   __finishLoad(load);
-  __evaluate(n, gated);
+  if (LEADS && __isInDoubt(own)) for (let job = 0; job < 256; job++) await 0;
+  LEADS ? __evaluateFor(own) : __evaluate(n, gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
+}
+/** `copy` takes the members that the program may replace. */
+async function __importBuiltin(copy) {
+  await 0;
+  copy();
 }
 function __loadNow(n) {
   if (__modules[n].status < LINKED) NESTS ? __loadInside(n) : __finishLoad(__startLoad(n, true));
@@ -475,12 +669,18 @@ function __tooEarly(name) {
 /** In the place of an import that is assigned. */
 var __readOnly = Object.freeze({ value: undefined });
 var __isObject = value => (typeof value === "object" && value !== null) || typeof value === "function";
+/** A function with such a name sees what the program has put in the place of a built-in. */
+var __copyForCaller = (to, from, key) => (to[key] = from[key]);
 /** What an import finds in the exports of a CommonJS file. */
 function __exportsOf(exports, heedsMark) {
   const found = Object.create(null);
   found.default = exports;
   if (!__isObject(exports)) return found;
-  const isMarked = heedsMark && !Object.getOwnPropertyDescriptor(exports, "__esModule")?.get && exports.__esModule;
+  const isMarked =
+    heedsMark &&
+    !Object.getOwnPropertyDescriptor(exports, "__esModule")?.get &&
+    exports.__esModule &&
+    !(MARKS && __marked.includes(exports));
   const keys = Object.getOwnPropertyNames(exports);
   const isPlain = typeof exports === "object" && keys.every(key => !Object.getOwnPropertyDescriptor(exports, key)?.get);
   for (const key of keys) {
@@ -488,25 +688,33 @@ function __exportsOf(exports, heedsMark) {
     if (!member || key === (isMarked ? "__esModule" : "default")) continue;
     if (!isPlain && (key === "constructor" || (!member.enumerable && (isMarked || member.get)))) continue;
     try {
-      found[key] = exports[key];
+      __copyForCaller(found, exports, key);
     } catch {
       found[key] = undefined;
     }
   }
   return found;
 }
-/** The namespaces that have been required. */
+/** The namespaces that have been required, or that the program has marked. An import does not see that. */
 var __marked = [];
 var __mark = namespace => (__marked.includes(namespace) || __marked.push(namespace), namespace);
+function __setMark(value) {
+  if (value) __mark(this);
+  else if (__marked.includes(this)) __marked.splice(__marked.indexOf(this), 1);
+}
 var __aboveNamespaces = Object.create(null, {
   __esModule: {
     get() {
       return (MARKS && __marked.includes(this)) || undefined;
     },
+    set: SETS_MARKS ? __setMark : undefined,
   },
   [Symbol.for("nodejs.util.inspect.custom")]: {
     value() {
-      const copy = Object.assign(Object.create(Object.create(null)), (REFLECTS && __membersOf.get(this)) || this);
+      const copy = Object.assign(
+        Object.create(Object.create(null)),
+        ((REFLECTS || DEFERS) && __membersOf.get(this)) || this,
+      );
       return Object.defineProperty(copy, Symbol.toStringTag, { value: "Module" });
     },
   },
@@ -514,7 +722,16 @@ var __aboveNamespaces = Object.create(null, {
 /** The members are getters, or values that never change. */
 function __namespace(members) {
   if (REFLECTS) return __exotic(Object.setPrototypeOf(members, null));
-  return Object.defineProperty(members, Symbol.toStringTag, { value: "Module" });
+  // As "withoutFrost" of src/loader.ts.
+  if (ASKS_IF_FROZEN && Object.keys(members).length)
+    return Object.seal(Object.defineProperty(members, Symbol.toStringTag, { value: "Module", writable: true }));
+  return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
+}
+/** For a built-in module that may have more members than the build knows of. */
+function __grownNamespace(known, module) {
+  const added = Object.create(null);
+  for (const name of Object.keys(module)) if (!(name in known)) added[name] = module[name];
+  return __mergedNamespace(known, [added]);
 }
 /** A name that two of the `copies` have is ambiguous. Each of `known` says whether it is there, and reads it. */
 function __mergedNamespace(known, copies) {
@@ -537,14 +754,19 @@ function __copiedNamespace(copy) {
 var __membersOf = new Map();
 /** For a program that looks closely. */
 function __exotic(members) {
-  const target = Object.create(__aboveNamespaces, { [Symbol.toStringTag]: { value: "Module" } });
+  const [target, traps] = __exoticParts(members, "Module");
+  return new Proxy(target, traps);
+}
+function __exoticParts(members, tag) {
+  const target = Object.create(__aboveNamespaces, { [Symbol.toStringTag]: { value: tag } });
   const names = Object.keys(members).sort();
   for (const name of names) Object.defineProperty(target, name, { writable: true, enumerable: true });
   const refresh = key => void (key in members && (target[key] = members[key]));
   __membersOf.set(target, members);
-  return new Proxy(Object.preventExtensions(target), {
+  const traps = {
     get: (_, key, self) => (key in members ? members[key] : Reflect.get(target, key, self)),
-    set: () => false,
+    set: (_, key, value, self) =>
+      SETS_MARKS && key === "__esModule" && !(key in members) && (__setMark.call(self, value), true),
     ownKeys: () => [...names, Symbol.toStringTag],
     getOwnPropertyDescriptor: (_, key) => (refresh(key), Reflect.getOwnPropertyDescriptor(target, key)),
     defineProperty(_, key, wanted) {
@@ -552,7 +774,8 @@ function __exotic(members) {
       const changes = wanted.writable === false || ("value" in wanted && !Object.is(wanted.value, target[key]));
       return !(key in members && changes) && Reflect.defineProperty(target, key, wanted);
     },
-  });
+  };
+  return [Object.preventExtensions(target), traps];
 }
 
 // CommonJS
@@ -650,8 +873,10 @@ function __runsAs(n, form) {
   if (!__firstForms.has(n) || (__firstForms.get(n) === n && __modules[n].isGone)) __firstForms.set(n, form);
   return __firstForms.get(n) === form;
 }
+/** `gated` is null for `import.defer`. */
 function __importForm(n, gated) {
   if (FORMS) n = __importedForm(n);
+  if (DEFERS && !gated) return __importDeferred(n, __namespaces.get(n));
   return __loadLater(n, gated).then(__namespaces.get(n));
 }
 /** The value of the data that an import of that form gets. */
@@ -695,14 +920,19 @@ function __pathOf(name, from) {
 function __find(name, from, kind) {
   const path = __pathOf(name, from);
   if (name[0] !== "." && __inputs.includes(path)) return;
-  const known = __names.get(`${kind} ${from} ${name}`) ?? __names.get(`${kind} ${name}`);
+  const last = name.slice(name.lastIndexOf("/") + 1);
+  const isDirectory = path[0] === "/" && (last === "" || last === "." || last === "..");
+  const known = __names.get(`${kind} ${from} ${name}`) ?? __names.get(`${kind} ${path}${isDirectory ? "/" : ""}`);
+  if (known === ABSENT) return;
   if (known !== undefined || path[0] !== "/") return known;
   let endings = __endings;
   if (kind === "require")
     endings = name[0] === "." && path.includes("/node_modules/") ? __endingsInPackages : __endingsOfRequire;
-  for (const base of [path, path.split("?")[0], __names.has(`main ${path}`) ? path : path + "/index"])
+  const bases = isDirectory ? [] : [path, path.split("?")[0]];
+  if (!__names.has(`main ${path}`)) bases.push(path + "/index");
+  for (const base of bases)
     for (const ending of endings) if (__names.has(base + ending)) return __names.get(base + ending);
-  if (path.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
+  if (last.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
 }
 var __isOnDisk = path => !path.startsWith("/$bunfs/");
 var __isMissing = (name, from) =>
@@ -743,6 +973,7 @@ function __loadName(name, parent, options) {
   if (HOOKS && (name === "module" || name === "node:module")) return __Module;
   if (CACHE && name[0] !== "." && __strangers.has(name)) return __strangers.get(name).exports;
   if (__isMissing(name, from)) throw __notFound(name, from, false);
+  if (HOOKS && name[0] === "/") __shareHooks();
   const mayBeThere = name[0] !== "/" && (READS_DISK || name[0] === "." || name.endsWith(".json"));
   const other = mayBeThere && __elsewhere.has(from) && __requireAt(from);
   const exports = other ? other(name, options) : options ? __require(name, options) : __require(name);
@@ -774,6 +1005,7 @@ function __resolveName(name, from, options) {
   const path = !paths && __resolved.get(name[0] === "." ? __pathOf(name, from) : name);
   if (path) return path;
   if (__isMissing(name, from) && !paths?.some(__isOnDisk)) throw __notFound(name, from, false);
+  if (HOOKS) __shareHooks();
   if (__elsewhere.has(from)) return __requireAt(from).resolve(name, options);
   return __require.resolve(name, options);
 }
@@ -790,13 +1022,21 @@ function __loaderOf(module) {
   }
   return load;
 }
+var __setOnLoader = (load, key, value) =>
+  Object.defineProperty(load, key, { value, writable: true, enumerable: true, configurable: true });
 var __aboveLoaders = {
   __proto__: Function.prototype,
   get cache() {
     return CACHE ? __cache() : __require.cache;
   },
+  set cache(value) {
+    __setOnLoader(this, "cache", value);
+  },
   get extensions() {
     return HOOKS ? __Module._extensions : __require.extensions;
+  },
+  set extensions(value) {
+    __setOnLoader(this, "extensions", value);
   },
   get main() {
     return __mainModule;
@@ -867,6 +1107,26 @@ function __loadByExtension(module) {
   module.loaded = false;
   load(module, filename);
 }
+/** By extension: the hooks that the program starts with, and those of the engine that have made way for the program's. */
+var __usualHooks = new Map();
+var __hooksOfEngine = new Map();
+var __modulesOfEngine = new WeakSet();
+/** The engine loads the files of the disk, so its rules say which of them a hook gets, and its cache has them all. */
+function __shareHooks() {
+  for (const [extension, hook] of Object.entries(__Module._extensions))
+    if (hook !== __usualHooks.get(extension)) __shareHook(extension);
+  // With one of the usual hooks replaced, the engine asks for those of all extensions.
+  if (RUNS_DISK && __hooksOfEngine.size) __shareHook(".cts");
+}
+function __shareHook(extension) {
+  if (__hooksOfEngine.has(extension)) return;
+  const hooks = __module("module")._extensions;
+  __hooksOfEngine.set(extension, hooks[extension]);
+  hooks[extension] = (module, path) => {
+    __modulesOfEngine.add(module);
+    (__Module._extensions[extension] ?? __usualHooks.get(".js"))(module, path);
+  };
+}
 function __installHooks(keys) {
   const real = () => __module("module");
   const define = (key, value) =>
@@ -879,11 +1139,22 @@ function __installHooks(keys) {
       configurable: true,
     });
   const started = new WeakSet();
+  let hasWarned = false;
   const loaderFor = extension => (module, filename) => {
+    const load = other => (__hooksOfEngine.get(extension) ?? real()._extensions[extension])(other, filename);
+    if (__modulesOfEngine.has(module)) return load(module);
     const cell = __cells[__names.get(filename)];
     module.loaded = true;
+    const wantsSource = Object.hasOwn(module, "_compile") && extension !== ".json" && extension !== ".node";
+    if (cell && wantsSource && !hasWarned && (hasWarned = true))
+      console.error(`warning: module._compile is not called for "${filename}" or any other module that is compiled in`);
     if (cell && !started.has(module)) (started.add(module), cell.body(module.exports, module, module));
-    else if (!cell) inEngine(module, other => real()._extensions[extension](other, filename));
+    else if (!cell)
+      inEngine(module, other => {
+        if (wantsSource)
+          other._compile = (text, path) => void (module._compile(text, path), (other.exports = module.exports));
+        load(other);
+      });
   };
   function inEngine(module, load) {
     const other = Object.assign(new (real())(module.id), { filename: module.filename, exports: module.exports });
@@ -895,7 +1166,8 @@ function __installHooks(keys) {
   define("Module", __Module);
   define("createRequire", __createLoader);
   define("_cache", __cache());
-  define("_extensions", Object.fromEntries(extensions.map(extension => [extension, loaderFor(extension)])));
+  for (const extension of extensions) __usualHooks.set(extension, loaderFor(extension));
+  define("_extensions", Object.fromEntries(__usualHooks));
   define("_resolveFilename", (name, parent, isMain, options) =>
     real().isBuiltin(name) ? name : __resolveName(name, parent?.filename ?? __modules[0].path, options),
   );

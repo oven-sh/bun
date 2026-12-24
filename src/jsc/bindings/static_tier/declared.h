@@ -75,7 +75,7 @@ enum { WRONG_TYPE = NOT_BRANDED + 1, WRONG_CHANGE, WRONG_TARGET };
 // The value may be borrowed, so only its type goes on.
 ONLY_COUNTED(wrong_type, V v, V rule, V) {
   u32 type = type_of_value(v);
-  return helper(COMPLAIN, i64_V(WRONG_TYPE), type >> STRUCT_SHIFT && !is_guessed(V_P(v)) ? declaration_for(V_P(v)).rule : i64_V(std::countr_zero(type)), rule);
+  return helper(COMPLAIN, i64_V(WRONG_TYPE), type >> STRUCT_SHIFT && !is_guessed(V_P(v)) ? +declaration_for(V_P(v)).rule : i64_V(std::countr_zero(type)), rule);
 }
 static V part_cast(V v, V rule, V type) {
   if (LIKELY(has_type(v, type))) return v;
@@ -89,7 +89,7 @@ RARE B is_unchangeable(P o, Key key) {
 }
 
 static R recent_fields[1024];
-INLINE R& recent_entry(P o, Key key) { return recent_fields[(struct_bits(o) + key) * 0x9e3779b1 >> 22]; }
+INLINE R& recent_entry(P o, Key key) { return recent_fields[(struct_bits(o) + key.word) * 0x9e3779b1 >> 22]; }
 OUTLINE const Field* search_fields(P o, Key key) {
   for (const Field& f : fields_of(o)) if (f.key == key) return recent_entry(o, key) = P_R((P)&f), &f;
   return 0;
@@ -112,7 +112,7 @@ OUTLINE V part_put_rare(V o, V offset, V value) {
 }
 INLINE V value_in(P o, const Field& f) {
   P at = o + f.offset;
-  return f.size == 8 ? UNTYPED(V, at) : f.size == 1 ? *(u8*)at : UNLIKELY(!f.size) ? part_get_rare(P_V(o), f.offset) : f.type == TYPE_INT ? i64_V(UNTYPED(i32, at)) : UNTYPED(R, at);
+  return f.size == 8 ? UNTYPED(V, at) : f.size == 1 ? *(u8*)at : UNLIKELY(!f.size) ? part_get_rare(P_V(o), f.offset) : f.type == TYPE_INT ? i64_V(UNTYPED(i32, at)) : +UNTYPED(R, at);
 }
 INLINE V read_field(P o, const Field& f) { return observe_use(f, 0), value_in(o, f); }
 // Not by a name in the source.
@@ -197,7 +197,7 @@ COUNTED(packed_instance, V declaration, V f, V target, V self) {
   if (!target && !parts.observations) return helper(COMPLAIN, i64_V(WRONG_TARGET), 0, d.rule);
   u16& n = structs_of_declared[d.header >> STRUCT_SHIFT];
   if (!n && INFO(V_P(f))->kind()->constructs == 1 && !parts.observations && (n = declare_struct(f, V_P(proto))) != NO_STRUCT) structs[n].room = 0, fill_struct(n, d.shape);
-  V o = new_zeroed(d, structs[n % NO_STRUCT].constructor == f ? structs[n].filled : d.shape, is_object(proto) ? proto : object_prototype);
+  V o = new_zeroed(d, structs[n % NO_STRUCT].constructor == f ? structs[n].filled : d.shape, is_object(proto) ? proto : +object_prototype);
   return target != f ? dissolve(V_P(o)) : void(), o;
 }
 INLINE V look(V, Key);

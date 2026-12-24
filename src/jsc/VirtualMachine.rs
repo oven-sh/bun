@@ -356,7 +356,7 @@ pub struct VirtualMachine {
     /// formatter. Installed by `bun test --reporter=junit`.
     pub on_print_error_zig_exception: Cell<Option<fn(&ZigException<'_>)>>,
     pub(crate) is_handling_uncaught_exception: Cell<bool>,
-    pub(crate) exit_on_uncaught_exception: Cell<bool>,
+    pub exit_on_uncaught_exception: Cell<bool>,
     /// An earlier `--hot` run ended with an unhandled error. Its `beforeExit` listeners are still registered.
     hot_run_failed: Cell<bool>,
     /// The watcher's loop turned after an unhandled error, so that error did not stop the timers.
@@ -502,6 +502,8 @@ unsafe extern "C" {
     safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: u8);
     safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
+    safe fn Bun__hasSQLiteTransaction(global: &JSGlobalObject) -> bool;
+    safe fn Bun__StaticTier__hooks() -> JSValue;
     safe fn Bun__WebView__closeAllForTermination();
     safe fn Zig__GlobalObject__prepareForDestruction(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__forbidExecution(global: &JSGlobalObject);
@@ -753,6 +755,8 @@ pub struct ExitHandler {
     pub exit_code: Cell<u8>,
     /// `bun test` sets this at the end of a run unless `node:test` APIs were used: jest and vitest never fire a test file's `process.on('exit')` listeners.
     pub skip_exit_listeners: Cell<bool>,
+    /// A static program has started this VM in a listener of that 'beforeExit'.
+    pub(crate) skip_next_before_exit: Cell<bool>,
     /// `process.exit()`, a fatal error or the end of a `bun test` run, as opposed to the event loop running dry.
     /// See `VirtualMachine::exit_tears_down_napi_envs`.
     pub requested: Cell<bool>,
@@ -1511,7 +1515,7 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
-    fn count_unhandled_error(&self) {
+    pub fn count_unhandled_error(&self) {
         self.unhandled_error_counter.update(|n| n + 1);
         // The run loop polls once more before it checks `is_event_loop_alive`.
         self.uws_loop.wakeup();
@@ -1875,7 +1879,9 @@ impl VirtualMachine {
             self.exit_on_uncaught_exception.set(true);
             return false;
         }
-        ExitHandler::dispatch_on_before_exit(self);
+        if !self.exit_handler.skip_next_before_exit.take() {
+            ExitHandler::dispatch_on_before_exit(self);
+        }
         true
     }
 
@@ -2081,6 +2087,35 @@ impl VirtualMachine {
         }
         VM.set(None);
         exit_code
+    }
+
+    /// One of `nativeHooks` in the `engine.js` of the static tier, if this thread has that.
+    pub fn static_tier_hook(&self, name: &str) -> JsResult<Option<JSValue>> {
+        let hooks = Bun__StaticTier__hooks();
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        hooks.get(self.global(), name)
+    }
+
+    /// Lets the static tier drop what it no longer uses, before the timer of the collector collects.
+    pub(crate) fn tick_static_tier(&self) {
+        let Ok(Some(tick)) = self.static_tier_hook("tick") else {
+            return;
+        };
+        let has_lock = bun_removable_features::call_removable!(
+            Sqlite,
+            ReturnDefault,
+            Bun__hasSQLiteTransaction,
+            self.global()
+        );
+        self.event_loop().run_callback(
+            crate::ContextId::NONE,
+            tick,
+            self.global(),
+            JSValue::UNDEFINED,
+            &[JSValue::js_boolean(has_lock)],
+        );
     }
 
     /// Checkpoint + close the sqlite connections *this* VM opened, while it is

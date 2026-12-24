@@ -18,6 +18,7 @@ function awaitStep(operand, isDirect) {
     return give(AWAITED, suspend(owner), frame);
   }
   const promise = helper(resumeAfter, operand, frame);
+  if (HAS_LEADS) helper(noteAwaiter, promise, owner);
   suspend(owner);
   return helper(outcomeOf, promise, isDirect);
 }

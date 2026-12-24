@@ -52,11 +52,13 @@ function trap(proxy, name, otherwise, ...args) {
   const [handler, target, f] = [proxy.$$handler, objectOnly(proxy.$$target), trapOf(proxy, name)];
   if (!f) return otherwise(target, ...args);
   const result = $call(f, handler, target, ...args);
-  if (name === "getOwnPropertyDescriptor") return checkedDescriptor(target, args[0], result);
+  if (name === "getOwnPropertyDescriptor")
+    return handler === LONG_WRAPPER ? result : checkedDescriptor(target, args[0], result);
   if (name === "ownKeys") return checkedKeys(target, result);
   return (orThrow(brokenInvariant(name, target, args[0], args[1], result)), result);
 }
 function trapOf({ $$handler: handler }, name) {
+  stopIfLate();
   if (!handler) throwTypeError("Proxy has already been revoked. No more operations are allowed to be performed on it");
   const f = handler[name];
   return f == null || typeof f === "function"
@@ -114,7 +116,9 @@ function changePrototype(o, proto) {
   if (isExotic(o))
     return trap(o, "setPrototypeOf", Reflect.setPrototypeOf, proto)
       ? ""
-      : "Proxy 'setPrototypeOf' returned false indicating it could not set the prototype value. The operation was expected to succeed";
+      : o === proto && $is(o, "host")
+        ? "cyclic __proto__ value"
+        : "Proxy 'setPrototypeOf' returned false indicating it could not set the prototype value. The operation was expected to succeed";
   if ($prototypeOf(o) === proto)
     return (
       unfinishedReparentings &&
@@ -126,14 +130,22 @@ function changePrototype(o, proto) {
     throwTypeError("Cannot change the prototype of a built-in in a sealed program");
   if ($state(o) & CLOSED) return READ_ONLY_TEXT;
   for (let above = proto; above; above = $prototypeOf(above))
-    if (above === o || ($is(above, "host") && exposedIds.has(o) && engine("inherits", above, o)))
-      return "cyclic __proto__ value";
-  if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
-  keepSteps(o);
-  if (isWatched(o)) tellEngine("reparent", o, proto);
+    if (above === o || ($is(above, "host") && engine("inherits", above, o))) return "cyclic __proto__ value";
+  if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
+  (keepSteps(o), keepTimer(o));
+  keepKind(o, proto);
+  if (__inParts && ($hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied")) && !$hasOwn(o, "$$firstPrototype"))
+    o.$$firstPrototype = $prototypeOf(o);
+  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
+}
+/** The loop goes on calling these. */
+function keepTimer(o) {
+  if (!(o instanceof Timer) || !$hasOwn(o, "$$timerState")) return;
+  [o.$$start, o.$$fire, o.$$stop, o.$$cancel, o.$$hold] = [o.$$start, o.$$fire, o.$$stop, o.$$cancel, o.$$hold];
+  [o.$$change, o.$$moveToEngine, o.$$noteMove, o.$$send] = [o.$$change, o.$$moveToEngine, o.$$noteMove, o.$$send];
 }
 /** Only a dynamic object has a state, and the build may have closed one with a fixed layout. */
 const isExtensible = o =>
@@ -142,6 +154,7 @@ const preventExtensions = o =>
   isExotic(o) ? !!trap(o, "preventExtensions", Reflect.preventExtensions) : ($c_dyn_close(o, 0), true);
 const hasLastIndex = (o, key) => key === "lastIndex" && $is(o, "object") && $hasOwn(o, "$$pattern");
 const settleMember = (o, key) => {};
+const originalToCopy = (o, key) => {};
 function describe(subject, name) {
   "use shared";
   const [o, key] = [toObject(subject), propertyKey(name)];
@@ -150,6 +163,8 @@ function describe(subject, name) {
     return $is(o, "host") && found ? completed(toDescriptor(found)) : found;
   }
   settleMember(o, key);
+  const original = originalToCopy(o, key);
+  if (original) return describe(original, key);
   if (key === "stack") ownStack(o);
   if (hasLastIndex(o, key))
     return { value: o.$$lastIndex, writable: !hasFixedIndex(o), enumerable: false, configurable: false };
@@ -247,9 +262,11 @@ function defineOwn(o, key, d) {
   // Most getters of the process stand for data, which a change of attributes keeps.
   if (wasAccessor && was[0] && isData(d) && !$hasOwn(d, "value") && o.$$path === '["process"]')
     d.value = $call(was[0], o);
-  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was))
+  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
+  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o))
+    keepFirstGetter(o, key, wasAccessor && was[0]);
   const flags =
     flagFrom(d.enumerable, old, UNLISTED) |
     flagFrom(d.configurable, old, PERMANENT) |
@@ -278,11 +295,36 @@ function passesDefinitions({ $$handler: handler }) {
   for (let o = handler; o; o = $prototypeOf(o)) if (isExotic(o)) return false;
   return !("getOwnPropertyDescriptor" in handler || "defineProperty" in handler);
 }
+function keepFirstGetter(o, key, get) {
+  "use shared";
+  if (!$hasOwn(o, "$$firstGetters")) o.$$firstGetters = $create(null);
+  o.$$firstGetters[key] ??= get || false;
+}
+/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter. */
+const hasGivenGetter = (o, key) =>
+  key !== "self" &&
+  $hasOwn(o, "$$firstGetters") &&
+  key in o.$$firstGetters &&
+  o.$$firstGetters[key] !== $c_dyn_own(o, key)[0];
+/** Whether a variable that only the engine has is an accessor, or cannot be written. */
+function isGuardedGlobal(o, key) {
+  "use shared";
+  if (!engineLeads || !isRemote(o) || o.$$path !== '["globalThis"]') return false;
+  const d = describe(o, key);
+  return !!d && !d.writable;
+}
+/** Against the specification, the engine lets the heir of a string's wrapper shadow a character. */
+const isCharacterOf = (o, key) =>
+  $hasOwn(o, "$$primitive") && isArrayIndex(key) && +textOnly(key) < textOnly(o.$$primitive).length;
 function setProperty(start, key, value, receiver) {
   "use shared";
   for (let o = start; o && o !== REMOTE; o = $prototypeOf(o)) {
     if ($is(o, "host") || isLent(o, key)) return inEngine("set", o, key, value, receiver) ? "" : READ_ONLY_TEXT;
-    if (isExotic(o)) return storeInProxy(o, key, value, receiver);
+    if (isExotic(o)) {
+      if (o === start || start !== receiver || !isCharacterOf(o, key)) return storeInProxy(o, key, value, receiver);
+      o = objectOnly(o.$$target);
+      continue;
+    }
     if (hasLastIndex(o, key)) {
       if (hasFixedIndex(o)) return READ_ONLY_TEXT;
       break;
@@ -290,13 +332,18 @@ function setProperty(start, key, value, receiver) {
     if (o === receiver && isTypedIndex(o, key)) return ($c_dyn_put(o, key, +value, 0), "");
     const flags = $c_dyn_flags(o, key);
     if (flags < 0 && isTypedIndex(o, key)) return "";
+    if (flags < 0 && o === receiver && isGuardedGlobal(o, key))
+      return inEngine("set", o, key, value, o) ? "" : READ_ONLY_TEXT;
     if (flags < 0) continue;
-    if (flags & READ_ONLY)
+    if (flags & READ_ONLY) {
+      if (o !== start && start === receiver && isCharacterOf(o, key)) continue;
       return key === "length" && $is(start, "array") ? "Array length is not writable" : READ_ONLY_TEXT;
+    }
     if (!(flags & ACCESSOR)) break;
     const set = $c_dyn_own(o, key)[1];
     // Such a getter stands for data that the build cannot know.
-    if (!set && o === receiver && (isRemote(o) || o.$$path === '["process"]')) return defineOwn(o, key, plainly(value));
+    if (!set && o === receiver && (isRemote(o) || o.$$path === '["process"]') && !hasGivenGetter(o, key))
+      return defineOwn(o, key, plainly(value));
     if (isWatched(receiver)) $c_dyn_changes_builtin();
     return set ? ($call(set, receiver, value), "") : READ_ONLY_TEXT;
   }
@@ -340,7 +387,7 @@ function listKeys(subject, mode) {
   const o = toObject(subject);
   if (isRemote(o)) return listOf(engine("keysOf", o, mode));
   if (!isExotic(o)) {
-    if (mode & WITH_UNLISTED && __mentions.listsHidden) ownStack(o);
+    if (mode & WITH_UNLISTED && (__mentions.listsHidden || __mentions.showsHidden)) ownStack(o);
     if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
     const keys = $c_dyn_keys(o, mode);
     if (mode & WITH_UNLISTED && mode & WITH_NAMES && hasLastIndex(o, "lastIndex")) {
@@ -362,7 +409,18 @@ const listOnly = x => ($is(x, "array") ? x : badReceiver());
 const isListed = (o, key) =>
   isExotic(o) || isRemote(o) ? !!describe(o, key)?.enumerable : !($c_dyn_flags(o, key) & UNLISTED);
 
+const isListedKey = (o, key) => isListed(o, key);
 const noteAbsent = (o, key) => {};
+/**
+ * The engine is not told of the methods and accessors that a program adds to Object.prototype, which its objects inherit all the same.
+ * Other values stay out, since the library could take them for options.
+ */
+function lacksAddition(o, key) {
+  "use shared";
+  const flags = $is(o, "host") ? $c_dyn_flags(Object.prototype, key) : -1;
+  if (flags < 0 || (!(flags & ACCESSOR) && typeof $c_dyn_own(Object.prototype, key) !== "function")) return false;
+  return !!engine("lacksAddition", o, key);
+}
 /** In the order of dynamic.h. */
 const HOOKS = [
   function get(o, key, receiver) {
@@ -370,8 +428,12 @@ const HOOKS = [
       return isBuiltin(receiver) && mayBeRemote(receiver, key)
         ? engine("get", receiver, key)
         : (noteAbsent(receiver, key), $c_dyn_get_for(Object.prototype, key, receiver));
-    if (o.$$handler === LONG_WRAPPER) return $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
-    return o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
+    if (o.$$handler === LONG_WRAPPER)
+      return characterOfHuge(o, key) || $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
+    const value = o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
+    return hasAddedKeys && value === undefined && lacksAddition(o, key)
+      ? $c_dyn_get_for(Object.prototype, key, receiver)
+      : value;
   },
   function set(o, key, value, defines) {
     if (!defines && $is(o, "host") && writesAtOnce(o, key, value)) return;
@@ -387,13 +449,16 @@ const HOOKS = [
     if (o === REMOTE) noteAbsent(start, key);
     if (o === REMOTE)
       return key in Object.prototype || (isBuiltin(start) && mayBeRemote(start, key) && !!engine("has", start, key));
-    return !!(own ? describe(o, key) : trap(o, "has", Reflect.has, key));
+    return !!(own ? describe(o, key) : trap(o, "has", Reflect.has, key) || (hasAddedKeys && lacksAddition(o, key)));
   },
   (o, key) => void (deleteProperty(toObject(o), key) || throwPermanent()),
   propertyKey,
   (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
   instanceOf,
-  target => engine("prototypeBeside", foreignTargetOf(target) ?? target, false),
+  target => {
+    const f = engineLeads ? (foreignBehind(target) ?? target) : target;
+    return $is(f, "host") ? engine("prototypeBeside", f) : undefined;
+  },
 ];
 /** What a `Realm` points at, then what else the runtime may hand out. */
 const REALM = [
@@ -419,7 +484,7 @@ function isInstance(o, C) {
   if (!$is(o, "object")) return false;
   const { prototype } = C;
   if (!$is(prototype, "object")) throwTypeError("instanceof called on an object with an invalid prototype property.");
-  const hasTwin = $hasOwn(prototype, "$$twinIn");
+  const hasTwin = $hasOwn(prototype, "$$twinAt");
   for (; o; o = $prototypeOf(o)) {
     if (hasTwin && ($is(o, "host") || (isBuiltin(o) && isOfStream(o))))
       return !!forward(Object.prototype.isPrototypeOf, prototype, o);
@@ -461,6 +526,8 @@ function linkClass(C, prototype, parent) {
 /** Inference takes it for a symbol, and the runtime for the key of an internal slot. */
 const newPrivateName = () => $c_symbol_hide(newSymbol(undefined, ""));
 const deleteQuietly = (o, key) => deleteProperty(toObject(o), propertyKey(key));
+const deleteStrictly = (o, key) => delete o[key];
+const storeStrictly = (o, key, value) => void (o[key] = value);
 const addCallee = (list, f) => $c_dyn_put(objectOnly(list), "callee", f, UNLISTED);
 const staticKey = key =>
   key === "prototype" ? throwTypeError("Attempting to change configurable attribute of unconfigurable property.") : key;
@@ -481,12 +548,36 @@ function spread(to, from) {
 function copyExcept(to, source, except) {
   "use shared";
   if (!source) return;
+  if (isLongAndFull(source) && !mayNameElement(except)) return copyByIndex(to, source, true);
   const from = toObject(source);
   keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS)) {
     if (except)
       for (const other of except) if ((typeof other === "string" ? other : propertyKey(other)) === key) continue keys;
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
+}
+/** Whether it is long, and its listed keys are all of its indices. Those would take far more memory than it does. */
+const isLongAndFull = x =>
+  typeof x === "string" ? x.length > 1024 : $is(x, "array") && x.length > 1024 && isFullList(x);
+function isFullList(list) {
+  "use shared";
+  "use sparse";
+  if (!isOrdinaryData(list) || $isSparse(list)) return false;
+  for (let i = 0; i < list.length; i++) if (!$present(list, i)) return false;
+  return !$c_dyn_added_keys(list).length;
+}
+function mayNameElement(keys) {
+  if (keys) for (const key of keys) if (typeof key !== "string" || isArrayIndex(key)) return true;
+  return false;
+}
+function copyByIndex(to, from, defines) {
+  "use shared";
+  "use rare";
+  const length = numberOnly(from.length) | 0;
+  if (length > HUGE / 8) needRoomToGrow(($is(to, "indexed") ? 24 : 72) * length);
+  for (let i = 0; i < length; i++)
+    if (defines) $define(to, i, from[i]);
+    else if (typeof from === "string" || isStillOwn(objectOnly(from), i)) to[i] = from[i];
 }
 function keysToCopy(o, mode, isList) {
   const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
@@ -553,7 +644,7 @@ function keysOf(subject, inherited) {
   }
   const keys = listOnly(listKeys(o, WITH_NAMES));
   if (!inherited || !$c_dyn_inherits_keys(o)) return keys;
-  for (const key of keysOf(prototypeOf(o), true)) if (!$hasOwn(o, key)) $push(keys, key);
+  for (const key of keysOf(prototypeOf(o), true)) if (!$hasOwn(o, key) && !isTypedIndex(o, key)) $push(keys, key);
   return keys;
 }
 /** Also those that are not listed: a loop asks about each when it gets there. */
@@ -604,11 +695,21 @@ function wrap(x) {
   const proxy = newProxy(wrapper, LONG_WRAPPER);
   return ((proxy.$$primitive = x), proxy);
 }
-/** The wrapper of a long string gets its elements when one is first asked for. */
+/** Or an empty string. Reading one makes no property. */
+function characterOfHuge(wrapper, key) {
+  "use shared";
+  const [text, name] = [textOnly(wrapper.$$primitive), textOnly(key)];
+  return text.length > HUGE && `${name >>> 0}` === name ? text.charAt(name >>> 0) : "";
+}
+/** The wrapper of a long string gets its elements when one is first asked for. A huge one only gets that, unless it is the first. */
 function withCharacters(wrapper, key) {
   "use shared";
   const [o, text] = [objectOnly(wrapper), textOnly(wrapper.$$primitive)];
   if (digitValue(textOnly(key).charCodeAt(0)) < 10 && $c_dyn_flags(o, 0) < 0) {
+    if (text.length > HUGE && key !== "0") {
+      const character = characterOfHuge(o, key);
+      return (character && $c_dyn_put(o, key, character, READ_ONLY | PERMANENT), o);
+    }
     needRoomToCopy(text.length);
     for (let i = 0; i < text.length; i++) $c_dyn_put(o, i, text.charAt(i), READ_ONLY | PERMANENT);
   }
@@ -625,9 +726,9 @@ const LONG_WRAPPER = {
   __proto__: null,
   set: (o, key, value, self) =>
     !setProperty(withCharacters(o, key), key, value, isProxyOf(self, o) && !(key in o) ? o : self),
-  has: (o, key) => key in withCharacters(o, key),
+  has: (o, key) => !!characterOfHuge(o, key) || key in withCharacters(o, key),
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
-  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, d),
+  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, { __proto__: null, ...d }),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),
   preventExtensions: o => Reflect.preventExtensions(withCharacters(o, "0")),
 };
@@ -641,6 +742,16 @@ function defineProperty(o, name, d) {
   const key = propertyKey(name);
   if (key !== "lastIndex" && $c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS)) return o;
   return (orThrow(defineOwn(o, key, toDescriptor(d))), o);
+}
+/** For a descriptor of the runtime's, which is to inherit nothing. One without a prototype takes longer to apply. */
+function ownFields(d) {
+  const above = Object.prototype;
+  return "get" in above || "set" in above || "value" in above || "writable" in above ? { __proto__: null, ...d } : d;
+}
+function defineByOwnFields(o, key, d) {
+  "use shared";
+  if (key === "lastIndex" || !$c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS))
+    orThrow(defineOwn(o, key, toDescriptor(ownFields(d))));
 }
 function defineProperties(o, descriptors) {
   "use shared";
@@ -715,6 +826,10 @@ implement(Object, {
     const to = toObject(target);
     for (const source of sources) {
       if (!source || $c_dyn_assign(to, source)) continue;
+      if (isLongAndFull(source)) {
+        copyByIndex(to, source, false);
+        continue;
+      }
       const from = toObject(source);
       for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS, $is(to, "indexed")))
         if (isStillOwn(from, key)) to[key] = from[key];
@@ -757,11 +872,11 @@ implement(Object.prototype, {
   },
   __defineGetter__(key, get) {
     ($nonnull(this), $callable(get, "invalid getter usage"));
-    defineProperty(toObject(this), key, { get, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { get, enumerable: true, configurable: true });
   },
   __defineSetter__(key, set) {
     ($nonnull(this), $callable(set, "invalid setter usage"));
-    defineProperty(toObject(this), key, { set, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { set, enumerable: true, configurable: true });
   },
   __lookupGetter__(key) {
     return accessorAbove(this, key, "get");
@@ -774,13 +889,29 @@ __native(Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").set, fun
   $nonnull(this, "Object.prototype.__proto__ called on null or undefined");
   if (proto === null || $is(proto, "object")) orThrow(changePrototype(this, proto));
 });
+/** Set by system.js. */
+let afterConstruction;
 function construct(F, args, target) {
   "use shared";
   if (!$c_dyn_is_constructor(F)) throwTypeError("Reflect.construct requires the first argument be a constructor");
   if (target !== F && !$c_dyn_is_constructor(target))
     throwTypeError("Reflect.construct requires the third argument be a constructor if present");
   if (!$is(args, "object")) throwTypeError("Reflect.construct requires the second argument be an object");
-  return $c_dyn_apply(F, undefined, listOf(args), target);
+  // Only the engine has the prototypes of that realm, for a target without one.
+  if (target !== F && engineLeads && isBuiltin(F) && foreignBehind(target))
+    return inEngine("construct", F, listOf(args), target);
+  const made = $c_dyn_apply(F, undefined, listOf(args), target);
+  if (afterConstruction && target !== F) afterConstruction(made, F, target);
+  return made;
+}
+/** As "foreignTargetOf", but also past static proxies. */
+function foreignBehind(f) {
+  "use shared";
+  "use rare";
+  while (typeof (f = innermostOf(f)) === "function")
+    if (!$is(f, "host")) f = isProxy(f) ? f.$$target : undefined;
+    else if (isForeign(f)) return f;
+    else if (f === (f = engine("originOf", f))) return;
 }
 implement(Reflect, {
   construct: (F, args, ...target) => construct(F, args, target.length ? target[0] : F),

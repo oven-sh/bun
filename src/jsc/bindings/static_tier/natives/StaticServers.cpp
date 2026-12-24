@@ -90,7 +90,7 @@ static NEVER_INLINE Value callRust(InRust* function, Arguments given)
 // clang-format off
 #define SERVER_NATIVES(X) \
     X(serverLoop) X(serverTick) X(serverFlush) \
-    X(serverNew) X(serverAddName) X(serverListen) X(serverAddress) X(serverStop) X(serverCloseIdle) X(serverPendingRequests) X(serverFree) \
+    X(serverNew) X(serverAddName) X(serverListen) X(serverAddress) X(serverLend) X(serverStop) X(serverCloseIdle) X(serverPendingRequests) X(serverFree) \
     X(serverWebSockets) X(serverHandlerRoute) X(serverInfoRoute) X(serverBytesRoute) X(serverFileRoute) X(serverDirectoryRoute) X(serverUseRoutes) \
     X(serverField) X(serverRange) X(serverPublish) X(serverSubscribers) X(serverWelcomePage) X(serverErrorPage) X(serverVariable) \
     X(exchangeAnswer) X(exchangeGoOn) X(exchangeKeep) X(exchangeWrite) X(exchangeFlush) X(exchangeEnd) X(exchangeClose) X(exchangeDemand) \

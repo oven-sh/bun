@@ -898,7 +898,7 @@ function parseScript(text, isStrict, isDirect, opening, undeclared) {
 }
 function forgetText() {
   scope = fn = literal = undefined;
-  source = token = "";
+  source = token = sourceName = "";
   $truncate(references, 0);
   $truncate(hoisted, 0);
 }

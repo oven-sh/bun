@@ -51,11 +51,13 @@ function copiesOf(bytes, sent, most) {
   // Most buffers are only sent once, and one large copy is quicker.
   if (!blocks) return (blocksOf.set(buffer, new Map()), plainCopy(bytes, sent, most));
   const pieces = [];
-  const first = Math.max(sent - ((start + sent) % BLOCK), 0);
+  let first = Math.max(sent - ((start + sent) % BLOCK), 0);
   for (let from = first, n = Math.floor((start + from) / BLOCK); from < length; n++) {
     const to = Math.min((n + 1) * BLOCK - start, length);
     const key = isText ? $sys.quickHash(WYHASH, bytes.subarray(from, to), 0, false) : n;
     let piece = blocks.get(key)?.deref();
+    // What has been sent of a block is only worth keeping once a second peer waits for it.
+    if (!piece && from < sent) from = first = sent;
     if (piece?.length !== to - from || !$prelude.hasBytesAt(bytes, from, piece))
       blocks.set(key, new (require("./references").WeakRef)((piece = $copyOfRange(bytes, from, to))));
     (pieces.push(piece), (from = to));

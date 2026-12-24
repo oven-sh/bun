@@ -114,4 +114,13 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
       120_000,
     );
   });
+
+  test("what the kernel has taken of a text is not kept as well", async () => {
+    await build("stalled", "inference");
+    const all = await Promise.all(["bytes", "texts", "same"].map(kind => run(["./stalled", kind])));
+    expect(all.map(([, isRight]) => isRight)).toEqual(["true", "true", "true"]);
+    const [bytes, texts, same] = all.map(([size]) => +size);
+    expect(texts).toBeLessThan(bytes + 20);
+    expect(same).toBeLessThan(30);
+  }, 300_000);
 });

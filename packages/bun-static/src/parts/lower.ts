@@ -25,6 +25,7 @@ import {
   says,
   symbolOfMethod,
   syncedImport,
+  valueIn,
   type Fn,
   type Node,
   type PrivateName,
@@ -79,8 +80,9 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   "isFinite",
-  // A stretch asks it about the properties of a number.
+  // A stretch asks these about the properties of a number, and of an array that it has not made.
   "Number.prototype",
+  "Array.prototype",
   ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter", "lastSynced"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
@@ -907,7 +909,7 @@ export class PartLowering extends OpenLowering {
   override binaryExpression(n: Node): Reg {
     if (n.operator === "+") return this.#joinedSum(n) ?? super.binaryExpression(n);
     // As a minifier writes it.
-    if (n.left.operator !== "typeof" || n.right.value !== "u" || !/^[<>]$/.test(n.operator))
+    if (n.left.operator !== "typeof" || valueIn(n.right) !== "u" || !/^[<>]$/.test(n.operator))
       return super.binaryExpression(n);
     const isUndefined = this.is(this.typeofOperand(n.left.argument), "undefined");
     return n.operator === ">" ? isUndefined : this.emit("not", [isUndefined]);

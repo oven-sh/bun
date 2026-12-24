@@ -11,20 +11,23 @@ const FORMS: Record<string, string[]> = {
     A.length ¦ F(N) ¦ Math.max(N, N) ¦ Math.floor(N) ¦ Math.imul(N, N) ¦ sum_$(N, N, N) ¦ sum_$(...A) ¦ sum_$(N, ...A) ¦ total_$(A) ¦ counted_$(A) ¦ first_$(A) ¦ scaled_$(N, O) ¦ scaled_$(N)
     maybe_$(N)?.a ¦ twice_$(F, N) ¦ s.charCodeAt(N) ¦ s.length ¦ rounds_$(N).a ¦ bump_$(O).a ¦ O.a++ ¦ x = N ¦ y += N ¦ kept_$.a ¦ log(N) ¦ counter_$(N)() ¦ checked_$(N).a ¦ guarded_$(N) ¦ stepped_$(N)
     C * N ¦ (x * N).c ?? N ¦ picked_$(N, N, N) ¦ picked_$(N) ¦ last_$(N, N, N) ¦ last_$(...A) ¦ R.get(N) ¦ R.get(x)
-    ({ pack: (...all) => all }).pack(log(N)).length ¦ ({ wrap: a => ({ a }) }).wrap(C ? log(N) : N).a`),
+    ({ pack: (...all) => all }).pack(log(N)).length ¦ ({ wrap: a => ({ a }) }).wrap(C ? log(N) : N).a
+    I.length() ¦ new Sized_$(N).length ¦ I.apply(N) ¦ I.call(N) ¦ F.call(O, N) ¦ F.apply(O, A) ¦ passed_$(F)(N) ¦ Number(N) ¦ Number(C) ¦ A.push(N) ¦ A.push(N, N) ¦ A[0]++ ¦ A[X] = N`),
   R: split("x & 7 ? tree_$ : leaf_$(y) ¦ x & 7 ? map_$ : leaf_$(N) ¦ C ? tree_$ : leaf_$(N) ¦ C ? leaf_$(N) : map_$"),
   C: split(`
     x < y ¦ N < N ¦ N >= N ¦ N === N ¦ N == N ¦ O === O ¦ O !== p ¦ O == null ¦ !O ¦ !N ¦ C && C ¦ C || C ¦ typeof O === "object" ¦ typeof F === "function"
     maybe_$(N) === null ¦ O instanceof Pair_$ ¦ I instanceof Heir_$ ¦ O instanceof Old_$ ¦ "c" in O ¦ Array.isArray(A)
-    Array.isArray(O) ¦ Array.isArray(N) ¦ N instanceof Pair_$ ¦ O instanceof Object ¦ typeof N === "number"`),
+    Array.isArray(O) ¦ Array.isArray(N) ¦ N instanceof Pair_$ ¦ O instanceof Object ¦ typeof N === "number"
+    "a" in O ¦ "b" in I ¦ "size" in I ¦ "valueOf" in O ¦ "length" in I ¦ typeof O == \`object\` ¦ typeof N != \`number\` ¦ typeof O.c < \`u\``),
   O: split(`
     Y ¦ { a: N, b: N } ¦ { b: N, a: N, c: N } ¦ { a: N } ¦ I ¦ I ¦ record_$(N, N) ¦ C ? O : O ¦ maybe_$(N) || O ¦ bump_$(O) ¦ swapped_$(O) ¦ ({ inner: O }).inner ¦ [O, O][1]
-    { ...O } ¦ { ...O, a: N } ¦ { c: N, ...O } ¦ p = O ¦ rounds_$(N) ¦ same_$(O) ¦ grown_$(O, N) ¦ cyclic_$(N) ¦ shared_$(O).b`),
+    { ...O } ¦ { ...O, a: N } ¦ { c: N, ...O } ¦ p = O ¦ rounds_$(N) ¦ same_$(O) ¦ grown_$(O, N) ¦ cyclic_$(N) ¦ shared_$(O).b
+    { ...O, ...O } ¦ { b: N, ...maybe_$(N) } ¦ field_$(O, "c", N) ¦ field_$(O, "a", N)`),
   I: split(`
     new Pair_$(x, y) ¦ new Pair_$(N, N) ¦ new Heir_$(N) ¦ new Plain_$(N, N) ¦ new Fielded_$(N) ¦ new Old_$(N, N) ¦ new Young_$(N) ¦ new Other_$(N) ¦ I.plus(O) ¦ I.half ¦ I.grow(N) ¦ C ? I : I
-    Pair_$.of(N) ¦ new Pair_$(...A) ¦ kept_$ ¦ Old_$(N, N) ¦ new Applied_$(N, N)`),
+    Pair_$.of(N) ¦ new Pair_$(...A) ¦ kept_$ ¦ Old_$(N, N) ¦ new Applied_$(N, N) ¦ new Lowered_$(N, N) ¦ new Wrapped_$(N)`),
   A: split(
-    "[x, y] ¦ [N, N] ¦ [N] ¦ [] ¦ [N, N, N] ¦ [N, , N] ¦ both_$(N) ¦ list ¦ C ? A : A ¦ rest_$(N, N) ¦ [...A, N] ¦ [...R.keys()] ¦ [N, ...R.items()]",
+    "[x, y] ¦ [N, N] ¦ [N] ¦ [] ¦ [N, N, N] ¦ [N, , N] ¦ both_$(N) ¦ list ¦ C ? A : A ¦ rest_$(N, N) ¦ [...A, N] ¦ [...R.keys()] ¦ [N, ...R.items()] ¦ put_$(A, N) ¦ put_$([], N) ¦ turn_$(A, A) ¦ turn_$(A) ¦ pushed_$(A, N) ¦ A.slice() ¦ A.slice(X) ¦ A.slice(X, -1)",
   ),
   F: split("same_$ ¦ n => n + 1 ¦ adder_$(N) ¦ counter_$(N) ¦ C ? F : F ¦ composed_$(F, F) ¦ n => n + o.a"),
   S: split(`
@@ -42,6 +45,9 @@ class Pair_$ {
   plus(o) { return new Pair_$(this.a + o.a, this.b + o.b); }
   grow(n) { this.a += n; return this; }
   size() { return this.a * this.b; }
+  length() { return this.a - this.b; }
+  apply(n) { return this.a * n; }
+  call(n) { return this.b * n; }
   get total() { return this.a + this.b; }
   get half() { return new Pair_$(this.a / 2, this.b / 2); }
 }
@@ -54,6 +60,15 @@ function Young_$(a) { Old_$.call(this, a, 1); if (a > 2) this.c = a; }
 Young_$.prototype = Object.create(Old_$.prototype);
 function Applied_$() { this.begin.apply(this, arguments); }
 Applied_$.prototype = { __proto__: Pair_$.prototype, begin(a, b) { this.b = b; this.a = a; } };
+class Sized_$ { constructor(a) { this.a = a; } get length() { return this.a + 1; } }
+class Lowered_$ extends Pair_$ { constructor(a, c) { super(a, 2); field_$(this, "c", c); field_$(this, "d"); } }
+const Wrapped_$ = (parent => function (a) { const self = parent.call(this, a, 3) || this; self.c = 1; return self; })(Old_$);
+Wrapped_$.prototype = Object.create(Old_$.prototype);
+function field_$(o, key, value) { key = typeof key === "symbol" ? key : key + ""; key in o ? Object.defineProperty(o, key, { value, writable: true }) : (o[key] = value); return o; }
+function put_$(out, n) { out[0] = n; out[1] = n + 1; return out; }
+function turn_$(out, all = out) { out[0] = all[1]; out[1] = -all[0]; return out; }
+function pushed_$(all, n) { all.push(n, all.length); return all; }
+function passed_$(f) { return function () { return f.apply(this, arguments); }; }
 function Other_$(a) { this.a = a; if (a > 2) return new Pair_$(a, 0); return 1; }
 Other_$.prototype = Old_$.prototype;
 class Tree_$ { all = [1, 2]; *items() { yield this.all[0]; yield 3; } *keys() { yield 4; } get(n) { return log(n); } }
@@ -96,10 +111,12 @@ const CHANGES = split(`
   with_$(Pair_$.prototype, "size", { value: () => note("size", 1) }) ¦ with_$(Pair_$.prototype, "total", { value: 5 }) ¦ with_$(Pair_$.prototype, "total", { get: () => note("total", 1) })
   with_$(Pair_$.prototype, "plus", { get: () => note("plus", same_$) }) ¦ with_$(Old_$, "prototype", { value: Heir_$.prototype }) ¦ with_$(Other_$, "prototype", { value: 1 })
   with_$(Old_$, "call", { value: () => note("call") }) ¦ with_$(Pair_$, Symbol.hasInstance, { value: () => note("instanceof", 1) }) ¦ below_$(Heir_$, Fielded_$) ¦ below_$(Plain_$, Other_$)
-  below_$(Pair_$.prototype, watched({})) ¦ below_$(Heir_$.prototype, null) ¦ below_$(Old_$.prototype, Object.freeze(new Pair_$(1, 2))) ¦ with_$(Applied_$.prototype.begin, "apply", { value: () => note("apply") })`);
+  below_$(Pair_$.prototype, watched({})) ¦ below_$(Heir_$.prototype, null) ¦ below_$(Old_$.prototype, Object.freeze(new Pair_$(1, 2))) ¦ with_$(Applied_$.prototype.begin, "apply", { value: () => note("apply") })
+  with_$(Pair_$.prototype, "length", { get: () => note("length", same_$) }) ¦ with_$(Sized_$.prototype, "length", { value: 2 }) ¦ with_$(Lowered_$.prototype, "d", { writable: true }) ¦ with_$(Pair_$.prototype, "c", { writable: true })`);
 const UNSEALED = split(`
   with_$(Object.prototype, "c", { get: () => note("get", 8), set(x) { note("set"); } }) ¦ with_$(Object.prototype, "b", { value: 3 }) ¦ with_$(Math, "max", { value: () => note("max", 2) })
-  with_$(Math, "floor", { get: () => note("floor", Math.ceil) }) ¦ with_$(String.prototype, "charCodeAt", { value: () => 4 })`);
+  with_$(Math, "floor", { get: () => note("floor", Math.ceil) }) ¦ with_$(String.prototype, "charCodeAt", { value: () => 4 })
+  with_$(Array.prototype, "slice", { value: () => [4, 5] }) ¦ with_$(Object.prototype, "d", { writable: true }) ¦ with_$(Array, Symbol.species, { value: Sized_$ })`);
 
 export function stretching(seed: number, { flags }: { flags: string[] }): Case {
   const { pick, below, favor, oneIn } = new Dice(seed);

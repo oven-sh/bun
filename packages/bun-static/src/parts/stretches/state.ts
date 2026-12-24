@@ -32,6 +32,8 @@ export class Virtual {
   fields = new Map<Key, Term>();
   /** What has added each key since it would have been made. */
   adders = new Map<string, Origin>();
+  /** Whether another object has been spread into it. Only the runtime knows how to lay that out. */
+  isCopy = false;
   /** The guards that it has met, by their JSON. They are tested if it is made. */
   guards = new Map<string, Known>();
   constructor(
@@ -78,6 +80,8 @@ export interface Step {
     | "record"
     /** An assignment to an heir of the operand has to add key "x". */
     | "addable"
+    /** The operand must not have key "x", nor inherit it. */
+    | "absent"
     /** The operand behind the first that this is the index of. */
     | "element"
     /** With "x", the first operand stands for an heir of it. */
@@ -170,7 +174,8 @@ export class State {
       if (copies.has(v)) return (describe(`=${copies.get(v)![1]}`), copies.get(v)![0]);
       const made = new Virtual(v.kind, v.origin, v.parents.map(leaf), v.classes, v.construction);
       copies.set(v, [made, copies.size]);
-      describe(numberOf(v.origin.i) + JSON.stringify([[...v.fields.keys()], [...v.guards.keys()].sort()]));
+      describe(numberOf(v.origin.i) + JSON.stringify([[...v.fields.keys()], [...v.guards.keys()].sort(), v.isCopy]));
+      made.isCopy = v.isCopy;
       for (const [key, field] of v.fields) made.fields.set(key, copy(field));
       return ((made.adders = new Map(v.adders)), (made.guards = new Map(v.guards)), made);
     };

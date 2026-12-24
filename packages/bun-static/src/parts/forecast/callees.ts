@@ -2,7 +2,7 @@
 
 import { FUNCTIONS, SHORTCUTS } from "../../runtime";
 import { functionOf } from "../ir";
-import type { Prediction } from "../predict";
+import { KINDS, type Prediction } from "../predict";
 import { FINDS_CLOSURE, OF_LIST, OF_OBJECT, OF_OTHER, OF_STRING } from "../profile";
 import { labelOf } from "../shelf";
 
@@ -38,8 +38,8 @@ export const forgetCallees = () => (closures.clear(), targets.clear());
 
 /** "key" is that of the method, if it is one. */
 export function targetOf(prediction: Prediction | undefined, key?: string) {
-  // The targets of these are what they call in turn.
-  if (key === "call" || key === "apply") return;
+  // The targets of these methods of a function are what they call in turn.
+  if ((key === "call" || key === "apply") && (prediction?.operands[1]! & ~KINDS.nullish) !== KINDS.record) return;
   const [target, share] = prediction?.targets[0] ?? [];
   return target && share! >= USUAL_SHARE ? targets.getOrInsertComputed(target, describe) : undefined;
 }

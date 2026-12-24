@@ -38,6 +38,10 @@ export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"
   seemsIndex(origin: Origin): boolean;
   /** It may be a method of one of those classes. */
   calleeOf(origin: Origin, classes?: number[], isOfReceiver?: boolean): Facts | undefined;
+  /** The `f` of `f.call()` or `f.apply()`. */
+  forwardedBy(origin: Origin): Facts | undefined;
+  /** The facts of a read that runs a getter of one of those classes. */
+  getterOf(classes: number[], key: string): Facts | undefined;
   /** The built-in that a call is likely to have, if that has a fast path without effects. */
   builtinOf(origin: Origin, link: string | undefined, count: number): string | undefined;
 }
@@ -202,9 +206,13 @@ export class Evaluator {
       case "ge":
         return this.#arithmetic(i.op, args, BOOL);
       case "binary":
+        // That is how a transpiler converts the key of a field.
+        if (i.x === "+" && a.type === STRING && b instanceof Constant && b.x === "") return a;
         return this.#arithmetic(i.x, args, BITWISE.has(i.x) ? INT : within(this.#type, INTEGER) ? this.#type : NUMBER);
       case "instanceof":
         return this.#instanceOf(a, real(b));
+      case "has":
+        return (must(!i.x), this.#has(a, this.#nameOf(b)));
       case "nonnull":
         return void (a.type & OTHER && this.#operation(args, "nonnull"));
 
@@ -245,6 +253,7 @@ export class Evaluator {
         if (this.state.frames.length === 1) this.state.reads.set(i.dst, linkIn(a) === "pglobalThis");
         return (this.#guard(a, i.guards?.subject), this.#get(a, b));
       case "set":
+        if (isArray(a)) return this.#setElement(a, b, c);
         return this.#set(a, this.#nameOf(b), c, !!i.x);
       case "fields":
         return i.x.keys.forEach((key: unknown, n: number) => this.#set(a, this.advisor.nameOf(key), args[n + 1], true));
@@ -279,6 +288,11 @@ export class Evaluator {
     switch (name) {
       case "cell":
         return this.#make("cell", [[VARIABLES, a]]);
+      case "clone":
+        return this.#spread(this.#make("literal", []), a);
+      case "spread":
+        must(a instanceof Virtual && a.kind === "literal" && c instanceof Constant && c.x === 0);
+        return this.#spread(a, b);
       case "instance":
         return this.#instance(a);
       case "prototype":
@@ -325,6 +339,13 @@ export class Evaluator {
     }
     must(typeof index.x === "number" && Number.isInteger(index.x) && index.x >= 0 && index.x < MAX_FIELDS);
     return elements[index.x] ?? (this.#needUndisturbed(), UNDEFINED);
+  }
+  #setElement(list: Virtual, index: Term, v: Term) {
+    must(index instanceof Constant && typeof index.x === "number");
+    if (list.fields.has(index.x)) return void list.fields.set(index.x, v);
+    must(index.x === list.fields.size);
+    this.#needUndisturbed();
+    this.#push(list, [v]);
   }
   #needUndisturbed() {
     this.#step("undisturbed", [], 0, undefined, "");
@@ -401,6 +422,15 @@ export class Evaluator {
   #lacks({ kind }: Virtual, key: string) {
     return kind === "literal" && this.origin.flow.lowering.part.sealed && !(key in Object.prototype);
   }
+  /** The guess is that it inherits no such key. */
+  #has(o: Term, key: string | undefined) {
+    must(hasKeys(o) && key && !key.startsWith(HIDDEN));
+    if (!o.fields.has(key) && !this.#lacks(o, key)) {
+      must(!(key in Object.prototype) && key !== "length" && key !== "lastIndex");
+      this.#step("absent", [this.#prototypeOf(o)], 0, key, key);
+    }
+    return new Constant(o.fields.has(key));
+  }
   #set(o: Term, key: string | undefined, v: Term, defines: boolean) {
     must(hasKeys(o) && key && isOrdinary(key) && key !== "lastIndex");
     const isPrivate = key.startsWith(HIDDEN);
@@ -412,10 +442,22 @@ export class Evaluator {
     }
     o.fields.set(key, v);
   }
+  #spread(to: Virtual, from: Term) {
+    to.isCopy = true;
+    if (within(from.type, OTHER)) return to;
+    must(hasKeys(from));
+    for (const [key, v] of from.fields as Map<string, Term>) if (!key.startsWith(PRIVATE)) this.#set(to, key, v, true);
+    return to;
+  }
   #get(o: Term, index: Term): Term | void {
     const key = this.#nameOf(index);
     if (isArray(o)) {
       if (key === "length") return new Constant(o.fields.size);
+      if (key === "push" || key === "slice")
+        return this.#expect(
+          this.#step("lookup", [linked("pArray.prototype")], ANY, key, key),
+          linked("pArray.prototype." + key),
+        );
       return this.#element([...o.fields.values()], index);
     }
     if (key === undefined) {
@@ -428,11 +470,18 @@ export class Evaluator {
       return this.#expect(this.#step("lookup", [linked("pNumber.prototype")], ANY, key, key), UNDEFINED);
     must(o.type & (OBJECT | STRING));
     if (hasKeys(o) && o.fields.has(key)) return o.fields.get(key);
-    const facts = this.advisor.factsOf(this.origin, key);
+    const getter = hasKeys(o) && this.advisor.getterOf(o.classes, key);
+    const facts = getter || this.advisor.factsOf(this.origin, key);
     const holder = hasKeys(o) ? this.#prototypeOf(o) : real(o);
     // No facts tell of a getter for the length.
-    must(holder === o || !(key.startsWith(HIDDEN) || key === "length"));
-    if (facts && (facts.kinds & RUNS_CODE || (facts.claims! & RUNTIME.CLAIMS_ABOVE) === RUNTIME.CLAIMS_GETTER)) {
+    const mayBeGetter = key === "length" && !getter && this.origin.i.node.type !== "CallExpression";
+    must(holder === o || !(key.startsWith(HIDDEN) || mayBeGetter));
+    const isOfGetter =
+      facts && (facts.kinds & RUNS_CODE || (facts.claims! & RUNTIME.CLAIMS_ABOVE) === RUNTIME.CLAIMS_GETTER);
+    // The forecast does not tell the exports of a CommonJS file from the getters of their members.
+    if (isOfGetter && !facts.callee && key === "default" && holder === o)
+      return this.#step("lookup", [o], ANY, key, key);
+    if (isOfGetter) {
       must(!this.origin.i.guards?.subject && !key.startsWith(HIDDEN));
       const [f, id] = this.#callee(this.#step("getter", [holder], ANY, key, key), facts);
       return this.#enter(id, [f, o, UNDEFINED]);
@@ -477,6 +526,14 @@ export class Evaluator {
       if (linkIn(f) === "ppreparePrivate") return (must(x.x === false), UNDEFINED);
       return (must(this.#nameOf(x)), new Constant(o.fields.has(this.#nameOf(x)!)));
     }
+    if (linkIn(f) === "psloppyThis" && args[0] instanceof Computed) throw FAILS;
+    if (isArray(self) && linkIn(f) === "pArray.prototype.push")
+      return (this.#needUndisturbed(), this.#push(self, args), new Constant(self.fields.size));
+    if (isArray(self) && linkIn(f) === "pArray.prototype.slice") {
+      const range = args.map(v => (must(v instanceof Constant && typeof v.x === "number"), (v as Constant).x));
+      this.#needUndisturbed();
+      return this.#make("array", [...[...self.fields.values()].slice(...range).entries()]);
+    }
     const known = functionIn(f) ?? this.origin.i.x.known?.id;
     if (known) return this.#enter(known, [f, self, UNDEFINED, ...args]);
     const builtin = !(self instanceof Virtual) && this.advisor.builtinOf(this.origin, linkIn(f), args.length);
@@ -486,16 +543,21 @@ export class Evaluator {
         ? this.#is(args[0], "%array")
         : this.#step("builtin", [self, ...args], BOOL, builtin);
     }
+    if (builtin === "Number") return (this.#expect(real(f), linked("pNumber")), this.#number(args[0], 2));
     if (builtin && args.every(v => v.type & NUMBER)) {
       this.#expect(real(f), linked("p" + builtin));
       const numbers = args.map(v => (within(v.type, NUMBER) ? v : this.#step("number", [v], NUMBER, undefined, "")));
       return this.#step("builtin", [self, ...numbers], /^(Math|String)\./.test(builtin) ? NUMBER : ANY, builtin);
     }
     const classes = [self, ...args].find(hasKeys)?.classes ?? [];
-    const [callee, id] = this.#callee(
-      f,
-      this.advisor.calleeOf(this.origin, classes, hasKeys(self) && this.#isMethodOf(self, f)),
-    );
+    const guess = this.advisor.calleeOf(this.origin, classes, hasKeys(self) && this.#isMethodOf(self, f));
+    const { node, x } = this.origin.i;
+    if (node.callee?.property?.name === "call" && !(guess?.callee! >= FIRST_FUNCTION)) {
+      const [callee, id] = this.#callee(self, this.advisor.forwardedBy(this.origin));
+      this.#expect(real(f), linked("pFunction.prototype.call"));
+      return this.#enter(id, [callee, args[0] ?? UNDEFINED, UNDEFINED, ...args.slice(1)]);
+    }
+    const [callee, id] = this.#callee(f, guess ?? (x.isCounted ? this.advisor.forwardedBy(this.origin) : undefined));
     this.#enter(id, [callee, self, UNDEFINED, ...args]);
   }
   #new(f: Term, target: Term | undefined, args: Term[]) {

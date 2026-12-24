@@ -353,6 +353,8 @@ struct Organizer<'a, 'o> {
     declared_modules: OnceCell<FxHashSet<&'a [u8]>>,
     /// Replacements: a span of the text and its new content.
     changes: Vec<(Span, Vec<u8>)>,
+    /// The comments after a multi-line comment that trails a statement. If that's replaced too, they go with it.
+    later_comments: Vec<Span>,
 }
 
 impl<'a> Organizer<'a, '_> {
@@ -366,6 +368,15 @@ impl<'a> Organizer<'a, '_> {
             .get(index)
             .copied()
             .filter(|comment| comment.0.start == at)
+    }
+
+    /// The comment that starts before `at` and ends after it.
+    fn comment_around(&self, at: u32) -> Option<Span> {
+        let index = self
+            .comments
+            .partition_point(|comment| comment.0.start < at);
+        let comment = self.comments.get(index.checked_sub(1)?)?.0;
+        (comment.end > at).then_some(comment)
     }
 
     /// The end of the line break at `at`, if there is one.
@@ -496,11 +507,20 @@ impl<'a> Organizer<'a, '_> {
         {
             return self.skip_trivia(comment.0.end, Stops::AfterLineBreakOrAtComment);
         }
-        let line = if full_start > 0 {
+        let mut line = if full_start > 0 {
             self.next_line_start(full_start_line)
         } else {
             full_start_line
         };
+        // TypeScript deletes the end of a comment that started on an earlier line.
+        while line <= start
+            && let Some(comment) = self.comment_around(line)
+        {
+            line = self.next_line_start(comment.end);
+        }
+        if line > start {
+            return start;
+        }
         self.line_start(self.skip_trivia(line, Stops::AtComment))
     }
 
@@ -1207,18 +1227,24 @@ impl<'a> Organizer<'a, '_> {
             Span::new(first.span().start, self.adjusted_end(first.span().end)),
             text,
         ));
-        let mut has_trailing_comment = self
-            .end_of_multiline_trailing_comment(first.span().end)
-            .is_some();
-        for declaration in rest {
-            let start = self.adjusted_start(declaration, has_trailing_comment);
-            self.changes.push((
-                Span::new(start, self.adjusted_end(declaration.span().end)),
-                Vec::new(),
-            ));
-            has_trailing_comment = self
-                .end_of_multiline_trailing_comment(declaration.span().end)
-                .is_some();
+        for (previous, declaration) in old.iter().zip(rest) {
+            // TypeScript also deletes the comments that trail a statement between the two.
+            let has_trailing_comment = self
+                .end_of_multiline_trailing_comment(previous.span().end)
+                .is_some()
+                && (previous.span().end == declaration.full_start
+                    || !self.leading_comments(declaration.full_start).is_empty());
+            let deleted = Span::new(
+                self.adjusted_start(declaration, has_trailing_comment),
+                self.adjusted_end(declaration.span().end),
+            );
+            if !has_trailing_comment
+                && let Some(from) = self.end_of_multiline_trailing_comment(declaration.full_start)
+                && from < deleted.start
+            {
+                self.later_comments.push(Span::before(from, deleted));
+            }
+            self.changes.push((deleted, Vec::new()));
         }
     }
 
@@ -1550,6 +1576,7 @@ pub(super) fn preprocess<'a>(
         type_order: TypeOrder::Last,
         jsx_names: Vec::new(),
         changes: Vec::new(),
+        later_comments: Vec::new(),
     };
     let start = file
         .comments()
@@ -1641,6 +1668,11 @@ pub(super) fn preprocess<'a>(
         organizer.organize_exports(&exports);
     }
 
+    if !organizer.later_comments.is_empty() {
+        let ends: FxHashSet<u32> = organizer.changes.iter().map(|it| it.0.end).collect();
+        let replaced = (organizer.later_comments.iter()).filter(|it| ends.contains(&it.start));
+        (organizer.changes).extend(replaced.map(|it| (*it, Vec::new())));
+    }
     if organizer.changes.is_empty() {
         return None;
     }

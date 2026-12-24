@@ -1078,6 +1078,37 @@ describe.concurrent("sortImports sources", () => {
     expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: { "a.js": code(sorted) } });
   });
 
+  test("prettier-plugin-organize-imports keeps the comments after a statement between two imports", async () => {
+    const between = [
+      "foo(); /* c\n d */\n",
+      "foo(); /* c\n d */ /* e\n f */\n",
+      "foo(); /* c */ /* d\n e */ // f\n",
+      "foo(); /* c */ // d\n",
+    ];
+    const rest = "bar(); /* z */\nuse(a, b);\n";
+    const cases = between.flatMap(code => [
+      [`import b from "b";\n${code}import a from "a";\n`, `import a from "a";\nimport b from "b";\n${code}`],
+      [`export * from "b";\n${code}export * from "a";\n`, `export * from "a";\nexport * from "b";\n${code}`],
+      [
+        `import b from "b"; /* x\n y */\n${code}import a from "a";\n`,
+        `import a from "a";\nimport b from "b"; /* x\n y */\n${code}`,
+      ],
+    ]);
+    cases.push([
+      `export * from "d";\nimport b from "b"; /* c\n d */ // e\nexport * from "c";\nimport a from "a";\n`,
+      `export * from "c";\nexport * from "d";\nimport a from "a";\nimport b from "b"; /* c\n d */ // e\n`,
+    ]);
+    cases.push([
+      `import b from "b";\nfoo(); /* c\n d */ import a from "a";\n`,
+      `import a from "a";\nimport b from "b";\nfoo();\n/* c\n d */ `,
+    ]);
+    const texts = (side: number) => Object.fromEntries(cases.map((it, index) => [`${index}.ts`, it[side] + rest]));
+    const config = { ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }\n` };
+    const result = await format({ ...config, ...texts(0) });
+    expect(result).toMatchObject({ stderr: "", exitCode: 0, files: { ...config, ...texts(1) } });
+    expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: result.files });
+  });
+
   test("sortSideEffects = true lets side-effect imports move", async () => {
     const result = await format({ "bunfig.toml": "[fmt.sortImports]\nsortSideEffects = true\n", "a.ts": input });
     expect(result.files["a.ts"]).toBe(

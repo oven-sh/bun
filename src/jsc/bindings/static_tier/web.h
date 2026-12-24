@@ -100,7 +100,17 @@ OUTLINE P text_of_any_field(const u8* at, const u8* end) {
   while (at < end) {
     u8* first = out;
     for (; at < end && is_escape_at({ at, end }, 0); at += 3) *out++ = toASCIIHexValue(at[1], at[2]);
-    if (const u8* from = at; out == first) out = std::replace_copy(from, at = byte_or_end(from + 1, end, '%'), out, u8('+'), u8(' '));
+    if (out == first) do {
+      if (*out++ = *at == '+' ? ' ' : *at; ++at == end || *at == '%') continue;
+      for (; end - at >= 16; at += 16, out += 16) {
+        Chunk c = CHUNK(at);
+        CHUNK(out) = c ^ ((Chunk)(c == '+') & u8('+' ^ ' '));
+        if (u64 hits = hits_of(c == '%')) {
+          at += first_of(hits), out += first_of(hits);
+          break;
+        }
+      }
+    } while (at < end && !is_escape_at({ at, end }, 0));
     // Bun decodes before it unescapes, so no character has bytes of both kinds.
     if (*first >> 6 == 2) *first = 0xff;
   }

@@ -439,10 +439,10 @@ public:
       }
   }
   void check_caches(void) {
-    auto check = [&](u64 p, const char* what) { need(p < first_own() || p >> 32 || cell_with(p), what, p); };
+    auto check = [&](u64 p, const char* what) { need(p < first_own() || p >> 32 || is_among_shapes(p) || cell_with(p), what, p); };
     for (Access access : { READS, STORES })
       for (Memo& memo : std::span(memos + access * MEMOS, program.realm ? memo_masks[access] / 16 + 1 : 0))
-        if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(is_among_shapes(memo.shape) ? R(0) : memo.shape, "a memo has a free shape");
+        if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(memo.shape, "a memo has a free shape");
     for (auto recent : std::span(recent_texts, has_recent_texts * std::size(recent_texts))) check(recent.string, "a recent text is free");
     for (u32 s : small_integers) check(s, "the text of an integer is free");
     for (Mold mold : molds) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");

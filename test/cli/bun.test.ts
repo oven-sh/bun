@@ -504,6 +504,7 @@ describe("bun", () => {
         [
           /^ {2}dedupe +Remove duplicate versions from the lockfile$/m,
           /^ {2}prune +Remove packages that are not in the lockfile from node_modules$/m,
+          /^ {2}completions +Install shell completions for your shell$/m,
         ],
       ],
       [

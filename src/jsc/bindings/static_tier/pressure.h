@@ -24,6 +24,16 @@ NO_ROOT i64 asked_bytes;
 // The least that the process has had since it has last collected for being idle.
 NO_ROOT i64 least_own;
 constexpr i64 PLENTY = 8l << 30;
+// About the bytes that collecting both heaps has to read.
+static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
+// The most that this process has had left since both heaps were last collected together.
+NO_ROOT i64 most_left;
+// That cannot be done amid an allocation, and what has been gathered may be joined into a copy at once. So the garbage that they hold for each other
+// has to go while twice the growth still fits. For text and bytes, that takes less time than the growth has.
+static void review_growth(MemoryLevel level) {
+  i64 left = level.left + level.others, growth = (most_left = i64_max(most_left, left)) - left;
+  if (level.left > level.reserve && 2 * growth > level.left && is_connected() && growth > 4 * work_of_both()) is_engine_pressed = true, most_left = left;
+}
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
@@ -34,6 +44,7 @@ RARE void check_memory(i64 coming) {
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
+  if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
@@ -147,7 +158,7 @@ RARE void relieve_both(void) {
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
   for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   park_hosts(), call_part(PART(Relieve), {});
-  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
+  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = 0;
   if (twins) free_spent_texts();
   end_pressure();
 }
@@ -182,5 +193,5 @@ static B is_idle_after_growth(void) {
   return from && spent - before < (now - from).milliseconds() / 50 && (least_own = known_level.own);
 }
 // Between two turns of the engine. The next allocation may be far off.
-RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
+RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
 static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, run_parser };

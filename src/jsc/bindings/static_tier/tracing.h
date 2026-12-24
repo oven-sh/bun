@@ -272,6 +272,11 @@ OUTLINE void clear_sparingly(u64* from, u64* to) {
   for (u64* end; from < to; from = end)
     if (end = std::min(to, (u64*)(((u64)from | 4095) + 1)); *from || memcmp(from, from + 1, 8 * (end - from - 1))) memset(from, 0, 8 * (end - from));
 }
+RARE void drop_bits(u64* from, u64* to) {
+  P first = (P)roundUpToMultipleOf<MAX_SYSTEM_PAGE>((u64)from), last = (P)((u64)to & -MAX_SYSTEM_PAGE);
+  if (madvise(first, last - first, MADV_DONTNEED)) first = last;
+  memset(from, 0, first - (P)from), memset(last, 0, (P)to - last);
+}
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
 INLINE B is_indexed(P p) { return is_dynamic(p) ? TAG(p) >= ARRAY_TAG : TAG(p) < program.tags && OUTLINE_OF(p).element_size; }
 // Any word in front of a small integer reads as an address of the upper heap, and any integer near a million as the data of an array there.
@@ -389,6 +394,8 @@ struct Marker {
   u64* cleared(u64* bits) {
     if (low < first_own()) memset((P)bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
     u64 *from = bits + first_own() / GRANULE / 64, *to = bits + page_top * PAGE / GRANULE / 64;
+    // A young collection sets few of these, and there may be one for each turn.
+    if (UNLIKELY(upper_size) && bits == lone_bits && to - from > 1 << 19) return drop_bits(from, to), bits;
     return UNLIKELY(has_little_memory) && to - from > 1 << 17 ? clear_sparingly(from, to) : (void)memset(from, 0, 8 * (to - from)), bits;
   }
   u64* new_bits(void) {

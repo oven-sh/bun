@@ -239,6 +239,8 @@ function slotOfMethods(n: Node, isStatic: boolean) {
   }
   return brandOf(n, isStatic);
 }
+/** That of a literal. Some minifiers write each string as a template. */
+export const valueIn = (n: Node) => (n.quasis?.length === 1 ? n.quasis[0].value.cooked : n.value);
 /** Bun evaluates such a class at the start of its file. */
 export function isHoistedClass(s: Node) {
   const isLiteral = (n: Node): boolean =>

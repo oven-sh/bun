@@ -365,7 +365,8 @@ function lower(from: number, to: number) {
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
-  const shelf = newShelf((setup.isSmall || setup.guessesHeat) && !profile && !part.isSystem);
+  const guesses = (setup.isSmall || setup.guessesHeat || !!profile) && !part.isSystem;
+  const shelf = newShelf(guesses && !profile, guesses);
   const survey = guessesHeat(part) ? new Survey() : undefined;
   const sightings: Sighting[] = [];
   // The early ones do not wait for the facts, and only the last wait for the plans.

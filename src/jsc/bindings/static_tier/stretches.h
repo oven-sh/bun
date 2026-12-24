@@ -52,6 +52,11 @@ static V part_adds_at(V proto, V site) {
   // The first may only leave a memo.
   return learns() || learns();
 }
+// Whether a prototype is known to have no such key. The site has its layout for as long as this is so.
+static V part_lacks_at(V proto, V site) {
+  auto met = meeting_of(V_P(proto), ((Site*)site)->answer.key);
+  return met && !met->holder && !has_at_slowly(proto, (Site*)site, false);
+}
 OUTLINE V descends_slowly(V v, V f, V is_of_heir) {
   if (!is_tagged(f, FUNCTION_TAG, FUNCTION_TAG) || look(f, REALM->has_instance_key) != REALM->has_instance || shape_find(shape_of(V_P(f)), REALM->bound_key) >= 0) return HOLE;
   V wanted = look(f, REALM->prototype_key);

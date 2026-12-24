@@ -32,13 +32,18 @@ const [MAX_APPROACH, MAX_VERSIONS] = [200, 8];
 export const MAX_WORK = 30_000;
 /** How many steps an object that is not made is worth. */
 const STEPS_PER_OBJECT = 48;
+/** And an operator on numbers, although those only make a stretch count so many times less. */
+const [STEPS_PER_OPERATOR, MAX_DISCOUNT] = [2, 6];
 /** How many rounds a loop is taken to have. */
 const USUAL_ROUNDS = 4;
 
 export interface Stretch {
   /** Each comes behind those that it takes values from. */
   pieces: Piece[];
-  /** Those of the outer function that need no other. A loop does, since one failure would leave all its rounds to the usual code. */
+  /**
+   * Those of the outer function where no other may start: it would go past where the usual code sets the registers of this one.
+   * A loop has no exits, and needs others, since one failure would leave all its rounds to the usual code.
+   */
   instrs: Set<RegInstr>;
   size: number;
 }
@@ -81,7 +86,10 @@ class Attempt {
   #waiting: State[] = [];
   #followed = 0;
   #hasMade = false;
-  /** Without a profile, the ways that a stretch cannot go are taken for rare ones, if their call has others. */
+  /**
+   * Without a profile, the ways that a stretch cannot go are taken for rare ones, if their call has others.
+   * One that fills a new object does not count: the function is as likely to be given an old one.
+   */
   #stuck: State[] = [];
   #returned = new Set<RegInstr>();
   /** By the key of each round that is repeated, whether it gains by the stretch. */
@@ -167,6 +175,7 @@ class Attempt {
     state.rounds = state.rounds.filter(round => states.every(({ rounds }) => rounds.includes(round)));
     state.made = Math.max(...states.map(({ made }) => made));
     state.picked = Math.max(...states.map(({ picked }) => picked));
+    state.hasFilled = states.every(({ hasFilled }) => hasFilled);
     state.saved = Math.max(...states.map(({ saved }) => saved));
     state.ends = [...new Set(states.flatMap(({ ends }) => ends))];
     if (!isHead) return state;
@@ -219,7 +228,7 @@ class Attempt {
       (state.reads.get(r) || flow.usersOf(r).some(({ op, args }) => op === "call" && args[0] === r));
     const all = registers.keys().some(isLeft) ? undefined : virtualsOf(registers.values());
     // The usual code may have a closure in its frame, which it has to know of.
-    return all?.some(v => v.kind === "closure") ? undefined : all;
+    return all?.some(v => v.kind === "closure" || v.isCopy) ? undefined : all;
   }
   /** Whether the stretch goes no further on this way. Otherwise, it notes a better place to end. */
   #stops(state: State, isLast = false) {
@@ -270,6 +279,7 @@ class Attempt {
       if (isOuter && !state.loop) this.instrs.add(i);
       if (i.fact?.isReached === false || i.guards?.isUnreached) return;
       evaluator.origin = { flow, block, i };
+      if (isOuter) state.hasFilled = false;
       if (i.op === "jmp") return this.#goTo(state, evaluator, block.succs[0]);
       try {
         if (i.op === "br") return this.#branch(state, evaluator);
@@ -281,7 +291,7 @@ class Attempt {
         const mayBeRare = !isOuter && !isRare.includes(false) && !state.frames.slice(1).some(isInLoop);
         return void (mayBeRare ? this.#stuck.push(state) : this.#retreat(state));
       }
-      if (i.op === "ret" && state.frames.length === 1) this.#returned.add(evaluator.origin.i);
+      if (i.op === "ret" && state.frames.length === 1 && !state.hasFilled) this.#returned.add(evaluator.origin.i);
       if (i.op === "ret") return void this.#waiting.push(state);
     }
   }
@@ -315,7 +325,10 @@ export function planStretch(
     const sizeOf = ({ steps, end }: Piece) =>
       steps.filter(({ kind }) => kind !== "edge" && kind !== "register").length +
       (end.kind === "exit" ? virtualsOf(end.registers.values())!.reduce((sum, v) => sum + 2 + v.fields.size, 0) : 0);
-    const size = pieces.reduce((sum, piece) => sum + sizeOf(piece), 1);
+    const whole = pieces.reduce((sum, piece) => sum + sizeOf(piece), 1);
+    // Arithmetic gains the most, since the usual code would box and test its numbers.
+    const operators = pieces.flatMap(({ steps }) => steps).filter(({ kind }) => kind === "arithmetic").length;
+    const size = Math.max(whole - STEPS_PER_OPERATOR * operators, whole / MAX_DISCOUNT);
     return size <= STEPS_PER_OBJECT * saved ? { pieces, instrs, size } : undefined;
   }
 }

@@ -307,6 +307,8 @@ const PLANTED = process.env.BUN_STATIC_PLANT_FAULTS;
 const [WARM, HOT, VERY_HOT] = [12, 200, 1000];
 /** What a recording notes the callee of a call under. */
 export const [MADE, CALLEE] = [62, 63];
+/** And the `f` of `f.call()`. */
+const FORWARDED = 61;
 const keyOfOperand = (b: Block, { op, args }: RegInstr, r: Reg) =>
   64 + ((16 * b.id + 2 * op.length + args.indexOf(r)) % 127);
 /** What is read of a recording is saved. A later build may need what this one does not, as when it proves less. */
@@ -316,7 +318,7 @@ export function readAllFacts({ blocks, constants }: Flow, totals: Uint32Array, p
       if (!i.node?.quote) continue;
       const names = i.args.map(r => symbolIn(constants[r]?.x) ?? constants[r]?.x).filter(x => typeof x === "string");
       if (i.op === "fields") names.push(...i.x.keys.slice(0, 1).flat());
-      for (const key of ["", MADE, CALLEE, ...names, ...i.args.map(r => keyOfOperand(b, i, r))])
+      for (const key of ["", MADE, CALLEE, FORWARDED, ...names, ...i.args.map(r => keyOfOperand(b, i, r))])
         profile.factsOf(i, key);
     }
 }
@@ -433,7 +435,7 @@ const CHECKING_STUBS = stubsLike(
 const STOPPING_STUBS = stubsLike(/^(overflow|check_stack|walk_item)$/);
 /** A stretch may call these whatever their operands are. */
 const HARMLESS_STUBS = stubsLike(
-  /^(truthy|kind|seq|guard|prototype|get_rare|holds|in_use|check_stack|(reads|indexes)_quietly|getter_at|adds_at|descends|(f64|math)_.*)$/,
+  /^(truthy|kind|seq|guard|prototype|get_rare|holds|in_use|check_stack|(reads|indexes)_quietly|getter_at|adds_at|lacks_at|descends|(f64|math)_.*)$/,
 );
 /** The most steps of all stretches of one function, and without a profile for each of its instructions. */
 const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
@@ -1070,6 +1072,8 @@ export class PartEmitter {
     const { appends, fused, methods, unmade, scalars, generators, values } = body;
     const factsOf = (origin: Origin, key: string | typeof CALLEE) =>
       this.#at(origin, [], () => this.#factsOf(origin.i, key));
+    const ownerOf = (classes: number[], key: string) =>
+      classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
       otherFunction,
       sourceOf,
@@ -1094,16 +1098,26 @@ export class PartEmitter {
         return !!(isArray || views?.length) || factsOf(origin, "")?.position !== undefined;
       },
       calleeOf: (origin, classes = [], isOfReceiver) => {
-        const key = origin.i.node.callee?.property?.name;
+        // As in `(0, exports.f)()`.
+        const { callee } = origin.i.node;
+        const key = (callee?.expressions?.at(-1) ?? callee)?.property?.name;
         const ofClass = key && classes.map(id => this.around.memberOf(keyInClass(id, key))?.[1]).find(Boolean);
         const [usual, named] = [factsOf(origin, CALLEE), this.#expecting(ofClass || this.#member(key)[1])];
         return isOfReceiver && ofClass ? (named ?? usual) : (usual ?? named);
+      },
+      forwardedBy: origin => (profile ? factsOf(origin, FORWARDED) : forecast?.forwardedBy(origin.flow, origin.i)),
+      ownerOf,
+      getterOf: (classes, key) => {
+        const owner = ownerOf(classes, key);
+        const facts = this.#expecting((owner && this.around.memberOf(keyInClass(owner, `get ${key}`))?.[1]) || "");
+        return facts && { ...facts, kinds: facts.kinds | RUNS_CODE };
       },
       builtinOf(origin, link, count) {
         const { callee } = origin.i.node;
         const codes = link?.[0] === "p" ? [link.slice(1)] : BUILTINS.get(factsOf(origin, CALLEE)?.callee!);
         if (callee?.property?.name === "charCodeAt" && count === 1) return "String.prototype.charCodeAt";
         if (callee?.property?.name === "isArray" && count === 1) return "Array.isArray";
+        if (callee?.name === "Number" && count === 1) return "Number";
         return (codes ?? [formulaNamed(callee)]).find(code => code && hasFormula(code, count));
       },
     };
@@ -1298,7 +1312,8 @@ export class PartEmitter {
       }
       case "lookup": {
         const isQuiet = () => (this.#countMiss(), this.#test("reads_quietly", a, constantOf(x)));
-        return this.#permitting(isQuiet, () => found(this.#getAt(a, this.#siteOfStep(0, x), 4)));
+        const body = a.constant instanceof Link && a.constant.name === "pArray.prototype" ? 16 : 4;
+        return this.#permitting(isQuiet, () => found(this.#getAt(a, this.#siteOfStep(0, x), body)));
       }
       case "getter": {
         const site = this.#siteOfStep(1, x);
@@ -1318,6 +1333,15 @@ export class PartEmitter {
           "v",
           need => need(isKnown),
           () => (this.#countMiss(), need(this.#test("adds_at", a, site))),
+        );
+      }
+      case "absent": {
+        const site = this.#siteOfStep(0, x);
+        const isKnown = this.#op("Equal", this.#loadFixed(this.#as(a, "V"), 4, "i"), this.#loadFixed(site, 0, "i"));
+        return void this.#either(
+          "v",
+          need => need(isKnown),
+          () => (this.#countMiss(), need(this.#test("lacks_at", a, site))),
         );
       }
       case "same":
@@ -4295,6 +4319,9 @@ export class PartEmitter {
       return this.#made(this.#make(helper, f, UNDEFINED, ...this.#announce(args, f)));
     }
     if (this.around.records && !code) this.#stub("noting_callee", f, this.#int(CALLEE));
+    // Only a stretch has a use for that.
+    if (this.around.records && i.op === "call" && i.node.callee?.property?.name === "call")
+      this.#stub("noting_callee", second, this.#int(FORWARDED));
     const facts = code ? undefined : this.#factsOf(i, CALLEE);
     if (!this.#isWarm) return this.#made(slowly());
     if (i.op === "new") {

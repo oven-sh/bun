@@ -57,11 +57,39 @@ const SHORT_LIVED = {
     const f = n => clock(n)[n % 3];`,
   "closures and what they change": `const counter = n => () => ++n, twice = f => n => f(f(n)), adder = a => b => a + b;
     function f(n) { const next = counter(n); return twice(adder(next()))(next()); }`,
+  "arrays that are filled by a callee": `function cross(out, a, b) { out[0] = a[0] * b[1]; out[1] = a[1] * b[0]; return out; }
+    function double(out) { out[0] *= 2; out.push(out[1]++); return out.slice(-2); }
+    const f = n => double(cross([], cross([0, 0], [n, 1], [2, n]), [3, 4]))[1];`,
+  "instances whose members have the names of built-ins": `class Line { constructor(to) { this.to = Number(to); } length() { return this.to; } }
+    class Span { constructor(to) { this.to = to; } get length() { return this.to + 1; } }
+    class Scale { by = 2; apply(x) { return new Line(x * this.by); } }
+    const scale = new Scale(), f = n => scale.apply(new Span(n).length).length();`,
+  "instances of transpiled classes": `const define = (o, key, value) => key in o ? Object.defineProperty(o, key, { value }) : o[key] = value;
+    const field = (o, key, value) => define(o, typeof key != \`symbol\` ? key + "" : key, value);
+    function Base(x) { field(this, "unit", 2); this.x = x; }
+    const Heir = (parent => function (x) { return parent.call(this, x + 1) || this; })(Base);
+    function f(n) { const o = new Heir(n); return o.x * o.unit; }`,
+  "copies": `const moved = (p, by) => ({ ...p, x: p.x + by }), completed = p => ({ y: 1, z: 2, ...p });
+    function f(n) { const p = completed(moved({ x: n, y: 3 }, 4)); return p.x + p.y * p.z; }`,
+  "the objects around a lazy initialization": `${VECTOR}
+    const cache = { unit: null };
+    function scaled(v) { if (cache.unit === null) cache.unit = 3; return v.times(cache.unit).x; }
+    const f = n => scaled(new Vector(n, 1).times(2));`,
   "rest parameters": `function total(...all) { let sum = 0; for (const { value } of all) sum += value; return sum; }
     const forward = (...all) => total({ value: 1 }, ...all);
     const f = n => forward({ value: n }, { value: 2 });`,
   "the objects that a loop passes to its next round": `${VECTOR}
     function f(n) { let sum = new Vector(0, 0); for (let k = 0; k < n % 5; k++) sum = sum.plus(new Vector(k, n)); return sum.norm; }`,
+};
+/** Each declares "last", which a stretch cannot go through, and which makes nothing. */
+const ENDINGS = {
+  "an array that a callee is given, and would otherwise make": `const scratch = [0];
+    function fill(x, out) { out = out || []; out[0] = x; return out; }
+    const last = v => fill(v.x, scratch)[0] + v.y;`,
+  "such a list, which is pushed to": `const scratch = { length: 0, push(x) { this.length = x; } };
+    function fill(x, out) { out = out || []; out.push(x); return out.length; }
+    const last = v => fill(v.x, scratch) + v.y;`,
+  "the conversion of a string": `const options = JSON.parse('{ "unit": "2" }'), last = v => Number(options.unit) * v.x;`,
 };
 const looping = (source: string) => `${source}
 function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += f(n); return sum; }
@@ -113,6 +141,14 @@ describe.concurrent.skipIf(!hasTier).each([
     const without = (more: string) => collectionsOf(looping(source), isProfiled, flags, "inference,ownership" + more);
     expect(await without("")).toBeLessThan(5);
     expect(await without(",stretches")).toBeGreaterThan(50);
+  });
+  test.each(Object.entries(ENDINGS))("a stretch ends in front of %s", async (_, ending) => {
+    const source = `${VECTOR} ${ending}
+    function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += last(new Vector(n, 1).times(2).times(3).times(4).times(5)); return sum; }
+    console.log(loop(process.argv[2] ? 1e4 : 3e6), loop(1));`;
+    const without = (more: string) => collectionsOf(source, isProfiled, flags, "inference,ownership" + more);
+    // Only the last of the five vectors is made.
+    expect(await without("")).toBeLessThan((await without(",stretches")) / 2);
   });
   test.each(Object.entries({ ...CHANGES, ...(!isProfiled && OF_BUILT_INS) }))(
     "the usual code takes over if %s",
@@ -180,6 +216,77 @@ describe.concurrent.skipIf(!hasTier).each([
       console.log(total(new Secret(), 1e4));
       try { process.argv[2] || console.log(total(o, 3)); } catch (error) { console.log(error.name); }
     }`;
+    await collectionsOf(source, isProfiled, flags);
+  });
+  const TRANSPILED = {
+    "a field comes to be inherited": `Base.prototype.unit = 0`,
+    "a proxy is asked for a field": `Object.setPrototypeOf(Base.prototype, new Proxy({}, { has: (_, key) => console.log(key) }))`,
+    "the parent gets its own call": `Base.call = () => ({ unit: 5 })`,
+    ...(!isProfiled && {
+      "arrays inherit a setter": `Object.defineProperty(Array.prototype, 1, { set() {}, configurable: true })`,
+      "push is replaced": `Array.prototype.push = () => 7`,
+      "arrays have another species": `Object.defineProperty(Array, Symbol.species, { value: class extends Array { 3 = 1; get 4() { return 9; } } })`,
+    }),
+  };
+  test.each(Object.entries(TRANSPILED))("fields and elements are added as usual if %s", async (_, change) => {
+    const source = `const field = (o, key) => (o[key] = key in o ? 3 : 2);
+    function Base() { field(this, "unit"); }
+    const Heir = (parent => function () { return parent.call(this) || this; })(Base);
+    Object.setPrototypeOf(Heir.prototype, Base.prototype);
+    function fill(out, x) { out[1] = x; out[0] += out.push(x); return out.slice(); }
+    function total(count) {
+      let sum = 0;
+      for (let n = 0; n < count; n++) { const list = fill([n], new Heir().unit); sum += list[0] + (list[1] ?? 0.5) + (list[4] ?? 0); }
+      return sum;
+    }
+    console.log(total(1e4));
+    if (!process.argv[2]) {
+      const { push } = Array.prototype;
+      ${change};
+      const sum = total(200);
+      delete Array.prototype[1], Array.prototype.push === push || (Array.prototype.push = push);
+      console.log(sum);
+    }`;
+    await collectionsOf(source, isProfiled, flags);
+  });
+  test("a copy has what is enumerable, in the order of its first definition", async () => {
+    const source = `class Secret { #x = 1; a = 2; static has(o) { return #x in o; } get b() { return 3; } }
+    const marked = n => { const o = { b: n }; o[Symbol.iterator] = n; return o; }, kept = [];
+    function loop(count) {
+      let sum = 0;
+      for (let n = 0; n < count; n++) {
+        const first = { ...new Secret() }, second = { c: 1, ...(n % 2 ? marked(n) : null), a: n, ...first };
+        sum += Secret.has(first) + (first.b ?? 5) + (first instanceof Secret) + second.a + (second[Symbol.iterator] ?? 7) + ("b" in second);
+        if (n % 1000 < 2) kept[n % 2] = second;
+      }
+      console.log(sum);
+    }
+    loop(1e5), loop(1);
+    for (const o of kept) console.log(Reflect.ownKeys(o).map(key => String(key) + o[key]).join());`;
+    await collectionsOf(source, isProfiled, flags);
+  });
+  test.each(["inference", "stretches"])("a type is compared with a template, without %s", async without => {
+    const types = "undefined object boolean number bigint string symbol function null o\\x62ject".split(" ");
+    const source = `const name = "number";
+    for (const x of [undefined, null, true, 1, 1n, "", Symbol(), {}, () => {}]) {
+      console.log(${types.map(type => `typeof x == \`${type}\`, \`${type}\` !== typeof x`)});
+      console.log(typeof x < \`u\`, typeof x > \`u\`, typeof x == \`number\${name}\`, typeof x == \`\${name}\`, typeof x == (() => name)\`object\`);
+      switch (typeof x) { case \`object\`: case "number": console.log(1); case \`function\`: console.log(2); }
+    }`;
+    await collectionsOf(source, isProfiled, flags, without);
+  });
+  test("the conversion of an owned string outlives it", async () => {
+    const source = `class Tag { constructor(name, n) { this.name = name + ""; this.n = n; } }
+    const kept = [], words = ["alpha", "beta", "gamma", "delta", "omega"];
+    function loop() {
+      for (let n = 0; n < 1e5; n++) {
+        const id = \`row-\${words[n % 5]}\`;
+        const name = new Tag(id, n).name;
+        kept[n % 5] = name;
+      }
+    }
+    loop();
+    console.log(kept.join());`;
     await collectionsOf(source, isProfiled, flags);
   });
   test("a getter is read from objects of several shapes, and changes", async () => {

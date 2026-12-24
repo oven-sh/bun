@@ -44,6 +44,8 @@ class Dormancy {
   u64 doubted_pages = 0;
   // Whether a full collection has had to take dormant cells for alive, and whether the last one has kept too much for their sake.
   B may_have_garbage = false, is_doubtful = false;
+  // Whether this rest has woken pages only to look at them. They have been drowsy for long enough before.
+  B has_reviewed = false;
   i64 stress_credit = 4000;
 
   // These are left as the zeros of a new mapping, and take no memory until they are used.
@@ -240,6 +242,8 @@ class Dormancy {
     // The program or the runtime may look at what these have found. What a rest would release can wait.
     if (reason & (COMPLETELY | SHELVING) || (reason & (FOR_OWNERS | ON_REQUEST) && !is_resting) || question || symbol_search || is_pressed || is_crowded()) return true;
     if (STRESSING) return !stress.below(16);
+    // The program has been at work among them, so the others may well have died. Taking those for alive would let the heap grow by as much again.
+    if (most_dormant - dormant > most_dormant / (is_resting ? 2 : 4)) return true;
     if (was_doubtful && !is_held_stale()) return doubted_pages = pages_in_use(), true;
     // The new ones may have replaced the others.
     if (is_resting && dormant > first_sleepers * 3 / 2 + LEAST_PAGES) return true;
@@ -267,7 +271,13 @@ public:
   B take_fault(u64 address) {
     if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;
-    return wake(address / PAGE, address / PAGE + 1), paid_at += FAULT_COST, errno = error, true;
+    u64 from = address / PAGE, to = from + 1;
+    // A review is likely to read the neighbors too, and a fault takes longer than to expand a page.
+    if (constexpr u64 GROUP = 16; page_sleep != stages) {
+      while (from % GROUP && stages[from - 1]) from--;
+      while (to % GROUP && stages[to]) to++;
+    }
+    return wake(from, to), paid_at += FAULT_COST, errno = error, true;
   }
   void wake_all(void) { wake_drowsy(), each_run(DORMANT, [&](u64 from, u64 to) { wake(from, to); }); }
   void free(u64 from, u64 to) {
@@ -294,7 +304,7 @@ public:
       std::fill(join_delays + from / PER_HUGE_PAGE, join_delays + (n - 1) / PER_HUGE_PAGE + 1, 16);
       if (!is_protected) return wake_drowsy();
     }
-    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + 1100;
+    next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + (std::exchange(has_reviewed, false) ? 0 : 1100);
     if (STRESSING) stress_credit -= 16 + 3 * count, compress(stress.below(4) ? count : stress.below(count + 1));
   }
   // While the loop has nothing else to do. Returns the milliseconds until it should ask again.
@@ -329,7 +339,7 @@ public:
   Usage sweep(Marker& m) {
     B is_review = std::exchange(page_sleep, stages) != stages;
     Usage usage = sweep_pages(m);
-    if (is_review) wake_all();
+    if (is_review) wake_all(), has_reviewed = is_resting;
     // Pages that compressed strings have left were no garbage.
     if (i64 before = std::exchange(doubted_pages, 0)) trusted = has_more_to_compress || (before - (i64)pages_in_use()) * (i64)PAGE < only_held / 4 ? only_held + only_held / 2 : 0;
     return usage;

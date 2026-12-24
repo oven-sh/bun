@@ -112,8 +112,29 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
           try { for (let n = 0; ; n++) map.set(n, n); } catch (error) { console.log(error.name, ballast.length, map.size > 1e5); }`,
       });
       await build(cwd, "main.js", without);
-      for (const [limit, count] of [[34e5, 300], [45e5, 440]])
+      for (const [limit, count] of [
+        [34e5, 300],
+        [45e5, 440],
+      ])
         expect(await run(cwd, ["sh", "-c", `ulimit -d ${limit}; ./main ${count}`])).toBe(`RangeError ${count} true`);
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
+    "refuses bytes when those outside have taken its addresses, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const ballast = Array.from({ length: +process.argv[2] }, () => new Array(1e6).fill(0.5));
+          const all = [];
+          for (let size = 2e9; size > 1e6; )
+            try { all.push(new Uint8Array(size)); } catch { size = Math.floor(size * 0.97); }
+          console.log(ballast.length, all.length > 0);`,
+      });
+      await build(cwd, "main.js", without);
+      expect(await run(cwd, ["sh", "-c", "ulimit -d 4000000; ./main 280"])).toBe("280 true");
+      expect(await run(cwd, ["sh", "-c", "ulimit -d 5000000; ./main 300"])).toBe("300 true");
     },
     600_000,
   );

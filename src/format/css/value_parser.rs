@@ -138,6 +138,12 @@ fn tokenize(
                         break;
                     }
                 }
+                // postcss-values-parser doesn't count these, and Prettier cuts off the comments on later lines.
+                let content = &css[pos..close];
+                if let Some(last) = bun_core::strings::last_index_of_char(content, b'\n') {
+                    line += bun_core::strings::count_char(content, b'\n') as u32;
+                    offset = (pos + last) as i64;
+                }
                 (kind, end, next) = (TokenKind::String, close + 1, close);
             }
             b'@' => {

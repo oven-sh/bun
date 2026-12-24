@@ -7813,6 +7813,21 @@ try {
     }
   }, 60_000);
 
+  test("keeps the comments in a CSS value after a string with a line break", async () => {
+    const files = {
+      "a.css": 'a {\n  b: "x\\\ny"\n    /* keep me */ c;\n}\n',
+      "b.less": 'a {\n  b: url("x\\\ny\\\nz")\n    d\n    /* keep me */ c;\n}\n',
+      "c.scss": '$a: (\n  "x\\\ny": 1,\n  // keep me\n  c: 2,\n);\n',
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({
+      "a.css": 'a {\n  b: "x\\\ny" /* keep me */ c;\n}\n',
+      "b.less": 'a {\n  b: url("x\\\ny\\\nz") d /* keep me */ c;\n}\n',
+      "c.scss": files["c.scss"],
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("80,000 private fields in a class don't take quadratic time", async () => {
     const fields = Array.from({ length: 80_000 }, (_, i) => `  #p${i};\n`).join("");
     const code = `class A {\n${fields}}\n`;

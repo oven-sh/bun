@@ -434,6 +434,12 @@ static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
   if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
 }
+// The same for what can throw.
+static B far_stores(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
+  u64 size = rep >= AS_N ? 8 : 4;
+  B fits = *far ? !TABLE(ref) || takes_far_element(*far, LEN(a), TABLE(ref)->length, size) : index < EXTRA(a) >> 2 || index > LEN(a) + 256 || index >= MAX_LENGTH || array_grows(a, index + 1, size);
+  return fits && (far_set(a, ref, far, rep, index, value), true);
+}
 static void far_thin(P a, TableRef* ref, u32* far, u64 rep, u64 deleted) {
   auto thin = [&]<typename T>(T hole) {
     if (!is_thin(a, hole)) return;

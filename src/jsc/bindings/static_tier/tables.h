@@ -314,6 +314,10 @@ INLINE B is_sealed_cursor(V o) {
 }
 static V plain_steps(V, P at = 0);
 struct alignas(8) CursorRoom { char bytes[CURSOR_SIZE]; };
+INLINE B has_room_to_drain(V list, V cursor) {
+  V t = FIELD(FIELD(cursor, CURSOR_OWNER), 0);
+  return !t || list_fits((u64)LEN(list) + TABLE_SIZE(t));
+}
 // Appends what the cursor has left.
 OUTLINE void drain_cursor(V list, V cursor) {
   Place& place = *(Place*)&FIELD(cursor, CURSOR_PLACE);

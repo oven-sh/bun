@@ -394,6 +394,8 @@ INLINE V part_push(V list, V value) {
   array_reserve(V_P(list), LEN(list) + 1, 8);
   return ELEMENT(list, LEN(list)++) = value;
 }
+// False if it finds no room.
+INLINE B pushes(V list, V value) { return LIKELY(list_takes(V_P(list), 1)) && (ELEMENT(list, LEN(list)++) = value, true); }
 INLINE B is_plain_list(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && LAYOUT(v + 16) == state.plain_layout; }
 INLINE V element_or_undefined(V list, u64 n) { return ELEMENT(list, n) == HOLE ? 0 : +ELEMENT(list, n); }
 ONLY_COUNTED(create, V proto) { return P_V(dyn_create(proto)); }
@@ -1033,14 +1035,10 @@ template<auto otherwise> static V set_element(V v, V name, V value);
 // A store that leaves so few holes does not make an array sparse.
 constexpr u64 MAX_SKIPPED = 16;
 OUTLINE V set_behind_end(V list, u64 n, V value) {
-  array_reserve(V_P(list), n + 1, 8);
+  if (UNLIKELY(!list_takes(V_P(list), n + 1 - LEN(list)))) TAIL counted<too_long<V, V, V>>(0ul, 0ul, 0ul);
 #pragma clang loop vectorize(disable) unroll(disable)
   for (u64 at = LEN(list); at < n; at++) UNTYPED(V, DATA(list) + 8 * at) = HOLE;
   return ELEMENT(list, n) = value, LEN(list) = n + 1, 0;
-}
-OUTLINE V append_to_long_list(V list, V, V value) {
-  if (!list_can_grow(V_P(list))) TAIL counted<too_long<V, V, V>>(0ul, 0ul, 0ul);
-  return part_push(list, value), 0;
 }
 // As in a for...in.
 template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
@@ -1082,7 +1080,6 @@ template<auto otherwise> static V set_element(V v, V name, V value) {
       if (n < LEN(v)) return V_is_number(value) ? UNTYPED(V, DATA(v) + 8 * n) = value, 0 : part_store(P_V(DATA(v)) + 8 * n, value);
       if (n == LEN(v) && n < EXTRA(v) >> 2) return ELEMENT(v, n) = value, LEN(v) = n + 1, 0;
       if (n - LEN(v) <= MAX_SKIPPED && n < 1 << 17) TAIL set_behind_end(v, n, value);
-      if (n == LEN(v) && lean.is_on) TAIL append_to_long_list(v, name, value);
     } else if (SHORT_TAG(v) >= I8_TAG && n < LEN(v) && V_is_number(value)) TAIL set_typed(v, n, value);
   } else if (Body* b = (Body*)(v + 4); name - IMAGE < CODE - IMAGE && is_tagged(v, OBJECT_TAG, OBJECT_TAG)) {
     if (Memo* m = first_memo(STORES, LAYOUT(b), name); is_for(m, LAYOUT(b), name)) {

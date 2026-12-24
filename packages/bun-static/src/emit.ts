@@ -1173,10 +1173,21 @@ export class Emitter {
     ];
   }
   #reserve(array: Value, c: Class, count: Node) {
-    return when(
-      unlikely(below(shr(load(EXTRA(array.code)), 2), count)),
-      native("array_grow", array.code, count, this.#elementSize(c)),
-    );
+    return when(unlikely(below(shr(load(EXTRA(array.code)), 2), count)), this.#grow(array, c, count));
+  }
+  #unlessFull(fits: Node) {
+    return when(unlikely(not(fits)), this.#throw(call("too_long", [])));
+  }
+  #grow(array: Value, c: Class, count: Node) {
+    const operands = [array.code, count, this.#elementSize(c)];
+    return this.ownership.mayLackRoom(this.instr)
+      ? this.#unlessFull(native("array_grows", ...operands))
+      : native("array_grow", ...operands);
+  }
+  #storeFar(array: Value, c: Class, index: Node, v: Value) {
+    return this.ownership.mayLackRoom(this.instr)
+      ? this.#unlessFull(this.#onFar("stores", array, c, index, as(v, "V")))
+      : this.#onFar("set", array, c, index, as(v, "V"));
   }
   /** Otherwise only variables hold the instances, so their size hardly matters. */
   #mayPileUp(cls: Class) {
@@ -1190,7 +1201,7 @@ export class Emitter {
   }
   #push(array: Value, c: Class, v: Value) {
     return once(lengthOf(array.code), end => [
-      when(unlikely(not(hasRoom(array, end))), native("array_grow", array.code, add(end, 1), this.#elementSize(c))),
+      when(unlikely(not(hasRoom(array, end))), this.#grow(array, c, add(end, 1))),
       this.#putElement(array, c, end, v),
       store(LENGTH(array.code), add(end, 1)),
     ]);
@@ -1819,7 +1830,7 @@ export class Emitter {
           if (cls.sparse && mayPassDense(b.type))
             outside = when(
               unlikely(and(gt(INDEX, RUNTIME.MIN_FAR), or(ne(INDEX, lengthOf(o.code)), isSparse()))),
-              this.#onFar("set", o, cls, INDEX, as(c, "V")),
+              this.#storeFar(o, cls, INDEX, c),
               outside,
             );
           if (cls.strays && mayStray(cls, b.type))
@@ -1954,7 +1965,7 @@ export class Emitter {
             return i.op !== "reserve" && this.typeError(YES, "Attempted to assign to readonly property.");
           if (i.op === "push" && cls.sparse)
             return once(load(this.#farLength(array, cls)), far =>
-              when(likely(eq(far, 0)), this.#push(array, cls, b), this.#onFar("set", array, cls, far, as(b, "V"))),
+              when(likely(eq(far, 0)), this.#push(array, cls, b), this.#storeFar(array, cls, far, b)),
             );
           if (i.op === "push") return this.#push(array, cls, b);
           if (i.op === "reserve") return this.#reserve(array, cls, this.index(b));

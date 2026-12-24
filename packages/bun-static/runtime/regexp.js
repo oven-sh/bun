@@ -1103,6 +1103,7 @@ implement(String.prototype, {
     return replaceMatches(textOf(this), target, replacement, true);
   },
   split(separator, most) {
+    "use room";
     const s = textOf(this);
     const limit = most === undefined ? most : most >>> 0;
     const out = [];

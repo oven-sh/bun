@@ -366,6 +366,13 @@ RARE void end_twin(u64 page), free_spent_texts(void);
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
+// Under a limit, there is no telling whether the heap can be extended.
+INLINE u64 sure_page_limit(void) { return lean.is_on ? page_limit() : last_page_limit(); }
+// It only counts on what is behind all that has been in use.
+static void note_room(void) {
+  i64 room = (sure_page_limit() - page_top) * PAGE;
+  state.sure_elements = std::clamp<i64>(room / 64, MAX_SMALL / 8 + 1, 1 << 28);
+}
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
   if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
@@ -384,7 +391,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   state.used_pages += to - from, pages_since_rest += to - from;
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak();
-  if (to <= page_top) return;
+  if (to <= page_top) return note_room();
   if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; last >= page_top * PAGE)
@@ -394,7 +401,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.
   if (u64 batch = (to - 1) & -16; !zeroed && batch >= page_top && batch < small_pages.to && (has_large_build() || batch >= small_pages.from) && (ahead.needed_to = (batch + 16) * PAGE) > ahead.filled_to)
     if (int error = errno; madvise(PAGE_START(batch), 16 * PAGE, POPULATE_WRITE)) errno = error;
-  page_top = to;
+  page_top = to, note_room();
   if (UNLIKELY(ahead.pauses)) ahead.pauses--, usleep(3000);
   if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
@@ -431,6 +438,8 @@ RARE B makes_room(u64 bytes) {
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
+// The same for any cell that has pages of its own.
+OUTLINE B has_pages_for(u64 bytes) { return bytes >= 1 << 20 ? has_room(bytes) : bytes <= MAX_SMALL || !(is_short_of(2 << 20) || lacks_pages_for(bytes)) || makes_room(bytes); }
 RARE B makes_room_beside_heap(u64 bytes);
 RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);
@@ -438,7 +447,9 @@ RARE B provide_shapes(u64 end) {
 }
 // What may yet grow in place does not start an upper heap. Without a limit on the process, a lower heap just tries.
 RARE B exceeds_limit(u64 elements) { return (last_heap_end() < HEAP_END || upper_size || (lean.is_on && cannot_get_pages_for(8 * elements))) && !has_room(8 * elements); }
-// Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
+// Whether a cell of so many bytes may have to do with less.
+INLINE B is_near_end(u64 bytes) { return lean.is_on || (bytes >= 8 * state.sure_elements && cannot_get_pages_for(bytes)); }
+// Then: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
 RARE u64 affordable_room(u64 bytes, u64 wanted) {
   while (wanted > bytes / 32 && lacks_pages_for(bytes + wanted + wanted / 4)) wanted /= 2;
   return wanted;
@@ -764,6 +775,11 @@ RARE B is_far_long_length(P a, u64 length) {
   if (length <= MAX_PADDED / 4 && state.used_pages * PAGE + room_before_padding < 1536 << 20 && !lacks_pages_for(16 * length) && has_memory_to_pad(length)) return false;
   return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
 }
+// Whether a sparse array with so many entries has room for the next ones, and for being dense if it is about to be. It may collect.
+RARE B has_room_while_far(u64 length, u64 dense, u64 count, u64 size) {
+  return has_room(64 * count + (is_far(length, dense, count + 1024) ? 0 : size * length));
+}
+INLINE B takes_far_element(u64 length, u64 dense, u64 count, u64 size) { return LIKELY(count % 1024 || !count) || has_room_while_far(length, dense, count, size); }
 // As is_far, for one that is sparse. A length that was meant as room shows by being used.
 static B stays_far(u64 length, u64 dense, u64 count) {
   if (!is_far(length, dense, count)) return false;
@@ -850,35 +866,23 @@ RARE u64 array_stretch(P a, u64 least, u64 most) {
 }
 // The bytes to move to, or 0 if it has grown in place. It may collect.
 RARE u64 affordable_storage(P a, u64 least, u64 most, u64 size) {
-  if (most <= least + PAGE || (look_at_limits(), !lacks_pages_for(most + most / 8))) return most;
+  if (most <= least + PAGE || (lean.is_on ? look_at_limits() : (void)0, !lacks_pages_for(most + most / 8))) return most;
   collect(AMID_OBJECT | FULLY);
   if (u64 bytes = array_stretch(a, least, most)) return EXTRA(a) = i64_min(bytes / size, MAX_LENGTH) << 2 | OWNS_DATA, 0;
   return usable_size(least + affordable_room(least, most - least));
 }
-// Whether a full list of values can get one more. It may collect.
-RARE B list_can_grow(P a) {
-  u64 least = 8 * (LEN(a) + 1ul);
-  if (LEN(a) >= MAX_LENGTH || !lean.is_on) return LEN(a) < MAX_LENGTH;
-  return !affordable_storage(a, least, 2 * least, 8) || has_room(least + least / 16);
-}
-// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
-static B may_refuse_growth;
-static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
-OUTLINE void array_move(P a, u64 count, u32 size);
-RARE void try_array_move(P a, u64 count, u32 size) {
-  if (count <= MAX_LENGTH && array_stretch(a, count * size, count * size)) return void(EXTRA(a) = count << 2 | OWNS_DATA);
-  if (may_refuse_growth = false; count <= MAX_LENGTH && has_room(count * size)) array_move(a, count, size), may_refuse_growth = true;
-}
-OUTLINE void array_move(P a, u64 count, u32 size) {
-  if (UNLIKELY(may_refuse_growth)) [[clang::musttail]] return try_array_move(a, count, size);
+template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
+  if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
     // Each slide stands for a `splice` that has not moved the elements.
-    if (!page->size && state.pages[page->head].outgrown && (state.pages[page->head].outgrown = false, array_slide(a, count, size))) return;
+    if (!page->size && state.pages[page->head].outgrown && (state.pages[page->head].outgrown = false, array_slide(a, count, size))) return true;
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
-  if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
+  if (UNLIKELY(bytes > 1 << 20) && is_near_end(bytes) && !(bytes = affordable_storage(a, count * size, bytes, size))) return true;
+  // Growing in place could take the room that the error needs.
+  if (may_refuse && UNLIKELY(bytes >= 8 * state.sure_elements) && !has_pages_for(bytes)) return false;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     // A collection here guesses at all of the array's cell. Its spare room has the elements of an earlier one, whose addresses are in use again.
     if (UNLIKELY(bytes > MAX_SMALL) && !LEN(a) && !(EXTRA(a) & 3) && u64(DATA(a) - a) < 64) memset(DATA(a), 0, (EXTRA(a) >> 2) * size);
@@ -887,16 +891,25 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
     array_free(a);
     set_data(a, data);
   }
-  EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
+  return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
 }
-OUTLINE void array_grow(P a, u64 count, u32 size) {
-  if (count > 32 || (size != 4 && size != 8) || EXTRA(a) & SHIFTED) return array_move(a, count, size);
+OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, count, size); }
+OUTLINE B array_moves(P a, u64 count, u32 size) { return move_elements<true>(a, count, size); }
+INLINE B stays_short(P a, u64 count, u32 size) { return count <= 32 && (size == 4 || size == 8) && !(EXTRA(a) & SHIFTED); }
+INLINE void grow_short(P a, u64 count, u32 size) {
   u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32, bin = state.bins[capacity * size / 4];
   P old = DATA(a), data = take_storage(bin);
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);
 }
+OUTLINE void array_grow(P a, u64 count, u32 size) { stays_short(a, count, size) ? grow_short(a, count, size) : array_move(a, count, size); }
+// For what can throw. An array that finds no room stays as it is.
+OUTLINE B array_grows(P a, u64 count, u32 size) { return stays_short(a, count, size) ? (grow_short(a, count, size), true) : array_moves(a, count, size); }
+INLINE B list_takes(P a, u64 more) { return LIKELY(LEN(a) + more <= EXTRA(a) >> 2) || array_grows(a, LEN(a) + more, 8); }
+[[clang::preserve_most]] RARE B long_list_fits(u64 count) { return count <= MAX_LENGTH && has_pages_for(8 * count); }
+// Of a new one. It may collect.
+INLINE B list_fits(u64 count) { return LIKELY(count < state.sure_elements) || long_list_fits(count); }
 INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
 }
@@ -969,7 +982,7 @@ static void array_rotate(P a, u64 from, u64 middle, u64 size) {
   u64 left = (middle - from) * size, right = (LEN(a) - middle) * size;
   if ((STRESSING ? 4 * middle < LEN(a) : right > 16384 && 64 * middle < LEN(a)) && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2 && array_advance(a, from, middle - from, size)) return;
   P at = DATA(a) + from * size;
-  if (!from && left > 1024 && 8 * right < left && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2) {
+  if (!from && left > 1024 && 8 * right < left && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2 && (room_in_front(a) > right || list_fits(LEN(a) * size / 4))) {
     // Room in front makes `unshift` amortized O(1).
     if (room_in_front(a) <= right) array_center(a, LEN(a) / 2, size), at = DATA(a);
     copy_bytes(at - right, at + left, right), note_stores(at - right, right);

@@ -11,6 +11,7 @@
 #define MAKER(name) template<Home, Home> static V make_##name(SIX); WITH_HOMES(name, make_##name) template<Home home, Home inner> static V make_##name(SIX)
 #define SLOWLY TAIL call_slowly(f, self, a, b, c, d)
 #define NEED(condition) if (UNLIKELY(!(condition))) SLOWLY
+#define NEED_ROOM(condition) if (UNLIKELY(!(condition))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul)
 #define PROPAGATE if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul)
 #define BODY(v) ((Body*)((v) + 4))
 #define FIELD(v, n) SLOT(BODY(v), n)
@@ -266,16 +267,14 @@ OUTLINE V push_far(SIX) {
   NEED(length);
   return f64_V(length);
 }
-OUTLINE V push_to_long_list(SIX) {
-  if (!list_can_grow(V_P(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  return part_push(self, a), f64_V(LEN(self));
-}
 SHORTCUT(array_push) {
   if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
-  if (UNLIKELY(LEN(self) >= EXTRA(self) >> 2) && LEN(self) >= 1 << 17 && state.call == 1) TAIL push_to_long_list(f, self, a, b, c, d);
-  if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
+  if (LIKELY(state.call == 1)) {
+    NEED_ROOM(pushes(self, a));
+    return f64_V(LEN(self));
+  }
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  array_reserve(V_P(self), (u64)LEN(self) + argument_count(), 8);
+  NEED_ROOM(list_takes(V_P(self), argument_count()));
   for (u32 n = 0, count = argument_count(); n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
@@ -319,6 +318,7 @@ template<Home home> OUTLINE V concat_any(SIX) {
     length += is_usual(v) ? LEN(v) : 1;
   }
   NEED(length < 1 << 20);
+  NEED_ROOM(list_fits(length));
   V out = new_list<home>(length);
   for (V v : std::span(all, count))
     if (!is_usual(v)) ELEMENT(out, LEN(out)++) = v;
@@ -401,6 +401,7 @@ MAKER(filled) {
 MAKER(take_rest) {
   NEED(is_usual(a));
   u64 from = i64_min(V_i64(b), LEN(a)), length = LEN(a) - from;
+  NEED_ROOM(list_fits(length));
   V list = new_list<home>(i64_max(length, 4));
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = element_or_undefined(a, from + n);
   return keep(a), LEN(list) = length, list;
@@ -408,6 +409,7 @@ MAKER(take_rest) {
 MAKER(array_slice) {
   NEED((has_usual_protocol(self) || (is_tagged(self, ARGUMENTS_TAG, ARGUMENTS_TAG) && !list_flags(V_P(self)))) && is_position(a) && is_position(b));
   i64 from = relative(a, LEN(self), 0), count = i64_max(relative(b, LEN(self), LEN(self)) - from, 0);
+  NEED_ROOM(list_fits(count));
   V out = list_of<home>(count, DATA(self) + 8 * from);
   return keep(self), out;
 }
@@ -451,6 +453,7 @@ MAKER(array_flat) {
     count += is_regular(item) ? LEN(item) : 1;
   }
   NEED(count < MAX_LENGTH / 8);
+  NEED_ROOM(list_fits(count));
   V out = new_list<home>(count);
   for (u32 n = 0; n < LEN(self); n++)
     for (V item = ELEMENT(self, n), nests = is_regular(item), at = 0; at < (nests ? LEN(item) : 1); at++)
@@ -576,13 +579,14 @@ enum Walk { EACH, SOME, EVERY, FIND, FIND_INDEX, FIND_LAST, FIND_LAST_INDEX, MAP
 ONLY_COUNTED(flatten, V out, V result) {
   if ((dyn_state(result) | state.list_flags) & (EXOTIC | IRREGULAR)) result = call<1>(parts.flattened, 0, result);
   if (*throwing) return 0;
-  if (!is_tagged(result, ARRAY_TAG, ARRAY_TAG)) return part_push(out, result);
-  for (u32 n = 0; n < LEN(result); n++) if (ELEMENT(result, n) != HOLE) part_push(out, ELEMENT(result, n));
+  if (!is_tagged(result, ARRAY_TAG, ARRAY_TAG)) return pushes(out, result) ? 0 : too_long();
+  for (u32 n = 0; n < LEN(result); n++) if (ELEMENT(result, n) != HOLE && !pushes(out, ELEMENT(result, n))) return too_long();
   return keep(result), 0;
 }
 template<Walk walk, Home home = IN_HEAP> static V array_walk(SIX) {
   NEED((walk >= MAP ? has_usual_protocol(self) : is_regular(self)) && can_call(a));
   u32 length = LEN(self);
+  NEED_ROOM(walk != MAP || list_fits(length));
   V out = walk >= MAP ? new_list<home>(walk == MAP ? length : i64_min(length, home == IN_HEAP ? 4 : 32)) : 0;
   for (u32 step = 0; step < length; step++) {
     u32 n = walk == FIND_LAST || walk == FIND_LAST_INDEX ? length - 1 - step : step;
@@ -602,7 +606,7 @@ template<Walk walk, Home home = IN_HEAP> static V array_walk(SIX) {
     if (walk == FLAT_MAP) continue;
     if (walk == MAP) part_push(out, result);
     else if (walk == EACH || is_true(result) == (walk == EVERY)) continue;
-    else if (walk == FILTER) part_push(out, item);
+    else if (walk == FILTER) { NEED_ROOM(pushes(out, item)); }
     else return walk <= EVERY ? boolean(walk == SOME) : walk == FIND || walk == FIND_LAST ? item : f64_V(n);
   }
   return walk == SOME || walk == EVERY ? boolean(walk == EVERY) : walk == FIND_INDEX || walk == FIND_LAST_INDEX ? f64_V(-1) : out;
@@ -1290,10 +1294,10 @@ template<Home inner, B wide, B is_tight> INLINE V split_at_unit(V out, V s, V se
   }
   return with_piece<is_tight>(out, slice_of<inner>(s, from, length));
 }
-// Adds each unit of a text to a list, or with "keeps_pairs" each code point.
+// Adds each unit of a text to a list, or with "keeps_pairs" each code point. Returns 0 if it finds no room.
 OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   u64 length = LEN(s);
-  array_reserve(V_P(list), LEN(list) + length, 8);
+  if (!list_takes(V_P(list), length)) return 0;
   if (IS_WIDE(s)) {
     for (u32 n = 0; n < length; n++) part_push(list, keeps_pairs && UNLIKELY(is_pair(V_P(s), n)) ? (n++, slice_of(s, n - 1, n + 1)) : P_V(str_unit(str_code(V_P(s), n))));
     return list;
@@ -1320,6 +1324,7 @@ template<Home, Home> OUTLINE V split_by_pattern(SIX);
 MAKER(split) {
   if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
   NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT && plainly_fits(LEN(self))));
+  NEED_ROOM(LEN(a) || list_fits(LEN(self)));
   if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
   if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
   return pieces_by_text<home, inner, false>(self, a, b);

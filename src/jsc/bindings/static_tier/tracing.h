@@ -1595,7 +1595,7 @@ OUTLINE void pace_large_cell(i64 bytes) {
   else if (until_collection < bytes && 2 * until_collection < allowance + bytes / 4) collect(AMID_OBJECT | (bytes > 2 * full_work && bytes > headroom / 2 ? FULLY : 0));
 }
 static void start_tracing(void) {
-  Natives::Memory::runtime = &MEMORY_RUNTIME;
+  Natives::Memory::runtime = &MEMORY_RUNTIME, state.sure_elements = MAX_SMALL / 8;
   scratch_size = lean.is_on ? std::clamp(still_allowed().least() / 256, SEGMENT, SCRATCH_SIZE) : SCRATCH_SIZE;
   if (lean.is_on) scratch = map_room(scratch_size), place_marks(place_for_tables(), CARDED), start_growth();
   else scratch = map_room(SCRATCH_SIZE + size_of_marks(UPPER)), place_marks(scratch + SCRATCH_SIZE, UPPER);

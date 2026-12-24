@@ -456,7 +456,8 @@ const HOOKS = [
   },
   (o, key) => void (deleteProperty(toObject(o), key) || throwPermanent()),
   propertyKey,
-  (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
+  (what, f) =>
+    what === 2 ? throwTooLong() : what ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly(),
   instanceOf,
   target => {
     const f = engineLeads ? (foreignBehind(target) ?? target) : target;

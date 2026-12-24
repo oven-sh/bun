@@ -48,6 +48,7 @@ function numbersInView(handle) {
   return $c_dyn_append_view(out, handle) && out;
 }
 function spreadInto(out, source) {
+  "use room";
   if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) throwTooLong();
   if (
     $state(source) & IRREGULAR &&
@@ -57,7 +58,7 @@ function spreadInto(out, source) {
     throw new RangeError("Out of memory");
   if ($is(source, "indexed")) needList(out.length + source.length);
   if ($is(source, "indexed") && areDynamic(out, source) && $isUntouched(source) && source.length)
-    return ($c_dyn_append(out, source, 0, source.length, 0), out);
+    return ($reserve(out, out.length + source.length), $c_dyn_append(out, source, 0, source.length, 0), out);
   const numbers = $is(source, "host") && numbersInView(source);
   if (numbers) return append(out, numbers);
   if ($is(source, "indexed")) $reserve(out, out.length + source.length);
@@ -69,7 +70,7 @@ function spreadInto(out, source) {
       $hasOwn(source, "$$searched")
     )
       needRoomForNext(out.length);
-    if (!$is(source, "indexed")) needList(out.length + 1);
+    if (!$is(source, "indexed")) (needList(out.length + 1), $reserve(out, out.length + 1));
     $push(out, item);
   }
   return out;
@@ -106,12 +107,11 @@ class IndexSteps extends Steps {
   }
 }
 function filled(count, value) {
+  "use room";
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
   if (!$isRegular(out)) return ((out.length = length), ANY_LIST.fill(out, $any([value])), out);
-  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
-  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }

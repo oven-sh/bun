@@ -142,7 +142,7 @@ template<typename... Values> INLINE V hook(u32 which, Values... values) {
   V args[] = { (V)values... };
   return enter(R_P(REALM->hooks[which]), 0, sizeof...(values), args, 0);
 }
-enum { REFUSED_STORE, REFUSED_NEW };
+enum { REFUSED_STORE, REFUSED_NEW, REFUSED_ROOM };
 RARE V refuse(u32 what, V subject, V key) { return hook(ON_REFUSE, i64_V(what), subject, key); }
 static B dyn_is_constructor(V f) { return is_function(f) && INFO(V_P(f))->kind()->constructs; }
 static V dyn_construct(V f, u64 count, const V* args, V target) {
@@ -1844,18 +1844,23 @@ static i64 dyn_push_far(V v, V value) {
   u64 length = is_plainly_sparse(v) ? V_i64(FAR_LENGTH(V_P(v))) : 0;
   return length && append_far(V_P(v), length, value) ? length + 1 : 0;
 }
+OUTLINE B sparse_list_takes(P a, u64 index) {
+  if (index != LEN(a)) return index < LEN(a) || takes_far_element(dyn_length(a), LEN(a), shape_of(a)->count, 8);
+  u64 length = dyn_length(a);
+  return index < 1024 || list_takes(a, index >= length || is_far(length, index + 1, shape_of(a)->count) ? 1 : length - index);
+}
 OUTLINE void set_computed(V v, V name, V value, B defines) {
   if (u64 n = V_i64(name); V_is_number(name) && has_tag(v, ARRAY_TAG, BYTES_TAG) && n <= LEN(V_P(v)) && (i64)n == V_f64(name)) {
     P a = V_P(v);
     if (!is_list(a) && V_is_number(value)) return n < LEN(a) ? typed_set(a, n, V_f64(value)) : void();
     if (is_list(a) && !(list_flags(a) & ~(UNIQUE | WATCHED)) && (n < LEN(a) || TAG(a) == ARRAY_TAG)) {
       if (n < LEN(a)) return replace_at(DATA(a) + 8 * n, value);
-      array_reserve(a, n + 1, 8);
-      return (void)(ELEMENT(a, LEN(a)++) = value);
+      return list_takes(a, 1) ? (void)(ELEMENT(a, LEN(a)++) = value) : (void)refuse(REFUSED_ROOM, 0, 0);
     }
   } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))))
-    return resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value);
+    return list_takes(V_P(v), n + 1 - LEN(V_P(v))) ? (resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value)) : (void)refuse(REFUSED_ROOM, 0, 0);
   else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && i64_V(n) == name && append_far(V_P(v), n, value)) return;
+  if (V_is_number(name) && UNLIKELY(is_plainly_sparse(v)) && !sparse_list_takes(V_P(v), V_i64(name))) return (void)refuse(REFUSED_ROOM, 0, 0);
   if (V_is_number(name) && has_tag(v, OBJECT_TAG, OBJECT_TAG) && V_i64(name) == V_f64(name) && !dyn_state(v))
     if (i64 n = find_index(V_P(v), V_i64(name)); n >= 0) return replace_at(R_P(body_of(V_P(v))->slots) + 8 * n, value);
   Key atom = 0;

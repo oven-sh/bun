@@ -58,6 +58,40 @@ const PROGRAM = `
     else if (size) console.log(attempt(name, +size));
     else console.log(typeof new HTMLRewriter());
   }`;
+const AT_THE_END = `
+  function main(name, state, size) {
+    const list = new Array(size).fill(0.5), lists = [], ballast = [];
+    const times = (count, start, step) => {
+      for (let n = 0; n < count; n++) start = step(start, n);
+      return start;
+    };
+    function step() {
+      switch (name) {
+        case "slice": return lists.push(list.slice(1));
+        case "concat": return lists.push(list.concat(list));
+        case "spread": return lists.push([1.5, ...list]);
+        case "iterate": return lists.push([...list.values()]);
+        case "rest": return lists.push((([, ...rest]) => rest)(list));
+        case "map": return lists.push(list.map(x => x + 1));
+        case "filter": return lists.push(list.filter(x => x > 0));
+        case "flat": return lists.push([list, list].flat());
+        case "from": return lists.push(Array.from(list.values(), x => x + 1));
+        case "sort": return lists.push(list.toSorted((a, b) => (a > b) - (a < b)));
+        case "new": return lists.push(times(size, new Array(size), (made, n) => ((made[n] = 0.5), made)));
+      }
+    }
+    for (const megabytes of state === "empty" ? [] : [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    try {
+      for (let n = 0; n < 60; n++) step();
+      return ballast.length >= 0;
+    } catch (error) {
+      return error.name;
+    }
+  }
+  console.log(main(process.argv[2], process.argv[3], process.argv.length * 7e5));`;
 const SERVER = `
   import { promisify } from "node:util";
   import { gunzip, gzip } from "node:zlib";
@@ -138,8 +172,8 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     test("has a list that cannot double", async () => {
       expect(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
     });
-    test.if(!flag.includes("parts"))("can catch a list beyond it", async () => {
-      for (const step of ["push=600", "store=600", "map=1"])
+    test("can catch a list beyond it", async () => {
+      for (const step of ["push=600", "store=600", ...(flag.includes("parts") ? [] : ["map=1"])])
         expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
     });
     test("sorts numbers in place", async () => {
@@ -152,6 +186,18 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
       const result = await within(cwd, limit, 1024, "allocate=1500 allocate=500 allocate=500");
       expect(result).toEqual(prints("RangeError", true, true));
     });
+  });
+});
+
+describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("at the end of its heap, one that is %s", (_, flag) => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(AT_THE_END, flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  const growers = "slice concat spread iterate rest map filter flat from sort new".split(" ");
+  test.concurrent.each(growers)("can catch %s", async name => {
+    for (const state of ["empty", "full"])
+      expect(await within(cwd, "-v", 800, `${name} ${state}`)).toEqual(prints("RangeError"));
   });
 });
 

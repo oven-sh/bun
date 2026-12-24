@@ -3409,6 +3409,9 @@ export class PartEmitter {
   #walk(name: string, self: Value, [f, initial]: Value[], { id, rounds, flow }: Callback, need: Need): Line {
     this.#needPlainList(self, need);
     const [list, finds, isReversed] = [this.#as(self, "V"), name.startsWith("find"), name.includes("Last")];
+    // Only the built-in asks for room.
+    if (/^(map|filter|flatMap)$/.test(name))
+      need(this.#op("Below", this.#field(list, 4), this.#load(this.#state("sure_elements"), 0)));
     if (!flow) f = this.#filled(f);
     const [head, step, end, done] = [0, 1, 2, 3].map(() => this.#nextBlock++);
     const [counter, result, length] = [this.#nextVariable++, this.#nextVariable++, this.#field(list, 4)];

@@ -1,11 +1,19 @@
 // Infers what a Rust programmer writes by hand: which values are borrowed, which are moved, and which stay on the stack.
 
-import type { Instance, Slot } from "./infer";
+import { mayPassDense, type Instance, type Slot } from "./infer";
+import { hasDirective } from "./lower";
 import { created, measuredOperands, targets, written, type Plan } from "./plan";
 import { contains, type Node } from "./scope";
 import { base, dominates, type Block, type Instr } from "./ssa";
 import { Tails } from "./tails";
 import * as T from "./types";
+
+/** The library reserves all that it goes on to push. */
+function followsReserve({ block, args: [list] }: Instr) {
+  const blocks = new Set([block]);
+  for (const b of blocks) for (const p of b.preds) if (p.reached) blocks.add(p);
+  return blocks.values().some(b => b.instrs.some(i => i.op === "reserve" && base(i.args[0]) === base(list)));
+}
 
 /** A borrowed value is valid while its `owners` live and none of the storage on its `path` is overwritten. */
 interface Loan {
@@ -262,6 +270,28 @@ export class Ownership {
     return !b || b.preds.some(p => p.instrs.slice(0, p.length).some(i => this.mayThrow(i)));
   }
 
+  /** Whether something could catch the error for a full heap. The lists that the library keeps to itself have no way back. */
+  #asksForRoom({ op, block, instance }: Instr) {
+    return (
+      (op === "reserve" || block.guarded || this.guarded.has(instance)) &&
+      (!instance.fn.prelude || hasDirective(instance.fn, "use room"))
+    );
+  }
+  /** Whether it throws if an array cannot grow. */
+  mayLackRoom(i: Instr) {
+    return (
+      (i.op === "push" || i.op === "reserve" || i.op === "set") &&
+      this.#asksForRoom(i) &&
+      !(i.op === "push" && i.instance.fn.prelude && followsReserve(i)) &&
+      i.arms.some(
+        arm =>
+          arm.type.cls[0]?.kind === "array" &&
+          (i.op !== "set" ||
+            arm.how === "length" ||
+            (arm.how === "element" && !arm.safe && mayPassDense(i.args[1].type))),
+      )
+    );
+  }
   mayThrow(i: Instr): boolean {
     if (i.dynamic === "runs" || i.op === "needStack") return true;
     if (i.op === "nonnull") return !!(i.args[0].type.bits & T.NULLISH);
@@ -270,6 +300,7 @@ export class Ownership {
       this.plan.recursions.has(i) ||
       measuredOperands(i).length ||
       this.plan.inference.mayGather(i) ||
+      this.mayLackRoom(i) ||
       written(i).some(
         ([c]) =>
           c.attributed || (c.dynamic && c.kind === "array") || (c.kind === "typed" && i.op !== "set" && i.op !== "put"),

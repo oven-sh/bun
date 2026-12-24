@@ -460,14 +460,13 @@ COUNTED(append, V list, V source) {
   if (!steps && are_plain_matches(source)) steps = source;
   if (!steps && own_iterator_method(source) && (steps = other_steps(source), *throwing)) return 0;
   if (!steps) return is_text(source) && append_characters(list, source) ? list : helper(APPEND, list, source);
-  if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
+  if (has_shape(steps, shapes.cursor)) return has_room_to_drain(list, steps) ? (drain_cursor(list, steps), list) : too_long();
   if (SHORT_TAG(steps) != ARRAY_TAG) {
-    for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing; part_push(list, value))
-      if (UNLIKELY(LEN(list) >> 16) && (LEN(list) == MAX_LENGTH || lacks_room_for_match(list, steps))) return too_long();
+    for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing;)
+      if ((UNLIKELY(LEN(list) >> 16) && lacks_room_for_match(list, steps)) || !pushes(list, value)) return too_long();
     return list;
   }
-  if (UNLIKELY(LEN(list) + LEN(source) > MAX_LENGTH)) return too_long();
-  array_reserve(V_P(list), LEN(list) + LEN(source), 8);
+  if (UNLIKELY(!list_takes(V_P(list), LEN(source)))) return too_long();
   for (u32 n = 0, at = LEN(list), count = LEN(source); n < count; n++) UNTYPED(V, DATA(list) + 8ul * (at + n)) = element_or_undefined(source, n);
   return note_stores(DATA(list) + 8ul * LEN(list), 8ul * LEN(source)), LEN(list) += LEN(source), list;
 }

@@ -19,7 +19,7 @@ RARE void look_at_limits(void) {
   i64 left = i64_max((growth.left = still_allowed().least()) - needed, 0);
   left -= i64_min(left / 2, 16 << 20);
   growth.share = (left - left / 16) & -HUGE_PAGE, growth.looked_at = MonotonicTime::now();
-  growth.last_end = std::min(state.heap_end - vacant_bytes + growth.share, HEAP_END);
+  growth.last_end = std::min(state.heap_end - vacant_bytes + growth.share, HEAP_END), note_room();
 }
 static void look_unless_recent(Seconds age) { if (MonotonicTime::now() > growth.looked_at + age) look_at_limits(); }
 INLINE B lacks_room_beside_heap(u64 bytes) { return UNLIKELY(lean.is_on) && 4 * bytes > growth.share && still_allowed().least() < bytes; }

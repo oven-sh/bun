@@ -20,10 +20,12 @@ template<typename Visit> INLINE void visit_items(V source, Visit visit) {
 // Array.from
 
 OUTLINE V mapped_items(V source, V map, V self) {
-  V list = new_list(is_tagged(source, ARRAY_TAG, ARGUMENTS_TAG) ? LEN(source) : 4);
+  u64 room = is_tagged(source, ARRAY_TAG, ARGUMENTS_TAG) ? LEN(source) : 4;
+  if (!list_fits(room)) return too_long();
+  V list = new_list(room);
   visit_items(source, [=](V item, V n) {
     if (map) item = call<2>(map, self, item, n);
-    if (LIKELY(!*throwing)) part_push(list, item);
+    if (LIKELY(!*throwing) && !pushes(list, item)) too_long();
   });
   return list;
 }
@@ -53,6 +55,7 @@ MAKER(array_from) {
   }
   if (is_surely_iterable(a)) TAIL within_frame<FROM_FRAME, mapped_items>(f, self, a, b, c, d);
   NEED(has_only_length(a) && V_f64(FIELD(a, 0)) >= 0 && V_f64(FIELD(a, 0)) <= 1 << 24 && !look(a, parts.iterator_symbol));
+  NEED_ROOM(list_fits(V_i64(FIELD(a, 0))));
   TAIL within_frame<FROM_FRAME, mapped_positions>(f, self, a, b, c, d);
 }
 

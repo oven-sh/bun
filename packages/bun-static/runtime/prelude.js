@@ -11,6 +11,7 @@
 // "use inline": always inlined. "use list": in parts, it is not compiled once more for each small count of arguments.
 // "use rare": never inlined. "use dense": the length of a sparse array is that of its dense part. "use sparse": it is the whole one,
 // and `$at`, `$present` and stores reach the rest. Without either, reading the length makes the array dense.
+// "use room": as in the program, a list that the heap has no room for throws.
 // Each use of a rest parameter may be another list.
 // A method of a collection whose first parameter is named `f` checks that it is callable.
 
@@ -682,6 +683,7 @@ const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");
 /** Whether the runtime can copy from the one to the other, which is new or regular. */
 const areDynamic = (out, list) => isDynamicArray(out) && $isDynamic(list);
 function append(out, source) {
+  "use room";
   if (typeof source === "string") needList(out.length + source.length);
   if ($isSparse(source)) SPARSE.limit(source);
   if ($is(source, "indexed") && !$isSparse(out))
@@ -692,6 +694,7 @@ function append(out, source) {
     // A match takes far more than its text.
     if (!__open && !$is(source, "host") && source instanceof MatchSteps) needRoomForNext(out.length);
     if (!$is(source, "indexed") && typeof source !== "string" && !$isSparse(out)) needList(out.length + 1);
+    if (!$is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + 1);
     $push(out, item);
   }
   return out;
@@ -750,15 +753,18 @@ class Taker {
 }
 const take = source => new Taker(iterate(source));
 function takesTail(out, list, from) {
+  "use room";
   "use rare";
   $reserve(out, list.length - from);
   return $c_array_append(out, list, from, list.length);
 }
 function tail(list, from) {
+  "use room";
   if ($isSparse(list)) SPARSE.limit(list);
   const out = [];
   if (!__open && $is(list, "array") && list.length - from > 12 && takesTail(out, list, from)) return out;
-  if (__open && $is(list, "indexed") && areDynamic(out, list)) $c_dyn_append(out, list, from, list.length, 0);
+  if (__open && $is(list, "indexed") && areDynamic(out, list))
+    ($reserve(out, $max(list.length - from, 0)), $c_dyn_append(out, list, from, list.length, 0));
   else for (let i = from; i < list.length; i++) $push(out, $at(list, i));
   return out;
 }
@@ -775,11 +781,10 @@ function arrayLength(n, message = "Array length must be a positive integer of sa
   return n >>> 0;
 }
 function filled(count, value) {
+  "use room";
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
-  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
-  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
@@ -880,10 +885,10 @@ const SPARSE = {
   },
 };
 function copyRange(out, list, from, to) {
+  "use room";
   if ($isSparse(list) || $isSparse(out)) return SPARSE.copy(out, list, from, to);
-  if (to - from > HUGE) needRoomForList(to - from);
-  if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to > from) $reserve(out, out.length + to - from);
+  if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to - from > 8 && $c_array_append(out, list, from, to)) return out;
   for (let i = from; i < to; i++) $present(list, i) ? $push(out, $at(list, i)) : appendHole(out);
   return out;
@@ -897,15 +902,10 @@ function insertAt(list, at, items) {
   append(list, items);
   $rotate(list, at, length);
 }
-function reserveOrThrow(list, count) {
-  "use inline";
-  $c_allow_refusal(1);
-  $reserve(list, count);
-  if (!$c_allow_refusal(0)) throwTooLong();
-}
 const isLess = order => (typeof order === "boolean" ? !order : +order < 0);
 /** The list only changes once all comparisons are done, since one may throw or look at it. */
 function sortList(list, compare) {
+  "use room";
   "use sparse";
   const length = list.length;
   if (length < 2) return list;
@@ -914,7 +914,7 @@ function sortList(list, compare) {
   if ($is(list, "typed") && length > 2 ** 28 && compare !== undefined) return sortLongView(list, compare);
   const from = [];
   const isSparse = $isSparse(list);
-  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
+  if (!isSparse) $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -982,6 +982,7 @@ function orderOfTexts(list) {
 
 /** It may leave more elements behind the sorted ones. */
 function mergeSort(list, compare, gallops) {
+  "use room";
   const count = list.length;
   // The start and the power of each run that waits.
   const waiting = [];
@@ -989,7 +990,7 @@ function mergeSort(list, compare, gallops) {
   for (let start = 0, end = 0; start < count;) {
     const next = end < count ? sortRun(list, compare, end, count) : count;
     if (!end && next === count) return;
-    if (!end && count > HUGE / 16) reserveOrThrow(list, 2 * count);
+    if (!end && count > HUGE / 16) $reserve(list, 2 * count);
     // The left run of a merge trades places with these, so nothing gets a second owner.
     if (!end) for (let i = 0; i < count; i++) $push(list, $at(list, 0));
     const power =
@@ -1091,6 +1092,7 @@ function findBits(list, item, from, step) {
 const local = (x, wanted) => ($is(x, "host") && wanted && isArray(x) ? arrayFrom(x) : x);
 const spreadable = local;
 function flattenInto(out, list, depth) {
+  "use room";
   "use sparse";
   stopIfLate();
   for (let i = 0; i < list.length; i++) {
@@ -1107,6 +1109,7 @@ function concatItem(out, item) {
   addListOrItem(out, item);
 }
 function addListOrItem(out, item) {
+  "use room";
   "use sparse";
   "use inline";
   if (__inParts && $is(item, "array") && !$isSparse(item) && !$isSparse(out)) needList(out.length + item.length);
@@ -1129,6 +1132,7 @@ function checkFrom(name, source, f) {
 }
 const withReceiver = (f, self) => f && ((item, i) => $call(f, self, item, i));
 function arrayFrom(source, f) {
+  "use room";
   "use visible";
   if (f !== undefined) $callable(f);
   if (__open && isProxy(source)) return listOnly(listFrom($any(Array), $any(source), $any(f), undefined));
@@ -1163,6 +1167,7 @@ function arrayFrom(source, f) {
   return out;
 }
 __native(Array, function (...items) {
+  "use room";
   "use factory";
   const length = items[0];
   if (items.length !== 1 || typeof length !== "number") return items;
@@ -1365,6 +1370,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
 }
 implement(Array.prototype, {
   push(...items) {
+    "use room";
     "use sparse";
     if (!$is(this, "indexed")) {
       if (!$is(this, "object") && typeof this !== "string") return ($nonnull(this), items.length);
@@ -1445,6 +1451,7 @@ implement(Array.prototype, {
     return out;
   },
   map(f, self) {
+    "use room";
     const out = [];
     if ($isSparse(this)) return SPARSE.map(out, this, f, self);
     $reserve(out, this.length);
@@ -1455,6 +1462,7 @@ implement(Array.prototype, {
     return out;
   },
   filter(f, self) {
+    "use room";
     "use sparse";
     const out = [];
     for (let i = 0, n = this.length; i < n; i++) {
@@ -1468,6 +1476,7 @@ implement(Array.prototype, {
     return flattenInto([], this, depth === undefined ? 1 : indexOf(depth));
   },
   flatMap(f, self) {
+    "use room";
     "use sparse";
     const out = [];
     for (let i = 0, n = this.length; i < n; i++) {
@@ -1488,6 +1497,7 @@ implement(Array.prototype, {
     return ($put(out, n < 0 ? n + out.length : n, value), out);
   },
   toSpliced(start, count, ...items) {
+    "use room";
     const [first, wanted] = [indexOf(start), indexOf(count)];
     const out = [];
     if ($isSparse(this))

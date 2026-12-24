@@ -221,6 +221,12 @@ function awaitFileJob(callback, place, name, { file, other, a, b, c, d }) {
   return reply;
 }
 const countOfJobs = () => jobs.size;
+/** The test gets the list of each one's arguments. */
+function someJob(test) {
+  let found = false;
+  if (jobs.size) jobs.forEach(({ args }) => void (found ||= test(args)));
+  return found;
+}
 /** The function gets the result as soon as it is taken, and so must not run any code of the program. */
 function peekAtLatestJob(f) {
   const job = jobs.get(jobCount);
@@ -237,6 +243,7 @@ module.exports = {
   awaitFileJob,
   peekAtLatestJob,
   countOfJobs,
+  someJob,
   noteSent,
   polling,
 };

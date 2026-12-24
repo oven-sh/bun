@@ -42,6 +42,8 @@ const readers = {
   byPath: () => print(Bun.file("/dev/stdin").stream()),
   slice: () => print(Bun.stdin.slice(1, 4).stream()),
   text: async () => shown(await stream().text()),
+  whole: async () => shown(await Bun.stdin.text()),
+  wholeByPath: async () => shown(await Bun.file("/dev/stdin").text()),
   write: async () => (await Bun.write(`${process.pid}`, stream()), shown(readFileSync(`${process.pid}`))),
   finished: () => new Promise(resolve => finished(stream(), resolve)),
   async line() {

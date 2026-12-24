@@ -1,7 +1,7 @@
 // Reads stdin, a pipe, a terminal, a socket or a device for a stream, as FileReader.rs and PosixBufferedReader in PipeReader.rs.
 // When Bun reads, and when it waits, decides which input a program gets, which is left for others, and when the process ends.
 
-const { Watch, READABLE, FAILED, HUNG_UP, countOfJobs, polling } = require("./loop");
+const { Watch, READABLE, FAILED, HUNG_UP, countOfJobs, someJob, polling } = require("./loop");
 const { TERMINAL, guardOf } = require("./pipes");
 const { joinOwned } = require("./interfaces");
 const { DONE, react, Deferred } = require("./readable");
@@ -18,6 +18,9 @@ const [HIGH_WATER_MARK, USUAL_PIPE, LONGEST_READ, SHORT_READ] = [2 ** 14, 2 ** 1
 let pullsOfFiles = 0;
 /** The readers of stdin that wait for an event. Bun.file(0) makes more than one. */
 const rivals = [];
+/** Whether a job with these arguments reads stdin, as that of Bun.stdin.text() does. See "request" in files.js. */
+const readsInput = args =>
+  (args[0] === "awaitPart" || args[0] === "readFile") && (args[1] === 0 || args[1] === "/dev/stdin");
 const isStandardTarget = target => typeof target === "number" && target < 3;
 const failure = (errno, syscall, fd) => require("./errors").systemError(errno, syscall, undefined, undefined, fd);
 
@@ -367,10 +370,12 @@ class FileReader {
   #isAsked() {
     return this.#view ? !!this.#pending : this.#isAwaited;
   }
-  /** Reading ahead must not take input that another stream has been asked for. */
+  /** Reading ahead must not take input that another stream or a thread has been asked for. */
   #givesWay() {
-    if (rivals.length <= (this.#isRival ? 1 : 0) || this.#feed.target !== 0) return false;
-    return !this.#isAsked() && rivals.some(other => other.#isAsked());
+    if (this.#feed.target !== 0 || this.#isAsked()) return false;
+    // The event comes again until the thread has taken the input.
+    if (someJob(readsInput)) return ($sys.sleepFor(0.05), true);
+    return rivals.length > (this.#isRival ? 1 : 0) && rivals.some(other => other.#isAsked());
   }
   /** Bytes, or else END or an errno. */
   #readOnce(most, isReady, wantsBuffer) {

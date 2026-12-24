@@ -156,6 +156,10 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const readers of ["ref other", "other ref"])
       await expectOutput("pipe", `${readers} wait feed wait end`, /^Uint8Array "line 1\\n"\nother \n$/);
   });
+  test.concurrent.each(["whole", "wholeByPath"])("reading ahead takes nothing from a Blob: %s", async step => {
+    for (const readers of [`ref ${step}`, `${step} ref`, `lock ${step}`])
+      await expectOutput("pipe", `feed ${readers}${" wait feed".repeat(19)} wait end`, /^\w+ "(line \d+\\n){20}"\n$/);
+  });
   test.concurrent("the process waits for the read of a later reader", async () => {
     await expectOutput("pipe", "feed line wait line feedLater", /^line line 1\nline line 2\n$/);
     for (const steps of ["read", "lock cross read", "read cross"])

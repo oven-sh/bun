@@ -64,6 +64,30 @@ impl RequestParser {
         None
     }
 
+    /// The data of the next chunks, while they are complete, have 1 to 31 bytes and have no extension.
+    /// The parser is between two chunks before and after.
+    #[cold]
+    pub(super) fn take_tiny_chunks(&self, input: &mut &[u8]) -> Vec<u8> {
+        fn split(input: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (high, low, rest) = match input {
+                [low, b'\r', b'\n', rest @ ..] => (0, low, rest),
+                [b'1', low, b'\r', b'\n', rest @ ..] => (16, low, rest),
+                _ => return None,
+            };
+            let len = high + char::from(*low).to_digit(16)? as usize;
+            let (data, rest) = rest.split_at_checked(len).filter(|_| len > 0)?;
+            Some((data, rest.strip_prefix(b"\r\n")?))
+        }
+        let mut joined = Vec::new();
+        if self.body == Body::ChunkSize && !self.has_size_digit {
+            while let Some((data, rest)) = split(input) {
+                joined.extend_from_slice(data);
+                *input = rest;
+            }
+        }
+        joined
+    }
+
     fn read_size_line<'a>(&mut self, mut input: &'a [u8]) -> &'a [u8] {
         const INVALID: Body = Body::Failed(RequestError::InvalidChunkedEncoding);
 

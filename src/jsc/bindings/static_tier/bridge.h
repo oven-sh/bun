@@ -1206,6 +1206,7 @@ BINDING(connect) {
   for (int n = 0; n < (int)Part::Count; n++) JSC::gcProtect(BRIDGE.parts[n] = JSC::asObject(ARGUMENT(n)));
   // In a debug build, making a Strong any earlier would initialize the engine.
   BRIDGE.hosts.connect(realm), BRIDGE.members.grow(512);
+  Bun__StaticTier__joinTinyChunks();
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
   Natives::Loop::followEngine();

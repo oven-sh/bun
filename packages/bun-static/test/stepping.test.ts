@@ -45,6 +45,14 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
       600_000,
     );
 
+    test("thousands of tiny chunks that a request brings at once are joined", async () => {
+      await build("tiny");
+      const [few, many, mixed, ...invalid] = (await run(["./tiny"])).stdout.trim().split("\n");
+      expect([few, ...invalid]).toEqual(["4000,true", "400", "400", "400"]);
+      expect([many, mixed].map(line => line.split(",")[1])).toEqual(["true", "true"]);
+      expect(parseInt(many)).toBeLessThan(9e5);
+    }, 300_000);
+
     describe.skipIf(isASAN)("costs", () => {
       beforeAll(() => build("costs"), 300_000);
       test.each([

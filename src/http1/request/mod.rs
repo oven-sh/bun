@@ -20,6 +20,8 @@ const MAX_FRAMING_LEN: u64 = (MAX_FIELDS as u64 + 2) * 4 + 64;
 const MAX_HEAD_LEN: usize = i32::MAX as usize;
 /// Of one chunk.
 const MAX_EXTENSION_LEN: usize = 16 * 1024;
+/// See [`Connection::joins_tiny_chunks`].
+const MAX_SEPARATE_CHUNKS: usize = 4096;
 
 #[repr(C)]
 pub struct RequestOptions {
@@ -37,6 +39,10 @@ pub trait Connection: Sized {
     fn parser(&mut self) -> &mut RequestParser;
     fn on_request(self, request: &Request<'_>) -> Option<Self>;
     fn on_body(self, data: &[u8], is_last: bool) -> Option<Self>;
+    /// Whether tiny chunks may arrive as one, once a single read has had thousands of chunks.
+    fn joins_tiny_chunks(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +396,17 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
             let connection = connection.on_body(data, is_last);
             return Ok((connection.ok_or_else(|| self.stop(rest))?, rest));
         }
+        let mut chunks = 0usize;
         loop {
+            chunks += 1;
+            if !IS_NODE && chunks > MAX_SEPARATE_CHUNKS && connection.joins_tiny_chunks() {
+                let joined = connection.parser().take_tiny_chunks(&mut rest);
+                if !joined.is_empty() {
+                    connection = connection
+                        .on_body(&joined, false)
+                        .ok_or_else(|| self.stop(&[]))?;
+                }
+            }
             let parser = connection.parser();
             let chunk = parser.next_chunk(
                 &mut rest,

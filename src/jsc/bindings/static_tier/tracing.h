@@ -1568,7 +1568,7 @@ static void collect_for_bulk(i64 bytes) {
   // Up to three that follow at once are mostly made from the last, as bytes are from a text. A collection would only make that old.
   if (std::exchange(runs_after_bulk, runs_after_bulk + 32) < 96 && young_bulk + marked_bulk < (16 << 20) + headroom && until_collection > -headroom / 2)
     return (void)(extra_bulk = young_bulk);
-  if (young_bulk + marked_bulk > bulk_budget() || until_collection < 0 || (old_bytes() > full_at && bytes > headroom / 4))
+  if (young_bulk + marked_bulk > bulk_budget() || until_collection < 0 || (old_bytes() > full_at && bytes > headroom / 4 && !grace))
     collect(AMID_OBJECT), runs_after_bulk = 0;
 }
 // Before a large allocation. Next to filling a very large one, a full collection costs little.

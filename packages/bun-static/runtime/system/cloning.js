@@ -60,7 +60,21 @@ const isOpaque = x =>
   types.isMapIterator(x) ||
   types.isSetIterator(x) ||
   $prelude.kindToPrint(x) === "Timer" ||
+  $prelude.areSegmentsOrSteps(x) ||
   $prelude.isWasmInstance(x);
+// prettier-ignore
+const REFUSED = ["URL", "URLSearchParams", "Headers", "Request", "Response", "FormData", "AbortController", "AbortSignal", "EventTarget", "Event",
+  "CustomEvent", "MessageEvent", "CloseEvent", "ErrorEvent", "TextEncoder", "TextDecoder", "ReadableStream", "WritableStream"];
+/** Of a native object that has been given another prototype. The engine may take it for an ordinary one. */
+function wasOfRefusedClass(x) {
+  let o = $prelude.firstPrototype(x);
+  for (; o && !$prelude.isHost(o) && !$prelude.partsOfProxy(o); o = $prelude.prototypeOf(o)) {
+    const path = $prelude.pathOf(o);
+    if (path?.startsWith('["Intl"') || $printedAsJSON?.has(o)) return true;
+    if (path || $interfaces?.has(o)) return includes.call(REFUSED, $prelude.ownValue(o, Symbol.toStringTag));
+  }
+  return false;
+}
 /** Of an object that looks ordinary. */
 const hasLostPrototype = x =>
   isOpaque(x) || !["Object", "Proxy"].includes($prelude.kindToPrint(x)) || require("./interfaces").isOfInterface(x);
@@ -228,7 +242,8 @@ class Copier {
       throw refusal("Object that needs transfer was found in message but not listed in transferList");
     const copy = $hasBlobBrand?.(x) ? require("./blobs").cloneOfBlob(x) : require("./signals").cloneOfException(x);
     if (copy) return copy;
-    if (x instanceof URL || x instanceof URLSearchParams) throw refusal();
+    if (x instanceof URL || x instanceof URLSearchParams || $prelude.kindToPrint(x) === "Timer" || wasOfRefusedClass(x))
+      throw refusal();
     return this.#unknown(x);
   }
 }

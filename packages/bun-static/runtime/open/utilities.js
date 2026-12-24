@@ -220,6 +220,11 @@ HOST["node:vm.isContext"] = function isContext(o) {
 Object.assign(SYSTEM, {
   hasOtherZone: () => hasOtherZone(),
   segmentSteps: (list, more) => new SegmentSteps(list, more),
+  markSegments: o => ((objectOnly(o).$$segments = undefined), o),
+  /** Whether it is the result of Intl.Segmenter's "segment" or a built-in iterator, whatever its prototype. */
+  areSegmentsOrSteps: o =>
+    $hasOwn(o, "$$segments") ||
+    (($hasOwn(o, "$$index") || $hasOwn(o, "$$subject") || $hasOwn(o, "$$upstream")) && !!o.$$step),
   /** A date in local time, as if it were universal. */
   parseLocalDate: text => $c_date_parse($c_str_utf8(textOnly(text)), 1),
   timeOrigin: () => $c_sys_clock(0) - $c_sys_clock(1),

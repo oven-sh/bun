@@ -292,12 +292,13 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
 };
 class Segments {
   #input;
-  #known;
   constructor(input) {
     this.#input = input;
+    this.$$segments = undefined;
   }
   containing(at) {
-    const { items, more } = (this.#known ??= knownSegments(this.#input));
+    const input = this.#input;
+    const { items, more } = (this.$$segments ??= knownSegments(input));
     return segmentAt(items, more, at);
   }
   [Symbol.iterator]() {
@@ -353,6 +354,7 @@ const hasSlotsOfBuiltin = x =>
     $hasOwn(x, "$$step") ||
     $hasOwn(x, "$$isCopied") ||
     $hasOwn(x, "$$timerState") ||
+    (__inParts && $hasOwn(x, "$$segments")) ||
     kindOf(x) !== "Object");
 /** Undefined unless it is an array or a literal that the runtime can copy. */
 const clonePlainly = (x, copies, depth) => {};

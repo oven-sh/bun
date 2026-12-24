@@ -4,6 +4,7 @@ const kept = [];
 let pages = 0;
 const routes = {
   "/peak": peak,
+  "/size": () => process.memoryUsage.rss() >> 20,
   "/fill"() {
     for (let n = 0; n < 140; n++) kept.push(Buffer.alloc(8e6, n + ",").toString());
   },

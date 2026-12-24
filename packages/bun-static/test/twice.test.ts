@@ -1,0 +1,85 @@
+// What one load leaves must be gone when the next one needs the memory.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const within = (megabytes: number) => ({ ...bunEnv, BUN_STATIC_MEMORY_MB: `${megabytes}` });
+
+describe.skipIf(!hasTier || isASAN)("a second load", () => {
+  let directory: ReturnType<typeof tempDir>;
+  async function run(cmd: string[], env = bunEnv) {
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    return stdout;
+  }
+  const here = (path: string) => join(import.meta.dir, path);
+  const build = (source: string, output: string, flags: string, env = bunEnv) =>
+    run([bunExe(), here("../cli.ts"), source, "-o", output, ...flags.split(" ")], env);
+  beforeAll(async () => {
+    directory = tempDir("bun-static-twice", {
+      "sign.mjs": `import { ptr } from "bun:ffi";
+        const all = Array.from({ length: 10 * process.argv.length }, () => new Uint8Array(4e7));
+        const sides = all.map(bytes => (ptr(bytes) > 2 ** 31 ? "above" : ptr(bytes) + 4e7 < 2 ** 31 ? "" : "across"));
+        console.log([...new Set(sides)].join(""));`,
+    });
+    await Promise.all([
+      build(here("scarcity/jobs.mjs"), "jobs", "--sealed --without=inference"),
+      build(here("scarcity/twice.mjs"), "server", "--without=parts"),
+      build(here("scarcity/requests.mjs"), "requests", "--without=inference"),
+    ]);
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  test.each(["interval", "immediate"])(
+    "does not find the first in its frame: %s",
+    async name => {
+      // In any one run, a number may look like the address.
+      const peaks = await Promise.all([1, 2, 3].map(() => run(["./jobs", name, "150"], within(240))));
+      expect(Math.min(...peaks.map(Number))).toBeLessThan(240);
+    },
+    60_000,
+  );
+
+  test("is not where a sign bit points", async () => {
+    await build("sign.mjs", "sign", "--without=inference");
+    expect(await run(["./sign"], { ...bunEnv, BUN_STATIC_BYTES_INSIDE: "1" })).toBe("above\n");
+  }, 600_000);
+
+  test("is not kept by an iterator next to it", async () => {
+    await build(here("stale/steps.mjs"), "steps", "--without=inference", { ...bunEnv, BUN_STATIC_LOWER_HEAP: "0.01" });
+    const peaks = await Promise.all([1, 2, 3].map(() => run(["./steps", "droppedFromHelper"])));
+    expect(Math.min(...peaks.map(Number))).toBeLessThan(80);
+  }, 600_000);
+
+  async function serve(limit: number, cmd = ["./server"]) {
+    const proc = Bun.spawn(cmd, { cwd: String(directory), env: within(limit) });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    const headers = { "content-type": "application/x-www-form-urlencoded" };
+    const ask = async (path: string, body?: Buffer) =>
+      (await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", body, headers })).json();
+    return { ask, [Symbol.dispose]: () => proc.kill() };
+  }
+
+  test("can be joined although both heaps have held the first", async () => {
+    using server = await serve(512);
+    const body = Buffer.alloc(168e6, "a");
+    for (let n = 0; n < 4; n++) expect(await server.ask("/search", body)).toBe(-1);
+    expect(await server.ask("/peak")).toBeLessThan(450);
+  }, 60_000);
+
+  test("does not meet the texts that the first has given to the engine", async () => {
+    using server = await serve(1000);
+    await server.ask("/lend/2e7");
+    expect(await server.ask("/size")).toBeLessThan(80);
+  }, 60_000);
+
+  test("does not meet what has been answered after a timer", async () => {
+    using server = await serve(400, ["./requests", "engine"]);
+    const sizes = [];
+    for (let n = 0; n < 3; n++)
+      (await server.ask("/slowForm", Buffer.alloc(8e6, "a&")), sizes.push(await server.ask("/size")));
+    expect(sizes.sort((a, b) => a - b)[1]).toBeLessThan(150);
+  }, 60_000);
+});

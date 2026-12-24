@@ -11,4 +11,8 @@ for (let round = 0; round < 4 * process.argv.length; round++) {
   for (let n = 0; n < 1e6; n++) nodes[n % nodes.length] = { n, round };
   for (let n = 0; n < 400; n++) lists.push(new Array(16 << round).fill(0.25));
 }
-console.log(wrong, lists.every(list => list.every(x => x === 0.25)), nodes.at(-1).round);
+console.log(
+  wrong,
+  lists.every(list => list.every(x => x === 0.25)),
+  nodes.at(-1).round,
+);

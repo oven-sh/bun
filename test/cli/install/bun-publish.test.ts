@@ -2101,6 +2101,25 @@ describe.concurrent("the last of two equal keys in package.json wins", () => {
   });
 });
 
+test.concurrent.skipIf(isWindows)("the name is escaped in the body of the request", async () => {
+  let body = "";
+  using mock = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      body = await request.text();
+      return new Response("{}");
+    },
+  });
+  using dir = tempDir("publish-quote-in-name", {
+    "package.json": JSON.stringify({ name: 'a"b', version: "1.0.0" }),
+    "bunfig.toml": `[install]\nregistry = { url = "${mock.url}", token = "token" }`,
+  });
+  const { exitCode } = await publish(env, String(dir));
+  const { _id, name, _attachments } = JSON.parse(body);
+  expect([_id, name, Object.keys(_attachments)]).toEqual(['a"b', 'a"b', ['a"b-1.0.0.tgz']]);
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("package.json version", () => {
   const NOT_SEMVER = "error: package.json `version` is not a valid semver version\n";
 

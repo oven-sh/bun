@@ -1447,12 +1447,8 @@ impl PublishCommand {
             ctx.package_name.len() * 5 + version_without_build_tag.len() * 4 + encoded_tarball_len,
         );
 
-        let _ = write!(
-            &mut buf,
-            "{{\"_id\":\"{}\",\"name\":\"{}\"",
-            bstr::BStr::new(&*ctx.package_name),
-            bstr::BStr::new(&*ctx.package_name),
-        );
+        let name = bun_fmt::format_json_string_utf8(&ctx.package_name, Default::default());
+        let _ = write!(&mut buf, "{{\"_id\":{name},\"name\":{name}");
 
         let _ = write!(
             &mut buf,
@@ -1474,14 +1470,16 @@ impl PublishCommand {
             buf.extend_from_slice(b",\"access\":null");
         }
 
+        let filename = pack::fmt_tarball_filename(
+            &ctx.package_name,
+            &ctx.package_version,
+            pack::TarballNameStyle::Raw,
+        )
+        .to_string();
         let _ = write!(
             &mut buf,
-            ",\"_attachments\":{{\"{}\":{{\"content_type\":\"application/octet-stream\",\"data\":\"",
-            pack::fmt_tarball_filename(
-                &ctx.package_name,
-                &ctx.package_version,
-                pack::TarballNameStyle::Raw
-            ),
+            ",\"_attachments\":{{{}:{{\"content_type\":\"application/octet-stream\",\"data\":\"",
+            bun_fmt::format_json_string_utf8(filename.as_bytes(), Default::default()),
         );
 
         let count = bun_base64::encode_append(&mut buf, &ctx.tarball_bytes);

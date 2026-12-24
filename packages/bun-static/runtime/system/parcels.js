@@ -129,7 +129,8 @@ class Serialized {
 function factsOfView(x) {
   const words = $prelude.wordsOf(x);
   const [C, view] = [types.isDataView(x) ? DataView : Int8Array, words ?? x];
-  const name = words ? x[Symbol.toStringTag] : C === DataView ? "DataView" : read(C, Symbol.toStringTag, x);
+  const hasTag = words && (x instanceof BigInt64Array || x instanceof BigUint64Array);
+  const name = hasTag ? x[Symbol.toStringTag] : C === DataView ? "DataView" : read(C, Symbol.toStringTag, x);
   const buffer = read(C, "buffer", view);
   if (types.isArrayBuffer(buffer) && isDetached(buffer)) return [name, buffer];
   const length = read(C, C === DataView ? "byteLength" : "length", view);
@@ -152,7 +153,7 @@ class ThreadCopier extends Copier {
       return $prelude.isNative(x) && !isPort(x) ? new Serialized(x) : undefined;
     if (ArrayBuffer.isView(x)) {
       const [name, buffer, offset, length] = factsOfView(x);
-      if (!buffer.resizable) return new View([name, this.copy(buffer), offset, length]);
+      return buffer.resizable ? new Serialized(x) : new View([name, this.copy(buffer), offset, length]);
     }
     // It may hold what the engine knows nothing of.
     if (types.isMap(x) || types.isSet(x)) return;
@@ -213,6 +214,7 @@ function partsOf(x) {
   if (typeof x === "bigint") return [Kind.BIGINT, x < 0n, (x < 0n ? -x : x).toString(16)];
   if (typeof x !== "object" || $prelude.partsOfProxy(x)) return;
   if ($prelude.isNative(x)) return ports?.get(x);
+  if (types.isDataView(x) && !(x instanceof DataView)) return;
   if (ArrayBuffer.isView(x)) return [Kind.VIEW, ...factsOfView(x)];
   if (types.isArrayBuffer(x)) {
     if ($prelude.sizeOfBuffer(x) > MAX_BUFFER) throw refusal();

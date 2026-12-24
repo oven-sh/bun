@@ -4,6 +4,7 @@
 // A literal pattern has a variable for its object, and a list from src/parts/link.ts. The last element of that passes for a number.
 enum { LITERAL_CODE = 2, LITERAL_MATCHER = 4 };
 struct __attribute__((may_alias)) Matcher { u32 address : 31, is_simple : 1; u16 groups; };
+static_assert(STATE <= 1u << 31);
 INLINE Matcher matcher_of(V literal) { return *(Matcher*)(DATA(literal) + 8 * LITERAL_MATCHER); }
 INLINE B finds(V literal, V s) {
   u32 address = matcher_of(literal).address;

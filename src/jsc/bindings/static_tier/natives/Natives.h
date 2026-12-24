@@ -277,6 +277,8 @@ bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.
 inline bool hasHadEvents;
+// Whether the engine's loop has begun a turn since static code last ran.
+inline bool isNewTurn;
 // Only a job has the characters of a string beyond the call that gets them. They must not move.
 void eachTextOfJobs(const std::function<void(const void*)>&);
 // Also if there are more jobs than those bytes are worth searching.

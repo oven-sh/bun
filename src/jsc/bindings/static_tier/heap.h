@@ -201,6 +201,7 @@ static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), en
 // Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
 static u8 careful_switches;
 OUTLINE UNSANITIZED void scrub_stack(void);
+static void sys_wipe(void);
 static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.

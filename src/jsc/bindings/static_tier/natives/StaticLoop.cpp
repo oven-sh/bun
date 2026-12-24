@@ -411,7 +411,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
+            lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop), isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop);

@@ -323,6 +323,7 @@ let hasBegunImmediates = false;
 let hasThrown = false;
 function runImmediates() {
   "use shared";
+  if (immediates.length) $c_sys_wipe();
   // The engine is told of them all.
   for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
     dueImmediates--;
@@ -335,7 +336,7 @@ const mayLoopWait = () => (awaitsEntry ? topLevels > 0 : isLoopActive());
 /** As `auto_tick_active`. */
 function runTimers() {
   "use shared";
-  ((hasBegunImmediates = true), runImmediates());
+  ((hasBegunImmediates = true), runImmediates(), $c_sys_wipe());
   if (pollFileJobs && lateFileJobs && !engineLeads) (pollFileJobs(), finishTurn());
   hasBegunImmediates = false;
   if (engineLeads) return leaveRest(Rest.POLL);

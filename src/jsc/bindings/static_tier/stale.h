@@ -113,6 +113,22 @@ OUTLINE UNSANITIZED void wipe_ended_frames(void) {
   }
 }
 
+// Between two turns of the event loop. A job would otherwise find the words of the last one in its holes, and keep all that this has dropped.
+// Turns that come faster than a few in a tick of the clock have had no time to make much. Most of those do not even read the clock.
+constexpr u64 WIPES_IN_TICK = 8;
+NO_ROOT u64 turns_in_tick, tick_of_wipe, used_at_wipe;
+OUTLINE void wipe_between_turns(u64 used) {
+  timespec now;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now), used_at_wipe = used;
+  if (u64 tick = now.tv_sec + now.tv_nsec; std::exchange(tick_of_wipe, tick) != tick || STRESSING) turns_in_tick = 0;
+  if (turns_in_tick < WIPES_IN_TICK && (u64)__builtin_frame_address(0) < HEAP) wipe_ended_frames(), scrub_stack();
+}
+static void sys_wipe(void) {
+  u64 used = state.used_pages * PAGE + state.outside_bytes;
+  if (LIKELY(used < 16 << 20) && !STRESSING) return;
+  if (++turns_in_tick <= WIPES_IN_TICK || turns_in_tick % 32 == 0 || used != used_at_wipe) wipe_between_turns(used);
+}
+
 // This tests the table. A zero stays, since "is_stray" looks at the upper half of an address.
 // The inspector may take a page before the collection, which then skips the words of one more frame.
 static void poison_stale_words(void) {

@@ -1112,7 +1112,7 @@ function runTimers() {
   // Their work counts as done by the end of the poll.
   hasPosted = tasks.length > 0;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
-  $c_sys_pause();
+  ($c_sys_wipe(), $c_sys_pause());
   const now = $c_sys_clock(1);
   const isLast = !isBusy();
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);

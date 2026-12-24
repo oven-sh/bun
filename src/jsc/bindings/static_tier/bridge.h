@@ -1823,6 +1823,7 @@ static void host_switch(u64 jobs, u64 ticks, u64 flags) {
     has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
   }
   if (UNLIKELY(careful_switches)) careful_switches--, scrub_stack();
+  if (UNLIKELY(Natives::Loop::isNewTurn)) Natives::Loop::isNewTurn = false, sys_wipe();
   if (LIKELY(!BRIDGE.has_released_bytes.load(std::memory_order_relaxed))) return;
   Locker locker(BRIDGE.lock);
   BRIDGE.has_released_bytes = false;

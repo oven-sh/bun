@@ -339,7 +339,7 @@ fn has_slash_to_keep(text: &[u8]) -> bool {
         .flat_map(|it| strings::split(it, b"/>")))
     .any(|before| {
         let word = before
-            .rsplit(u8::is_ascii_whitespace)
+            .rsplit(|it| it.is_ascii_whitespace() || *it == b'<')
             .next()
             .unwrap_or_default();
         strings::contains_char(word, b'=') && !matches!(word.last(), Some(b'"' | b'\''))

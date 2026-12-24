@@ -3374,6 +3374,12 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    test("a tag without blanks before /> has no such value", async () => {
+      const result = await formatChecked({ "a.js": 'a = html`<i f="g"><br/></i>`;\n' }, [], { reads: ["a.js"] });
+      expect(result.files).toEqual({ "a.js": 'a = html`<i f="g"><br /></i>`;\n' });
+      expect(result.exitCode).toBe(0);
+    });
+
     test("in an Angular template it ends where Angular ends it", async () => {
       const files = { "a.component.html": "<img src=a.png?v=1>\n" };
       const result = await formatChecked(files, [], { reads: ["a.component.html"] });

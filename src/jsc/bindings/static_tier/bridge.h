@@ -1214,6 +1214,7 @@ BINDING(connect) {
   // In a debug build, making a Strong any earlier would initialize the engine.
   BRIDGE.hosts.connect(realm), BRIDGE.members.grow(512);
   Bun__StaticTier__joinTinyChunks();
+  new EarlyFrames(vm);
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
   Natives::Loop::followEngine();

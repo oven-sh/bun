@@ -371,7 +371,8 @@ static P dyn_sites(P list) {
 
 INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinNames(vm).bunNativePtrPrivateName(); }
 static B host_runs_ticks(void);
-INLINE u32 engine_trace_limit(void) { return std::min(engine_realm()->stackTraceLimit().value_or(0), 1000u) ?: 10; }
+static u32 latest_trace_limit;
+INLINE u32 engine_trace_limit(void) { return latest_trace_limit = std::min(engine_realm()->stackTraceLimit().value_or(0), 1000u) ?: 10; }
 static String waiting_returns(void) {
   WTF::Vector<u32, 64> keys;
   const Relay* relay = innermost_relay;
@@ -384,13 +385,7 @@ static String waiting_returns(void) {
   if (program.parts && (Natives::Guest::isDraining() || host_runs_ticks())) keys.append(0);
   return std::span { (const Latin1Character*)keys.span().data(), 4 * keys.size() };
 }
-// When it first crosses. `is_new`: the request that is being answered may have made it.
-OUTLINE void note_crossing(JSC::JSObject* error, B is_new) {
-  auto& vm = error->vm();
-  if (!uncheckedDowncast<JSC::ErrorInstance>(error)->hasMaterializedErrorInfo() && !error->getDirect(vm, trace_name(vm)))
-    error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
-}
-// Error.captureStackTrace replaces those too.
+// Error.captureStackTrace replaces those of "note_crossing" too.
 static void note_capture(JSC::JSObject* error) {
   auto& vm = error->vm();
   // A StaticTierError has its proxy under that name.
@@ -400,29 +395,32 @@ static String engine_text(const u8* at) {
   u32 length = next_number(at);
   return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length });
 }
-// Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
-template<typename Action> static void each_static_frame(JSC::JSObject* error, u32 kept, B is_cut, B shows_ticks, Action action) {
+static String returns_of(JSC::JSObject* error) {
   JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
-  String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  return noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+}
+// Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
+template<typename Action> static void each_static_frame(String keys, u32 limit, u32 kept, B is_cut, B shows_ticks, Action action) {
   // Otherwise they have processTicksAndRejections already.
   if (!is_cut && keys.endsWith(StringView("\0\0\0\0"_span8))) keys = keys.left(keys.length() - 4);
   WTF::Vector<Frame, 32> frames;
   B is_first = true;
-  u32 limit = engine_trace_limit();
   each_shown((const u8*)keys.span8().data(), keys.length() / 4, limit + 1, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
     // That is the engine's function once more. Of the built-ins, only processTicksAndRejections has a later line.
     if (!(std::exchange(is_first, false) && f.flags & OF_BUILTIN && (f.line <= 1 || shows_ticks)) && kept++ < limit) action(f);
   });
 }
-static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
-  constexpr auto start = "\n    at "_s;
+constexpr auto FRAME_START = "\n    at "_s;
+// The text has `count` frames. `was_cut`: any of the bridge are gone already.
+static String with_frames_of(const String& keys, u32 limit, const String& stack, u32 count, B was_cut = false) {
   size_t end = stack.length(), kept = count;
-  for (size_t at, to = end; count-- && to && (at = stack.reverseFind(start, to - 1)) != notFound; to = at)
+  for (size_t at, to = end; count-- && to && (at = stack.reverseFind(FRAME_START, to - 1)) != notFound; to = at)
     if (is_of_bridge(StringView(stack).substring(at, to - at))) end = at, kept = count;
   StringBuilder out { OverflowPolicy::RecordOverflow };
   out.append(StringView(stack).left(end));
-  each_static_frame(error, kept, end < stack.length(), StringView(stack).left(end).contains("at processTicksAndRejections ("_s), [&](const Frame& f) {
-    out.append(start);
+  B shows_ticks = StringView(stack).left(end).contains("at processTicksAndRejections ("_s);
+  each_static_frame(keys, limit, kept, was_cut ? !shows_ticks : end < stack.length(), shows_ticks, [&](const Frame& f) {
+    out.append(FRAME_START);
     if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, engine_text(f.name), " ("_s) : out.append("<anonymous> ("_s);
     *f.file ? out.append(engine_text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);
     if (f.line) out.append(':', +f.line, ':', +f.column);
@@ -430,6 +428,7 @@ static String with_static_frames(JSC::JSObject* error, const String& stack, u32 
   });
   return out.hasOverflowed() ? stack : out.toString();
 }
+static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) { return with_frames_of(returns_of(error), engine_trace_limit(), stack, count); }
 // The same for Error.prepareStackTrace.
 static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& sites) {
   using enum Zig::CallSite::Flags;
@@ -442,7 +441,7 @@ static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& si
     shows_ticks |= text(site->functionName()) == "processTicksAndRejections"_s;
   }
   while (sites.size() > kept) sites.removeLast();
-  each_static_frame(error, kept, kept < count, shows_ticks, [&](const Frame& f) {
+  each_static_frame(returns_of(error), engine_trace_limit(), kept, kept < count, shows_ticks, [&](const Frame& f) {
     WTF::OptionSet flags { IsStrict };
     flags.set(IsFunction, !(f.flags & OF_MODULE)), flags.set(IsConstructor, f.flags & IS_CONSTRUCTING), flags.set(IsNative, f.flags & OF_BUILTIN && !*f.file);
     // As "fileOfSite" of open/traces.js.
@@ -453,6 +452,47 @@ static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& si
     if (f.line) site->setLineNumber(OrdinalNumber::fromOneBasedInt(f.line)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(f.column));
     sites.appendWithCrashOnOverflow(site);
   });
+}
+// If one of an error's functions dies, the engine's collector turns its frames into text, by a hook that is not told whose they are. So the static ones follow later.
+struct EarlyFrames final : JSC::HeapObserver {
+  struct Error : JSC::ErrorInstance { using ErrorInstance::m_rareData; };
+  JSC::VM& vm;
+  B has_any = false;
+  EarlyFrames(JSC::VM& engine) : vm(engine) {
+    vm.heap.addObserver(this);
+    vm.setOnComputeErrorInfo([this, format = WTF::move(vm.onComputeErrorInfo())](JSC::VM&, WTF::Vector<JSC::StackFrame>& frames, unsigned& line, unsigned& column, String& url) {
+      return has_any = true, with_frames_of(emptyString(), 0, format(vm, frames, line, column, url), frames.size());
+    });
+  }
+  static void complete(JSC::VM& vm, JSC::ErrorInstance* error) {
+    auto& rare = error->*&Error::m_rareData;
+    if (!rare || error->hasMaterializedErrorInfo() || error->framesBesideReturnAddresses() || error->returnAddresses()) return;
+    String& text = rare->stackString;
+    if (text.isNull() || (text.length() && !text.startsWith(FRAME_START))) return;
+    JSC::PropertyOffset offset = error->structure()->getConcurrently(trace_name(vm).impl());
+    JSC::JSValue keys = JSC::isValidOffset(offset) ? error->getDirect(offset) : JSC::jsUndefined();
+    if (!keys || !keys.isString() || !JSC::asString(keys)->length()) return;
+    u32 count = 0;
+    for (size_t at = 0; (at = text.find(FRAME_START, at)) != notFound; at++) count++;
+    // Asking for the limit may allocate.
+    String whole = with_frames_of(JSC::asString(keys)->tryGetValue().data, latest_trace_limit, text, count, true);
+    Locker locker { error->cellLock() };
+    text = WTF::move(whole), error->putDirectWithoutBarrier(offset, JSC::jsEmptyString(vm));
+  }
+  void willGarbageCollect(void) final {}
+  // The program's thread is stopped.
+  void didGarbageCollect(JSC::CollectionScope) final {
+    if (auto* errors = vm.heap.errorInstanceSpace<JSC::SubspaceAccess::Concurrently>(); std::exchange(has_any, false) && errors)
+      errors->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { complete(vm, static_cast<JSC::ErrorInstance*>(cell)); });
+  }
+};
+// When it first crosses. `is_new`: the request that is being answered may have made it.
+OUTLINE void note_crossing(JSC::JSObject* o, B is_new) {
+  auto& vm = o->vm();
+  auto* error = uncheckedDowncast<JSC::ErrorInstance>(o);
+  if (error->hasMaterializedErrorInfo() || error->getDirect(vm, trace_name(vm))) return;
+  error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
+  EarlyFrames::complete(vm, error);
 }
 
 // Tail calls on a deep stack. See src/tails.ts.

@@ -980,6 +980,28 @@ pub(crate) fn may_refresh_in_place(dependency: &Dependency) -> bool {
         )
 }
 
+/// Returns true if `locked` is a commit of the repository that `version` names.
+fn is_commit_of(
+    lockfile: &Lockfile::Lockfile,
+    locked: PackageID,
+    version: &dependency::Version,
+) -> bool {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let locked = (lockfile.packages.items_resolution().get(locked)).map(Resolution::kind);
+    match (&version.value, locked) {
+        (dependency::Value::Github(asks), Some(ResolutionKind::Github(locked))) => {
+            locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
+        }
+        (dependency::Value::Git(git), Some(ResolutionKind::Git(locked))) => {
+            let asks = git.repo.slice(buf);
+            // bun.lock has `host:path` as a URL.
+            let recorded = crate::repository_real::locked_scp_like(asks);
+            locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+        }
+        _ => false,
+    }
+}
+
 /// Returns true if `dependency` of `declarer` keeps `locked` while this run reads its source again.
 pub(crate) fn refreshes_in_place(
     this: &PackageManager,
@@ -997,20 +1019,8 @@ pub(crate) fn refreshes_in_place(
     let buf = lockfile.buffers.string_bytes.as_slice();
     // An older bun.lock binds a dependency that never resolved to any package of its name.
     let is_from_source = match &dependency.version.value {
-        dependency::Value::Github(asks) => matches!(
-            locked_res.kind(),
-            ResolutionKind::Github(locked)
-                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
-        ),
-        dependency::Value::Git(git) => {
-            let asks = git.repo.slice(buf);
-            // bun.lock has `host:path` as a URL.
-            let recorded = crate::repository_real::locked_scp_like(asks);
-            matches!(
-                locked_res.kind(),
-                ResolutionKind::Git(locked)
-                    if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
-            )
+        dependency::Value::Github(_) | dependency::Value::Git(_) => {
+            is_commit_of(lockfile, locked, &dependency.version)
         }
         dependency::Value::Tarball(tarball) => match &tarball.uri {
             dependency::tarball::Uri::Remote(url) => matches!(
@@ -2174,6 +2184,12 @@ fn bind_row_without_manifest(
         version,
         version_was_replaced,
     } = asked;
+    // `Diff::keep_resolutions` left it on its commit, wherever the branch or the tag points now.
+    if resolution.is_some_and(|locked| is_commit_of(&this.lockfile, locked, version))
+        && !this.lockfile.is_refreshing(id)
+    {
+        return Ok(());
+    }
     let success_fn = asked_by.success_fn();
     let waiter = || match asked_by {
         AskedBy::RuntimeImport => TaskCallbackContext::RootDependency(id),

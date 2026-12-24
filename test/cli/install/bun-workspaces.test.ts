@@ -5585,6 +5585,36 @@ describe("the git and github dependencies that bun.lock has already resolved", (
     expect(downloads).toEqual([download, download]);
   });
 
+  test.concurrent.each(["add ../../two", "remove one"])(
+    "stay on their commit after the branch moved: bun %s",
+    async command => {
+      let head = "aaaaaaa";
+      await using server = Bun.serve({
+        port: 0,
+        fetch: async () =>
+          new Response(
+            await githubTarball(`testowner-testrepo-${head}`, {
+              "package.json": JSON.stringify({ name: "gh-dep", version: "1.0.0" }),
+            }),
+          ),
+      });
+      using dir = tempDir("workspace-moved-github", {
+        "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+        "packages/a/package.json": member("a", { "gh-dep": "github:testowner/testrepo#main", one: "file:../../one" }),
+        "one/package.json": JSON.stringify({ name: "one", version: "1.0.0" }),
+        "two/package.json": JSON.stringify({ name: "two", version: "1.0.0" }),
+      });
+      const cwd = String(dir);
+      const env = { ...baseEnv, GITHUB_API_URL: server.url.origin, BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache") };
+      await run(cwd, env, "install");
+
+      head = "bbbbbbb";
+      await run(join(cwd, "packages", "a"), env, ...command.split(" "));
+
+      expect(await file(join(cwd, "bun.lock")).text()).toContain('"gh-dep@github:testowner/testrepo#aaaaaaa"');
+    },
+  );
+
   // Served over git's dumb HTTP protocol: after `git update-server-info` a bare repository is static files.
   test.concurrent("a git repository is not fetched again, and a cold cache still gets its checkout", async () => {
     using dir = tempDir("workspace-locked-git", {

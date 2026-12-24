@@ -1279,6 +1279,15 @@ fn language_with(
     }
 }
 
+/// True if a plugin makes Prettier format the file at `path`, in `scope`: it adds the file's ending, or the file has a
+/// `parser` that can only come from a plugin.
+fn is_for_plugin(configs: &Configs, scope: &config::Scope, path: &[u8]) -> bool {
+    configs.is_formatted_by_plugin(scope, path)
+        || configs.lists_unknown_plugins(scope, Some(path))
+            && !configs.has_parser_in_bunfig_override(path)
+            && (configs.parser_for(scope, path)).is_some_and(|it| Kind::from_parser(&it).is_none())
+}
+
 impl Run<'_> {
     /// Prettier's `logger.log`
     fn log(&mut self, text: &[u8]) {
@@ -1499,7 +1508,7 @@ impl Run<'_> {
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
-        let is_plugin_language = configs.is_formatted_by_plugin(&scope, &path);
+        let is_plugin_language = is_for_plugin(configs, &scope, &path);
         let not_installed = match language == Language::Other && is_plugin_language {
             true => self.not_installed(configs, &scope, Some(&path)),
             false => Vec::new(),
@@ -2073,7 +2082,7 @@ impl Run<'_> {
                 }
                 Language::Supported => work.push((index, target)),
                 Language::Other
-                    if configs.is_formatted_by_plugin(&target.scope, &target.path)
+                    if is_for_plugin(configs, &target.scope, &target.path)
                         && [&b"prettier"[..]]
                             .into_iter()
                             .chain(configs.plugin_packages(&target.scope, Some(&target.path)))
@@ -2082,7 +2091,7 @@ impl Run<'_> {
                     handed_over.push((index, target));
                 }
                 Language::Other => {
-                    if configs.is_formatted_by_plugin(&target.scope, &target.path) {
+                    if is_for_plugin(configs, &target.scope, &target.path) {
                         for package in [&b"prettier"[..]]
                             .into_iter()
                             .chain(configs.plugin_packages(&target.scope, Some(&target.path)))

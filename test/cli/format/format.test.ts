@@ -5012,6 +5012,37 @@ exports.format = async (text, options) => {
       timeout,
     );
 
+    test.each(["prettier-plugin-astro", "./own.js"])(
+      "a file that an override gives the parser of %s, whatever it's called",
+      async plugin => {
+        const overrides = [{ files: ["hooks/*", "c.html"], options: { parser: "astro" } }];
+        const project = {
+          ...packages,
+          ".prettierrc": JSON.stringify({ plugins: [plugin], overrides }),
+          "hooks/pre-commit": "a   b\n",
+          "c.html": "c   d\n",
+        };
+        const names = ["hooks/pre-commit", "c.html"];
+        const [result, piped] = await Promise.all([
+          format(project, names, { reads: names }),
+          format(project, ["--stdin-filepath", names[0]], { stdin: "e   f\n" }),
+        ]);
+        expect(result.files).toEqual({ "hooks/pre-commit": "a b\n", "c.html": "c d\n" });
+        expect(result.exitCode).toBe(0);
+        expect(piped).toMatchObject({ raw: "e f\n", exitCode: 0 });
+      },
+      timeout,
+    );
+
+    test("a file that gets the parser from bunfig.toml, which Prettier doesn't read, is left unformatted", async () => {
+      const bunfig = `[[fmt.overrides]]\nfiles = ["c.html"]\noptions = { parser = "astro" }\n`;
+      const project = { ...files, "bunfig.toml": bunfig, "c.html": "c   d\n" };
+      const result = await format(project, ["c.html"], { reads: ["c.html"] });
+      expect(result.files).toEqual({ "c.html": "c   d\n" });
+      expect(result.stderr).toContain("does not support its language yet: 1 .html\n");
+      expect(result.exitCode).toBe(2);
+    });
+
     test("passes native paths to Prettier and its plugins, also on Windows", async () => {
       const worker = join(import.meta.dir, "../../../src/lint/js_plugin/worker");
       const head = { usesConfig: true, editorconfig: true, flags: {}, precedence: "cli-override" };

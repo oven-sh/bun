@@ -2054,6 +2054,14 @@ impl<'c> Configs<'c> {
         }
     }
 
+    /// True if `[[fmt.overrides]]` sets `parser` for the file at `path`. The project's Prettier isn't told about those.
+    pub(crate) fn has_parser_in_bunfig_override(&self, path: &[u8]) -> bool {
+        self.overrides.iter().any(|it| {
+            it.settings.iter().any(|it| it.0 == b"parser")
+                && it.matches(&paths::relative(&self.bunfig_base_directory, path))
+        })
+    }
+
     pub(crate) fn may_set_parser(&self, scope: &Scope) -> bool {
         let is_about_parser = |it: &(Vec<u8>, Vec<u8>)| it.0 == b"parser";
         self.options.format.iter().any(|it| it.0 == b"parser")

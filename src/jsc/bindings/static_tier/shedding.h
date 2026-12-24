@@ -6,6 +6,8 @@ constexpr u64 WANTED_ROOM = (HEAP_END - HEAP) / 6;
 NO_ROOT u64 conceded_room;
 // The next review comes once the pages in use differ from the first by the second.
 NO_ROOT i64 reviewed_pages, review_step;
+// Those in use when the room was last as usual.
+NO_ROOT i64 usual_pages;
 NO_ROOT u32 sheddings;
 
 // A gap that would not take a large body counts half. Not less, since a heap that is mostly empty may have nothing else.
@@ -20,10 +22,13 @@ RARE void review_room(void) {
   using namespace Natives::Network;
   u64 room = could_extend_heap(WANTED_ROOM) ? WANTED_ROOM : useful_room(), usual = std::clamp(room, WANTED_ROOM - conceded_room, WANTED_ROOM);
   auto has_grown = [&] { return (room = useful_room()) < usual * 7 / 8; };
-  if (!mayResetClients()) usual = std::min(room, usual);
+  if (room >= usual || !mayResetClients()) usual = std::min(room, usual), usual_pages = state.used_pages;
   else if (room < usual * 3 / 4 && (collect(AMID_OBJECT), has_grown()) && (collect(AMID_OBJECT | FULLY), has_grown()) && (evict_strings(), has_grown())) {
-    usual = room, sheddings++;
-    resetClients(is_short_of(WANTED_ROOM / 4) ? Clients::All : room < WANTED_ROOM / 2 ? Clients::Busy : Clients::Heaviest);
+    // Mere garbage leaves gaps too, which is no client's fault.
+    if (i64 growth = state.used_pages - usual_pages; growth > (i64)(std::exchange(usual, room) / 8 / PAGE) || lacks_pages_for(WANTED_ROOM / 16)) {
+      usual_pages = state.used_pages, sheddings++;
+      resetClients(is_short_of(WANTED_ROOM / 4) ? Clients::All : room < WANTED_ROOM / 2 ? Clients::Busy : Clients::Heaviest);
+    }
   }
   conceded_room = WANTED_ROOM - usual, reviewed_pages = state.used_pages, review_step = 128 + room / 16 / PAGE;
 }

@@ -715,6 +715,30 @@ describe.concurrent("the thread that runs macros", () => {
     expect({ lines, stderr, exitCode }).toEqual({ lines: ["text,text"], stderr: "", exitCode: 0 });
   });
 
+  test("finishes the file reads of macros while every transform() of another macro waits for one", async () => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        // The reads start once both calls of transform() are in a call.
+        "m.ts": `
+          const { promise, resolve } = Promise.withResolvers();
+          let calls = 0;
+          export async function m() {
+            if (++calls === 2) resolve();
+            await promise;
+            return await Bun.file(import.meta.dir + "/text.txt").text();
+          }
+          export async function outer(page) {
+            const transformed = await Promise.all([page, page].map(it => new Bun.Transpiler().transform(it)));
+            return transformed.map(it => it.split('"')[1]).join();
+          }`,
+        "text.txt": "text",
+        "index.ts": `import { outer } from "./m.ts" with { type: "macro" };\nconsole.log(outer(${JSON.stringify(page)}));`,
+      },
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["text,text"], stderr: "", exitCode: 0 });
+  });
+
   test("does not keep the process alive", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": `export function m() {\n  setInterval(() => {}, 1);\n  return "macro";\n}\n`,

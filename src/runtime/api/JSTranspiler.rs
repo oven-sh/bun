@@ -613,7 +613,9 @@ impl jsc::JobContext for TransformTask {
     fn pool() -> &'static bun_threading::ThreadPool {
         match VirtualMachine::get().macro_role() {
             MacroRole::None => bun_threading::WorkPool::for_parsers(),
-            MacroRole::RunsMacros | MacroRole::StartedByMacro => bun_threading::WorkPool::get(),
+            MacroRole::RunsMacros | MacroRole::StartedByMacro => {
+                bun_threading::WorkPool::for_parsers_of_macros()
+            }
         }
     }
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {

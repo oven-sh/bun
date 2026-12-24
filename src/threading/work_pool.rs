@@ -134,6 +134,14 @@ fn create() -> ThreadPool {
     })
 }
 
+/// `None`: the system refuses it a thread.
+#[cold]
+fn start(pool: &'static OnceLock<ThreadPool>) -> Option<&'static ThreadPool> {
+    let pool = pool.get_or_init(create);
+    pool.warm(1);
+    pool.has_workers().then_some(pool)
+}
+
 impl WorkPool {
     #[inline]
     pub fn get() -> &'static ThreadPool {
@@ -155,11 +163,17 @@ impl WorkPool {
     #[cold]
     pub fn leave_to_parsers() {
         static SECOND: OnceLock<ThreadPool> = OnceLock::new();
-        let pool = SECOND.get_or_init(create);
-        pool.warm(1);
-        if pool.has_workers() {
+        if let Some(pool) = start(&SECOND) {
             let _ = POOL_WITHOUT_PARSERS.set(pool);
         }
+    }
+
+    /// The pool for tasks that a macro waits for and that can call a macro themselves.
+    #[cold]
+    pub fn for_parsers_of_macros() -> &'static ThreadPool {
+        static THIRD: OnceLock<ThreadPool> = OnceLock::new();
+        static STARTED: OnceLock<&'static ThreadPool> = OnceLock::new();
+        STARTED.get_or_init(|| start(&THIRD).unwrap_or_else(Self::get))
     }
 
     /// SAFETY: as [`Batch::from`].

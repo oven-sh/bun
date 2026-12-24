@@ -422,6 +422,37 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
   });
 
+  test.each([
+    [
+      "parameters",
+      repeated(40, "export class A# { paint(box) { box.p#.x = 1; } }"),
+      "export function load() { new Painter().paint(box); }",
+    ],
+    [
+      "results",
+      repeated(100, "export class A# { content() { return this.p#; } }"),
+      "export function load() { box.content().color = process.env.COLOR; }",
+    ],
+    [
+      "stores to results",
+      `${repeated(60, "export class A# { other() { return this.p#; } }")} const a = new A0();
+      export const stores = () => { ${repeated(2000, "a.other().p#.x = 1;")} };`,
+      "export function load() { box.content().color = process.env.COLOR; }",
+    ],
+  ])("a change is found among the %s of many methods of one name", async (_, others, load) => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `globalThis.kept = require("./others.js"); require("./owner.js").load(); console.log(require("./reader.js").value);`,
+      "others.js": others,
+      "owner.js": `
+        class Box { constructor() { this.inner = {}; } content() { return this.inner; } }
+        class Painter { paint(box) { box.inner.color = process.env.COLOR; } }
+        export const box = new Box(); ${load}`,
+      "reader.js": `import { box } from "./owner.js"; export const value = box.inner.color;`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
   test("data that is only read, or cannot change, holds nothing up", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `require("./owner.js").use(x => x); console.log({ ...require("./reader.js") });`,

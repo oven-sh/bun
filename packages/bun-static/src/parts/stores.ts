@@ -379,17 +379,19 @@ export function storesOf(
 
 /** Finds the paths from each parameter to what is stored to. */
 function pathsFromParameters(effects: Map<string, string>) {
-  const [paths, callers] = [new Map<string, string[]>(), new Map<string, [parameter: string, path: string][]>()];
+  const [paths, callers] = [new Map<string, Set<string>>(), new Map<string, [parameter: string, path: string][]>()];
   const work: [parameter: string, path: string][] = [];
-  function add(parameter: string, path: string) {
-    const known = paths.getOrInsertComputed(parameter, () => []);
-    if (known.length < MAX_PATHS && !known.includes(path)) (known.push(path), work.push([parameter, path]));
+  function add(parameter: string, path: string, most = MAX_PATHS) {
+    const known = paths.getOrInsertComputed(parameter, () => new Set());
+    if (known.size >= most || known.has(path)) return;
+    if (known.add(path).size <= MAX_PATHS) work.push([parameter, path]);
   }
   for (const [parameter, all] of effects)
     for (const effect of parameter[0] === ">" ? all.split(" ") : []) {
       const at = effect.indexOf(">");
       if (at >= 0) callers.getOrInsertComputed(effect.slice(at), () => []).push([parameter, effect.slice(0, at)]);
-      else if (isStore(effect)) add(parameter, bounded(effect));
+      // A large program has many methods of one name.
+      else if (isStore(effect)) add(parameter, bounded(effect), Infinity);
     }
   for (const [callee, rest] of work)
     for (const [parameter, path] of callers.get(callee) ?? []) add(parameter, bounded(path + rest));
@@ -410,10 +412,16 @@ export function resolveStores(texts: string[], embeds: boolean) {
     if (typeof owner === "string") effects.set(owner, effects.has(owner) ? effects.get(owner) + " " + all : all);
   const ofParameters = pathsFromParameters(effects);
   const numberOf = (target: string) => numbers.getOrInsert(bounded(target), 2 * numbers.size + 1);
+  let allowanceOfNames = 64 * MAX_DERIVED + 4 * effects.size;
+  /** Whether to follow the paths of all the methods of a name. If not, all that is below their start is taken to change. */
+  const affords = (count: number, free = MAX_PATHS) => count <= free || (allowanceOfNames -= count) >= 0;
   function targetsOf(effect: string) {
     const end = effect.indexOf(">");
-    if (end >= 0)
-      return ofParameters.get(effect.slice(end))?.map(rest => effect.slice(0, end) + rest + (rest && DOUBTFUL)) ?? [];
+    if (end >= 0) {
+      const [argument, all] = [effect.slice(0, end), ofParameters.get(effect.slice(end))];
+      if (!all) return [];
+      return affords(all.size) ? Array.from(all, rest => argument + rest + (rest && DOUBTFUL)) : [argument + BELOW];
+    }
     return isStore(effect) || effects.has(effect) ? [effect] : [];
   }
   const derived = new Map<string, number>();
@@ -423,20 +431,21 @@ export function resolveStores(texts: string[], embeds: boolean) {
     if (!effects.has("=" + start)) return [];
     // What has let the value get there has let go of it already.
     if (target.endsWith(LOOSE) && !start.includes(".")) return [];
-    if (target !== start && (derived.get(start)! > MAX_DERIVED || allowance < 0)) return [start];
+    const whole = start + (target.endsWith(DOUBTFUL) ? "" : target.endsWith(LOOSE) ? LOOSE : BELOW);
+    if (target !== start && target !== whole && (derived.get(start)! > MAX_DERIVED || allowance < 0)) return [whole];
     const sources = effects.get("=" + start)!.split(" ");
     derived.set(start, (derived.get(start) ?? 0) + sources.length);
     allowance -= sources.length;
     return sources.map(source => source + target.slice(start.length));
   }
-  let allowanceOfResults = 16 * MAX_DERIVED;
+  const results = new Map<string, string[]>();
   /** The same for a path through the result of a method, which is only known by its name. */
   function deriveFromResult(path: string[]) {
     const at = path.indexOf(")");
-    if (at < 2 || "." + path.at(-1) === LOOSE || allowanceOfResults < 0) return [];
-    const sources = effects.get("=:" + path[at - 1])?.split(" ", MAX_EFFECTS) ?? [];
-    allowanceOfResults -= sources.length;
-    const receiver = path.slice(0, at - 1).join(".");
+    if (at < 2 || "." + path.at(-1) === LOOSE) return [];
+    const [receiver, root] = [path.slice(0, at - 1).join("."), ":" + path[at - 1]];
+    const sources = results.getOrInsertComputed(root, () => [...new Set(effects.get("=" + root)?.split(" "))]);
+    if (!affords(sources.length, 0)) return [receiver + BELOW, root + BELOW];
     return sources.map(
       source => [source[0] === "." ? receiver + source : source, ...path.slice(at + 1)].join(".") + DOUBTFUL,
     );

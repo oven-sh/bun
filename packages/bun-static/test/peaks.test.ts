@@ -741,6 +741,29 @@ console.log(main(process.argv[2], +process.argv[3]), peak() < 150);`,
     300_000,
   );
 
+  test("a long field of a form is decoded as in Bun, with few copies", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const PIECES = ["&", "=", "a", "+", "%", "%4", "%41", "%2B", "%26", "%EF%BB%BF", "\\xef\\xbb\\xbf"];
+for (const byte of [0x80, 0x9f, 0xa9, 0xbf, 0xc3, 0xe5, 0xed, 0xf0, 0xff]) PIECES.push(String.fromCharCode(byte), "%" + byte.toString(16));
+let seed = 1;
+const some = length => Array.from({ length }, () => PIECES[(seed = (seed * 48271) % 2147483647) % PIECES.length]).join("");
+if (process.argv[2]) {
+  const bytes = Buffer.alloc(6e7, process.argv[2]);
+  const before = peak();
+  console.log([...FormData.from(bytes)].length, peak() - before < +process.argv[3]);
+} else
+  for (let n = 0; n < 100; n++) {
+    const text = some(2000) + (n % 2 ? some(3).replaceAll("&", "b") : "a").repeat(2 ** 17) + some(n % 7);
+    console.log(Bun.hash.crc32(JSON.stringify([...FormData.from(Buffer.from(text, "latin1"))])));
+  }`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), "main.mjs"));
+    for (const [unit, most] of Object.entries({ "a": 90, "a+b%2B": 90, "%E5%AD%97a": 90, "字abc": 120 }))
+      expect([unit, await run(cwd, "./main", unit, `${most}`)]).toEqual([unit, "1 true\n"]);
+  }, 300_000);
+
   test("the marks of long cells take no memory", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}

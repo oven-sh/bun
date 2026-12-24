@@ -78,28 +78,55 @@ static V part_join_ascii(V list, V are_spent) {
 
 // Forms
 
-constexpr u64 SHORT_QUERY = 1 << 17;
+INLINE B is_escape_at(std::span<const u8> field, u64 n) { return field[n] == '%' && n + 2 < field.size() && isASCIIHexDigit(field[n + 1]) && isASCIIHexDigit(field[n + 2]); }
 // Null unless it is UTF-8.
 static P text_of_field(std::span<const u8> field) {
   if (field.empty()) return EMPTY;
   if (std::ranges::none_of(field, [](u8 c) { return c == '%' || c == '+'; })) return str_latin1((const char*)field.data(), field.size());
+  WTF::Vector<u8, 256> out(field.size());
   u64 count = 0;
-  auto each_byte = [&](auto visit) {
-    for (u64 n = 0; n < field.size(); n++)
-      if (field[n] == '%' && n + 2 < field.size() && isASCIIHexDigit(field[n + 1]) && isASCIIHexDigit(field[n + 2])) visit(toASCIIHexValue(field[n + 1], field[n + 2])), n += 2;
-      else visit(field[n] == '+' ? ' ' : field[n]);
-  };
-  if (u8 bits = 0; UNLIKELY(field.size() > SHORT_QUERY) && (each_byte([&](u8 c) { bits |= c, count++; }), bits < 128)) {
-    P s = str_new(count, 0), at = DATA(s);
-    return each_byte([&](u8 c) { *at++ = c; }), s;
-  }
-  WTF::Vector<u8, 256> out(std::exchange(count, 0) ?: field.size());
-  each_byte([&](u8 c) { out[count++] = c; });
+  for (u64 n = 0; n < field.size(); n++)
+    if (is_escape_at(field, n)) out[count++] = toASCIIHexValue(field[n + 1], field[n + 2]), n += 2;
+    else out[count++] = field[n] == '+' ? ' ' : field[n];
   return simdutf::validate_utf8((const char*)out.span().data(), count) ? str_decode(out.span().data(), count) : nullptr;
 }
-// The names and values of a query in ASCII, in turn. For a long one, Bun's parser is faster, but makes more copies.
+INLINE const u8* byte_or_end(const u8* at, const u8* end, u8 c) { return (const u8*)memchr(at, c, end - at) ?: end; }
+OUTLINE P text_of_any_field(const u8* at, const u8* end) {
+  if (at == end) return EMPTY;
+  if (byte_or_end(at, end, '%') == end && byte_or_end(at, end, '+') == end) return str_decode(at, end - at);
+  u64 size = end - at;
+  P s = str_new(size, 0);
+  u8 *start = (u8*)DATA(s), *out = start;
+  while (at < end) {
+    u8* first = out;
+    for (; at < end && is_escape_at({ at, end }, 0); at += 3) *out++ = toASCIIHexValue(at[1], at[2]);
+    if (const u8* from = at; out == first) out = std::replace_copy(from, at = byte_or_end(from + 1, end, '%'), out, u8('+'), u8(' '));
+    // Bun decodes before it unescapes, so no character has bytes of both kinds.
+    if (*first >> 6 == 2) *first = 0xff;
+  }
+  u64 count = LEN(s) = out - start;
+  P text = 2 * count > size && is_ascii((P)start, count) ? s : str_decode(start, count);
+  return keep(P_V(s)), text;
+}
+// Through Bun's parser, a long field would be copied five times. That refuses to decode a gigabyte, and an invalid byte counts as three.
+OUTLINE V long_pairs(V bytes) {
+  u64 size = LEN(bytes);
+  if (size >= 1 << 30 || (3 * size >= 1 << 30 && !simdutf::validate_utf8(BYTES_OF(bytes), size)) || !has_room(3 * size)) return 0;
+  V list = new_list(16);
+  const u8 *at = (u8*)BYTES_OF(bytes), *last = at + size, *end;
+  for (at += memcmp(at, "\xef\xbb\xbf", 3) ? 0 : 3; at < last; at = end + 1) {
+    if (end = byte_or_end(at, last, '&'); end == at) continue;
+    const u8* sign = byte_or_end(at, end, '=');
+    part_push(list, P_V(text_of_any_field(at, sign)));
+    part_push(list, P_V(text_of_any_field(sign + (sign < end), end)));
+  }
+  return keep(bytes), list;
+}
+// The names and values of a query, in turn. A short one has to be in ASCII.
 static V part_plain_pairs(V bytes) {
-  if (!is_bytes(bytes) || (LEN(bytes) > SHORT_QUERY && !(is_much(LEN(bytes)) && LEN(bytes) < MAX_LENGTH / 2 && has_room(3ul * LEN(bytes)))) || !is_ascii(BYTES_OF(bytes), LEN(bytes))) return 0;
+  if (!is_bytes(bytes)) return 0;
+  if (UNLIKELY(LEN(bytes) > 1 << 17)) return long_pairs(bytes);
+  if (!is_ascii(BYTES_OF(bytes), LEN(bytes))) return 0;
   V list = new_list(16);
   for (const u8 *at = (u8*)BYTES_OF(bytes), *last = at + LEN(bytes), *end; at < last; at = end + 1) {
     if (end = std::find(at, last, '&'); end == at) continue;

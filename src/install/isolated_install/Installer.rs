@@ -1797,7 +1797,8 @@ impl<'a> Installer<'a> {
                                 break 'backend Ok(());
                             };
                             backend = self.set_backend(match err.get_errno() {
-                                sys::Errno::EXDEV => InstallMethod::Copyfile,
+                                // EPERM: a sandbox can refuse to clone.
+                                sys::Errno::EXDEV | sys::Errno::EPERM => InstallMethod::Copyfile,
                                 sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
                                     InstallMethod::Hardlink
                                 }

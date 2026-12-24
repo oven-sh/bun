@@ -163,6 +163,31 @@ function projectWithLocalPackage(name: string) {
   return { dir, projectDir: String(dir), packageDir: join(String(dir), "pkg") };
 }
 
+test.skipIf(!isMacOS).concurrent.each([
+  ["hoisted", "(deny file-clone (vnode-type DIRECTORY))"],
+  ["hoisted", "(deny file-clone)"],
+  ["isolated", "(deny file-clone (vnode-type DIRECTORY))"],
+  ["isolated", "(deny file-clone)"],
+])("the %s linker installs in a sandbox with %s", async (linker, rule) => {
+  const tarball = new Bun.Archive(
+    { "package/package.json": packageFiles["package.json"], "package/lib/index.js": "1" },
+    { compress: "gzip" },
+  );
+  using dir = tempDir("sandbox-clone", {
+    "package.json": JSON.stringify({ dependencies: { pkg: "file:./pkg.tgz" } }),
+    "pkg.tgz": Buffer.from(await tarball.bytes()),
+  });
+  await using proc = Bun.spawn({
+    cmd: ["sandbox-exec", "-p", `(version 1) (allow default) ${rule}`, bunExe(), "install", `--linker=${linker}`],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache") },
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  expect(await proc.exited).toBe(0);
+  expect(readFileSync(join(String(dir), "node_modules", "pkg", "lib", "index.js"), "utf8")).toBe("1");
+});
+
 describe.skipIf(isWindows)("install backends on POSIX", () => {
   // The copyfile backend only materializes files (parents are created on
   // demand), the others also create the package's directories.

@@ -1281,7 +1281,9 @@ impl PackageFiles<'_> {
                             // `from_raw`'s release-mode transmute on an unexpected value.
                             Err(e) => match e.get_errno() {
                                 sys::Errno::EXDEV => return Err(crate::Error::NotSupported), // not same file system
-                                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
+                                sys::Errno::ENOTSUP
+                                | sys::Errno::EOPNOTSUPP
+                                | sys::Errno::EPERM => {
                                     return Err(crate::Error::NotSupported);
                                 }
                                 sys::Errno::ENOENT => {
@@ -1340,7 +1342,10 @@ impl PackageFiles<'_> {
                 // But, this can happen if this package contains a node_modules folder
                 // We want to continue installing as many packages as we can, so we shouldn't block while downloading
                 // We use the slow path in this case
-                sys::Errno::EEXIST => self.install_with_clonefile_each_dir(destination_dir, &[]),
+                // EPERM: a sandbox can refuse to clone a directory.
+                sys::Errno::EEXIST | sys::Errno::EPERM => {
+                    self.install_with_clonefile_each_dir(destination_dir, &[])
+                }
                 sys::Errno::EACCES => Err(crate::Error::Sys(bun_errno::SystemErrno::EACCES)),
                 _ => Err(crate::Error::Unexpected),
             },

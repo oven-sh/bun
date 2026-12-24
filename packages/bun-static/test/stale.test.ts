@@ -432,6 +432,13 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("string,string,object 1");
   }, 600_000);
 
+  test("a CString with another new.target is a string, also beside web classes", async () => {
+    const source = `import { CString } from "bun:ffi";
+      globalThis.kept = [new Response("a"), new Headers(), new Request("http://a/"), new Blob([])];
+      console.log(Reflect.construct(CString, [ptr(make(2, 97)), 0, 2], class {}));`;
+    expect(await outputOf(source)).toBe("aa");
+  }, 600_000);
+
   const REUSE = `async function reuse() {
     for (let round = 0; round < 4; round++) {
       await new Promise(resolve => setImmediate(resolve));

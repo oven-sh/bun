@@ -317,7 +317,8 @@ function mirrorInterface(prototype, name) {
 }
 /** Those interfaces are classes, which take Object.prototype if "new.target" has no prototype. Bun's take their own. */
 function fallBackToInterface(made, F, target) {
-  if (isRemote(made) || isRemote(F)) return;
+  // A new "CString" of "bun:ffi" is a string.
+  if (isRemote(made) || isRemote(F) || !$is(made, "object")) return;
   // A function of the engine may be of another realm.
   if (!isRemote(target) && $prototypeOf(objectOnly(made)) !== Object.prototype) return;
   for (let o = F.prototype; $is(o, "object"); o = $prototypeOf(objectOnly(o)))

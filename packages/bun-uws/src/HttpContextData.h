@@ -160,7 +160,9 @@ public:
             return;
         }
         parsing->isAtEndOfBody = fin && !piece.empty();
-        if (!piece.empty()) {
+        /* Chunks that the parser has joined are in a buffer of its own. */
+        const uintptr_t start = (uintptr_t) piece.data();
+        if (!piece.empty() && start >= (uintptr_t) parsing->position && start + piece.size() <= (uintptr_t) parsing->endOfRead) {
             parsing->position = piece.data() + piece.size();
         }
     }

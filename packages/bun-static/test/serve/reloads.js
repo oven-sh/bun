@@ -48,8 +48,18 @@ for (const start of [serve, options => Bun.serve({ unix: "socket", ...options })
 }
 // The requests that have arrived behind the one that reloads get their answers.
 const post = path => head(`POST ${path}`, "Content-Length: 1") + "a";
+// The parser joins that many.
+const chunks = head("POST /body", "Transfer-Encoding: chunked") + "1\r\na\r\n".repeat(5000) + "0\r\n\r\n";
 const others = head("GET /bytes") + head("GET /file") + post("/new") + head("GET /last");
-for (const first of [head("GET /now"), post("/now"), post("/body"), head("GET /later"), head("GET /stream"), ""]) {
+for (const first of [
+  head("GET /now"),
+  post("/now"),
+  post("/body"),
+  head("GET /later"),
+  head("GET /stream"),
+  chunks,
+  "",
+]) {
   const fetch = ({ url }) => new Response(new URL(url).pathname);
   const routes = { "/bytes": new Response("/bytes"), "/file": Bun.file("file") };
   const reload = () => (server.reload({ fetch, routes: unusual(routes) }), new Response("/old"));

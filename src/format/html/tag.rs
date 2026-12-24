@@ -3,9 +3,9 @@
 //! Where whitespace is significant, a line can only be broken inside a tag. So a node may have to print the end of the
 //! tag before it or the start of the tag after it. Prettier calls that borrowing.
 
-use super::Options;
 use super::ast::{Flags, Id, Kind, Tree};
 use super::utilities::{is_pre_like, is_text_like};
+use super::{Options, Parser};
 
 const HTML5_DOCTYPE_START_MARKER: &[u8] = b"<!doctype";
 
@@ -141,6 +141,10 @@ impl<'o> Tags<'_, '_, 'o> {
             .intersects(Flags::IS_SELF_CLOSING | Flags::HAS_END_SPAN)
             && (self.tree.has_prettier_ignore(id)
                 || self.is_verbatim_without_end_tag(id)
+                // `header.html` opens what `footer.html` closes. Prettier closes it.
+                || self.tree[id].has(Flags::IS_LEFT_OPEN)
+                    && self.options.parser == Parser::Html
+                    && !self.options.has_parent_parser
                 || self
                     .tree
                     .parent_of(id)

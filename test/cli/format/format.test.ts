@@ -3397,6 +3397,17 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test("doesn't close the elements that an HTML file leaves open with its <body>", async () => {
+    // Prettier 3.9.9 prints `<main></main>⏎</div>⏎</body>`, so what the page puts after `header.html` is outside.
+    const files = {
+      "header.html": '<body>\n  <div class="a">\n    <nav>b</nav>\n    <main>\n',
+      "optional.html": "<body><p>a<p>b\n",
+    };
+    const result = await formatChecked(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ ...files, "optional.html": "<body>\n  <p>a</p>\n  <p>b</p>\n</body>\n" });
+    expect(result.exitCode).toBe(0);
+  });
+
   describe("an SVG <text>", () => {
     /** The text that `html` renders in its `<text>` elements, with whitespace runs collapsed to one space and trimmed. */
     const shown = async (html: string) => {

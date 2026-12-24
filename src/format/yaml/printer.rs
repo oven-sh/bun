@@ -1079,10 +1079,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         let is_mapping = node.kind == Kind::FlowMapping;
         // `{{ a }}` is a placeholder of Helm, Jinja or Mustache, and `{ { a } }` isn't.
         let source = self.source(node);
-        if source.starts_with(b"{{")
-            && source.ends_with(b"}}")
-            && node.position.start.line == node.position.end.line
-        {
+        if source.starts_with(b"{{") && source.ends_with(b"}}") {
             self.has_placeholder = true;
             return self.out.text(source);
         }

@@ -57,8 +57,12 @@ pub fn is_yaml_path(path: &[u8]) -> bool {
 /// Returns the doc for `text`, whose line breaks are `\n`, as a tree.
 pub(crate) fn document(text: &[u8], options: &FormatOptions) -> Result<Doc<'static>, FormatError> {
     let mut elements = Elements::default();
-    write_document(text, options, &mut elements)?;
-    elements.to_tree()
+    match write_document(text, options, &mut elements)? {
+        true => Ok(doc::replace_end_of_line_with_literal_lines(Cow::Owned(
+            text.to_vec(),
+        ))),
+        false => elements.to_tree(),
+    }
 }
 
 /// Converts an error that Bun's parser reports at byte `at`.

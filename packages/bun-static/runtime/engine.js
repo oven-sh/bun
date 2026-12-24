@@ -385,7 +385,7 @@ function bridge(roots, units, open) {
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell.
-    if (kind === "promise" && o) unsubscribed.push({ promise: o, isEarly: true });
+    if (kind === "promise" && o) unsubscribed.push({ promise: o, id, isEarly: true });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -399,7 +399,10 @@ function bridge(roots, units, open) {
     }
     if (kind === "bound") return newWrapper(binding.blankBeside(a, b), id);
     if (kind === "twin") return addTwin(memberAt(a, b));
-    if (kind === "promise") return unsubscribed[unsubscribed.push(newResolvers()) - 1].promise;
+    if (kind === "promise") {
+      const { promise } = newResolvers();
+      return (unsubscribed.push({ promise, id, isEarly: false }), promise);
+    }
     if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...JSON.parse(b)), c && (timers.get(a)._idleStart -= c));
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
@@ -798,7 +801,7 @@ function bridge(roots, units, open) {
   function follow() {
     if (unpaired.length) pairAll();
     for (let deferred; (deferred = unsubscribed.shift());) {
-      const state = request(Op.THEN, deferred.promise, deferred);
+      const state = request(Op.THEN, deferred.promise, deferred, deferred.id);
       if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
     }
     if (isDecorating) return;
@@ -2419,15 +2422,14 @@ function bridge(roots, units, open) {
       (Array.isArray(o) ? method === Array.prototype.values : method === Uint8Array.prototype.values && isPlainView(o))
         ? o
         : method,
-    /** A job that calls this stands for the reactions, and gives the id and how many jobs have run ahead of their microtasks. See reactions.h. */
-    settle(deferred, handled, fulfilled, value, id, early) {
-      const { promise } = deferred;
+    /** A job that calls this stands for the reactions, and says how many jobs have run ahead of their microtasks. See reactions.h. */
+    settle({ promise, id, isEarly }, handled, fulfilled, value, early = -1) {
       if (handled && !fulfilled) OPERATIONS.handle(promise);
-      if (id) {
+      if (early >= 0) {
         const owner = takenReactions.get(promise) ?? promise;
         return binding.settleInTurn(owner, fulfilled, value, id, early + earlyJobs, runJob);
       }
-      const owner = Object.hasOwn(deferred, "isEarly") && binding.takeReactions(promise);
+      const owner = isEarly && binding.takeReactions(promise);
       if (owner) takenReactions.set(promise, owner);
       binding.settle(promise, fulfilled, value);
     },

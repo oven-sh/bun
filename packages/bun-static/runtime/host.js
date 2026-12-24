@@ -209,7 +209,7 @@ function sender(objects, ids, writes) {
       sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
     else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
     else if (o instanceof Date) sendCopy("date", o.$$time);
-    else if (o instanceof Promise) sendCopy("promise", o.$$state !== PENDING);
+    else if (o instanceof Promise) sendPromise(o);
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
     else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
@@ -229,6 +229,11 @@ function sendCopy(kind, a, b, c) {
   "use reserve";
   "use shared";
   ($c_host_text(kind), sendPrimitive(a), sendPrimitive(b), sendPrimitive(c), $c_host_number(Tag.END));
+}
+function sendPromise(promise) {
+  "use reserve";
+  "use shared";
+  sendCopy("promise", promise.$$state !== PENDING);
 }
 function sendSymbol(x) {
   "use reserve";
@@ -941,17 +946,17 @@ function serve(request, values) {
       return typeof o === "string" && $c_sys_trap(o);
   }
   if (!__open && request === Op.TRACE) return traceTables();
-  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name);
-  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name);
+  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
+  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
   return serveObject(request, o, values);
 }
 /** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
-function serveThen(o, name) {
+function serveThen(o, name, id) {
   "use shared";
   // Unless the program subscribes too, a rejection is for the engine's promise to report.
   if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
   const handled = o.$$handled === true || 1;
-  const [isJob, id] = [o.$$state === PENDING, exposedIds.get(o) | 0];
+  const isJob = o.$$state === PENDING;
   const settleCopy = () =>
     engine(
       "settle",
@@ -959,13 +964,12 @@ function serveThen(o, name) {
       o.$$handled === true,
       o.$$state === FULFILLED,
       o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
-      isJob ? id : 0,
-      earlyJobs,
+      isJob ? earlyJobs : -1,
     );
   const tell =
     __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
   if (HAS_LEADS) noteLead(o, o);
-  if (isJob) (subscribe(o, tell), (sharesPromises = true), $c_host_share_promise(exposedIds, id));
+  if (isJob) (subscribe(o, tell), (sharesPromises = true), $c_host_share_promise(exposedIds, numberOnly(id) | 0));
   o.$$handled = handled;
   return void (isJob || tell());
 }

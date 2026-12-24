@@ -145,7 +145,7 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
   else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
-  else if ($hasOwn(o, "$$handled")) sendCopy("promise", o.$$state !== PENDING);
+  else if ($hasOwn(o, "$$handled")) sendPromise(o);
   else $c_host_text(isRealError(o) ? "error" : "object");
   // A copy must not have its prototype of the main realm again, not even until it has asked.
   if (!isDecorated) return;

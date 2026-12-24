@@ -21,7 +21,8 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     directory = tempDir("bun-static-twice", {
       "sign.mjs": `import { ptr } from "bun:ffi";
         const all = Array.from({ length: 10 * process.argv.length }, () => new Uint8Array(4e7));
-        const sides = all.map(bytes => (ptr(bytes) > 2 ** 31 ? "above" : ptr(bytes) + 4e7 < 2 ** 31 ? "" : "across"));
+        const last = ${process.arch === "arm64" ? 0x80402010 : 2 ** 31};
+        const sides = all.map(bytes => (ptr(bytes) > last ? "above" : ptr(bytes) + 4e7 < 2 ** 31 ? "" : "across"));
         console.log([...new Set(sides)].join(""));`,
     });
     await Promise.all([

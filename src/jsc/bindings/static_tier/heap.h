@@ -478,7 +478,8 @@ RARE u64 avoid_pairs(u64 start, u64 count) {
 }
 // Likewise, a sign bit with a few flags reads as an address near 2 GB. The heap may start there by chance, so going there takes no room that is certain.
 RARE u64 avoid_sign(u64 start, u64 count) {
-  constexpr u64 SIGN = (1ul << 31) / PAGE, BEHIND = SIGN + (1 << 20) / PAGE;
+  // On ARM64, the collector's own table of eight bits gets into frames, and half of that is 0x80402010.
+  constexpr u64 SIGN = (1ul << 31) / PAGE, BEHIND = SIGN + ((JSC::isX86_64() ? 1 : 5) << 20) / PAGE;
   if (start >= BEHIND || start + count < SIGN || lean.is_on || is_prebuilding) return start;
   u64 other = search_pages(BEHIND, count), end = other + count + 1;
   return end >= LOWER_PAGES || may_be_unmapped(end * PAGE) ? start : other;

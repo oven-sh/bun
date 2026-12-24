@@ -12,18 +12,19 @@ PROCESS_VARIABLES
 static struct { Key key; u16 position, earlier; } recent_keys[256];
 KEPT_VARIABLES
 INLINE u32 hash_of_text(Key key) { return EXTRA(R_P(key)) >> 3; }
-INLINE auto& recent_key(Key key) { return recent_keys[hash_of_text(key) % std::size(recent_keys)]; }
+INLINE auto& recent_key(Address text) { return recent_keys[(EXTRA(text) >> 3) % std::size(recent_keys)]; }
 // The lasting key or the atom with the text of that string of the heap, if a first look tells. Otherwise 0.
 INLINE Key recognized_key(V name) {
-  V key = recent_key(name).key;
-  if (key == name) return key;
+  Key recent = recent_key(name).key;
+  V key = recent;
+  if (key == name) return recent;
   // That is the hash and the width.
   if (UNLIKELY(!key) || (EXTRA(key) ^ EXTRA(name)) & (~7u | WIDE) || UNLIKELY(LEN(key) != LEN(name))) return 0;
-  if (UNLIKELY(LEN(name) > sizeof(Chunk) || IS_WIDE(name))) return is_same_short_text(V_P(key), V_P(name)) ? key : 0;
-  return UNLIKELY(hits_of((Chunk)(CHUNK(DATA(key)) != CHUNK(DATA(name))) & first_bytes(LEN(name)))) ? 0 : key;
+  if (UNLIKELY(LEN(name) > sizeof(Chunk) || IS_WIDE(name))) return is_same_short_text(V_P(key), V_P(name)) ? recent : Key(0);
+  return UNLIKELY(hits_of((Chunk)(CHUNK(DATA(key)) != CHUNK(DATA(name))) & first_bytes(LEN(name)))) ? Key(0) : recent;
 }
 // Where the shape has that lasting key without attributes. Negative if a first look does not tell.
-INLINE i64 guess_lasting_key(const Shape* s, Key key, Key name) {
+INLINE i64 guess_lasting_key(const Shape* s, Key key, V name) {
   for (u64 n : { recent_key(name).position, recent_key(name).earlier })
     if (LIKELY(n < s->count && UNTYPED(u64, PROPERTIES(s) + n) == key.word)) return n;
   return -1;

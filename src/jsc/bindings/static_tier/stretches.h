@@ -67,7 +67,7 @@ OUTLINE V descends_slowly(V v, V f, V is_of_heir) {
 }
 // As `instanceof`, or a hole.
 static V part_descends(V v, V f, V is_of_heir) {
-  R ancestor = is_of_heir ? v : ancestor_of(v);
-  for (const Descent& known : descents_of(ancestor, f)) if (known.proto == (ancestor | 1) && (known.function ^ f) < 2) return known.function ^ f;
+  R ancestor = is_of_heir ? R(v) : ancestor_of(v);
+  for (const Descent& known : descents_of(ancestor, f)) if (known.proto == (ancestor.word | 1) && (known.function ^ f) < 2) return known.function ^ f;
   TAIL descends_slowly(v, f, is_of_heir);
 }

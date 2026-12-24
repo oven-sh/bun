@@ -283,7 +283,7 @@ static void forget_keys(Shape* s) {
 static B has_ended_additions;
 RARE void end_additions(void) {
   if (std::exchange(has_ended_additions, true)) return;
-  for (Memo& m : std::span(memos + MEMOS, memo_masks[STORES] / 16 + 1)) if (m.key >= HEAP) m = {};
+  for (Memo& m : std::span(memos + MEMOS, memo_masks[STORES] / 16 + 1)) if (m.key.word >= HEAP) m = {};
 }
 RARE void forget_everything(void) {
   listing_changes++;

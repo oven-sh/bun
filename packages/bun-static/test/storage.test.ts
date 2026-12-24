@@ -89,6 +89,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  testOfLimits("node:sqlite refuses a text that is too long as UTF-8", () =>
+    expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      const [db, text] = [new DatabaseSync(":memory:"), "\\u3042".repeat(72e7 + process.argv.length)];
+      db.function("long", () => text);
+      for (const [sql, ...values] of [["select ?", text], ["select long()"]])
+        try {
+          db.prepare(sql).get(...values);
+        } catch (error) {
+          console.log(error.name, error.message);
+        }
+      console.log(db.prepare("select ? as x").get("short").x);`,
+      "RangeError Out of memory\nRangeError Out of memory\nshort\n",
+    ),
+  );
+
   test("a connection of node:sqlite outlasts a timeout of node:vm", () =>
     expectOutput(
       `import { DatabaseSync } from "node:sqlite";

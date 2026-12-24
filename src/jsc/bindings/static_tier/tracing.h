@@ -1203,7 +1203,7 @@ struct Marker {
       }
     };
     u32 *at = mark_stack, *end = std::exchange(top, mark_stack);
-    IF_LANES(true, for (std::fill_n(end, 8, P_R(EMPTY)); at < end; at += ROUND) sort_out(edges, InLanes::pass_small_objects(*this, at, std::min(at + ROUND, end))));
+    IF_LANES(true, for (std::fill_n(end, 8, (u32)P_R(EMPTY)); at < end; at += ROUND) sort_out(edges, InLanes::pass_small_objects(*this, at, std::min(at + ROUND, end))));
     sort_out(at, end);
   }
 

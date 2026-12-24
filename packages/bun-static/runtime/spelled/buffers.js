@@ -84,6 +84,7 @@ const arrayOf = binary => filledWith(new Uint8Array(binary.length), binary);
 const decoded = bytes => new Uint8Array(__open && $is(bytes, "typed") ? bytes : bytesOf(hostOnly(bytes)));
 implement(Uint8Array.prototype, {
   toHex() {
+    if ($is(this, "typed") && this.length > HUGE && hasBytes(this)) needRoomToDecode(this, 0, this.length, "hex", true);
     return $is(this, "typed") && hasBytes(this)
       ? textOfBytes(this, 0, this.length, "hex")
       : textOnly(onBytes(toHex, this));
@@ -92,7 +93,7 @@ implement(Uint8Array.prototype, {
     if (!$is(this, "typed") || !isBytes(this)) return textOnly(onBytes(toBase64, this, options));
     const alphabet = alphabetIn(options, "prototype.toBase64");
     const pads = isAlphabet(alphabet) && !options?.omitPadding;
-    if (this.length > HUGE) needRoomToDecode(this, 0, this.length, "base64");
+    if (this.length > HUGE) needRoomToDecode(this, 0, this.length, "base64", true);
     return isAlphabet(alphabet) && hasBytes(this)
       ? $c_bytes_digits(this, 0, this.length, alphabet === "base64url" ? BASE64_URL : BASE64, +pads)
       : textOnly(onBytes(toBase64, this, { alphabet }));

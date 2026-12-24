@@ -98,6 +98,15 @@ describe.skipIf(!hasTier || IS_SANITIZED || MEMORY < 30 * 2 ** 30)("long strings
     );
 
     test(
+      "what is too long",
+      async () => {
+        using cwd = await build("refusals", without);
+        await compareOne(cwd, "refusals", [], true);
+      },
+      TIMEOUT,
+    );
+
+    test(
       "the library",
       async () => {
         using cwd = await build("library", without);

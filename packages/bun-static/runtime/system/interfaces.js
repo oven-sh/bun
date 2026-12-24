@@ -348,8 +348,14 @@ function joinAnything(chunks) {
 }
 /** It may empty the list. */
 const joinText = chunks => $sys.joinAscii(chunks, false) ?? joinAnyText(chunks);
+/** The engine counts the bytes of a string and of its header in 32 bits. */
+const MAX_WIDE = 2 ** 31 - 13;
 function joinAnyText(chunks) {
   checkSum(chunks);
+  let length = 0;
+  for (const chunk of chunks) if (typeof chunk === "string") length += chunk.length;
+  if (length > MAX_WIDE && (length >= 2 ** 31 || chunks.some(x => typeof x === "string" && /[^\0-\xff]/.test(x))))
+    throw new RangeError("Out of memory");
   // Texts in a row are joined first, since a pair of surrogates may be split between them.
   let [pieces, text] = [[], ""];
   for (const chunk of chunks) {

@@ -35,7 +35,8 @@ INLINE P str_padded(u64 length, u32 wide, u64 padding) {
   return s;
 }
 INLINE P str_new(u64 length, u32 wide) { return str_padded(length, wide, 0); }
-INLINE B str_fits(u64 length, u64 wide) { return length < TOO_LONG && has_room(16 + (length << wide)); }
+// The engine counts the bytes of a string and of its header in 32 bits.
+INLINE B str_fits(u64 length, u64 wide) { return length < TOO_LONG && 24 + (length << wide) <= UINT32_MAX && has_room(16 + (length << wide)); }
 // Up to 16 Latin-1 characters move as one vector, whatever their number. Both the heap and the image end in padding.
 typedef u16 WideChunk __attribute__((vector_size(16), aligned(1), may_alias));
 typedef u8 HalfChunk __attribute__((vector_size(8), aligned(1), may_alias));

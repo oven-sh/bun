@@ -256,10 +256,14 @@ Object.assign(SYSTEM, {
   isTypedArray: x => $is(x, "typed"),
   /** These three throw for a detached one. */
   attachedView: x => attachedView(x),
-  hexOf: x => textOfBytes(attachedView(x), 0, viewOnly(x).length, "hex"),
+  hexOf(x) {
+    const bytes = attachedView(x);
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "hex", true);
+    return textOfBytes(bytes, 0, bytes.length, "hex");
+  },
   base64Of(x, isURL, pads) {
     const bytes = attachedView(x);
-    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64");
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64", true);
     return $c_bytes_digits(bytes, 0, bytes.length, isURL ? BASE64_URL : BASE64, pads ? 1 : 0);
   },
   /** Such an array, or one for a static ArrayBuffer or DataView, unless it is empty or shared. */

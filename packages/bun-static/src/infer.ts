@@ -997,11 +997,13 @@ export class Inference {
     let found = this.#builtinMembers.get(proto!);
     if (found) return found;
     this.#builtinMembers.set(proto!, (found = { opaque: new Map(), others: new Map() }));
+    // The lookup may start in a built-in function, which must not be remembered as a prototype.
+    const above = typeof proto === "function" ? snapshot.realm.Function.prototype : proto;
     for (let o = proto; o; o = Object.getPrototypeOf(o))
       for (const [key, d] of snapshot.properties(o)) {
         if (isHidden(key) || found.opaque.has(key) || found.others.has(key)) continue;
         const original =
-          key === "__proto__" ? proto : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
+          key === "__proto__" ? above : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
         if (snapshot.paths.has(original)) found.opaque.set(key, snapshot.prelude("opaque")(original, key, o));
         else if (
           "value" in d ||

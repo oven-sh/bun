@@ -130,3 +130,12 @@ describe.concurrent.skipIf(!hasTier)("what the top level adds to a shared protot
     expect(await agrees(body, "", TOP + adds)).toMatchObject({ isClosed: true, exitCode: 0 });
   });
 });
+
+test.concurrent.skipIf(!hasTier)(
+  "a built-in method stays a function after a computed key has looked into it",
+  async () => {
+    const body = `const key = text => text.slice(n >> 3), at = (o, k) => o[k];
+    show(at(n > 5 ? { a: 1 } : "".trim, key("name")), typeof at(n > 5 ? { a: 1 } : "text", key("trim")));`;
+    expect((await agrees(body)).isClosed).toBe(true);
+  },
+);

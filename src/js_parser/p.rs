@@ -244,8 +244,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     /// What the types that `emitDecoratorMetadata` reads were bound to in the parse pass.
     pub(crate) is_named_by_metadata_type: SymbolSet,
-    /// What an `import a = b.c` declares in the body of a namespace.
-    pub(crate) is_alias_in_namespace: SymbolSet,
+    /// What an `import a = b.c` declares.
+    pub(crate) is_import_equals: SymbolSet,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -4132,6 +4132,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         exported_members: &mut js_ast::TSNamespaceMemberMap,
         binding: Binding,
+        data: js_ast::ts::Data,
     ) {
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
@@ -4142,20 +4143,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     name,
                     js_ast::TSNamespaceMember {
                         loc: binding.loc,
-                        data: js_ast::ts::Data::Property,
+                        data,
                     },
                 );
-                self.ref_to_ts_namespace_member
-                    .insert(id.r#ref, js_ast::ts::Data::Property);
+                self.ref_to_ts_namespace_member.insert(id.r#ref, data);
             }
             js_ast::b::B::BObject(obj) => {
                 for prop in obj.properties.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.value);
+                    self.define_exported_namespace_binding(exported_members, prop.value, data);
                 }
             }
             js_ast::b::B::BArray(obj) => {
                 for prop in obj.items.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.binding);
+                    self.define_exported_namespace_binding(exported_members, prop.binding, data);
                 }
             }
         }
@@ -6963,10 +6963,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `namespace a { function f() { class C { @d e: B } } import B = g.B }`: the parse pass had not seen `B` yet.
     fn use_alias_declared_below(&mut self, ref_: Ref) -> Option<Ref> {
         let name = self.load_name_from_ref(ref_);
-        let alias = (self.open_scopes())
-            .find_map(|scope| scope.members.get(name))?
-            .ref_;
-        if alias == ref_ || !self.is_alias_in_namespace.contains(alias) {
+        let (scope, alias) =
+            (self.open_scopes()).find_map(|scope| Some((scope, scope.members.get(name)?.ref_)))?;
+        // At the top level it stays unused, or an import of a type that it starts with would stop linking.
+        if alias == ref_ || scope.ts_namespace.is_none() || !self.is_import_equals.contains(alias) {
             return None;
         }
         self.record_usage(alias);
@@ -6975,28 +6975,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// `namespace a { export class B {} } namespace a { class C { @d e: B } }` reads `a.B`.
-    fn read_export_of_namespace(&mut self, ref_: Ref) -> Option<Expr> {
-        let name = self.load_name_from_ref(ref_);
+    fn serialize_export_of_namespace(&mut self, root: Ref, members: &[Ref]) -> Option<Expr> {
+        use js_ast::ts::Data;
+        let name = self.load_name_from_ref(root);
         let hash = Scope::get_member_hash(name);
-        let arg_ref = self.open_scopes().find_map(|scope| {
-            if let Some(member) = scope.get_member_with_hash(name, hash) {
-                return Some(self.is_exported_inside_namespace.get(&member.ref_).copied());
+        let (arg_ref, data) = self.open_scopes().find_map(|scope| {
+            if let Some(member) = scope.get_member_with_hash(name, hash)
+                && !self.is_exported_inside_namespace.contains_key(&member.ref_)
+            {
+                return Some(None);
             }
             let ts = scope.ts_namespace.as_ref()?;
             let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
-            let member = exported.get(name)?;
-            (member.data.is_enum() == ts.is_enum_scope).then_some(Some(ts.arg_ref))
+            let data = exported.get(name)?.data;
+            (data.is_enum() == ts.is_enum_scope).then_some(Some((ts.arg_ref, data)))
         })??;
+        let loc = bun_ast::Loc::EMPTY;
+        let no = Expr::init_identifier(self.find_symbol(loc, b"Object").r#ref, loc);
+        match data {
+            Data::Class | Data::Alias | Data::Namespace(_) => {}
+            // It's merged with a namespace.
+            Data::Function if !members.is_empty() => {}
+            // A type can have the name of a variable or a function.
+            _ => return Some(no),
+        }
         self.rename_namespace_arg_if_shadowed(arg_ref);
         self.record_usage(arg_ref);
-        let loc = bun_ast::Loc::EMPTY;
-        let dot = E::Dot {
-            target: Expr::init_identifier(arg_ref, loc),
-            name: name.into(),
-            name_loc: loc,
-            ..Default::default()
-        };
-        Some(self.new_expr(dot, loc))
+
+        // `typeof a.B?.C === "function" ? a.B?.C : Object`
+        let (mut yes, mut optional_chain) = (Expr::init_identifier(arg_ref, loc), None);
+        for &member in std::iter::once(&root).chain(members) {
+            let dot = E::Dot {
+                target: yes,
+                name: self.load_name_from_ref(member).into(),
+                name_loc: loc,
+                optional_chain,
+                ..Default::default()
+            };
+            yes = self.new_expr(dot, loc);
+            optional_chain = Some(js_ast::OptionalChain::Start);
+        }
+        let test = self.check_type_of_helper(yes, b"function");
+        Some(self.new_expr(E::If { test, yes, no }, loc))
     }
 
     /// Unlike `find_symbol`, this has no side effects.
@@ -7060,8 +7080,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
-                if let Some(export) = self.read_export_of_namespace(ref_) {
-                    return self.maybe_defined_helper(export);
+                if let Some(export) = self.serialize_export_of_namespace(ref_, &[]) {
+                    return export;
                 }
                 if let Some(alias) = self.use_alias_declared_below(ref_) {
                     let alias = Expr::init_identifier(alias, bun_ast::Loc::EMPTY);
@@ -7090,12 +7110,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some((&root, members)) = refs.split_first() else {
                     return ident!(b"Object");
                 };
+                if let Some(export) = self.serialize_export_of_namespace(root, members) {
+                    return export;
+                }
                 self.count_use_of_name_declared_below(root);
                 let mut value = Expr::init_identifier(root, loc);
-                if let Some(export) = self.read_export_of_namespace(root) {
-                    value = export;
-                } else if let Some(alias) = self.use_alias_declared_below(root) {
+                if let Some(alias) = self.use_alias_declared_below(root) {
                     value = Expr::init_identifier(alias, loc);
+                } else if self.is_import_equals.contains(root) {
+                    self.record_usage(root);
                 } else if self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
@@ -8804,7 +8827,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),
             is_named_by_metadata_type: Default::default(),
-            is_alias_in_namespace: Default::default(),
+            is_import_equals: Default::default(),
             exports_ref: Ref::NONE,
             require_ref: Ref::NONE,
             leaves_out_var_require: false,

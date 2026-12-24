@@ -1506,6 +1506,16 @@ describe("bundler", () => {
       });
     }
 
+    itBundled("decorator_metadata/DottedTypeThroughImportEquals", {
+      files: entry(`
+        namespace Values { export class Users {} }
+        import All = Values;
+        import Ambient = NodeJS;
+        class A { @dec method(a: All.Users, b: Ambient.Timeout) {} }
+      `),
+      run: { stdout: "Users,Object" },
+    });
+
     itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
       files: {
         ...entry(`
@@ -1608,8 +1618,20 @@ describe("bundler", () => {
           export class Event { static label = "N.Event" }
           export namespace Inner { export class K { static label = "N.Inner.K" } }
           export interface Type {}
+          export const Schema = {}, Brand = () => {};
+          export type Schema = {};
+          export type Brand = {};
+          export function Fn() {}
+          export interface Fn {}
+          export namespace Fn { export class K { static label = "N.Fn.K" } }
+          export enum Enum { A }
+          export namespace Inner { export const Schema = {}; export type Schema = {} }
+          export import AliasOfSchema = Inner.Schema;
+          class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema) {} }
         }
         namespace N {
+          class NoClass { @dec method(a: Schema, b: Brand, c: AliasOfSchema, d: Fn, e: Enum, f: Enum.A, g: Inner.Schema) {} }
+          class InFunction { @dec method(a: Fn.K) {} }
           export import Alias = X.Y;
           class A { @dec method(a: Event, b: Inner.K, c: Alias, d: Type) {} }
           export function later(N) {
@@ -1626,7 +1648,14 @@ describe("bundler", () => {
       `,
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
     };
-    const stdout = "N.Event,N.Inner.K,X.Y,Object\nlocal\nN.Event,N.Inner.K,X.Y,N.Below\n";
+    const stdout = [
+      "Object,Object,Object",
+      "Object,Object,Object,Object,Object,Object,Object",
+      "N.Fn.K",
+      "N.Event,N.Inner.K,X.Y,Object",
+      "local",
+      "N.Event,N.Inner.K,X.Y,N.Below\n",
+    ].join("\n");
 
     itBundled("decorator_metadata/ReadsExportOfNamespace", { files, run: { stdout } });
     itBundled("decorator_metadata/ReadsExportOfNamespaceMinified", {

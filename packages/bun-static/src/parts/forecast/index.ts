@@ -67,11 +67,14 @@ export const forecast = {
     const [a = 0, b = 0] = predictionFor(flow, i)?.operands ?? [];
     return !!((a | b) & (KINDS.record | KINDS.array | KINDS.function)) && !((a | b) & (KINDS.number | KINDS.string));
   },
+  isBoolean: (flow: Flow, i: RegInstr, r: number) =>
+    (predictionFor(flow, i)?.operands[i.args.indexOf(r)]! & ~KINDS.nullish) === KINDS.boolean,
   whereIs: (flow: Flow, read: RegInstr) => predictionFor(flow, read)?.where,
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;
     if (i.op === "runtime" || i.op === "next") return r === i.args[0] && kinds & KINDS.array ? SEEN.list : 0;
+    if ((i.op === "binary" || i.op === "leq") && forecast.isBoolean(flow, i, r)) return SEEN.boolean;
     // A program that asks for a type has reason to expect several.
     const isLink = (i.op === "br" || i.op === "not") && (kinds & ~KINDS.nullish) === KINDS.record;
     if (i.op === "is" || !kinds || (isInLoop && !isLink)) return 0;
@@ -84,9 +87,9 @@ export const forecast = {
     return sorts.length > 1 || seen === SEEN.nullish ? 0 : seen;
   },
   /** What an element is taken to be in. "views" are typed arrays, as positions in VIEWS. */
-  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[] } {
+  listsOf(flow: Flow, i: RegInstr): { isArray: boolean; views: number[]; isUnsure?: boolean } {
     const prediction = predictionFor(flow, i);
-    if (!prediction || prediction.unknownReceivers) return { isArray: false, views: [] };
+    if (!prediction) return { isArray: false, views: [] };
     const { receivers, operands } = prediction;
     const views = new Set<number>();
     // By how much arrays outweigh typed ones.
@@ -99,6 +102,8 @@ export const forecast = {
       if (view >= 0) (views.add(view), (lead -= share));
       else if (name === "Array") lead += share;
     }
+    if (prediction.unknownReceivers)
+      return { isArray: views.size > 0 && lead > 0.5, views: [...views], isUnsure: true };
     return { isArray: views.size ? lead > 0.5 : (operands[0] & ~KINDS.nullish) === KINDS.array, views: [...views] };
   },
   structOf,

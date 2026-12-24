@@ -2422,6 +2422,39 @@ export default class {
       expect(stdout).toBe('["m2","_m2"]\n');
       expect(exitCode).toBe(0);
     });
+
+    it.each([
+      "namespace a { export let x = 1; export function f(a) { return x } } report(a.f({ x: 0 }))",
+      "namespace a { export let x = 0; export function f(a) { x++ } } a.f({ x: 5 }); report(a.x)",
+      "namespace a { export let x = 1; export function f() { { const a = { x: 0 }; return [a, x][1] } } } report(a.f())",
+      "namespace a { export let x = 1; export function f() { { var a } return x } } report(a.f())",
+      "namespace a { export let x = 1; try { throw 0 } catch (a) { report(x) } }",
+      "namespace a { export let x = 1; export const f = function a() { return x } } report(a.f())",
+      "namespace a { export let x = 1; export const K = class a { static y = x } } report(a.K.y)",
+      "namespace a { export let x = 1; export function f(a, _a) { return x } } report(a.f(0, 0))",
+      "namespace a { export let x = 1; export namespace b.a { report(x) } }",
+      "namespace a { export let x = 1; export namespace a { export let a = x } } report(a.a.a)",
+      "namespace a { for (var a of [0]); export function f() { return 1 } } report(a.f())",
+      "namespace a { export let x = 1 } namespace a { export function f(a) { return x } } report(a.f({ x: 0 }))",
+      "namespace a { export let x = 1 } namespace a.a.a { report(x) }",
+      "let _a = 1; namespace a { export let a = _a } report(a.a)",
+      "let _a = 1; namespace a { export let x = 0; export function f(a) { return x + _a } } report(a.f())",
+      "enum a { x = [0].length, y = (a => x)({ x: 0 }) } report(a.y)",
+      "enum a { x = [0].length, y = (a => x)({ x: 0 }), z = a.y } report(a.z)",
+      "enum a { x = [0].length } enum a { y = (a => x)({ x: 0 }) } report(a.y)",
+      "enum a { a = [0].length, y = (_a => a)({ a: 0 }) } report(a.y)",
+      "let _a = 1; enum a { a, y = _a } report(a.y)",
+    ])("closure argument beside another binding of its name: %s", code => {
+      for (const out of [ts.parsed(code), ts.parsedMin(code)]) {
+        let reported;
+        new Function("report", out)(value => (reported = value));
+        expect(reported).toBe(1);
+      }
+    });
+
+    it("namespace argument keeps its name beside a binding that no export is read under", () => {
+      expect(ts.parsed("namespace a { export function f(a) { return a } }")).toContain("((a) => {");
+    });
   });
 
   describe("exports.replace", () => {

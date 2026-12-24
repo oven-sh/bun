@@ -2473,6 +2473,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.enclosing_namespace_arg_ref = Some(data.arg);
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Entry, stmt.loc);
         p.record_declared_symbol(data.arg);
+        // A `var` in a block became a member after the argument was named.
+        p.rename_namespace_arg_if_shadowed(data.arg);
         p.visit_stmts_and_prepend_temp_refs(&mut prepend_list, &mut prepend_temp_refs);
         p.pop_scope();
         p.enclosing_namespace_arg_ref = old_enclosing_namespace_arg_ref;

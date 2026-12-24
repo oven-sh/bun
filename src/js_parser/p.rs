@@ -2355,6 +2355,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(ns_ref) = self.is_exported_inside_namespace.get(&ref_).copied() {
                 let name = self.symbols[ref_.inner_index() as usize].original_name;
 
+                self.rename_namespace_arg_if_shadowed(ns_ref);
                 self.record_usage(ns_ref);
                 let target = self.new_expr(E::Identifier::init(ns_ref), loc);
                 let prop = self.new_expr(
@@ -6560,6 +6561,44 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// `namespace a { export let b; function f(a) { b } }`: without a renamer, `a.b` would read the parameter.
+    #[inline(never)]
+    pub(crate) fn rename_namespace_arg_if_shadowed(&mut self, arg_ref: Ref) {
+        if self.will_use_renamer() {
+            return;
+        }
+        let name = self.load_name_from_ref(arg_ref);
+        let hash = Scope::get_member_hash(name);
+        let is_shadowed = self.open_scopes().find_map(|scope| {
+            if (scope.get_member_with_hash(name, hash)).is_some_and(|it| it.ref_ != arg_ref) {
+                return Some(true);
+            }
+            let ts = scope.ts_namespace.as_ref()?;
+            (ts.arg_ref == arg_ref).then_some(false)
+        });
+        if is_shadowed == Some(true) {
+            let renamed = self.temp_var_name(name);
+            self.symbols[arg_ref.inner_index() as usize].original_name = renamed;
+        }
+    }
+
+    /// `let _a; namespace a { export let a = _a }`: without a renamer, an argument `_a` would be read in its place.
+    fn rename_namespace_arg_if_it_shadows(&mut self, name_ref: Ref, arg_ref: Ref) {
+        let name = self.load_name_from_ref(arg_ref);
+        if self.will_use_renamer() || name == self.load_name_from_ref(name_ref) {
+            return;
+        }
+        let shadows = self.open_scopes().any(|scope| {
+            scope.members.contains_key(name)
+                || (scope.ts_namespace.as_ref())
+                    .is_some_and(|ts| self.load_name_from_ref(ts.arg_ref) == name)
+        });
+        if shadows {
+            let renamed = self.temp_var_name(name);
+            self.symbols[arg_ref.inner_index() as usize].original_name = renamed;
+        }
+    }
+
     // Large TS namespace/enum lowering body — cold for already-transpiled JS.
     #[cold]
     #[inline(never)]
@@ -6578,6 +6617,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let name_ref = js_ast::symbol::follow_symbols(&self.symbols, original_name_ref);
         let symbol_kind = self.symbols[name_ref.inner_index() as usize].kind;
         let arena = self.arena;
+        self.rename_namespace_arg_if_it_shadows(name_ref, arg_ref);
 
         // Make sure to only emit a variable once for a given namespace, since there
         // can be multiple namespace blocks for the same namespace

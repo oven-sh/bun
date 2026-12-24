@@ -1121,7 +1121,11 @@ INLINE u64 encoded_size(P s) {
   }
   return LEN(s) + more / (2 * HIT_BITS);
 }
-static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : encoded_size(s); }
+OUTLINE u64 encoded_size_in_bulk(P s) {
+  if (!IS_WIDE(s)) return simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
+  return simdutf::validate_utf16((char16_t*)DATA(s), LEN(s)) ? simdutf::utf8_length_from_utf16((char16_t*)DATA(s), LEN(s)) : encoded_size(s);
+}
+static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : is_bulk(LEN(s)) ? encoded_size_in_bulk(s) : encoded_size(s); }
 // There are as many bytes as that gives.
 static void str_utf8_into(P s, P bytes) { stays_rope(s) ? encode_rope(BYTES_OF(bytes), LEN(bytes), s) : (void)encode_to(BYTES_OF(bytes), s); }
 // Returns NUL-terminated UTF-8 for `dealloc`.

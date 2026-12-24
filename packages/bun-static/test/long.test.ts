@@ -49,6 +49,15 @@ describe.skipIf(!hasTier).each(["parts", "closed,parts", "inference"])("without 
     TIMEOUT,
   );
 
+  test.skipIf(IS_SANITIZED)(
+    "accents do not slow down a long text",
+    async () => {
+      using cwd = await build("accents", without);
+      expect((await run(cwd, "./main")).match(/true|false/g)).toEqual(["true", "true", "true", "true"]);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(IS_SANITIZED || without === "parts")(
     "shapes fit a limit on addresses",
     async () => {

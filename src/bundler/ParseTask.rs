@@ -803,8 +803,14 @@ pub mod parse_worker {
 
         let topts = host.options;
         match loader {
-            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
+            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts | Loader::Mdx => {
                 let _trace = perf::trace("Bundler.ParseJS");
+                // The parser reads what an `.mdx` file compiles to; the AST keeps the file's path.
+                let parsed_source = match loader {
+                    Loader::Mdx => crate::transpiler::compile_mdx(bump, source, log)
+                        .ok_or(crate::Error::ParserError)?,
+                    _ => source,
+                };
                 // The empty-AST fallback needs the same options; since `opts`
                 // moves into `.parse()`,
                 // snapshot a faithful field-by-field copy via
@@ -812,9 +818,15 @@ pub mod parse_worker {
                 // field drift is a hard error) before the move.
                 let fallback_opts = opts.clone_for_lazy_export();
                 let module_type = opts.module_type;
-                return if let Some(res) =
-                    (crate::cache::JavaScript {}).parse(bump, opts, define, log, source, host, None)
-                {
+                return if let Some(res) = (crate::cache::JavaScript {}).parse(
+                    bump,
+                    opts,
+                    define,
+                    log,
+                    parsed_source,
+                    host,
+                    None,
+                ) {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
                     match res {
@@ -2128,6 +2140,7 @@ pub mod parse_worker {
         // (both re-export `bun_options_types::jsx::Pragma`). `to_parser_jsx_pragma`
         // applies the `_None → Automatic` runtime fold the old `From` bridge did so
         // parser-side `== Automatic` checks keep their semantics.
+        task.jsx.parse = loader.is_jsx();
         let mut opts = ParserOptions::init(
             crate::transpiler::to_parser_jsx_pragma(task.jsx.clone()),
             loader,
@@ -2332,8 +2345,6 @@ pub mod parse_worker {
         if !task.source_index.is_runtime() {
             opts.trivia = topts.trivia_options();
         }
-
-        task.jsx.parse = loader.is_jsx();
 
         let mut unique_key_for_additional_file = FileLoaderHash {
             key: ast::StoreStr::EMPTY,

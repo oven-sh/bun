@@ -1458,6 +1458,7 @@ const plainObjects = [
   "Bun.diff",
   "Bun.dns",
   "Bun.markdown",
+  "Bun.mdx",
   "Bun.password",
   "Bun.secrets",
   "Bun.semver",

@@ -101,7 +101,7 @@ impl DevServer {
         }
 
         match loader {
-            Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
+            Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js | Loader::Mdx => {
                 if bun_resolver::is_package_path(specifier) {
                     return self.track_missing_package(
                         import_source,

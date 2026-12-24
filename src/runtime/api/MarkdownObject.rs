@@ -36,7 +36,7 @@ fn js_to_parser_err(e: bun_jsc::JsError) -> ParserError {
 /// `input_len` is the byte length of the rendered input, reported back by the
 /// `InputTooLarge` range error.
 #[cold]
-fn parser_err_to_js(
+pub(crate) fn parser_err_to_js(
     global_this: &JSGlobalObject,
     err: ParserError,
     input_len: usize,
@@ -67,6 +67,23 @@ fn parser_err_to_js(
     }
 }
 
+pub(crate) fn apply_autolinks(options: &mut md::Options, autolinks: &Autolinks) {
+    match autolinks {
+        Autolinks::All(all) => options.permissive_autolinks |= *all,
+        Autolinks::Each(each) => {
+            if let Some(url) = each.url {
+                options.permissive_url_autolinks = url;
+            }
+            if let Some(www) = each.www {
+                options.permissive_www_autolinks = www;
+            }
+            if let Some(email) = each.email {
+                options.permissive_email_autolinks = email;
+            }
+        }
+    }
+}
+
 /// `md::Options` of an `Option<&MarkdownOptions>` or an `Option<&ReactOptions>`, which have these members in common.
 macro_rules! parser_options {
     ($given:expr) => {
@@ -89,20 +106,8 @@ macro_rules! parser_options {
     ($given:expr; $($flag:ident),*) => {{
         let mut options = md::Options::default();
         if let Some(given) = $given {
-            match &given.autolinks {
-                Some(Autolinks::All(all)) => options.permissive_autolinks |= *all,
-                Some(Autolinks::Each(each)) => {
-                    if let Some(url) = each.url {
-                        options.permissive_url_autolinks = url;
-                    }
-                    if let Some(www) = each.www {
-                        options.permissive_www_autolinks = www;
-                    }
-                    if let Some(email) = each.email {
-                        options.permissive_email_autolinks = email;
-                    }
-                }
-                None => {}
+            if let Some(autolinks) = &given.autolinks {
+                apply_autolinks(&mut options, autolinks);
             }
             match &given.headings {
                 Some(Headings::All(all)) => {
@@ -133,7 +138,7 @@ macro_rules! parser_options {
 }
 
 /// Ahead of everything that copies a buffer.
-fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<()> {
+pub(crate) fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<()> {
     match input.as_array_buffer(global) {
         Some(buffer) if buffer.byte_len > MAX_INPUT_LEN => Err(parser_err_to_js(
             global,

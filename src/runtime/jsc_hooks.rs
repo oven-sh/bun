@@ -1855,7 +1855,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
     match loader {
         // ────────────────────────────────────────────────────────────────────
-        // JS-like + JSON/TOML/YAML/text/md — the parse→print path.
+        // JS-like + JSON/TOML/YAML/text/md/mdx — the parse→print path.
         // ────────────────────────────────────────────────────────────────────
         L::Js
         | L::Jsx
@@ -1869,7 +1869,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Xml
         | L::Binary
         | L::Text
-        | L::Md => {
+        | L::Md
+        | L::Mdx => {
             let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
 
             // `Transpiler::reset_store`. Inline only the
@@ -3181,6 +3182,7 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         25 => Some(L::Copy),
         26 => Some(L::LocalCss),
         27 => Some(L::GlobalCss),
+        28 => Some(L::Mdx),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3586,6 +3588,7 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Js
         | Loader::Ts
         | Loader::Tsx
+        | Loader::Mdx
         | Loader::Wasm
         | Loader::Napi
         | Loader::Bunsh

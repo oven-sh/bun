@@ -1154,6 +1154,8 @@ inline void Http2Connection::onData(const char *data, size_t length) {
 
 inline bool Http2Connection::parse(const char *data, size_t length) {
     bool heldFrames = std::exchange(holdsFrames, false);
+    /* A large read is mostly data, which takes more memory here than it would with its streams. */
+    bool mayHold = length < 64 * 1024;
     uint32_t idBefore = lastStreamId, notedId = lastStreamId;
     /* While a TLS close waits for unsent records, the socket still delivers reads and is neither closed nor shut down. */
     if (us_socket_ssl_close_waits_for_spill(s)) return false;
@@ -1186,7 +1188,7 @@ inline bool Http2Connection::parse(const char *data, size_t length) {
         uint32_t streamId = http2::readU32BE(h + 5) & 0x7fffffff;
         if (flen > http2::LOCAL_MAX_FRAME_SIZE) return connectionError(http2::ERR_FRAME_SIZE_ERROR);
         if (avail - consumed < http2::FRAME_HEADER_SIZE + flen) break;
-        if (type <= http2::HEADERS && (heldFrames || !writable.empty() || lastStreamId != idBefore) &&
+        if (mayHold && type <= http2::HEADERS && (heldFrames || !writable.empty() || lastStreamId != idBefore) &&
             us_socket_holds_frames(s, std::exchange(notedId, lastStreamId) != lastStreamId)) [[unlikely]] {
             if (!std::exchange(buffered, true)) {
                 avail -= std::exchange(consumed, 0);

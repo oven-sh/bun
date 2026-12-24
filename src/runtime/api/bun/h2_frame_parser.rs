@@ -2271,7 +2271,8 @@ impl H2FrameParser {
             let mut held = 0;
             let has_opened = noted_id.replace(self.engine.last_peer_id.get()) != noted_id.get();
             may_wait |= has_opened || self.outbound_queue_size.get() > 0;
-            if may_wait && self.holds_frames(has_opened) {
+            // A large read is mostly data, which takes more memory here than it would with its streams.
+            if may_wait && bytes.len() < 64 * 1024 && self.holds_frames(has_opened) {
                 if direct {
                     owned.extend_from_slice(&bytes[pos..]);
                     direct = false;

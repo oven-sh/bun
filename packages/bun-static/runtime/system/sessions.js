@@ -639,7 +639,8 @@ class H2FrameParser {
   read(bytes) {
     if (!this.#session) return;
     this.#run(FEED, 0, 0, 0, bytesOf(bytes));
-    if (this.#askedInPass !== pass || this.#isDirect) return this.#receive();
+    // A large read is mostly data, which takes more memory here than it would with its streams.
+    if (this.#askedInPass !== pass || this.#isDirect) return this.#receive(bytes.length >= MAX_POSTPONED);
     if (this.#holdsInput) return;
     // It comes before the immediates, unless one answer leads to the next.
     if (!this.#hasHeldInput) {
@@ -683,11 +684,11 @@ class H2FrameParser {
   readRest() {
     return this.#postponed > 0 && !!this.#session && (this.#fromSocket(() => this.#receive(true)), true);
   }
-  #receive(isLast) {
+  #receive(takesAll) {
     (this.#prepare(), this.#run(BEGIN_READ, 0, +!!this.#unsent), this.#reads++);
     try {
       for (let status = 1, waits = false; this.#takeEvents(), status > 0 && this.#session;) {
-        if (!isLast && (waits || this.#hasOpened || this.#queuedFrames || this.#postponed)) waits = this.#mustWait();
+        if (!takesAll && (waits || this.#hasOpened || this.#queuedFrames || this.#postponed)) waits = this.#mustWait();
         [this.#events, this.#nextEvent] = [this.#run(RECEIVE, 0, clamped(this.bufferSize()), +waits), 0];
         if ((status = this.#events.pop()) <= 0) this.#postponed = 0 - status;
         if (status < 0) (postponing.size || H2FrameParser.#retrySoon(), postponing.add(this));

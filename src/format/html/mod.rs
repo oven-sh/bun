@@ -392,6 +392,7 @@ fn write_document_with_cursor(
         has_typescript_script: None,
         has_tsx_script: None,
         cursor,
+        script_ends_with_comment: false,
         css_scratch: Default::default(),
     };
     printer.print_root(!is_embedded);
@@ -455,6 +456,7 @@ fn format_angular_expression(
             has_typescript_script: None,
             has_tsx_script: None,
             cursor: Cursor::Nowhere,
+            script_ends_with_comment: false,
             css_scratch: Default::default(),
         };
         let in_html = InHtml {

@@ -1662,6 +1662,16 @@ describe.concurrent("bun fmt", () => {
     }
   });
 
+  test("keeps the last comment of a script in it when text follows the script", async () => {
+    const result = await formatChecked({ "a.html": "<p>a<script><!--\nb(d)\n//--></script>c</p>\n" }, [], {
+      reads: ["a.html"],
+    });
+    expect(result.files).toEqual({
+      "a.html": "<p>\n  a<script>\n    <!--\n    b(d);\n    //-->\n  </script\n  >c\n</p>\n",
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("doesn't write a comment deferred to the end of the line into the middle of the next comment", async () => {
     // Prettier 3.9.9 prints `a; /**⏎// b⏎ * c⏎ */`, and with `/* b */` on its own line its output doesn't parse.
     const rows = [

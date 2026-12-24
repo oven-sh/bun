@@ -27,6 +27,8 @@ pub(crate) struct Printer<'t, 'a, 'o, 'w, 'f> {
     /// Cached `hasTsxScriptBlock` from oxfmt.
     pub(crate) has_tsx_script: Option<bool>,
     pub(crate) cursor: Cursor,
+    /// The script that was just written ends with a comment that waits for the end of the line.
+    pub(crate) script_ends_with_comment: bool,
     /// Reused for formatting style sheets.
     pub(crate) css_scratch: crate::css::Scratch,
 }
@@ -630,12 +632,17 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         }
 
         // `printLineAfterChildren`
+        let ends_with_comment = std::mem::take(&mut self.script_ends_with_comment);
         let needs_to_borrow = match (tree.next(id), tree.parent(id)) {
             (Some(next), _) => tags.needs_to_borrow_prev_closing_tag_end_marker(next),
             (None, Some(parent)) => tags.needs_to_borrow_last_child_closing_tag_end_marker(parent),
             (None, None) => false,
         };
         if needs_to_borrow {
+            // Without it the comment lands in the closing tag: `a();</script // b`.
+            if ends_with_comment {
+                self.out.hardline();
+            }
             if has_sensitive_trailing_spaces {
                 self.out.token(" ");
             }

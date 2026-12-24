@@ -507,6 +507,8 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             self.out.built_text(|out| tags.opening_tag_prefix(id, out));
             let is_written = self.text_to_doc(value, parser, source_type);
             self.out.built_text(|out| tags.closing_tag_suffix(id, out));
+            self.script_ends_with_comment =
+                is_written && ends_with_line_suffix(self.out.written_in(&attempt), self.out.f);
             return self.out.end_attempt(attempt, is_written);
         }
         if tree[parent].kind != Kind::Interpolation {

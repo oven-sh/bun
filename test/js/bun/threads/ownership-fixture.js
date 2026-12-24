@@ -718,15 +718,32 @@ const cases = {
 
   async "what a close handler opens and unrefs is closed with its Thread"() {
     using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: ignore } });
-    const [port, state] = [server.port, {}];
+    const [port, state, token] = [server.port, {}, crypto.randomUUID()];
     const serve = () => {
-      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, routes: { "/": () => new Response() } });
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        routes: { "/": () => new Response(null, { headers: { token } }) },
+      });
       server.unref();
       state.url = server.url.href;
     };
     for (const close of [serve, () => queueMicrotask(serve)]) {
-      await onThread(() => whileEnding(port, close));
-      await onThread(() => assert.rejects(fetch(state.url), { code: "ECONNREFUSED" }));
+      let outcome;
+      for (let tries = 0; tries < 5; tries++) {
+        state.url = "";
+        await onThread(() => whileEnding(port, close));
+        assert.ok(state.url);
+        outcome = await onThread(() =>
+          fetch(state.url, { method: "HEAD" }).then(
+            ({ status, headers }) => `${status} ${headers.get("token") === token ? "with" : "without"} our token`,
+            error => error.code ?? error,
+          ),
+        );
+        // Another process can take the closed port. Any other outcome could come from our server.
+        if (outcome !== "200 without our token") break;
+      }
+      assert.strictEqual(outcome, "ECONNREFUSED");
     }
     const bind = port => Bun.udpSocket({ hostname: "127.0.0.1", port });
     await onThread(() => whileEnding(port, () => bind(0).then(it => (it.unref(), (state.port = it.port)))));

@@ -8,6 +8,7 @@ type Options = {
   args?: string[];
   executable?: string;
   exitsWithLiveVM?: boolean;
+  serial?: boolean;
 };
 
 // LeakSanitizer takes what a live VM owns for leaked.
@@ -32,10 +33,19 @@ async function run(
 type Result = Awaited<ReturnType<typeof run>>;
 
 // Those that need no flag or variable of their own. They also run as parts of one compiled executable.
-const programs: { name: string; main: string; worker: string; expected: Result; exitsWithLiveVM?: boolean }[] = [];
+const programs: {
+  name: string;
+  main: string;
+  worker: string;
+  expected: Result;
+  exitsWithLiveVM?: boolean;
+  serial?: boolean;
+}[] = [];
 
 function check(name: string, main: string, expected: Result, options?: Options) {
-  test.concurrent(name, async () => expect(await run(main, options)).toEqual(expected));
+  (options?.serial ? test.serial : test.concurrent)(name, async () =>
+    expect(await run(main, options)).toEqual(expected),
+  );
   if (!options?.args && !options?.env)
     programs.push({
       name,
@@ -43,6 +53,7 @@ function check(name: string, main: string, expected: Result, options?: Options) 
       worker: options?.files?.["worker.js"] ?? "",
       expected,
       exitsWithLiveVM: options?.exitsWithLiveVM,
+      serial: options?.serial,
     });
 }
 
@@ -166,25 +177,36 @@ describe("the event loop of a thread", () => {
 
   prints(
     "what was unref'd ends with the thread",
-    `let ticks = 0;
-     const channel = new BroadcastChannel("name");
-     const url = new Thread(() => {
-       setInterval(() => ticks++, 1).unref();
-       const listener = new BroadcastChannel("name");
-       listener.onmessage = () => ticks++;
-       listener.unref();
-       const server = Bun.serve({ port: 0, fetch: () => new Response() });
-       server.unref();
-       return server.url.href;
-     }).join();
-     ticks = 0;
-     channel.postMessage(1);
-     channel.close();
-     console.log(await new Thread(async () => {
-       await Bun.sleep(5);
-       return fetch(url).then(() => "open", () => "closed");
-     }).asyncJoin(), ticks);`,
-    ["closed 0"],
+    `const token = crypto.randomUUID();
+     let ticks = 0, outcome;
+     for (let tries = 0; tries < 5; tries++) {
+       const channel = new BroadcastChannel("name");
+       const url = new Thread(() => {
+         setInterval(() => ticks++, 1).unref();
+         const listener = new BroadcastChannel("name");
+         listener.onmessage = () => ticks++;
+         listener.unref();
+         const server = Bun.serve({ port: 0, fetch: () => new Response(null, { headers: { token } }) });
+         server.unref();
+         return server.url.href;
+       }).join();
+       ticks = 0;
+       channel.postMessage(1);
+       channel.close();
+       outcome = await new Thread(async () => {
+         await Bun.sleep(5);
+         return fetch(url, { method: "HEAD" }).then(
+           ({ status, headers }) => status + (headers.get("token") === token ? " with" : " without") + " our token",
+           error => error.code ?? error,
+         );
+       }).asyncJoin();
+       // Another process can take the closed port. Any other outcome could come from our server.
+       if (ticks || outcome !== "200 without our token") break;
+     }
+     console.log(outcome, ticks);`,
+    ["ECONNREFUSED 0"],
+    // A concurrent test could take the port with something other than an HTTP server.
+    { serial: true },
   );
 
   prints(
@@ -1277,8 +1299,8 @@ describe("bun compile", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  programs.forEach(({ name, expected, exitsWithLiveVM }, index) => {
-    test.concurrent(name, async () => {
+  programs.forEach(({ name, expected, exitsWithLiveVM, serial }, index) => {
+    (serial ? test.serial : test.concurrent)(name, async () => {
       expect(await run("", { executable, args: [], env: { PROGRAM: String(index) }, exitsWithLiveVM })).toEqual(
         expected,
       );

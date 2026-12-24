@@ -4650,6 +4650,20 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test.each([{}, { ".oxfmtrc.json": "{}\n" }])("only formats an .inc file that has HTML in it: %j", async config => {
+    const kept = {
+      "a.inc": "#define A 1\n// b\nint c;\n",
+      "b.inc": "<?php\n$a = 1;\n",
+      "C.INC": "; a\nret\n",
+      "e.inc": "<p>\n<?php a(); // b\nc(); ?>\n</p>\n",
+    };
+    const result = await format({ ...config, ...kept, "d.inc": "<p>a   b</p>" }, [], {
+      reads: [...Object.keys(kept), "d.inc"],
+    });
+    expect(result.files).toEqual({ ...kept, "d.inc": "<p>a b</p>\n" });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats HTML and Vue in Markdown code blocks", async () => {
     const result = await format(
       {

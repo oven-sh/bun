@@ -792,6 +792,15 @@ fn format(
             }
             return finish(done, out, "Handlebars");
         }
+        // C, assembly, Pascal and PHP have `.inc` files too, and their line breaks matter.
+        Some(Kind::Html(_))
+            if options.parser.is_none()
+                && (name.last_chunk::<4>()).is_some_and(|it| it.eq_ignore_ascii_case(b".inc"))
+                && (!text.trim_ascii_start().starts_with(b"<")
+                    || strings::contains(text, b"<?")) =>
+        {
+            return Ok((text.to_vec(), options.cursor_offset));
+        }
         Some(Kind::Html(parser)) => {
             let plain = Resolved::default();
             let parse = |code: Code<'_>, then: Then<'_>| {

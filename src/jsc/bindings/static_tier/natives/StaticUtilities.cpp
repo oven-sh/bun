@@ -93,7 +93,7 @@ uint64_t Bun__StaticTier__hash(uint32_t kind, const Units&, uint64_t seed);
 int Bun__StaticTier__semverOrder(const Units&, const Units&);
 bool Bun__StaticTier__semverSatisfies(const Units&, const Units&);
 bool Bun__StaticTier__diff(uint32_t kind, const Units&, const Units&, bool ignoresCase, bool ignoresSpaces, double maxEdits, double context, const Sink&);
-void* Bun__StaticTier__parseData(size_t kind, const Units&, Units& reply);
+void* Bun__StaticTier__parseData(size_t kind, const Units&, Units& reply, const Sink& aside);
 void Bun__StaticTier__freeReply(void*);
 void Bun__StaticTier__markdownToHTML(const Units&, uint32_t given, uint32_t on, const Sink&);
 bool Bun__StaticTier__isNameInJSON5(const Units&);
@@ -156,11 +156,13 @@ static Value dataTokens(size_t kind, const Argument& input)
     std::string copy;
     Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = documentOf(input));
     Units reply;
+    List aside;
     void* owner;
-    runParser(text.length, [&] { owner = text.length <= INT32_MAX ? Bun__StaticTier__parseData(kind, text, reply) : nullptr; });
+    runParser(text.length, [&] { owner = text.length <= INT32_MAX ? Bun__StaticTier__parseData(kind, text, reply, { &aside }) : nullptr; });
     if (!owner)
         return {};
-    return Block { { static_cast<uint8_t*>(const_cast<void*>(reply.data)), [owner](uint8_t*) { Bun__StaticTier__freeReply(owner); } }, reply.length };
+    aside.emplace_back(Block { { static_cast<uint8_t*>(const_cast<void*>(reply.data)), [owner](uint8_t*) { Bun__StaticTier__freeReply(owner); } }, reply.length });
+    return Value(std::move(aside));
 }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }
 static List markdownToHTML(std::string text, uint32_t given, uint32_t on)

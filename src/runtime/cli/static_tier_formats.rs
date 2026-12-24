@@ -27,17 +27,26 @@ enum Token {
 }
 /// It has to fit a string, and its tokens an array.
 const MAX_REPLY: usize = 1 << 30;
+/// The operands of `Token::Constant`. The last stands for the next value that has gone aside.
+const NULL: usize = 0;
+const NAN: usize = 1;
+const ASIDE: usize = 2;
 
 /// Each method returns `None` for what it cannot write.
-struct Writer {
+struct Writer<'a> {
     has_aliases: bool,
     /// The position of each collection by its address.
     seen: HashMap<usize, usize>,
     stack: StackCheck,
     json: Vec<u8>,
+    /// For the fractions and the strings among tokens. That is quicker, but takes more memory unless they are long.
+    aside: &'a Sink,
+    room_aside: usize,
+    /// How many more characters may take six bytes.
+    long_escapes: usize,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn alias_of(&mut self, expr: Expr) -> Option<usize> {
         let address = match expr.data {
             _ if !self.has_aliases => return None,
@@ -53,7 +62,16 @@ impl Writer {
     }
 
     fn token(&mut self, token: Token, operand: usize) -> Option<()> {
-        write!(self.json, "null,{}", 4 * operand + token as usize).ok()
+        self.json.extend(*b"null,");
+        match 4 * operand + token as usize {
+            n @ ..10 => self.json.write_all(&[b'0' + n as u8]),
+            n => write!(self.json, "{n}"),
+        }
+        .ok()
+    }
+    fn takes_room_aside(&mut self) -> bool {
+        self.room_aside = self.room_aside.saturating_sub(1);
+        self.room_aside > 0
     }
     fn tokens(&mut self, expr: Expr) -> Option<()> {
         self.stack.is_safe_to_recurse().then_some(())?;
@@ -61,18 +79,31 @@ impl Writer {
             return self.token(Token::Alias, position);
         }
         match expr.data {
-            Data::ENull(_) => self.token(Token::Constant, 0),
-            Data::ENumber(x) if x.value().is_nan() => self.token(Token::Constant, 1),
+            Data::ENull(_) => self.token(Token::Constant, NULL),
+            Data::ENumber(x) if x.value().is_nan() => self.token(Token::Constant, NAN),
+            Data::ENumber(x) if x.value() as i32 as f64 != x.value() && self.takes_room_aside() => {
+                (self.aside.number)(self.aside.list, x.value());
+                self.token(Token::Constant, ASIDE)
+            }
             Data::EBoolean(_) | Data::ENumber(_) => self.expr(&expr),
             Data::EString(x) if x.next.is_none() && x.toml_datetime().is_none() => {
+                let length = x.data.slice().len();
+                let goes_aside = length >= 256 || (length >= 48 && self.takes_room_aside());
                 // An escape can make a lone surrogate.
-                if x.is_utf8() && strings::is_valid_utf8(&x.data) {
-                    self.string(&x.data)
+                if x.is_utf8() && !strings::is_valid_utf8(&x.data) {
+                    let units = strings::wtf8_decoded_units(&x.data);
+                    if !goes_aside {
+                        return self.units(units);
+                    }
+                    self.aside.text::<u16>(&Vec::from_iter(units));
+                } else if !goes_aside {
+                    return self.expr(&expr);
                 } else if x.is_utf8() {
-                    self.units(strings::wtf8_decoded_units(&x.data))
+                    self.aside.text(x.data.slice());
                 } else {
-                    self.units(x.code_units().iter().copied())
+                    self.aside.text(&x.code_units());
                 }
+                self.token(Token::Constant, ASIDE)
             }
             Data::EArray(list) => {
                 self.token(Token::Sequence, list.slice().len())?;
@@ -129,7 +160,11 @@ impl Writer {
                 c @ (b'"' | b'\\') => self.json.extend([b'\\', c]),
                 b'\n' => self.json.extend(*b"\\n"),
                 b'\t' => self.json.extend(*b"\\t"),
+                b'\r' => self.json.extend(*b"\\r"),
+                8 => self.json.extend(*b"\\b"),
+                12 => self.json.extend(*b"\\f"),
                 c => {
+                    self.long_escapes = self.long_escapes.checked_sub(1)?;
                     let [high, low] = [c >> 4, c & 15].map(|it| b"0123456789abcdef"[it as usize]);
                     self.json.extend([b'\\', b'u', b'0', b'0', high, low]);
                 }
@@ -218,19 +253,35 @@ impl From<bun_parsers::Error> for Failure {
 
 type Outcome = Result<Vec<u8>, Failure>;
 
-fn reply(root: Expr, has_aliases: bool, source: &Source) -> Outcome {
+fn reply(root: Expr, has_aliases: bool, source: &Source, aside: &Sink) -> Outcome {
+    let length = source.contents().len();
+    // Room takes no memory until it is used, but growing does.
+    let start = |kind: Reply| {
+        let mut json = Vec::new();
+        let _ = json.try_reserve(MAX_REPLY.min(length / 2 * 3 + 16));
+        json.push(kind as u8);
+        json
+    };
     let mut writer = Writer {
         has_aliases,
         seen: HashMap::default(),
         stack: StackCheck::init(),
-        // Room takes no memory until it is used, but growing does.
-        json: Vec::with_capacity(MAX_REPLY.min(source.contents().len() / 2 * 3 + 16)),
+        json: start(Reply::Json),
+        aside,
+        room_aside: 1 << 16,
+        long_escapes: match root.data {
+            // These have no tokens.
+            Data::EArrayJSON(_) | Data::EObjectJSON(_) => usize::MAX,
+            _ => 1024 + length / 16,
+        },
     };
-    writer.json.push(Reply::Json as u8);
-    if writer.expr(&root).is_none() || !strings::is_valid_utf8(&writer.json) {
-        writer.seen = HashMap::default();
-        writer.json.clear();
-        writer.json.extend([Reply::Tokens as u8, b'[']);
+    if writer.expr(&root).is_none()
+        || writer.json.len() >= MAX_REPLY
+        || !strings::is_valid_utf8(&writer.json)
+    {
+        (writer.seen, writer.json) = Default::default();
+        (writer.json, writer.long_escapes) = (start(Reply::Tokens), usize::MAX);
+        writer.json.push(b'[');
         writer.tokens(root).ok_or(Failure::Other)?;
         writer.json.push(b']');
     }
@@ -238,35 +289,34 @@ fn reply(root: Expr, has_aliases: bool, source: &Source) -> Outcome {
     fits.then_some(writer.json).ok_or(Failure::Other)
 }
 
-type Parse = fn(&Source, &Log, &Arena) -> Outcome;
+type Parse = fn(&Source, &Log, &Arena, &Sink) -> Outcome;
 
-fn parse_yaml(source: &Source, log: &Log, arena: &Arena) -> Outcome {
+fn parse_yaml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
     let root = yaml::YAML::parse(source, log, arena, yaml::CyclicAliases::Allow)
         .map_err(|it| Failure::new(matches!(it, yaml::YamlParseError::SyntaxError)))?;
-    reply(
-        root,
-        strings::contains_char(source.contents(), b'*'),
-        source,
-    )
+    let has_aliases = strings::contains_char(source.contents(), b'*');
+    reply(root, has_aliases, source, aside)
 }
-fn parse_toml(source: &Source, log: &Log, arena: &Arena) -> Outcome {
-    reply(toml::TOML::parse(source, log, arena, false)?, false, source)
+fn parse_toml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
+    let root = toml::TOML::parse(source, log, arena, false)?;
+    reply(root, false, source, aside)
 }
-fn parse_json5(source: &Source, log: &Log, arena: &Arena) -> Outcome {
+fn parse_json5(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
     let root = json5::JSON5Parser::parse(source, log, arena)
         .map_err(|it| Failure::new(matches!(it, json5::ExternalError::SyntaxError)))?;
-    reply(root, false, source)
+    reply(root, false, source, aside)
 }
-fn parse_jsonc(source: &Source, log: &Log, _: &Arena) -> Outcome {
+fn parse_jsonc(source: &Source, log: &Log, _: &Arena, aside: &Sink) -> Outcome {
     let parsed = json::ParsedJson::parse_jsonc(source, log)?;
-    reply(parsed.root, false, source)
+    reply(parsed.root, false, source, aside)
 }
-fn parse_xml(source: &Source, log: &Log, arena: &Arena) -> Outcome {
+fn parse_xml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
     let options = xml::Options {
         compact: true,
         encoding: xml::InputEncoding::Text,
     };
-    reply(xml::XML::parse(source, log, arena, options)?, false, source)
+    let root = xml::XML::parse(source, log, arena, options)?;
+    reply(root, false, source, aside)
 }
 
 struct OwnedReply(Vec<u8>);
@@ -280,6 +330,7 @@ extern "C" fn Bun__StaticTier__parseData(
     kind: usize,
     text: &Units,
     out: &mut Units,
+    aside: &Sink,
 ) -> Option<Box<OwnedReply>> {
     let parse: Parse = match kind {
         0 => parse_yaml,
@@ -293,7 +344,7 @@ extern "C" fn Bun__StaticTier__parseData(
     let _scope = allocator.enter();
     let mut log = Log::init();
     let source = Source::init_path_string(&b"input"[..], text.bytes());
-    let mut owner = Box::new(OwnedReply(match parse(&source, &log, &arena) {
+    let mut owner = Box::new(OwnedReply(match parse(&source, &log, &arena, aside) {
         Ok(reply) => reply,
         Err(Failure::Other) => return None,
         Err(Failure::Syntax) => {

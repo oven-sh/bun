@@ -412,7 +412,7 @@ const checkTrap = (name, target, key, value, result) =>
   );
 const PATH = HOST["node:path"];
 /** Its shortcut parses JSON, or else gives undefined too. */
-const parseBytes = (buffer, from, to) => undefined;
+const parseBytes = (buffer, from, to, mayBeHuge) => undefined;
 
 /** It takes the place of its getter. */
 function watchedEnvironment(variables) {

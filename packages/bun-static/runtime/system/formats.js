@@ -7,14 +7,15 @@ const [CONSTANT, ALIAS, SEQUENCE] = [0, 1, 2];
 
 const define = (o, key, value) =>
   Object.defineProperty(o, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
-function fromTokens(tokens) {
+function fromTokens(tokens, aside) {
   const [made, pending] = [[], []];
-  let at = 0;
+  let [at, taken] = [0, 0];
   function next() {
     const scalar = tokens[at++];
     if (scalar !== null) return scalar;
     const [token, operand] = [tokens[at] & 3, tokens[at++] >>> 2];
-    if (token <= ALIAS) return token === CONSTANT ? (operand ? NaN : null) : made[operand];
+    if (token === CONSTANT) return operand > 1 ? aside[taken++] : operand ? NaN : null;
+    if (token === ALIAS) return made[operand];
     const o = made[made.push(token === SEQUENCE ? [] : {}) - 1];
     // A key that is a collection may not be complete yet.
     for (let n = 0, waits; n < operand; n++) {
@@ -33,15 +34,16 @@ function parse(name, input) {
   const source = typeof input === "string" ? input : name === "JSONC" ? undefined : $typedArrayOf(input);
   if (source === undefined) return;
   if (name === "JSONC" && !source.length) throw new SyntaxError("JSONC Parse error: Unexpected end of input");
-  const reply = $sys.dataTokens(KINDS.indexOf(name), source);
-  if (!reply) return;
+  const aside = $sys.dataTokens(KINDS.indexOf(name), source);
+  if (!aside) return;
+  const reply = aside[aside.length - 1];
   const kind = reply[0];
-  let value = kind === ERROR ? undefined : $prelude.parseBytes(reply, 1, reply.length);
+  let value = kind === ERROR ? undefined : $prelude.parseBytes(reply, 1, reply.length, true);
   const text = value === undefined && reply.toString("utf8", 1);
   $sys.freeBytes(reply);
   if (kind === ERROR) throw new SyntaxError(`${name} Parse error: ${text}`);
   if (text) value = $prelude.parseJSON(text);
-  return kind === AS_JSON ? value : fromTokens(value);
+  return kind === AS_JSON ? value : fromTokens(value, aside);
 }
 
 // The writers cannot share Bun's code, which works on the engine's values. They read the same properties in the same order.

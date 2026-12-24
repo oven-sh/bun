@@ -1269,11 +1269,13 @@ export class Emitter {
     // The collector may search all the storage of an array that the stack points to.
     const clear = this.plan.isTraced(c.elements.type) && /^[RV]$/.test(place.rep) && store(place, zero(place.rep));
     const eachLost = (...steps: Code[]) => loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), ...steps);
+    const [lost, size] = [sub(OTHER, INDEX), this.#elementSize(c)];
+    const clearAtOnce = () => native("wasm_fill", load(DATA(array.code)), mul(INDEX, size), 0, mul(lost, size));
     return when(inBounds(array), [
       set(OTHER, lengthOf(array.code)),
       store(LENGTH(array.code), INDEX),
       drop !== NOTHING && when(this.#holdsUnique(c), eachLost(drop, clear)),
-      clear && eachLost(clear),
+      clear && when(unlikely(gt(lost, RUNTIME.MIN_TRIMMED - 1)), clearAtOnce(), eachLost(clear)),
     ]);
   }
   /** For a new length. Built-ins mostly fill the room again, but this may give it up. */

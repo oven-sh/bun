@@ -697,22 +697,22 @@ console.log(JSON.stringify([peak(), kept.map(sandbox => vm.runInContext(code, sa
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}
 const bytes = Buffer.alloc(1e6, "x");
-function main(count) {
+function main(step) {
   const all = [];
-  for (let n = 0; n < count; n++) all.push("");
+  for (let n = 0; n < 200 * step; n++) all.push("");
   let total = 0;
-  while (all.length > 10) {
+  while (all.length > 3 * step) {
     for (let k = 1; k < 4; k++) all[all.length - k] = bytes.toString("latin1");
-    all.length -= 4;
+    all.length -= step + 1;
     all.push(bytes.toString("latin1"));
-    total += all[all.length - 1].length;
+    total += all[all.length - 1].length + all[all.length - 2].length;
   }
   return total;
 }
 console.log(main(+process.argv[2]), peak() < 150);`,
     });
     await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
-    expect(await run(cwd, "./main", "600")).toBe("197000000 true\n");
+    for (const step of ["3", "70"]) expect(await run(cwd, "./main", step)).toBe("197000000 true\n");
   }, 300_000);
 
   test.each(["inference", "closed,parts"])(

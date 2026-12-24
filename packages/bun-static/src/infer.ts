@@ -571,7 +571,7 @@ export class Inference {
     if (this.snapshot.mixed && !this.snapshot.isSigned) this.#lookout.check();
     // Unless the build is strict, there is another way.
     if (
-      this.snapshot.work > (this.snapshot.mixed && !this.snapshot.isSigned ? MAX_WORK / 10 : MAX_WORK) ||
+      this.snapshot.work > (this.snapshot.mixed && !this.snapshot.isSigned ? MAX_WORK / 9 : MAX_WORK) ||
       this.hasTooManyCopies
     )
       throw new Error(`unsupported: a program this large or this polymorphic\n${this.advice()}`);

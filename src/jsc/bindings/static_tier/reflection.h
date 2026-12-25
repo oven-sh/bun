@@ -168,7 +168,8 @@ SHORTCUT(describe) {
   Key key = own_key(b);
   NEED(!may_be_unseen(key));
   i64 flags = own_flags(V_P(a), key);
-  NEED(!may_be_export(a, flags));
+  // The callers of $describeExport would put one more getter in front of an export that seems writable.
+  NEED(c == parts.as_held_text || !may_be_export(a, flags));
   V found = flags < 0 ? 0 : descriptor_of(V_P(a), key & 1 ? b : +key, flags);
   return keep(a), found;
 }

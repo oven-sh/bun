@@ -60,7 +60,8 @@ function look() {
   for (const entry of entries) if (hasGone(entry)) (limit++, $prelude.post(finalize, entry));
 }
 $prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), look());
-$prelude.hooks.beforeCollection = () => (seen.clear(), (limit = 0), $prelude.soon(tidy));
+// After a task, "beforeExit" would come again, and its listener may be what collects.
+$prelude.hooks.beforeCollection = () => (seen.clear(), (limit = 0), entries.size && schedule());
 
 class WeakRef {
   #cell;

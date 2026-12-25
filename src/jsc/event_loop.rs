@@ -179,6 +179,15 @@ unsafe extern "C" {
     pub safe fn Bun__StaticTier__isNearLimit() -> bool;
     /// May collect garbage, so it is only for where a script could run.
     pub safe fn Bun__StaticTier__beforeWrite();
+    #[cold]
+    pub(crate) safe fn Bun__StaticTier__noteChangedText(
+        payload: *const core::ffi::c_void,
+        id: u32,
+        kind: u32,
+        name: Option<&bun_core::WTFStringImplStruct>,
+        value: Option<&bun_core::WTFStringImplStruct>,
+        pairs: u32,
+    );
     safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
     safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
 }

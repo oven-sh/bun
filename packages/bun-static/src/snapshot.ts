@@ -260,6 +260,8 @@ const SPELLINGS = {
   addsLoader: /\.extensions\[[^\]]+\] = /,
   abortController: /["'\x60]abort-controller["'\x60]/,
   vm: (text: ProgramText) => text.own.has(NAMES_VM),
+  /** The engine may run code that keeps what it is given. */
+  otherCode: (text: ProgramText) => text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;

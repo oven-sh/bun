@@ -287,44 +287,133 @@ function syncTime(date, hasChanged) {
   const id = exposedIds.get(date);
   if (id !== undefined) date.$$time = $c_host_sync_time(id | 0, numberOnly(date.$$time), +hasChanged);
 }
-let isSyncing = false;
-/** For a URL or a query. Its copy follows when it is sent, and it follows the copy when that request ends. */
-function syncText(o, hasChanged) {
-  "use shared";
-  const turn = $c_host_free_turn();
-  if (isSyncing || !turn || (!hasChanged && turn === o.$$syncedIn)) return;
-  const other = o.$$wholeURL ?? o.$$query;
-  const [first, second] = [exposedIds.has(o) && o, !!other && exposedIds.has(other) && other];
-  if (!first && !second) return void (o.$$syncedIn = 0);
-  try {
-    isSyncing = true;
-    engine("touch", first, second);
-    // One may have changed the other.
-    if (first && second) engine("touch", o, other);
-  } finally {
-    isSyncing = false;
-  }
-  o.$$syncedIn &&= $c_host_free_turn() || -1;
-}
-/** Each step of a long query would take as long as all of it. */
-function shareText(o, text) {
+/** The URLs and queries whose copies need their whole text, if any. The engine tells of its own changes, in `tell_changed_texts`. */
+let changedTexts;
+/** The one that is given what its copy has. */
+let renewedText;
+function noteChangedText(o) {
   "use reserve";
   "use shared";
-  if (!$c_host_has_realms()) return;
-  const other = o.$$wholeURL ?? o.$$query;
-  [sharesURLs, o.$$syncedIn] = [true, text.length < 2048 ? -1 : 0];
-  if (other) other.$$syncedIn = o.$$syncedIn;
-  if (o.$$query) o.$$query.$$wholeURL = o;
+  if (o === renewedText) return;
+  if (exposedIds.has(o)) ($push((changedTexts ??= []), o), (o.$$isCopied = TextCopy.BEHIND));
+  else o.$$isCopied = TextCopy.NONE;
+}
+/** The copies repeat the change before the engine next runs. If too many are waiting, they get the whole text. */
+function noteChangedQuery(query, change, name, text) {
+  "use reserve";
+  "use shared";
+  if (query.$$isCopied === TextCopy.CURRENT) repeatChange(query, exposedIds.get(query), change, name, text);
+  const url = query.$$idOfURL && exposed.get(query.$$idOfURL);
+  if (url && url.$$isCopied === TextCopy.CURRENT && $hasOwn(url, "$$query") && url.$$query === query)
+    repeatChange(url, query.$$idOfURL, change, name, text);
+  // It has no copy, or that gets the whole text, which links them again.
+  else query.$$idOfURL = 0;
+}
+function repeatChange(o, id, change, name, text) {
+  "use reserve";
+  "use shared";
+  if (o === renewedText) return;
+  const isStep = change !== TextChange.WHOLE && change !== TextChange.SORT;
+  if (!id || !isStep || !$c_host_change_text(id | 0, change | 0, textOnly(name), textOnly(text))) noteChangedText(o);
+}
+/** If it does not, the copy of the query is left alone, since that may have a change that is told next. */
+function changesQuery(url, href) {
+  "use shared";
+  if (url.$$query.$$isChanged && url !== renewedText) return true;
+  return $c_url_part(hrefOf(url), SEARCH, 0, "") !== $c_url_part(textOnly(href), SEARCH, 0, "");
+}
+/** A reference would make a cycle. */
+function linkQuery(url) {
+  "use reserve";
+  "use shared";
+  const id = url.$$query && exposedIds.get(url);
+  if (id) url.$$query.$$idOfURL = id;
+}
+function sendChangedTexts(all) {
+  "use reserve";
+  "use shared";
+  changedTexts = undefined;
+  for (let n = 0; n < all.length; n++) {
+    const o = $at(all, n);
+    const id = exposedIds.get(o);
+    o.$$isCopied = id ? TextCopy.CURRENT : TextCopy.NONE;
+    if (!id) continue;
+    const query = o.$$query;
+    if (query) query.$$idOfURL = id;
+    const href = o.$$href;
+    const pairs = href === undefined ? pairsOf(o) : query?.$$isChanged ? pairsOf(query) : undefined;
+    if (!pairs || isShortURL(href ?? "", pairs)) {
+      $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href === undefined ? textOfQuery(o) : hrefOf(o)), "");
+      continue;
+    }
+    // This is in the middle of a message, and making a long text may throw.
+    $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href ?? ""), "");
+    $c_host_change_text(id | 0, TextChange.NO_PAIRS, "", "");
+    for (let i = 0; i + 1 < pairs.length; i += 2)
+      $c_host_change_text(id | 0, TextChange.PAIR, textOnly($at(pairs, i)), textOnly($at(pairs, i + 1)));
+  }
+}
+function isShortURL(href, pairs) {
+  "use reserve";
+  "use shared";
+  let length = textOnly(href).length;
+  for (let n = 0; n < pairs.length && length < 16384; n++) length += textOnly($at(pairs, n)).length + 1;
+  return length < 16384;
+}
+/** A loop that fills a query reads a property in each turn. Only a getter, a trap or a copy could show that the query is behind. */
+function catchUpFor(given, name) {
+  "use shared";
+  const key = keyOnly(name);
+  for (let o = given; $is(o, "object"); o = $prototypeOf(o)) {
+    if ($is(o, "host") || isExotic(o) || key === "stack") return engine("touch");
+    const flags = $c_dyn_flags(o, key);
+    if (flags < 0) continue;
+    const value = flags < ACCESSOR && $c_dyn_own(o, key);
+    return (flags >= ACCESSOR || ($is(value, "object") && $hasOwn(value, "$$isCopied"))) && engine("touch");
+  }
+}
+/** Does to a query, or to that of a URL, what the engine has done to its copy. */
+function takeSteps(o, values) {
+  "use shared";
+  const query = $hasOwn(o, "$$pairs") ? o : (o.$$query ?? addQuery(o));
+  const outer = renewedText;
+  // If both a URL and its query have a copy that has changed, each has its own steps first.
+  if (values[2] && query.$$isCopied !== TextCopy.NONE && query.$$idOfURL && o.$$isCopied === TextCopy.CURRENT)
+    noteChangedText(o);
+  try {
+    renewedText = o;
+    for (let n = 3; n + 2 < values.length; n += 3) {
+      const [change, name, text] = [
+        numberOnly($at(values, n)),
+        textOnly($at(values, n + 1)),
+        textOnly($at(values, n + 2)),
+      ];
+      if (change === TextChange.APPEND) addPair(query, name, text);
+      else if (change === TextChange.SET) setPair(query, name, text);
+      else if (change === TextChange.SORT) sortPairs(query);
+      else
+        keepPairs(
+          query,
+          (pairs, i) => $at(pairs, i) !== name || (change !== TextChange.DELETE && $at(pairs, i + 1) !== text),
+        );
+      afterChangeOfQuery(query, change, name, text);
+    }
+  } finally {
+    renewedText = outer;
+  }
 }
 function renewIfUnchanged(o, kind, values) {
   "use shared";
-  const wasSyncing = isSyncing;
+  if (kind === null) return takeSteps(o, values);
+  // Such a copy has all that the program has done to the original.
+  const isFollowed = __mentions.otherCode && (kind === "url" || kind === "query") && o.$$isCopied !== TextCopy.NONE;
+  if (!isFollowed && values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+  const outer = renewedText;
   try {
-    isSyncing = true;
-    if (values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+    renewedText = o;
     return (renew(o, kind, values[2]), true);
   } finally {
-    isSyncing = wasSyncing;
+    renewedText = outer;
   }
 }
 function renew(o, kind, state) {
@@ -333,14 +422,12 @@ function renew(o, kind, state) {
   else if (kind === "properties") o.$$ownProperties?.adopt();
   else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
-  else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;
-  else {
-    for (const name of [...o.keys()]) o.delete(name);
-    for (const [name, value] of new o.constructor(state)) o.append(name, value);
-  }
+  else if (kind === "url") changeURL(o, validURL(wellFormed(state)));
+  else if (kind !== "query") o.lastIndex = state;
+  else (replaceQuery(o, textOnly(state)), (o.$$isChanged = true), afterChangeOfQuery(o, TextChange.WHOLE, "", ""));
 }
 const stateOfOriginal = (o, kind) =>
-  kind === "date" ? o.$$time : kind === "query" ? o.toString() : o[kind === "url" ? "href" : "lastIndex"];
+  kind === "date" ? o.$$time : kind === "query" ? textOfQuery(o) : kind === "url" ? hrefOf(o) : o.lastIndex;
 const keysToSend = o =>
   isOrdinaryData(o) && !isBuiltin(o) && (!$is(o, "list") ? ownKeys(o) : $isRegular(o) && $c_dyn_added_keys(o));
 const flagsToSend = (o, key) => $c_dyn_flags(o, key);
@@ -597,6 +684,7 @@ function replyAboutKey(request, count) {
   let hasContext = false;
   try {
     (takeContext(), (hasContext = true));
+    if (__mentions.otherCode && sharesURLs && $c_host_has_changed_texts()) catchUpFor(o, name);
     result = sendable(serveKey(request, count, o, name, value, last));
     (giveContext(), $c_host_text(replyName));
     replyName = "return";

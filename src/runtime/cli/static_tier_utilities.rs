@@ -239,6 +239,23 @@ extern "C" fn Bun__StaticTier__partOfURL(part: u64) -> Option<NonNull<WTFStringI
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__markURL(
+    url: Option<&bun_jsc::webcore::DOMURL>,
+    query: Option<&bun_jsc::webcore::URLSearchParams>,
+    id: u32,
+) {
+    static_url::mark_copy(url, query, id)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__sizeOfURL(
+    url: Option<&bun_jsc::webcore::DOMURL>,
+    query: Option<&bun_jsc::webcore::URLSearchParams>,
+) -> usize {
+    static_url::size_of_copy(url, query)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__changeURL(
     part: u64,
     value: &WTFStringImplStruct,

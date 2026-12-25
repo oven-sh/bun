@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TRACE_OP = 29, SWEEP_OP, TICK_OP, SETTLED_OP = 33, JOINT_OP = 71, PASS_TIMER_OP = 86 };
+enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TRACE_OP = 29, SWEEP_OP, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JOINT_OP = 71, PASS_TIMER_OP = 86 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -57,6 +57,19 @@ struct Bridge {
   WTF::Vector<i32> loans;
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
+  // The kinds are TextChange of protocol.js.
+  struct TextChange { u32 id, kind; String name, text; };
+  // What static code has done to URLs and queries since the engine last ran, and about how many bytes that takes.
+  WTF::Vector<TextChange> text_changes;
+  u64 text_changes_size;
+  // Their copies that have changed since static code last ran, and how often a setter of such a copy has been called.
+  struct ChangedText { JSC::Strong<JSObject> object; WTF::Vector<TextChange> steps; u64 added, setters; B is_whole; };
+  WTF::HashMap<u64, ChangedText> changed_texts;
+  u64 text_setters;
+  // Ids of URLs whose changes have been told since they last crossed.
+  u32 told_urls[32];
+  // That holds for all of a program's copies or for none. See `followed` in engine.js.
+  B follows_texts;
   // By the key of a pending promise, the reactions that static code has added since the engine has had a copy. Each run came behind one of the copy's.
   struct Run { u64 behind, length; };
   HashMap<u64, WTF::Vector<Run, 1>> static_reactions;
@@ -677,13 +690,120 @@ OUTLINE void update_original(JSObject* o) {
   using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
   // As in STATEFUL of engine.js.
   i32 kind = o->type() == JSC::JSDateType ? 1 : o->type() == JSC::RegExpObjectType ? 2 : o->type() <= JSC::LastJSCObjectType ? 0 : o->inherits<JSURL>() ? 3 : o->inherits<JSURLSearchParams>() ? 4 : 0;
-  B is_ahead = kind && (kind == 1 || BRIDGE.has_realms) && may_be_ahead(o), has_properties = may_have_properties(o);
+  B is_ahead = kind && (kind == 1 || BRIDGE.has_realms) && (kind < 3 || !BRIDGE.follows_texts) && may_be_ahead(o), has_properties = may_have_properties(o);
   if (!is_ahead && !has_properties) return;
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception()) return;
   BRIDGE.depth++, call_part(PART(Update), { o, JSC::jsNumber(is_ahead * kind), JSC::jsBoolean(has_properties) }), BRIDGE.depth--;
   scope.clearExceptionExceptTermination();
 }
+// See StaticId in DOMURL.rs. No script can run here, and nothing may be allocated in the engine's heap.
+static Bridge::ChangedText* changed_text(u32 id) {
+  JSObject* o = peek_at_wrapper(id);
+  if (!o) return nullptr;
+  auto& change = BRIDGE.changed_texts.add(table_key(id), Bridge::ChangedText {}).iterator->value;
+  if (!change.object) change.object.set(o->vm(), o), change.setters = BRIDGE.text_setters;
+  return &change;
+}
+// Those of a URL and of its query, or of a query.
+static std::pair<void*, void*> payloads_of_text(JSValue copy) {
+  using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
+  auto* url = dynamicDowncast<JSURL>(copy);
+  auto* query = !url ? dynamicDowncast<JSURLSearchParams>(copy) : url->m_searchParams ? dynamicDowncast<JSURLSearchParams>(url->m_searchParams.get()) : nullptr;
+  return { url ? url->payload() : nullptr, query ? query->payload() : nullptr };
+}
+static void note_changed_text(const void* payload, u32 id, u32 kind, StringImpl* name, StringImpl* text, u32 pairs) {
+  JSObject* o = peek_at_wrapper(id);
+  if (!o) return;
+  // A query may outlive its URL, whose id is then used again.
+  auto [url, query] = payloads_of_text(o);
+  if (payload != url && payload != query) return;
+  auto* change = changed_text(id);
+  change->added += !kind ? UINT32_MAX : text ? 64ul + name->length() + text->length() : 0;
+  BRIDGE.text_setters += !kind;
+  // The whole text is quicker than many steps.
+  change->is_whole |= !kind || change->steps.size() > std::min(2 + pairs / 2, 256u);
+  if (!change->is_whole) change->steps.append(Bridge::TextChange { id, kind, String(name), String(text) });
+}
+// A change may replace as much as it adds, so the copy is measured each time that its weight seems to have doubled.
+static void weigh_text(JSObject* copy, u32 id, u64 added) {
+  auto found = BRIDGE.wrappers.find(table_key(id));
+  if (found == BRIDGE.wrappers.end() || found->value.object.get() != copy) return;
+  u64 weight = found->value.weight + added;
+  if (std::bit_width(weight) > std::bit_width(found->value.weight)) weight = WRAPPER_BYTES + std::apply(Bun__StaticTier__sizeOfURL, payloads_of_text(copy));
+  BRIDGE.weight += weight - std::exchange(found->value.weight, weight);
+}
+INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
+static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
+  // A setter of a URL may have replaced this query.
+  if (change.is_whole || change.setters != BRIDGE.text_setters) return false;
+  // For steps, static code parses the query of a URL. That only pays if it changes again and again.
+  return !is_url || std::exchange(told_url(id), id) == id;
+}
+static void tell_steps(const Bridge::ChangedText& change, B is_among_others);
+// What a full stack or a timeout keeps from being told waits for the next switch.
+OUTLINE void tell_changed_texts(void) {
+  using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+  if (scope.exception()) return;
+  auto all = std::exchange(BRIDGE.changed_texts, {});
+  JSObject* gift = std::exchange(BRIDGE.gift, nullptr);
+  BRIDGE.depth++;
+  // As in STATEFUL of engine.js. URLs come first, since a query renews the copy of its URL.
+  for (i32 kind : { 3, 4 })
+    for (auto& [key, change] : all) {
+      JSObject* o = change.object.get();
+      if (!o || scope.exception() || !(kind == 3 ? o->inherits<JSURL>() : o->inherits<JSURLSearchParams>())) continue;
+      weigh_text(o, key - 1, change.added);
+      if (tells_steps(change, key - 1, kind == 3)) tell_steps(change, all.size() > 1);
+      else call_part(PART(Update), { o, JSC::jsNumber(kind), JSC::jsBoolean(false) });
+      if (!scope.exception()) change.object.clear();
+      scope.clearExceptionExceptTermination();
+    }
+  // Its text or some of its steps may have arrived.
+  for (auto& [key, change] : all)
+    if (change.object && (change.object->inherits<JSURL>() || change.object->inherits<JSURLSearchParams>()))
+      if (auto* again = changed_text(key - 1))
+        again->is_whole = true, uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(BRIDGE.realm->vm(), change.object.get(), JSC::jsBoolean(true));
+  // The finalizer of a string may throw.
+  all.clear(), scope.clearExceptionExceptTermination();
+  BRIDGE.depth--, BRIDGE.gift = gift;
+}
+// With an id of 0, the changes to the copy are not told.
+static JSValue follow_text(JSValue copy, u32 id) {
+  auto [url, query] = payloads_of_text(copy);
+  if (id) noteChangedText = note_changed_text, BRIDGE.follows_texts = true;
+  return Bun__StaticTier__markURL(url, query, id), copy;
+}
+// It calls no script, so a full stack cannot stop it. After a step of a query, "times" has true in place of the text, which nobody has made.
+OUTLINE void repeat_changes(void) {
+  using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
+  auto& vm = BRIDGE.realm->vm();
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+  if (scope.exception()) return;
+  auto all = std::exchange(BRIDGE.text_changes, {});
+  BRIDGE.text_changes_size = 0;
+  for (auto& change : all) {
+    JSObject* o = peek_at_wrapper(change.id);
+    auto* url = o ? dynamicDowncast<JSURL>(o) : nullptr;
+    auto* query = o && !url ? dynamicDowncast<JSURLSearchParams>(o) : nullptr;
+    if (!url && !query) continue;
+    u64 added = 64ul + change.name.length() + change.text.length();
+    JSValue kind = JSC::jsNumber(change.kind), name = JSC::jsString(vm, WTF::move(change.name)), text = JSC::jsString(vm, WTF::move(change.text));
+    follow_text(o, 0);
+    url ? url->repeatChange(BRIDGE.realm, kind, name, text) : query->repeatChange(BRIDGE.realm, kind, name, text);
+    follow_text(o, change.id), weigh_text(o, change.id, added);
+    if (auto* exception = scope.exception()) {
+      // Any other is from the finalizer of a string, after the change.
+      if (auto* error = dynamicDowncast<JSC::ErrorInstance>(exception->value()); error && error->isOutOfMemoryError()) die("out of memory");
+      scope.clearExceptionExceptTermination();
+    }
+    uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, o, change.kind ? JSC::jsBoolean(true) : name);
+  }
+  // Keeps the memory of a short list.
+  if (all.capacity() <= 16 && BRIDGE.text_changes.isEmpty()) all.shrink(0), BRIDGE.text_changes = WTF::move(all);
+}
+static B is_about_key(i32 op);
 INLINE void hand_back(JSObject* o) {
   auto type = o->type();
   if (LIKELY(!BRIDGE.may_tie) || type == JSC::FinalObjectType || type == JSC::ProxyObjectType) return;
@@ -899,11 +1019,12 @@ RARE void free_released(void) {
 static void take_message(JSC::MarkedArgumentBuffer& values) {
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
-  u64 flags = BRIDGE.flags;
+  u64 flags = BRIDGE.flags, jobs = BRIDGE.jobs, ticks = BRIDGE.ticks;
   {
     Message message;
-    if (BRIDGE.jobs | BRIDGE.ticks | (flags & HAS_REJECTIONS)) {
-      call_part(PART(Owe), { JSC::jsNumber(BRIDGE.jobs), JSC::jsNumber(BRIDGE.ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
+    if (UNLIKELY(BRIDGE.text_changes.size())) repeat_changes();
+    if (jobs | ticks | (flags & HAS_REJECTIONS)) {
+      call_part(PART(Owe), { JSC::jsNumber(jobs), JSC::jsNumber(ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
       RETURN_IF_EXCEPTION(scope, );
     }
     for (values.append(message.string()); message.at < message.end;) {
@@ -1210,6 +1331,7 @@ static void* serve(void) {
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;
+  if (UNLIKELY(!BRIDGE.changed_texts.isEmpty()) && !is_question) tell_changed_texts();
   if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !is_question) adopt_changes();
   if (UNLIKELY(BRIDGE.changes) && !is_question) tell_changes();
@@ -1310,6 +1432,7 @@ BINDING(run) {
 // Goes on with a turn that has paused, and tells it whether the engine is idle.
 BINDING(resume) {
   if (UNLIKELY(!BRIDGE.kept_by_jobs.isEmpty())) for (u64 key : std::exchange(BRIDGE.kept_by_jobs, {})) BRIDGE.loans.append(key - 1);
+  if (UNLIKELY(!BRIDGE.changed_texts.isEmpty())) tell_changed_texts();
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
   if (UNLIKELY(BRIDGE.changes)) tell_changes();
@@ -1323,6 +1446,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   // An overflow between a request and its reply would leave the program waiting in the wrong call.
   if ((P)currentStackPointer() < (P)realm->vm().softStackLimit() + StaticTierGuard::roomForRequest) return JSC::throwStackOverflowError(realm, scope), JSValue();
   if (BRIDGE.is_answering) return JSC::throwTypeError(realm, scope, "Statically compiled code cannot be called here"_s), JSValue();
+  if (UNLIKELY(!BRIDGE.changed_texts.isEmpty()) && !BRIDGE.start && op != TRACE_OP && op != SWEEP_OP && op != JOINT_OP && !is_about_key(op)) tell_changed_texts();
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !BRIDGE.start && (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) adopt_changes();
@@ -1624,6 +1748,11 @@ BINDING(releaseBytes) {
   return JSC::jsUndefined();
 }
 BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
+BINDING(followText) {
+  u32 id = ARGUMENT(1).asNumber();
+  if (told_url(id) == id) told_url(id) = 0;
+  return follow_text(ARGUMENT(0), id);
+}
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
 // One with no frames of its own. Takes its ErrorType.
 BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
@@ -1885,7 +2014,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
+  X(observe) X(followText) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)
@@ -2035,8 +2164,30 @@ static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
 }
 static B host_has_realms(void) { return BRIDGE.has_realms; }
-// 0 if no request can start, as within a message.
-static i64 host_free_turn(void) { return state.is_in_message || BRIDGE.outgoing.size() != BRIDGE.start || host_is_stopping() ? 0 : (BRIDGE.turns & INT32_MAX >> 1) + 1; }
+static B host_has_changed_texts(void) { return !BRIDGE.changed_texts.isEmpty(); }
+// See `takeSteps` in open/host.js.
+static void tell_steps(const Bridge::ChangedText& change, B is_among_others) {
+  auto& vm = BRIDGE.realm->vm();
+  JSC::MarkedArgumentBuffer values;
+  values.append(change.object.get()), values.append(JSC::jsNull()), values.append(JSC::jsBoolean(is_among_others));
+  for (auto& step : change.steps) values.append(JSC::jsNumber(step.kind)), values.append(JSC::jsString(vm, step.name)), values.append(JSC::jsString(vm, step.text));
+  if (values.hasOverflowed()) die("out of memory");
+  uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, change.object.get(), JSC::jsBoolean(true));
+  Binding::make_request(BRIDGE.realm, RENEW_OP, values.size(), [&](u64 n) -> JSValue { return values.at(n); });
+}
+// Leaves a change for repeat_changes. Returns false if it has no room for a step of a query.
+static B host_change_text(u64 id, u64 kind, P name, P text) {
+  if (!peek_at_wrapper(id)) return true;
+  // From APPEND to SET.
+  if (kind >= 1 && kind <= 4) {
+    if (BRIDGE.text_changes_size > 16 << 10) return false;
+    BRIDGE.text_changes_size += 64 + (u64)LEN(name) + LEN(text);
+  }
+  // The whole text replaces what is before it.
+  while (!kind && BRIDGE.text_changes.size() && BRIDGE.text_changes.last().id == id) BRIDGE.text_changes.removeLast();
+  Bridge::TextChange change { (u32)id, (u32)kind, text_of(name), text_of(text) };
+  return BRIDGE.text_changes.append(WTF::move(change)), true;
+}
 // Takes the time of an exposed date. Returns the one that it and its copy have from now on. Nothing is allocated, since the entry is there.
 static f64 host_sync_time(u64 id, f64 time, B has_changed) {
   auto found = BRIDGE.wrappers.find(table_key(id));

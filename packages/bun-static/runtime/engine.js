@@ -386,18 +386,18 @@ function bridge(roots, units, open) {
         if (!Object.is(times.get((o ??= new Date())), a)) times.set(o, setTime.call(o, a));
         return o;
       case "url":
-        if (o && times.get(o) !== a) Reflect.set(URL.prototype, "href", a, o);
+        if (o && times.get(o) !== a) Reflect.set(URL.prototype, "href", a, binding.followText(o, 0));
         times.set((o ??= new URL(a)), a);
-        return open ? o : withProperties(o, [...arguments].slice(4));
+        return open ? followed(o, id, b) : withProperties(o, [...arguments].slice(4));
       case "query":
         if (o && times.get(o) !== a) {
           const { keys, delete: remove, append } = URLSearchParams.prototype;
-          const now = stateOf(o, kind);
-          const same = a.startsWith(`${now}&`) ? now.length : 0;
+          const now = stateOf(binding.followText(o, 0), kind);
+          const same = a === now || a.startsWith(`${now}&`) ? now.length : 0;
           if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
           for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
-        return (times.set((o ??= new URLSearchParams(a)), a), o);
+        return (times.set((o ??= new URLSearchParams(a)), a), open ? followed(o, id, b) : o);
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
@@ -439,6 +439,8 @@ function bridge(roots, units, open) {
   function hasChanged({ o, kind }) {
     const [now, sent] = [stateOf(o, kind), times.get(o)];
     if (Object.is(now, sent)) return false;
+    // See `repeat_changes`.
+    if (sent === true) return true;
     // Static code may spell it differently.
     return (
       kind === "date" || kind === "pattern" || now !== stateOf(new (kind === "url" ? URL : URLSearchParams)(sent), kind)
@@ -448,6 +450,8 @@ function bridge(roots, units, open) {
     const o = copy(kind, known, id, a, b, c, d);
     if (kind === "timer" && overwritten) (timerCopies.add(o), undecorated.add(o), binding.followLater());
     if (kind !== "date" && kind !== "pattern" && kind !== "url" && kind !== "query") return o;
+    // Each tier tells the other of its changes as it makes them.
+    if (open && b && id > 0 && (kind === "url" || kind === "query")) return o;
     // The last place is used over and over.
     const at = binding.lend();
     if (at === 1024 && lent[at] && hasChanged(lent[at])) overdue.set(lent[at].o, lent[at]);
@@ -484,6 +488,10 @@ function bridge(roots, units, open) {
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
     return binding.resume();
   }
+  /** The copy of a URL or a query only tells of its changes if the original does. */
+  function followed(o, id, tells) {
+    return tells && id > 0 ? binding.followText(o, id) : o;
+  }
   function stateOf(o, kind) {
     if (kind === "date") return getTime.call(o);
     if (kind === "pattern") return o.lastIndex;
@@ -491,8 +499,9 @@ function bridge(roots, units, open) {
   }
   /** If the program has changed the original too, that may have been later. */
   function update(o, kind) {
-    const now = stateOf(o, kind);
-    if (request(Op.RENEW, o, kind, now, times.get(o))) times.set(o, now);
+    const [now, sent] = [stateOf(o, kind), times.get(o)];
+    // The reply may renew the copy.
+    if (request(Op.RENEW, o, kind, now, sent) && Object.is(times.get(o), sent)) times.set(o, now);
   }
   const STATEFUL = [undefined, "date", "pattern", "url", "query"];
   function handBack(o, number, hasProperties) {

@@ -1,6 +1,6 @@
 //! <https://url.spec.whatwg.org/#url-class>
 
-use core::cell::{Ref, RefCell};
+use core::cell::{Cell, Ref, RefCell};
 
 use bun_alloc::AllocError;
 use bun_core::fmt::{ItoaBuf, itoa};
@@ -12,6 +12,7 @@ use super::{URLSearchParams, inspect};
 use crate::bindgen::{
     Error, Fillable, Fresh, JsHeap, JsLocal, JsPayload, JsScope, JsStructure, JsWrapper, Result,
 };
+use crate::event_loop::Bun__StaticTier__noteChangedText;
 use crate::generated_bindgen::domurl::{self as generated, js_URL};
 use crate::resolve_path_jsc::resolve_in_working_directory;
 use crate::virtual_machine::VirtualMachine;
@@ -25,6 +26,29 @@ pub mod static_tier;
 pub struct DOMURL {
     url: RefCell<Parsed>,
     initial_cost: u16,
+    static_id: StaticId,
+}
+
+/// Zero, unless this is the copy of an object of the static tier, which has to follow its changes.
+#[derive(Default)]
+pub(super) struct StaticId(Cell<u32>);
+
+impl StaticId {
+    #[inline]
+    pub(super) fn get(&self) -> Option<u32> {
+        Some(self.0.get()).filter(|&id| id != 0)
+    }
+}
+
+/// `TextChange` of the static tier's protocol.js.
+pub(super) mod text_change {
+    pub(crate) const WHOLE: u32 = 0;
+    pub(crate) const APPEND: u32 = 1;
+    pub(crate) const DELETE: u32 = 2;
+    pub(crate) const DELETE_PAIR: u32 = 3;
+    pub(crate) const SET: u32 = 4;
+    pub(crate) const SORT: u32 = 5;
+    pub(crate) const PAIR: u32 = 7;
 }
 
 type This<'a> = JsWrapper<'a, DOMURL>;
@@ -353,7 +377,11 @@ impl DOMURL {
     fn new(url: Parsed) -> Self {
         let initial_cost = u16::try_from(url.string().cost_during_gc()).unwrap_or(u16::MAX);
         let url = RefCell::new(url);
-        Self { url, initial_cost }
+        Self {
+            url,
+            initial_cost,
+            static_id: StaticId::default(),
+        }
     }
 
     /// With what has been done to `searchParams`.
@@ -411,6 +439,10 @@ impl DOMURL {
             .map(|it| it.payload_guard().set_search(search(&url)))
             .unzip();
         js_URL::clear_href(this);
+        if let Some(id) = self.static_id.get() {
+            let payload = core::ptr::from_ref(self).cast();
+            Bun__StaticTier__noteChangedText(payload, id, text_change::WHOLE, None, None, 0);
+        }
         heap.release((self.url.replace(url), pairs))?;
         Ok(result.unwrap_or(Ok(())))
     }
@@ -552,6 +584,25 @@ impl DOMURL {
             self.replace(this, heap, url, Sets::Query)
         })?;
         Ok(result.ok_or_else(|| invalid_url(heap, value, None))???)
+    }
+
+    /// As that of [`URLSearchParams`].
+    pub(crate) fn repeat_change<'a>(
+        &self,
+        this: This<'a>,
+        heap: &JsHeap<'a>,
+        kind: JsLocal<'a>,
+        name: JsLocal<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        if kind.to_js().get_number() == Some(text_change::WHOLE.into())
+            && let Some(href) = name.downcast::<JSString>()
+        {
+            self.set_href(this, heap, href)?;
+            return Ok(JsLocal::UNDEFINED);
+        }
+        let params = self.get_search_params(this, heap)?.payload_guard();
+        params.repeat_change(heap, kind, name, value)
     }
 
     pub(crate) fn get_origin<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -717,6 +768,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
     ) -> Result<'a, Params<'a>> {
         let params = URLSearchParams::from_search(search(&self.url.borrow()))?;
+        params.static_id.0.set(self.static_id.0.get());
         let params = params.into_js(this.realm(heap));
         js_URL::set_search_params(this, heap, params);
         Ok(params)

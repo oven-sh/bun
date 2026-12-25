@@ -79,9 +79,10 @@ void DOMExceptionBase::prependStackHeaderIfFramesOnly(JSGlobalObject* globalObje
     String header = displayHeader(globalObject);
     if (globalObject->vm().hasPendingTerminationException()) [[unlikely]]
         return;
-    String stack = tryMakeString(header, m_stackString);
+    auto& stackString = ensureRareData().stackString;
+    String stack = tryMakeString(header, stackString);
     Locker locker { cellLock() };
-    m_stackString = stack.isNull() ? WTF::move(header) : WTF::move(stack);
+    stackString = stack.isNull() ? WTF::move(header) : WTF::move(stack);
     m_stackStringIsFramesOnly = false;
 }
 

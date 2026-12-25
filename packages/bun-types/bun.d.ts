@@ -1440,8 +1440,7 @@ declare module "bun" {
      * Incomplete trailing values (for example, from a partial chunk) are
      * silently ignored.
      *
-     * When a `TypedArray` is passed, the bytes are parsed directly without
-     * copying if the content is ASCII.
+     * When a `TypedArray` is passed, the bytes are decoded as UTF-8.
      *
      * @param input The JSONL string or typed array to parse
      * @returns An array of parsed values
@@ -1452,7 +1451,7 @@ declare module "bun" {
      * const items = Bun.JSONL.parse('{"a":1}\n{"b":2}\n');
      * // [{ a: 1 }, { b: 2 }]
      *
-     * // From a Uint8Array (zero-copy for ASCII):
+     * // From a Uint8Array:
      * const buf = new TextEncoder().encode('{"a":1}\n{"b":2}\n');
      * const items = Bun.JSONL.parse(buf);
      * // [{ a: 1 }, { b: 2 }]
@@ -1475,10 +1474,9 @@ declare module "bun" {
      * `SyntaxError` (or `null` on success). Use `read` to determine how
      * much input was consumed and `done` to check if all input was parsed.
      *
-     * When a `TypedArray` is passed, the bytes are parsed directly without
-     * copying if the content is ASCII. Optional `start` and `end` parameters
-     * select a window of the input without copying. For typed arrays these
-     * are byte offsets and `read` is a byte offset into the original
+     * When a `TypedArray` is passed, the bytes are decoded as UTF-8. Optional
+     * `start` and `end` parameters select a window of the input. For typed arrays
+     * these are byte offsets and `read` is a byte offset into the original
      * typed array. For strings these are character offsets and `read` is
      * a character offset into the original string.
      *
@@ -1568,7 +1566,7 @@ declare module "bun" {
      * // abc: def
      * // num: 123
      *
-     * const cycle = {};
+     * const cycle: Record<string, unknown> = {};
      * cycle.obj = cycle;
      * console.log(YAML.stringify(cycle, null, 2));
      * // &1
@@ -3076,6 +3074,8 @@ declare module "bun" {
       jsxFactory?: string;
       jsxFragmentFactory?: string;
       jsxImportSource?: string;
+      experimentalDecorators?: boolean;
+      emitDecoratorMetadata?: boolean;
       useDefineForClassFields?: boolean;
       importsNotUsedAsValues?: "remove" | "preserve" | "error";
       /** moduleSuffixes is not supported yet */
@@ -3293,6 +3293,7 @@ declare module "bun" {
     | "dynamic-import"
     | "import-rule"
     | "url-token"
+    | "composes-from"
     | "internal"
     | "entry-point-run"
     | "entry-point-build";
@@ -3469,6 +3470,30 @@ declare module "bun" {
     target?: Target; // default: "browser"
 
     /**
+     * The oldest browsers to compile CSS for. Bun rewrites the CSS features
+     * that one of them lacks (nesting, `oklch()`, media query ranges, ...) and
+     * keeps the others as written. It has no effect on JavaScript.
+     *
+     * Each entry is `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or
+     * `safari` followed by a version, `es2015` to `es2023`, or `esnext`. A
+     * string can hold several entries, separated by commas. `esnext` names no
+     * browser, so on its own it turns the rewriting off. Any other entry throws.
+     *
+     * CLI: `--css-target`
+     *
+     * @default ["chrome111", "edge111", "firefox114", "ios16.4", "safari16.4"] for `target: "browser"`, otherwise `"esnext"`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./app.css"],
+     *   cssTarget: ["chrome120", "firefox121", "safari17.2"],
+     * });
+     * ```
+     */
+    cssTarget?: string | string[] | undefined;
+
+    /**
      * Output module format. Top-level await is only supported for `"esm"`.
      *
      * Can be:
@@ -3553,6 +3578,16 @@ declare module "bun" {
     sourcemap?: "none" | "linked" | "inline" | "external" | boolean;
 
     /**
+     * Follow the `sourceMappingURL` comment of each input file, so that the generated
+     * {@link sourcemap} points to the original source. Reading the maps makes the build slower.
+     *
+     * Equivalent to `--input-sourcemaps` in `bun build`.
+     *
+     * @default false
+     */
+    inputSourcemaps?: boolean;
+
+    /**
      * package.json `exports` conditions used when resolving imports
      *
      * Equivalent to `--conditions` in `bun build` or `bun run`.
@@ -3582,9 +3617,20 @@ declare module "bun" {
     env?: "inline" | "disable" | `${string}*`;
 
     /**
+     * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`. `env` still
+     * inlines the other variables, apart from those that `define` replaces.
+     *
+     * Equivalent CLI flag: `--development`
+     *
+     * @default false, unless `define` sets `process.env.NODE_ENV` to `"development"`
+     */
+    development?: boolean;
+
+    /**
      * Whether to enable minification.
      *
-     * Use `true`/`false` to enable/disable all minification options. Alternatively,
+     * Use `true`/`false` to enable/disable `whitespace`, `syntax` and `identifiers`. Alternatively,
      * you can pass an object for granular control over certain minifications.
      *
      * @default false
@@ -3595,6 +3641,16 @@ declare module "bun" {
           whitespace?: boolean;
           syntax?: boolean;
           identifiers?: boolean;
+          /**
+           * Also rewrite branches, loops and calls, and inline constants across files. Implies `syntax`.
+           *
+           * This changes what `fn.toString()` returns, which can break libraries that
+           * read it, so `minify: true` does not enable it.
+           *
+           * @default false
+           */
+          restructure?: boolean;
+          /** Preserve the `.name` of functions and classes that minifying or bundling renames. */
           keepNames?: boolean;
         };
 
@@ -3606,6 +3662,14 @@ declare module "bun" {
     ignoreDCEAnnotations?: boolean;
 
     /**
+     * Use the path of a symlink instead of the real path of its target, like
+     * `--preserve-symlinks` in Node.js. Imports are resolved from where the link is.
+     *
+     * @default false
+     */
+    preserveSymlinks?: boolean;
+
+    /**
      * Force emitting @__PURE__ annotations even if minify.whitespace is true.
      */
     emitDCEAnnotations?: boolean;
@@ -3613,13 +3677,13 @@ declare module "bun" {
     /**
      * Give bundled module namespace objects (`import * as ns`, `export * as ns`)
      * a setter per export, so assigning `ns.foo = value` is silently accepted
-     * (reads still return the module's binding) instead of throwing like a
-     * real module namespace object. When `false`, namespace objects are
-     * getter-only.
+     * (reads still return the module's binding). When `false`, namespace objects
+     * are getter-only, and assigning to one throws in strict mode like a real
+     * module namespace object.
      *
-     * @deprecated This exists for backwards compatibility and will be removed
-     * (behaving as `false`) in a future release.
-     * @default true
+     * @deprecated This exists for backwards compatibility with Bun 1.4 and
+     * earlier, and will be removed (behaving as `false`) in a future release.
+     * @default false
      */
     deprecatedNamespaceObjectSetters?: boolean;
 
@@ -3694,9 +3758,50 @@ declare module "bun" {
     footer?: string;
 
     /**
+     * Where to use absolute instead of relative paths.
+     *
+     * - `"code"`: the file names in the generated code
+     * - `"metafile"`: the inputs and outputs in the metafile
+     * - `"log"`: no effect, the location of a message is always absolute
+     */
+    absPaths?: Array<"code" | "log" | "metafile">;
+
+    /**
+     * Break lines soon after they reach this many bytes. Lines can still be longer.
+     *
+     * @default 0 (no limit)
+     */
+    lineLimit?: number;
+
+    /**
+     * Where to put legal comments: those that start with `//!` or `/*!`, or contain `@license` or `@preserve`.
+     *
+     * - `"none"`: remove them
+     * - `"inline"`: keep them in place
+     * - `"eof"`: move them to the end of the file, without duplicates
+     * - `"linked"`: move them to a `.LEGAL.txt` file and link to it with a comment
+     * - `"external"`: move them to a `.LEGAL.txt` file
+     *
+     * By default, `//!` and `/*!` comments stay in place and the others are removed.
+     */
+    legalComments?: "none" | "inline" | "eof" | "linked" | "external";
+
+    /**
+     * Allow output files to overwrite input files, without a warning or an error.
+     *
+     * @default false
+     */
+    allowOverwrite?: boolean;
+
+    /**
      * Drop function calls to matching property accesses.
      */
     drop?: string[];
+
+    /**
+     * Remove every labeled statement that has one of these labels.
+     */
+    dropLabels?: string[];
 
     /**
      * Enable feature flags for dead-code elimination via `import { feature } from "bun:bundle"`.
@@ -3784,8 +3889,8 @@ declare module "bun" {
            * Each build starts the programs it needs, and they have exited when
            * the returned promise settles.
            *
-           * Without it no program starts, and a project that lists content
-           * mappers fails the check with TS18068. Bun reads it from this object
+           * Without it no program starts, and a file that needs a content
+           * mapper fails the check with TS18068. Bun reads it from this object
            * only: the flags of the running process and `tsconfig.json` do not
            * turn it on.
            *
@@ -3847,14 +3952,35 @@ declare module "bun" {
     tsconfig?: string;
 
     /**
-     * JSX configuration options
+     * Like {@link tsconfig}, but the contents of the file instead of its path.
+     * Paths in it are relative to the working directory. `check` and `dts` do
+     * not read it. Equivalent to `--tsconfig-raw` in the CLI.
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ['./src/index.ts'],
+     *   tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }
+     * });
+     * ```
+     */
+    tsconfigRaw?: string | TSConfig;
+
+    /**
+     * JSX configuration options. An option set here takes precedence over the
+     * same option in the project's `tsconfig.json`.
      */
     jsx?: {
-      runtime?: "automatic" | "classic";
+      /**
+       * `"preserve"` leaves JSX in the output for another tool to compile.
+       *
+       * @default "automatic"
+       */
+      runtime?: "automatic" | "classic" | "preserve";
       importSource?: string;
       factory?: string;
       fragment?: string;
       sideEffects?: boolean;
+      /** Pass `false` to use `jsx` instead of `jsxDEV` in a development build. It can't turn `jsxDEV` on in a production build. */
       development?: boolean;
     };
 
@@ -3863,6 +3989,7 @@ declare module "bun" {
      *
      * This adds the necessary code transformations for React Fast Refresh (hot module
      * replacement for React components), but does not emit hot-module code itself.
+     * Requires `development: true`.
      *
      * @default false
      */
@@ -4126,6 +4253,28 @@ declare module "bun" {
      */
     functionSource?: boolean;
     /**
+     * With `aot`: include the Bun runtime, so the output is an executable.
+     *
+     * With `false`, the output only holds the compiled program. Run it with
+     * `bun --aot-program-file <path>`, using the same build of Bun that compiled it. Without
+     * `outfile`, the file's name ends in `.aot`. It cannot be combined with `trim`,
+     * `executablePath` or `windows`.
+     *
+     * Equivalent CLI flag: `--no-compile-runtime`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./server.ts"],
+     *   compile: { outfile: "./server.aot", aot: true, runtime: false },
+     * });
+     * ```
+     *
+     * @default true
+     * @experimental
+     */
+    runtime?: boolean;
+    /**
      * With `aot`: let a dynamic `import()`, `require()` or `new Worker()` load code that isn't in the
      * executable from disk when the program runs, such as a plugin or a config file. Bun interprets
      * that code.
@@ -4145,7 +4294,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-dotenv`, `--no-compile-autoload-dotenv`
      *
-     * @default true
+     * @default true, or false with `aot`
      */
     autoloadDotenv?: boolean;
     /**
@@ -4153,7 +4302,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-bunfig`, `--no-compile-autoload-bunfig`
      *
-     * @default true, or false with `trim`
+     * @default true, or false with `aot` or `trim`
      */
     autoloadBunfig?: boolean;
     /**
@@ -4607,7 +4756,7 @@ declare module "bun" {
    * await secrets.set({
    *   service: "aws-cli",
    *   name: "default",
-   *   value: process.env.AWS_SECRET_ACCESS_KEY
+   *   value: process.env.AWS_SECRET_ACCESS_KEY!
    * });
    *
    * // Load at runtime with fallback
@@ -5410,7 +5559,8 @@ declare module "bun" {
 
   /**
    * `true` when the current process is a standalone executable produced by
-   * `bun build --compile`, `false` otherwise.
+   * `bun build --compile`, or runs a file produced by `--no-compile-runtime`.
+   * `false` otherwise.
    *
    * Unlike checking `Bun.embeddedFiles.length > 0`, reading this property does
    * not materialize embedded files as `Blob` objects.
@@ -7096,6 +7246,13 @@ declare module "bun" {
     | "napi"
     | "wasm"
     | "text"
+    | "base64"
+    | "dataurl"
+    | "binary"
+    | "empty"
+    | "copy"
+    | "local-css"
+    | "global-css"
     | "md"
     | "css"
     | "html";
@@ -7127,11 +7284,43 @@ declare module "bun" {
      *
      * The default namespace is `"file"` and it can be omitted from import
      * specifiers.
+     *
+     * In `Bun.build`, `onResolve` compares this string with the namespace of
+     * the module that has the import. Without a `namespace`, the callback runs
+     * for an import from a module in any namespace.
      */
     namespace?: string;
   }
 
-  interface OnLoadResultSourceCode {
+  interface PluginMessageLocation {
+    file?: string;
+    namespace?: string;
+    /** 1-based */
+    line?: number;
+    /** 0-based */
+    column?: number;
+    length?: number;
+    lineText?: string;
+  }
+
+  interface PluginMessage {
+    text?: string;
+    location?: PluginMessageLocation | null;
+    notes?: { text?: string; location?: PluginMessageLocation | null }[];
+  }
+
+  /**
+   * Messages that a bundler plugin adds to {@link BuildOutput.logs}
+   */
+  interface PluginMessages {
+    /**
+     * Any error fails the build
+     */
+    errors?: PluginMessage[];
+    warnings?: PluginMessage[];
+  }
+
+  interface OnLoadResultSourceCode extends PluginMessages {
     /**
      * The source code of the module
      */
@@ -7140,6 +7329,20 @@ declare module "bun" {
      * The loader to use for this file
      */
     loader?: Loader;
+    /**
+     * The directory that imports in `contents` resolve from. A relative path is
+     * relative to `process.cwd()`.
+     *
+     * Set it for a module that is not a file on disk. The imports of a file
+     * resolve from the directory of the file by default.
+     *
+     * Only `Bun.build` and the dev server use it. `Bun.plugin` ignores it.
+     */
+    resolveDir?: string | undefined;
+    /**
+     * Passed to the `onResolve` callbacks for the imports of this module
+     */
+    pluginData?: any;
   }
 
   interface OnLoadResultObject {
@@ -7190,6 +7393,18 @@ declare module "bun" {
      * @returns Promise that resolves when all modules have been parsed
      */
     defer: () => Promise<void>;
+    /**
+     * The `?query` or `#hash` that is not part of `path`, or `""`. Only in the bundler.
+     */
+    suffix?: string;
+    /**
+     * What the `onResolve` callback returned as `pluginData`. Only in the bundler.
+     */
+    pluginData?: any;
+    /**
+     * The import attributes, except for a `type` that names the file's own loader. Only in the bundler.
+     */
+    with?: Record<string, string>;
   }
 
   /**
@@ -7198,9 +7413,10 @@ declare module "bun" {
    * if no plugin had matched it.
    */
   type OnLoadResult = OnLoadResultSourceCode | OnLoadResultObject | undefined | null | void;
-  type OnLoadCallback = (args: OnLoadArgs) => OnLoadResult | Promise<OnLoadResult>;
-  type OnStartCallback = () => void | Promise<void>;
-  type OnEndCallback = (result: BuildOutput) => void | Promise<void>;
+  type OnLoadMessages = PluginMessages & { contents?: undefined; loader?: undefined };
+  type OnLoadCallback<Result = OnLoadResult> = (args: OnLoadArgs) => Result | Promise<Result>;
+  type OnStartCallback<Result = void> = () => Result | Promise<Result>;
+  type OnEndCallback<Result = void> = (result: BuildOutput) => Result | Promise<Result>;
   type OnBeforeParseCallback = {
     napiModule: unknown;
     symbol: string;
@@ -7229,11 +7445,18 @@ declare module "bun" {
      * The kind of import this resolve is for.
      */
     kind: ImportKind;
-    // resolveDir: string;
-    // pluginData: any;
+    /**
+     * The import attributes, such as `{ type: "json" }`. Only in the bundler.
+     */
+    with?: Record<string, string>;
+    /**
+     * What the `onLoad` callback of the importer returned as `pluginData`, or what
+     * {@link PluginBuilder.resolve} was given. Only in the bundler.
+     */
+    pluginData?: any;
   }
 
-  interface OnResolveResult {
+  interface OnResolveResult extends PluginMessages {
     /**
      * The destination of the import
      *
@@ -7257,11 +7480,31 @@ declare module "bun" {
      */
     namespace?: string;
     external?: boolean;
+    /**
+     * `false` lets the bundler remove the module if nothing that it exports is used
+     */
+    sideEffects?: boolean;
+    /**
+     * A `?query` or `#hash` that is not part of the path on disk. Each one makes
+     * a module of its own, and stays on the URL of an asset.
+     *
+     * The development server, `--aot` and HTML files ignore it, and the
+     * `pluginData` that is returned with it.
+     */
+    suffix?: string;
+    /**
+     * Passed to the `onLoad` callbacks for this module
+     */
+    pluginData?: any;
   }
 
-  type OnResolveCallback = (
+  interface PluginResolveOptions extends Partial<Omit<OnResolveArgs, "kind">> {
+    kind: ImportKind | "entry-point";
+  }
+
+  type OnResolveCallback<Result = OnResolveResult> = (
     args: OnResolveArgs,
-  ) => OnResolveResult | Promise<OnResolveResult | undefined | null> | undefined | null;
+  ) => Result | Promise<Result | undefined | null> | undefined | null;
 
   type FFIFunctionCallable = Function & {
     // Making a nominally typed function so that the user must get it from dlopen
@@ -7291,7 +7534,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onStart(callback: OnStartCallback): this;
+    onStart(callback: OnStartCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs when bundling ends, after all modules
      * have been bundled and the build is complete.
@@ -7310,7 +7553,15 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onEnd(callback: OnEndCallback): this;
+    onEnd(callback: OnEndCallback<PluginMessages | void>): this;
+    /**
+     * Register a callback that runs once the build is over and every
+     * {@link onEnd} callback has finished, whether or not the build succeeded.
+     * Only `Bun.build()` calls it, and the builder of `Bun.plugin()` lacks it.
+     *
+     * @returns `this` for method chaining
+     */
+    onDispose(callback: () => void): this;
     onBeforeParse(constraints: PluginConstraints, callback: OnBeforeParseCallback): this;
     /**
      * Register a callback to load imports with a specific import specifier
@@ -7329,7 +7580,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onLoad(constraints: PluginConstraints, callback: OnLoadCallback): this;
+    onLoad(constraints: PluginConstraints, callback: OnLoadCallback<OnLoadResult | OnLoadMessages>): this;
     /**
      * Register a callback to resolve imports matching a filter and/or namespace
      * @param constraints The constraints to apply the plugin to
@@ -7347,7 +7598,23 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onResolve(constraints: PluginConstraints, callback: OnResolveCallback): this;
+    onResolve(constraints: PluginConstraints, callback: OnResolveCallback<Partial<OnResolveResult>>): this;
+    /**
+     * Resolve a path as the build would: with the `onResolve` callbacks, then
+     * with the bundler's resolver. Only in the bundler, and only while an
+     * `onResolve` or `onLoad` callback is running.
+     *
+     * @returns A result that an `onResolve` callback can return. If the path
+     * does not resolve, `errors` is not empty.
+     *
+     * @example
+     * ```ts
+     * builder.onResolve({ filter: /^react$/ }, ({ kind, resolveDir }) =>
+     *   builder.resolve("preact/compat", { kind, resolveDir }),
+     * );
+     * ```
+     */
+    resolve(path: string, options: PluginResolveOptions): Promise<Required<OnResolveResult>>;
     /**
      * The config object passed to `Bun.build` as is. Can be mutated.
      */
@@ -7629,6 +7896,7 @@ declare module "bun" {
      * Forcefully closes the socket connection immediately. This is an abrupt termination, unlike the graceful shutdown initiated by `end()`.
      * It uses `SO_LINGER` with `l_onoff=1` and `l_linger=0` before calling `close(2)`.
      * Consider using {@link close close()} or {@link end end()} for graceful shutdowns.
+     * After those, the connection can stay open for up to 10 seconds until the peer closes its side. `terminate()` ends that wait.
      *
      * In the `handshake` callback of a TLS 1.3 client, this refuses the server
      * before the client certificate is sent.
@@ -9100,7 +9368,7 @@ declare module "bun" {
     /**
      * Synchronously get the exit code of the process
      *
-     * `null` if the process hasn't exited yet
+     * `null` if the process hasn't exited yet, or if a signal ended it
      */
     readonly exitCode: number | null;
 
@@ -9177,7 +9445,14 @@ declare module "bun" {
   > {
     stdout: SpawnOptions.ReadableToSyncIO<Out>;
     stderr: SpawnOptions.ReadableToSyncIO<Err>;
-    exitCode: number;
+    /**
+     * The exit code of the process
+     *
+     * `null` if a signal ended the process. {@link SyncSubprocess.signalCode} is
+     * then the signal. The `timeout` and `maxBuffer` options send a signal
+     * (`killSignal`) to stop the process.
+     */
+    exitCode: number | null;
     success: boolean;
     /**
      * Resource usage of the process, such as max RSS and CPU time
@@ -11831,7 +12106,10 @@ declare module "bun" {
     readonly name: string;
 
     /**
-     * The value of the cookie
+     * The value of the cookie.
+     *
+     * A value that you assign is text, and {@link Cookie.serialize}
+     * percent-encodes it.
      */
     value: string;
 
@@ -11881,7 +12159,15 @@ declare module "bun" {
     isExpired(): boolean;
 
     /**
-     * Serializes the cookie to a string
+     * Serializes the cookie to a string.
+     *
+     * The value is percent-encoded the way `encodeURIComponent` does, with
+     * one exception. A cookie that was made from a cookie string
+     * ({@link Cookie.parse} or `new Bun.Cookie(cookieString)`), and whose
+     * `value` was not assigned since, keeps the value text of that string.
+     * This applies when the text is a `cookie-value` of RFC 6265 section 4.1.1. A `cookie-value` is printable
+     * ASCII other than space, `"`, `,`, `;` and `\`, optionally inside one
+     * pair of double quotes.
      *
      * @example
      * ```ts
@@ -11906,7 +12192,26 @@ declare module "bun" {
     toJSON(): CookieInit;
 
     /**
-     * Parses a serialized cookie string into a `Cookie`
+     * Parses a serialized cookie string into a `Cookie`.
+     *
+     * {@link Cookie.serialize} writes the value of a parsed cookie back as it
+     * is in the string (see there for the rule). A cookie string is read as it
+     * is. A value that is passed as a value is text and is percent-encoded:
+     * `new Bun.Cookie(name, value)`, {@link Cookie.from}, a {@link CookieInit}
+     * object, `CookieMap.set(name, value)` and an assignment to `value`.
+     *
+     * To send a parsed cookie again, use
+     * `headers.append("Set-Cookie", cookie.toString())` or
+     * `cookies.set(cookie)`. A `CookieMap` keeps one cookie for each name.
+     *
+     * A parsed cookie always has a `path` (`/` by default) and a `sameSite`
+     * (`lax` by default), and attributes that Bun does not know are dropped.
+     *
+     * @example
+     * ```ts
+     * const cookie = Bun.Cookie.parse("session=s%3Aabc; Path=/");
+     * cookie.toString(); // "session=s%3Aabc; Path=/; SameSite=Lax"
+     * ```
      * @param cookieString - A serialized cookie string, like `"name=value; Path=/"`
      */
     static parse(cookieString: string): Cookie;

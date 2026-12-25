@@ -82,12 +82,15 @@ public:
     }
 
     /* Called only once per request */
-    void writeMark() {
+    ALWAYS_INLINE void writeMark() {
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER) {
             return;
         }
         /* Date is always written */
-        writeHeaderLine("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->date, 29));
+        const std::string_view date = ((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->dateHeader();
+        if (!Super::writeAllToCorkBuffer(std::string_view("Date: ", 6), date, std::string_view("\r\n", 2))) [[unlikely]] {
+            writeHeaderLine("Date", date);
+        }
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 
@@ -816,32 +819,25 @@ public:
         // Special handling for extremely large data (greater than UINT_MAX bytes)
         // most clients expect a max of UINT_MAX, so we need to split the write into multiple writes
         if (length > UINT_MAX) {
-            bool has_failed = false;
             size_t total_written = 0;
             // Process full-sized chunks until remaining data is less than UINT_MAX
             while (length > UINT_MAX) {
                 size_t written = 0;
-                // Write a UINT_MAX-sized chunk and check for failure
+                // Write a UINT_MAX-sized chunk
                 // even after failure we continue writing because the data will be buffered
-                if(!this->write(data.substr(0, UINT_MAX), &written)) {
-                    has_failed = true;
-                }
+                this->write(data.substr(0, UINT_MAX), &written);
                 total_written += written;
                 length -= UINT_MAX;
                 data = data.substr(UINT_MAX);
             }
-            // Handle the final chunk (less than UINT_MAX bytes)
-            if (length > 0) {
-                size_t written = 0;
-                if(!this->write(data, &written, isLast)) {
-                    has_failed = true;
-                }
-                total_written += written;
-            }
+            // Handle the final chunk (1 to UINT_MAX bytes). It flushes what the others left buffered, so it alone says whether the socket still has to drain.
+            size_t written = 0;
+            const bool ok = this->write(data, &written, isLast);
+            total_written += written;
             if (writtenPtr) {
                 *writtenPtr = total_written;
             }
-            return !has_failed;
+            return ok;
         }
 
 

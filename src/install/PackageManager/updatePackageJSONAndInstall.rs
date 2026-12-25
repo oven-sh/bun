@@ -187,9 +187,9 @@ fn update_package_json_and_install_with_manager_with_updates(
                 .iter()
                 .map(|&id| {
                     super::UpdateTargetWorkspace::from(super::Importer::new(
-                        resolutions[id as usize].tag,
-                        name_hashes[id as usize],
-                        names[id as usize].slice(sbuf),
+                        resolutions[id].tag,
+                        name_hashes[id],
+                        names[id].slice(sbuf),
                     ))
                 })
                 .collect(),
@@ -197,8 +197,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         if !filter_patterns.is_empty() {
             manager.filtered_link_targets = Some(workspace_selection::LinkTargets::from_importers(
                 selected.iter().map(|&id| {
-                    (resolutions[id as usize].tag != crate::resolution::Tag::Root)
-                        .then(|| name_hashes[id as usize])
+                    (resolutions[id].tag != crate::resolution::Tag::Root).then(|| name_hashes[id])
                 }),
             ));
         }
@@ -217,7 +216,7 @@ fn update_package_json_and_install_with_manager_with_updates(
     // root package.json.
     let patch_commit: Option<PatchCommitResult> =
         if matches!(manager.options.patch_features, PatchFeatures::Commit { .. }) {
-            patch_package::do_patch_commit(manager, log_level)?
+            patch_package::do_patch_commit(manager, log_level)
         } else {
             None
         };
@@ -288,12 +287,12 @@ fn update_package_json_and_install_with_manager_with_updates(
                         before_install: true,
                         ..Default::default()
                     },
-                )?;
+                );
                 // `edit_target` may shrink the slice.
                 let new_len = updates_slice.len();
                 updates.truncate(new_len);
                 if manager.options.add_catalog.is_some() && manager.workspace_name_hash.is_none() {
-                    add_catalog::edit_root_before_install(manager, &current_package_json_root)?;
+                    add_catalog::edit_root_before_install(manager, &current_package_json_root);
                 }
             } else if subcommand == Subcommand::Update && manager.update_target_workspaces.is_none()
             {
@@ -305,7 +304,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                         before_install: true,
                         ..Default::default()
                     },
-                )?;
+                );
             }
         }
         _ => {
@@ -314,7 +313,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                 if stuff.not_in_workspace_root {
                     not_in_workspace_root = Some(stuff);
                 } else {
-                    stuff.edit_package_json(manager, &mut current_package_json_root)?;
+                    stuff.edit_package_json(manager, &mut current_package_json_root);
                     any_changes = true;
                 }
             }
@@ -367,7 +366,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         if let Some(stuff) = not_in_workspace_root {
             let root_target = WorkspaceTarget::root();
             let mut root = fetch_entry_root(manager, &root_target);
-            stuff.edit_package_json(manager, &mut root)?;
+            stuff.edit_package_json(manager, &mut root);
             store_entry(manager, &root_target, root);
             super::package_json_write_back::record(manager, root_target, false);
         } else if subcommand == Subcommand::Update
@@ -376,7 +375,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         {
             PackageJSONEditor::record_catalog_entries(manager, &root)?;
         } else if manager.options.add_catalog.is_some() && manager.workspace_name_hash.is_some() {
-            add_catalog::edit_root_entry_before_install(manager, root, root_package_json_path)?;
+            add_catalog::edit_root_entry_before_install(manager, root, root_package_json_path);
         }
     }
 
@@ -385,7 +384,7 @@ fn update_package_json_and_install_with_manager_with_updates(
     if received_requests && manager.update_requests.iter().any(|request| request.failed) {
         Global::exit(1);
     }
-    super::package_json_write_back::flush(manager)?;
+    super::package_json_write_back::flush(manager);
     if let Some(stuff) = &patch_commit {
         stuff.delete_removed_patch(manager);
     }
@@ -444,7 +443,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
             None => {
                 let hash = bun_semver::semver_string::Builder::string_hash(request.name);
                 !(buffers.dependencies.iter().zip(buffers.resolutions.iter()))
-                    .any(|(dep, &id)| dep.name_hash == hash && id != crate::invalid_package_id)
+                    .any(|(dep, id)| dep.name_hash == hash && id.is_some())
             }
         };
         if !left {

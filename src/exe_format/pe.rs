@@ -304,11 +304,12 @@ impl PEFile {
         Ok(bun_core::cast_slice(bytes))
     }
 
-    pub fn init(pe_data: &[u8]) -> Result<Box<PEFile>, Error> {
-        // 1. Reserve capacity as before
-        let mut data: Vec<u8> = Vec::with_capacity(pe_data.len() + 64 * 1024);
-        data.extend_from_slice(pe_data);
+    #[cfg(test)]
+    pub(crate) fn init(pe_data: &[u8]) -> Result<Box<PEFile>, Error> {
+        Self::from_vec(pe_data.to_vec())
+    }
 
+    pub fn from_vec(data: Vec<u8>) -> Result<Box<PEFile>, Error> {
         let layout = Self::layout_of(&data)?;
         Ok(Box::new(Self::from_layout(data, layout)))
     }
@@ -482,24 +483,17 @@ impl PEFile {
         self.get_optional_header_mut()?.checksum = 0;
 
         let data = &self.data[..];
-        let mut sum: u64 = 0;
-        let mut i: usize = 0;
-
-        // Sum 16-bit words
-        while i + 1 < data.len() {
-            let w: u16 = (data[i] as u16) | ((data[i + 1] as u16) << 8);
-            sum += w as u64;
-            sum = (sum & 0xffff) + (sum >> 16); // fold periodically
-            i += 2;
-        }
-        // Odd trailing byte
-        if (data.len() & 1) != 0 {
-            sum += data[data.len() - 1] as u64;
-        }
+        // The spec sums 16-bit words and adds each carry back in. Pairs of words fold to the same sum.
+        let (pairs, rest) = data.as_chunks::<4>();
+        let mut last = [0u8; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        let pairs = pairs.iter().chain([&last]);
+        let mut sum: u64 = pairs.map(|&it| u64::from(u32::from_le_bytes(it))).sum();
 
         // Fold to 16 bits, then add file length (no fold after: result is 32-bit).
-        sum = (sum & 0xffff) + (sum >> 16);
-        sum = (sum & 0xffff) + (sum >> 16);
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
         let final_sum: u32 = (sum as u32).wrapping_add(data.len() as u32);
 
         self.get_optional_header_mut()?.checksum = final_sum;
@@ -526,7 +520,7 @@ impl PEFile {
             return Err(Error::SectionExists);
         }
         let (first_header, count) = (payload.start, payload.len());
-        crate::pe_unwind::remove_row(&mut self.data, address)?;
+        crate::pe_unwind::remove_rows(&mut self.data, address)?;
         self.data.truncate(raw_start as usize);
         let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
         self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
@@ -572,7 +566,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is. On x64 the code gets unwind information too.
+    /// section is. The code gets unwind information too.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -598,31 +592,38 @@ impl PEFile {
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
-                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+                let split = PayloadSection::split_at_code(payload_len, pages);
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
+                    payload_sections = split;
+                }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }
             result => result?,
         };
-        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
-        if code.is_some() {
-            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
-        }
-        let row = match code {
-            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+        let code = code
+            .filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64)
+            .map(|code| code.start as u32..code.end as u32);
+        let rows = match code {
+            Some(code) => {
+                let size = code.end - code.start;
+                crate::pe_unwind::make_room_for_rows(self, size, payload_sections.len())?;
+                crate::pe_unwind::NewRows::plan(&self.data, size)?.zip(Some(code.start))
+            }
             None => None,
         };
         let record_offset = align_up_u32(payload_len, 4)?;
         let mut size = payload_len;
-        if let Some((row, _)) = &row {
-            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
-            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+        if let Some((rows, _)) = &rows {
+            let rows_size = u32::try_from(rows.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset
+                .checked_add(rows_size)
+                .ok_or(Error::Overflow)?;
             if let Some(last) = payload_sections.last_mut() {
                 last.range.end = size;
             }
@@ -688,12 +689,10 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
-        if let Some((row, code)) = row {
-            let address_of = |offset: u64| new_va + 8 + offset as u32;
-            let code = address_of(code.start)..address_of(code.end);
+        if let Some((rows, code_offset)) = rows {
             let end = new_va + record_offset;
             let end_in_file = new_raw_usize + record_offset as usize;
-            row.write(&mut self.data, code, end, end_in_file)?;
+            rows.write(&mut self.data, new_va + 8 + code_offset, end, end_in_file)?;
         }
 
         let opt_after = self.get_optional_header_mut()?;
@@ -712,8 +711,11 @@ impl PEFile {
     }
 
     /// Returns whether the file has changed.
-    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
-        let has_changed = row.write(&mut self.data)?;
+    pub fn write_payload_rows(
+        &mut self,
+        rows: &crate::pe_unwind::PayloadRows,
+    ) -> Result<bool, Error> {
+        let has_changed = rows.write(&mut self.data)?;
         if has_changed {
             self.recompute_pe_checksum()?;
         }
@@ -735,6 +737,16 @@ impl PEFile {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+}
+
+/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
+/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
 }
 
 // External C interface declarations - these are implemented in C++ bindings
@@ -777,6 +789,31 @@ mod tests {
         assert_eq!(file.pe_header_offset, layout.pe_header_offset);
         assert_eq!(file.section_headers_offset, layout.section_headers_offset);
         assert_eq!(file.num_sections, layout.num_sections);
+    }
+
+    #[test]
+    fn checksum_is_the_sum_of_words_with_their_carries() {
+        for (fill, tail) in [0x00, 0x5a, 0xff]
+            .into_iter()
+            .flat_map(|it| (0..4).map(move |n| (it, n)))
+        {
+            let mut bytes = toy_pe(Architecture::X86_64);
+            edit_optional(&mut bytes, |optional| optional.checksum = 0);
+            bytes.resize(bytes.len().next_multiple_of(4) + (1 << 18) + tail, fill);
+            let words = bytes
+                .chunks(2)
+                .map(|it| u32::from(it[0]) | u32::from(*it.get(1).unwrap_or(&0)) << 8);
+            let fold = |sum: u32| (sum & 0xffff) + (sum >> 16);
+            let sum = words.fold(0, |sum, word| fold(sum + word));
+            let expected = sum + bytes.len() as u32;
+
+            let mut file = PEFile::from_vec(bytes).unwrap();
+            file.recompute_pe_checksum().unwrap();
+            assert_eq!(
+                { file.get_optional_header_mut().unwrap().checksum },
+                expected
+            );
+        }
     }
 
     #[test]

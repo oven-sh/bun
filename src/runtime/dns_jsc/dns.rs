@@ -76,6 +76,12 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
             max_timeout: None,
             tries: 4,
         };
+        crate::jsc_hooks::runtime_state().stop_dns.set(Some(|| {
+            let resolver = crate::jsc_hooks::dns_resolver().get();
+            resolver.map_or(bun_jsc::virtual_machine::SweepResult::Idle, |it| {
+                it.close_client_for_terminate()
+            })
+        }));
         // The VM-global resolver serves every context of the realm.
         RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
     })
@@ -1111,12 +1117,9 @@ pub(crate) mod internal {
         const DOT_LOCALHOST: &[u8] = b".localhost";
         let host = host.strip_suffix(b".").unwrap_or(host);
         strings::eql_case_insensitive_ascii(host, b"localhost", true)
-            || (host.len() >= DOT_LOCALHOST.len()
-                && strings::eql_case_insensitive_ascii(
-                    &host[host.len() - DOT_LOCALHOST.len()..],
-                    DOT_LOCALHOST,
-                    true,
-                ))
+            || (host.last_chunk::<{ DOT_LOCALHOST.len() }>()).is_some_and(|suffix| {
+                strings::eql_case_insensitive_ascii(suffix, DOT_LOCALHOST, true)
+            })
     }
 
     /// Chrome's `ServeLocalhost`: a localhost name is `[::1, 127.0.0.1]` without asking the resolver, narrowed like every other lookup by the family feature flags.
@@ -1816,8 +1819,6 @@ pub(crate) struct Resolver {
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
-
-bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
 
 bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.

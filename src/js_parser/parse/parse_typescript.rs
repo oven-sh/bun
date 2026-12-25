@@ -168,6 +168,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 T::TOpenParen => {
+                    p.note_call_of(&expr);
                     let args = p.parse_call_args()?;
                     expr = p.new_expr(
                         E::Call {
@@ -194,9 +195,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
+                    let less_than = p.lexer.loc();
                     if Self::IS_TYPESCRIPT_ENABLED
                         && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
+                        p.lexer.record_type_arguments(less_than);
                         continue;
                     }
                     break;
@@ -228,7 +231,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc: name_loc,
             ref_: Ref::NONE,
         };
-        p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+        p.push_scope_for_parse_pass(ScopeKind::Entry, loc);
         // Named after the body is parsed, when the names to avoid are known.
         let arg_ref = p.new_symbol(SymbolKind::Hoisted, b"");
         p.current_scope.ts_namespace = Some(p.arena.alloc(TSNamespaceScope {
@@ -241,6 +244,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_has_non_local_export_declare_inside_namespace =
             p.has_non_local_export_declare_inside_namespace;
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
         p.has_non_local_export_declare_inside_namespace = false;
         p.fn_or_arrow_data_parse = FnOrArrowDataParse {
             is_this_disallowed: true,
@@ -287,6 +291,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.has_non_local_export_declare_inside_namespace =
             old_has_non_local_export_declare_inside_namespace;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         // Add any exported members from this namespace's body as members of the
         // associated namespace object.
@@ -303,7 +308,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 loc: locref.loc,
                                 data: TSNamespaceMemberData::Property,
                             },
-                        )?;
+                        );
                         p.ref_to_ts_namespace_member
                             .insert(ref_, TSNamespaceMemberData::Property);
                     }
@@ -319,7 +324,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 loc: locref.loc,
                                 data: TSNamespaceMemberData::Property,
                             },
-                        )?;
+                        );
                         p.ref_to_ts_namespace_member
                             .insert(ref_, TSNamespaceMemberData::Property);
                     }
@@ -336,7 +341,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     data: clone_ts_member_data(&member_data),
                                     loc: ns.name.loc,
                                 },
-                            )?;
+                            );
                             p.ref_to_ts_namespace_member.insert(ref_, member_data);
                         }
                     }
@@ -353,7 +358,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     data: clone_ts_member_data(&member_data),
                                     loc: ns.name.loc,
                                 },
-                            )?;
+                            );
                             p.ref_to_ts_namespace_member.insert(ref_, member_data);
                         }
                     }
@@ -364,7 +369,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.define_exported_namespace_binding(
                                 &mut exported_members,
                                 decl.binding,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -376,17 +381,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // expressions. If this is the case, the TypeScript compiler removes
         // them entirely from the output. That can cause the namespace itself
         // to be considered empty and thus be removed.
-        let mut import_equal_count: usize = 0;
-        for stmt in stmts.iter() {
-            match &stmt.data {
-                StmtData::SLocal(local) => {
-                    if local.origin.is_ts_import_equals() && !local.is_export {
-                        import_equal_count += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let has_no_values = stmts.iter().all(|stmt| match &stmt.data {
+            StmtData::SLocal(local) => local.origin.is_ts_import_equals() && !local.is_export,
+            // Whether this is a statement depends on `--legal-comments`.
+            StmtData::SComment(it) => !bun_ast::trivia::is_marked_comment(it.text.slice()),
+            _ => false,
+        });
 
         // TypeScript omits namespaces without values. These namespaces
         // are only allowed to be used in type expressions. They are
@@ -398,12 +398,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "export declare" statements as non-empty even though "declare"
         // statements are only type annotations. We cannot omit the namespace
         // in that case. See https://github.com/evanw/esbuild/issues/1158.
-        if (stmts.len() == import_equal_count && !has_non_local_export_declare_inside_namespace)
+        if (has_no_values && !has_non_local_export_declare_inside_namespace)
             || opts.is_typescript_declare
         {
             p.pop_and_discard_scope();
             if opts.scope.is_module() {
-                p.local_type_names.put(name_text, true)?;
+                p.local_type_names.put(name_text, true);
             }
             return Ok(p.s(S::TypeScript {}, loc));
         }
@@ -461,7 +461,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.pop_scope();
 
         if !opts.is_typescript_declare {
-            name.ref_ = p.declare_symbol(SymbolKind::TsNamespace, name_loc, name_text)?;
+            name.ref_ = p.declare_symbol(SymbolKind::TsNamespace, name_loc, name_text);
             p.ref_to_ts_namespace_member
                 .insert(name.ref_, ns_member_data);
         }
@@ -512,6 +512,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.expect(T::TStringLiteral)?;
             p.lexer.expect(T::TCloseParen)?;
             if !opts.is_typescript_declare {
+                p.has_typescript_commonjs_syntax = true;
                 let args = ExprNodeList::init_one(path);
                 let close_paren_loc = p.lexer.loc();
                 value = p.new_expr(
@@ -555,9 +556,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
-        let ref_ = p
-            .declare_symbol(SymbolKind::Constant, default_name_loc, default_name)
-            .expect("unreachable");
+        let ref_ = p.declare_symbol(SymbolKind::Constant, default_name_loc, default_name);
         let binding = p.b(B::Identifier { r#ref: ref_ }, default_name_loc);
         let decls = G::DeclList::init_one(G::Decl {
             binding,
@@ -596,8 +595,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Declare the enum and create the scope
         if !opts.is_typescript_declare {
-            name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text)?;
-            p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+            name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text);
+            p.push_scope_for_parse_pass(ScopeKind::Entry, loc);
             // Overwrite allowed: on a forbidden redeclaration `declare_symbol` returns
             // the existing ref for every colliding enum, so the key repeats; the value
             // is the same map `get_or_create_exported_namespace_members` already reused.
@@ -642,7 +641,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Identifiers can be referenced by other values
             if !opts.is_typescript_declare && needs_symbol {
-                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, name)?;
+                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, name);
             }
 
             // Parse the initializer
@@ -660,7 +659,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: value_loc,
                     data: TSNamespaceMemberData::EnumProperty,
                 },
-            )?;
+            );
 
             if p.lexer.token != T::TComma && p.lexer.token != T::TSemicolon {
                 break;
@@ -705,14 +704,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // run the renamer. For external-facing things the renamer will avoid
                 // collisions automatically so this isn't important for correctness.
                 // PERF: strings::cat heap-allocates — could allocate into p.arena.
-                let prefixed = strings::cat(b"_", name_text).expect("unreachable");
+                let prefixed = strings::append(b"_", name_text);
                 let prefixed: &'a [u8] = p.arena.alloc_slice_copy(&prefixed);
                 arg_ref = p.new_symbol(SymbolKind::Hoisted, prefixed);
                 VecExt::append(&mut p.current_scope.generated, arg_ref);
             } else {
-                arg_ref = p
-                    .declare_symbol(SymbolKind::Hoisted, name_loc, name_text)
-                    .expect("unreachable");
+                arg_ref = p.declare_symbol(SymbolKind::Hoisted, name_loc, name_text);
             }
             p.ref_to_ts_namespace_member
                 .insert(arg_ref, TSNamespaceMemberData::Namespace(exported_members));

@@ -489,9 +489,10 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
                 is_typeof: true, ..
             }) => None,
             Some(TypeKind::Fn(it))
-                if it.kind() == FnKind::FunctionType && it.return_type().is_some() =>
+                if it.kind() == FnKind::FunctionType
+                    && let Some(returned) = it.return_type() =>
             {
-                self.visit_ts_node(it.return_type());
+                self.visit_ts_node(Some(returned));
                 return;
             }
             _ => {

@@ -6,38 +6,15 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_removable_features::removable_body_behind_value;
-use bun_uws::Loop as UwsLoop;
 
 use super::timeout_object::Kind;
 use super::{
-    All, Clock, CountdownOverflowBehavior, DateHeaderTimer, EventLoopTimerState, FakeTimers,
-    ImmediateObject, TimeoutObject, TimeoutWarning,
+    All, Clock, CountdownOverflowBehavior, FakeTimers, ImmediateObject, TimeoutObject,
+    TimeoutWarning,
 };
 use crate::jsc_hooks::timer_all;
 
 impl All {
-    pub(crate) fn update_date_header_timer_if_necessary(
-        &self,
-        loop_: &UwsLoop,
-        vm: &VirtualMachine,
-    ) {
-        if loop_.should_enable_date_header_timer() {
-            if self.date_header_timer.event_loop_timer.state.get() != EventLoopTimerState::ACTIVE {
-                self.date_header_timer.enable(
-                    self,
-                    vm,
-                    // Be careful to avoid adding extra calls to bun.timespec.now()
-                    // when it's not needed.
-                    &Timespec::now(TimespecMockMode::ForceRealTime),
-                );
-            }
-        } else {
-            // don't un-schedule it here.
-            // it's better to wake up an extra 1 time after a second idle
-            // than to have to check a date potentially on every single HTTP request.
-        }
-    }
-
     fn warn_invalid_countdown(
         global_this: &JSGlobalObject,
         countdown: f64,
@@ -182,20 +159,20 @@ impl All {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         bun_jsc::mark_binding!();
         debug_assert!(!callback.is_empty() && !arguments.is_empty());
         let all = timer_all();
         let id = all.next_id();
 
         let wrapped_callback = callback.with_async_context_if_needed(cx.global());
-        Ok(ImmediateObject::init(
+        ImmediateObject::init(
             cx,
             id,
             wrapped_callback,
             arguments,
             all.fake_timers.clock_while_active(clock),
-        ))
+        )
     }
 
     pub(crate) fn set_timeout(
@@ -309,31 +286,6 @@ impl All {
     }
 }
 
-impl DateHeaderTimer {
-    /// Schedule the "Date" header timer.
-    ///
-    /// The logic handles two scenarios:
-    /// 1. If the timer was recently updated (< 1 second ago), just reschedule it
-    /// 2. If the timer is stale (> 1 second since last update), update the date
-    ///    immediately and reschedule
-    fn enable(&self, timers: &All, vm: &VirtualMachine, now: &Timespec) {
-        debug_assert!(self.event_loop_timer.state.get() != EventLoopTimerState::ACTIVE);
-
-        let last_update = self.event_loop_timer.next.get();
-        let elapsed = now.duration(&last_update).ms();
-
-        // If the last update was more than 1 second ago, the date is stale
-        if elapsed >= 1000 {
-            // Update the date immediately since it's stale
-            // updateDate() is an expensive function.
-            vm.uws_loop().update_date();
-
-            self.event_loop_timer.next.set(now.add_ms(1000));
-        }
-        timers.insert(&raw const self.event_loop_timer);
-    }
-}
-
 // ════════════════════════════════════════════════════════════════════════════
 // C-ABI export thunks
 // ════════════════════════════════════════════════════════════════════════════
@@ -352,7 +304,12 @@ pub(crate) fn set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Real)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Real,
+    ))
 }
 
 // HOST_EXPORT(Bun__FakeTimers__setImmediate, c)
@@ -362,7 +319,12 @@ pub(crate) fn fake_set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Fake)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Fake,
+    ))
 }
 
 // HOST_EXPORT(Bun__Timer__sleep, c)
@@ -563,6 +525,14 @@ pub(crate) mod internal_bindings {
     /// Unlike `Date.now()` and `performance.now()`, this ignores bun:test's fake timers.
     pub(crate) fn monotonic_now_ms() -> f64 {
         Timespec::now(TimespecMockMode::ForceRealTime).ms() as f64
+    }
+
+    pub(crate) fn set_cron_clock(ms: Option<f64>) -> f64 {
+        match ms.filter(|ms| ms.is_finite()) {
+            Some(ms) => bun_core::mock_time::set_wall_ms(ms),
+            None => bun_core::mock_time::clear_wall(),
+        }
+        bun_core::time::milli_timestamp_allow_mocked_time()
     }
 
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.

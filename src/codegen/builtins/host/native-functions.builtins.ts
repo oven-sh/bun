@@ -126,7 +126,7 @@ const classesToldApart: Readonly<Record<string, readonly b.ClassName[]>> = {
   isDate: ["Date"],
   isMap: ["Map"],
   isMapIterator: ["MapIterator"],
-  isNativeError: ["Error"],
+  isNativeError: ["Error", "DOMException"],
   isNumberObject: ["Number"],
   isPromise: ["Promise"],
   isProxy: ["Proxy"],

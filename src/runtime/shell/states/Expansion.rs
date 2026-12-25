@@ -399,25 +399,12 @@ impl<'a> Expansion<'a> {
             pattern = Self::neutralize_glob_metachars(&me.current_out, &me.meta_offsets);
             cwd = interp.envs[me.base.shell].cwd().to_vec();
         }
-        let walker = match bun_glob::BunGlobWalkerZ::init_with_cwd(
+        let walker = bun_glob::BunGlobWalkerZ::init_with_cwd(
             &pattern,
             &cwd,
             bun_glob::walk::Options::default(),
             None,
-        ) {
-            Ok(Ok(w)) => w,
-            Ok(Err(e)) => {
-                interp.as_expansion_mut(this).state =
-                    ExpansionState::Err(Box::new(ShellErr::new_sys(&e)));
-                return Yield::Next(this);
-            }
-            Err(e) => {
-                interp.as_expansion_mut(this).state = ExpansionState::Err(Box::new(
-                    ShellErr::Custom(e.to_string().into_bytes().into()),
-                ));
-                return Yield::Next(this);
-            }
-        };
+        );
         ShellGlobTask::create_and_schedule(interp, this, walker);
         Yield::suspended()
     }

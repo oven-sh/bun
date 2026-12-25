@@ -1,0 +1,64 @@
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fault {
+    Raised,
+    NoMemory,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Item(usize);
+
+#[repr(C)]
+pub struct Host(u8);
+
+unsafe extern "C" {
+    safe fn host_run(host: &Host, f: Item, arg: Item) -> usize;
+    safe fn host_alloc(host: &Host) -> usize;
+    safe fn host_raise(host: &Host, error: Item);
+    safe fn host_take(host: &Host) -> usize;
+    safe fn host_stop(host: &Host) -> usize;
+}
+
+fn checked(host: &Host, bits: usize) -> Result<Item, Fault> {
+    if host.has_fault() { Err(Fault::Raised) } else { Ok(Item(bits)) }
+}
+
+impl Host {
+    pub fn run(&self, f: Item, arg: Item) -> Result<Item, Fault> {
+        checked(self, host_run(self, f, arg))
+    }
+    pub fn alloc(&self) -> Result<Item, Fault> {
+        checked(self, host_alloc(self))
+    }
+    pub fn settle(&self, f: Item) -> Result<Item, Fault> {
+        checked(self, host_run(self, f, f))
+    }
+    pub fn raise(&self, error: Item) -> Fault {
+        host_raise(self, error);
+        Fault::Raised
+    }
+    pub fn take_wrapper(&self) -> Item {
+        Item(host_take(self))
+    }
+    pub fn clear_fault(&self) {
+        host_take(self);
+    }
+    pub fn has_fault(&self) -> bool {
+        self.0 != 0
+    }
+    pub fn is_stopping(&self) -> bool {
+        host_stop(self) != 0
+    }
+}
+
+impl Item {
+    pub fn open(self) -> Option<Item> {
+        self.0.checked_sub(1).map(Item)
+    }
+    pub fn is_plain(self) -> bool {
+        self.0 % 2 == 0
+    }
+    pub fn text(self, host: &Host) -> Result<Item, Fault> {
+        host.run(self, self)
+    }
+}

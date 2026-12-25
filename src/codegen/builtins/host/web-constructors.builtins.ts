@@ -393,6 +393,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
   },
   // DOMException.rs: the message and a name that is no object are made strings of; of options that are an object `name` is read and made a string of, and `cause` is laid on the new object as it is.
   DOMException: {
+    namesDefinedOnNewInstances: ["cause", "stack", "line", "column", "sourceURL", "originalLine", "originalColumn"],
     call: refused,
     construct: [
       {
@@ -557,7 +558,7 @@ const describesMachine = (getter: b.TableType) =>
 const newAbortSignal = b.instance("AbortSignal").fresh;
 const listOfStrings = b.instance("Array").holding({ element: b.string });
 
-// src/jsc/bindings/JSStringDecoder.cpp. A decoder keeps the bytes of a character that is not complete yet.
+// src/runtime/node/StringDecoder.rs. A decoder keeps the bytes of a character that is not complete yet.
 const stateOfDecoder = ["ExternalState"];
 const decodersMadeByCallCell = "StringDecoder.madeByCall";
 // Nothing leads from the realm to the constructor, and it is no function with native code of its own, so a validated build takes it for native code that nothing describes: its operands are said to be handed over, which costs nothing where an encoding is a string.
@@ -606,7 +607,7 @@ export default b.declarations(
   ),
   // Called without `new` on another object, it puts a decoder on that object under a private name, where the methods find it, defines `encoding` and answers the object.
   b.class("node:string_decoder.StringDecoder", {
-    instanceCppClass: b.cppClass("WebCore::JSStringDecoder", "JSStringDecoder.h"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSStringDecoder", "GeneratedStringDecoder.h"),
     call: {
       this: b.any,
       args: { encoding: b.any.optional },
@@ -947,7 +948,7 @@ export default b.declarations(
   }),
   Object.entries({ write: 1, end: 1, text: 2 }).flatMap(([name, length]) =>
     b.extend(`node:string_decoder.StringDecoder.prototype.${name}`, {
-      functionObjectCode: { symbol: `WebCore::jsStringDecoderPrototypeFunction_${name}`, header: "JSStringDecoder.h" },
+      functionObjectCode: { symbol: `jsStringDecoderPrototypeFunction_${name}`, header: "GeneratedStringDecoder.h" },
       length,
     }),
   ),
@@ -984,7 +985,7 @@ export default b.declarations(
     throws: true,
     uses: {
       this: [
-        // Native code lays line, column, sourceURL and stack on it, which no `new DOMException()` has: it is not called fresh.
+        // The signal keeps the exception that native code makes: it is not called fresh.
         b.createdIn(b.instance("DOMException"), b.nativeCell(reasonsOfSignalsCell)),
         b.returnedFrom(reasonsOfSignalsCell),
       ],

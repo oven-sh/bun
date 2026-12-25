@@ -35,7 +35,8 @@ pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
 pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
-    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
+    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, may_name_lexical_binding,
+    parameter_properties,
 };
 pub use stretch::Stretch;
 pub(crate) use trimmable::Run;
@@ -1061,6 +1062,8 @@ bitflags::bitflags! {
         const CLASS_ELEMENT = 1 << 27;
         /// A function whose parameters and body a build has written in place of the program's: the output of the React Compiler.
         const REPLACED_BODY = 1 << 28;
+        /// A constant that a build has made of a variable, which nothing reads ahead of its declaration.
+        const INITIALIZED_FIRST = 1 << 29;
     }
 }
 
@@ -3261,6 +3264,12 @@ pub struct FileIn<S: Storage> {
     /// Each comment that begins with [`IGNORE_COMMENT_MARKER`], in order: where the marker starts and where the comment
     /// ends. They are kept where `comments` is dropped. The type checker doesn't read them.
     pub ignore_comments: S::Few<(u32, u32)>,
+    /// While a file that is compiled is parsed: the start and end of each string, template piece, regular expression and JSX
+    /// text, of each comment that begins with `<!--` or `-->`, and of each `<` that begins the type arguments of an
+    /// expression and each `await` and `yield` that is an operator. And where the first token behind the type of an `as` or
+    /// `satisfies` starts, as an empty range. Sorted.
+    /// See `bun_sema_parser::parse_for_compile_with_literals`.
+    pub literals: S::Few<(u32, u32)>,
     /// Every `//` and `/* */` comment, in order. Not a `#!` line. The HTML-like comments of a script (`<!--`, `-->`)
     /// are only included if the parser was asked to attach comments.
     pub comments: S::Nodes<Comment>,
@@ -4163,6 +4172,7 @@ macro_rules! file_in_storage {
             references: $few!($this.references),
             comment_directives: $few!($this.comment_directives),
             ignore_comments: $few!($this.ignore_comments),
+            literals: $few!($this.literals),
             comments: $long!($this.comments),
             mentioned: $long!($this.mentioned),
             with_bodies: $few!($this.with_bodies),
@@ -4319,6 +4329,7 @@ impl FileBuilder {
             references,
             comment_directives,
             ignore_comments,
+            literals,
             comments,
             mentioned,
             with_bodies,
@@ -4430,6 +4441,7 @@ impl FileBuilder {
         references.clear();
         comment_directives.clear();
         ignore_comments.clear();
+        literals.clear();
         comments.clear();
         mentioned.clear();
         with_bodies.clear();

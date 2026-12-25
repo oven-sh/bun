@@ -164,8 +164,7 @@ pub(crate) fn send_helper_primary<'a>(
         if let Some(callback) = callback
             && !ipc_data.close_event_sent.get()
         {
-            let _ = q
-                .callbacks
+            q.callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));
         }
         q.seq = seq.wrapping_add(1);
@@ -247,9 +246,7 @@ pub(crate) fn handle_internal_message_primary(
         if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
-                if q.callbacks.contains_key(&ack) {
-                    q.callbacks.swap_remove(&ack);
-                }
+                q.callbacks.swap_remove(&ack);
                 cb.zip(q.worker.get())
             });
             if let Some((cb, worker)) = entry {

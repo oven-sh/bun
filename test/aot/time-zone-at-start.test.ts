@@ -27,7 +27,7 @@ describe.concurrent("an executable starts in the time zone that bun run starts i
         const expected = { stdout: zone, stderr: "", exitCode: 0 };
         expect(await run([bunExe(), "run", "main.mjs"], cwd, env)).toEqual(expected);
         const built = await run(
-          [bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", executable],
+          [bunExe(), "build", "--compile", "--aot", "--compile-autoload-dotenv", "main.mjs", "--outfile", executable],
           cwd,
           bunEnv,
         );

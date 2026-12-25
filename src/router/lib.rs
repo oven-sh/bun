@@ -37,8 +37,6 @@ use bun_resolver::DirInfoRef;
 use bun_resolver::fs as Fs;
 use bun_resolver::fs::FileSystem;
 
-type CoreError = crate::Error;
-
 use bun_collections::index_sort;
 use bun_ptr::Interned;
 
@@ -75,15 +73,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn init(config: RouteConfig) -> Result<Router, CoreError> {
-        Ok(Router {
+    pub fn init(config: RouteConfig) -> Router {
+        Router {
             routes: Routes {
                 static_: StringHashMap::new(),
                 ..Routes::default()
             },
             loaded_routes: false,
             config,
-        })
+        }
     }
 
     pub fn get_entry_points(&self) -> &[&'static [u8]] {
@@ -102,14 +100,13 @@ impl Router {
         root_dir_info: &DirInfo,
         resolver: &mut R,
         base_dir: &[u8],
-    ) -> Result<(), CoreError> {
+    ) {
         if self.loaded_routes {
-            return Ok(());
+            return;
         }
         self.routes =
             RouteLoader::load_all(self.config.clone(), log, resolver, root_dir_info, base_dir);
         self.loaded_routes = true;
-        Ok(())
     }
 }
 
@@ -123,11 +120,10 @@ struct RouteIndexList {
 }
 
 impl RouteIndexList {
-    pub(crate) fn set_capacity(&mut self, cap: usize) -> Result<(), CoreError> {
+    pub(crate) fn set_capacity(&mut self, cap: usize) {
         self.route.reserve_exact(cap);
         self.name.reserve_exact(cap);
         self.filepath.reserve_exact(cap);
-        Ok(())
     }
     fn push(&mut self, route: Route) {
         self.route.push(route);
@@ -413,9 +409,7 @@ impl<'a> RouteLoader<'a> {
         index_sort::sort_slice_unstable_by(&mut this.all_routes, sorter::sort_by_name_cmp);
 
         let mut route_list = RouteIndexList::default();
-        route_list
-            .set_capacity(this.all_routes.len())
-            .expect("unreachable");
+        route_list.set_capacity(this.all_routes.len());
 
         let mut dynamic_start: Option<usize> = None;
         let mut index_id: Option<usize> = None;
@@ -697,8 +691,9 @@ impl Route {
         };
 
         // The closure runs under the per-entry mutex, like every other write to a cached `Entry`.
-        let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
-            let abs_path = entry.build_abs_path().ok_or(())?;
+        let mut fd_path_buf = bun_paths::path_buffer_pool::get();
+        let entry_abs_path = entry.abs_path_or_try_fill(|| {
+            let abs_path = entry.build_abs_path()?;
             let opened;
             let fd = if let Some(cached) = entry.fd().unwrap_valid() {
                 cached
@@ -715,16 +710,15 @@ impl Route {
                                 bun_core::coreutils_error_map::Described(err.name()),
                             ),
                         );
-                        return Err(());
+                        return None;
                     }
                 }
                 FileSystem::set_max_fd(opened.handle().native());
                 opened.handle()
             };
 
-            let mut fd_path_buf = bun_paths::path_buffer_pool::get();
-            let _abs = match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
-                Ok(p) => &p[..],
+            match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
+                Ok(p) => Some(&p[..]),
                 Err(err) => {
                     log.add_error_fmt(
                         None,
@@ -735,19 +729,10 @@ impl Route {
                             bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
-                    return Err(());
+                    None
                 }
-            };
-
-            Ok(Interned::from_static(
-                FileSystem::get()
-                    .dirname_store()
-                    .append(_abs)
-                    .unwrap_or_oom(),
-            ))
-        }) else {
-            return None;
-        };
+            }
+        })?;
         let abs_path = match bun_paths::to_portable(entry_abs_path.as_bytes()) {
             Cow::Borrowed(path) => path,
             Cow::Owned(path) => (FileSystem::get().dirname_store())

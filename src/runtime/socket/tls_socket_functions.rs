@@ -216,7 +216,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ssl.peer_certificate() {
-            Some(cert) => X509::to_js_object(cert, cx.global()),
+            Some(cert) => Ok(X509::to_js_object(cert, cx.global())),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -227,7 +227,10 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
+            Some(cert) => Ok(X509::to_js_object(
+                boringssl::OwnedX509::retain(cert),
+                cx.global(),
+            )),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -400,11 +403,20 @@ impl Members<'_> {
     }
 
     fn get_tls_finished_message(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        self.finished_message(cx, ffi::SSL_get_finished)
+    }
+
+    /// `get_finished` is `SSL_get_finished` or `SSL_get_peer_finished`.
+    fn finished_message(
+        &self,
+        cx: &mut JsScope<'_>,
+        get_finished: unsafe extern "C" fn(*const boringssl::SSL, *mut c_void, usize) -> usize,
+    ) -> JsResult<JSValue> {
         let global = cx.global();
         let Some(ssl_ptr) = self.tls_socket().ssl() else {
             return Ok(JSValue::UNDEFINED);
         };
-        // We cannot just pass nullptr to SSL_get_finished()
+        // We cannot just pass nullptr to get_finished()
         // because it would further be propagated to memcpy(),
         // where the standard requirements as described in ISO/IEC 9899:2011
         // sections 7.21.2.1, 7.21.1.2, and 7.1.4, would be violated.
@@ -412,7 +424,7 @@ impl Members<'_> {
         let mut dummy: [u8; 1] = [0; 1];
         // SAFETY: ssl_ptr is a live *mut SSL; dummy is a valid 1-byte writable buffer.
         let size = unsafe {
-            ffi::SSL_get_finished(
+            get_finished(
                 ssl_ptr,
                 dummy.as_mut_ptr().cast::<c_void>(),
                 core::mem::size_of_val(&dummy),
@@ -427,7 +439,7 @@ impl Members<'_> {
         let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr.cast::<c_void>();
 
         // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr points to a buffer_size-byte JS ArrayBuffer kept alive on the stack.
-        let result_size = unsafe { ffi::SSL_get_finished(ssl_ptr, buffer_ptr, buffer_size) };
+        let result_size = unsafe { get_finished(ssl_ptr, buffer_ptr, buffer_size) };
         debug_assert!(result_size == size);
         Ok(buffer)
     }
@@ -563,36 +575,7 @@ impl Members<'_> {
     }
 
     fn get_tls_peer_finished_message(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
-        let Some(ssl_ptr) = self.tls_socket().ssl() else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        // We cannot just pass nullptr to SSL_get_peer_finished()
-        // because it would further be propagated to memcpy(),
-        // where the standard requirements as described in ISO/IEC 9899:2011
-        // sections 7.21.2.1, 7.21.1.2, and 7.1.4, would be violated.
-        // Thus, we use a dummy byte.
-        let mut dummy: [u8; 1] = [0; 1];
-        // SAFETY: ssl_ptr is a live *mut SSL; dummy is a valid 1-byte writable buffer.
-        let size = unsafe {
-            ffi::SSL_get_peer_finished(
-                ssl_ptr,
-                dummy.as_mut_ptr().cast::<c_void>(),
-                core::mem::size_of_val(&dummy),
-            )
-        };
-        if size == 0 {
-            return Ok(JSValue::UNDEFINED);
-        }
-
-        let buffer_size = size;
-        let buffer = JSValue::create_buffer_from_length(global, buffer_size)?;
-        let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr.cast::<c_void>();
-
-        // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr points to a buffer_size-byte JS ArrayBuffer kept alive on the stack.
-        let result_size = unsafe { ffi::SSL_get_peer_finished(ssl_ptr, buffer_ptr, buffer_size) };
-        debug_assert!(result_size == size);
-        Ok(buffer)
+        self.finished_message(cx, ffi::SSL_get_peer_finished)
     }
 
     /// `tlsSocket.setKeyCert(secureContext)` - serve this connection's identity

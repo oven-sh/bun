@@ -4,7 +4,7 @@
 #   bun run rust:mordant --lower-baseline
 # Regenerate after changing a lint:
 #   bun run rust:mordant:baseline
-baseline = "mordant-baseline.toml"
+baseline = "mordant-baseline"
 # About 5 KB of machine code.
 copied-code-min-statements = 1000
 validator-resource-errors = ["bun_alloc::AllocError", "bun_sys::Error", "bun_errno::SystemErrno"]
@@ -22,12 +22,19 @@ lock-methods = ["threading::Mutex::lock"]
 unlock-methods = ["threading::Mutex::unlock"]
 # Nothing outside this repo links these crates.
 closed-workspace = true
+# Release builds embed the zstd twin of what it is given.
+compressing-macros = ["embed_compressed"]
 # Hold a value the way `Cell` does.
-cell-types = ["JsCell", "RacyCell"]
+cell-types = ["JsCell", "RacyCell", "AtomicCell"]
 # Stores each field in an array of its own.
 column-types = ["MultiArrayList"]
+# `bun bake` and macros have VMs of their own, and a file that calls a macro is not cached.
+# The AOT tests hand objects from one file to the next through `Bun.s3`.
+fields-left-out-on-purpose = ["VirtualMachine::bake_*", "VirtualMachine::macros", "Features::no_macros", "RareData::s3_default_client"]
 # Empty without debug assertions.
 debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*", "DebugOnlyDisabler::*"]
+# Compute a result from the bytes that they are given, and nothing else.
+pure-functions = ["highway_index_of*", "highway_last_index_of*", "highway_mem*", "highway_contains*", "simdutf__validate*", "memcmp", "memchr", "memmem", "strlen"]
 # Words of this code base that come in twos: a bool named after one hides the other.
 opposite-names = ["(import)/require", "(esm)/cjs", "(esm)/(commonjs)", "(javascript)/typescript", "(js)/(ts)", "latin1/utf16", "prettier/oxfmt", "eslint/oxlint", "jest/vitest", "(module)/(script)", "(call)/(construct)", "(call)/(new)", "(truthy)/(falsy)", "(fulfilled)/(rejected)", "(extends)/(implements)"]
 # Below this, two modules that have nothing else in common would share a one-liner.
@@ -87,6 +94,7 @@ reentry-points = [
     "JSC__JSObject__copyEnumerableProperties", "JSC__JSObject__forEachWithIteratorMethod",
     "JSC__JSObject__iteratorMethod", "JSC__JSObject__valueOfIteratorResult",
     "JSC__JSObject__isOwnEnumerable", "JSC__JSObject__own*", "JSC__JSObject__prototype",
+    "JSC__JSObject__defineOwnByBuiltinName",
     "JSC__JSObject__setProperty", "JSC__ErrorInstance__materialize",
     "Bun__CommonStringsForRust__getProperty", "Bun__JSArray__collectBufferSpans",
     "Bun__JSPropertyIterator__create", "Bun__JSPropertyIterator__getNameAndValue",
@@ -145,6 +153,40 @@ foreign-callback-runners = [
     "Bun__AOT__compile", "uws_res_cork", "uws_h2_res_cork", "uws_h3_res_cork", "sk_pop_free_ex",
     "EnumResource*", "InitOnceExecuteOnce", "CopyFileExW",
 ]
+# The integer readers and writers of the on-disk formats.
+encoders = ["write_int_le"]
+decoders = ["read_int_le"]
+# A file descriptor is `Copy` and has no destructor.
+handle-types = ["util::Fd"]
+# The system calls that make a descriptor, and the owners that can give up what they hold.
+acquire-fns = [
+    "posix_impl::open*", "posix_impl::dup", "posix_impl::dup_at_least", "posix_impl::pipe", "posix_impl::socketpair*",
+    "posix_impl::pidfd_open", "posix_impl::memfd_create", "windows_impl::open*", "windows_impl::dup", "windows_impl::pipe",
+    "bun_sys::open*", "beneath::openat", "bun_sys::kqueue", "bun_sys::eventfd", "net::socket", "windows::fs::open",
+    "File::into_raw", "Dir::into_raw", "CloseOnDrop::into_raw", "RefPtr::into_raw", "RefPtr::into_non_null",
+    "AliasableBox::into_raw", "AliasableBox::into_non_null",
+]
+# What closes a descriptor, gives a reference back, or hands it to a value with a destructor.
+release-fns = [
+    "FdExt::close*", "posix_impl::close", "windows_impl::close", "Closer::close", "CloseHandle", "NtClose", "closesocket",
+    "safe_libc::close", "RefCount::deref", "ThreadSafeRefCount::deref", "CellRefCounted::deref", "AnyRefCounted::rc_deref",
+    "RefPtr::from_raw",
+]
+# System calls, but for the ones that keep a pointer for later.
+borrow-fns = [
+    "libc::**", "ntdll::*", "kernel32::*", "ws2_32::*", "safe_libc::*", "linux_syscall::*", "!close", "!epoll_ctl", "!kevent*",
+    "!putenv", "!munmap", "!CreateThread", "!TlsSetValue", "!PostQueuedCompletionStatus", "!RegisterWaitForSingleObject",
+    "!LocalFree", "!HeapFree", "!VirtualFree", "!FindClose", "!pthread_*", "!sigaltstack",
+]
+# What makes a promise that can be rejected.
+promise-fns = ["JSPromise::create", "JSPromise::rejected_promise*", "js_promise::Strong::init"]
+# What keeps a rejection from being reported as unhandled.
+promise-handled-fns = ["JSPromise::set_handled", "AnyPromise::set_handled"]
+# What ends the wait of whoever awaits a promise.
+settle-fns = [
+    "JSPromise::resolve", "JSPromise::reject", "JSPromise::settle", "js_promise::Strong::resolve", "js_promise::Strong::reject*",
+    "js_promise::Strong::settle", "AnyPromise::resolve", "AnyPromise::reject*",
+]
 # Lints this repo has decided not to act on. Everything else in the pack is
 # on; add a lint here only with a reason.
 disabled = [
@@ -178,3 +220,73 @@ to = ["us_dispatch_handshake", "us_dispatch_close"]
 [[mordant.foreign-calls]]
 from = ["us_ssl_flush_pending_events"]
 to = ["us_dispatch_tls_event"]
+
+# The next test file gets a new realm, so no handle to the old one may stay.
+[[mordant.full-resets]]
+by = ["VirtualMachine::swap_global_for_test_isolation"]
+of = ["VirtualMachine", "RareData"]
+holding = ["strong::Strong", "strong::Optional"]
+
+# `JsError::Thrown` says that the VM holds an exception.
+[[mordant.pending-errors]]
+variants = ["bun_core::JsError::Thrown"]
+# What `From<JsError>` makes of it.
+converted-to = ["JSError", "JsError", "OsError::Js", "structured_clone::Failure::Thrown"]
+# Take or clear the exception.
+taken-by = [
+    "JSGlobalObject::take_exception", "JSGlobalObject::take_error",
+    "JSGlobalObject::try_take_exception", "JSGlobalObject::clear_exception*",
+    "TopExceptionScope::clear_exception*", "Bun__GlobalObject__clearExceptionsForExit",
+    "WebCore__reportException", "ExpectDeferred__takeThrown",
+]
+# Ask whether there is one.
+tested-by = [
+    "JSGlobalObject::has_exception", "TopExceptionScope::exception*", "Bun__RETURN_IF_EXCEPTION",
+    "TopExceptionScope::err_for_pending", "top_exception_scope::thrown",
+]
+# Throw over the one that is pending.
+raised-by = ["JSC__VM__throwError", "JSGlobalObject__throw*"]
+# Return early, or run only callbacks that do, with an exception pending.
+tolerated-by = [
+    "EventLoop::drain_microtasks*", "EventLoop::maybe_drain_microtasks", "EventLoop::exit*",
+    "JSGlobalObject::handle_rejected_promises", "us_socket_*", "us_connecting_socket_close",
+    "us_udp_socket_close", "us_quic_*", "uws_*",
+]
+# C++ that passes one of these checks for an exception after the call.
+known-to = ["GlobalRef", "VirtualMachine", "NapiEnv", "CallFrame"]
+# Converting such a value runs no script.
+plain-tested-by = [
+    "JSValue::is_string_literal", "JSValue::is_number", "JSValue::is_primitive",
+    "JSValue::is_big_int",
+]
+# Fail only for a termination.
+shutdown-fails = [
+    "JSPromise::resolve", "JSPromise::reject*", "JSPromise::settle*", "AnyPromise::resolve",
+    "AnyPromise::reject*", "JSGlobalObject::handle_rejected_promises",
+    "assert_no_exception_except_termination", "Stopped::throw", "JsHeap::check_termination",
+    "Process__dispatchOnBeforeExit",
+]
+# Ask whether the VM is stopping.
+shutdown-tested-by = [
+    "JSGlobalObject::has_pending_termination_exception", "!VirtualMachine::script_allowed",
+    "VirtualMachine::is_shutting_down", "VirtualMachine::script_execution_status",
+    "VM::execution_forbidden", "JSValue::is_termination_exception",
+    "JsHeap::has_pending_termination", "WebWorker::has_requested_terminate",
+]
+# Return the `JSC::Exception` cell, which is not a JavaScript value.
+wrapper-from = ["JSGlobalObject::take_exception", "JSGlobalObject::try_take_exception"]
+# Get the thrown value out of the cell, or find nothing in it.
+wrapper-opened-by = [
+    "JSValue::to_error", "JSValue::is_exception", "JSValue::as_exception",
+    "!JSValue::as_any_promise", "!JSValue::as_promise", "!JSValue::is_empty*",
+    "!JSValue::is_undefined*",
+]
+# Hand their arguments to script or to an addon.
+wrapper-hidden-from = [
+    "JSValue::call", "JSValue::call_for_running_script", "JSValue::call_next_tick*", "JSValue::put",
+    "napi_value::create", "JSGlobalObject::queue_microtask*",
+    "JSGlobalObject::create_aggregate_error", "JSPromise::resolve", "AnyPromise::resolve",
+    "!VirtualMachine::uncaught_exception", "!VirtualMachine::run_error_handler",
+    "!VirtualMachine::print_error*", "!JSGlobalObject::throw_value", "!JSPromise::reject*",
+    "!Formatter::format", "!Formatter::print_as", "!console_object::format2",
+]

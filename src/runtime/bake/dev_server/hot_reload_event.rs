@@ -69,16 +69,15 @@ impl HotReloadEvent {
                         let source_file_path = dev.graphs.abs_path(dep.source_file);
                         it = dep.next;
 
-                        let resolved = dev
-                            .server_transpiler
-                            .resolver
-                            .resolve(
-                                bun_paths::dirname_or_root(source_file_path),
-                                &dep.specifier,
-                                // Like an import statement, but it takes a path.
-                                bun_ast::ImportKind::EntryPointBuild,
-                            )
-                            .is_ok();
+                        let resolver = match (dep.resolved_in, &mut dev.ssr_transpiler) {
+                            (Graph::Client, _) => &mut dev.client_transpiler.resolver,
+                            (Graph::Ssr, Some(ssr)) => &mut ssr.resolver,
+                            _ => &mut dev.server_transpiler.resolver,
+                        };
+                        let source_dir = bun_paths::dirname_or_root(source_file_path);
+                        let kind = dep.kind;
+                        resolver.bust_dir_cache_of_new_package(source_dir, &dep.specifier, kind);
+                        let resolved = resolver.resolve(source_dir, &dep.specifier, kind).is_ok();
 
                         if resolved {
                             // this resolution result is not preserved as passing it
@@ -108,24 +107,20 @@ impl HotReloadEvent {
 
         let mut rest_extra: &[u8] = &self.extra_files;
         while let Some(str_idx) = bun_core::strings::index_of_char_usize(rest_extra, 0) {
-            bun_core::handle_oom(self.files.put(&rest_extra[0..str_idx as usize], ()));
+            self.files.put(&rest_extra[0..str_idx as usize], ());
             rest_extra = &rest_extra[str_idx as usize + 1..];
         }
         if !rest_extra.is_empty() {
-            bun_core::handle_oom(self.files.put(rest_extra, ()));
+            self.files.put(rest_extra, ());
         }
 
         let changed_file_paths = self.files.keys();
-        bun_core::handle_oom(
-            dev.graphs
-                .server
-                .invalidate(changed_file_paths, entry_points),
-        );
-        bun_core::handle_oom(
-            dev.graphs
-                .client
-                .invalidate(changed_file_paths, entry_points),
-        );
+        dev.graphs
+            .server
+            .invalidate(changed_file_paths, entry_points);
+        dev.graphs
+            .client
+            .invalidate(changed_file_paths, entry_points);
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");
@@ -156,7 +151,7 @@ impl HotReloadEvent {
                     continue;
                 };
                 if file.file_kind() == FileKind::Css {
-                    bun_core::handle_oom(entry_points.append_css(abs_path));
+                    entry_points.append_css(abs_path);
                 }
             }
         }
@@ -237,7 +232,7 @@ impl PendingReloadEvent {
         match &mut dev.testing_batch_events {
             TestingBatchEvents::Disabled => {}
             TestingBatchEvents::Enabled(ev) | TestingBatchEvents::ReleaseAfterBundle(ev) => {
-                bun_core::handle_oom(ev.append(&entry_points));
+                ev.append(&entry_points);
                 dev.publish(
                     HmrTopic::TestingWatchSynchronization,
                     &[MessageId::TestingWatchSynchronization.char(), 1],

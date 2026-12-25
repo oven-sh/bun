@@ -202,7 +202,6 @@ pub mod semver_string {
     use core::cmp::Ordering;
     use core::fmt;
 
-    use bun_alloc::AllocError;
     use bun_collections::HashMap;
     use bun_collections::zig_hash_map::MapEntry;
     use bun_core::strings;
@@ -408,8 +407,8 @@ pub mod semver_string {
             }
         }
 
-        pub fn init_append_if_needed(buf: &mut Vec<u8>, in_: &[u8]) -> Result<String, AllocError> {
-            Ok(match in_.len() {
+        pub fn init_append_if_needed(buf: &mut Vec<u8>, in_: &[u8]) -> String {
+            match in_.len() {
                 0 => String::default(),
                 1 => String {
                     bytes: [in_[0], 0, 0, 0, 0, 0, 0, 0],
@@ -438,7 +437,7 @@ pub mod semver_string {
                     // This should only happen for non-ascii strings that are exactly 8 bytes.
                     // so that's an edge-case
                     if in_[Self::MAX_INLINE_LEN - 1] >= 128 {
-                        Self::init_append(buf, in_)?
+                        Self::init_append(buf, in_)
                     } else {
                         String {
                             bytes: [
@@ -448,21 +447,19 @@ pub mod semver_string {
                     }
                 }
 
-                _ => Self::init_append(buf, in_)?,
-            })
+                _ => Self::init_append(buf, in_),
+            }
         }
 
-        pub(crate) fn init_append(buf: &mut Vec<u8>, in_: &[u8]) -> Result<String, AllocError> {
-            // Vec::extend_from_slice
-            // panics on OOM under the global mimalloc allocator instead of returning an error.
+        pub(crate) fn init_append(buf: &mut Vec<u8>, in_: &[u8]) -> String {
             buf.extend_from_slice(in_);
             let items = buf.as_slice();
             let in_buf = &items[items.len() - in_.len()..];
             let ptr_bits: u64 = Pointer::init(items, in_buf).to_bits();
             let packed: u64 = (ptr_bits & MAX_ADDRESSABLE_SPACE_MASK) | (1u64 << 63);
-            Ok(String {
+            String {
                 bytes: packed.to_ne_bytes(),
-            })
+            }
         }
 
         #[inline]
@@ -555,17 +552,17 @@ pub mod semver_string {
     }
 
     impl<'a> Buf<'a> {
-        pub fn append(&mut self, str: &[u8]) -> Result<String, AllocError> {
+        pub fn append(&mut self, str: &[u8]) -> String {
             if String::can_inline(str) {
-                return Ok(String::init_inline(str));
+                return String::init_inline(str);
             }
 
             self.append_with_hash(str, Builder::string_hash(str))
         }
 
-        pub fn append_with_hash(&mut self, str: &[u8], hash: u64) -> Result<String, AllocError> {
+        pub fn append_with_hash(&mut self, str: &[u8], hash: u64) -> String {
             if String::can_inline(str) {
-                return Ok(String::init_inline(str));
+                return String::init_inline(str);
             }
 
             match self.pool.entry(hash) {
@@ -573,27 +570,23 @@ pub mod semver_string {
                     // Equal hashes don't mean equal strings, so the second string isn't added to
                     // the pool.
                     if strings::eql(entry.get().slice(self.bytes), str) {
-                        return Ok(*entry.get());
+                        return *entry.get();
                     }
                     String::init_append(self.bytes, str)
                 }
-                MapEntry::Vacant(entry) => Ok(*entry.insert(String::init_append(self.bytes, str)?)),
+                MapEntry::Vacant(entry) => *entry.insert(String::init_append(self.bytes, str)),
             }
         }
 
-        pub fn append_external(&mut self, str: &[u8]) -> Result<ExternalString, AllocError> {
+        pub fn append_external(&mut self, str: &[u8]) -> ExternalString {
             self.append_external_with_hash(str, Builder::string_hash(str))
         }
 
-        pub fn append_external_with_hash(
-            &mut self,
-            str: &[u8],
-            hash: u64,
-        ) -> Result<ExternalString, AllocError> {
-            Ok(ExternalString {
-                value: self.append_with_hash(str, hash)?,
+        pub fn append_external_with_hash(&mut self, str: &[u8], hash: u64) -> ExternalString {
+            ExternalString {
+                value: self.append_with_hash(str, hash),
                 hash,
-            })
+            }
         }
     }
 
@@ -799,7 +792,7 @@ pub mod semver_string {
         /// Pre-reserve so `n` entries
         /// fit without rehash.
         #[inline]
-        pub fn ensure_total_capacity(&mut self, n: usize) -> Result<(), AllocError> {
+        pub fn ensure_total_capacity(&mut self, n: usize) {
             self.map.ensure_total_capacity(n)
         }
     }
@@ -853,11 +846,10 @@ pub mod semver_string {
             }
         }
 
-        pub fn allocate(&mut self) -> Result<(), AllocError> {
+        pub fn allocate(&mut self) {
             // PERF: zeroed Box<[u8]> here — profile if hot.
             let ptr_ = vec![0u8; self.cap].into_boxed_slice();
             self.ptr = Some(ptr_);
-            Ok(())
         }
 
         pub fn append<T: BuilderStringType>(&mut self, slice_: &[u8]) -> T {
@@ -941,7 +933,7 @@ mod tests {
         let mut builder = Builder::default();
         builder.count(s);
         assert_eq!(builder.cap, 8);
-        builder.allocate().unwrap();
+        builder.allocate();
         let out: String = builder.append::<String>(s);
         assert_eq!(builder.len, 8);
         assert_eq!(out.slice(builder.allocated_slice()), s);

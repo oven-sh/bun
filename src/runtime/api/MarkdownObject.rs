@@ -8,8 +8,7 @@ use bun_core::StackCheck;
 use bun_jsc::bindgen::{JsBytes, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, PinnedArrayBuffer, RangeErrorOptions,
-    StringJsc as _,
+    JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, RangeErrorOptions, StringJsc as _,
 };
 // Note: the `bun_md` crate's lib.rs is a
 // thin mod-decl shim, so alias the `root` module (which re-exports BlockType,
@@ -145,22 +144,6 @@ fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<
     }
 }
 
-/// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
-fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<PinnedArrayBuffer>> {
-    let StringOrBuffer::Buffer(buffer) = input else {
-        return Ok(None);
-    };
-    let value = buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
-        && pinned.copy_for_call_if_freeable_while_pinned()
-    {
-        return Ok(Some(pinned));
-    }
-    Err(global.throw_out_of_memory())
-}
-
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:
 /// shrink the parser's block-metadata cap so its `TooManyBlocks` error is
 /// testable without 4 GiB of input. Returns the previous limit.
@@ -186,9 +169,10 @@ pub(crate) fn ansi<'a>(
         image_base_dir: None,
     };
 
-    let input = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let input = input.get_or_copy_if_buffer(&cx.heap)?;
     let input_len = input.len();
-    match md::render_to_ansi(input, md::Options::TERMINAL, theme) {
+    match md::render_to_ansi(&input, md::Options::TERMINAL, theme) {
         Ok(Some(r)) => Ok(r),
         Ok(None) => {
             // The parser can only return null via JSError
@@ -205,9 +189,10 @@ pub(crate) fn html<'a>(
     input: JsBytes<'a>,
     options: Option<&MarkdownOptions>,
 ) -> JsResult<Box<[u8]>> {
-    let input = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let input = input.get_or_copy_if_buffer(&cx.heap)?;
     let input_len = input.len();
-    md::render_to_html_with_options(input, parser_options!(options))
+    md::render_to_html_with_options(&input, parser_options!(options))
         .map_err(|err| parser_err_to_js(cx.global(), err, input_len))
 }
 
@@ -236,19 +221,12 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let pinned = pin(global_this, &buffer)?;
-    let input: &[u8] = match &pinned {
-        Some(p) => p.slice(),
-        None => buffer.slice(),
-    };
+    let input = buffer.slice();
 
     let options = parser_options!(options);
 
     // Create JS callback renderer
-    let mut js_renderer = match JsCallbackRenderer::init(global_this, input, options.heading_ids) {
-        Ok(r) => r,
-        Err(_) => return Err(global_this.throw_out_of_memory()),
-    };
+    let mut js_renderer = JsCallbackRenderer::init(global_this, input, options.heading_ids);
 
     if let Some(callbacks) = callbacks {
         js_renderer.extract_callbacks(callbacks);
@@ -321,11 +299,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let pinned = pin(global_this, &buffer)?;
-    let input: &[u8] = match &pinned {
-        Some(p) => p.slice(),
-        None => buffer.slice(),
-    };
+    let input = buffer.slice();
 
     let mut renderer = match ParseRenderer::init(
         global_this,
@@ -676,7 +650,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props_count += 1;
                     }
@@ -724,7 +698,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
                     }
@@ -1062,7 +1036,7 @@ impl<'a> JsCallbackRenderer<'a> {
         global_object: &'a JSGlobalObject,
         src_text: &'a [u8],
         heading_ids: bool,
-    ) -> Result<JsCallbackRenderer<'a>, bun_alloc::AllocError> {
+    ) -> JsCallbackRenderer<'a> {
         let mut self_ = JsCallbackRenderer {
             global_object,
             src_text,
@@ -1074,7 +1048,7 @@ impl<'a> JsCallbackRenderer<'a> {
             stack_check: StackCheck::init(),
         };
         self_.push_entry(CallbackStackEntry::default(), true);
-        Ok(self_)
+        self_
     }
 
     fn extract_callbacks(&mut self, callbacks: &RenderCallbacks<'_>) {
@@ -1145,11 +1119,10 @@ impl<'a> JsCallbackRenderer<'a> {
         Some(entry)
     }
 
-    fn append_output(&mut self, data: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn append_output(&mut self, data: &[u8]) {
         if let Some(&i) = self.collecting.last() {
             self.stack[i].buffer.extend_from_slice(data);
         }
-        Ok(())
     }
 
     fn pop_and_callback(&mut self, callback: JSValue, meta: Option<JSValue>) -> JsResult<()> {
@@ -1158,7 +1131,7 @@ impl<'a> JsCallbackRenderer<'a> {
         };
         if callback.is_empty() {
             // Empty unless the parser's enter/leave events were unbalanced (#39496).
-            self.append_output(&entry.buffer)?;
+            self.append_output(&entry.buffer);
             return Ok(());
         }
 
@@ -1181,7 +1154,7 @@ impl<'a> JsCallbackRenderer<'a> {
             return Ok(()); // callback returned null/undefined → omit element
         }
         let slice = result.to_utf8(self.global_object)?;
-        self.append_output(slice.slice())?;
+        self.append_output(slice.slice());
         Ok(())
     }
 
@@ -1313,15 +1286,15 @@ impl<'a> JsCallbackRenderer<'a> {
         self.heading_tracker.track_text(text_type, content);
 
         match text_type {
-            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD")?,
-            md::TextType::Br => self.append_output(b"\n")?,
-            md::TextType::Softbr => self.append_output(b"\n")?,
+            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD"),
+            md::TextType::Br => self.append_output(b"\n"),
+            md::TextType::Softbr => self.append_output(b"\n"),
             md::TextType::Entity => self.decode_and_append_entity(content)?,
             _ => {
                 if !self.callbacks.text.is_empty() {
                     self.call_text_callback(content)?;
                 } else {
-                    self.append_output(content)?;
+                    self.append_output(content);
                 }
             }
         }
@@ -1343,7 +1316,7 @@ impl<'a> JsCallbackRenderer<'a> {
                 .call(self.global_object, JSValue::UNDEFINED, &[text_js])?;
         if !result.is_undefined_or_null() {
             let slice = result.to_utf8(self.global_object)?;
-            self.append_output(slice.slice())?;
+            self.append_output(slice.slice());
         }
         Ok(())
     }
@@ -1363,7 +1336,7 @@ impl<'a> JsCallbackRenderer<'a> {
         if !self.callbacks.text.is_empty() {
             self.call_text_callback(content)
         } else {
-            self.append_output(content)?;
+            self.append_output(content);
             Ok(())
         }
     }
@@ -1460,7 +1433,7 @@ impl<'a> JsCallbackRenderer<'a> {
             }
             md::BlockType::Code => {
                 if flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, data);
+                    let lang = md::helpers::extract_language(self.src_text, data);
                     if !lang.is_empty() {
                         let obj = JSValue::create_empty_object(g, 1);
                         obj.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
@@ -1549,22 +1522,6 @@ impl<'a> JsCallbackRenderer<'a> {
             _ => Ok(None),
         }
     }
-}
-
-/// Slice the language token out of a fenced-code info string.
-fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
-    let mut lang_end = info_beg;
-    while (lang_end as usize) < src_text.len() {
-        let c = src_text[lang_end as usize];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break;
-        }
-        lang_end += 1;
-    }
-    if lang_end > info_beg {
-        return &src_text[info_beg as usize..lang_end as usize];
-    }
-    b""
 }
 
 /// Cached tag string indices — must match `BunMarkdownTagStrings.h`.

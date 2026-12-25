@@ -130,10 +130,7 @@ pub fn strip_bin_dirs(path: &[u8]) -> Vec<u8> {
 /// fault-around windows the startup/dot benches page in (belt-and-suspenders
 /// alongside `startup.order` regen — survives mangling-hash drift).
 #[cold]
-pub fn replace_package_manager_run(
-    copy_script: &mut Vec<u8>,
-    script: &[u8],
-) -> Result<(), crate::Error> {
+pub fn replace_package_manager_run(copy_script: &mut Vec<u8>, script: &[u8]) {
     use bun_core::strings;
 
     #[inline]
@@ -256,8 +253,6 @@ pub fn replace_package_manager_run(
         copy_script.push(script[entry_i]);
         entry_i += 1;
     }
-
-    Ok(())
 }
 
 /// npm takes `-w` / `--workspaces` anywhere, `bun run` only in front. Returns the `args` consumed.
@@ -590,7 +585,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             .expect("script present");
 
         let mut copy_script: Vec<u8> = Vec::with_capacity(original_script.len() + 1);
-        replace_package_manager_run(&mut copy_script, original_script)?;
+        replace_package_manager_run(&mut copy_script, original_script);
         copy_script.push(0);
 
         let combined_script: &ZStr = ZStr::from_slice_with_nul(&copy_script);
@@ -751,16 +746,16 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             if stdout_len > 0 {
                 let stdout = self.stdout.final_buffer();
                 // Write the raw bytes. Formatting them would replace invalid UTF-8 with U+FFFD.
-                let _ = Output::error_writer().write_all(stdout.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stdout.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stdout.clear();
                 stdout.shrink_to_fit();
             }
 
             if stderr_len > 0 {
                 let stderr = self.stderr.final_buffer();
-                let _ = Output::error_writer().write_all(stderr.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stderr.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stderr.clear();
                 stderr.shrink_to_fit();
             }
@@ -825,8 +820,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 {
                     // preinstall
                     if self.current_script_index == 0 {
-                        let previous_step = installer.store.entries.items_step()
-                            [entry_id.get() as usize]
+                        let previous_step = installer.store.entries.items_step()[entry_id]
                             .swap(Step::Binaries as u32, Ordering::Release);
                         debug_assert!(previous_step == Step::RunPreinstall as u32);
                         installer.start_task(entry_id);
@@ -854,8 +848,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 if let Some((entry_id, installer)) =
                     self.ctx.as_ref().and_then(InstallCtx::isolated)
                 {
-                    let previous_step = installer.store.entries.items_step()
-                        [entry_id.get() as usize]
+                    let previous_step = installer.store.entries.items_step()[entry_id]
                         .swap(Step::Done as u32, Ordering::Release);
                     if bun_core::Environment::CI_ASSERT {
                         debug_assert!(self.current_script_index != 0);

@@ -25,8 +25,6 @@ use core::ops::{Deref, DerefMut};
 use hashbrown::hash_map::RawVacantEntryMut;
 use std::alloc::Global;
 
-use bun_alloc::AllocError;
-
 // ──────────────────────────────────────────────────────────────────────────
 // Free functions
 // ──────────────────────────────────────────────────────────────────────────
@@ -373,9 +371,8 @@ impl<K, V, C: Default, A: MapAllocator> Default for ArrayHashMap<K, V, C, A> {
 }
 
 impl<K: Clone, V: Clone, C: Default, A: MapAllocator> ArrayHashMap<K, V, C, A> {
-    /// Fallible (OOM) clone; kept as `Result` for API stability.
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
+    pub fn clone(&self) -> Self {
+        Self {
             keys: self.keys.clone(),
             values: self.values.clone(),
             hashes: self.hashes.clone(),
@@ -383,7 +380,7 @@ impl<K: Clone, V: Clone, C: Default, A: MapAllocator> ArrayHashMap<K, V, C, A> {
             ctx: C::default(),
             #[cfg(debug_assertions)]
             pointer_stability: core::sync::atomic::AtomicBool::new(false),
-        })
+        }
     }
 }
 
@@ -486,13 +483,12 @@ impl<K, V, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         self.index = None;
     }
 
-    pub fn ensure_total_capacity(&mut self, n: usize) -> Result<(), AllocError> {
+    pub fn ensure_total_capacity(&mut self, n: usize) {
         let need = n.saturating_sub(self.keys.len());
         self.keys.reserve(need);
         self.values.reserve(need);
         self.hashes.reserve(need);
         self.reserve_index_to_capacity();
-        Ok(())
     }
 
     /// Insert/replace using an externally-supplied
@@ -517,12 +513,11 @@ impl<K, V, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         self.push_entry(key, value, h);
     }
 
-    pub fn ensure_unused_capacity(&mut self, additional: usize) -> Result<(), AllocError> {
+    pub fn ensure_unused_capacity(&mut self, additional: usize) {
         self.keys.reserve(additional);
         self.values.reserve(additional);
         self.hashes.reserve(additional);
         self.reserve_index_to_capacity();
-        Ok(())
     }
 
     /// std-HashMap-compat alias for `ensure_unused_capacity` (infallible).
@@ -935,7 +930,7 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
 
     /// Recompute every stored hash from the current keys. Call after mutating
     /// keys via `keys_mut()`.
-    pub fn re_index(&mut self) -> Result<(), AllocError> {
+    pub fn re_index(&mut self) {
         for (i, k) in self.keys.iter().enumerate() {
             self.hashes[i] = self.ctx.hash(k);
         }
@@ -943,7 +938,6 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         if self.keys.len() > INDEX_THRESHOLD {
             self.rebuild_index();
         }
-        Ok(())
     }
 
     /// Replaces the entries. `keys` must be distinct.
@@ -962,7 +956,7 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         }
     }
 
-    pub fn put(&mut self, key: K, value: V) -> Result<(), AllocError> {
+    pub fn put(&mut self, key: K, value: V) {
         let h = self.ctx.hash(&key);
         if let Some(i) = self.find_hash(h, |k, idx| self.ctx.eql(&key, k, idx)) {
             // Only the value is assigned on hit; the original key is preserved.
@@ -970,10 +964,9 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         } else {
             self.push_entry(key, value, h);
         }
-        Ok(())
     }
 
-    pub fn put_no_clobber(&mut self, key: K, value: V) -> Result<(), AllocError> {
+    pub fn put_no_clobber(&mut self, key: K, value: V) {
         let h = self.ctx.hash(&key);
         debug_assert!(
             self.find_hash(h, |k, idx| self.ctx.eql(&key, k, idx))
@@ -981,13 +974,12 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
             "put_no_clobber: key already present",
         );
         self.push_entry(key, value, h);
-        Ok(())
     }
 
     /// PERF: skips the grow check, but `Vec::push` will still reallocate if
     /// the caller lied about capacity.
     pub fn put_assume_capacity(&mut self, key: K, value: V) {
-        let _ = self.put(key, value);
+        self.put(key, value);
     }
 
     /// std-HashMap-compat alias for `put`, returning the displaced value.
@@ -1159,26 +1151,22 @@ impl<'a, K, V, C, A: MapAllocator> MapEntry<'a, K, V, C, A> {
 impl<K, V: Default, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
     /// Look up `key`; if absent, append it with a defaulted
     /// value slot and return `found_existing = false`.
-    pub fn get_or_put(&mut self, key: K) -> Result<GetOrPutResult<'_, K, V>, AllocError> {
+    pub fn get_or_put(&mut self, key: K) -> GetOrPutResult<'_, K, V> {
         let h = self.ctx.hash(&key);
         if let Some(i) = self.find_hash(h, |k, idx| self.ctx.eql(&key, k, idx)) {
-            return Ok(self.gop_at(i, true));
+            return self.gop_at(i, true);
         }
         let i = self.push_entry(key, V::default(), h);
-        Ok(self.gop_at(i, false))
+        self.gop_at(i, false)
     }
 
     /// Like `get_or_put` but writes `value` when absent.
-    pub fn get_or_put_value(
-        &mut self,
-        key: K,
-        value: V,
-    ) -> Result<GetOrPutResult<'_, K, V>, AllocError> {
-        let gop = self.get_or_put(key)?;
+    pub fn get_or_put_value(&mut self, key: K, value: V) -> GetOrPutResult<'_, K, V> {
+        let gop = self.get_or_put(key);
         if !gop.found_existing {
             *gop.value_ptr = value;
         }
-        Ok(gop)
+        gop
     }
 }
 
@@ -1212,12 +1200,11 @@ impl<V, C: Default, A: MapAllocator> Default for StringArrayHashMap<V, C, A> {
 }
 
 impl<V: Clone, C: Default, A: MapAllocator> StringArrayHashMap<V, C, A> {
-    /// Fallible (OOM) clone; kept as `Result` for API stability.
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
-            inner: self.inner.clone()?,
+    pub fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
             ctx: C::default(),
-        })
+        }
     }
 }
 
@@ -1310,18 +1297,17 @@ impl<V, C: ArrayHashContext<[u8]> + Default, A: MapAllocator> StringArrayHashMap
         }
     }
 
-    pub fn put(&mut self, key: &[u8], value: V) -> Result<(), AllocError> {
+    pub fn put(&mut self, key: &[u8], value: V) {
         let h = self.ctx.hash(key);
         if let Some(i) = self.inner.find_hash(h, |k, idx| self.ctx.eql(key, k, idx)) {
             self.inner.values[i] = value;
         } else {
             self.inner.push_entry(box_key::<A>(key), value, h);
         }
-        Ok(())
     }
 
     pub fn put_assume_capacity(&mut self, key: &[u8], value: V) {
-        let _ = self.put(key, value);
+        self.put(key, value);
     }
 
     pub fn swap_remove(&mut self, key: &[u8]) -> bool {
@@ -1345,29 +1331,26 @@ impl<V: Default, C: ArrayHashContext<[u8]> + Default, A: MapAllocator> StringArr
     /// See `ArrayHashMap::get_or_put`. The key is boxed on insert; callers that
     /// then write `*gop.key_ptr = Box::from(key)` are doing a redundant alloc —
     /// harmless.
-    pub fn get_or_put(
-        &mut self,
-        key: &[u8],
-    ) -> Result<GetOrPutResult<'_, Box<[u8], A>, V>, AllocError> {
+    pub fn get_or_put(&mut self, key: &[u8]) -> GetOrPutResult<'_, Box<[u8], A>, V> {
         let h = self.ctx.hash(key);
         if let Some(i) = self.inner.find_hash(h, |k, idx| self.ctx.eql(key, k, idx)) {
-            return Ok(self.inner.gop_at(i, true));
+            return self.inner.gop_at(i, true);
         }
         let i = self.inner.push_entry(box_key::<A>(key), V::default(), h);
-        Ok(self.inner.gop_at(i, false))
+        self.inner.gop_at(i, false)
     }
 
     pub fn get_or_put_value(
         &mut self,
         key: &[u8],
         value: V,
-    ) -> Result<GetOrPutResult<'_, Box<[u8], A>, V>, AllocError> {
+    ) -> GetOrPutResult<'_, Box<[u8], A>, V> {
         let h = self.ctx.hash(key);
         if let Some(i) = self.inner.find_hash(h, |k, idx| self.ctx.eql(key, k, idx)) {
-            return Ok(self.inner.gop_at(i, true));
+            return self.inner.gop_at(i, true);
         }
         let i = self.inner.push_entry(box_key::<A>(key), value, h);
-        Ok(self.inner.gop_at(i, false))
+        self.inner.gop_at(i, false)
     }
 }
 
@@ -1725,13 +1708,12 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
         self.inner.values()
     }
 
-    pub fn ensure_total_capacity(&mut self, n: usize) -> Result<(), AllocError> {
+    pub fn ensure_total_capacity(&mut self, n: usize) {
         let need = n.saturating_sub(self.inner.len());
         self.inner.reserve(need);
-        Ok(())
     }
 
-    pub fn put(&mut self, key: &[u8], value: V) -> Result<(), AllocError> {
+    pub fn put(&mut self, key: &[u8], value: V) {
         use hashbrown::hash_map::RawEntryMut;
         let hash = self.hash_key(key);
         match self
@@ -1746,7 +1728,6 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
                 e.insert_hashed_nocheck(hash, owned_key::<A>(key), value);
             }
         }
-        Ok(())
     }
 
     /// `put`, returning the displaced value.
@@ -1782,9 +1763,8 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
     /// `EntryStore`, AST heap) where the `'static` was minted via an explicit
     /// `unsafe` lifetime widen at the call site.
     #[inline]
-    pub fn put_static_key(&mut self, key: &'static [u8], value: V) -> Result<(), AllocError> {
+    pub fn put_static_key(&mut self, key: &'static [u8], value: V) {
         self.inner.insert(StringHashMapKey::borrowed(key), value);
-        Ok(())
     }
 
     /// The hash this map's `BuildHasher` assigns `key` — exactly what
@@ -1814,35 +1794,28 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
     /// [`put_static_key`] with a caller-supplied hash. `hash` MUST equal
     /// `self.hash_key(key)` (see [`hash_key`]); the insert trusts it without
     /// recomputing. Same zero-copy / `'static`-key contract as [`put_static_key`]:
-    /// overwrites the value if the key is already present.
+    /// overwrites the value if the key is already present, and returns it.
     #[inline]
-    pub fn put_static_key_hashed(
-        &mut self,
-        hash: u64,
-        key: &'static [u8],
-        value: V,
-    ) -> Result<(), AllocError> {
+    pub fn put_static_key_hashed(&mut self, hash: u64, key: &'static [u8], value: V) -> Option<V> {
         use hashbrown::hash_map::RawEntryMut;
         match self
             .inner
             .raw_entry_mut()
             .from_key_hashed_nocheck(hash, key)
         {
-            RawEntryMut::Occupied(mut e) => {
-                e.insert(value);
-            }
+            RawEntryMut::Occupied(mut e) => Some(e.insert(value)),
             RawEntryMut::Vacant(e) => {
                 e.insert_hashed_nocheck(hash, StringHashMapKey::borrowed(key), value);
+                None
             }
         }
-        Ok(())
     }
 
     /// PERF: std::HashMap cannot skip the grow check, so this is
     /// just `put` without the `Result`.
     #[inline]
     pub fn put_assume_capacity(&mut self, key: &[u8], value: V) {
-        let _ = self.put(key, value);
+        self.put(key, value);
     }
 }
 
@@ -1857,44 +1830,38 @@ impl<V: Default, A: MapAllocator> StringHashMap<V, A> {
     /// allocated on miss. Callers whose key bytes already outlive the map
     /// should prefer [`get_or_put_borrowed`] which also skips the miss-path
     /// box.
-    pub fn get_or_put(&mut self, key: &[u8]) -> Result<StringHashMapGetOrPut<'_, V>, AllocError> {
+    pub fn get_or_put(&mut self, key: &[u8]) -> StringHashMapGetOrPut<'_, V> {
         use hashbrown::hash_map::RawEntryMut;
         let hash = self.hash_key(key);
-        Ok(
-            match self
-                .inner
-                .raw_entry_mut()
-                .from_key_hashed_nocheck(hash, key)
-            {
-                RawEntryMut::Occupied(o) => StringHashMapGetOrPut {
-                    found_existing: true,
-                    value_ptr: o.into_mut(),
-                },
-                RawEntryMut::Vacant(v) => StringHashMapGetOrPut {
-                    found_existing: false,
-                    value_ptr: v
-                        .insert_hashed_nocheck(hash, owned_key::<A>(key), V::default())
-                        .1,
-                },
+        match self
+            .inner
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, key)
+        {
+            RawEntryMut::Occupied(o) => StringHashMapGetOrPut {
+                found_existing: true,
+                value_ptr: o.into_mut(),
             },
-        )
+            RawEntryMut::Vacant(v) => StringHashMapGetOrPut {
+                found_existing: false,
+                value_ptr: v
+                    .insert_hashed_nocheck(hash, owned_key::<A>(key), V::default())
+                    .1,
+            },
+        }
     }
 
-    pub fn get_or_put_value(&mut self, key: &[u8], value: V) -> Result<&mut V, AllocError> {
+    pub fn get_or_put_value(&mut self, key: &[u8], value: V) -> &mut V {
         use hashbrown::hash_map::RawEntryMut;
         let hash = self.hash_key(key);
-        Ok(
-            match self
-                .inner
-                .raw_entry_mut()
-                .from_key_hashed_nocheck(hash, key)
-            {
-                RawEntryMut::Occupied(e) => e.into_mut(),
-                RawEntryMut::Vacant(e) => {
-                    e.insert_hashed_nocheck(hash, owned_key::<A>(key), value).1
-                }
-            },
-        )
+        match self
+            .inner
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, key)
+        {
+            RawEntryMut::Occupied(e) => e.into_mut(),
+            RawEntryMut::Vacant(e) => e.insert_hashed_nocheck(hash, owned_key::<A>(key), value).1,
+        }
     }
 }
 
@@ -1957,10 +1924,10 @@ impl StringSet {
         Self::default()
     }
 
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
-            map: self.map.clone()?,
-        })
+    pub fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+        }
     }
 
     #[inline]
@@ -1978,9 +1945,8 @@ impl StringSet {
         self.map.keys()
     }
 
-    /// Insert `key`, duping it on miss. Returns `Ok(())` whether or not the key
-    /// was already present.
-    pub fn insert(&mut self, key: &[u8]) -> Result<(), AllocError> {
+    /// Insert `key`, duping it on miss.
+    pub fn insert(&mut self, key: &[u8]) {
         self.map.put(key, ())
     }
 
@@ -2037,7 +2003,7 @@ mod index_tests {
         let mut m: ArrayHashMap<u64, u64> = ArrayHashMap::new();
         // Cross the threshold so the index is exercised.
         for i in 0..1000u64 {
-            assert!(m.put(i.wrapping_mul(2654435761), i).is_ok());
+            m.put(i.wrapping_mul(2654435761), i);
         }
         for i in 0..1000u64 {
             let k = i.wrapping_mul(2654435761);
@@ -2052,7 +2018,7 @@ mod index_tests {
             assert_eq!(m.get(&k), Some(&i));
         }
         // get_or_put on an existing key after the index was dropped+rebuilt.
-        let gop = m.get_or_put(2654435761).unwrap();
+        let gop = m.get_or_put(2654435761);
         assert!(gop.found_existing);
         assert_eq!(*gop.value_ptr, 1);
     }
@@ -2084,7 +2050,7 @@ mod index_tests {
         let mut m: StringArrayHashMap<usize> = StringArrayHashMap::new();
         let keys: Vec<String> = (0..200).map(|i| format!("key{i}")).collect();
         for (i, k) in keys.iter().enumerate() {
-            m.put(k.as_bytes(), i).unwrap();
+            m.put(k.as_bytes(), i);
         }
         for (i, k) in keys.iter().enumerate() {
             assert_eq!(m.get(k.as_bytes()), Some(&i));
@@ -2140,24 +2106,24 @@ mod index_tests {
     fn string_hash_map_no_alloc_on_hit() {
         let mut m: StringHashMap<u32, CountingAlloc> = StringHashMap::new();
         // Pre-size so the table itself does not reallocate during the test.
-        m.ensure_total_capacity(4).unwrap();
+        m.ensure_total_capacity(4);
         let base = COUNTING_ALLOCS.load(Ordering::Relaxed);
 
-        m.put(b"aa", 1).unwrap();
-        m.put(b"bb", 2).unwrap();
+        m.put(b"aa", 1);
+        m.put(b"bb", 2);
         let after_miss = COUNTING_ALLOCS.load(Ordering::Relaxed);
         assert_eq!(after_miss - base, 2, "one key Box per distinct key on miss");
 
         // Hits via every safe owning entry point must not box the key again.
-        m.put(b"aa", 10).unwrap();
+        m.put(b"aa", 10);
         m.put_assume_capacity(b"bb", 20);
-        assert!(m.get_or_put(b"aa").unwrap().found_existing);
-        assert_eq!(*m.get_or_put_value(b"bb", 0).unwrap(), 20);
+        assert!(m.get_or_put(b"aa").found_existing);
+        assert_eq!(*m.get_or_put_value(b"bb", 0), 20);
         let after_hit = COUNTING_ALLOCS.load(Ordering::Relaxed);
         assert_eq!(after_hit, after_miss, "hits must not allocate a key Box");
 
         // A fresh key via get_or_put boxes exactly once.
-        let g = m.get_or_put(b"cc").unwrap();
+        let g = m.get_or_put(b"cc");
         assert!(!g.found_existing);
         *g.value_ptr = 30;
         assert_eq!(COUNTING_ALLOCS.load(Ordering::Relaxed), after_hit + 1);

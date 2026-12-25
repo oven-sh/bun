@@ -75,7 +75,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     }
 
     if ctx.debug.hot_reload != HotReload::None {
-        bun_core::err_generic!("Instead of using --watch, use 'bun run'");
+        bun_core::err_generic!("Instead of using --watch, use 'bun --hot run'");
         Global::crash();
     }
 
@@ -129,6 +129,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // `minify_identifiers`/`minify_whitespace` fields; resolver.opts does
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
+        b.env_mut().set_node_env(b"production");
     });
     match &ctx.debug.macros {
         MacroOptions::Disable => {
@@ -195,7 +196,7 @@ fn write_sourcemap_to_disk(
     file: &OutputFile,
     bundled_outputs: &[OutputFile],
     source_maps: &mut StringArrayHashMap<OutputFileIndex>,
-) -> crate::Result<()> {
+) {
     // don't call this if the file does not have sourcemaps!
     debug_assert!(file.source_map_index != u32::MAX);
 
@@ -207,8 +208,7 @@ fn write_sourcemap_to_disk(
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
     key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
-    source_maps.put(&key, OutputFileIndex::init(source_map_index))?;
-    Ok(())
+    source_maps.put(&key, OutputFileIndex::init(source_map_index));
 }
 
 fn build_with_vm(
@@ -348,20 +348,26 @@ fn build_with_vm(
 
     // this is probably wrong
     let mut loader = Box::new(dotenv::Loader::init());
-    loader.map.put(b"NODE_ENV", b"production")?;
+    loader.set_node_env(b"production");
     dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
+    let css_target = crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     let init_transpiler = |renderer, bundler_options| {
-        framework.init_transpiler(
-            &options.arena,
-            vm.log,
-            bake::Mode::ProductionStatic,
-            renderer,
-            &unresolved_view,
-            bundler_options,
-            vm.transpiler.get().options.cli_args(),
-        )
+        framework
+            .init_transpiler(
+                &options.arena,
+                vm.log,
+                bake::Mode::ProductionStatic,
+                renderer,
+                &unresolved_view,
+                bundler_options,
+                vm.transpiler.get().options.cli_args(),
+            )
+            .map(|mut transpiler| {
+                transpiler.options.css_target = css_target;
+                transpiler
+            })
     };
     let mut server_transpiler =
         init_transpiler(bake::Graph::Server, &options.bundler_options.server)?;
@@ -452,12 +458,11 @@ fn build_with_vm(
             continue;
         };
         let server_file =
-            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server)?;
-        let client_file = if let Some(client) = &fsr.entry_client {
-            Some(entry_points.get_or_put_entry_point(client, bake::Side::Client)?)
-        } else {
-            None
-        };
+            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server);
+        let client_file = fsr
+            .entry_client
+            .as_ref()
+            .map(|client| entry_points.get_or_put_entry_point(client, bake::Side::Client));
         router_types.push(router::Type {
             abs_root: Box::from(bun_paths::without_trailing_sep(entry.abs_path)),
             ignore_underscores: fsr.ignore_underscores,
@@ -480,7 +485,7 @@ fn build_with_vm(
         });
     }
 
-    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice())?;
+    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice());
     let mut route_scan = entry_points::RouteScan {
         entry_points: &mut entry_points,
         invalid_routes: 0,
@@ -613,7 +618,7 @@ fn build_with_vm(
                     // `PerThread` so we can provide sourcemapped stacktraces for
                     // server components.
                     if file.source_map_index != u32::MAX {
-                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
                     }
 
                     match file.output_kind {
@@ -643,7 +648,7 @@ fn build_with_vm(
                             output_module_map.put(
                                 &key,
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
-                            )?;
+                            );
                         }
                         OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
@@ -661,7 +666,7 @@ fn build_with_vm(
 
             // TODO: should we just write the sourcemaps to disk?
             if file.source_map_index != u32::MAX {
-                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
             }
         }
     }
@@ -861,7 +866,7 @@ fn build_with_vm(
         }
 
         // Fill styles and file_list
-        let styles = JSValue::create_empty_array(global, css_chunks_count).map_err(js_err)?;
+        let styles = JSValue::create_empty_array(global, 0).map_err(js_err)?;
         let file_list = JSValue::create_empty_array(global, file_count as usize).map_err(js_err)?;
 
         next = route.parent;

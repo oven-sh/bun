@@ -362,7 +362,7 @@ fn semver(version: &[u8]) -> Option<((u64, u64, u64), bool)> {
     let mut parts = strings::split(numbers, b".").map(|part| {
         let is_number = !part.is_empty()
             && part.iter().all(u8::is_ascii_digit)
-            && (part.len() == 1 || part[0] != b'0');
+            && !matches!(part, [b'0', _, ..]);
         std::str::from_utf8(part)
             .ok()
             .filter(|_| is_number)?

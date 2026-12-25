@@ -10,7 +10,7 @@ use crate::BoundedArray;
 use crate::vec::{BorrowedBuf, BorrowedCursor};
 use bun_alloc::AllocError;
 use bun_highway as highway;
-use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 pub use self::unicode::{
     CodepointIterator, Cursor, NewCodePointIterator, UnsignedCodepointIterator,
@@ -62,12 +62,12 @@ pub const fn is_regexp_word_byte(byte: u8) -> bool {
 }
 #[path = "immutable/wtf8_text.rs"]
 mod wtf8_text;
-use wtf8_text::wtf8_decoded_units;
 pub use wtf8_text::{
     Wtf8Codepoints, codepoint_len_utf16, push_codepoint_wtf8_joined, push_wtf8,
     push_wtf8_well_formed, utf8_decoded_len_utf16, utf8_lossy_len_utf16, wtf8_codepoint_at,
-    wtf8_codepoint_count, wtf8_codepoints, wtf8_first_codepoint, wtf8_has_surrogate,
-    wtf8_len_utf16, wtf8_offset_of_utf16_index, wtf8_slice_by_utf16, wtf8_to_utf16, wtf16_to_wtf8,
+    wtf8_codepoint_count, wtf8_codepoints, wtf8_decoded_units, wtf8_first_codepoint,
+    wtf8_has_surrogate, wtf8_len_utf16, wtf8_offset_of_utf16_index, wtf8_slice_by_utf16,
+    wtf8_to_utf16, wtf16_to_wtf8,
 };
 
 // UTF-16 surrogate primitives. The single implementation lives in the
@@ -84,8 +84,8 @@ pub use unicode_draft::{
     copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
     copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
     element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
-    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
-    wtf8_sequence,
+    u16_is_trail, utf8_codepoint_with_fffd, utf8_fits_latin1, utf16_codepoint,
+    utf16_codepoint_with_fffd, wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -505,9 +505,9 @@ pub fn index_equal_any(in_: &[&[u8]], target: &[u8]) -> Option<usize> {
     None
 }
 
-pub fn repeating_alloc(count: usize, char: u8) -> Result<Box<[u8]>, AllocError> {
+pub fn repeating_alloc(count: usize, char: u8) -> Box<[u8]> {
     // allocator param dropped (global mimalloc).
-    Ok(vec![char; count].into_boxed_slice())
+    vec![char; count].into_boxed_slice()
 }
 
 pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
@@ -731,14 +731,6 @@ impl<'a> Iterator for RSplitIterator<'a> {
         };
         Some(&self.buffer[start..end])
     }
-}
-
-pub fn cat(first: &[u8], second: &[u8]) -> Result<Box<[u8]>, AllocError> {
-    // allocator param dropped (global mimalloc).
-    let mut out = Vec::with_capacity(first.len() + second.len());
-    out.extend_from_slice(first);
-    out.extend_from_slice(second);
-    Ok(out.into_boxed_slice())
 }
 
 // 31 character string or a slice
@@ -1069,6 +1061,48 @@ pub fn has_prefix_case_insensitive(str: &[u8], prefix: &[u8]) -> bool {
     has_prefix_case_insensitive_t(str, prefix)
 }
 
+/// The index of the slash in the first `</script`, in any case, for a `slash_tag` of `/script`.
+#[inline(never)]
+pub fn index_of_closing_tag(text: &[u8], slash_tag: &[u8]) -> Option<usize> {
+    const LANES: usize = 16;
+    let last = *slash_tag.last()?;
+    let mut rest = text;
+    while rest.len() > slash_tag.len() {
+        let starts = &rest[..rest.len() - slash_tag.len()];
+        rest = rest.get(index_of_char_usize(starts, b'<')? + 1..)?;
+        if rest.get(..slash_tag.len())?.eq_ignore_ascii_case(slash_tag) {
+            return Some(text.len() - rest.len());
+        }
+        // HTML has a "<" every few bytes, so this tests the last letter too. `fold` is vectorized.
+        while let Some(starts) = rest.first_chunk::<LANES>()
+            && let Some(ends) = rest.get(slash_tag.len()..)?.first_chunk::<LANES>()
+            && !(starts.iter().zip(ends)).fold(false, |found, (&start, &end)| {
+                found | ((start == b'<') & (end | 0x20 == last))
+            })
+        {
+            rest = &rest[LANES..];
+        }
+    }
+    None
+}
+
+/// `</script` as `<\/script`, which does not end the element when the text is put in an HTML file.
+pub fn escape_closing_tag<'a>(mut text: &'a [u8], slash_tag: &[u8]) -> std::borrow::Cow<'a, [u8]> {
+    let mut escaped = Vec::new();
+    while let Some((before, after)) =
+        index_of_closing_tag(text, slash_tag).and_then(|slash| text.split_at_checked(slash))
+    {
+        escaped.extend_from_slice(before);
+        escaped.push(b'\\');
+        text = after;
+    }
+    if escaped.is_empty() {
+        return text.into();
+    }
+    escaped.extend_from_slice(text);
+    escaped.into()
+}
+
 /// [`eql`], expanded at the call site.
 #[inline]
 pub fn eql_long(a: &[u8], b: &[u8]) -> bool {
@@ -1326,7 +1360,7 @@ pub enum DecodeHexError {
 
 /// Source character types accepted by the hex decoder: `u8` (Latin-1) and
 /// `u16` (UTF-16). The associated function routes full pairs through the
-/// matching Highway kernel while `decode_hex_to_bytes_truncate` keeps the generic
+/// matching Highway kernel while `decode_hex_to_bytes_truncate_buf` keeps the generic
 /// scalar path for short inputs.
 ///
 /// A UTF-16 code unit is classified by its low byte, which is what Node's
@@ -1337,10 +1371,10 @@ pub trait HexChar: Copy {
     /// The byte the decoder classifies and looks up in `HEX_TABLE`.
     fn hex_byte(self) -> u8;
 
-    /// Decode up to `min(src.len() / 2, dst.len())` hex pairs with SIMD,
+    /// Decode up to `min(src.len() / 2, dst.capacity())` hex pairs with SIMD,
     /// stopping at the first pair containing a non-hex character.
     /// Returns the number of bytes written.
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize;
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize;
 }
 
 impl HexChar for u8 {
@@ -1350,7 +1384,7 @@ impl HexChar for u8 {
     }
 
     #[inline(always)]
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize {
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize {
         highway::decode_hex(src, dst)
     }
 }
@@ -1362,7 +1396,7 @@ impl HexChar for u16 {
     }
 
     #[inline(always)]
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize {
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize {
         highway::decode_hex_u16(src, dst)
     }
 }
@@ -1384,30 +1418,31 @@ pub fn decode_hex_to_bytes_truncate<Char: HexChar>(
     destination: &mut [u8],
     source: &[Char],
 ) -> usize {
+    decode_hex_to_bytes_truncate_buf(BorrowedBuf::from(destination).unfilled(), source)
+}
+
+/// Stops at the first invalid pair. Returns how many bytes it has appended.
+pub fn decode_hex_to_bytes_truncate_buf<Char: HexChar>(
+    mut destination: BorrowedCursor<'_, u8>,
+    source: &[Char],
+) -> usize {
     // Short inputs stay scalar; the dynamically-dispatched FFI call isn't worth
     // it for a handful of pairs.
     const HIGHWAY_MIN_PAIRS: usize = 16;
-    let pairs = destination.len().min(source.len() / 2);
+    let pairs = destination.capacity().min(source.len() / 2);
     if pairs >= HIGHWAY_MIN_PAIRS {
-        return Char::decode_hex_highway(&source[..pairs * 2], &mut destination[..pairs]);
+        return Char::decode_hex_highway(source, destination);
     }
 
-    let dest_len = destination.len();
-    let mut remain = &mut destination[..];
-    let mut input = source;
-
-    while !remain.is_empty() && input.len() > 1 {
-        let a = HEX_TABLE[input[0].hex_byte() as usize];
-        let b = HEX_TABLE[input[1].hex_byte() as usize];
-        if a == INVALID_CHAR || b == INVALID_CHAR {
-            break;
+    for (written, &[hi, lo]) in (0..pairs).zip(source.as_chunks().0) {
+        let hi = HEX_TABLE[hi.hex_byte() as usize];
+        let lo = HEX_TABLE[lo.hex_byte() as usize];
+        if hi == INVALID_CHAR || lo == INVALID_CHAR {
+            return written;
         }
-        remain[0] = (a << 4) | b;
-        remain = &mut remain[1..];
-        input = &input[2..];
+        destination.append(&[(hi << 4) | lo]);
     }
-
-    dest_len - remain.len()
+    pairs
 }
 
 pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
@@ -1425,7 +1460,10 @@ pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
     // the scalar LUT loop wins below this size because of the dispatch overhead.
     const HIGHWAY_MIN_LEN: usize = 64;
     if to_read >= HIGHWAY_MIN_LEN {
-        highway::encode_hex_lower(&source[..to_read], &mut destination[..to_write]);
+        highway::encode_hex_lower(
+            &source[..to_read],
+            BorrowedBuf::from(destination).unfilled(),
+        );
         return to_write;
     }
 
@@ -2178,16 +2216,7 @@ pub fn try_write_wtf8_as_utf16(input: &[u8], mut out: BorrowedCursor<'_, u16>) -
     if input.is_empty() {
         return true;
     }
-    let bounded = WithUtf16Len::utf8_worst_case(input, out.capacity())
-        .unwrap_or_else(|| WithUtf16Len::utf8(input));
-    if bounded.utf16_len() > out.capacity() {
-        return false;
-    }
-    if simdutf::convert::utf8::to::utf16::with_errors::le(bounded, out.reborrow()).is_successful() {
-        return true;
-    }
-    // A stray continuation byte adds nothing to `utf16_len` but becomes one U+FFFD.
-    let mut rest = input;
+    let mut rest = simdutf::convert::utf8::to::utf16le(input, out.reborrow());
     while let [byte, after @ ..] = rest {
         if byte.is_ascii() && out.capacity() >= 1 {
             out.append(&[u16::from(*byte)]);
@@ -2308,8 +2337,7 @@ fn non_ascii_to_utf16_alloc(
     fail_if_invalid: bool,
     sentinel: bool,
 ) -> Result<Vec<u16>, ToUTF16Error> {
-    let input = WithUtf16Len::utf8(bytes);
-    let out_length = input.utf16_len();
+    let out_length = simdutf::length::utf16::from::utf8(bytes);
     let cap = out_length + if sentinel { 1 } else { 0 };
     // Hot path: allocate uninitialised and let simdutf write directly into the
     // spare capacity — avoids the redundant zero-fill of `vec![0u16; cap]`,
@@ -2319,10 +2347,10 @@ fn non_ascii_to_utf16_alloc(
     let mut out: Vec<u16> = Vec::new();
     out.try_reserve_exact(cap.max(1))
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    let res = crate::vec::append_with(&mut out, usize::MAX, |out| {
-        simdutf::convert::utf8::to::utf16::with_errors::le(input, out)
+    let mut remaining = crate::vec::append_with(&mut out, usize::MAX, |out| {
+        simdutf::convert::utf8::to::utf16le(bytes, out)
     });
-    if res.is_successful() {
+    if remaining.is_empty() {
         if sentinel {
             out.push(0);
         }
@@ -2331,11 +2359,9 @@ fn non_ascii_to_utf16_alloc(
     if fail_if_invalid {
         return Err(ToUTF16Error::InvalidByteSequence);
     }
-    // Slow path: WTF-8 decode with replacement. `out` is still len 0 (we never
-    // committed the failed fast-path write); reuse its capacity.
-    out.try_reserve(bytes.len() + if sentinel { 1 } else { 0 })
+    // Slow path: WTF-8 decode with replacement, which emits at most one unit per byte.
+    out.try_reserve(remaining.len() + if sentinel { 1 } else { 0 })
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    let mut remaining = bytes;
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).

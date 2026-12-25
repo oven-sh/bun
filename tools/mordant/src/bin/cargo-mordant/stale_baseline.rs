@@ -1,12 +1,11 @@
 //! The entries of a baseline that allow more than the run found.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use crate::baseline_file::{self, Doc};
 use crate::printer::{Located, Printer, Severity};
-use crate::records::{Found, Unit, write_whole};
+use crate::records::{Found, Unit};
 use crate::report::{Analysis, RunUnit};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -75,11 +74,14 @@ impl Counts {
     ) -> Result<u64, String> {
         let mut gone = 0;
         for (path, found) in &self.found {
-            let (text, doc) = read(path)?;
-            for it in lowered(&doc, found, &self.off) {
+            for it in lowered(&read(path)?, found, &self.off) {
                 gone += it.from - it.to;
+                let part = baseline_file::part_of(path, &it.entry);
+                let text = std::fs::read_to_string(&part).unwrap_or_default();
                 let (lo, hi) = line_of(&text, &it);
+                let entries = text.lines().filter(|it| it.starts_with('"')).count();
                 let help = match it.to {
+                    0 if part != *path && entries == 1 => "remove this file".to_string(),
                     0 => "remove this line".to_string(),
                     n => format!("lower it to {n}"),
                 };
@@ -88,7 +90,7 @@ impl Counts {
                         "mordant: `{}` went down from {} to {}",
                         it.entry, it.from, it.to
                     ),
-                    file: &baseline_file::relative(root, path),
+                    file: &baseline_file::relative(root, &part),
                     lo,
                     hi,
                     code: None,
@@ -106,7 +108,7 @@ impl Counts {
     pub(crate) fn lower(&self) -> Result<u64, String> {
         let mut gone = 0;
         for (path, found) in &self.found {
-            let (_, mut doc) = read(path)?;
+            let mut doc = read(path)?;
             let all = lowered(&doc, found, &self.off);
             if all.is_empty() {
                 continue;
@@ -117,20 +119,14 @@ impl Counts {
             }
             (doc.values_mut()).for_each(|entries| entries.retain(|_, n| *n > 0));
             doc.retain(|_, entries| !entries.is_empty());
-            let not_written =
-                |cause: &dyn Display| format!("could not write `{}`: {cause}", path.display());
-            let text = toml::to_string_pretty(&doc).map_err(|it| not_written(&it))?;
-            write_whole(path, text).map_err(|it| not_written(&it.cause))?;
+            baseline_file::write(path, &doc)?;
         }
         Ok(gone)
     }
 }
 
-fn read(path: &Path) -> Result<(String, Doc), String> {
-    let not_read = |cause: &dyn Display| format!("could not read `{}`: {cause}", path.display());
-    let text = std::fs::read_to_string(path).map_err(|it| not_read(&it))?;
-    let doc = toml::from_str(&text).map_err(|it| not_read(&it))?;
-    Ok((text, doc))
+fn read(path: &Path) -> Result<Doc, String> {
+    Result::<Vec<_>, _>::from_iter(baseline_file::read_parts(path)).map(baseline_file::joined)
 }
 
 struct Lowered {

@@ -32,7 +32,7 @@ const DEFAULT_EXTENSIONS: &[&[u8]] = &[b"tsx", b"jsx", b"ts", b"mjs", b"cjs", b"
 
 /// Newtype so the orphan rule lets us `impl ResolverLike` for the foreign
 /// `bun_resolver::Resolver`.
-struct RouterResolver<'a, 'r>(&'r mut Resolver<'a>);
+struct RouterResolver<'a, 'r>(&'r mut Resolver<'a>, Load);
 
 impl<'a, 'r> Router::ResolverLike for RouterResolver<'a, 'r> {
     #[inline]
@@ -41,6 +41,9 @@ impl<'a, 'r> Router::ResolverLike for RouterResolver<'a, 'r> {
     }
     #[inline]
     fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<bun_resolver::DirInfoRef> {
+        if self.1 == Load::FromDisk {
+            self.0.bust_dir_cache(path);
+        }
         self.0.read_dir_info_ignore_error(path)
     }
 }
@@ -70,7 +73,7 @@ fn load_router(
     let transpiler = &vm.transpiler;
     let log = vm.log.set_for_scope(Log::Log::new());
     if load == Load::FromDisk {
-        FileSystemRouter::bust_dir_cache_recursive(path::without_trailing_sep(&config.dir));
+        FileSystemRouter::bust_dir_cache_with_children(path::without_trailing_sep(&config.dir));
     }
 
     let root_dir_info = match transpiler.with_mut(|t| t.resolver.read_dir_info(&config.dir)) {
@@ -82,18 +85,18 @@ fn load_router(
         }
     };
 
-    let mut router = Router::Router::init(config).expect("unreachable");
+    let mut router = Router::Router::init(config);
     let config_dir = router.config.dir.clone();
-    let loaded = transpiler.with_mut(|t| {
+    transpiler.with_mut(|t| {
         router.load_routes(
             vm.log,
             root_dir_info,
-            &mut RouterResolver(&mut t.resolver),
+            &mut RouterResolver(&mut t.resolver, load),
             &config_dir,
         )
     });
     let log = log.end();
-    if loaded.is_err() || (load == Load::Cached && log.has_any()) {
+    if load == Load::Cached && log.has_any() {
         let error = log.to_js(global, format_args!("loading routes"))?;
         return Err(global.throw_value(error));
     }
@@ -101,7 +104,8 @@ fn load_router(
 }
 
 impl FileSystemRouter {
-    fn bust_dir_cache_recursive(path: &[u8]) {
+    /// For a folder directly in `dir` that was deleted: `load_routes` busts only what it reads.
+    fn bust_dir_cache_with_children(path: &[u8]) {
         let vm = VirtualMachine::get();
         let root_dir_info = match vm.transpiler.with_mut(|t| t.resolver.read_dir_info(path)) {
             Ok(v) => v,
@@ -111,7 +115,7 @@ impl FileSystemRouter {
         if let Some(dir_ref) = root_dir_info {
             // Snapshot the cached `DirEntry`'s entries under the `entries` lock
             // (other threads rewrite the map in place under that lock), then drop
-            // the guard: `bust_dir_cache` / the recursion below re-acquire it.
+            // the guard: `bust_dir_cache` re-acquires it.
             let entries: Vec<&Fs::Entry> = {
                 let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
                 match dir_ref.get_cached_entries(&mut entries_map) {
@@ -136,7 +140,6 @@ impl FileSystemRouter {
                         let _ = vm
                             .transpiler
                             .with_mut(|t| t.resolver.bust_dir_cache(&full_path));
-                        Self::bust_dir_cache_recursive(&full_path);
                     }
                 }
             }
@@ -239,7 +242,7 @@ impl FileSystemRouter {
         let mut path: Utf8Bytes<'static> = match input {
             Routable::Path(path) => path.into_utf8(),
             Routable::Request(req) => {
-                req.ensure_url().expect("unreachable");
+                req.ensure_url();
                 req.url.get().clone().into_utf8()
             }
             Routable::Response(resp) => resp.url().clone().into_utf8(),
@@ -409,7 +412,7 @@ impl MatchedRoute {
 
         let map = match self.param_map.get() {
             Some(map) => Some(map),
-            None => QueryStringMap::init_with_scanner(self.scanner(b""))?
+            None => QueryStringMap::init_with_scanner(self.scanner(b""))
                 .map(|map| self.param_map.get_or_init(|| map)),
         };
         Self::create_query_object(heap, map)
@@ -426,9 +429,9 @@ impl MatchedRoute {
         }
 
         let map = if self.params_list.is_empty() {
-            QueryStringMap::init(query_string)?
+            QueryStringMap::init(query_string)
         } else {
-            QueryStringMap::init_with_scanner(self.scanner(query_string))?
+            QueryStringMap::init_with_scanner(self.scanner(query_string))
         };
         Self::create_query_object(heap, map.as_ref())
     }

@@ -315,7 +315,7 @@ impl Task {
         if let (Status::Success, Job::GitCheckout { request, .. }) = (this.status, &mut this.job) {
             if let Some(mut pt) = request.apply_patch_task.take() {
                 // `defer pt.deinit()` → Box<PatchTask> drops at end of this block
-                bun_core::handle_oom(pt.apply());
+                pt.apply();
                 // `defer pt.callback.apply.logger.deinit()` → `Log` drops with `pt`.
                 let _ = (pt.callback.apply_mut().logger).print(Output::error_writer());
             }
@@ -429,10 +429,10 @@ impl Subject {
         }
     }
 
-    pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
+    pub(crate) fn package(self, lockfile: &Lockfile) -> Option<PackageID> {
         match self {
-            Subject::Dependency(id) => lockfile.buffers.resolutions[id as usize],
-            Subject::Package { id, .. } => id,
+            Subject::Dependency(id) => lockfile.buffers.resolutions[id].get(),
+            Subject::Package { id, .. } => Some(id),
         }
     }
 

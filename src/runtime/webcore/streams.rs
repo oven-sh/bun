@@ -19,6 +19,8 @@ use crate::generated_bindgen::sink::{
     ArrayBufferSinkStartOptions, SinkPath, js_ReadableSinkController as js,
 };
 use crate::webcore::blob::Any as AnyBlob;
+use crate::webcore::blob::write_file::WriteFileWaitFromLockedValueTask;
+use crate::webcore::body::{Value as BodyValue, ValueError, WriteFileThen};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::{AutoFlusher, ByteListPool};
 
@@ -652,6 +654,21 @@ pub enum SourceHandle {
 }
 
 impl SourceHandle {
+    /// Of the file that is still read for this source, if there is one.
+    pub(crate) fn stat_file(self) -> Option<sys::Stat> {
+        let mut source = self;
+        loop {
+            source = match source {
+                SourceHandle::FileReader(reader) => return reader.stat_file(),
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
+                }
+                _ => return None,
+            };
+        }
+    }
+
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
     pub(crate) fn detach(self, global: &JSGlobalObject) {
         match self {
@@ -743,6 +760,37 @@ impl SourceHandle {
                 removable_body_behind_value!(HtmlRewriter, { p.has_all_input() })
             }
             _ => false,
+        }
+    }
+
+    /// Whether this is a file that is read, maybe by other rewrites.
+    pub(crate) fn is_file(self) -> bool {
+        let mut source = self;
+        loop {
+            source = match source {
+                SourceHandle::FileReader(_) => return true,
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    return removable_body_behind_value!(HtmlRewriter, { pipe.input_is_file() });
+                }
+                _ => return false,
+            };
+        }
+    }
+
+    /// This rewrite, or one whose output it reads, has read all of a file: only a handler is waited for. The file was no larger than one
+    /// read, or it would be read on only after the handler.
+    pub(crate) fn waits_for_handler_only(self) -> bool {
+        let mut source = self;
+        loop {
+            source = match source {
+                _ if source.has_all_input() => return source.is_file(),
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
+                }
+                _ => return false,
+            };
         }
     }
 
@@ -1262,9 +1310,9 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         bun_sys::Result::Ok(())
     }
 
-    fn flush_from_js_no_wait(&self) -> bun_sys::Result<JSValue> {
+    fn flush_from_js_no_wait(&self) -> JSValue {
         bun_core::scoped_log!(HTTPServerWritableLog, "flushFromJSNoWait");
-        bun_sys::Result::Ok(JSValue::from(self.flush_no_wait()))
+        JSValue::from(self.flush_no_wait())
     }
 
     pub(crate) fn flush_no_wait(&self) -> usize {
@@ -1293,7 +1341,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.unregister_auto_flusher();
 
         if !wait {
-            return self.flush_from_js_no_wait();
+            return Ok(self.flush_from_js_no_wait());
         }
 
         if let Some(prom) = self.pending_flush() {
@@ -1452,7 +1500,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     /// `controller.close()`: flush and end like `controller.end()`; the owner awaits any parked `pending_flush`.
     pub(crate) fn end(&self, _err: Option<SysError>) -> bun_sys::Result<()> {
-        self.finish(&self.global_this.get()).map(|_| ())
+        self.finish(&self.global_this.get());
+        Ok(())
     }
 
     /// The source failed (`close(error)`, an errored pump): drop what is buffered and finish the sink; the owner closes the response as incomplete.
@@ -1470,15 +1519,15 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.finalize();
     }
 
-    pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+    pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
         self.finish(cx.global())
     }
 
-    fn finish(&self, global_this: &JSGlobalObject) -> bun_sys::Result<JSValue> {
+    fn finish(&self, global_this: &JSGlobalObject) -> JSValue {
         bun_core::scoped_log!(HTTPServerWritableLog, "endFromJS()");
 
         if self.requested_end() {
-            return bun_sys::Result::Ok(JSValue::from(0i32));
+            return JSValue::from(0i32);
         }
 
         if self.is_done() || self.res.get().is_none_or(|res| res.has_responded()) {
@@ -1486,7 +1535,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             self.source.get().close(None);
             self.mark_done();
             self.finalize();
-            return bun_sys::Result::Ok(JSValue::from(0i32));
+            return JSValue::from(0i32);
         }
 
         self.response_end.set(ResponseEnd::Requested);
@@ -1495,7 +1544,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
         if readable_len > 0 {
             if !self.send_readable(0) {
-                return bun_sys::Result::Ok(self.park_pending_flush(global_this));
+                return self.park_pending_flush(global_this);
             }
         } else if let Some(res) = self.res.get() {
             res.end(b"", false);
@@ -1508,7 +1557,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.source.get().close(None);
         self.finalize();
 
-        bun_sys::Result::Ok(JSValue::from(self.wrote.get()))
+        JSValue::from(self.wrote.get())
     }
 
     /// The response is gone, so this sink never writes again.
@@ -1693,7 +1742,7 @@ impl<const SSL: bool> crate::webcore::sink::JsSinkType for HTTPServerWritable<SS
     crate::impl_js_sink_forwarders!();
 
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
-        Self::end_from_js(self, cx)
+        Ok(Self::end_from_js(self, cx))
     }
 }
 
@@ -1721,16 +1770,25 @@ pub(crate) type HTTPResponseSink = HTTPServerWritable<false>;
 // ──────────────────────────────────────────────────────────────────────────
 // BufferAction
 // ──────────────────────────────────────────────────────────────────────────
-//
-// Every variant carries the *same* payload, so the idiomatic shape is `{tag, payload}`.
-// No caller pattern-matches on the variant — they only forward to the
-// promise.
-
 pub(crate) struct BufferAction {
-    tag: BufferActionTag,
-    promise: JSPromiseStrong,
+    consumer: BufferConsumer,
     /// The context whose script asked (as `PendingRead`).
     context: bun_jsc::ContextId,
+}
+
+enum BufferConsumer {
+    Promise(BufferActionTag, JSPromiseStrong),
+    /// With the stream, which nothing else may hold. `None` once it has been called. Not an `OnReceiveValue`: dropping one can end a
+    /// request, so `--trim` could no longer remove the server.
+    Write(Option<CollectedWrite>),
+}
+
+struct CollectedWrite {
+    task: Box<WriteFileWaitFromLockedValueTask>,
+    then: WriteFileThen,
+    source: BackRef<crate::webcore::byte_stream::Source>,
+    /// Roots `source`.
+    _stream: jsc::strong::Optional,
 }
 
 #[repr(u8)]
@@ -1744,10 +1802,31 @@ pub enum BufferActionTag {
 }
 
 impl BufferAction {
-    pub(crate) fn new(tag: BufferActionTag, cx: &bun_jsc::JsThread<'_>) -> Self {
+    /// Also returns the promise.
+    pub(crate) fn new(tag: BufferActionTag, cx: &bun_jsc::JsThread<'_>) -> (Self, JSValue) {
+        let promise = JSPromiseStrong::init(cx.global());
+        let value = promise.value();
+        let action = Self {
+            consumer: BufferConsumer::Promise(tag, promise),
+            context: cx.context().id(),
+        };
+        (action, value)
+    }
+
+    pub(crate) fn for_write(
+        task: Box<WriteFileWaitFromLockedValueTask>,
+        then: WriteFileThen,
+        source: BackRef<crate::webcore::byte_stream::Source>,
+        stream: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+    ) -> Self {
         Self {
-            tag,
-            promise: JSPromiseStrong::init(cx.global()),
+            consumer: BufferConsumer::Write(Some(CollectedWrite {
+                task,
+                then,
+                source,
+                _stream: jsc::strong::Optional::create(stream, cx.global()),
+            })),
             context: cx.context().id(),
         }
     }
@@ -1756,23 +1835,42 @@ impl BufferAction {
     /// Terminal like the other settle primitives (`Pending::run`).
     pub(crate) fn fulfill(&mut self, global: &JSGlobalObject, blob: &mut AnyBlob) {
         let entered = global.bun_vm().enter_context(self.context);
-        let settled = blob.wrap(
-            jsc::AnyPromise(self.promise.swap()),
-            &global.js_thread(entered.context()),
-            self.tag,
-        );
-        crate::dispatch::fold(settled);
+        match &mut self.consumer {
+            BufferConsumer::Promise(tag, promise) => {
+                let settled = blob.wrap(
+                    jsc::AnyPromise(promise.swap()),
+                    &global.js_thread(entered.context()),
+                    *tag,
+                );
+                crate::dispatch::fold(settled);
+            }
+            BufferConsumer::Write(write) => {
+                if let Some(write) = write.take() {
+                    write.source.end_locked_stream(None);
+                    let content = core::mem::replace(blob, AnyBlob::from_owned_slice(Vec::new()));
+                    crate::dispatch::fold((write.then)(write.task, &mut BodyValue::from(content)));
+                }
+            }
+        }
     }
 
     /// Terminal like [`fulfill`](Self::fulfill).
     pub(crate) fn reject(&mut self, global: &JSGlobalObject, err: &StreamError) {
         let _context = global.bun_vm().enter_context(self.context);
-        let settled = self.promise.swap().reject(global, Ok(err.to_js(global)));
-        crate::dispatch::fold(settled);
-    }
-
-    pub(crate) fn value(&self) -> JSValue {
-        self.promise.value()
+        match &mut self.consumer {
+            BufferConsumer::Promise(_, promise) => {
+                let settled = promise.swap().reject(global, Ok(err.to_js(global)));
+                crate::dispatch::fold(settled);
+            }
+            BufferConsumer::Write(write) => {
+                if let Some(write) = write.take() {
+                    write.source.end_locked_stream(Some(err));
+                    let err = jsc::strong::Optional::create(err.to_js(global), global);
+                    let mut body = BodyValue::Error(ValueError::JSValue(err));
+                    crate::dispatch::fold((write.then)(write.task, &mut body));
+                }
+            }
+        }
     }
 }
 

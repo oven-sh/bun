@@ -154,7 +154,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             } else {
                                 &mut chunk_meta.dynamic_imports
                             };
-                            let _ = deps.put(other_chunk_index, ()); // OOM-only Result
+                            deps.put(other_chunk_index, ());
                         }
                     }
                 }
@@ -202,6 +202,10 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
                         if let Some(namespace_alias) = &symbol.namespace_alias {
+                            // Nothing declares the namespace of a file without exports.
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue 'refs;
+                            }
                             ref_to_use = namespace_alias.namespace_ref;
                         }
                         ref_to_use
@@ -221,7 +225,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     // be moved to a separate chunk than the use of a symbol even if
                     // the definition and use of that symbol are originally from the
                     // same source file.
-                    let _ = chunk_meta.imports.put(ref_to_use, ()); // OOM-only Result
+                    chunk_meta.imports.put(ref_to_use, ());
                 }
             }
         }
@@ -259,9 +263,11 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // property access off the namespace symbol instead of a bare
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
-                        if let Some(namespace_alias) =
-                            &symbols.get_const(target_ref).unwrap().namespace_alias
-                        {
+                        let symbol = symbols.get_const(target_ref).unwrap();
+                        if let Some(namespace_alias) = &symbol.namespace_alias {
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue;
+                            }
                             target_ref = namespace_alias.namespace_ref;
                         }
 
@@ -270,7 +276,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
                         }
 
-                        let _ = chunk_meta.imports.put(target_ref, ()); // OOM-only Result
+                        chunk_meta.imports.put(target_ref, ());
                     }
                 }
 
@@ -278,14 +284,13 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     && preload_entries.is_set(chunk.entry_point.source_index() as usize)
                 {
                     let chunks_ref = symbols.follow(deps.chunks_runtime_ref);
-                    let _ = chunk_meta.imports.put(chunks_ref, ()); // OOM-only Result
+                    chunk_meta.imports.put(chunks_ref, ());
                 }
 
                 // Ensure "exports" is included if the current output format needs it
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
                 if flags.force_include_exports_for_entry_point || default_is_namespace {
-                    // result intentionally discarded
-                    let _ = chunk_meta.imports.put(
+                    chunk_meta.imports.put(
                         deps.exports_refs[chunk.entry_point.source_index() as usize],
                         (),
                     );
@@ -294,8 +299,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                 // Include the wrapper if present
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1053-L1056
                 if flags.wrap != WrapKind::None {
-                    // result intentionally discarded
-                    let _ = chunk_meta.imports.put(
+                    chunk_meta.imports.put(
                         deps.wrapper_refs[chunk.entry_point.source_index() as usize],
                         (),
                     );
@@ -559,7 +563,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                             alias_loc: bun_ast::Loc::EMPTY,
                             original_name: bun_ast::StoreStr::EMPTY,
                         });
-                        let _ = repr.exports_to_other_chunks.put(ref_, ()); // OOM-only Result
+                        repr.exports_to_other_chunks.put(ref_, ());
                     }
 
                     if clause_items.len() > 0 {

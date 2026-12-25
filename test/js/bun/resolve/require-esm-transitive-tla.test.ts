@@ -86,3 +86,15 @@ test("require(esm) failing on TLA does not delete an entry an outer import() own
   expect(stdout.trim()).toBe("ok");
   expect(exitCode).toBe(0);
 });
+
+test("require(esm) of a module with top-level await throws Node's code", async () => {
+  using dir = tempDir("require-esm-tla-code", {
+    "awaits.mjs": `await new Promise(r => setTimeout(r, 1)); export {};`,
+    "entry.cjs": `try { require("./awaits.mjs"); } catch (e) { console.log(e.code, e instanceof TypeError); }`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout.trim()).toBe("ERR_REQUIRE_ASYNC_MODULE true");
+  expect(exitCode).toBe(0);
+});

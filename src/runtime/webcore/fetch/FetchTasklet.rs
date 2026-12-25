@@ -1,6 +1,4 @@
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
-use core::ffi::c_void;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use bun_boringssl as boringssl;
@@ -132,6 +130,19 @@ struct Progress {
     scheduled_response_buffer: MutableString,
     /// Body bytes received that the garbage collector hasn't been told about.
     unreported_body_bytes: usize,
+}
+
+impl Progress {
+    /// What is in `scheduled_response_buffer`, with the allocation if it is long.
+    fn take_chunk(&mut self) -> StreamResult<'_> {
+        let list = &mut self.scheduled_response_buffer.list;
+        match (list.len() >= http::MIN_MOVED_BODY_LEN, self.result.has_more) {
+            (true, true) => StreamResult::Owned(core::mem::take(list)),
+            (true, false) => StreamResult::OwnedAndDone(core::mem::take(list)),
+            (false, true) => StreamResult::Temporary(list),
+            (false, false) => StreamResult::TemporaryAndDone(list),
+        }
+    }
 }
 
 /// Runs after the reactions to the `fetch()` promise, where a program that wants the body right
@@ -400,13 +411,6 @@ impl Drop for FetchTasklet {
 }
 
 impl FetchTasklet {
-    /// For the `PendingValue` callbacks, which run on the JS thread and are cleared before the last ref is dropped.
-    #[inline]
-    fn from_ctx<'a>(ctx: NonNull<c_void>) -> &'a Self {
-        // SAFETY: `ctx` is the tasklet that registered the callback, which is still live (see above).
-        unsafe { ctx.cast().as_ref() }
-    }
-
     #[inline]
     fn abort_signal(&self) -> Option<&AbortSignal> {
         self.abort_handle.signal()
@@ -585,8 +589,7 @@ impl FetchTasklet {
             if let Some(bytes) = self.response_stream.take() {
                 bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream done");
                 bytes.size_hint.set(progress.size_hint());
-                let chunk = progress.scheduled_response_buffer.list.as_slice();
-                let delivered = bytes.try_on_data(StreamResult::TemporaryAndDone(chunk));
+                let delivered = bytes.try_on_data(progress.take_chunk());
                 if delivered.is_err() {
                     return (Keep, self.fail_body_without_memory(progress, bytes));
                 }
@@ -595,8 +598,7 @@ impl FetchTasklet {
         } else if let Some(bytes) = self.response_stream.bytes() {
             bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream");
             bytes.size_hint.set(progress.size_hint());
-            let chunk = progress.scheduled_response_buffer.list.as_slice();
-            if bytes.try_on_data(StreamResult::Temporary(chunk)).is_err() {
+            if bytes.try_on_data(progress.take_chunk()).is_err() {
                 return (Reset, self.fail_body_without_memory(progress, bytes));
             }
             if self.response_stream.is_held() {
@@ -615,14 +617,10 @@ impl FetchTasklet {
                     "onBodyReceived CurrentResponse BodyReadableStream"
                 );
                 if let Some(bytes) = readable.source().bytes() {
-                    let chunk = progress.scheduled_response_buffer.list.as_slice();
-
-                    if progress.result.has_more {
-                        bytes.on_data(StreamResult::Temporary(chunk));
-                    } else {
+                    if !progress.result.has_more {
                         response.detach_readable_stream(&global_this);
-                        bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
+                    bytes.on_data(progress.take_chunk());
 
                     return (Reset, Ok(()));
                 }
@@ -956,14 +954,14 @@ impl FetchTasklet {
         // if we already respond the metadata and still need to process the body
         if self.waiting.get() == Some(Waiting::Body) {
             // `scheduled_response_buffer` has two readers that both drain-and-reset:
-            // this path (onBodyReceived) and `onStartStreamingHTTPResponseBodyCallback`,
+            // this path (onBodyReceived) and `on_start_streaming`,
             // which runs once when JS first touches `res.body` and hands any already-
             // buffered bytes to the new ByteStream synchronously.
             //
             // That creates a stale-task race:
             //   1. HTTP thread `on_progress()` writes N bytes to the buffer (under mutex)
             //      and enqueues this onProgressUpdate task.
-            //   2. Main thread: JS touches `res.body` -> `onStartStreaming` drains those
+            //   2. Main thread: JS touches `res.body` -> `on_start_streaming` drains those
             //      N bytes and resets the buffer (under mutex).
             //   3. This task runs and finds the buffer empty.
             //
@@ -1231,15 +1229,8 @@ impl FetchTasklet {
 
         if let Some(signal) = self.abort_signal() {
             if let Some(reason) = signal.reason_if_aborted(&self.global_this) {
-                // `AbortReason::to_body_value_error` lives in bun_jsc but
-                // would forward-depend on bun_runtime; reconstruct the trivial
-                // mapping at the call site (per AbortSignal.rs note).
-                let out = match reason {
-                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::AbortReason::Js(v) => {
-                        BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
-                    }
-                };
+                let out =
+                    BodyValueError::JSValue(StrongOptional::create(reason, &self.global_this));
                 self.clear_abort_signal();
                 return Some(self.traced(progress, out));
             }
@@ -1636,28 +1627,24 @@ impl FetchTasklet {
         Ok(error)
     }
 
-    fn on_readable_stream_available(
-        ctx: NonNull<c_void>,
+    pub(crate) fn on_readable_stream_available(
+        &self,
         global_this: &JSGlobalObject,
-        _: ReadableStream,
         source: &jsc::WrapperGuard<'_, crate::webcore::byte_stream::Source>,
     ) {
-        let this = Self::from_ctx(ctx);
-        this.response_stream.hold(source);
-        if let Some(trace) = this.trace.get() {
+        self.response_stream.hold(source);
+        if let Some(trace) = self.trace.get() {
             trace.tie_stores_to(global_this, source.to_js());
         }
     }
 
-    fn on_start_streaming_http_response_body_callback(ctx: NonNull<c_void>) -> DrainResult {
-        let this = Self::from_ctx(ctx);
-
+    pub(crate) fn on_start_streaming(&self) -> DrainResult {
         // A body consumer is attaching; keep the process alive until the
         // body finishes (undone in `on_progress_update` when `is_done`), or
         // until the stream parks unread (`park_body_stream`).
-        this.poll_ref.ref_(bun_io::js_vm_ctx());
+        self.poll_ref.ref_(bun_io::js_vm_ctx());
 
-        let mut progress = this.progress.lock();
+        let mut progress = self.progress.lock();
         let size_hint = progress.size_hint() as usize;
         let drained = core::mem::take(&mut progress.scheduled_response_buffer.list);
         drop(progress);
@@ -1666,8 +1653,8 @@ impl FetchTasklet {
         // between would otherwise reach the stream with its task finding the buffer empty, and
         // nothing left to undo that pause. Unconditional: also flushes body bytes the client
         // holds that arrived with no follow-up read (`receive_resumed`).
-        this.signal_store.receive_on_demand();
-        this.schedule_receive_resume();
+        self.signal_store.receive_on_demand();
+        self.schedule_receive_resume();
 
         if drained.is_empty() {
             DrainResult::EstimatedSize(size_hint)
@@ -1792,12 +1779,11 @@ impl FetchTasklet {
         }
     }
 
-    fn on_start_buffering_callback(ctx: NonNull<c_void>) {
-        let this = Self::from_ctx(ctx);
-        this.stay_alive_until_done();
-        this.set_body_unread(false);
-        if this.signal_store.receive_all() {
-            this.schedule_receive_resume();
+    pub(crate) fn on_start_buffering(&self) {
+        self.stay_alive_until_done();
+        self.set_body_unread(false);
+        if self.signal_store.receive_all() {
+            self.schedule_receive_resume();
         }
     }
 
@@ -1828,12 +1814,9 @@ impl FetchTasklet {
             let mut pending = body::PendingValue::new(&self.global_this);
             pending.facts = facts;
             pending.size_hint = progress.size_hint();
-            pending.task = Some(NonNull::from(self).cast::<c_void>());
-            pending.on_start_streaming =
-                Some(FetchTasklet::on_start_streaming_http_response_body_callback);
-            pending.on_readable_stream_available = Some(FetchTasklet::on_readable_stream_available);
-            pending.on_start_buffering = Some(FetchTasklet::on_start_buffering_callback);
-            pending.producer = SourceHandle::FetchResponseBody(bun_ptr::BackRef::new(self));
+            pending.body_source = Some(body::BodySourceHandle::FetchResponseBody(
+                bun_ptr::BackRef::new(self),
+            ));
             return BodyValue::Locked(pending);
         }
 
@@ -1932,8 +1915,7 @@ impl FetchTasklet {
         let response = RefPtr::new(self.to_response(progress));
         // The fetch() promise is about to resolve; from here the paused
         // transport should not by itself keep the event loop alive. The body
-        // consumer hooks (`on_start_streaming_http_response_body_callback`,
-        // `on_start_buffering_callback`) re-ref if the caller reads the body.
+        // consumer hooks (`on_start_streaming`, `on_start_buffering`) re-ref if the caller reads the body.
         if self.waiting.get() == Some(Waiting::Body) {
             self.poll_ref.unref(bun_io::js_vm_ctx());
         }
@@ -2008,7 +1990,7 @@ impl FetchTasklet {
 
         fetch_tasklet.tracker.did_schedule(cx.global());
 
-        let env = cx.vm().transpiler.get().env_mut();
+        let env = cx.vm().env_loader();
         // Capture the proxy env so the HTTP thread can re-resolve per redirect
         // hop (`HTTPClient::reevaluate_proxy_for_redirect`). `ProxySettings`
         // owns copies of the env values, so a later `process.env.HTTP_PROXY =
@@ -2243,7 +2225,7 @@ impl FetchTasklet {
                 let written = 18 - cursor.len();
                 &formated_size_buffer[..written]
             };
-            let _ = stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2); // OOM/capacity: fire-and-forget
+            stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2);
             stream_buffer.write_assume_capacity(formated_size);
             data.append_utf8_into(&mut stream_buffer.list);
             stream_buffer.write_assume_capacity(b"\r\n");
@@ -2319,8 +2301,7 @@ impl FetchTasklet {
                 let Some(buffer) = &*self.request_body_streaming_buffer.borrow() else {
                     return;
                 };
-                // OOM/capacity: fire-and-forget
-                let _ = buffer
+                buffer
                     .lock()
                     .write(http::END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY);
             }
@@ -2541,9 +2522,8 @@ impl http::RequestOwner for HttpThreadState {
         let prev_metadata = progress.result.metadata.take();
         let prev_cert_info = progress.result.certificate_info.take();
         let prev_can_stream = progress.result.can_stream;
-        // `result.body` borrows the HTTP thread's scratch buffer on non-terminal
-        // callbacks; the terminal callback carries the bytes in `body_owned`
-        // instead. Capture both; the stored copy keeps neither.
+        // `result.body` borrows the HTTP thread's scratch buffer, or the bytes are in
+        // `body_owned`. Capture both; the stored copy keeps neither.
         let body: &[u8] = result.body;
         progress.result = result.without_borrowed_body();
         // can_stream is a one-shot signal to start the request body stream; don't let a

@@ -203,19 +203,19 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         }
 
         if let Some(link) = strings::without_prefix_if_possible_comptime(res_str, b"link:") {
-            let link = string_buf.append(link)?;
+            let link = string_buf.append(link);
             return Ok(Self::init(TaggedValue::Symlink(link)));
         }
 
         if let Some(workspace) =
             strings::without_prefix_if_possible_comptime(res_str, b"workspace:")
         {
-            let workspace = string_buf.append(workspace)?;
+            let workspace = string_buf.append(workspace);
             return Ok(Self::init(TaggedValue::Workspace(workspace)));
         }
 
         if let Some(folder) = strings::without_prefix_if_possible_comptime(res_str, b"file:") {
-            let folder = string_buf.append(folder)?;
+            let folder = string_buf.append(folder);
             return Ok(Self::init(TaggedValue::Folder(folder)));
         }
 
@@ -229,16 +229,16 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             dependency::VersionTag::Tarball => {
                 if dependency::is_remote_tarball(res_str) {
                     return Ok(Self::init(TaggedValue::RemoteTarball(
-                        string_buf.append(res_str)?,
+                        string_buf.append(res_str),
                     )));
                 }
 
                 Ok(Self::init(TaggedValue::LocalTarball(
-                    string_buf.append(res_str)?,
+                    string_buf.append(res_str),
                 )))
             }
             dependency::VersionTag::Npm => {
-                let version_literal = string_buf.append(res_str)?;
+                let version_literal = string_buf.append(res_str);
                 let parsed = semver::VersionType::<SemverInt>::parse(
                     version_literal.sliced(string_buf.bytes.as_slice()),
                 );
@@ -315,11 +315,11 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             if !is_safe_resolved_tag(committish) {
                 return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
             }
-            let committish = string_buf.append(committish)?;
+            let committish = string_buf.append(committish);
 
             return Ok(Resolution::init(TaggedValue::Github(Repository {
-                owner: string_buf.append(user)?,
-                repo: string_buf.append(repo)?,
+                owner: string_buf.append(user),
+                repo: string_buf.append(repo),
                 committish,
                 // `resolved` names the cache folder. As in the package-lock.json migration, it is
                 // the full commit hash.
@@ -331,11 +331,11 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         if let Some(path) = strings::without_prefix_if_possible_comptime(res_str, b"file:") {
             if res_str.ends_with(b".tgz") {
                 return Ok(Resolution::init(TaggedValue::LocalTarball(
-                    string_buf.append(path)?,
+                    string_buf.append(path),
                 )));
             }
             return Ok(Resolution::init(TaggedValue::Folder(
-                string_buf.append(&bun_paths::from_portable(path))?,
+                string_buf.append(&bun_paths::from_portable(path)),
             )));
         }
 
@@ -349,15 +349,15 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             dependency::VersionTag::Tarball => {
                 if dependency::is_remote_tarball(res_str) {
                     return Ok(Resolution::init(TaggedValue::RemoteTarball(
-                        string_buf.append(res_str)?,
+                        string_buf.append(res_str),
                     )));
                 }
                 Ok(Resolution::init(TaggedValue::LocalTarball(
-                    string_buf.append(res_str)?,
+                    string_buf.append(res_str),
                 )))
             }
             dependency::VersionTag::Npm => {
-                let version_literal = string_buf.append(res_str)?;
+                let version_literal = string_buf.append(res_str);
                 // This fn returns `Resolution` (= `ResolutionType<u64>`),
                 // not `Self`, so parse at `u64` regardless of the impl's SemverInt.
                 let parsed =

@@ -139,7 +139,7 @@ impl SerializedFailure {
         // for .client and .server, these are meant to be relative file paths
         owner_display_name: &[u8],
         messages: &[bun_ast::Msg],
-    ) -> Result<SerializedFailure, bun_alloc::AllocError> {
+    ) -> SerializedFailure {
         debug_assert!(!messages.is_empty());
 
         // Avoid small re-allocations without requesting so much from the heap
@@ -155,9 +155,9 @@ impl SerializedFailure {
         }
 
         // The buffer is always heap-backed, so just take ownership.
-        Ok(SerializedFailure {
+        SerializedFailure {
             data: payload.into_boxed_slice(),
-        })
+        }
     }
 }
 
@@ -195,7 +195,7 @@ fn write_log_msg(msg: &bun_ast::Msg, w: &mut Writer) {
 fn write_log_data(data: &bun_ast::Data, w: &mut Writer) {
     write_string32(data.text.as_ref(), w);
     if let Some(loc) = &data.location {
-        if loc.line < 0 {
+        if loc.line <= 0 {
             _ = w.write_int_le::<u32>(0);
             return;
         }

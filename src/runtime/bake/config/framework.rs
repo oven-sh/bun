@@ -104,7 +104,7 @@ impl Framework {
     /// a transpiler's `options.framework`.
     pub(in crate::bake) fn as_bundler_view(&self) -> Arc<bun_bundler::bake_types::Framework> {
         use bun_bundler::bake_types as bt;
-        let built_in_modules = bun_core::handle_oom(self.built_in_modules.clone());
+        let built_in_modules = self.built_in_modules.clone();
         let server_components = self
             .server_components
             .as_ref()
@@ -380,7 +380,7 @@ impl Framework {
 
             let len = array.get_length(global)?;
             let mut files: StringArrayHashMap<BuiltInModule> = StringArrayHashMap::new();
-            bun_core::handle_oom(files.ensure_total_capacity(len as usize));
+            files.ensure_total_capacity(len as usize);
 
             let mut it = array.array_iterator(global)?;
             let mut i: usize = 0;

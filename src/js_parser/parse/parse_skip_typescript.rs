@@ -577,16 +577,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
                         TsIdentKind::Normal => {
+                            let ident = self.lexer.identifier;
+                            self.lexer.next()?;
                             if GET_METADATA {
-                                let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident)?;
+                                // In "x is boolean", "x" is a parameter and not a type
+                                let metadata = if self.lexer.is_contextual_keyword(b"is")
+                                    && !self.lexer.has_newline_before
+                                {
+                                    Metadata::MBoolean
+                                } else {
+                                    let ref_ = self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref;
+                                    self.note_metadata_use(ref_);
+                                    Metadata::MIdentifier(ref_)
+                                };
                                 **result
                                     .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MIdentifier(find_result.r#ref);
+                                    .expect("infallible: GET_METADATA implies Some") = metadata;
                             }
-
-                            self.lexer.next()?;
                         }
                     }
 
@@ -827,8 +834,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if GET_METADATA && !names.is_empty() {
-                            let ident = self.lexer.identifier;
-                            names.push(self.find_symbol(bun_ast::Loc::EMPTY, ident)?.r#ref);
+                            names.push(self.store_name_in_ref(self.lexer.identifier));
                         }
 
                         self.lexer.next()?;
@@ -1247,7 +1253,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1269,7 +1275,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1575,7 +1581,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn try_skip_type_script_type_arguments_with_backtracking(
         &mut self,
     ) -> Result<bool, Error> {
-        self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)
+        let less_than = self.lexer.loc();
+        let has_type_arguments =
+            self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)?;
+        if has_type_arguments {
+            self.lexer.record_type_arguments(less_than);
+        }
+        Ok(has_type_arguments)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(

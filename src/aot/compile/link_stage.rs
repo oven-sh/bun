@@ -212,6 +212,7 @@ impl Build<'_> {
                         let start = StartOfRun {
                             keeps_code_without_names: loaded.keeps_library_code_without_names,
                             stays_in_compiled_files: self.stays_in_compiled_files,
+                            may_ask_module_loader: loaded.may_ask_module_loader,
                         };
                         let used_at_start =
                             builtins_used_at_start(self.options.aot, start).into_iter();
@@ -291,12 +292,15 @@ impl Build<'_> {
                         debug_assert_eq!(entry_points.len(), program.entries.len());
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
-                            let mut listed = collect_module_list(
-                                &loaded, &bound, &program, &modules, runs_tests,
-                            );
-                            let embedded = self.provider.list_files_embedded_implicitly();
-                            listed.add_embedded_files(&embedded, &self.options.load.project_root);
-                            listed
+                            let project_root = &self.options.load.project_root;
+                            collect_module_list(
+                                &loaded,
+                                &bound,
+                                &program,
+                                &modules,
+                                project_root,
+                                runs_tests,
+                            )
                         });
                         steps.end("link stage: list of modules");
                         (entry_points, folders, listed_modules)

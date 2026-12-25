@@ -29,7 +29,7 @@ use super::uuid::UUID;
 // Per docs/PORTING.md §Dispatch the low tier stores **erased** pointers; the
 // high tier owns the typed accessors:
 //
-//   - `mysql_context` / `postgresql_context` / `ssl_ctx_cache` / `editor_context`
+//   - `ssl_ctx_cache` / `editor_context`
 //     → moved to `bun_runtime::jsc_hooks::RuntimeState` (already there).
 //   - the `bun test --isolate` watcher/server registries → each owner embeds
 //     a `bun_jsc::AbortHandle` armed in its `ScriptExecutionContext`.
@@ -119,14 +119,14 @@ impl EntropyCache {
         bun_boringssl::rand_bytes(&mut self.cache);
         self.index = 0;
     }
-    fn get<const N: usize>(&mut self) -> [u8; N] {
-        if self.index + N > self.cache.len() {
+    fn copy_to(&mut self, out: &mut [u8]) {
+        if self.index + out.len() > self.cache.len() {
             self.fill();
         }
-        let mut r = [0u8; N];
-        r.copy_from_slice(&self.cache[self.index..self.index + N]);
-        self.index += N;
-        r
+        let taken = &mut self.cache[self.index..self.index + out.len()];
+        out.copy_from_slice(taken);
+        bun_alloc::secure_zero(taken);
+        self.index += out.len();
     }
 }
 
@@ -413,7 +413,7 @@ impl ProxyEnvSlots {
     pub(crate) fn sync_into(&self, map: &mut bun_dotenv::Map) {
         for (key, value) in PROXY_ENV_KEYS.iter().zip(&self.0) {
             if let Some(value) = value {
-                bun_core::handle_oom(map.put(key, &value.bytes));
+                map.put(key, &value.bytes);
             }
         }
     }
@@ -425,7 +425,7 @@ impl ProxyEnvSlots {
         self.0 = Default::default();
         for (key, value) in &snapshot.entries {
             match value {
-                Some(value) => bun_core::handle_oom(map.put(key, value)),
+                Some(value) => map.put(key, value),
                 None => map.remove(key),
             }
         }
@@ -667,14 +667,23 @@ impl RareData {
 
     // ── lazy-init: entropy ─────────────────────────────────────────────────
     pub fn entropy<const N: usize>(&self) -> [u8; N] {
+        let mut bytes = [0; N];
+        self.fill_with_entropy(&mut bytes);
+        bytes
+    }
+    /// Random bytes: up to an eighth of the cache comes from it, more from BoringSSL directly.
+    pub fn fill_with_entropy(&self, out: &mut [u8]) {
+        if out.len() > EntropyCache::SIZE / 8 {
+            return bun_boringssl::rand_bytes(out);
+        }
         self.entropy_cache.with_mut(|cache| {
             let cache = cache.get_or_insert_with(|| {
                 let mut c = Box::new(EntropyCache::default());
                 c.fill();
                 c
             });
-            cache.get()
-        })
+            cache.copy_to(out);
+        });
     }
     pub fn next_uuid(&self) -> UUID {
         UUID::init_with(&self.entropy())

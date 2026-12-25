@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::Error;
 use bun_collections::{StringArrayHashMap, VecExt};
 use bun_core::strings;
-use bun_core::{self as bun, Global, Output, UnwrapOrOom, ZStr};
+use bun_core::{self as bun, Global, Output, ZStr};
 use bun_event_loop::EventLoopHandle;
 use bun_event_loop::MiniEventLoop::MiniEventLoop;
 use bun_install::lifecycle_script_runner::ScriptArgv;
@@ -61,23 +61,22 @@ struct Shared {
 }
 
 impl Shared {
-    fn write_prefix(&self, config: &ScriptConfig, writer: &OutputWriter) -> Result<(), Error> {
+    fn write_prefix(&self, config: &ScriptConfig, writer: &OutputWriter) {
         if self.use_colors {
-            writer.write_all(COLORS[config.group % COLORS.len()])?;
+            writer.write_all(COLORS[config.group % COLORS.len()]);
         }
 
-        writer.write_all(&config.label)?;
+        writer.write_all(&config.label);
         let padding = self.max_label_len.saturating_sub(config.label.len());
         for _ in 0..padding {
-            writer.write_all(b" ")?;
+            writer.write_all(b" ");
         }
 
         if self.use_colors {
-            writer.write_all(RESET)?;
+            writer.write_all(RESET);
         }
 
-        writer.write_all(b" | ")?;
-        Ok(())
+        writer.write_all(b" | ");
     }
 }
 
@@ -98,31 +97,29 @@ impl ScriptOutput<'_> {
         }
     }
 
-    fn read_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+    fn read_chunk(&mut self, chunk: &[u8]) {
         self.line_buffer.extend_from_slice(chunk);
         let writer = self.writer();
 
         // Process complete lines
         while let Some(newline_pos) = strings::index_of_char_usize(&self.line_buffer, b'\n') {
-            self.shared.write_prefix(self.config, writer)?;
-            writer.write_all(&self.line_buffer[0..newline_pos + 1])?;
+            self.shared.write_prefix(self.config, writer);
+            writer.write_all(&self.line_buffer[0..newline_pos + 1]);
             // Remove processed line from buffer
             self.line_buffer.drain_front(newline_pos + 1);
         }
-        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), Error> {
+    fn flush(&mut self) {
         if let Some(&last) = self.line_buffer.last() {
             let writer = self.writer();
-            self.shared.write_prefix(self.config, writer)?;
-            writer.write_all(&self.line_buffer)?;
+            self.shared.write_prefix(self.config, writer);
+            writer.write_all(&self.line_buffer);
             if last != b'\n' {
-                let _ = writer.write_all(b"\n");
+                writer.write_all(b"\n");
             }
             self.line_buffer.clear();
         }
-        Ok(())
     }
 }
 
@@ -148,7 +145,7 @@ impl<'a> PipeReader<'a> {
         let event_loop = self.output.shared.event_loop.as_event_loop_ctx();
         // Ignored: `on_process_exit` ends the script.
         let _ = self.reader.read_chunks(event_loop, event, |chunk, _| {
-            let _ = self.output.read_chunk(&chunk);
+            self.output.read_chunk(&chunk);
             true
         });
     }
@@ -202,9 +199,9 @@ impl<'a> ProcessHandle<'a> {
         let envp;
         let mut spawned: SpawnResult = {
             let original_path: Box<[u8]> = env.map.get(b"PATH").map(Box::from).unwrap_or_default();
-            let _ = env.map.put(b"PATH", &self.config.path);
+            env.map.put(b"PATH", &self.config.path);
             let mut env = scopeguard::guard(env, move |env| {
-                let _ = env.map.put(b"PATH", &original_path);
+                env.map.put(b"PATH", &original_path);
             });
             envp = crate::cli::script_or_command::with_package_script(
                 &mut env,
@@ -319,7 +316,7 @@ impl<'a> State<'a> {
         // A script that is started here can have exited by the time it is watched.
         while self.shared.has_exits.take() {
             for index in 0..self.handles.len() {
-                let _ = self.maybe_finish(index);
+                self.maybe_finish(index);
             }
             if self.must_abort() {
                 self.abort();
@@ -331,13 +328,13 @@ impl<'a> State<'a> {
         self.shared.has_failure.get() && !self.no_exit_on_error
     }
 
-    fn maybe_finish(&mut self, index: usize) -> Result<(), Error> {
+    fn maybe_finish(&mut self, index: usize) {
         let handle = &mut self.handles[index];
         let Some(slot) = &mut handle.process else {
-            return Ok(());
+            return;
         };
         if slot.finished || matches!(slot.status, Status::Running) {
-            return Ok(());
+            return;
         }
         slot.finished = true;
         self.remaining_scripts -= 1;
@@ -349,37 +346,37 @@ impl<'a> State<'a> {
         }
 
         // Flush remaining buffers (stdout first, then stderr)
-        handle.stdout_reader.output.flush()?;
-        handle.stderr_reader.output.flush()?;
+        handle.stdout_reader.output.flush();
+        handle.stderr_reader.output.flush();
 
         // Print exit status to stderr (status messages always go to stderr)
         let writer = Output::error_writer();
-        self.shared.write_prefix(handle.config, writer)?;
+        self.shared.write_prefix(handle.config, writer);
 
         match &slot.status {
             Status::Exited(exited) => {
                 if exited.code != 0 {
-                    writeln!(writer, "Exited with code {}", exited.code)?;
+                    writeln!(writer, "Exited with code {}", exited.code);
                 } else {
                     if let Some(end) = slot.end_time {
                         let duration = end.duration_since(slot.start_time);
                         let ms = duration.as_nanos() as f64 / 1_000_000.0;
                         if ms > 1000.0 {
-                            writeln!(writer, "Done in {:.2}s", ms / 1000.0)?;
+                            writeln!(writer, "Done in {:.2}s", ms / 1000.0);
                         } else {
-                            writeln!(writer, "Done in {:.0}ms", ms)?;
+                            writeln!(writer, "Done in {:.0}ms", ms);
                         }
                     } else {
-                        writer.write_all(b"Done\n")?;
+                        writer.write_all(b"Done\n");
                     }
                 }
             }
             Status::Signaled(signal) => {
                 let name = bun_sys::SignalCode(*signal).name().unwrap_or("unknown");
-                writeln!(writer, "Signaled: {}", name)?;
+                writeln!(writer, "Signaled: {}", name);
             }
             _ => {
-                writer.write_all(b"Error\n")?;
+                writer.write_all(b"Error\n");
             }
         }
 
@@ -387,7 +384,6 @@ impl<'a> State<'a> {
         if !self.aborted && !self.must_abort() {
             self.start_next(index, failed);
         }
-        Ok(())
     }
 
     /// Starts the script that waits for the one at `index`.
@@ -548,7 +544,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     cwd: &[u8],
     path: &[u8],
     label_prefix: Option<&[u8]>,
-) -> Result<(), Error> {
+) {
     let group = configs.last().map_or(0, |last| last.group + 1);
 
     let label: Box<[u8]> = if let Some(prefix) = label_prefix {
@@ -588,7 +584,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
 
         if let Some(pc) = pre_content {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(pc.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, pc)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, pc);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
@@ -603,7 +599,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
         // Main script
         {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(content.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, content)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, content);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
@@ -617,7 +613,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
 
         if let Some(pc) = post_content {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(pc.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, pc)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, pc);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label,
@@ -631,10 +627,9 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     } else {
         // Not a package.json script - run as a raw command
         // If it looks like a file path, prefix with bun executable
-        let is_file = !raw_name.is_empty()
-            && (raw_name[0] == b'.'
-                || bun_paths::is_sep(raw_name[0])
-                || has_runnable_extension(raw_name));
+        let is_file = raw_name.first().is_some_and(|&first| {
+            first == b'.' || bun_paths::is_sep(first) || has_runnable_extension(raw_name)
+        });
         let command_z: Box<[u8]> = if is_file {
             let bun_path: &[u8] = bun::self_exe_path().map(|z| z.as_bytes()).unwrap_or(b"bun");
             // Quote the bun path so that backslashes on Windows are not
@@ -662,8 +657,6 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
             group,
         });
     }
-
-    Ok(())
 }
 
 // Returns either an error or diverges:
@@ -683,8 +676,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     let mut script_names: Vec<Box<[u8]>> = Vec::new();
 
     let mut positionals: &[Box<[u8]>] = &ctx.positionals;
-    if !positionals.is_empty() && (&*positionals[0] == b"run" || &*positionals[0] == b"r") {
-        positionals = &positionals[1..];
+    if let [first, rest @ ..] = positionals
+        && matches!(&**first, b"run" | b"r")
+    {
+        positionals = rest;
     }
     for pos in positionals {
         if !pos.is_empty() {
@@ -759,9 +754,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             };
             let mut owned_scripts = OwnedScriptsMap::with_capacity(pkg_scripts.count());
             for (key, value) in pkg_scripts.iter() {
-                owned_scripts
-                    .put(&key[..], Box::<[u8]>::from(&value[..]))
-                    .unwrap_or_oom();
+                owned_scripts.put(&key[..], Box::<[u8]>::from(&value[..]));
             }
 
             let run_in_bun = ctx.debug.run_in_bun;
@@ -811,7 +804,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             &pkg.dirpath,
                             &pkg.path,
                             Some(&pkg.name),
-                        )?;
+                        );
                     }
                 } else {
                     if pkg.scripts.get(raw_name).is_some() {
@@ -822,7 +815,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             &pkg.dirpath,
                             &pkg.path,
                             Some(&pkg.name),
-                        )?;
+                        );
                     } else if ctx.workspaces && !ctx.if_present {
                         bun_core::pretty_errorln!(
                             "<r><red>error<r>: Missing \"{}\" script in package \"{}\"",
@@ -894,7 +887,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             cwd,
                             &path_env,
                             None,
-                        )?;
+                        );
                     }
                 } else {
                     bun_core::pretty_errorln!(
@@ -904,7 +897,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     Global::exit(1);
                 }
             } else {
-                add_script_configs(&mut configs, raw_name, scripts_map, cwd, &path_env, None)?;
+                add_script_configs(&mut configs, raw_name, scripts_map, cwd, &path_env, None);
             }
         }
     }

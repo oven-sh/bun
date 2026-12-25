@@ -2,9 +2,9 @@ use super::support::{TestProgram, check, with_program};
 use crate::Report;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use crate::compile::{CompileRequest, FileWork, Questions};
-use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
+use bun_sema::check::aot::{BuiltinTypeSymbols, GaveUp, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Precedence, Requested};
-use bun_sema::hir::ExprId;
+use bun_sema::hir::{ExprId, FnId};
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
 use bun_threading::{Condvar, Guarded};
@@ -704,6 +704,52 @@ fn ask_for_every_type<'s>(
     })
 }
 
+#[test]
+fn a_discarded_visit_answers_no_more_questions() {
+    let files = [(
+        "main.ts",
+        "export function one() { return 1; }\nexport function two() { return [2]; }\nexport function three() { return two(); }\n",
+    )];
+    with_program(&files, &["./main.ts"], 2, |program| {
+        let (all, main) = (program.files(), program.file("main.ts"));
+        let roles = vec![FileRole::Checked; all.modules.len()];
+        let inputs = QueryInputs {
+            roles: &roles,
+            checked_elsewhere: &[],
+            builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+            named_values: &NoNamedValues,
+            alias_mentions: None,
+            max_inference_nodes: 0,
+            limits: Default::default(),
+        };
+        let visits = Guarded::new(Vec::new());
+        run_pass(
+            program,
+            LOWERING_PASS,
+            &|_| Requested::EarlyErrors,
+            &|checker, file| {
+                if file != main {
+                    return;
+                }
+                let mut visits = visits.lock();
+                let is_first = visits.is_empty();
+                visits.push(checker.with_queries(file, &inputs, |queries| {
+                    let mut answered = [false; 3];
+                    for (function, answered) in (0..).map(FnId).zip(&mut answered) {
+                        *answered = queries.return_type(function).is_ok();
+                        if is_first && function == FnId(0) {
+                            queries.discard();
+                        }
+                    }
+                    answered
+                }));
+            },
+        );
+        let visits: Vec<[bool; 3]> = visits.lock().clone();
+        assert_eq!(visits, [[true, false, false], [true, true, true]]);
+    });
+}
+
 const MISSING_PROPERTY: (&str, u32) = ("o.missing", 2339);
 const NOT_ITERABLE: (&str, u32) = ("[...o]", 2488);
 
@@ -825,6 +871,59 @@ fn deep_call_chain_in_arguments_fits_small_stack() {
     ] {
         let checked = check_chain_with_small_stack(step);
         assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
+#[test]
+fn unwinding_a_cycle_in_javascript_stores_no_unresolved_type() {
+    use std::fmt::Write;
+    for returned in ["next(x)", "{ value: next(x) }.value"] {
+        let length = 400;
+        let mut chain = String::new();
+        for index in 0..length {
+            let returned = returned.replace("next", &format!("step{}", index + 1));
+            let previous = usize::saturating_sub(index, 1);
+            writeln!(
+                chain,
+                "export function step{index}(x) {{ if (x) return step{previous}(x); return {returned}; }}"
+            )
+            .unwrap();
+        }
+        writeln!(chain, "export function step{length}(x) {{ return x; }}").unwrap();
+        with_program(&[("chain.js", &chain[..])], &["./chain.js"], 1, |program| {
+            let (all, chain) = (program.files(), program.file("chain.js"));
+            let inputs = QueryInputs {
+                roles: &[],
+                checked_elsewhere: &[],
+                builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+                named_values: &NoNamedValues,
+                alias_mentions: None,
+                max_inference_nodes: 0,
+                limits: Default::default(),
+            };
+            let unresolved = AtomicUsize::new(usize::MAX);
+            let (limit, deepest) = (256 << 10, AtomicUsize::new(0));
+            check(program, &|checker, file| {
+                if file != chain {
+                    return;
+                }
+                checker.set_stack_limit(limit);
+                let count = checker.with_queries(file, &inputs, |queries| {
+                    (0..queries.hir().exprs.len() as u32)
+                        .map(|e| queries.expression_type(ExprId(e)))
+                        .filter(|ty| matches!(ty, Err(GaveUp::Unresolved | GaveUp::OutOfStack)))
+                        .count()
+                });
+                unresolved.store(count, Ordering::Relaxed);
+                deepest.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
+                checker.begin_stack_budget();
+            });
+            assert!(
+                deepest.into_inner() > limit / 4 * 3,
+                "{returned}: nothing was unwound"
+            );
+            assert_eq!(unresolved.into_inner(), 0, "{returned}");
+        });
     }
 }
 

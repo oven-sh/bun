@@ -383,7 +383,7 @@ fn find_all_that_is_reached_from(
     let mut position_of = bun_collections::StringHashMap::<u32>::default();
     let mut paths = roots;
     for (position, path) in paths.iter().enumerate() {
-        let _ = position_of.put(path, position as u32);
+        position_of.put(path, position as u32);
     }
     let mut imports: Vec<Vec<u32>> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
@@ -406,7 +406,7 @@ fn find_all_that_is_reached_from(
                 Some(&position) => position,
                 None => {
                     let position = paths.len() as u32;
-                    let _ = position_of.put(&path, position);
+                    position_of.put(&path, position);
                     paths.push(path);
                     position
                 }
@@ -439,7 +439,7 @@ fn find_all_that_is_reached_from(
                         && EXTENSIONS.iter().any(|extension| path.ends_with(extension))
                 };
                 let position = path.filter(is_code).map(|path| place(Box::from(path)));
-                let _ = resolved.put(&asked, position);
+                resolved.put(&asked, position);
                 loaded.extend(position);
             }
             let mut imported: Vec<u32> = Vec::new();
@@ -1320,16 +1320,16 @@ impl JunitReporter {
             self.begin_test_suite(file)?;
         }
         while !self.suite_stack.is_empty() {
-            self.end_test_suite(elapsed_ns)?;
+            self.end_test_suite(elapsed_ns);
         }
         self.current_file = Box::default();
         Ok(())
     }
 
     #[optimize(size)]
-    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) -> crate::Result<()> {
+    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) {
         if self.suite_stack.is_empty() {
-            return Ok(());
+            return;
         }
 
         self.current_depth -= 1;
@@ -1386,7 +1386,6 @@ impl JunitReporter {
         } else {
             self.total_metrics.add(&suite_info.metrics);
         }
-        Ok(())
     }
 
     /// Open/close `<testsuite>` elements so the stack matches `t.file` and
@@ -1397,10 +1396,10 @@ impl JunitReporter {
             while let Some(top) = self.suite_stack.last()
                 && let SuiteKind::Describe { .. } = top.kind
             {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             if !self.current_file.is_empty() {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             self.begin_test_suite(t.file)?;
         }
@@ -1428,7 +1427,7 @@ impl JunitReporter {
             .take_while(|(suite, (name, _))| strings::eql(&suite.name, name))
             .count();
         for _ in keep..open.len() {
-            self.end_test_suite(None)?;
+            self.end_test_suite(None);
         }
         for &(name, line) in &scopes[keep..] {
             self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
@@ -2152,7 +2151,7 @@ impl CommandLineReporter {
         if let Some(worker) = this.worker.get() {
             ParallelRunner::worker_emit_test_done(worker, formatted_line, report.as_ref());
         } else {
-            let _ = Output::error_writer().write_all(formatted_line);
+            Output::error_writer().write_all(formatted_line);
             if let Some(report) = &report {
                 this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
             }
@@ -2471,7 +2470,7 @@ fn print_coverage_table<const COLORS: bool>(
     separator(&mut out);
 
     // A closed stderr is not a reason to fail the run.
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
 }
 
@@ -2591,6 +2590,8 @@ impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
 
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         Output::IS_GITHUB_ACTION.store(
@@ -2602,7 +2603,7 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = bun_core::write_pretty!(
+            bun_core::write_pretty!(
                 w,
                 colors,
                 "<r><b>bun test <r><d>v{}<r>",
@@ -2610,16 +2611,16 @@ impl TestCommand {
             );
             if ctx.test_options.parallel > 0 {
                 if colors {
-                    let _ = write!(
+                    write!(
                         w,
                         " \x1b[1;2m{}\u{00d7} PARALLEL\x1b[0m",
                         ctx.test_options.parallel
                     );
                 } else {
-                    let _ = write!(w, " {}x PARALLEL", ctx.test_options.parallel);
+                    write!(w, " {}x PARALLEL", ctx.test_options.parallel);
                 }
             }
-            let _ = w.write_all(b"\n");
+            w.write_all(b"\n");
             Output::flush();
         }
 
@@ -2782,7 +2783,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        env_loader.map.put_default(b"NODE_ENV", b"test")?;
+        env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {
@@ -2851,7 +2852,7 @@ impl TestCommand {
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.
-        vm.ensure_debugger(false)?;
+        vm.ensure_debugger(false);
 
         // `scanner` borrows these, so they are declared before it.
         let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
@@ -2863,9 +2864,15 @@ impl TestCommand {
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
 
-        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
+        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
-        if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg)) {
+        if let Some(found) = run_compiled::test_files_found_before_build() {
+            scanner.search_count = found.search_count;
+            scanner.test_files = (found.paths.iter())
+                .map(|path| Interned::from_static(path))
+                .collect();
+        } else if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg))
+        {
             // One of the files is a filepath. Instead of treating the
             // arguments as filters, treat them as filepaths
             let file_or_dirnames = &ctx.positionals[1..];
@@ -2947,7 +2954,7 @@ impl TestCommand {
             }
         }
 
-        let mut all_test_files = scanner.take_found_test_files().expect("oom");
+        let mut all_test_files = scanner.take_found_test_files();
         run_compiled::log_step_of_test_run(format_args!(
             "{} test files are found",
             all_test_files.len()
@@ -2957,6 +2964,13 @@ impl TestCommand {
         let all_test_files_count = all_test_files.len();
         let search_count = scanner.search_count;
         drop(scanner);
+        let found_test_files = run_compiled::is_requested(ctx).then(|| {
+            let paths = all_test_files.iter().map(|path| Box::from(&**path));
+            run_compiled::FoundTestFiles {
+                paths: paths.collect(),
+                search_count,
+            }
+        });
 
         // When --changed or --shard filters the discovered test files
         // down to zero, the "No tests found!" error path is suppressed
@@ -2974,18 +2988,8 @@ impl TestCommand {
                 if all_test_files.is_empty() {
                     break 'brk &mut all_test_files[..];
                 }
-                let result = match ChangedFilesFilter::filter(
-                    &ctx,
-                    vm,
-                    &mut all_test_files[..],
-                    changed_since,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        Output::err(err, "--changed: unable to determine affected tests", ());
-                        Global::exit(1);
-                    }
-                };
+                let result =
+                    ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
                 changed_module_graph_files = result.module_graph_files;
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
@@ -3095,7 +3099,9 @@ impl TestCommand {
             }
         }
 
-        if run_compiled::is_requested(ctx) && !test_files.is_empty() {
+        if let Some(found_test_files) = found_test_files
+            && !test_files.is_empty()
+        {
             let mut entry_points: Vec<Box<[u8]>> =
                 test_files.iter().map(|path| Box::from(&**path)).collect();
             let file_count = entry_points.len();
@@ -3113,7 +3119,7 @@ impl TestCommand {
                 aot.replaced_by_tests.preloads =
                     preloads.iter().map(|path| path.to_vec()).collect();
             }
-            run_compiled::start(ctx, entry_points, file_count);
+            run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
 
         // After the file watcher is enabled: see `watching`.
@@ -3207,7 +3213,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.skips_to_repeat_buf.take());
+                error_writer.write_all(&reporter.skips_to_repeat_buf.take());
             }
 
             if reporter.summary().todo > 0 {
@@ -3219,7 +3225,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.todos_to_repeat_buf.take());
+                error_writer.write_all(&reporter.todos_to_repeat_buf.take());
             }
 
             if reporter.summary().fail > 0 {
@@ -3231,7 +3237,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.failures_to_repeat_buf.take());
+                error_writer.write_all(&reporter.failures_to_repeat_buf.take());
             }
         }
 
@@ -3461,9 +3467,10 @@ impl TestCommand {
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
-                    "  <d>{} is part of your program, not your tests: {} imports it.<r>\n",
+                    "  <d>{} is part of your program, not your tests: {} imports it. If your program doesn't need that import, remove it, and tests can load any file through {}.<r>\n",
                     bstr::BStr::new(&asker),
-                    bstr::BStr::new(&importer)
+                    bstr::BStr::new(&importer),
+                    bstr::BStr::new(&asker)
                 );
             }
         }
@@ -3483,7 +3490,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
         if !from_source.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
+                "<yellow>{} file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
                 from_source.len(),
                 if from_source.len() == 1 { "" } else { "s" }
             );

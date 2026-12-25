@@ -1637,7 +1637,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     Global::exit(1);
                 }
                 Self::print_help(subcommand);
-                let _ = diag.report(Output::error_writer(), err);
+                diag.report(Output::error_writer(), err);
                 Global::exit(1);
             }
         };
@@ -2008,6 +2008,15 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 Global::crash();
             }
             cli.registry = registry;
+        }
+
+        // `bun --cwd update`: the name is the value of the flag.
+        if matches!(subcommand, Subcommand::Update | Subcommand::Link)
+            && cli.positionals.is_empty()
+            && !cli.interactive
+        {
+            Self::print_help(subcommand);
+            Global::exit(1);
         }
 
         if subcommand == Subcommand::Patch && cli.positionals.len() < 2 {

@@ -1,5 +1,4 @@
 use crate::mal_prelude::*;
-use core::sync::atomic::AtomicUsize;
 use std::io::Write as _;
 
 use bun_alloc::Arena; // bumpalo::Bump re-export
@@ -93,6 +92,7 @@ pub(crate) fn compute_chunks<'a>(
     let css_asts = &parse_graph.css_asts;
     let mut html_chunks: ArrayHashMap<&[u8], Chunk> = ArrayHashMap::new();
     let loaders = parse_graph.input_files.items_loader();
+    let has_css = loaders.iter().any(|loader| loader.is_css());
     let sources = parse_graph.input_files.items_source();
     let ast_targets = this.graph.ast.items_target();
 
@@ -140,7 +140,7 @@ pub(crate) fn compute_chunks<'a>(
 
         // Put this early on in this loop so that CSS-only entry points work.
         if has_html_chunk {
-            let html_chunk_entry = html_chunks.get_or_put(js_chunk_key)?;
+            let html_chunk_entry = html_chunks.get_or_put(js_chunk_key);
             if !html_chunk_entry.found_existing {
                 *html_chunk_entry.value_ptr = Chunk {
                     entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
@@ -172,7 +172,7 @@ pub(crate) fn compute_chunks<'a>(
                 hasher.final_()
             };
             let css_chunk_entry =
-                css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()))?;
+                css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()));
             if !css_chunk_entry.found_existing {
                 // const css_chunk_entry = try js_chunks.getOrPut();
                 *css_chunk_entry.value_ptr = Chunk {
@@ -195,7 +195,7 @@ pub(crate) fn compute_chunks<'a>(
 
         // Create a chunk for the entry point here to ensure that the chunk is
         // always generated even if the resulting file is empty
-        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key)?;
+        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
         debug_assert!(!js_chunk_entry.found_existing);
         entry_point_to_js_chunk_idx[entry_id_] =
             u32::try_from(js_chunk_entry.index).expect("int cast");
@@ -215,7 +215,7 @@ pub(crate) fn compute_chunks<'a>(
             banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
         );
 
-        {
+        if has_css {
             // If this JS entry point has an associated CSS entry point, generate it
             // now. This is essentially done by generating a virtual CSS file that
             // only contains "@import" statements in the order that the files were
@@ -241,11 +241,8 @@ pub(crate) fn compute_chunks<'a>(
                     hasher.final_()
                 };
 
-                let css_chunk_entry = css_chunks.get_or_put(css_chunk_key(
-                    &css_chunks,
-                    hash_to_use,
-                    order.slice(),
-                ))?;
+                let css_chunk_entry =
+                    css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()));
 
                 if let chunk::Content::Javascript(js) = &mut js_chunk_entry.value_ptr.content {
                     js.css_chunks = Box::<[u32]>::from(
@@ -255,13 +252,11 @@ pub(crate) fn compute_chunks<'a>(
                 js_chunks_with_css += 1;
 
                 if !css_chunk_entry.found_existing {
-                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, AtomicUsize> =
+                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()> =
                         ArrayHashMap::new();
                     for entry in order.slice() {
                         if let chunk::CssImportOrderKind::SourceIndex(si) = &entry.kind {
-                            css_files_with_parts_in_chunk
-                                .put(si.get(), AtomicUsize::new(0))
-                                .expect("oom");
+                            css_files_with_parts_in_chunk.put(si.get(), ());
                         }
                     }
                     *css_chunk_entry.value_ptr = Chunk {
@@ -282,6 +277,7 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
     }
+    this.copied_css_stubs = this.find_copied_css_stubs()?;
     if code_splitting && this.options.fold_chunks {
         let min_chunk_size = this.options.min_chunk_size;
         merge_small_chunks(this, temp, min_chunk_size)?;
@@ -301,6 +297,9 @@ pub(crate) fn compute_chunks<'a>(
             &[]
         };
         for source_index in reachable {
+            if this.is_copied_css_stub(source_index.get()) {
+                continue;
+            }
             let i = source_index.get() as usize;
             let parts_live = &this.graph.parts_live[i];
             if parts[i].as_slice().iter().enumerate().any(|(p, part)| {
@@ -312,8 +311,7 @@ pub(crate) fn compute_chunks<'a>(
         bits
     };
 
-    // reshaped for borrowck — re-borrow file_entry_bits after the loop above mutated it
-    let file_entry_bits: &mut [AutoBitSet] = this.graph.files.items_entry_bits_mut();
+    let file_entry_bits: &[AutoBitSet] = this.graph.files.items_entry_bits();
 
     // Figure out which JS files are in which chunk
     if js_chunks.count() > 0 {
@@ -328,7 +326,7 @@ pub(crate) fn compute_chunks<'a>(
                         }
                         let js_chunk_key =
                             temp.alloc_slice_copy(entry_bits.bytes(this.graph.entry_points.len()));
-                        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key)?;
+                        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
 
                         if !js_chunk_entry.found_existing {
                             let is_browser_chunk_from_server_build =
@@ -364,15 +362,17 @@ pub(crate) fn compute_chunks<'a>(
                                 .insert(chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD);
                         }
 
-                        let entry = js_chunk_entry
+                        js_chunk_entry
                             .value_ptr
                             .files_with_parts_in_chunk
-                            .get_or_put(source_index.get() as u32)
-                            .expect("unreachable");
-                        if !entry.found_existing {
-                            *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                        }
+                            .put(source_index.get() as u32, ());
                     } else {
+                        // It prints nothing. esbuild adds it too, but links each entry point on its own thread.
+                        if !this.options.metafile && this.is_css_without_exports(source_index.get())
+                        {
+                            continue;
+                        }
+
                         // Pass a context struct + fn pointer to entry_bits' forEach.
                         struct Handler<'a, 'c> {
                             chunks: &'a mut [Chunk<'c>],
@@ -387,13 +387,9 @@ pub(crate) fn compute_chunks<'a>(
                                 return;
                             }
 
-                            let entry = c.chunks[chunk_idx as usize]
+                            c.chunks[chunk_idx as usize]
                                 .files_with_parts_in_chunk
-                                .get_or_put(c.source_id as u32)
-                                .expect("unreachable");
-                            if !entry.found_existing {
-                                *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                            }
+                                .put(c.source_id as u32, ());
                         }
                         let mut handler = Handler {
                             chunks: js_chunks.values_mut(),
@@ -543,7 +539,7 @@ pub(crate) fn compute_chunks<'a>(
     }
 
     // Determine the order of JS files (and parts) within the chunk ahead of time
-    find_all_imported_parts_in_js_order(this, chunks)?;
+    find_all_imported_parts_in_js_order(this, chunks);
 
     // Handle empty chunks case
     if chunks.is_empty() {

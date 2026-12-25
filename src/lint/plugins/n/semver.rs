@@ -1,6 +1,6 @@
 //! node-semver's `Range` and `subset`, which eslint-plugin-n uses, built on `bun install`'s semver implementation.
 
-use bun_core::{handle_oom, strings};
+use bun_core::strings;
 use bun_semver::query::{self, Group, List, Query};
 use bun_semver::range::{Comparator, Op};
 use bun_semver::{SlicedString, Version};
@@ -52,7 +52,7 @@ impl Range {
             .filter(|it| !it.is_empty())
             .collect::<Vec<_>>()
             .join(&b" "[..]);
-        let group = handle_oom(query::parse(&raw, SlicedString::init(&raw, &raw)));
+        let group = query::parse(&raw, SlicedString::init(&raw, &raw));
         if group.has_skipped() {
             return None;
         }

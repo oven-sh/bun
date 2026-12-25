@@ -171,6 +171,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         self.set_position(stmt.start);
         match stmt.kind {
+            _ if self.try_lower_loop_by_case(statement) => {}
             StmtKind::Empty
             | StmtKind::Debugger
             | StmtKind::Directive { .. }
@@ -287,6 +288,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         {
             return;
         }
+        if let Some(answer) = self.find_answer_of_case(test) {
+            let taken = if answer { yes } else { no };
+            if taken.is_some() {
+                self.lower_statement(taken);
+            }
+            return;
+        }
         let decisions = self.file.decisions();
         let has_live_else = no.is_some() && !decisions.is_dead_stmt(no);
         if decisions.is_dead_stmt(yes) {
@@ -339,6 +347,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_labeled(&mut self, statement: StmtId, body: StmtId) {
+        if self.file.decisions().is_dead_stmt(body) {
+            return;
+        }
         let after = self.create_block();
         self.push_break_target(statement, BreakTargetKind::Label, after);
         self.lower_statement(body);

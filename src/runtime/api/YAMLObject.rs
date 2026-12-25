@@ -14,6 +14,8 @@ use bun_jsc::{
 };
 use bun_parsers::yaml::{CyclicAliases, YAML, YamlParseError};
 
+use super::json5_object::Space;
+
 pub(crate) fn stringify<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
@@ -76,37 +78,6 @@ struct Stringifier<'a> {
     prop_names: StringHashMap<usize>,
 
     space: Space,
-}
-
-enum Space {
-    Minified,
-    Number(u32),
-    Str(bun_core::String),
-}
-
-impl Space {
-    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
-        let space = space_value.unwrap_boxed_primitive(global)?;
-        if let Some(num_f) = space.get_number() {
-            // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
-            // toInt32() wraps large values and Infinity to 0, which is wrong.
-            if num_f.is_nan() || num_f < 1.0 {
-                // handles NaN, -Infinity, 0, negatives
-                return Ok(Space::Minified);
-            }
-            return Ok(Space::Number(if num_f > 10.0 { 10 } else { num_f as u32 }));
-        }
-
-        if space.is_string() {
-            let str = space.to_bun_string(global)?;
-            if str.length() == 0 {
-                return Ok(Space::Minified);
-            }
-            return Ok(Space::Str(str));
-        }
-
-        Ok(Space::Minified)
-    }
 }
 
 pub(crate) struct AnchorAlias {
@@ -194,7 +165,7 @@ impl<'a> Stringifier<'a> {
         let mut prop_names: StringHashMap<usize> = StringHashMap::default();
         // always rename anchors named "root" to avoid collision with
         // root anchor/alias
-        prop_names.put(b"root", 0)?;
+        prop_names.put(b"root", 0);
 
         Ok(Stringifier {
             stack_check: StackCheck::init(),
@@ -363,8 +334,8 @@ impl<'a> Stringifier<'a> {
                 self.builder.append_latin1(b".nan");
             } else if num == 0.0 && num.is_sign_negative() {
                 self.builder.append_latin1(b"-0");
-            } else if num == 0.0 && num.is_sign_positive() {
-                self.builder.append_latin1(b"+0");
+            } else if num == 0.0 {
+                self.builder.append_latin1(b"0");
             } else {
                 self.builder.append_double(num);
             }
@@ -1057,7 +1028,8 @@ pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JS
         // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
         // returns without reading `input` again.
         let global = unsafe { cx.heap.global() };
-        let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        let input = super::text_format_bytes(global, &cx.heap, input)?;
+        let result = parse_to_values(global, &input, roots, &mut pending)?;
         let global = cx.global();
         for PendingProperty {
             mapping,
@@ -1191,7 +1163,7 @@ impl<'a> ParserCtx<'a> {
                     JSValue::create_empty_array(self.global, e_array.items.len_u32() as usize)?;
 
                 args.append(arr);
-                self.seen_objects.put(key, arr)?;
+                self.seen_objects.put(key, arr);
 
                 for (_i, item) in e_array.slice().iter().enumerate() {
                     let i: u32 = u32::try_from(_i).expect("int cast");
@@ -1213,7 +1185,7 @@ impl<'a> ParserCtx<'a> {
                 );
 
                 args.append(obj);
-                self.seen_objects.put(key, obj)?;
+                self.seen_objects.put(key, obj);
 
                 // Those after the first that waits wait too, to be defined in the order they are written in.
                 let mut is_pending = false;

@@ -4,9 +4,10 @@ use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode, ParsedCodeFile
 use super::*;
 use crate::bind::{BindOptions, RuntimeBindOptions};
 use crate::file_analysis::{
-    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, analyze_file, analyze_file_again,
+    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, TreeChanges, analyze_file,
+    analyze_file_again, analyze_file_with_changes,
 };
-use crate::fold::{Constant, FoldInputs, StoredByMocks};
+use crate::fold::{Constant, Decisions, FoldInputs, StoredByMocks};
 use crate::hir_from_data::HostValue;
 use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
 use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
@@ -487,6 +488,107 @@ fn analyze<'s, 'r>(
     (bound, analyzed)
 }
 
+#[derive(Default)]
+struct ChangesMade {
+    has_settled_evals: bool,
+    has_exported_names: bool,
+    copies: CopiesMade,
+}
+
+/// The constants are declared before the factories are copied.
+#[derive(Default, PartialEq, Eq)]
+enum CopiesMade {
+    #[default]
+    None,
+    Constants,
+    ConstantsAndFactories,
+}
+
+/// The changes of a tree for which the host asks nothing of the imports.
+struct ChangesOfHost<'c, 'a, 's, 'r> {
+    made: &'c mut ChangesMade,
+    context: &'c CodeLoadContext<'a, 's, 'r>,
+    arena: &'s Arena,
+    payload: &'c mut Option<HostPayload>,
+}
+
+impl<'s> ChangesOfHost<'_, '_, 's, '_> {
+    fn settle_evals(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if hir.known_evaluations.is_empty()
+            || std::mem::replace(&mut self.made.has_settled_evals, true)
+        {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let settled = host.find_settled_evals(hir, bound, atoms);
+        if settled.is_empty() {
+            return false;
+        }
+        hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
+        true
+    }
+
+    fn export_stored_names(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if self.made.has_exported_names || find_format_by_syntax(hir) != Some(ModuleFormat::Esm) {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let change =
+            host.export_stored_names(self.arena, atoms, hir, bound, decisions, self.payload);
+        self.made.has_exported_names = change != TreeChange::ChangedAndUnfinished;
+        change != TreeChange::Unchanged
+    }
+
+    fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if self.made.copies != CopiesMade::None {
+            return false;
+        }
+        self.made.copies = CopiesMade::Constants;
+        let host = self.context.host;
+        host.declare_constants(hir, bound, self.payload) == TreeChange::Changed
+    }
+
+    fn copy_factories(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if std::mem::replace(&mut self.made.copies, CopiesMade::ConstantsAndFactories)
+            == CopiesMade::ConstantsAndFactories
+        {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        host.copy_factories(self.arena, atoms, hir, bound, decisions, self.payload)
+            == TreeChange::Changed
+    }
+}
+
+impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
+    fn change_bound_tree(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        self.settle_evals(hir, bound) || self.declare_constants(hir, bound)
+    }
+
+    fn change_folded_tree(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if self.settle_evals(hir, bound) || self.export_stored_names(hir, bound, decisions) {
+            return true;
+        }
+        let has_declared = self.declare_constants(hir, bound);
+        self.copy_factories(hir, bound, decisions) || has_declared
+    }
+}
+
 fn analyze_with_host<'s>(
     context: &CodeLoadContext<'_, 's, '_>,
     arena: &'s Arena,
@@ -502,8 +604,7 @@ fn analyze_with_host<'s>(
     let settings = tree.request.settings;
     let resolve = |specifier: &[u8]| resolve_macro_import(context, path, specifier);
     let mut is_transformed = false;
-    let mut are_evals_settled = false;
-    let mut are_factories_copied = false;
+    let mut changes_made = ChangesMade::default();
     if let Some(module_format) = find_format_by_syntax(&tree.hir) {
         let mut request = EarlyTransformRequest {
             path,
@@ -518,7 +619,20 @@ fn analyze_with_host<'s>(
             host.transform_tree_before_binding(arena, atoms, &mut request, &mut tree.payload);
     }
     loop {
-        let (bound, analysis) = analyze_file(&mut tree.hir, bind, fold, file, atoms, arena);
+        // The host's changes have to see the uses that `write_defined_paths` adds.
+        let (bound, analysis) = match is_transformed && !fold.may_write_defined_paths() {
+            false => analyze_file(&mut tree.hir, bind, fold, file, atoms, arena),
+            true => {
+                let mut changes = ChangesOfHost {
+                    made: &mut changes_made,
+                    context,
+                    arena,
+                    payload: &mut tree.payload,
+                };
+                let hir = &mut tree.hir;
+                analyze_file_with_changes(hir, bind, fold, file, atoms, arena, &mut changes)
+            }
+        };
         if bound.ran_out_of_stack {
             drop(bound);
             tree.replace_after_stack_overflow(context, arena);
@@ -562,25 +676,28 @@ fn analyze_with_host<'s>(
                 TreeChange::Unchanged => {}
             }
         }
-        if !tree.hir.known_evaluations.is_empty()
-            && !std::mem::replace(&mut are_evals_settled, true)
-        {
-            let settled = host.find_settled_evals(&tree.hir, &bound, atoms);
-            if !settled.is_empty() {
-                tree.hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), arena);
+        let defined_this = fold.list_defined_this(&tree.hir, &bound);
+        if !fold.names_in_place().is_empty() || !defined_this.is_empty() {
+            let mut request = TransformRequest {
+                path,
+                hir: &mut tree.hir,
+                bound: &bound,
+                analysis: &analysis,
+                settings,
+                import_meta_main: file.import_meta_main,
+            };
+            let change = host.write_defined_paths(arena, atoms, &mut request, &defined_this);
+            if change != TreeChange::Unchanged {
                 continue;
             }
         }
-        if !std::mem::replace(&mut are_factories_copied, true)
-            && host.copy_factories(
-                arena,
-                atoms,
-                &mut tree.hir,
-                &bound,
-                &analysis.decisions,
-                &mut tree.payload,
-            ) == TreeChange::Changed
-        {
+        let mut changes = ChangesOfHost {
+            made: &mut changes_made,
+            context,
+            arena,
+            payload: &mut tree.payload,
+        };
+        if changes.change_folded_tree(&mut tree.hir, &bound, &analysis.decisions) {
             continue;
         }
         return (bound, analysis, file.host_values);
@@ -624,12 +741,14 @@ fn resolve_macro_import(
     importer: &[u8],
     specifier: &[u8],
 ) -> Option<Vec<u8>> {
+    let resolve_dir = context.host.resolve_dir_of(importer);
     let request = CodeRequest {
         specifier,
         importer,
-        directory: &context.host.directory_of(importer),
+        directory: &resolve_dir.map_or_else(|| context.host.directory_of(importer), Into::into),
         kind: CodeImportKind::Import,
         form: CodeImportForm::Macro,
+        attributes: &[],
     };
     match context.host.resolve_code(&request) {
         HostResolution::Unclaimed => {}

@@ -344,6 +344,15 @@ enum NameKind {
     Attribute,
 }
 
+#[derive(Copy, Clone)]
+enum Punctuator {
+    ClosingBrace,
+    EndOfTag,
+    OpeningParenthesis,
+    ClosingParenthesis,
+    Equals,
+}
+
 struct Parser<'a, 'j> {
     /// `template`
     text: &'a [u8],
@@ -390,18 +399,17 @@ impl<'a> Parser<'a, '_> {
     }
 
     /// `eat(text, true)`
-    fn expect(&mut self, text: &[u8]) -> Result<()> {
+    fn expect(&mut self, punctuator: Punctuator) -> Result<()> {
+        let (text, message) = match punctuator {
+            Punctuator::ClosingBrace => (b"}", Message::ExpectedClosingBrace),
+            Punctuator::EndOfTag => (b">", Message::ExpectedEndOfTag),
+            Punctuator::OpeningParenthesis => (b"(", Message::ExpectedOpeningParenthesis),
+            Punctuator::ClosingParenthesis => (b")", Message::ExpectedClosingParenthesis),
+            Punctuator::Equals => (b"=", Message::ExpectedEquals),
+        };
         if self.eat(text) {
             return Ok(());
         }
-        let message = match text {
-            b"}" => Message::ExpectedClosingBrace,
-            b">" => Message::ExpectedEndOfTag,
-            b"(" => Message::ExpectedOpeningParenthesis,
-            b")" => Message::ExpectedClosingParenthesis,
-            b"=" => Message::ExpectedEquals,
-            _ => Message::UnexpectedToken,
-        };
         fail(message, self.index)
     }
 
@@ -747,7 +755,7 @@ impl<'a> Parser<'a, '_> {
     fn close_element(&mut self, start: usize) -> Result<()> {
         let name = self.read_tag_name(NameKind::Element)?;
         self.allow_whitespace();
-        self.expect(b">")?;
+        self.expect(Punctuator::EndOfTag)?;
         if is_void(name) {
             return fail(Message::EndTagOfVoidElement, start);
         }
@@ -936,7 +944,7 @@ impl<'a> Parser<'a, '_> {
             }
         }
         if is_top_level_script_or_style {
-            self.expect(b">")?;
+            self.expect(Punctuator::EndOfTag)?;
             return match name {
                 b"script" => self.read_script(start, attributes),
                 _ => self.read_style(start, attributes),
@@ -957,7 +965,7 @@ impl<'a> Parser<'a, '_> {
             .add(Kind::Element(Box::new(element)), start, start);
         self.append(id);
         let is_self_closing = self.eat(b"/") || is_void(name);
-        self.expect(b">")?;
+        self.expect(Punctuator::EndOfTag)?;
         if is_self_closing {
             // It's never pushed onto the stack.
         } else if name == b"textarea" {
@@ -1097,14 +1105,14 @@ impl<'a> Parser<'a, '_> {
                 self.require_whitespace()?;
                 let expression = self.read_expression()?;
                 self.allow_whitespace();
-                self.expect(b"}")?;
+                self.expect(Punctuator::ClosingBrace)?;
                 let kind = Kind::AttachTag(expression);
                 return Ok(Some(self.tree.add(kind, start, self.index)));
             }
             if self.eat(b"...") {
                 let expression = self.read_expression()?;
                 self.allow_whitespace();
-                self.expect(b"}")?;
+                self.expect(Punctuator::ClosingBrace)?;
                 let kind = Kind::SpreadAttribute(expression);
                 return Ok(Some(self.tree.add(kind, start, self.index)));
             }
@@ -1113,7 +1121,7 @@ impl<'a> Parser<'a, '_> {
                 return fail(Message::ExpectedName, start);
             }
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let expression = Expression::new(id, ExpressionKind::Identifier);
             let (tag_start, tag_end) = (id.start as usize, id.end as usize);
             let tag = (self.tree).add(Kind::ExpressionTag(expression), tag_start, tag_end);
@@ -1269,7 +1277,7 @@ impl<'a> Parser<'a, '_> {
             self.allow_whitespace();
             let expression = self.read_expression()?;
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             chunks.push((self.tree).add(Kind::ExpressionTag(expression), index, self.index));
             chunk_start = self.index;
         }
@@ -1536,7 +1544,7 @@ impl<'a> Parser<'a, '_> {
         }
         let expression = self.read_expression()?;
         self.allow_whitespace();
-        self.expect(b"}")?;
+        self.expect(Punctuator::ClosingBrace)?;
         let tag = (self.tree).add(Kind::ExpressionTag(expression), start, self.index);
         self.append(tag);
         Ok(())
@@ -1575,15 +1583,14 @@ impl<'a> Parser<'a, '_> {
         };
         self.index = end;
         self.allow_whitespace();
-        self.expect(b"}")?;
+        self.expect(Punctuator::ClosingBrace)?;
         Ok(Some(Span::new(start, end)))
     }
 
-    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) -> Result<()> {
+    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) {
         let block = self.tree.add(kind, start, start);
         self.append(block);
         self.push(block, fragment);
-        Ok(())
     }
 
     /// Reads the expression of `{#each`.
@@ -1618,7 +1625,7 @@ impl<'a> Parser<'a, '_> {
             self.require_whitespace()?;
             let test = self.read_expression()?;
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let consequent = self.tree.add_fragment();
             let kind = Kind::IfBlock {
                 is_else_if: false,
@@ -1626,7 +1633,8 @@ impl<'a> Parser<'a, '_> {
                 consequent,
                 alternate: None,
             };
-            return self.add_block(kind, start, consequent);
+            self.add_block(kind, start, consequent);
+            return Ok(());
         }
         if self.eat(b"each") {
             self.require_whitespace()?;
@@ -1682,10 +1690,10 @@ impl<'a> Parser<'a, '_> {
                 self.allow_whitespace();
                 key = Some(self.read_expression()?);
                 self.allow_whitespace();
-                self.expect(b")")?;
+                self.expect(Punctuator::ClosingParenthesis)?;
                 self.allow_whitespace();
             }
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let body = self.tree.add_fragment();
             let kind = Kind::EachBlock {
                 expression,
@@ -1695,7 +1703,8 @@ impl<'a> Parser<'a, '_> {
                 body,
                 fallback: None,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         if self.eat(b"await") {
             self.require_whitespace()?;
@@ -1723,7 +1732,7 @@ impl<'a> Parser<'a, '_> {
                     self.allow_whitespace();
                 }
             }
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let kind = Kind::AwaitBlock {
                 expression,
                 value,
@@ -1732,19 +1741,21 @@ impl<'a> Parser<'a, '_> {
                 then,
                 catch,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"key") {
             self.require_whitespace()?;
             let expression = self.read_expression()?;
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let fragment = self.tree.add_fragment();
             let kind = Kind::KeyBlock {
                 expression,
                 fragment,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"snippet") {
             self.require_whitespace()?;
@@ -1759,7 +1770,7 @@ impl<'a> Parser<'a, '_> {
                 self.index = self.match_bracket(self.index, true)?;
             }
             self.allow_whitespace();
-            self.expect(b"(")?;
+            self.expect(Punctuator::OpeningParenthesis)?;
             let mut parentheses = 1;
             while self.index < self.len && (!self.matches(b")") || parentheses != 1) {
                 if self.matches(b"(") {
@@ -1770,20 +1781,21 @@ impl<'a> Parser<'a, '_> {
                 }
                 self.index += 1;
             }
-            self.expect(b")")?;
+            self.expect(Punctuator::ClosingParenthesis)?;
             let (template, parameters) = (self.template(), Span::new(parameters_start, self.index));
             if let Err(at) = self.js.check_parameters(template, parameters) {
                 return fail(Message::UnexpectedToken, at);
             }
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             let body = self.tree.add_fragment();
             let kind = Kind::SnippetBlock {
                 expression: name,
                 end_of_parameters: parameters.end,
                 body,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         fail(Message::UnknownBlock, self.index)
     }
@@ -1820,12 +1832,12 @@ impl<'a> Parser<'a, '_> {
                 }
                 if !self.eat(b"if") {
                     self.allow_whitespace();
-                    return self.expect(b"}");
+                    return self.expect(Punctuator::ClosingBrace);
                 }
                 self.require_whitespace()?;
                 let test = self.read_expression()?;
                 self.allow_whitespace();
-                self.expect(b"}")?;
+                self.expect(Punctuator::ClosingBrace)?;
                 let consequent = self.tree.add_fragment();
                 let kind = Kind::IfBlock {
                     is_else_if: true,
@@ -1847,7 +1859,7 @@ impl<'a> Parser<'a, '_> {
                     return fail(Message::RepeatedClause, start);
                 }
                 self.allow_whitespace();
-                self.expect(b"}")?;
+                self.expect(Punctuator::ClosingBrace)?;
                 let fragment = self.next_fragment();
                 if let Kind::EachBlock { fallback, .. } = &mut self.tree[block].kind {
                     *fallback = Some(fragment);
@@ -1874,7 +1886,7 @@ impl<'a> Parser<'a, '_> {
                     self.require_whitespace()?;
                     pattern = Some(self.read_pattern()?);
                     self.allow_whitespace();
-                    self.expect(b"}")?;
+                    self.expect(Punctuator::ClosingBrace)?;
                 }
                 let fragment = self.next_fragment();
                 if let Kind::AwaitBlock {
@@ -1912,7 +1924,7 @@ impl<'a> Parser<'a, '_> {
         };
         self.expect_end(name, Message::WrongNameAtEndOfBlock, self.index)?;
         self.allow_whitespace();
-        self.expect(b"}")?;
+        self.expect(Punctuator::ClosingBrace)?;
         while matches!(
             self.tree[block].kind,
             Kind::IfBlock {
@@ -1940,7 +1952,7 @@ impl<'a> Parser<'a, '_> {
             self.require_whitespace()?;
             let expression = self.read_expression()?;
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             Kind::HtmlTag(expression)
         } else if self.eat(b"debug") {
             let mut identifiers = Vec::new();
@@ -1969,14 +1981,14 @@ impl<'a> Parser<'a, '_> {
                 }
                 self.index = after;
                 self.allow_whitespace();
-                self.expect(b"}")?;
+                self.expect(Punctuator::ClosingBrace)?;
             }
             Kind::DebugTag(identifiers)
         } else if self.eat(b"const") {
             self.require_whitespace()?;
             let id = self.read_pattern()?;
             self.allow_whitespace();
-            self.expect(b"=")?;
+            self.expect(Punctuator::Equals)?;
             self.allow_whitespace();
             let expression_start = self.index;
             let init = self.read_expression()?;
@@ -1987,7 +1999,7 @@ impl<'a> Parser<'a, '_> {
                 return fail(Message::SequenceInConstTag, init.span.start as usize);
             }
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             Kind::ConstTag(Span::new(id.span.start as usize, declarator_end), init)
         } else if self.eat(b"render") {
             self.require_whitespace()?;
@@ -1996,7 +2008,7 @@ impl<'a> Parser<'a, '_> {
                 return fail(Message::InvalidRenderTag, expression.span.start as usize);
             }
             self.allow_whitespace();
-            self.expect(b"}")?;
+            self.expect(Punctuator::ClosingBrace)?;
             Kind::RenderTag(expression)
         } else {
             return fail(Message::UnknownTag, self.index);

@@ -86,6 +86,16 @@ pub(crate) fn is_exotic_whitespace(cp: CodePoint) -> bool {
         || strings::is_unicode_space_separator(cp as u32)
 }
 
+/// Most gaps between tokens are one byte at most, or start with the newline.
+#[inline(always)]
+fn has_newline(gap: &[u8]) -> bool {
+    match gap {
+        [b'\n' | b'\r', ..] => true,
+        [] | [_] => false,
+        _ => strings::contains_any(gap, b"\n\r"),
+    }
+}
+
 impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     pub(crate) fn new(
         source: &'s Source<'s>,
@@ -312,6 +322,18 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     }
 
     fn newline_in_gap_before(&mut self, p: usize) -> bool {
+        let Some(previous) = self.cursor.checked_sub(1) else {
+            return true;
+        };
+        let q = self.pos_at(previous);
+        match self.contents[q] {
+            0x80.. | 0x0B | 0x0C => self.newline_in_unusual_space_before(p),
+            _ => has_newline(&self.contents[q + 1..p]),
+        }
+    }
+
+    #[cold]
+    fn newline_in_unusual_space_before(&mut self, p: usize) -> bool {
         let mut hi = p;
         for step in 1..=(jidx::LOOKBEHIND - 2) {
             if self.cursor < step {
@@ -320,15 +342,17 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let j = self.cursor - step;
             let q = self.pos_at(j);
             let b = self.contents[q];
-            let run = self.run(j);
-            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_ws_cold(run) {
+            if (b >= 0x80 || b == 0x0B || b == 0x0C)
+                && let run = self.run(j)
+                && self.rest_is_ws_cold(run)
+            {
                 if strings::contains_any(&self.contents[q..hi], b"\n\r") {
                     return true;
                 }
                 hi = q;
                 continue;
             }
-            return strings::contains_any(&self.contents[q + 1..hi], b"\n\r");
+            return has_newline(&self.contents[q + 1..hi]);
         }
         false
     }
@@ -917,12 +941,14 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let first = t[0];
         let mut i = 1;
 
-        if first == b'.' && (n < 2 || !t[1].is_ascii_digit()) {
+        if first == b'.' && !t.get(1).is_some_and(u8::is_ascii_digit) {
             return Err(self.syntax_err_at(pos));
         }
 
-        if first == b'0' && n > 1 {
-            let (radix, prefix_len, legacy_octal): (u32, usize, bool) = match t[1] {
+        if first == b'0'
+            && let Some(second) = t.get(1)
+        {
+            let (radix, prefix_len, legacy_octal): (u32, usize, bool) = match second {
                 b'b' | b'B' => (2, 2, false),
                 b'o' | b'O' => (8, 2, false),
                 b'x' | b'X' => (16, 2, false),
@@ -1153,15 +1179,15 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let loc_tail = usize2loc(pos);
         self.token_start = pos;
         match tail[0] {
-            b't' if tail.starts_with(b"true") && self.rest_is_ws_cold(&tail[4..]) => {
+            b't' if (tail.strip_prefix(b"true")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: true }, loc_tail))
             }
-            b'f' if tail.starts_with(b"false") && self.rest_is_ws_cold(&tail[5..]) => {
+            b'f' if (tail.strip_prefix(b"false")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: false }, loc_tail))
             }
-            b'n' if tail.starts_with(b"null") && self.rest_is_ws_cold(&tail[4..]) => {
+            b'n' if (tail.strip_prefix(b"null")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Null {}, loc_tail))
             }

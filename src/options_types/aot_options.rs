@@ -4,6 +4,7 @@ use core::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use bun_core::CodeGenerationFromStrings;
+use bun_core::env::OperatingSystem;
 
 use crate::trim::{Feature, TrimRequest};
 
@@ -12,6 +13,26 @@ pub enum HeapSize {
     #[default]
     Standard,
     Huge,
+}
+
+/// What the build writes to its output file.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum CompiledOutput {
+    /// The program and Bun, in one executable.
+    #[default]
+    WithRuntime,
+    /// `--no-compile-runtime`: the program without Bun. `bun --aot-program-file` runs it.
+    ProgramFile,
+}
+
+impl CompiledOutput {
+    /// What the build adds to any name that doesn't end with it.
+    pub fn required_extension(self, os: OperatingSystem) -> &'static [u8] {
+        match (self, os) {
+            (CompiledOutput::WithRuntime, OperatingSystem::Windows) => b".exe",
+            _ => b"",
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -57,6 +78,7 @@ impl fmt::Debug for Preload {
 
 #[derive(Clone, Debug)]
 pub struct AotOptions {
+    pub output: CompiledOutput,
     pub heap: HeapSize,
     pub embeds_function_source: bool,
     pub explain: ExplainSet,
@@ -126,6 +148,8 @@ pub struct AotOptions {
     pub platform: Option<TargetPlatform>,
     /// What `--define` or bunfig.toml names, without what the build defines by itself. `bun run` replaces these too.
     pub user_defined_names: Vec<Box<[u8]>>,
+    /// The bunfig.toml file that names them.
+    pub file_with_defines: Option<Box<[u8]>>,
     pub option_words: Vec<Box<[u8]>>,
     pub hardening_names: Vec<Box<[u8]>>,
     /// Option words that only `hardening_names` ask for.
@@ -170,6 +194,7 @@ impl AotOptions {
 impl Default for AotOptions {
     fn default() -> AotOptions {
         AotOptions {
+            output: CompiledOutput::WithRuntime,
             heap: HeapSize::Standard,
             embeds_function_source: true,
             explain: ExplainSet::empty(),
@@ -214,6 +239,7 @@ impl Default for AotOptions {
             thread_count: None,
             platform: None,
             user_defined_names: Vec::new(),
+            file_with_defines: None,
             option_words: Vec::new(),
             hardening_names: Vec::new(),
             hardening_words: Vec::new(),
@@ -239,6 +265,7 @@ mod tests {
     #[test]
     fn default_is_plain_compile() {
         let AotOptions {
+            output,
             heap,
             embeds_function_source,
             explain,
@@ -283,6 +310,7 @@ mod tests {
             thread_count,
             platform,
             user_defined_names,
+            file_with_defines,
             option_words,
             hardening_names,
             hardening_words,
@@ -293,6 +321,7 @@ mod tests {
             preloads,
         } = replaced_by_tests;
         assert_eq!(platform, None);
+        assert_eq!(output, CompiledOutput::WithRuntime);
         assert_eq!(heap, HeapSize::Standard);
         assert_eq!(heap, HeapSize::default());
         assert!(embeds_function_source);
@@ -344,6 +373,7 @@ mod tests {
         assert!(preload.is_none());
         assert!(thread_count.is_none());
         assert!(user_defined_names.is_empty());
+        assert!(file_with_defines.is_none());
         assert!(option_words.is_empty());
         assert!(hardening_names.is_empty());
         assert!(hardening_words.is_empty());

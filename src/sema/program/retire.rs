@@ -2,6 +2,7 @@ use super::{FileId, Files, Module, ModuleTrees, ModuleWithTrees, TreeReaders};
 use crate::check::aot::BuiltinTypeSymbols;
 use crate::hir::ListBlock;
 use crate::session::{ArenaBox, Session};
+use crate::util::FxHashMap;
 use crate::util::memory::ReplacedBlock;
 use bun_threading::Guarded;
 use std::cell::{Cell, RefCell};
@@ -145,12 +146,17 @@ impl<'s> ModuleCell<'s> {
 
     #[inline(always)]
     pub(crate) fn trees(&self) -> &ModuleTrees<'s> {
-        let trees = self.unwatched.load(Acquire);
-        if trees.is_null() {
-            return self.read_watched();
+        match self.unwatched_trees() {
+            Some(trees) => trees,
+            None => self.read_watched(),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn unwatched_trees(&self) -> Option<&ModuleTrees<'s>> {
+        let trees = self.unwatched.load(Acquire);
         // SAFETY: it points into `module`, or to a copy that never changes. `let_go` writes only while it is null, the `unsafe` methods of `Files` only while nothing reads.
-        unsafe { &*trees }
+        unsafe { trees.as_ref() }
     }
 
     pub(super) fn read_from_now_on(&self, copy: &'s ModuleTrees<'s>) {
@@ -354,9 +360,16 @@ impl Files<'_> {
     fn for_each_file_referred_to(&self, file: usize, each: &mut dyn FnMut(u32)) {
         let module: &Module<'_> = &self.modules[file];
         let targets = module.edges.iter().chain(module.imports.values());
-        for target in targets.chain(module.code_edges) {
+        let beside_imports = (self.files_referred_to_beside_imports.get())
+            .and_then(|referred_to| referred_to.get(&FileId(file as u32)));
+        let targets = targets.chain(module.code_edges);
+        for target in targets.chain(beside_imports.into_iter().flatten()) {
             each(target.0);
         }
+    }
+
+    pub fn refer_to_files_beside_imports(&self, referred_to: FxHashMap<FileId, Vec<FileId>>) {
+        let _ = self.files_referred_to_beside_imports.set(referred_to);
     }
 
     fn begin_watch_of(&self, file: u32) {

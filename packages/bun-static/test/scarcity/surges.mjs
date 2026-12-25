@@ -89,17 +89,19 @@ async function serving(answer) {
   );
   return `http://${host}:${(await listen(server)).port}`;
 }
-/** The milliseconds until 280 readers have a chunk, if they then stall. */
-async function stalling(rest) {
+/** The milliseconds until so many readers have a chunk, if they then stall. */
+async function stalling(rest, count = 280, size = 2_000_000) {
   const url = await serving(socket => (socket.write("HTTP/1.1 200 OK\r\n" + rest), socket.write(body)));
-  const [body, start] = [Buffer.alloc(2_000_000), performance.now()];
-  await times(280, async n => (readers[n] = (await fetch(url)).body.getReader()).read());
-  return (await times(280, n => readers[n].cancel()), performance.now() - start);
+  const [body, start] = [Buffer.alloc(size), performance.now()];
+  await times(count, async n => (readers[n] = (await fetch(url)).body.getReader()).read());
+  return (await times(count, n => readers[n].cancel()), performance.now() - start);
 }
 
 const cases = {
   "stalling sized": () => stalling("Content-Length: 2000000\r\n\r\n"),
   "stalling chunked": () => stalling("Transfer-Encoding: chunked\r\n\r\n1e8480\r\n"),
+  /** More than can give up their turns, so the others have to be read ahead. */
+  "stalling short": () => stalling("Content-Length: 600000\r\n\r\n", 420, 600_000),
   whole: () => downloads(SIZED + "x", 256, response => response.bytes()),
   chunked: () => downloads(CHUNKED, 256, response => response.json()),
   piped: () => downloads(SIZED, 256, drain),

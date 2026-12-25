@@ -378,6 +378,38 @@ describe.skipIf(!hasTier || isASAN)("a long data: URL or MIME type throws until 
   });
 });
 
+// The text would take the free end of the heap, and more. Each length is a little closer to the limit.
+test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that just does not fit", async () => {
+  using cwd = await build(
+    `const piece = Buffer.alloc(2 ** 18, "a").toString("latin1");
+    function sumOf(n) {
+      let text = "?";
+      while (n--) text += piece;
+      return text;
+    }
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    held.pop().transfer(0), Bun.gc(true);
+    let n = 800;
+    for (; n; n--)
+      try {
+        console.log(String(URL.canParse(sumOf(n))));
+        break;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    console.log(String([n > 128, n < 800, held.length > 0]));`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+    stdout: "false\ntrue,true,true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that it was cut from", async () => {
   using cwd = await build(
     `function pageWith(start) {

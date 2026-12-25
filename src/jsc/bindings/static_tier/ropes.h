@@ -148,8 +148,11 @@ OUTLINE B makes_room_to_read(P s, B asks(u64)) {
 OUTLINE B str_can_be_flat(P s) { return !is_rope(s) || makes_room_to_read(s, has_pages_for); }
 // Only false where reading it would end the program. While the limit leaves room for it, this changes nothing.
 static B str_can_be_read(P s) {
-  auto is_within_limit = [&] { return !is_rope(s) || !is_beyond_limit(size_when_flat(s)); };
-  return is_within_limit() || str_can_be_flat(s) || is_within_limit();
+  u64 bytes = size_when_flat(s);
+  auto is_within_limit = [&] { return !is_rope(s) || !is_beyond_limit(bytes, bytes / 16 + 2 * HUGE_PAGE); };
+  if (is_within_limit() || str_can_be_flat(s) || is_within_limit()) return true;
+  // Close to the limit, only an attempt tells. The pages are then taken at once, since a collection could give them back.
+  return !is_beyond_limit(bytes, 0) && maps_pages_if_needed((bytes + PAGE - 1) / PAGE) && (flatten(s), true);
 }
 // For what can do without. A shelved text mostly has its room.
 static B gets_flat(P rope) { return (is_shelved(rope) || makes_room_to_read(rope, finds_room)) && (flatten(rope), true); }

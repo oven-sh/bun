@@ -146,6 +146,11 @@ OUTLINE B makes_room_to_read(P s, B asks(u64)) {
 }
 // For what is about to read all of a string, and can throw.
 OUTLINE B str_can_be_flat(P s) { return !is_rope(s) || makes_room_to_read(s, has_pages_for); }
+// Only false where reading it would end the program. While the limit leaves room for it, this changes nothing.
+static B str_can_be_read(P s) {
+  auto is_within_limit = [&] { return !is_rope(s) || !is_beyond_limit(size_when_flat(s)); };
+  return is_within_limit() || str_can_be_flat(s) || is_within_limit();
+}
 // For what can do without. A shelved text mostly has its room.
 static B gets_flat(P rope) { return (is_shelved(rope) || makes_room_to_read(rope, finds_room)) && (flatten(rope), true); }
 RARE __attribute__((preserve_most)) void flatten_rope_first(P s) { is_shelved(s) || str_can_be_flat(s), flatten(s); }

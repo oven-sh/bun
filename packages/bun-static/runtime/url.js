@@ -2,6 +2,13 @@
 
 const wellFormed = x =>
   typeof x === "symbol" ? throwTypeError("Cannot convert a Symbol value to a string") : `${x}`.toWellFormed();
+/** The same for a whole URL, which is about to be read. One that begins with "data:" tends to be a sum with a whole file. */
+function textOfURL(x) {
+  if (typeof x === "symbol") return wellFormed(x);
+  const text = `${x}`;
+  if (text.length > HUGE && !$c_str_can_be_read(text)) throwTooLong();
+  return text.toWellFormed();
+}
 /** A copy would lack its methods. */
 const subclassInEngine = (o, C, ...args) =>
   __open ? engine("construct", o.constructor, C, ...args) : $unsupported("extending a host API");
@@ -64,7 +71,7 @@ provideClass(
     if (!arguments.length) throw new CodedTypeError("Not enough arguments", "ERR_MISSING_ARGS");
     if (this.constructor !== URL) return subclassInEngine(this, URL, text, base);
     this.$$isCopied = true;
-    this.$$href = validURL(wellFormed(text), optionalText(base));
+    this.$$href = validURL(textOfURL(text), optionalText(base));
     this.$$query = undefined;
   },
   {
@@ -73,7 +80,7 @@ provideClass(
     },
     set href(text) {
       if (__open && this.$$href === undefined) badReceiver();
-      const href = validURL(wellFormed(text));
+      const href = validURL(textOfURL(text));
       (syncURL(this, false), changeURL(this, href));
     },
     get origin() {
@@ -125,11 +132,11 @@ addUnlisted("URL.prototype", "$$send", function () {
 provide("URL", {
   canParse(text, base) {
     if (!arguments.length) refuse("URL", "canParse");
-    return parseURL(wellFormed(text), optionalText(base)) !== undefined;
+    return parseURL(textOfURL(text), optionalText(base)) !== undefined;
   },
   parse(text, base) {
     if (!arguments.length) refuse("URL", "parse");
-    const [given, against] = [wellFormed(text), optionalText(base)];
+    const [given, against] = [textOfURL(text), optionalText(base)];
     return parseURL(given, against) === undefined ? null : new URL(given, against);
   },
 });

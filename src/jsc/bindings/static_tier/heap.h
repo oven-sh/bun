@@ -463,6 +463,13 @@ RARE B makes_room(u64 bytes) {
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
 // The same for any cell that has pages of its own.
 OUTLINE B has_pages_for(u64 bytes) { return bytes >= 1 << 20 ? has_room(bytes) : bytes <= MAX_SMALL || !(is_short_of(2 << 20) || lacks_pages_for(bytes)) || makes_room(bytes); }
+// Once those have said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+RARE B fits_if_needed(u64 bytes) {
+  u64 count = (bytes + ROOM_FOR_ERROR) / PAGE, start = find_pages(count);
+  return map_pages(start, start + count + 1);
+}
+// Whether not even that could work. It maps nothing.
+RARE B is_beyond_limit(u64 bytes);
 RARE B makes_room_beside_heap(u64 bytes);
 RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);

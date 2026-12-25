@@ -130,6 +130,12 @@ RARE B could_map_pages(u64 from, u64 to) {
   u64 wanted = (missing - growth.share) / 14 * 15;
   return wanted <= idle_bytes() && vacate(wanted, true, true, from, to) >= wanted;
 }
+RARE B is_beyond_limit(u64 bytes) {
+  u64 count = (bytes + PAGE - 1) / PAGE, start = lean.is_on ? find_pages(count) : 0;
+  if (!may_grow_to(start + count)) return false;
+  u64 missing = missing_for(start, start + count), idle = idle_bytes();
+  return missing > idle && missing - idle > still_allowed().least();
+}
 RARE B map_pages(u64 from, u64 to) {
   if (!may_grow_to(to)) return false;
   u64 missing = missing_for(from, to);

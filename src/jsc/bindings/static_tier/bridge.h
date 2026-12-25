@@ -189,11 +189,12 @@ RARE void make_bridge(void) { the_bridge = new Bridge; }
 static JSC::JSObject* native_hooks(void) { return PART(NativeHooks); }
 INLINE u64 table_key(i32 id) { return (u32)id + 1ul; }
 
-template<typename Unit> static String copy_for_engine(P s) {
+template<typename Unit, B may_fail = false> static String copy_for_engine(P s) {
   constexpr u64 PIECE = 1024;
   if (LEN(s) <= PIECE) return String(std::span((const Unit*)DATA(s), LEN(s)));
   std::span<Unit> units;
-  String copy = String::createUninitialized(LEN(s), units);
+  String copy = may_fail ? String::tryCreateUninitialized(LEN(s), units) : String::createUninitialized(LEN(s), units);
+  if (may_fail && copy.isNull()) return copy;
   P to = (P)units.data(), from = DATA(s);
   // On AMD, the instruction that libc uses for long copies takes 16 times as long if the target is a few bytes further into its page.
   // That is so whenever both strings have pages of their own, since the engine's header is longer.
@@ -202,6 +203,8 @@ template<typename Unit> static String copy_for_engine(P s) {
   return copy;
 }
 static String text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<char16_t>(s) : copy_for_engine<Latin1Character>(s); }
+// Null if there is no memory for a long one.
+RARE String try_text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<char16_t, true>(s) : copy_for_engine<Latin1Character, true>(s); }
 static P str_of(StringView text) {
   if (text.isEmpty()) return EMPTY;
   P s = str_new(text.length(), !text.is8Bit());

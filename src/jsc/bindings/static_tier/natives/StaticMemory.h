@@ -200,8 +200,17 @@ static void adviseMalloc()
         mi_option_set(purgeMovedMinSize, kilobytes);
 }
 
-// Whether so much has been asked for at once that it would not fit a second time. See "reviewTurn".
-static bool hasTakenHalf;
+// How far its own memory has risen since a server's last turn, whatever was freed before or after. See "reviewTurn".
+static struct Rise {
+    int64_t from { 0 }, bytes { 0 };
+    // Whether so much has been taken at once that it would not fit a second time.
+    bool tookHalf { false };
+} rise;
+void noteComing(int64_t bytes)
+{
+    rise.from = std::min(rise.from, level.own), rise.bytes = std::max(rise.bytes, level.own + bytes - rise.from);
+    rise.tookHalf |= level.reserve && bytes > limit.bytes / 16 && 2 * bytes > level.room() - level.reserve;
+}
 NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
@@ -225,7 +234,7 @@ NEVER_INLINE Level measure(int64_t coming)
     level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, queued, own };
     level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
-    hasTakenHalf |= coming > limit.bytes / 16 && 2 * coming > level.room() - reserve;
+    noteComing(0);
     adviseMalloc();
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));

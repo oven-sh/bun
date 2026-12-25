@@ -234,6 +234,8 @@ struct Level {
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);
+// After that, if they are not only asked about.
+void noteComing(int64_t bytes);
 // Memory of its own that the kernel lists as shared.
 inline int64_t sharedBytes;
 // Whether addresses or data have a limit. See lean.h.

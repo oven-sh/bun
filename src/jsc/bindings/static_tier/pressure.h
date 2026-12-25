@@ -48,7 +48,7 @@ RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
-  least_own = i64_min(least_own, level.own);
+  least_own = i64_min(least_own, level.own), Natives::Memory::noteComing(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;

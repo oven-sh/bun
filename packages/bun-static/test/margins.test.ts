@@ -79,6 +79,30 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
     300_000,
   );
 
+  describe.if(without === "inference" && !isASAN)("a result that is no larger than its input goes too", () => {
+    beforeAll(() => build("inputs", "inputs"), 300_000);
+    const reads = (count: number): string[] => Array(count).fill("make,input,1,10");
+    test.each([
+      ["if that was freed after it", [...reads(33), "linger", "make,result,33,10/drop,input/collect/linger"]],
+      ["if that was freed before it", [...reads(33), "linger", "drop,input/collect/make,result,33,10/linger"]],
+      ["if it is one block", [...reads(28), "linger", "make,result,1,280/drop,input/collect/linger"]],
+      ["if that has taken a long turn too", ["make,input,33,10/linger", "make,result,33,10/drop,input/linger"]],
+    ])(
+      "%s",
+      async (_, steps) => {
+        const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: "1000" };
+        await using server = Bun.spawn({ cmd: ["./inputs"], cwd: String(directory), env });
+        const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+        const sizes = [];
+        // With more growth, an ordinary collection would free it. The last step only asks for the size.
+        for (const step of [...steps, "make,input,1,10/drop,result", "drop,result"])
+          sizes.push((await (await fetch(`http://127.0.0.1:${port}/${step}`)).json()).size);
+        expect(sizes.at(-1), `measured ${sizes}`).toBeLessThan(200);
+      },
+      60_000,
+    );
+  });
+
   describe.if(without === "inference" && !isASAN)("with the engine", () => {
     beforeAll(() => build("engine", "engine"), 300_000);
     const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });

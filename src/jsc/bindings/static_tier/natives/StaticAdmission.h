@@ -106,31 +106,32 @@ NEVER_INLINE static bool hasBeenLarge() { return Memory::Report("/proc/self/stat
 static void reviewTurn(bool hasEnded)
 {
     static uint64_t endedAt, relievedAt, retries, looks;
-    static int64_t usedBefore, lowest, goal, retryAbove;
+    // The first follows the memory down at once, but up only by a quarter with each burst: what was there before may have been its input.
+    static int64_t goal, retryAbove;
     uint64_t now = us_internal_coarse_ms();
-    // A huge cell may be filled before the level is stale. The next request would collect below the frames of the server, where any number may point into it.
-    bool tookHalf = std::exchange(Memory::hasTakenHalf, false);
-    bool wasLong = now - std::exchange(endedAt, now) >= 24 || tookHalf;
-    if ((looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale()) || tookHalf)
-        Memory::runtime->check();
     auto& level = Memory::level;
-    auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };
-    int64_t grown = used() - std::exchange(usedBefore, used());
-    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.room() > 0 && (grown > level.room() / 3 || (level.left > 0 && hasBeenLarge()));
-    lowest = std::min(lowest, used());
-    if (used() < goal)
-        retries = looks = 0;
-    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && hasEnded && now >= relievedAt + 8)) [[likely]]
-        return;
-    Memory::runtime->relieve();
-    endedAt = relievedAt = us_internal_coarse_ms();
-    // It may still be in use for the answer. To fill a megabyte takes about a millisecond.
-    // The turn has begun with its input, so that level is no measure of what has gone.
-    if (isBurst)
-        goal = lowest + (usedBefore - lowest) / 4, lowest = used(), retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
-    else
-        retries--, lowest = std::min(lowest, used());
-    usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
+    auto& rise = Memory::rise;
+    // A huge cell may be filled before the level is stale. The next request would collect below the frames of the server, where any number may point into it.
+    bool wasLong = now - std::exchange(endedAt, now) >= 24 || rise.tookHalf;
+    if ((looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale()) || rise.tookHalf)
+        Memory::runtime->check();
+    // Not the difference to the last turn. An ordinary collection may have freed the input already.
+    int64_t kept = std::min(rise.bytes, level.own - goal);
+    bool isBurst = wasLong && kept > Memory::limit.bytes / 16 && level.room() > 0 && (kept > level.room() / 3 || (level.left > 0 && hasBeenLarge()));
+    // It may still be in use for the answer.
+    if (isBurst || (retries && level.own >= goal && (level.own > retryAbove || (retries > 2 && hasEnded && now >= relievedAt + 8)))) [[unlikely]] {
+        if (isBurst)
+            goal += (level.own - goal) / 4;
+        Memory::runtime->relieve();
+        endedAt = relievedAt = us_internal_coarse_ms();
+        // To fill a megabyte takes about a millisecond.
+        bool wasCheap = static_cast<int64_t>(endedAt - now) < 64 + (kept >> 23);
+        retries = isBurst ? (wasCheap ? 4 : 1) : retries - 1;
+        retryAbove = level.own + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
+    }
+    if (level.own < goal)
+        goal = level.own, retries = looks = 0;
+    rise = { level.own };
 }
 
 ALWAYS_INLINE static bool isOrGetsPaused()

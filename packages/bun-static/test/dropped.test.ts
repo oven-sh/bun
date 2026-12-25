@@ -89,6 +89,19 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
   );
 
   test.concurrent(
+    "nor is one whose data is in an async function",
+    async () => {
+      using cwd = await build("awaiting-job");
+      await using job = await start(cwd, 1600);
+      expect(job.printed).toBe(50);
+      const before = job.size();
+      await Bun.sleep(16_000);
+      expect(job.size()).toBeGreaterThan(before - 35);
+    },
+    300_000,
+  );
+
+  test.concurrent(
     "weak maps and objects of the engine only cause a collection once they are dropped",
     async () => {
       using cwd = await build("holding-job");

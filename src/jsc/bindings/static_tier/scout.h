@@ -11,7 +11,7 @@ static void weak_note_handles(P list) { if (P_V(list) < first_own() && !is_prebu
 static B is_build_worth_reading(void) { return STRESSING ? collections % 2 : marked_bytes + marked_bulk > i64_min(4l * program.heap_size, 64 << 20); }
 
 struct Scout {
-  static constexpr u64 MAX_OBJECTS = 1 << 22, MAX_LISTS = 1 << 16, BATCH = 32;
+  static constexpr u64 MAX_OBJECTS = 1 << 22, MAX_LISTS = 1 << 16, BATCH = 32, NEAR = 1 << 14;
   // Of "Outline::Step".
   static constexpr u16 VALUE = 0, WORD = 32;
   struct Places { Address at; u32 count; u16 stride, shift; };
@@ -35,7 +35,7 @@ struct Scout {
     if (made == MAP_FAILED) return nullptr;
     madvise(made, size_for(end), MADV_NOHUGEPAGE);
     made->low = is_build_worth_reading() ? HEAP : HEAP + program.heap_size, made->end = end;
-    return made->add_roots(), made->paused_at = MonotonicTime::now(), made;
+    return made->add_roots(), made->read_near_roots(), made->paused_at = MonotonicTime::now(), made;
   }
   void stop(void) { munmap(this, size_for(end)); }
 
@@ -162,6 +162,11 @@ struct Scout {
       }
     }
     Scratch::release();
+  }
+  // The way to an async function that waits, and so to all its variables, may be gone in the next turn. But it is short, so this goes breadth first.
+  [[gnu::noinline]] void read_near_roots(void) {
+    for (u64 n = 0, most = STRESSING ? BATCH : std::min(object_count, 4 * NEAR) + NEAR; n < std::min(object_count, most); n++)
+      if (Address p = std::exchange(objects[n], R {}); is_cell(p) && Marker::leads_on[PAGE_OF(p)->bin]) visit(R_P(p));
   }
   // What waits may have become any other cell, or a part of one.
   void invent_stale_addresses(void) {

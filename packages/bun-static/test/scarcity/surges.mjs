@@ -79,8 +79,27 @@ async function downloads(rest, least, use) {
 }
 const drain = response => response.body.pipeTo(new WritableStream());
 const peek = response => response.body.getReader().read();
+/** The URL of a server that calls that for each request. */
+async function serving(answer) {
+  const server = net.createServer(socket =>
+    socket
+      .unref()
+      .on("error", nothing)
+      .on("data", () => answer(socket)),
+  );
+  return `http://${host}:${(await listen(server)).port}`;
+}
+/** The milliseconds until 280 readers have a chunk, if they then stall. */
+async function stalling(rest) {
+  const url = await serving(socket => (socket.write("HTTP/1.1 200 OK\r\n" + rest), socket.write(body)));
+  const [body, start] = [Buffer.alloc(2_000_000), performance.now()];
+  await times(280, async n => (readers[n] = (await fetch(url)).body.getReader()).read());
+  return (await times(280, n => readers[n].cancel()), performance.now() - start);
+}
 
 const cases = {
+  "stalling sized": () => stalling("Content-Length: 2000000\r\n\r\n"),
+  "stalling chunked": () => stalling("Transfer-Encoding: chunked\r\n\r\n1e8480\r\n"),
   whole: () => downloads(SIZED + "x", 256, response => response.bytes()),
   chunked: () => downloads(CHUNKED, 256, response => response.json()),
   piped: () => downloads(SIZED, 256, drain),

@@ -152,7 +152,7 @@ class Link {
   /** How many sweeps there have been since the body was last read. */
   sweeps = 0;
   hasTurn = false;
-  /** A WeakRef of the exchange, if that could free the turn by reading ahead. */
+  /** A WeakRef of the exchange, if Bun might have all of its body. */
   laggard;
   /** When its request or its rest ends, and when the timer looks at that. Most requests leave the timer as it is. */
   #until = Infinity;
@@ -357,6 +357,11 @@ function offerTurn(holder) {
   if (queued.length) $prelude.soon(startQueued);
 }
 const [LEAST_STALL, MAX_AHEAD] = [100, 2 ** 20];
+/**
+ * By chance, Bun gets some bodies of up to that size whole. So many more paused ones take no more memory than it does.
+ * Without a length it is fewer, since the others may be read ahead in vain.
+ */
+const [MAX_LAGGING, MAX_EXCUSED] = [2 ** 21, MAX_WAITING / 2];
 let [leastStall, queueTimer] = [LEAST_STALL];
 /** If the queue stands still, the readers that have the turns may be garbage. Or Bun, which pauses later, has all of their bodies. */
 function watchQueue(time = leastStall) {
@@ -370,7 +375,14 @@ function watchQueue(time = leastStall) {
     $prelude.collect();
     leastStall = Math.max(LEAST_STALL, 20 * ($prelude.clock(1) - start));
     if (time < SWEEP_TIME) watchQueue(2 * Math.max(time, leastStall));
-    links.forEach(link => link.hasTurn && link.laggard?.deref()?.readAhead());
+    const laggards = [...links].filter(link => link.laggard && link.missed);
+    let excused = laggards.filter(link => !link.hasTurn).length;
+    for (const link of laggards) {
+      const exchange = link.hasTurn && link.laggard.deref();
+      if (!exchange) continue;
+      if (excused < (exchange.hasLength ? MAX_EXCUSED : MAX_EXCUSED / 4)) (excused++, offerTurn(link));
+      else exchange.readAhead();
+    }
   }, time);
 }
 
@@ -728,11 +740,15 @@ class Exchange {
     const { link, left } = this;
     takeTurn(link);
     if (!link?.missed || 2 * waiting < MAX_WAITING) return;
-    if (left === Infinity || this.unreadSize + left <= MAX_AHEAD) link.laggard ??= new WeakRef(this);
+    if (left === Infinity || this.unreadSize + left <= MAX_LAGGING) link.laggard ??= new WeakRef(this);
     watchQueue();
   }
+  get hasLength() {
+    return !this.isChunked && this.left < Infinity;
+  }
   readAhead() {
-    if (this.isPaused && this.link?.missed && this.unreadSize <= MAX_AHEAD) ((this.maxUnread = MAX_AHEAD), this.wake());
+    const least = this.unreadSize + (this.left < Infinity ? this.left : 0);
+    if (this.isPaused && this.link?.missed && least <= MAX_AHEAD) ((this.maxUnread = MAX_AHEAD), this.wake());
   }
   /** Whether nothing waits for the body. */
   get isNeglected() {

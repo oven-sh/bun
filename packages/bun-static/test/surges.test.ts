@@ -45,6 +45,13 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
+    test.each(["sized", "chunked"])(
+      "stalled readers of 2 MB leave room for other requests: %s",
+      async kind => {
+        expect(await run(["./surges", "stalling " + kind, tier])).toBeLessThan(10_000);
+      },
+      60_000,
+    );
     test("a new request does not pass those that wait", async () => {
       expect(await run(["./surges", "fair", tier])).toBe(300);
     }, 60_000);

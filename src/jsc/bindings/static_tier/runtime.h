@@ -556,6 +556,8 @@ BEGIN_UNSANITIZED
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "scout.h"
+#include "lull.h"
 #include "census.h"
 #include "doubts.h"
 #include "fences.h"

@@ -1491,10 +1491,13 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "tour.h"
 #include "upper.h"
 #include "recursion.h"
+// The bytes up to the last collection.
+NO_ROOT i64 earlier_allocated;
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = plan_room(m);
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
+  earlier_allocated += young;
   // It only pays for what stays. A full collection may hide the growth, and an early one says nothing.
   NO_ROOT u8 frugal_rounds;
   frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - (frugal_rounds && allocated > usage.live / 16);

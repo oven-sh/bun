@@ -346,7 +346,7 @@ function runTimers() {
   hasRunTasks = false;
   if (!timeouts.length) return;
   if (isQuiet && !dueTasks && !lateFileJobs && mayLoopWait())
-    $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
+    $c_sys_sleep($min($c_sys_lull(), $max($at(timeouts, 0).$$due - $c_sys_clock(1), 0)));
   for (dueUntil = $c_sys_clock(1); hasDueTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
 }
 /** Equal delays keep their order even if the clock has not moved. */

@@ -1231,12 +1231,14 @@ function runTimers() {
   hasPosted = tasks.length > 0;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   ($c_sys_wipe(), $c_sys_pause());
-  const now = $c_sys_clock(1);
   const isLast = !isBusy();
+  const untilLull = isLast ? 0 : $c_sys_lull();
+  const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
+  timeout = $min(timeout, untilLull);
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;

@@ -1,0 +1,102 @@
+// Data that dies while a program allocates next to nothing. See lull.h.
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])("--without %s", without => {
+  async function build(name: string) {
+    const directory = tempDir("bun-static-dropped", {});
+    const [cli, source] = ["../cli.ts", "scarcity/" + name + ".mjs"].map(path => join(import.meta.dir, path));
+    const cmd = [bunExe(), cli, source, "-o", "main", "--without", without];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), env: bunEnv, stdout: "ignore", stderr: "pipe" });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+    return directory;
+  }
+  async function start(cwd: unknown, limit: number, ...args: string[]) {
+    const proc = Bun.spawn({
+      cmd: ["./main", ...args],
+      cwd: String(cwd),
+      env: { ...bunEnv, BUN_STATIC_MEMORY_MB: String(limit) },
+    });
+    const printed = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    const get = async (step: string) => (await fetch(`http://127.0.0.1:${printed}/${step}`)).json();
+    const size = (label = "RssAnon:") =>
+      parseInt(readFileSync(`/proc/${proc.pid}/status`, "utf8").split(label)[1]) >> 10;
+    return Object.assign(proc, { printed, get, size });
+  }
+  async function expectToShrink(size: () => number, meanwhile = async () => {}) {
+    for (const end = Date.now() + 60_000; size() >= 120 && Date.now() < end; await Bun.sleep(700)) await meanwhile();
+    expect(size()).toBeLessThan(120);
+  }
+
+  test.concurrent(
+    "a server gives back a dropped cache while light requests keep coming",
+    async () => {
+      using cwd = await build("dropping-server");
+      await using server = await start(cwd, 1600);
+      while (server.size() < 300) await server.get("fill");
+      expect(await server.get("drop")).toBe(31);
+      await expectToShrink(server.size, () => server.get("work"));
+      await server.get("stop");
+      expect(await server.exited).toBe(0);
+    },
+    300_000,
+  );
+
+  test.concurrent(
+    "so does a program that only has a timer",
+    async () => {
+      using cwd = await build("dropping-job");
+      // In parts, one that waits all the time would get a rest.
+      await using job = await start(cwd, 1000, without === "inference" ? "400" : "1e6");
+      expect(job.printed).toBe(31);
+      await expectToShrink(job.size);
+    },
+    300_000,
+  );
+
+  // In parts, it would get a rest.
+  test.concurrent.if(without !== "inference")(
+    "one whose data is alive is not stopped for a collection",
+    async () => {
+      using cwd = await build("keeping-job");
+      await using job = await start(cwd, 1600);
+      expect(job.printed).toBe(50);
+      const before = job.size();
+      // Nothing else shows that it has looked.
+      await Bun.sleep(14_000);
+      expect(job.size()).toBeGreaterThan(before - 35);
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without !== "inference")(
+    "a collection of the build can be replaced",
+    async () => {
+      using cwd = await build("first-caches");
+      await Promise.all(
+        ["map", "set", "store", "optional", "keys"].map(async kind => {
+          await using job = await start(cwd, 1400, kind);
+          expect(job.printed).toBe(250);
+          await expectToShrink(job.size);
+        }),
+      );
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without !== "inference")(
+    "a dead list of the image goes with what a long turn has left",
+    async () => {
+      using cwd = await build("first-list");
+      await using server = await start(cwd, 512);
+      expect([await server.get("fill"), await server.get("drop")]).toEqual([1, 0]);
+      for (let n = 0; n < 10; n++) await server.get("look");
+      expect(server.size()).toBeLessThan(180);
+    },
+    300_000,
+  );
+});

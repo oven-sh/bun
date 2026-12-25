@@ -221,4 +221,11 @@ static B is_idle_after_growth(void) {
 RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
 // Amid a turn, where the engine could have called the program.
 RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser };
+// See lull.h.
+constexpr i64 NO_LULL = 1 << 30;
+OUTLINE f64 collect_in_lull(void);
+NO_ROOT struct Scout* scout;
+// Then each turn has a tiny slice, and nothing comes of them.
+static B tests_scouts(void) { return STRESSING && stress.seed % 4 == 3; }
+static f64 sys_lull(void) { return (known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL; }
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser, sys_lull };

@@ -187,6 +187,20 @@ describe.each([
     });
   });
 
+  describe("changes of prototypes that are applied for a stopped thread", () => {
+    const executable = compiled("compiled-posted-changes-fixture.js");
+    const ofTable = "undefined true\nstriped true\nadded false\n1 -1n\n";
+    const ofStore = "stored true\nTypeError false\n";
+    test.concurrent.each([
+      ["stripedMap", ofTable],
+      ["stripedSet", ofTable],
+      ["frozenObjectPrototype", ofStore],
+      ["readOnlyMember", ofStore],
+    ])("%s", async (name, expected) => {
+      expect(await run([executable(), name], eagerly)).toEqual(printing(expected));
+    });
+  });
+
   describe("tables with owners, and of Threads that move", () => {
     const executable = compiled("compiled-moving-tables-fixture.js");
     test.each([

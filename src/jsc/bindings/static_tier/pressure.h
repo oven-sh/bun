@@ -71,6 +71,12 @@ RARE B has_memory_for(i64 bytes) {
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
+// For what can stop halfway. Other threads and the kernel get the other half.
+RARE i64 memory_to_spare(void) {
+  if (STRESSING && stress.seed) return stress.below(4) ? PLENTY : stress.below(8 * PAGE);
+  auto level = Natives::Memory::measure(state.used_pages * PAGE);
+  return level.reserve && level.room() > -level.reserve ? i64_max(level.room() / 2, 0) : PLENTY;
+}
 // Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
 RARE void consider_scavenger(B takes_much) {
   NO_ROOT B has_it;

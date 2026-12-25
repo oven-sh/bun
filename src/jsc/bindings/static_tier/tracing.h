@@ -399,8 +399,9 @@ struct Marker {
   u32& weak_head(Address key) { return weak_heads[(key / 16 + key_hash(key / PAGE)) & (weak_heads.size() - 1)]; }
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
-  // and the views. Their owners are not marked yet.
-  u64 max_places = upper_size ? 1 : state.used_pages * PAGE / 16;
+  // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
+  u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? memory_to_spare() : PLENTY;
+  u64 max_places = upper_size ? 1 : std::min(state.used_pages * PAGE / 16, room_for_lists / 8 + 1);
   u32 *places = reason & MOVING ? (u32*)Scratch::malloc(max_places * sizeof(u32)) : 0, *end_of_places = places;
   u64* pin_bits = reason & MOVING ? new_bits() : 0;
   List<u32> hashed_tables, views;
@@ -687,7 +688,7 @@ struct Marker {
           if (in_slice && UNLIKELY(idle_slots(p))) { add_body((Body*)(p + 4)), read_frame_in_slice(*this, p); continue; }
           if (!in_slice && UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_later(p + 24, &INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose ? views.append(P_R(p)) : set(OWNER(p));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose && views.size() < room_for_lists / 32 ? views.append(P_R(p)) : set(OWNER(p));
         else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
           set_loosely(storage_of(p)), add_body((Body*)(p + 16));
           if (UNLIKELY(is_weak_table(p))) weak_tables.append(P_R(p));

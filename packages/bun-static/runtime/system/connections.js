@@ -10,6 +10,8 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 /** The events of static_http_parser.rs. */
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
+/** With these, a read is as long as one of Bun. */
+const MORE_READS = 7;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
 /** Of requests that wait. Closing makes an error for each at once, and those have to fit into the heap. That always has room for some. */
 const areTooMany = count => count > 2 ** 17 && !$prelude.hasFreeKilobytes(2 * count);
@@ -42,6 +44,8 @@ class NodeHTTPServerSocket {
   /** The response whose request is getting its body. */
   #reader;
   #isParsing = false;
+  /** A listener that sends the last response at once still gets the body that has come with the head. */
+  #readsLeft = 0;
   #isStopped = false;
   #isDetached = false;
   #isTunnel = false;
@@ -149,11 +153,13 @@ class NodeHTTPServerSocket {
     [this.#isParsing, this.#isIdle] = [true, false];
     try {
       outcome = this.#parse(bytes);
+      for (let more; this.#readsLeft && outcome === true && (more = this.#readOn());)
+        outcome = this.#parse((bytes = more));
     } catch (error) {
       // The rest of the read is lost, so the next one would start in the middle of a message.
       throw (this.#finish(0), error);
     } finally {
-      this.#isParsing = false;
+      [this.#isParsing, this.#readsLeft] = [false, 0];
     }
     if (this.closed) return;
     if (typeof outcome === "object") return this.#leaveBehindBody(outcome);
@@ -174,6 +180,12 @@ class NodeHTTPServerSocket {
     } else if (outcome && wasIdle && this.#owesNothing && !this.#hasPartialBody) this.#isIdle = true;
     this.uncork();
     if (outcome || (this.#parseError && !this.#isShutDown)) this.#closeIfDone();
+  }
+  #readOn() {
+    const isWanted = this.#hasPartialBody && this.#readsBehindShutdown && !this.#isStopped && !this.#passesReads;
+    const bytes = isWanted ? this.#channel?.readOn() : undefined;
+    if (bytes) (this.#readsLeft--, (this.#handle.bytesRead += bytes.length));
+    return bytes;
   }
   #reportParseError(bytes) {
     guarded(this.#server.context, () => this.#server.onClientError(this, this.#parseError, bytes));
@@ -243,6 +255,7 @@ class NodeHTTPServerSocket {
       onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
     );
     if (!this.closed) this.#hasPartialBody = hasBody;
+    if (hasBody && this.#isDrainingBeforeClose) this.#readsLeft = MORE_READS;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #onBody(from, to, isLast, input) {

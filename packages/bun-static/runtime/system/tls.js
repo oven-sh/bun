@@ -359,7 +359,7 @@ class SecureHandle extends Handle {
   /** Its socket, or the one below that, is being destroyed. The close may come a turn later. */
   onDestroy() {
     if (this.#isDeciding) this.#tls.dropLastMessage();
-    if (this.fd >= 0) this.#tls.isCut = true;
+    if (this.channel?.fd >= 0) this.#tls.isCut = true;
   }
   onEstablished() {
     // Any other stream is in the middle of an event.

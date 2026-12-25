@@ -47,7 +47,75 @@ const outcomeOf = request =>
     request.on("response", response => resolve(response.resume().statusCode)).on("error", ({ code }) => resolve(code)),
   );
 
+/** Bun takes all of it in one read. A Unix socket surely has it by then. */
+async function sendLongRequest(module, path, fields = "Content-Length: 100000", [before, after] = ["", ""]) {
+  const socket = module.connect({ ...lax, path });
+  await once(socket, module === tls ? "secureConnect" : "connect");
+  socket.write(
+    `PUT / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n${fields}\r\n\r\n${before}${Buffer.alloc(1e5, "x")}${after}`,
+  );
+  let size = 0;
+  socket.on("data", chunk => (size += chunk.length));
+  return [await record(socket, "end", "error"), size];
+}
+let paths = 0;
+const listenLocally = async server => (await once(server.listen(`s${++paths}`).unref(), "listening"), server.address());
+
 const CASES = {
+  async closesOverLongInput() {
+    for (const answer of [r => r.end("no"), r => r.end(Buffer.alloc(2e6)), r => r.socket.destroy()])
+      for (const [server, client] of [
+        [http, net],
+        [https, tls],
+      ])
+        log(
+          await sendLongRequest(
+            client,
+            await listenLocally(server.createServer(client === tls ? identity : {}, (_, r) => void answer(r))),
+          ),
+        );
+    for (const module of [net, tls]) {
+      const refuse = socket => socket.once("data", () => (socket.write("no"), socket.destroy()));
+      log(await sendLongRequest(module, await listenLocally(module.createServer(identity, refuse))));
+    }
+    Bun.listen({ unix: "own", socket: { data: socket => void socket.close() } }).unref();
+    log(await sendLongRequest(net, "own"));
+  },
+  async bodiesBehindTheLastResponse() {
+    for (const [server, client] of [
+      [http, net],
+      [https, tls],
+    ])
+      for (const framing of [[], ["Transfer-Encoding: chunked", ["186a0\r\n", "\r\n0\r\nT: 1\r\n\r\n"]]])
+        for (const size of [2, 2e6]) {
+          const seen = [0];
+          const listener = (request, response) => {
+            request.on("data", chunk => (seen[0] += chunk.length)).on("end", () => seen.push(request.rawTrailers));
+            response.end(Buffer.alloc(size));
+          };
+          log(
+            await sendLongRequest(
+              client,
+              await listenLocally(server.createServer(client === tls ? identity : {}, listener)),
+              ...framing,
+            ),
+            seen,
+          );
+        }
+  },
+  async inputForAnotherProcess() {
+    const { promise, resolve } = Promise.withResolvers();
+    const server = net.createServer(socket =>
+      socket.once("data", async ({ length }) => {
+        const child = spawn("sh", ["-c", "read x; wc -c <&3"], { stdio: ["pipe", "pipe", "inherit", socket] });
+        await Promise.all([closing(socket.destroy()), hasEnded]);
+        child.stdin.end();
+        resolve(length + parseInt(await once(child.stdout, "data")));
+      }),
+    );
+    const hasEnded = once(net.connect(await listenLocally(server)).end(Buffer.alloc(1e5)), "finish");
+    log(await promise);
+  },
   defaultsFromTheEngine() {
     for (const [module, name, first, second] of [
       [dns, "Servers", ["192.0.2.1"], ["192.0.2.2"]],

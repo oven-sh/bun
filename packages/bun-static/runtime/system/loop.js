@@ -144,6 +144,14 @@ class Watch {
     if (isFull && isSocket) this.#sendsWhenFilled = sends;
     return (this.#noteRead(isFull), result);
   }
+  /** Whether the last read has filled its room, which is an eighth of Bun's. */
+  get isAmidRead() {
+    return !this.#shortReads;
+  }
+  /** Before a socket is closed. Unread input would make that a reset, which drops the output. */
+  skipRestOfRead() {
+    if (this.isAmidRead) $sys.socketSkipRestOfRead(this.fd, READ_SIZE);
+  }
   #noteRead(mayHaveMore) {
     this.#shortReads = mayHaveMore ? 0 : this.#shortReads ? 2 : 1;
     if (!mayHaveMore)

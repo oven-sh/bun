@@ -288,7 +288,7 @@ class TCPSocket {
       this.#lingering = linger(this.#detach(), this.#isHeld, errno => this.#reportClose(errno));
     else if ($sys.socketWouldDropOutput(this.#fd))
       ((this.#lingering = linger(this.#detach(), false)), this.#reportClose(0));
-    else this.#finish(0);
+    else (this.#watch.skipRestOfRead(), this.#finish(0));
   }
   close() {
     (this.#lingering?.timer.unref(), this.#close());

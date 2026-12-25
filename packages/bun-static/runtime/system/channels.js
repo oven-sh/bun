@@ -243,6 +243,11 @@ class Channel {
   readWaiting() {
     if (this.fd >= 0 && !this.isConnecting && $sys.socketHasData(this.fd)) this.#onEvents(READABLE);
   }
+  /** During onData, and even in a pause. Returns more of what Bun would have had in the same read, if there is any. */
+  readOn() {
+    const bytes = this.watch?.isAmidRead && $sys.queuedInput(this.fd) > 0 ? this.watch.read(this.isSocket) : EAGAIN;
+    return typeof bytes === "number" ? undefined : bytes;
+  }
   end() {
     if (this.wantsEnd || this.fd < 0) return;
     this.wantsEnd = true;
@@ -259,6 +264,7 @@ class Channel {
     $optional("./module-graphs")?.disown(this);
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
+    else this.watch.skipRestOfRead();
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
     dropQueue(this, this.unsent);
     [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
@@ -511,6 +517,13 @@ class SecureChannel {
   }
   catchUp() {
     if (has(this.below, "catchUp")) this.below.catchUp();
+  }
+  readOn() {
+    const input = this.hasReadGoodbye || this.hasFailed ? undefined : this.below.readOn();
+    if (!input) return;
+    // Another round of onData finds what else these records have.
+    ($sys.tlsFeed(this.id, input), this.feeds++);
+    return $sys.tlsRead(this.id)[0];
   }
   readAfterReset() {
     return this.below.readAfterReset();

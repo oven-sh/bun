@@ -220,6 +220,16 @@ static void socketDeliverOnClose(int fd)
     for (ssize_t total = 0, count; total < LIBUS_LINGER_MAX_BYTES && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT)) > 0;)
         total += count;
 }
+// Bun takes more in one read, and so would not close over this input. Another process may want that of any but an own client.
+static void socketSkipRestOfRead(int fd, int taken)
+{
+    int left = 0;
+    if (!accepted || !accepted->get(fd) || ioctl(fd, FIONREAD, &left) || left > LIBUS_RECV_BUFFER_LENGTH - taken)
+        return;
+    char discarded[16 * 1024];
+    for (ssize_t count; left > 0 && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT | MSG_TRUNC)) > 0;)
+        left -= count;
+}
 static Value socketName(int fd, bool ofPeer)
 {
     sockaddr_storage name {};
@@ -676,6 +686,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketPair),
         STATIC_NATIVE(socketResetOnClose),
         STATIC_NATIVE(socketDeliverOnClose),
+        STATIC_NATIVE(socketSkipRestOfRead),
         STATIC_NATIVE(socketName),
         STATIC_NATIVE(socketHasInput),
         STATIC_NATIVE(socketHasData),

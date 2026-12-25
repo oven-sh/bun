@@ -198,7 +198,8 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
         let bytes, refs;
         for (let n = 0; n < 50; n++) {
           [bytes, refs] = [new Uint8Array(3e7 + n), [refer({ n })]];
-          await new Promise(done => setImmediate(done));
+          // The first review would only take the place of a collection that is due anyway.
+          for (let k = 0; k < 4; k++) await new Promise(done => setImmediate(done));
           bytes = void console.log(bytes.length);
           for (let k = 0; k < 100; k++) refs.push(refer({ k }));
           refs[0].deref();

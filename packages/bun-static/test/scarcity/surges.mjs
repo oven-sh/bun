@@ -46,8 +46,6 @@ async function readForClient(count, stall) {
   const server = net.createServer(socket => socket.end());
   const place = await listen(server);
   writeFileSync(name, bytes);
-  // A process only looks at its memory once it has had clients for a moment.
-  for (const end = performance.now() + 50; performance.now() < end;) await closed(net.connect(place).resume());
   await closed(net.connect(place).resume());
   return heapBeside(count, () => readFile(name), stall);
 }

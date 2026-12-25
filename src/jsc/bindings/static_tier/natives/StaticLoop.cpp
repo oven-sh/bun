@@ -916,6 +916,14 @@ static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t si
     }
 }
 
+// With the lock. A burst may come before a new process has looked for its limit.
+static void noteMemoryLeft(const Job& job)
+{
+    static bool hasLooked;
+    if (job.isOfServer && !Memory::limit.bytes && pool().waiting.size() >= 8 && !std::exchange(hasLooked, true))
+        Memory::measure(16 << 20);
+    pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
+}
 // It is too late to let clients wait once their reads are in the queue. A loop that copies nothing for a second may be waiting for a later job.
 static void pauseWhileMemoryIsShort(std::unique_lock<std::mutex>& locker)
 {
@@ -1169,7 +1177,7 @@ static Value addJob(std::list<Job> added)
     if (job.isPaced)
         pool().pace.lastUse = MonotonicTime::now();
     else
-        pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
+        noteMemoryLeft(job);
     pool().waiting.splice(place, added);
     findThread(locker);
     return {};

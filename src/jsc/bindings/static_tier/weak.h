@@ -42,12 +42,14 @@ static void weak_link(P table, P old, u64 length) {
 struct Hidden { R list; u32 length; };
 static Hidden hide(Marker& m, R list) { return m.set(m.storage_of(R_P(list))), Hidden { list, std::exchange(LEN(R_P(list)), 0) }; }
 static std::span<Hidden> hidden_lists;
-// An entry holds its value once its key is marked. "values" is 0 in a table.
+// An entry holds its value once its key is marked. "values" is 0 in a table. For a place in the lists of targets.h, so is "keys", and "at" is its code.
 struct Waiting {
   R key, keys, values;
   u32 at;
   P place(void) { return DATA(R_P(keys)) + 8ul * at; }
-  void each_value(auto visit) { Elements(R_P(values ?: keys)).each(at + !values, visit); }
+  void each_value(auto visit) { LIKELY(keys.word) ? Elements(R_P(values ?: keys)).each(at + !values, visit) : at & 1 ? visit(+target_of_code(at).object) : (void)0; }
+  // Or 0, unless it is the table of a WeakRef.
+  u32 stamp(void) { return keys.word && !values.word ? STAMP_OF(R_P(keys)) : 0; }
 };
 // Which objects would be dead but for these arrays. "answer" is called when all else is marked.
 static struct Question {
@@ -68,6 +70,7 @@ static VectorOf<R> loose_targets;
 static void drop_loose_targets(std::span<const u8> is_alive) {
   for (u64 n = 0, end = std::exchange(loose_targets.length, 0); n < end; n += 2)
     if (V t = loose_targets.items[n]; t && !is_alive[loose_targets.items[n + 1]] && ELEMENT(t, 0) != HOLE) remove_entry(t, DATA(t), 1);
+  for (u64 n = 0, end = std::exchange(loose_places.length, 0); n < end; n += 2) if (!is_alive[loose_places.items[n + 1]]) clear_target(loose_places.items[n]);
 }
 
 // The marker does not see symbols. So it sets aside the entries of those that are not known to be in use, and notes what only their values lead to.
@@ -76,6 +79,10 @@ static struct SymbolSearch {
   WTF::Vector<Waiting> entries {};
   // As "live_bits", from "first_own" on.
   WTF::Vector<u64> aside {};
+  B is_aside(Address cell) {
+    u64 n = (cell - first_own()) / GRANULE;
+    return n / 64 < aside.size() && aside[n / 64] >> n % 64 & 1;
+  }
   UNSANITIZED void scan(P at, u64 size) {
     for (P end = at + size; at + 4 <= end; at += 4) each_symbol_at(at, end, [&](Address symbol) { is_used[symbol_number(symbol)] = true; });
   }
@@ -100,10 +107,7 @@ RARE void drop_symbol_entries(void) {
   // The engine may still have these.
   if (the_bridge) for (Address own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
   auto is_used = [&](Waiting w) -> B { return search.is_used[symbol_number(w.key)]; };
-  auto is_searched = [](Address cell) {
-    u64 n = (cell - first_own()) / GRANULE;
-    return is_marked_cell(cell) && !(n / 64 < symbol_search->aside.size() && symbol_search->aside[n / 64] >> n % 64 & 1);
-  };
+  auto is_searched = [](Address cell) { return is_marked_cell(cell) && !symbol_search->is_aside(cell); };
   symbol_search = &search;
   // Each round follows some more steps from a value to a key. The last takes all values for alive.
   for (u32 rounds = 6; rounds--;) {
@@ -123,6 +127,9 @@ RARE void drop_symbol_entries(void) {
     if (std::ranges::all_of(search.entries, is_used)) break;
     if (rounds && std::ranges::any_of(search.entries, is_used)) continue;
     for (rounds = 0; Waiting w : search.entries) if (!is_used(w)) clear_entry(w);
+    // Such a target could bring back a symbol without its entries.
+    auto& targets = target_lists[OF_REFERENCES].all;
+    for (u32 at = 0; at < targets.length; at++) if (search.is_aside(targets.items[at].object)) clear_target(code_of_place(OF_REFERENCES, at, false));
   }
   symbol_search = nullptr;
 }
@@ -144,16 +151,27 @@ static void show_weak_lists(Marker& m) {
   for (u64 n = 0; n < loose_targets.length; n += 2) if (m.is_dead(loose_targets.items[n])) loose_targets.items[n] = 0;
 }
 OUTLINE void sift(Marker&, List<Waiting>&, List<Hidden*>&, const WTF::ScopedLambda<void()>&);
+// A target waits for its WeakRef if that keeps it, and otherwise for itself.
+OUTLINE void list_targets(Marker& m, ShownTargets& shown, List<Waiting>& waiting) {
+  for (u32 n : { OF_REFERENCES, OF_REGISTRIES })
+    target_lists[n].each(m, [&](u32 at, Target t) {
+      if (!m.is_dead(t.object)) return;
+      B is_kept = !clears_targets || shown.keeps(t.stamp, t.object);
+      waiting.append({ is_kept ? t.holder : t.object, 0, 0, code_of_place(n, at, is_kept) });
+    });
+}
 static void settle_weakly(Marker& m) {
+  ShownTargets shown { m };
+  B keeps_shown = false;
   List<Waiting> waiting;
   List<Hidden*> unreached;
   for (u64 n = 0; n < hidden_lists.size(); n += 2) unreached.append(&hidden_lists[n]);
   auto mark = [&](V v) { m.mark(v); };
   SymbolSearch* search = m.verifies ? nullptr : symbol_search;
-  auto mark_entry = [&](Waiting w) __attribute__((always_inline)) { w.values ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)); };
+  auto mark_entry = [&](Waiting w) __attribute__((always_inline)) { w.values || !w.keys ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)); };
   auto try_entry = [&](Waiting w) {
-    if (m.work += 8; m.is_dead(w.key)) return false;
-    if (UNLIKELY(search) && is_new_symbol(w.key)) return search->entries.append(w), true;
+    if (m.work += 8; m.is_dead(w.key) && !(UNLIKELY(keeps_shown) && shown.keeps(w.stamp(), w.key))) return false;
+    if (UNLIKELY(search) && is_new_symbol(w.key) && !shown.keeps(w.stamp(), w.key)) return search->entries.append(w), true;
     return mark_entry(w), true;
   };
   auto try_lists = [&](Hidden* h) {
@@ -183,7 +201,18 @@ static void settle_weakly(Marker& m) {
       m.weak_tables.shrink(0);
     }
   };
-  if (settle_entries(), m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
+  if (!m.verifies && (note_firm_bytes(), has_shown_targets)) follow_turns_of_engine();
+  settle_entries();
+  B has_targets = UNLIKELY(has_shown_targets || listed_targets()) && !m.verifies;
+  if (has_targets) {
+    u64 others = waiting.size();
+    list_targets(m, shown, waiting), keeps_shown = has_shown_targets && HAS_PARTS;
+    i64 before = !clears_targets && !m.is_young() && waiting.size() > others ? most_marked_bytes() : INT64_MAX;
+    if (keeps_shown || waiting.size() > others) settle_entries();
+    if (before < INT64_MAX && most_marked_bytes() > before + (1 << 20)) clears_targets = is_review_overdue = true;
+    if (question) loose_places.length = 0;
+  }
+  if (m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
   if (search) {
     std::span bits(live_bits + first_own() / GRANULE / 64, live_bits + page_top * PAGE / GRANULE / 64);
     // A stale word in a value makes a chain too.
@@ -209,7 +238,9 @@ static void settle_weakly(Marker& m) {
     m.finish(), settle_entries();
   }
   m.weak_edges.shrink(0);
-  for (Waiting w : waiting) clear_entry(w);
+  for (Waiting w : waiting) if (w.keys) showings.cleared += !!w.stamp(), clear_entry(w);
+  if (has_targets && has_shown_targets) shown.note_orphans();
+  if (has_targets) sweep_targets(m);
 }
 
 // Empties the elements that nothing else leads to.
@@ -359,8 +390,10 @@ struct LooseGraph {
   }
   // If that node stays, so does all that the key leads to. If not, nothing leads to the key.
   void note_target(Waiting w) {
-    if (!is_loose_target(w) || LEN(R_P(w.keys)) != 2) return;
-    if (u32 group = states[rank(w.key)]; group != DEAD_END) vector_push(&loose_targets, w.keys), vector_push(&loose_targets, node_for(groups[groups[group].owner]));
+    if (!is_loose_target(w) || (w.keys ? LEN(R_P(w.keys)) != 2 : w.at & 1)) return;
+    if (u32 group = states[rank(w.key)]; group == DEAD_END) return;
+    else if (u32 node = node_for(groups[groups[group].owner]); w.keys) vector_push(&loose_targets, w.keys), vector_push(&loose_targets, node);
+    else vector_push(&loose_places, w.at), vector_push(&loose_places, node);
   }
   u32 node_of(V v) { return !is_loose(v) ? 0 : groups[states[rank(v)]].node ?: ISOLATED; }
 };

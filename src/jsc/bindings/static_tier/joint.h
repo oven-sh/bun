@@ -227,7 +227,7 @@ struct JointCollection {
         if (w.was_anchored) BRIDGE.anchored.set(w.entry->key, JSC::Strong<JSObject>(vm, o));
       }
     each_candidate([](Entry* entry) { if (!hold_wrapper(entry->value)) BRIDGE.weight -= std::exchange(entry->value.weight, 0), BRIDGE.collected.append(entry->key); }, false);
-    for (u64 n = j.edges.length; n && loose_targets.length; n -= 2) if (i32 to = j.edges.items[n - 1]; to > 0) is_alive[to] |= is_alive[j.edges.items[n - 2]];
+    for (u64 n = j.edges.length; n && loose_targets.length + loose_places.length; n -= 2) if (i32 to = j.edges.items[n - 1]; to > 0) is_alive[to] |= is_alive[j.edges.items[n - 2]];
     drop_loose_targets(is_alive.span()), free(std::exchange(j.edges, {}).items);
     j.old_count = BRIDGE.recently_sent.size(), j.round = BRIDGE.round;
   }

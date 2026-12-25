@@ -18,6 +18,7 @@ import {
   homesOfOverrides,
   HOST_DATA,
   LIMITS_FROM_DISK,
+  MAKES_WEAK_REFERENCES,
   mayEvaluate,
   MOSTLY_STATIC,
   NAMES_VM,
@@ -200,7 +201,7 @@ const SPELLINGS = {
   unhandled: /unhandledRejection|\bModuleGraph\b/,
   emitterOptions:
     /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|\bsetMaxListeners\([^,)]+\)(?<!\.setMaxListeners\([^,)]+\))|(events|Emitter)\d*\.setMaxListeners|"warning"/,
-  weak: /\bnew (\w+\.)?(WeakRef|FinalizationRegistry)\b/,
+  weak: MAKES_WEAK_REFERENCES,
   matchesPrivately: (text: ProgramText) => text.has(/\bdeepMatch\b/) && text.has(/^\s*(static )?#[\w$]+( =|;)/m),
   timeZone: /\bTZ\b|setTimeZone/,
   loadsEnvironment: /[eE]nv\d*\[[\w$.[\]]+\] (\?\?|\|\|)?= |assign\(process\.env\b|\bloadEnvFile\b/,
@@ -786,7 +787,9 @@ export class Snapshot {
           ...(postsMessages(this.text) ? ["open/messages.js"] : []),
           ...(this.parts.hasSystem && this.text.has(USES_HASHES) ? ["open/hashes.js"] : []),
         ]
-      : [];
+      : this.text.has(MAKES_WEAK_REFERENCES)
+        ? ["open/targets.js"]
+        : [];
     this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
     const top = read(...layers) + (this.hasEvaluator ? evaluatorPrelude(read) : "");
     const preludeSource = (

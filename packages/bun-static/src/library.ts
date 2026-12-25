@@ -24,6 +24,7 @@ const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|ver
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
 /** The build cannot see what that code spells, and it seldom sets one. So only loops and recursions check, where that costs next to nothing. */
 export const LIMITS_FROM_DISK = "/* Disk code may set a time limit. */";
+export const MAKES_WEAK_REFERENCES = /\b(new|extends) (\w+\.)?(WeakRef|FinalizationRegistry)\d*\b/;
 export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =

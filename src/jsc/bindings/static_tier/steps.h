@@ -572,6 +572,7 @@ static void dyn_run_jobs(u64 stops_at_tick) {
     context_handle = 0, pause_between_jobs(allowance >> 3);
   } while (LEN(jobs) && may_run_jobs());
   job_loop.job = 0;
+  if (UNLIKELY(has_shown_targets) && !*throwing) end_showings_if_idle();
 }
 // The usual case of a stub tests for this first. It then calls nothing, and so saves no registers.
 INLINE B has_room_for_job(void) { return LIKELY(LEN(R_P(parts.jobs)) < EXTRA(R_P(parts.jobs)) >> 2); }

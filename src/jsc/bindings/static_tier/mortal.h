@@ -109,6 +109,7 @@ struct ImageSearch {
     scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
     scan(KEPT(start, bss), KEPT(stop, bss)), scan(KEPT(start, data), KEPT(stop, data)), scan(state.pair, &state.region);
     scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(weak_lists), scan_vector(remains);
+    for (auto& list : target_lists) for (Target t : std::span(list.all.items, list.all.length)) work += 4, reach(t.object);
     if (the_bridge) mark_bridge(*this);
   }
   // Whether a piece that has not been reached leads to a very long chain of cells that have not either.

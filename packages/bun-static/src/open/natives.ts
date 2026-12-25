@@ -8,6 +8,7 @@ type Result = (inference: OpenInference, i: Instr) => T.Type;
 const ANY: Result = ({ any }) => any;
 const VOID = () => T.make(T.UNDEF);
 const BOOLEAN = () => T.make(T.BOOL);
+const PLACE = () => T.int(0, 2 ** 30);
 const OBJECT: Result = ({ dynamic }) => T.instanceOf(dynamic.object);
 
 /** One letter per parameter: any value, a key, an integer, or an object, a function or an array, which generated code checks. */
@@ -85,6 +86,19 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_watch: pure("o", VOID),
   dyn_sealed: pure("", VOID),
   dyn_drop_unheld: runs("a", VOID),
+  dyn_target_news: runs("ii", () => T.int(0, 3)),
+  dyn_review_targets: runs("", VOID),
+  dyn_clear_targets: pure("", VOID),
+  dyn_clears_targets: pure("", BOOLEAN),
+  dyn_refer_weakly: pure("oo", PLACE),
+  dyn_show_target: pure("oi", ANY),
+  dyn_note_showing: pure("", PLACE),
+  dyn_register_target: pure("o", PLACE),
+  dyn_registered_target: pure("i", ANY),
+  dyn_unregister_target: pure("i", VOID),
+  dyn_hand_over_turn: pure("", VOID),
+  dyn_gone_targets: pure("", PLACE),
+  dyn_take_gone_target: pure("", () => T.int(-1, 2 ** 30)),
   dyn_buffer_pages: pure("", () => T.LENGTH),
   dyn_private_fields: pure("o", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_close: runs("oi", VOID),

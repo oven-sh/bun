@@ -114,18 +114,13 @@ describe.concurrent
     await expectLittleMemory(flag, setup, ["(n % 100 || sweep(), refs.add(new WeakRef(make(n))))"], 700);
   }, 600_000);
 
-  // In parts, a target that has been seen stays until a timer has run.
-  test.skipIf(flag.endsWith("inference"))(
-    "a loop of promise jobs does not keep the targets that it has seen",
-    async () => {
-      const setup = `${MAKE} async function result(sum = 0) {
+  test("a loop of promise jobs does not keep the targets that it has seen", async () => {
+    const setup = `${MAKE} async function result(sum = 0) {
         for (let n = 0; n < 16000; n++) sum += await new WeakRef(make(n)).deref().length;
         return sum;
       }`;
-      await expectLittleMemory(flag, setup, ["n"], 450);
-    },
-    600_000,
-  );
+    await expectLittleMemory(flag, setup, ["n"], 450);
+  }, 600_000);
 
   test("deref() does not keep the loop alive", async () => {
     const setup = `${MAKE} const kept = [], refs = [], result = () => refs.length;

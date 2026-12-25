@@ -145,7 +145,7 @@ static Value fileCall(Arguments given)
 {
     if (given.size() > 1)
         prepare(given[1]);
-    if (Loop::pacedJobs && given.size() > 2)
+    if (Loop::readsMayWait() && given.size() > 2)
         Loop::finishReadsBefore(given);
     return callNative(fileJob, given);
 }
@@ -669,6 +669,8 @@ static Value fileTry(Arguments given)
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
         || (use == TwoNames && mayWait(given[3], use | Freeing));
     inlineTime.gainsFromThread |= needsThread;
+    if (!needsThread && Loop::hasHeldReads)
+        Loop::finishReadsBefore(given.subspan(1));
     Value reply = !needsThread && knownSize && !flags && name == "readFile"_s ? knownContent(given[2], given[3].text, knownSize) : Value();
     if (!needsThread && !reply.held.index())
         reply = callNative(fileJob, given.subspan(1));

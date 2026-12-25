@@ -153,7 +153,7 @@ static String invokedName() { return decode(program_invocation_name); }
 static String errnoDescription(int number) { return decode(strerror(number)); }
 static int changeDirectory(std::string path)
 {
-    if (Argument call[] = { { 0, "chdir"_s, {} }, { 0, "."_s, {} }, {} }; Loop::pacedJobs)
+    if (Argument call[] = { { 0, "chdir"_s, {} }, { 0, "."_s, {} }, {} }; Loop::readsMayWait())
         Loop::finishReadsBefore(call);
     return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0);
 }

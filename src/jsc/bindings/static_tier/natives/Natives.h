@@ -267,7 +267,10 @@ bool isServing();
 bool hasServer();
 // How many calls on files are on their way, outside servers.
 inline unsigned pacedJobs;
-// While there are any, this comes before a synchronous call. It takes the arguments of fileJob.
+// Whether those of a server have ever waited for memory.
+inline std::atomic<bool> hasHeldReads;
+inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_order_relaxed); }
+// If so, this comes before a synchronous call. It takes the arguments of fileJob.
 void finishReadsBefore(Arguments call);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);

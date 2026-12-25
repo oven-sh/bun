@@ -35,7 +35,7 @@ static int open_file(const char* path, int flags, int mode) {
 static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {
   Path path(name), other(other_name);
   if (path.has_nul() || other.has_nul()) return -EFAULT;
-  if (Natives::Loop::pacedJobs && (operation ? operation >= 4 && operation <= 7 : a & O_ACCMODE)) {
+  if (Natives::Loop::readsMayWait() && (operation ? operation >= 4 && operation <= 7 : a & O_ACCMODE)) {
     Natives::Argument call[] = { { 0, operation == 6 ? "rename"_s : "unlink"_s, {} }, { 0, view_of(name), {} }, { 0, view_of(other_name), {} } };
     Natives::Loop::finishReadsBefore(call);
   }

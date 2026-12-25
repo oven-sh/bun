@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import tls from "node:tls";
@@ -142,6 +142,13 @@ const cases = {
     const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]);
     return heapBeside(200, () => crypto.subtle.encrypt({ name: "AES-GCM", iv: new Uint8Array(12) }, key, bytes));
   },
+  async overtaking() {
+    let isWritten;
+    await readForClient(300, () => (writeFile("soon", ""), Bun.sleepSync(700), (isWritten = existsSync("soon"))));
+    return isWritten && peak();
+  },
+  removed: () => readForClient(300, () => (Bun.sleepSync(700), unlinkSync(name))),
+  rewritten: () => readForClient(300, () => (Bun.sleepSync(700), writeFile(name, ""))),
   ahead: () => readForClient(300, () => Bun.sleepSync(300)).then(peak),
   behind: () =>
     readForClient(300, () => {

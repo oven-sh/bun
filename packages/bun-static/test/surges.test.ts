@@ -61,6 +61,16 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
   test("the threads of a server do not read more than fits", async () => {
     expect(await run(["./surges", "ahead"], little)).toBeLessThan(250);
   }, 60_000);
+  test("a write does not wait for those reads", async () => {
+    expect(await run(["./surges", "overtaking"], little)).toBeLessThan(250);
+  }, 60_000);
+  test.each(["removed", "rewritten"])(
+    "they do not see that their file is %s later",
+    async name => {
+      expect(await run(["./surges", name], little)).toBeGreaterThan(0);
+    },
+    60_000,
+  );
   test("they go on if the loop waits for a later call", async () => {
     expect(await run(["./surges", "behind"], little)).toBeGreaterThan(0);
   }, 60_000);

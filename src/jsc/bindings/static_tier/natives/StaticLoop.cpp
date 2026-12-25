@@ -657,6 +657,9 @@ static bool areRelated(const Job& a, const Job& b)
     return false;
 }
 
+static bool isFileJob(Arguments job) { return nameOf(job[1].as<unsigned>()) == "fileJob"; }
+static bool isRead(const Job& job) { return job.isPaced ? !job.isChange : isFileJob(job) && !isChange(job.call()); }
+
 // The calls at the front of the queue that change nothing. They may wait for seconds, until the loop has room for their results.
 // In Bun they would be over by then. So a change goes ahead of them, or has them made at once if they would see it.
 struct Backlog {
@@ -699,10 +702,10 @@ struct Backlog {
         }
     }
     // Returns the job behind them.
-    std::list<Job>::iterator extend(std::list<Job>& queue)
+    std::list<Job>::iterator extend(std::list<Job>& queue, bool alsoOfServers)
     {
         auto next = size ? std::next(last) : queue.begin();
-        for (; next != queue.end() && next->isPaced && !next->isChange; last = next++)
+        for (; next != queue.end() && (next->isPaced || alsoOfServers) && isRead(*next); last = next++)
             size++, note(*next, true);
         return next;
     }
@@ -882,7 +885,6 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
     locker.unlock(), sleeper->notify_one();
 }
 
-static bool isFileJob(Arguments job) { return nameOf(job[1].as<unsigned>()) == "fileJob"; }
 static size_t sizeOfFile(const Job& job, const Value& result)
 {
     auto* reply = std::get_if<List>(&result.held);
@@ -924,11 +926,25 @@ static void noteMemoryLeft(const Job& job)
         Memory::measure(16 << 20);
     pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
 }
+static bool findsUrgentJob(bool alsoOfServers);
 // It is too late to let clients wait once their reads are in the queue. A loop that copies nothing for a second may be waiting for a later job.
 static void pauseWhileMemoryIsShort(std::unique_lock<std::mutex>& locker)
 {
-    while (pool().fillsMemory() && MonotonicTime::now() < pool().waitsSince + 1_s && !pool().mustShrink && (pool().waiting.empty() || isFileJob(pool().waiting.front())))
+    while (pool().fillsMemory() && MonotonicTime::now() < pool().waitsSince + 1_s && !pool().mustShrink) {
+        hasHeldReads = true;
+        if (!pool().waiting.empty() && (pool().waiting.front().isPaced || findsUrgentJob(true)))
+            return;
         pauseFor(locker, 4_ms);
+    }
+}
+// Reads that have waited may only just have begun when a change that was asked for long after them is next.
+static void awaitEarlierReads(std::unique_lock<std::mutex>& locker, std::list<Job>::iterator job)
+{
+    auto& backlog = pool().pace.backlog;
+    if (!hasHeldReads || backlog.names.isEmpty() || !isFileJob(*job) || isRead(*job))
+        return;
+    for (int left = 1000; left && backlog.wouldSee(job->call()) && std::ranges::any_of(pool().running.begin(), job, &Job::isInBacklog); left--)
+        locker.unlock(), usleep(100), locker.lock();
 }
 static Value makeCall(Job& job)
 {
@@ -969,10 +985,13 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     pool().running.splice(pool().running.end(), pool().waiting, place);
     auto& job = *place;
     auto& pace = pool().pace;
-    bool isPaced = job.isPaced;
+    bool isPaced = job.isPaced, isHeld = !isPaced && job.isInBacklog;
     pace.backlog.size -= job.isInBacklog;
     if (isPaced)
         pace.active.push_back({ &job, MonotonicTime::now(), job.isChange });
+    else if (isHeld)
+        pace.lastEnd = MonotonicTime::now();
+    awaitEarlierReads(locker, place);
     unlockAndWake(locker);
     auto start = isPaced ? MonotonicTime::now() : MonotonicTime();
     Value result;
@@ -981,7 +1000,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         if (!std::exchange(job.hasBegun, false))
             result = makeCall(job);
         // Once it is parked, it belongs to another thread.
-        if (job.suspended && isPaced)
+        if (job.suspended && (isPaced || isHeld))
             locker.lock(), pace.remove(job), locker.unlock();
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
@@ -992,6 +1011,8 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     locker.lock();
     if (isPaced)
         pace.remove(job), pace.lastEnd = end, pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
+    else if (isHeld)
+        pace.remove(job);
     if (isComputation(job)) {
         // This thread goes on with the next.
         if (!pool().deferred.empty())
@@ -1008,18 +1029,18 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     // With smaller ones, the pauses cost a third more CPU time.
     if (size >= 384 << 10 && pool().threads && !isPaced)
         pauseWhileLoopCopies(locker, size);
-    if (size && pool().threads && !isPaced)
+    if (pool().threads && !isPaced)
         pauseWhileMemoryIsShort(locker);
 }
 
 // Whether the first job cannot wait for the loop. It may put another there.
-static bool findsUrgentJob()
+static bool findsUrgentJob(bool alsoOfServers)
 {
     auto& queue = pool().waiting;
     auto& backlog = pool().pace.backlog;
-    if (queue.front().isChange)
+    if (!isRead(queue.front()))
         return true;
-    auto next = backlog.extend(queue);
+    auto next = backlog.extend(queue, alsoOfServers);
     if (next == queue.end())
         return backlog.wouldSee(backlog.wanted);
     if (!((next->isPaced || isFileJob(*next)) && isChange(next->call()) && backlog.wouldSee(next->call())))
@@ -1032,7 +1053,9 @@ void finishReadsBefore(Arguments call)
         return;
     auto& pace = pool().pace;
     std::unique_lock locker(pool().lock);
-    if (!pool().bytesAhead || (emptyInbox(), pace.backlog.extend(pool().waiting), !pace.backlog.wouldSee(call)))
+    if (pool().bytesAhead)
+        emptyInbox(), pace.backlog.extend(pool().waiting, pool().fillsMemory());
+    if (!(pool().bytesAhead || hasHeldReads) || !pace.backlog.wouldSee(call))
         return;
     SetForScope scope(pace.backlog.wanted, call);
     // Not for calls that hang. But on a busy machine, a thread may take long to get its turn.
@@ -1060,7 +1083,7 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
         } else {
             // A loop that is busy with something else may be waiting for a later job, so the room grows meanwhile.
             double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
-            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms && !findsUrgentJob();
+            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;
             bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
@@ -1178,6 +1201,8 @@ static Value addJob(std::list<Job> added)
         pool().pace.lastUse = MonotonicTime::now();
     else
         noteMemoryLeft(job);
+    if (pool().paused && pool().fillsMemory() && !isRead(job))
+        pool().hasCaughtUp.notify_one();
     pool().waiting.splice(place, added);
     findThread(locker);
     return {};
@@ -1482,9 +1507,9 @@ static Value awaitOrAdd(std::list<Job> added, int place)
     auto now = MonotonicTime::now();
     bool mayWait = place >= 0 && spent < patienceSoFar && !(lastUnawaited && now < overlapsUntil);
     job->askedAt = now, job->isChange = isChange(job->call());
-    if (mayWait && pacedJobs) {
+    if (mayWait && readsMayWait()) {
         std::unique_lock locker(pool().lock);
-        mayWait = pool().waiting.empty() && pool().pace.inbox.jobs.empty() && !pool().pace.wouldOvertake(*job, now);
+        mayWait = pool().waiting.empty() && pool().pace.inbox.jobs.empty() && !pool().pace.wouldOvertake(*job, now) && (!hasHeldReads || pool().pace.backlog.names.isEmpty());
     }
     if (Helper* helper = mayWait ? Helper::find(now) : nullptr) {
         bool isMade = helper->make(added, now + patience);

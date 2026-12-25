@@ -113,7 +113,8 @@ const mostMappedBytes: Record<string, number> = { "": 70_550_000, "--trim": 27_3
 // And with oven-sh/WebKit#1189, from 31,820,947 in a local link, rounded up to the next 10,000.
 // And with oven-sh/bun#51108, from 31,853,807 against 31,763,330 for main, both in local links. Most of that is the back end of oven-sh/WebKit#1199.
 // And with the upper heap of the static tier, from 31,864,688 in a local link, rounded up to the next 10,000.
-const mostBytesOfCompiler = 31_870_000;
+// And with the liveness of slots before their first use, from 31,871,273 in a local link, rounded up to the next 10,000.
+const mostBytesOfCompiler = 31_880_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

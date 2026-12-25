@@ -2,13 +2,34 @@
 // So what may lead to such a node does not become a constant just because it is the only object that some place ever has.
 
 import { types } from "node:util";
-import { PRIVATE } from "./scope";
+import { PRIVATE, type Fn, type Node, type Var } from "./scope";
 import type { Snapshot } from "./snapshot";
 
 /** As in "head = head.rest". */
 const LINKS = /\b(\w+) ?= ?(?:[\w.]{1,40}\.#?)?\1\.#?(\w+)|\.#?(_?next) ?=[^=]/g;
+/** As in "tail = tail.rest = node", and in "tail.rest = node" that is followed by "tail = node" or "tail = tail.rest". */
+const APPENDS = [
+  /\b(\w+) ?= ?(?:[\w.]{1,40}\.#?)?\1\.#?(\w+) ?=[^=]/g,
+  /\b(\w+)\.#?(?=\w+ ?= ?(\w+)\b[^]{0,120}?\b\1 ?= ?\2[;,)}])(\w+)/g,
+  /\b(\w+)\.#?(\w+)(?= ?=[^=][^]{0,120}?\b\1 ?= ?(?:[\w.]{1,40}\.#?)?\1\.#?\2\b)/g,
+];
+const CLEARS = /\.#?(\w+) ?= ?(?:null|undefined|void 0)\b|\bdelete [\w.]{1,40}\.(\w+)/g;
 const MOST_VISITS = 256;
+const nameOf = (key: unknown) =>
+  typeof key !== "string" ? "" : key.startsWith(PRIVATE) ? key.replace(/^.*?\d_| \d+$/g, "") : key;
+/** What it captures from scopes other than the top level of a module. */
+export const capturedLocals = (fn: Fn) =>
+  [...fn.free].filter(
+    ({ scope, fn }) => scope !== fn.scope || (fn.parent && !/^__(commonJS|esm)$/.test(fn.node.parent?.callee?.name)),
+  );
 export const SEES_DEATHS = /(?<![\w$])(WeakRef|FinalizationRegistry|FFI)(?![\w$])|\bbun:ffi\b|require\("[^"]*\.node"\)/;
+
+/** Whether a short function that is called on the spot captures an end of a queue. Parts would make that a global. */
+export function readsQueue({ node, scope }: Fn) {
+  const isEnd = (n?: Node) => n?.type === "MemberExpression" && !n.computed && /^_?(head|tail)$/.test(n.property.name);
+  const startOf = (v: Var) => v.initializer ?? node.parent.arguments[node.params.findIndex((p: Node) => p.v === v)];
+  return node.end - node.start < 2048 && scope.vars.values().some(v => v.captured && isEnd(startOf(v)));
+}
 
 export class Queues {
   #links: Set<string>;
@@ -38,9 +59,7 @@ export class Queues {
       const isLong = Array.isArray(o) && o.length > MOST_VISITS;
       const sample = isLong ? [0, o.length - 1].map(n => Object.getOwnPropertyDescriptor(o, n)?.value) : o;
       for (const [key, value] of this.snapshot.entriesIn(sample).take(MOST_VISITS)) {
-        const isLink =
-          typeof key === "string" && this.#links.has(key.startsWith(PRIVATE) ? key.replace(/^.*?\d_| \d+$/g, "") : key);
-        if (isLink && typeof (value ?? null) === "object") return true;
+        if (this.#links.has(nameOf(key)) && typeof (value ?? null) === "object") return true;
         if (found.size < MOST_VISITS && this.#mayDie(value)) found.add(value);
       }
     }
@@ -48,5 +67,45 @@ export class Queues {
   }
   mayStartAt(o: unknown) {
     return this.#links.size > 0 && this.#mayDie(o) && this.#answers.getOrInsertComputed(o, () => this.#search(o));
+  }
+
+  /** What the top level only has through a variable that changes, a collection, or a property that gets cleared. */
+  #droppable() {
+    const { snapshot } = this;
+    const cleared = new Set(snapshot.text.own.all(CLEARS));
+    const [lasting, others] = [new Set<any>(), new Set<any>()];
+    const add = (o: unknown, to: Set<unknown>) =>
+      Object(o) === o && to.size < 16 * MOST_VISITS && !snapshot.paths.has(o) && to.add(o);
+    for (const v of snapshot.main.scope.vars.values()) add(snapshot.peek(v), v.reassigned ? others : lasting);
+    for (const found of [lasting, others])
+      for (const o of found) {
+        if ((found === others && lasting.has(o)) || types.isProxy(o)) continue;
+        if (Array.isArray(o) && o.length > MOST_VISITS) continue;
+        for (const [key, value] of snapshot.entriesIn(o).take(MOST_VISITS))
+          add(value, key === undefined || Array.isArray(o) || cleared.has(nameOf(key)) ? others : found);
+      }
+    return others.difference(lasting);
+  }
+  /** What a closure of the build captures never dies. These have a node, and the program may drop them. */
+  readers() {
+    const { snapshot } = this;
+    const appended = this.#links.size ? APPENDS.flatMap(pattern => snapshot.text.own.all(pattern)) : [];
+    const links = this.#links.intersection(new Set(appended));
+    const fieldsOf = (o: unknown) =>
+      typeof o !== "object" || !o || types.isProxy(o) || Array.isArray(o)
+        ? []
+        : [...snapshot.entriesIn(o).take(MOST_VISITS)];
+    const isNode = (o: unknown) =>
+      fieldsOf(o).some(([key, x]) => links.has(nameOf(key)) && typeof (x ?? null) === "object");
+    const [droppable, found] = [links.size ? this.#droppable() : new Set(), new Set<Fn>()];
+    for (const f of droppable) {
+      const { fn, env } = snapshot.closures.get(f) ?? {};
+      for (const v of fn && !fn.prelude && !found.has(fn) ? capturedLocals(fn) : []) {
+        const o = snapshot.peek(v, env);
+        if (isNode(o) || (v.kind === "this" && droppable.has(o) && fieldsOf(o).some(([, x]) => isNode(x))))
+          found.add(fn!);
+      }
+    }
+    return [...found];
   }
 }

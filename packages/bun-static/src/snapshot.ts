@@ -37,6 +37,7 @@ import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
+import { capturedLocals, Queues } from "./queues";
 import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
@@ -136,6 +137,8 @@ export interface SnapshotOptions {
   open?: boolean;
   /** Leave all of the initialization to run time. */
   runsNothing?: boolean;
+  /** The texts of functions that are only made at run time. See `readers` in queues.ts. */
+  lateFunctions?: Set<string>;
   /** The path of the engine's program at run time. */
   script?: string;
   /** All that is known of a program that is compiled in parts. `source` is then empty, and the prelude has runtime/open/parts.js. */
@@ -947,7 +950,17 @@ export class Snapshot {
   static withMadeFunctions(source: string, options: SnapshotOptions) {
     const first = new Snapshot(source, options);
     const more = declarationsOf(first.#texts, first.main.scope);
-    return more ? new Snapshot(source + more, options) : first;
+    // A strict build has nothing to fall back to, if what follows them cannot run at run time.
+    const readers = options.mixed ? new Queues(first).readers() : [];
+    if (readers.length) options = { ...options, lateFunctions: new Set(readers.map(fn => first.#textOf(fn))) };
+    return more || readers.length ? new Snapshot(source + more, options) : first;
+  }
+  lateFunctions?: Set<string>;
+  #textOf({ node }: Fn) {
+    return this.source.slice(node.start, node.end);
+  }
+  #isLate(fn: Fn) {
+    return !fn.prelude && this.lateFunctions?.has(this.#textOf(fn)) && capturedLocals(fn).length > 0;
   }
   refuse(what: string): never {
     throw new NeedsRunTime(what, this.#changedBuiltins());
@@ -1086,6 +1099,7 @@ export class Snapshot {
     const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
     const realm = (this.realm = vm.runInContext("delete globalThis.ShadowRealm, globalThis", context));
     const closures = (this.closures = new Map());
+    const isLate = (fn: Fn) => !!this.lateFunctions && this.#isLate(fn);
     const privateFields: Function[] = (this.#privateFields = []);
     const evaluations = (this.#evaluations = new Map<Fn, Evaluation[]>());
     this.#strings.clear();
@@ -1174,6 +1188,7 @@ export class Snapshot {
           const id = /\/\*@(\d+)\*\/\}$/.exec(Function.prototype.toString.call(f));
           if (!id) continue;
           const fn = functions[+id[1]];
+          if (isLate(fn)) outside();
           closures.set(f, { fn, env, home });
           adoptGenerator(f, fn);
           if (fn.node.parent.key?.private) Object.defineProperty(f, "name", { value: `#${fn.name}` });
@@ -1474,6 +1489,7 @@ export class Snapshot {
       __build_at: (index: number) => (stopped || holdsTooMuch?.(index) ? outside() : (reached = index)),
       __build_threw: (error: unknown) => (thrown = error),
       __build_fn(f: Function, id: number, env: Env) {
+        if (isLate(functions[id])) outside();
         closures.set(f, { fn: functions[id], env });
         adoptGenerator(f, functions[id]);
         const key: any = fieldKeys.get(-1);
@@ -1676,6 +1692,12 @@ export class Snapshot {
     const code = () =>
       `__build_id=>{switch(__build_id){${[...v.scope.vars.values()].map(({ id, name }) => `case ${id}:return ${name};`).join("")}}}`;
     return this.#readers.getOrInsertComputed(v.fn, () => (v.fn.prelude ? this.prelude : this.env)(code()))(v.id);
+  }
+  /** The value of a variable, which does not become a global by that. */
+  peek(v: Var, env?: Env) {
+    try {
+      return env ? env(v.name) : this.#readTopLevel(v);
+    } catch {}
   }
   global(v: Var, env: Env): Global {
     if (!this.#globals.has(v)) this.#globals.set(v, new Map());

@@ -16,6 +16,7 @@ import {
 import { loaderDeclarations } from "../modules/output";
 import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
+import { readsQueue } from "../queues";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
   AHEAD,
@@ -376,7 +377,9 @@ export class PartLowering extends OpenLowering {
       !call.callee.v.fn.parent &&
       !n.body.body?.some((s: Node) => s.expression?.value === RUNS_AGAIN);
     return (n.runsOnce ??=
-      !!call && (call.callee === n ? !this.#watchesForDeath(fn) : isWrapped()) && this.#isReachedOnce(n, parent));
+      !!call &&
+      (call.callee === n ? !this.#watchesForDeath(fn) && !readsQueue(fn) : isWrapped()) &&
+      this.#isReachedOnce(n, parent));
   }
   /** Whether it gives a captured variable to a `WeakRef` or a registry. The value of a global one would never die. */
   #watchesForDeath(fn: Fn) {

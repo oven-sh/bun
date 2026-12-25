@@ -102,6 +102,53 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     600_000,
   );
 
+  const VIEW = "first => () => first.id";
+  test.skipIf(isASAN).each([
+    ["parts", `let peek = (${VIEW})(queue.head);`, "[peek(), (peek = null)][0]"],
+    ["inference", `let peek = (${VIEW})(queue.head);`, "[peek(), (peek = null)][0]"],
+    [
+      "closed,parts",
+      `const viewOf = ${VIEW}, views = new Set([viewOf(queue.head)]);`,
+      "[[...views][0](), views.clear()][0]",
+    ],
+    [
+      "parts",
+      "const app = { view: new (class { at = queue.tail; read = () => this.at.id })() };",
+      "[app.view.read(), (app.view = null)][0]",
+    ],
+  ])(
+    "a dead closure does not keep the first node of a queue, without %s: %s",
+    async (without, setup, once) => {
+      using cwd = tempDir("bun-static-stale", {
+        "queue.mjs": `class Node { next = null; constructor(id) { this.id = id; this.name = "n" + id; } }
+          class Queue {
+            head = new Node(7);
+            tail = this.head;
+            step(id) { this.tail = this.tail.next = new Node(id); return (this.head = this.head.next); }
+          }
+          export const queue = new Queue();
+          ${setup}
+          queue.step(8);
+          export function once() { return ${once}; }`,
+        "main.mjs": `import { readFileSync } from "node:fs";
+          import { once, queue } from "./queue.mjs";
+          setTimeout(async () => {
+            let total = once();
+            for (let id = 0; id < +process.argv[2]; id++)
+              if (((total += queue.step(id).name.length), id % 5000 === 0)) await new Promise(done => setImmediate(done));
+            console.log(total + "\\n" + (parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10));
+          });`,
+      });
+      const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+      await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      const runs = await Promise.all([1, 2, 3].map(() => run("./main", "5000000")));
+      const [result, peak] = runs.sort((a, b) => +a[1] - +b[1])[0];
+      expect(result).toBe("38888897");
+      expect(+peak).toBeLessThan(100);
+    },
+    600_000,
+  );
+
   test.skipIf(isASAN).each([
     ["do not show through what a frame has not written", "holes.mjs"],
     ["are not left by the earlier steps of an iterator", "steps.mjs"],

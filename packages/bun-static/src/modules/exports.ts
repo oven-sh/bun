@@ -12,8 +12,23 @@ import { reach } from "./graph";
 
 /** Other than those with which a transpiler exports a variable or an import. */
 const WRITTEN_GETTER =
-  /\bget: (?!function(?: get)?\(\) \{\s*return [\w$]+(?:\.[\w$]+|\[k\d*\])?;\s*\}|all\d*\[name\d*\]|\(\) => from\d*\[key\d*\])|\bget\(\) \{|\bProxy\b|__defineGetter__/;
+  /\bget: (?!function(?: get)?\(\) \{\s*return [\w$]+(?:\.[\w$]+|\[k\d*\])?;\s*\}|all\d*\[name\d*\]|\(\) => from\d*\[key\d*\])|\bget\(\) \{|[{,]\s+get\s*[,}](?! = )|\.get = (?<!(?:exports\d*|prototype)\.get = )|\bProxy\b|__defineGetter__|getOwnPropertyDescriptors/;
 const LITERAL_GETTER = /\bget [\w$["]/;
+const FORWARDER = /\bget: function(?: get)?\(\) \{\s*return ([\w$]+)([.;])/g;
+const VARIABLE = /\b(?:var|let|function\*?|class) ([\w$]+)|(?<![\w$.])([\w$]+) = /g;
+const REQUIRED =
+  /(?<![\w$.])([\w$]+) = (?:\/\*.*?\*\/ |[\w$.]*(?:_import|_interop|__toESM)\w*\()*(?:_*require|\(init_|__toCommonJS)/g;
+/** Whether it may do more than read a variable of the file, or an export of another one. */
+function hasWrittenGetter(text: string) {
+  if (WRITTEN_GETTER.test(text) || (text.includes("get: all") && !text.includes("_export"))) return true;
+  const isTranspiled = text.includes('"__esModule", {') && !/\.exports = (?!__toCommonJS)/.test(text);
+  if (!isTranspiled && LITERAL_GETTER.test(text)) return true;
+  const known = new Map<RegExp, Set<string>>();
+  const namesBy = (pattern: RegExp) => new Set(text.matchAll(pattern).map(found => found[1] ?? found[2]));
+  return text
+    .matchAll(FORWARDER)
+    .some(([, name, next]) => !known.getOrInsertComputed(next === "." ? REQUIRED : VARIABLE, namesBy).has(name));
+}
 /** To load a member of another one may start the engine. */
 const SMALL_BUILTIN = /^(node:)?(os|path|url)$/;
 const NAME = /(?:[\w$]|\\u\{\w+\})+/.source;
@@ -119,7 +134,7 @@ export class MarkedNamespaces {
       const text = (this.#spans.get(path) ?? []).map(span => this.source.slice(...span)).join("\n");
       if (/\b(__require|__module|require)\((?!"(node:)?(os|path|url)")|\b(process|Bun|globalThis)[,;)]/.test(text))
         return true;
-      return WRITTEN_GETTER.test(text) || (!text.includes('"__esModule", {') && LITERAL_GETTER.test(text));
+      return hasWrittenGetter(text);
     });
   /** For the getters of an import of a CommonJS file, which may lead to those of any file that it requires. */
   #ruleOfScript(path?: string): Rule {

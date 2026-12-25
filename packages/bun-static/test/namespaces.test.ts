@@ -307,6 +307,37 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
       TIME,
     );
   });
+  test(
+    "runs no getter again that is written in another way",
+    async () => {
+      const define = (fields: string) => `Object.defineProperty(exports, "id", { enumerable: true, ${fields} });`;
+      const mark = 'Object.defineProperty(exports, "__esModule", { value: true });';
+      const ways = [
+        `const get = () => ++n; ${define("get")}`,
+        `const d = {}; d.get = () => ++n; ${define("...d")}`,
+        `${mark} module.exports = { get id() { return ++n; } };`,
+        `${mark} const one = new (class { get id() { return ++n; } })(); ${define("get: function () { return one.id; }")}`,
+        `${mark} Object.defineProperties(exports, Object.getOwnPropertyDescriptors({ get id() { return ++n; } }));`,
+        `const all = { id: () => ++n }; for (const name in all) ${define("get: all[name]")}`,
+      ];
+      const uses = ways.map((_, n) => `import * as m${n} from "m${n}"; console.log(copy(m${n}) && copy(m${n}).id);`);
+      const packages = Object.fromEntries(ways.map((way, n) => [`m${n}`, `let n = 0; ${way}`]));
+      await agrees(`import { copy } from "look"; ${uses.join("\n")}`, { look: COPY, ...packages }, PARTS);
+    },
+    TIME,
+  );
+  test(
+    "starts no engine for a getter that gives a global",
+    async () => {
+      const giving = (value: string) =>
+        `Object.defineProperty(exports, "it", { enumerable: true, get: function () { return ${value}; } });`;
+      const main = `import * as a from "a"; import * as b from "b"; import { copy } from "look";
+      console.log(process.argv.length && [a, b].map(ns => Object.keys(copy(ns))).join());`;
+      const packages = { look: COPY, a: giving("Bun.Transpiler"), b: giving("HTMLRewriter") };
+      expect(await agrees(main, packages, OPEN)).toMatchObject({ hasEngine: false });
+    },
+    TIME,
+  );
   test.each(FORMS)(
     "leaves no more to the start of a sealed program %s",
     async (_, head) => {

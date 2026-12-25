@@ -2,8 +2,8 @@
 import { check, zero } from "./common.js";
 
 // A buffer that comes and goes is no reason to look for dead targets each time.
-// Only under another name does it take a search to clear one. Otherwise any collection does, and targets.test.ts counts those.
-const Reference = WeakRef;
+// Only if the build misses the class does it take a search to clear one. Otherwise any collection does, and targets.test.ts counts those.
+const Reference = [WeakRef][zero];
 const turn = () => new Promise(f => setImmediate(f));
 let [searches, references] = [0, []];
 for (let n = zero; n < 50; n++) {

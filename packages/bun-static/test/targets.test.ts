@@ -181,6 +181,17 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
     expect(await program.$`./main`.text()).toBe(await program.$`${bunExe()} main.mjs`.text());
   }, 600_000);
 
+  test("the class may have another name", async () => {
+    using program = await build(`import { readFileSync } from "node:fs";
+      const Ref = typeof WeakRef !== "undefined" ? WeakRef : Object, cache = new Map();
+      for (let n = 0; n < 16000; n++) {
+        const o = { bytes: new Uint8Array(63000).fill(n), self: null };
+        cache.set(n % 100, (o.self = new Ref(o)));
+      }
+      console.log(cache.get(0).deref().bytes.length && parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10);`);
+    expect(await program.$`./main`.json()).toBeLessThan(isASAN ? Infinity : 400);
+  }, 600_000);
+
   test("a buffer that comes and goes is no reason to look for dead targets each time", async () => {
     using dir = tempDir("bun-static-tides", {
       "main.mjs": `const refer = o => (process.argv[2] === "weak" ? new WeakRef(o) : { deref: () => o });

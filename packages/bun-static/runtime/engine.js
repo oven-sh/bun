@@ -241,7 +241,7 @@ function bridge(roots, units, open) {
   const uncloneables = new WeakSet();
   /** The texts of the scripts that have yet to run in this realm. Others have their own built-ins. */
   const scriptTexts = new WeakMap();
-  let Script, runScript;
+  let Script, runScript, SourceTextModule;
   function loaded(name, module) {
     if (name.includes(":")) loadedRoots.add(name);
     if (open && /^(node:)?vm$/.test(name))
@@ -249,6 +249,7 @@ function bridge(roots, units, open) {
         (addEvaluator(module[key]), (hasVM = true));
     if (open && /^(node:)?vm$/.test(name))
       SPECIAL.add((runScript ??= (Script ??= module.Script).prototype.runInThisContext));
+    if (open && /^(node:)?vm$/.test(name)) SourceTextModule ??= module.SourceTextModule;
     if (open && /^(node:)?worker_threads$/.test(name))
       for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
@@ -2708,9 +2709,10 @@ function bridge(roots, units, open) {
     new(F, ...args) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
-      if (EVALUATORS.has(F)) expectSources(args, F !== Script);
+      if (EVALUATORS.has(F)) expectSources(args, F !== Script && F !== SourceTextModule);
       const made = new F(...withBodies(F, args));
       if (F === Script && typeof args[0] === "string") scriptTexts.set(made, args[0]);
+      if (F === SourceTextModule && made.context === undefined) expectChanges(args[0]);
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
       return made;
     },

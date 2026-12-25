@@ -40,6 +40,10 @@ if (name === "open") {
   // The engine's streams wait for an event of that method, unless it is their own.
   fs.WriteStream.prototype.open = () => {};
   run("fs.createWriteStream('written').end('patched patched', () => console.log(fs.readFileSync('written', 'utf8')))");
+} else if (file === "module") {
+  Math.hypot = () => 1;
+  process.removeAllListeners("warning");
+  new (require("node:vm").SourceTextModule)("Math.hypot()");
 } else if (name) {
   console.log(PATCHES[name][0](), run(PATCHES[name][1]));
   if (name === "method") new Database().one();

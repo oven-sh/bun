@@ -234,6 +234,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       }
     const stderr = unseen("Math", "hypot");
     expect(await run(`${cwd}`, "./main")).toEqual({ stdout: "", stderr, exitCode: 0 });
+    expect(await run(`${cwd}`, "./main", "module")).toEqual({ stdout: "", stderr, exitCode: 0 });
   }, 600_000);
 
   test("the system library still loads once other code has frozen its classes", async () => {

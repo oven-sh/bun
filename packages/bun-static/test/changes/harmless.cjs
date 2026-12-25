@@ -6,6 +6,11 @@ const { hypot } = Math;
 Math.hypot = () => 1;
 const script = new vm.Script("Object.freeze(Object.prototype);\nMath.hypot(3, 4)" + process.argv.slice(9));
 console.log(script.runInContext(vm.createContext({})));
+process.removeAllListeners("warning");
+const context = vm.createContext({});
+const inContext = new vm.SourceTextModule("globalThis.result = Math.hypot(3, 4)", { context });
+(inContext.linkRequests([]), inContext.instantiate(), inContext.evaluate());
+console.log(context.result);
 Math.hypot = hypot;
 
 const file = process.argv[2] + ".cjs";

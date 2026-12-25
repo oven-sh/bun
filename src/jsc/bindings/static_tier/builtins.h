@@ -1392,7 +1392,7 @@ SHORTCUT(buffer_from) {
 // Patterns. See "preparePattern" in runtime/open/parts.js.
 
 enum { PATTERN, LAST_INDEX, PATTERN_CODE, PATTERN_FLAGS };
-enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64 };
+enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64, IS_QUIET = 128 };
 // The number is 2^52 more than this, so its bits need no conversion.
 INLINE u64 traits_of(V re) { return (V)FIELD(re, PATTERN_FLAGS) - f64_V(0x1p52); }
 // An owned string may be gone when RegExp.$1 is read. So "piece" says where the characters are: in "text", or else on the desk.
@@ -1407,26 +1407,30 @@ INLINE void keep_registers(u64 groups) {
 #pragma nounroll
   for (u64 n = 1; n < groups; n++) keep_group(n);
 }
-INLINE void dyn_matched(V s, u64 groups) {
-  keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2));
+INLINE void keep_subject(V s) {
   V whole = EXTRA(s) & VIEW ? +(flatten(s), OWNER(s)) : s;
   if (HEADER(whole) & IS_PILED) fits_text(LEN(s) << IS_WIDE(s)) ? whole = 0, copy_chunks(DESK.matched, DATA(s), LEN(s) << IS_WIDE(s)) : (void)unowned(V_P(whole));
   latest_match.piece = *(Sequence*)s;
   if (latest_match.text != whole) part_store((V)&latest_match.text, whole);
 }
-template<Home inner> OUTLINE V add_latest_captures(V out, V s) {
-  for (const i32* at = latest_match.registers + 2 * LEN(out); LEN(out) < latest_match.groups; at += 2) part_push(out, at[1] < 0 ? 0 : slice_of<inner>(s, at[0], at[1]));
+INLINE void dyn_matched(V s, u64 groups) { keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2)), keep_subject(s); }
+// Bun's native code does not change RegExp.$1. So where the library has a pattern for the same work, that is quiet: its match stays in the registers.
+static u32 quiet_groups;
+template<B is_quiet> INLINE u32 matched_groups(void) { return is_quiet ? quiet_groups : latest_match.groups; }
+template<B is_quiet> INLINE const i32* matched_ranges(void) { return is_quiet ? state.re_registers : latest_match.registers; }
+template<Home inner, B is_quiet> OUTLINE V add_latest_captures(V out, V s) {
+  for (const i32* at = matched_ranges<is_quiet>() + 2 * LEN(out); LEN(out) < matched_groups<is_quiet>(); at += 2) part_push(out, at[1] < 0 ? 0 : slice_of<inner>(s, at[0], at[1]));
   return out;
 }
 // The list has just been made, with room for them.
-template<Home inner> INLINE V with_latest_captures(V out, V s) {
-  u64 n = 0, groups = latest_match.groups;
-  if (inner != IN_HEAP || DATA(out) != V_P(out) + 32 || is_rope(s)) return add_latest_captures<inner>(out, s);
+template<Home inner, B is_quiet = false> INLINE V with_latest_captures(V out, V s) {
+  u64 n = 0, groups = matched_groups<is_quiet>();
+  if (inner != IN_HEAP || DATA(out) != V_P(out) + 32 || is_rope(s)) return add_latest_captures<inner, is_quiet>(out, s);
 #pragma nounroll
   for (; n < groups; n++) {
-    u32 from = latest_match.registers[2 * n], to = latest_match.registers[2 * n + 1];
+    u32 from = matched_ranges<is_quiet>()[2 * n], to = matched_ranges<is_quiet>()[2 * n + 1];
     V text = from <= to && to <= LEN(s) ? P_V(ready_slice(V_P(s), from, to - from)) : 0;
-    if (UNLIKELY(!text && (i32)to >= 0)) return LEN(out) = n, add_latest_captures<inner>(out, s);
+    if (UNLIKELY(!text && (i32)to >= 0)) return LEN(out) = n, add_latest_captures<inner, is_quiet>(out, s);
     UNTYPED(V, out + 32 + 8 * n) = text;
   }
   return LEN(out) = n, out;
@@ -1441,6 +1445,17 @@ static V latest_subject(void) {
 static V dyn_latest_match(void) {
   V s = latest_subject(), out = with_latest_captures<IN_HEAP>(new_list(latest_match.groups + 2), s);
   return part_push(out, f64_V(latest_match.registers[0])), part_push(out, latest_match.groups ? s : 0), out;
+}
+// The text, and then the registers.
+static V dyn_save_match(void) {
+  V s = latest_subject(), out = new_list(1 + 2 * latest_match.groups);
+  part_push(out, s);
+  for (i32 at : std::span(latest_match.registers, 2 * latest_match.groups)) part_push(out, f64_V(at));
+  return out;
+}
+static void dyn_restore_match(V saved) {
+  for (u32 n = 1; n < LEN(saved); n++) latest_match.registers[n - 1] = V_i64(ELEMENT(saved, n));
+  latest_match.groups = LEN(saved) / 2, keep_subject(ELEMENT(saved, 0));
 }
 // Each literal is a copy of an object that the program never sees.
 INLINE V copy_of_pattern(V first) { return new_object(shapes.regexp, 4, with((V)FIELD(first, 0), f64_V(0), (V)FIELD(first, 2), (V)FIELD(first, 3)), parts.regexp_prototype); }
@@ -1480,10 +1495,15 @@ OUTLINE V prepare_pattern(SIX) {
   state.call = call, state.arguments = args;
   SLOWLY;
 }
-#define NEED_PATTERN(re, refused) \
+// A quiet pattern also counts as foreign, so it only gets to a shortcut that is made for it. That is the last argument.
+#define NEED_PATTERN_OR(re, refused, ...) \
   u32 flags = flags_of_pattern(re); \
   if (UNLIKELY(flags & IS_UNPREPARED)) TAIL prepare_pattern(f, self, a, b, c, d); \
-  NEED(!(flags & (IS_FOREIGN | (refused))))
+  if (UNLIKELY(flags & (IS_FOREIGN | (refused)))) { \
+    NEED((flags & (IS_QUIET | HAS_NAMES | (refused))) == IS_QUIET); \
+    TAIL __VA_ARGS__(f, self, a, b, c, d); \
+  }
+#define NEED_PATTERN(re, refused) NEED_PATTERN_OR(re, refused, call_slowly)
 OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   P code = V_P(FIELD(re, PATTERN_CODE));
   if (auto* p = (YarrProgram*)BYTES_OF(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
@@ -1496,85 +1516,100 @@ INLINE B re_has_match(V re, V s, i64 from, i64 sticky) {
   u32 compiled = traits_of(re) >> 8;
   return (compiled ? generated<i64>(compiled, s, from, sticky) : re_search_by_code(re, V_P(s), from, sticky)) >= 0;
 }
-INLINE B search(V re, V s, i64 from, u32 flags) { return re_has_match(re, s, from, !!(flags & IS_STICKY)) && (dyn_matched(s, traits_of(re) >> 40), true); }
+template<B is_quiet = false> INLINE B search(V re, V s, i64 from, u32 flags) {
+  if (is_quiet) quiet_groups = traits_of(re) >> 40;
+  return re_has_match(re, s, from, !!(flags & IS_STICKY)) && (is_quiet || (dyn_matched(s, traits_of(re) >> 40), true));
+}
 // The latest match is of the same pattern in the same text.
-INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) && (keep_registers(latest_match.groups), true); }
-INLINE B advance(V re, V s, u32 flags) {
+template<B is_quiet> INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) && (is_quiet || (keep_registers(latest_match.groups), true)); }
+template<B is_quiet = false> INLINE B advance(V re, V s, u32 flags) {
   B moves = flags & (IS_GLOBAL | IS_STICKY);
   i64 from = moves ? V_i64(FIELD(re, LAST_INDEX)) : 0;
   if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_TEXT, 0);
   if (UNLIKELY(flags & IS_UNICODE && from && is_pair(V_P(s), from - 1))) from--;
-  B found = search(re, s, from, flags);
+  B found = search<is_quiet>(re, s, from, flags);
   if (moves) FIELD(re, LAST_INDEX) = f64_V(found ? state.re_registers[1] : 0);
   return found;
 }
-template<Home home, Home inner> INLINE V latest_match_list(V s) {
-  B is_near = home == IN_REGION && latest_match.groups < 24;
-  V out = with_latest_captures<inner>(new_list<home>(latest_match.groups + 3 * is_near), s);
+template<Home home, Home inner, B is_quiet = false> INLINE V latest_match_list(V s) {
+  B is_near = home == IN_REGION && matched_groups<is_quiet>() < 24;
+  V out = with_latest_captures<inner, is_quiet>(new_list<home>(matched_groups<is_quiet>() + 3 * is_near), s);
   // Its slots may take the end of its room.
   P slots = is_near ? DATA(out) + 2 * (EXTRA(out) -= 3 << 2) : alloc(24, OF_VALUES);
-  with(f64_V(latest_match.registers[0]), s, 0ul)(slots);
+  with(f64_V(matched_ranges<is_quiet>()[0]), s, 0ul)(slots);
   return note_store(V_P(out) + 24), set_body(V_P(out) + 16, shapes.match, REALM->array, P_R(slots), 3 << 1 | !is_near), out;
 }
-template<Home home, Home inner> OUTLINE V execute(V re, V s, u32 flags) { return advance(re, s, flags) ? latest_match_list<home, inner>(s) : 1; }
+template<Home home, Home inner, B is_quiet = false> OUTLINE V execute(V re, V s, u32 flags) { return advance<is_quiet>(re, s, flags) ? latest_match_list<home, inner, is_quiet>(s) : 1; }
 #include "kept_patterns.h"
 #include "group_names.h"
 // See matches.h.
 OUTLINE V execute_named(SIX);
-template<B is_all> OUTLINE V replace_by_calls(SIX);
+template<B is_all, B is_quiet = false> OUTLINE V replace_by_calls(SIX);
 constexpr u32 MAX_REPLACED_GROUPS = 16;
 OUTLINE V test_and_advance(V re, V s, u32 flags) { return boolean(advance(re, s, flags)); }
 template<auto shortcut> OUTLINE V with_converted_subject(SIX) {
   NEED(is_simple(a) && !(flags_of_pattern(self) & IS_FOREIGN));
   TAIL shortcut(f, self, P_V(to_string(a)), b, c, d);
 }
+OUTLINE V test_quietly(SIX) { return boolean(advance<true>(self, a, traits_of(self))); }
 SHORTCUT(test) {
   if (UNLIKELY(!is_text(a))) TAIL with_converted_subject<part_test>(f, self, a, b, c, d);
-  NEED_PATTERN(self, 0);
+  NEED_PATTERN_OR(self, 0, test_quietly);
   return UNLIKELY(flags & (IS_GLOBAL | IS_STICKY)) ? test_and_advance(self, a, flags) : boolean(search(self, a, 0, 0));
 }
+template<Home home, Home inner> OUTLINE V execute_quietly(SIX) { return execute<home, inner, true>(self, a, traits_of(self)); }
 MAKER(exec) {
   if (UNLIKELY(!is_text(a))) TAIL with_converted_subject<make_exec<home, inner>>(f, self, a, b, c, d);
-  NEED_PATTERN(self, HAS_INDICES);
+  NEED_PATTERN_OR(self, HAS_INDICES, execute_quietly<home, inner>);
   if (UNLIKELY(flags & HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return execute<home, inner>(self, a, flags);
 }
 INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1l); }
-template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
+template<Home home, Home inner, B is_tight, B is_quiet = false> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
-  if (!LEN(self) && search(a, self, 0, 0)) return out;
+  if (!LEN(self) && search<is_quiet>(a, self, 0, 0)) return out;
   i64 from = 0;
-  for (i64 at = 0; (at ? search_on(a, self, at) : search(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
+  for (i64 at = 0; (at ? search_on<is_quiet>(a, self, at) : search<is_quiet>(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
     if (state.re_registers[1] == from && ++at) continue;
     ADD_PIECE(slice_of<inner>(self, from, at));
     at = from = state.re_registers[1];
-    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
+    for (const i32* range = matched_ranges<is_quiet>(); (range += 2) < matched_ranges<is_quiet>() + 2 * matched_groups<is_quiet>();) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
   }
   return with_piece<is_tight>(out, slice_of<inner>(self, from, LEN(self)));
 }
+template<Home home, Home inner> OUTLINE V split_quietly(SIX) {
+  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_pattern<home, inner, false, true>(self, a);
+}
 template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
   NEED(is_text(self) && !b);
-  NEED_PATTERN(a, 0);
+  NEED_PATTERN_OR(a, 0, split_quietly<home, inner>);
   NEED(look(a, parts.split_symbol) == parts.regexp_split);
   if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
   return pieces_by_pattern<home, inner, false>(self, a);
 }
 OUTLINE V split_tightly(SIX) {
-  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
+  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b)
+    : traits_of(a) & IS_QUIET ? pieces_by_pattern<IN_HEAP, IN_HEAP, true, true>(self, a) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
   if (UNLIKELY(!out)) TAIL counted<too_long<V, V, V, V, V, V>>(f, self, a, b, c, d);
   return out;
 }
-OUTLINE V all_matches(V re, V s) {
-  if (FIELD(re, LAST_INDEX) = f64_V(0); !search(re, s, 0, 0)) return 1;
+template<B is_quiet = false> OUTLINE V all_matches(V re, V s) {
+  if (FIELD(re, LAST_INDEX) = f64_V(0); !search<is_quiet>(re, s, 0, 0)) return 1;
   V out = new_list(6);
   do part_push(out, slice_of(s, state.re_registers[0], state.re_registers[1]));
-  while (search_on(re, s, behind_match()));
+  while (search_on<is_quiet>(re, s, behind_match()));
   return out;
+}
+template<Home home, Home inner> OUTLINE V match_quietly(SIX) {
+  NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);
+  return traits_of(a) & IS_GLOBAL ? all_matches<true>(a, self) : execute<home, inner, true>(a, self, traits_of(a));
 }
 MAKER(match) {
   NEED(is_text(self) && LEN(self) < MAX_LENGTH);
   if (UNLIKELY(is_text(a))) TAIL with_kept_pattern<make_match<home, inner>>(f, self, a, b, c, d);
-  NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES);
+  NEED_PATTERN_OR(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES, match_quietly<home, inner>);
   NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);
   if (UNLIKELY((flags & (HAS_NAMES | IS_GLOBAL)) == HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return flags & IS_GLOBAL ? all_matches(a, self) : execute<home, inner>(a, self, flags);
@@ -1597,15 +1632,15 @@ RARE B is_being_used_up(P s, u64 rest, B keeps_start) {
   return !IS_WIDE(s) || witness < rest;
 }
 // From the first match on, which is in the registers. Null if that is too long, or for a template with more than "$$", "$&", names and groups of one digit.
-OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
+template<B is_quiet = false> OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
   i32* range = state.re_registers;
   P how = V_P(given);
   if (UNLIKELY(LEN(s) > 4096 || STRESSING) && !all && !LEN(how) && (!range[0] || range[1] == LEN(s)) && is_being_used_up(V_P(s), LEN(s) - range[1] + range[0], range[0]))
     return V_P(slice_of(s, range[0] ? 0 : range[1], range[0] ?: LEN(s)));
-  i64 start = text_begin(), at = start, from = 0, groups = is_text(target) ? 1 : latest_match.groups, first_sign = str_find(how, str_unit('$'), 0);
+  i64 start = text_begin(), at = start, from = 0, groups = is_text(target) ? 1 : matched_groups<is_quiet>(), first_sign = str_find(how, str_unit('$'), 0);
   auto copy = [&](P whole, i64 from, i64 to) __attribute__((always_inline)) { at = from == to ? at : text_copy_range(at, whole, from, to); };
   auto finds_next = [&] {
-    if (!is_text(target)) return search_on(target, s, behind_match());
+    if (!is_text(target)) return search_on<is_quiet>(target, s, behind_match());
     return range[0] = str_find(V_P(s), V_P(target), from), range[1] = range[0] + LEN(target), range[0] >= 0;
   };
   do {
@@ -1627,6 +1662,16 @@ OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
   } while (all && finds_next());
   return copy(V_P(s), from, LEN(s)), text_end(start, at);
 }
+template<B all> OUTLINE V replace_quietly(SIX) {
+  B goes_on = traits_of(a) & IS_GLOBAL;
+  NEED((!all || goes_on) && (is_text(f) || look(a, parts.replace_symbol) == parts.regexp_replace));
+  if (goes_on) FIELD(a, LAST_INDEX) = f64_V(0);
+  if (!search<true>(a, self, 0, 0)) return self;
+  if (!is_text(b) && quiet_groups <= MAX_REPLACED_GROUPS) TAIL replace_by_calls<all, true>(f, self, a, b, c, d);
+  P out = is_text(b) ? replace_matches<true>(self, a, b, goes_on, {}) : 0;
+  NEED(out);
+  return P_V(out);
+}
 template<B all> static V replace(SIX) {
   NEED(is_text(self) && (is_text(b) || can_call(b)));
   B goes_on = all;
@@ -1637,7 +1682,7 @@ template<B all> static V replace(SIX) {
     NEED(LEN(a));
     state.re_registers[0] = at, state.re_registers[1] = at + LEN(a);
   } else {
-    NEED_PATTERN(a, IS_STICKY);
+    NEED_PATTERN_OR(a, IS_STICKY, replace_quietly<all>);
     NEED((!all || flags & IS_GLOBAL) && (is_text(f) || look(a, parts.replace_symbol) == parts.regexp_replace));
     if (UNLIKELY(flags & HAS_NAMES)) {
       names = group_names(a);

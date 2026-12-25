@@ -783,7 +783,10 @@ let latest;
 const keepMatch = (pattern, s, at) => void (latest = { captures: addCaptures([], pattern, s, 0), s, at });
 const latestMatch = () => latest;
 function search(pattern, s, from, sticky) {
-  const at = pattern.error ? searchSlowly(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
+  // That one keeps its match by itself.
+  if (__inParts && pattern.error) return searchSlowly(pattern, s, from, sticky);
+  const at =
+    !__inParts && pattern.error ? searchSlowly(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
   if (__mentions.lastMatch && at >= 0) keepMatch(pattern, s, at);
   return at;
 }

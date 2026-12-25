@@ -263,7 +263,7 @@ const END_OF_OWN_FILES = `function ${SYSTEM_PREFIX}endOfOwnFiles() {}\n`;
 function textOfFile(id: string, code: string) {
   const [state, body] = [`${SYSTEM_PREFIX}state_${suffix(id)}`, SYSTEM_BODY + suffix(id)];
   return `var ${state};
-function ${loaderOf(id)} { if (!${state}) { $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } catch (error) { ${state} = undefined; throw error; } finally { $prelude.endSetup(); } } return ${state}.exports; }
+function ${loaderOf(id)} { if (!${state}) { const match = $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } catch (error) { ${state} = undefined; throw error; } finally { $prelude.endSetup(match); } } return ${state}.exports; }
 function ${body}(module) {\n${code}}\n`;
 }
 

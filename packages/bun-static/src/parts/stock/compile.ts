@@ -176,6 +176,9 @@ inference.vary(
   switches.filter(what => !premises.unmentioned.has(what)),
 );
 const plan = planOfPrelude(inference, new NoNames());
+const Pattern = prelude("Pattern");
+const patterns = [...inference.objects.keys()].flatMap((o: any) => (o instanceof Pattern ? `/${o.source}/` : []));
+if (patterns.length) throw new Error(`these would change RegExp.$1 when the prelude runs: ${patterns.join(" ")}`);
 
 const emitter = new StockEmitter(new Ownership(plan), { unspelled, supplied, roots: [values, standIns] });
 const { data, writeOut } = dataOfPrelude(emitter, new Map());

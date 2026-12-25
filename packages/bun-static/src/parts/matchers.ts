@@ -4,7 +4,7 @@ import type { Image } from "../image";
 import { casePairs } from "../library";
 import { linearize } from "../linearize";
 import { YES } from "../lir";
-import { hashOfPattern, Patterns, withSharedSets, type Tables } from "../patterns";
+import { hashOfPattern, Patterns, QUIET, withSharedSets, type Tables } from "../patterns";
 import { place, store } from "../primitives";
 import { RUNTIME } from "../runtime";
 import { assembleUnlinked } from "../tools";
@@ -33,13 +33,15 @@ let compiler: {
 const loadCompiler = () => loader()(Object, casePairs);
 /** Its name is the flags, a slash and the text. */
 export function compilePattern(name: string): CompiledPattern {
-  const given = { source: name.slice(name.indexOf("/") + 1), flags: name.slice(0, name.indexOf("/")) };
+  const slash = name.indexOf("/");
+  const given = { source: name.slice(slash + 1), flags: name.slice(0, slash).replace(QUIET, "") };
   const { Pattern } = (compiler ??= loadCompiler());
   try {
     const { source, flags, code, names, error } = new Pattern(
       new RegExp(given.source, given.flags).source,
       given.flags,
     );
+    if (error && name.startsWith(QUIET)) throw new Error(`the system library has ${error}: /${source}/`);
     return error ? given : { source, flags, code, names };
   } catch (error) {
     // One that is nested very deeply may be too much for this thread's stack.

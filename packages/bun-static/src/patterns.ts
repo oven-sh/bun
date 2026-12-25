@@ -387,6 +387,10 @@ class Program {
 export type Tables = Record<"array" | "bytes" | "dataOf", (values: any) => any> & {
   lengthOfCode?(code: Int32Array): number;
 };
+
+/** In parts, this is in front of the flags of a literal whose matches do not show in `RegExp.$1`. See static_tier/builtins.h. */
+export const QUIET = "q";
+
 export class Patterns {
   names = new Map<Int32Array, string>();
   procedures: Procedure[] = [];

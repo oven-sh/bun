@@ -165,7 +165,10 @@ async function compilePrelude(source: string, order: Order) {
   const { SEGMENT } = RUNTIME;
   if (needs.room) emitter.lane = (image.reserve(needs.room + SEGMENT) + SEGMENT) & -SEGMENT;
   const { data, writeOut } = dataOfPrelude(emitter, values);
-  deliver("data", Object.assign(data, { denied: [...words.denied] }));
+  deliver(
+    "data",
+    Object.assign(data, { denied: [...words.denied], showsMatches: snapshot.realm.__mentions.lastMatch }),
+  );
   const code = { ...(await codeOfPrelude(emitter, writeOut)), caveats: caveats(snapshot) };
   return { engine, data, code: deliver("code", code) };
 }
@@ -197,6 +200,8 @@ export function dataOfPrelude(emitter: PreludeEmitter, values: Map<string, unkno
     ]),
     image: image.save(),
     denied: [] as string[],
+    /** Whether the program can read `RegExp.$1`. */
+    showsMatches: false,
   };
   progress(`the prelude has ${bytes.length} bytes of data`);
   return { data, writeOut };

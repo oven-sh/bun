@@ -7,6 +7,7 @@ const PATTERN_MEMBERS = ["exec", "flags", "constructor", ...FLAG_NAMES];
 PATTERN_MEMBERS.push(Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split);
 let [patternsChanged, speciesChanged] = [false, false];
 const noteSpecies = o => {};
+const noteCopy = (re, copy) => {};
 function noteChange(o, key) {
   if (key === Symbol.species) ((speciesChanged = true), noteSpecies(o));
   if (
@@ -111,6 +112,7 @@ const BY_PROTOCOL = {
     "use shared";
     const [C, flags] = [speciesOfClass(re.constructor, RegExp), `${re.flags}`];
     const [matcher, steps] = [new C(re, flags), new MatchSteps(undefined, s, 0)];
+    if (C === RegExp) noteCopy(re, matcher);
     matcher.lastIndex = toLength(re.lastIndex);
     return ((steps.$$matcher = matcher), (steps.$$flags = flags), steps);
   },
@@ -146,6 +148,7 @@ const BY_PROTOCOL = {
     "use shared";
     const [C, flags, out] = [speciesOfClass(re.constructor, RegExp), `${re.flags}`, []];
     const splitter = new C(re, flags.includes("y") ? flags : `${flags}y`);
+    if (C === RegExp) noteCopy(re, splitter);
     const most = limit === undefined ? Infinity : limit >>> 0;
     if (!most || (!s && executePattern(splitter, s))) return out;
     let from = 0;

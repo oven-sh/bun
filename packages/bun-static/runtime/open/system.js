@@ -167,7 +167,8 @@ function pairVersion(path) {
   if (suppliedPath(holder, key) !== undefined || $c_dyn_flags(holder, key) < 0) return;
   if (steps.length > 2 || path.includes(":")) return;
   // The tiers have one of each of these, or it is no member until there is a parent.
-  if (/^_?(std\w+|env|argv|channel|moduleLoadList|preload_modules)$/.test(key)) return;
+  const name = key.startsWith("_") ? key.slice(1) : key;
+  if (name.startsWith("std") || " env argv channel moduleLoadList preload_modules ".includes(` ${name} `)) return;
   try {
     const o = SYSTEM_HOOKS.supply(path).value;
     if (
@@ -1627,8 +1628,9 @@ const SYSTEM = {
   original: path => ORIGINALS[path] ?? engine("original", path),
   /** One of OPERATIONS in engine.js. */
   engine: (...args) => engine(...args),
-  beginSetup: () => (beginSetup(), void making++),
-  endSetup: () => (making--, $c_end_setup()),
+  /** A module loads later than in Bun, so what it matches then must not show in `RegExp.$1`. The result is for "endSetup". */
+  beginSetup: () => (beginSetup(), making++, __mentions.lastMatch ? $c_dyn_save_match() : undefined),
+  endSetup: match => (making--, __mentions.lastMatch && $c_dyn_restore_match(match), $c_end_setup()),
   beginMaking: () => void making++,
   endMaking: () => void making--,
   engineLeads: () => engineLeads,

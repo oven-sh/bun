@@ -351,6 +351,20 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
     },
     TIME,
   );
+  test(
+    "makes TypeScript's helper add no getter in parts",
+    async () => {
+      const look = `const ns = (exports.ns = require("esm"));
+      function addsGetter(m, k) {
+        var desc = Object.getOwnPropertyDescriptor(m, k);
+        if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) return true;
+        return false;
+      }
+      console.log(Object.getOwnPropertyDescriptor(ns, "db").writable, "BUN_STATIC_STATS" in process.env && addsGetter(ns, "db"));`;
+      await agrees('import "look";', { look }, PARTS);
+    },
+    TIME,
+  );
   test.each(FORMS)(
     "leaves no more to the start of a sealed program %s",
     async (_, head) => {

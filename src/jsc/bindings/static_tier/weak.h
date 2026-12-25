@@ -210,9 +210,14 @@ static void settle_weakly(Marker& m) {
     // There may be no room to wait for a review.
     clears_targets |= is_pressed || is_relieving_both || marked_bytes + marked_bulk > 1 << 30;
     list_targets(m, shown, waiting), keeps_shown = has_shown_targets && HAS_PARTS;
-    i64 before = !clears_targets && !m.is_young() && waiting.size() > others ? most_marked_bytes() : INT64_MAX;
-    if (keeps_shown || waiting.size() > others) settle_entries();
-    if (before < INT64_MAX && most_marked_bytes() > before + (1 << 20)) clears_targets = is_review_overdue = true;
+    if (waiting.size() > (keeps_shown ? 0 : others)) {
+      B keeps_all = !clears_targets && !HAS_PARTS, weighs = !m.is_young() && (keeps_all || (has_shown_targets && !showings.is_promising));
+      i64 before = weighs ? most_marked_bytes() : 0;
+      settle_entries();
+      i64 kept = weighs && (keeps_all || shown.is_suspect) ? most_marked_bytes() - before : 0;
+      if (keeps_all && kept > 1 << 20) clears_targets = is_review_overdue = true;
+      showings.is_promising |= kept > before / 8 + (256 << 10);
+    }
   }
   if (m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
   if (search) {
@@ -241,6 +246,7 @@ static void settle_weakly(Marker& m) {
   }
   m.weak_edges.shrink(0);
   for (Waiting w : waiting) if (w.keys) showings.cleared += !!w.stamp(), clear_entry(w);
+  if (shown.is_suspect) showings.is_suspect = true, showings.suspects_engine |= !!question;
   if (has_targets && has_shown_targets) shown.note_orphans();
   if (has_targets) sweep_targets(m);
 }

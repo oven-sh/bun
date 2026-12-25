@@ -10,6 +10,15 @@ const entries = new Set();
 let [limit, isScheduled, newEntries, growth] = [16, false, 0, 0];
 /** The fewest entries since the engine was last asked to collect, and since the heaps have last grown. */
 let [survivors, leastEntries] = [0, 0];
+/** How often in a row few targets went only then. */
+let vainRequests = 0;
+/** Up to this size of the heap, the callbacks are taken to free little. */
+let vainSize = 0;
+function collectAfterCallbacks() {
+  const before = $prelude.heapSize();
+  $prelude.collect();
+  vainSize = $prelude.heapSize() < 0.75 * before ? 0 : 2 * before + (48 << 20);
+}
 /** True only once. */
 const hasGone = entry => !!entry.cell && (!targetIn(entry.cell) || isOrphan(entry)) && ((entry.cell = undefined), true);
 /** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
@@ -21,11 +30,14 @@ function tidy() {
   if (entries.size < limit && !growth) return;
   let gone = queueCallbacks();
   // A dead wrapper holds its target, and so does a handle.
-  if (growth === NEEDS_REVIEW && entries.size - gone > survivors + 64)
-    ($prelude.engine("collect"), (gone += queueCallbacks()), (survivors = Infinity));
+  if (growth === NEEDS_REVIEW && entries.size - gone > survivors + 64) {
+    const more = ($prelude.engine("collect"), queueCallbacks());
+    [vainRequests, gone, survivors] = [more > 16 ? 0 : vainRequests + 1, gone + more, Infinity];
+  }
   if (entries.size - gone < survivors) survivors = entries.size - gone;
   // The collector took their entries for live, and would let twice as many pile up each time.
-  if (gone > (growth ? 16 : 10000)) $prelude.soon($prelude.collect);
+  const mayFreeMuch = growth && ((growth === NEEDS_REVIEW && !vainRequests) || $prelude.heapSize() > vainSize);
+  if (gone > (mayFreeMuch ? 16 : 10000)) $prelude.soon(collectAfterCallbacks);
   [limit, growth] = [2 * entries.size + 16, 0];
 }
 function queueCallbacks() {
@@ -63,9 +75,10 @@ function makeDueCalls() {
 }
 function afterManyEntries() {
   newEntries = 0;
-  const news = entries.size >= 32 && $sys.registryNews();
+  const news = entries.size >= 32 && $sys.registryNews(vainRequests < 2);
   // With less memory for each, their number doubles soon enough.
-  if (news && $prelude.heapSize() > 4096 * (entries.size - leastEntries)) (schedule(), (growth = news));
+  if (news && $prelude.heapSize() > 4096 * (entries.size - leastEntries))
+    (schedule(), (growth = growth === NEEDS_REVIEW ? growth : news));
   if (news || entries.size < leastEntries) leastEntries = entries.size;
   if (entries.size > limit + limitInTurn + 65536) shrinkEntries();
 }

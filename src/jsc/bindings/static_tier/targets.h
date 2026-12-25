@@ -22,6 +22,14 @@ NO_ROOT struct Showings {
   // A review is a full collection between two turns. Without one, a target that each turn looks at would never die.
   // There is a reason for one once the heaps have grown.
   B is_suspect;
+  // That target may be the engine's, or have a wrapper.
+  B suspects_engine;
+  // Such targets have much of the static heap, or the last review has freed much. Most programs only keep a few small ones, which can wait for long.
+  B is_promising;
+  // Nothing tells what those of the engine have, so a few reviews have to find out.
+  u32 vain_reviews;
+  // Of both heaps, from when their growth has made a review due until that has ended.
+  i64 due_bytes;
   // The static heap after the last full collection, and the least that both have had since the last review.
   i64 firm_bytes, least_bytes;
   // Since the last review: the WeakRefs that were made and cleared, and how often one has shown its target in a later turn.
@@ -128,6 +136,8 @@ struct ShownTargets {
   // Those that were not marked yet, in order. It is only filled for a WeakRef that has not shown its target itself.
   List<u32> unmarked {};
   B is_listed = false;
+  // Whether it has kept one for a WeakRef of an earlier turn.
+  B is_suspect = false;
   // Takes the WeakRef or its table, and the target.
   void each(auto visit) {
     target_lists[OF_REFERENCES].each(m, [&](u32, Target t) { if (showings.is_current(t.stamp)) visit(t.holder, t.object); });
@@ -143,7 +153,7 @@ struct ShownTargets {
   // Of a WeakRef whose target has not been marked.
   B keeps(u32 stamp, R target) {
     if (!has_shown_targets || !stamp || !(showings.is_current(stamp) || has_other_shown(target))) return false;
-    return showings.is_suspect |= stamp != showings.stamp(), showings.has_kept = true;
+    return is_suspect |= stamp != showings.stamp(), showings.has_kept = true;
   }
   // Once all is marked. An orphan that has died young only keeps whatever gets its address.
   [[gnu::noinline]] void note_orphans(void) {
@@ -176,25 +186,35 @@ OUTLINE void sweep_targets(Marker& m) {
 INLINE void note_firm_bytes(void) { if (was_full) showings.firm_bytes = marked_bytes + marked_bulk; }
 INLINE i64 firm_bytes_of_engine(void) { return is_connected() ? BRIDGE.realm->vm().heap.sizeAfterLastFullCollection() : 0; }
 INLINE i64 firm_bytes_of_both(void) { return note_firm_bytes(), showings.firm_bytes + firm_bytes_of_engine(); }
-INLINE B has_outgrown(i64 size, i64& least) { return least = i64_min(least, size), size > least + (least >> (ceiling_bytes ? 3 : 1)) + (is_connected() ? 8 << 20 : 2 << 20); }
+INLINE B has_outgrown(i64 size, i64& least, B is_promising) {
+  least = i64_min(least, size);
+  if (size <= least + (least >> (ceiling_bytes ? 3 : 1)) + (is_connected() ? 8 << 20 : 2 << 20)) return false;
+  return is_promising || size > 2 * least + (48 << 20) || ceiling_bytes || (known_level.reserve && known_level.left < 2 * size);
+}
 // No WeakRef has shown its target in this turn, or the program has asked for it.
 static void dyn_review_targets(void) {
   Showings& s = showings;
-  end_showings(), s.made = s.cleared = s.repeats = s.is_suspect = is_review_overdue = false;
+  end_showings(), s.made = s.cleared = s.repeats = s.is_suspect = s.suspects_engine = is_review_overdue = false;
   collect_all();
   s.least_bytes = firm_bytes_of_both(), s.fruitless_reviews = s.cleared >= 64 ? 0 : std::min(s.fruitless_reviews + 1, 6u);
+  if (i64 before = std::exchange(s.due_bytes, 0)) {
+    // The callbacks have yet to let go.
+    s.is_promising = s.least_bytes < before - before / 8 || gone_targets.length >= taken_targets + 64;
+    s.vain_reviews = s.is_promising ? 0 : s.vain_reviews + 1;
+  }
 }
 // Between two turns. Returns whether the engine has to collect too, and leaves the review to the caller then.
 static B review_targets_if_due(void) {
   Showings& s = showings;
   i64 size = firm_bytes_of_both();
-  B has_grown = has_outgrown(size, s.least_bytes) && s.is_suspect;
-  if (has_grown && is_connected()) return s.least_bytes = size, true;
+  B has_grown = has_outgrown(size, s.least_bytes, s.is_promising || (s.suspects_engine && s.vain_reviews < 2)) && (s.is_suspect || s.suspects_engine);
+  if (has_grown) s.due_bytes = size;
+  if (has_grown && is_connected() && (s.suspects_engine || 4 * firm_bytes_of_engine() > size)) return s.least_bytes = size, true;
   // Even small targets take time, if the program goes through all of them over and over.
   if (has_grown || is_review_overdue || (s.made >= 64 && s.repeats > (full_work / 2 + (1 << 16)) << s.fruitless_reviews)) {
     // What the engine has is not reviewed.
-    auto before = std::pair(s.is_suspect, s.least_bytes);
-    if (clears_targets = true, dyn_review_targets(); is_connected()) std::tie(s.is_suspect, s.least_bytes) = before;
+    auto before = std::tuple(s.is_suspect, s.suspects_engine, s.least_bytes);
+    if (clears_targets = true, dyn_review_targets(); is_connected() && !has_grown) std::tie(s.is_suspect, s.suspects_engine, s.least_bytes) = before;
   }
   return false;
 }
@@ -214,7 +234,7 @@ enum { NEEDS_REVIEW = 1, HAS_GONE_TARGETS = 2, NEEDS_JOB = 4 };
 
 // Before a WeakRef is made or asked. The argument says whether there is a reason for a review that the collector cannot see.
 static V part_target_news(V is_suspect) {
-  follow_turns_of_engine(), showings.is_suspect |= is_suspect == boolean(true);
+  follow_turns_of_engine(), showings.suspects_engine |= is_suspect == boolean(true);
   // Nothing tells of the end of a callback that has left no job.
   if (LIKELY(has_shown_targets)) return i64_V(std::exchange(showings.has_kept, false) * NEEDS_JOB);
   B needs_review = review_targets_if_due();
@@ -226,10 +246,14 @@ static V part_show_target(V cell) {
   return target == HOLE ? 0 : (note_showing(STAMP_OF(t)), target);
 }
 // Whether a registry should look at its targets, for the sake of what its callbacks let go of.
-static V part_registry_news(void) {
-  NO_ROOT i64 least;
+// The argument says whether it may pay to make the engine collect first.
+static V part_registry_news(V is_promising) {
+  NO_ROOT i64 least, least_for_engine, turns;
   i64 size = firm_bytes_of_both();
-  return i64_V(has_outgrown(size, least) ? (least = size, is_connected() ? NEEDS_REVIEW : HAS_GONE_TARGETS) : 0);
+  // With few messages, few targets can have crossed.
+  if (is_connected() && has_outgrown(size, least_for_engine, is_promising == boolean(true) && (i64)BRIDGE.turns > turns + 128))
+    return least = least_for_engine = size, turns = BRIDGE.turns, i64_V(NEEDS_REVIEW);
+  return i64_V(has_outgrown(size, least, true) ? (least = size, HAS_GONE_TARGETS) : 0);
 }
 // Since the last call.
 static V part_has_looked(void) { return minds_looks = true, boolean(std::exchange(has_looked, false)); }
@@ -271,7 +295,7 @@ static i64 dyn_take_gone_target(void) {
 }
 // Between callbacks. The second argument is as in "part_target_news".
 static i64 dyn_target_news(u64 ends_turn, u64 is_suspect) {
-  ends_turn ? end_showings() : follow_turns_of_engine(), showings.is_suspect |= !!is_suspect;
+  ends_turn ? end_showings() : follow_turns_of_engine(), showings.suspects_engine |= !!is_suspect;
   B needs_review = !has_shown_targets && review_targets_if_due();
   return needs_review * NEEDS_REVIEW | !!dyn_gone_targets() * HAS_GONE_TARGETS;
 }

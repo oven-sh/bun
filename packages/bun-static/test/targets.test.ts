@@ -138,6 +138,20 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
     return { $, [Symbol.dispose]: () => dir[Symbol.dispose]() };
   }
 
+  test("a few small targets are no reason for the engine to collect while the heap grows", async () => {
+    using program =
+      await build(`const collections = (0, eval)("/* bun:jsc */ (ref => () => +!ref.deref())(new WeakRef({}))" + (process.argv[2] ?? ""));
+      const [log, refs] = [[], []];
+      for (let n = 0; n < 5000; n++) refs.push(new WeakRef(log));
+      for (let n = 0; n < 40; n++) {
+        if (!refs[1].deref()?.n) refs[1] = new WeakRef({ n });
+        for (let k = 0; k < 1e5; k++) globalThis.last = k % 10 ? { k } : log.push({ k, list: [n] });
+        await new Promise(done => setImmediate(done));
+      }
+      console.log(collections(), log.length);`);
+    expect(await program.$`./main`.text()).toBe("0 400000\n");
+  }, 600_000);
+
   test("many WeakRefs may die together with targets that a script has seen", async () => {
     using program = await build(`import vm from "node:vm";
       const wrap = vm.runInNewContext("inner => ({ inner })");

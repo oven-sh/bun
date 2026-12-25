@@ -16,7 +16,7 @@ const FUNCTIONS = "parseInt parseFloat isNaN isFinite encodeURI encodeURICompone
 const SPECIAL =
   `%resolve %bound newPromise resolvePromise newGenerator newAsyncGenerator METHODS.yield METHODS.finish METHODS.sent
   METHODS.given iterateAsync delegateStep runtime:listed runtime:argument_at runtime:prototype runtime:get_for prototypeToExtend
-  linkClass setLiteralPrototype staticKey disposerOf`.split(/\s+/);
+  linkClass setLiteralPrototype staticKey disposerOf markNamespace`.split(/\s+/);
 /** Each model is a risk, so these are left out. Their operands escape. */
 const IGNORED = new Set(
   Object.entries({

@@ -1077,6 +1077,8 @@ const reader = () => (request, o, key) => {
   if (request === Op.PROTOTYPE) return $prototypeOf(o);
   if (request === Op.IS_CLOSED) return !!($attributes(o, undefined) & 16);
   if (request === Op.GET) return key === "length" ? o.length : o[key];
+  if (hasMarks && request === Op.FLAGS && isMarked(o) && $hasOwn(o, key) && isExport(o, key, flagsOf(o, key)))
+    if (exportOf(o, key, $raw("peek", o, key) instanceof Accessor)) return EXPORT_FLAGS;
   if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
   if (request === Op.KIND) return kindOf(o);
   if (request === Op.FRAMES) return o instanceof Error && (__mentions.showsHidden || !key) ? framesOf(o, 0) : "";

@@ -162,3 +162,5 @@ dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };
 /** The key of the private symbol under which a function has the names of its results. */
 const PROMISIFY_KEY = "%promisify customPromisifyArgs";
+/** What a closed program answers to Op.FLAGS for an export: permanent data that seems writable, and yet takes no change. */
+const EXPORT_FLAGS = 4 | 32;

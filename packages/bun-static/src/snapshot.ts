@@ -33,6 +33,7 @@ import {
   USES_HASHES,
 } from "./library";
 import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
+import { MARKS_NAMESPACES, WATCH_NAMESPACES, withMarksOfBuild } from "./namespaces";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
@@ -664,6 +665,8 @@ export class Snapshot {
   paths!: Map<unknown, unknown[]>;
   /** Functions of stand-ins that only the engine can run. */
   stubs = new Set<unknown>();
+  /** Of the namespaces that the loader has marked. */
+  #exportRules = new WeakMap<object, string>();
   /** What inference has spent, over all of its runs. */
   work = 0;
   units = new Map<Node, Unit>();
@@ -1151,6 +1154,11 @@ export class Snapshot {
       return ((stopped = true), new Promise(() => {}));
     };
     vm.runInContext(WATCH_JOBS, context)(never);
+    if (!this.parts && MARKS_NAMESPACES.test(program)) {
+      const refusal = (d: object, value: unknown) => this.prelude("refusedExport")(d, value);
+      vm.runInContext(WATCH_NAMESPACES, context)(this.#exportRules, refusal);
+      program = withMarksOfBuild(program);
+    }
     const unnamedPrototypes = vm.runInContext(
       `[(async function* () {}).prototype.__proto__, [].keys().take(0), "".matchAll(/a/g)].map(o => o.__proto__)`,
       context,
@@ -1416,6 +1424,10 @@ export class Snapshot {
         fieldKeys.set(position, (key = Reflect.ownKeys({ [key]: 0 })[0])),
         key
       ),
+      __build_markNamespace: (o: object, from: string | object) => {
+        const rules = typeof from === "string" ? from : this.#exportRules.get(from);
+        if (rules) this.#exportRules.set(o, rules);
+      },
       __implementation: (native: unknown) => this.natives.get(native),
       __sharesHashes: this.sharesHashes,
       __leavesBytes: this.leavesBytes,
@@ -1802,6 +1814,7 @@ export class Snapshot {
     const hidden = [
       this.prelude("internalSlots")(o, types.isMap(o), types.isSet(o), types.isRegExp(o)),
       this.open && this.stubs.has(o) && { [HIDDEN + "isStub"]: true },
+      this.#exportRules.has(o) && { [HIDDEN + "exportRules"]: this.#exportRules.get(o) },
       types.isNativeError(o) && { [HIDDEN + "error"]: true },
       types.isArgumentsObject(o) && { [HIDDEN + "arguments"]: true },
       this.paths.has(o) && { [HIDDEN + "path"]: JSON.stringify(this.paths.get(o)) },

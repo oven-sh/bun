@@ -304,10 +304,15 @@ Source contents_of(Value f, const Call& c, Kind kind) {
   return take_step(c.self.only(bit_of(kind)), { "[]"_w });
 }
 void with_key_of(const Call& c, u32 n, auto act) { c.operands && n < c.count && constant_key(c.operands[n]) ? act(constant_key(c.operands[n])) : each_key(arg(c, n), act); }
+// To describe or to define an export of a marked namespace calls its getter.
+void read_export(Value o, Key key, u32 to) {
+  if (kind_of(o) == OBJECT) once(inside(o, IS_NAMESPACE), [=, this] { read_own(o, key, to); });
+}
 void define_by(Source holder, Key key, Source given) {
   for (auto name : { "enumerable", "configurable", "writable" }) get(given, names.key(name), NOWHERE);
   each(holder.only(TRACKED), [this](Value o) { object(o).is_restricted = true; });
   store(holder, key, either(get(given, VALUE), UNDEFINED), true);
+  each(holder.only(TRACKED), [=, this](Value o) { read_export(o, for_reading(key), NOWHERE); });
   // What it was born with may become enumerable.
   if (key == SOME_KEY || key == LENGTH || key == names.key("name")) store(holder.only(bit_of(FUNCTION)), key, STRING | NUMBER, true);
   escape_all(holder.only(bit_of(OPAQUE)));
@@ -411,14 +416,14 @@ void call_builtin(Value f, const Call& c) {
     return flow(a.only(OBJECTS), to), each_own(b, [=, this](Value o, Key key) { u32 given = nodes.take(); key ? read_own(o, key, given) : add_bits(given, ANY), define_by(a, as_stored(key), given); });
   case "Object.getOwnPropertyDescriptor"_w:
     return add_bits(to, UNDEFINED), with_key_of(c, 1, [=, this, found = descriptor_in(to)](Key key) {
-      each(a.only(OBJECTS | STRING), [=, this](Value o) { is_bits(o) || kind_of(o) != OBJECT || object(o).is_view ? (escape_all(just(o)), add_bits(to, FOREIGN_OBJECT)) : flow(inside(o, for_reading(key)), found); });
+      each(a.only(OBJECTS | STRING), [=, this](Value o) { is_bits(o) || kind_of(o) != OBJECT || object(o).is_view ? (escape_all(just(o)), add_bits(to, FOREIGN_OBJECT)) : (flow(inside(o, for_reading(key)), found), read_export(o, for_reading(key), found)); });
     });
   case "Object.getOwnPropertyDescriptors"_w: {
     Value all = make(OBJECT);
     each(a, [=, this](Value o) { if (is_bits(o) || kind_of(o) != OBJECT || object(o).is_frozen) add_bits(to, FOREIGN_OBJECT); });
     return add(to, all), escape_all(a.only(~bit_of(OBJECT))), each_own(a, [=, this](Value o, Key key) {
       u32 found = descriptor_in(defined(all, as_stored(key)));
-      key ? flow(inside(o, key), found) : add_bits(found, LOST);
+      key ? (flow(inside(o, key), found), read_export(o, key, found)) : add_bits(found, LOST);
     });
   }
   case "Object.setPrototypeOf"_w:
@@ -507,6 +512,8 @@ void call_builtin(Value f, const Call& c) {
     return each(a.only(bit_of(FUNCTION)), [this, parent = arg(c, 2)](Value made) {
       if (bodies[object(made).body - 1].flags & IS_DERIVED) set_prototype(made, parent.only(FUNCTIONS)), once(parent.only(NUL), [=, this] { set_prototype(made, just(prototypes[FUNCTION])); });
     });
+  case "markNamespace"_w:
+    return add_bits(to, UNDEFINED), each(a.only(TRACKED), [this](Value o) { object(o).is_restricted = object(o).has_grown = true, add_bits(inside(o, IS_NAMESPACE), YES); });
   case "setLiteralPrototype"_w:
     return add_bits(to, UNDEFINED), each(a.only(TRACKED), [=, this](Value o) { set_prototype(o, b), once(b.only(~(OBJECTS | NUL)), [=, this] { set_prototype(o, just(prototypes[OBJECT])); }); });
   case "toKey"_w: case "staticKey"_w: return convert(a), flow(a.only(~OBJECTS), to), once(a.only(~SYMBOLS), [=, this] { add_bits(to, STRING | NUMBER); }), once(a.only(OBJECTS), [=, this] { add_bits(to, PRIMITIVE); });

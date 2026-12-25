@@ -297,7 +297,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(iterator_symbol, "pSymbol.iterator") X(match_symbol, "pSymbol.match") X(replace_symbol, "pSymbol.replace") X(utf8_text, "sutf8") X(bound_text, "sbound ") X(length_key, "slength") \
   X(name_key, "sname") X(last_index_key, "slastIndex") X(get_key, "sget") X(set_key, "sset") X(value_key, "svalue") X(writable_key, "swritable") \
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \
-  X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") \
+  X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") X(export_rules_key, "h$$exportRules") \
   X(map_keys, "k$$values") X(set_keys, "k$$keys") X(weak_map_keys, "k$$weakMap") X(weak_set_keys, "k$$weakSet") X(cursor_keys, "k$$map $$table $$cursor") \
   X(generator_keys, "k$$frame $$ended $$running") X(promise_keys, "k$$state $$handled $$first $$value") \
   X(async_generator_keys, "k$$frame $$requests $$phase $$promise $$mode $$given") X(regexp_keys, "k$$pattern $$lastIndex $$program $$traits") \

@@ -33,6 +33,7 @@ import {
   returns,
 } from "./loader";
 import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
+import { MarkedNamespaces } from "./modules/exports";
 import {
   assignsFields,
   DEFERS,
@@ -904,11 +905,12 @@ const filesIn = ({ metafile }: Bundle) =>
     Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
   );
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
-function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons) {
+function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, runsDisk = false) {
   useNames(bundle.origins.names());
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
   const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
-  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects));
+  const marks = bundle.metafile && MarkedNamespaces.of(bundle.source, bundle.metafile, runsDisk);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects, marks));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
@@ -1080,11 +1082,12 @@ async function combine(entry: string, options: FlattenOptions) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
     const ordered = (made: Bundle) => withCyclesInOrder(made, entry, options, lessons);
-    let loaded = load(await ordered(await bundling), entry, false, lessons);
+    let loaded = load(await ordered(await bundling), entry, false, lessons, options.allowCodeFromDisk);
     for (const path of loaded.unwrapped ?? []) lessons.wrapped.add(path);
     const again = loaded.unwrapped && (await bundle(entry, options.assetNaming, lessons).then(ordered, () => {}));
     // A module object is no reason for another file to be in the executable.
-    if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons);
+    if (again && filesIn(again).isSubsetOf(filesIn(loaded)))
+      loaded = load(again, entry, false, lessons, options.allowCodeFromDisk);
     return { ...loaded, warnings: warningsIf(false) };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();

@@ -616,6 +616,7 @@ function serveKey(request, count, given, name, value, last) {
     case Op.FLAGS: {
       const flags = $c_dyn_flags(o, key);
       if (flags < 0 && hasLastIndex(o, key)) return UNLISTED | PERMANENT | (hasFixedIndex(o) ? READ_ONLY : 0);
+      if (hasMarks && isExport(o, key, flags) && describeExport(o, key, flags)) return PERMANENT;
       return flags >= ACCESSOR && !$c_dyn_own(o, key)[1] ? flags | READ_ONLY : flags;
     }
     case Op.LOOKUP: {

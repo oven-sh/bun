@@ -402,6 +402,37 @@ function refusedChange(flags, d, value, get, set) {
     ? "Attempting to change value of a readonly property."
     : "";
 }
+// The exports of a namespace that the loader has marked pass for data that can be written. See src/namespaces.ts.
+const hasMarks = __inParts || __spells(/\b__later\.markNamespace\b/);
+const isMarked = o => $is(o, "object") && !$is(o, "remote") && $hasOwn(o, "$$exportRules");
+function markNamespace(o, from) {
+  const rules = typeof from === "string" ? from : isMarked(from) ? from.$$exportRules : undefined;
+  if (typeof rules === "string" && $is(o, "object") && !$is(o, "remote")) o.$$exportRules = rules;
+}
+const isExport = (o, key, flags) =>
+  (flags & (UNLISTED | PERMANENT)) === PERMANENT && typeof key !== "symbol" && isMarked(o);
+/** Its descriptor, unless it is to be seen as the getter that it is. So is one that throws. */
+function exportOf(o, key, isGetter) {
+  const [GETTER, DATA] = ["0", "2"];
+  const rules = o.$$exportRules;
+  if (typeof rules !== "string") return;
+  const at = rules.length > 1 ? rules.indexOf(`<${key}>`) : -1;
+  const rule = isGetter ? rules[at < 0 ? 0 : at - 1] : DATA;
+  try {
+    const value = rule === GETTER ? undefined : __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
+    if (value !== undefined || rule === DATA) return { value, writable: true, enumerable: true, configurable: false };
+  } catch {}
+}
+/** Why an export with that value cannot become `d`, or "". */
+function refusedExport(d, value) {
+  if ("get" in d || "set" in d) return "Cannot change module namespace object's binding to accessor";
+  if ("writable" in d && !d.writable)
+    return "Cannot change module namespace object's binding to non-writable attribute";
+  if ("enumerable" in d && !d.enumerable)
+    return "Cannot replace module namespace object's binding with non-enumerable attribute";
+  if (d.configurable) return "Cannot replace module namespace object's binding with configurable attribute";
+  return "value" in d && !Object.is(d.value, value) ? "Cannot replace module namespace object's binding's value" : "";
+}
 /** With `isQuiet`, a refusal gives false. */
 function defineProperty(o, name, d, isQuiet) {
   if (!$is(o, "object")) return throwTypeError("Properties can only be defined on Objects.");
@@ -430,6 +461,11 @@ function defineProperty(o, name, d, isQuiet) {
   const found = existed ? $raw("describe", o, key) : undefined;
   const was = found instanceof Accessor ? found : undefined;
   const isData = "value" in d || "writable" in d;
+  if (hasMarks && isMarked(o) && isExport(o, key, old)) {
+    const own = exportOf(o, key, !!was);
+    const refusal = own && refusedExport(d, own.value);
+    if (own) return refusal ? !isQuiet && throwTypeError(refusal) : o;
+  }
   if (existed && old & PERMANENT) {
     const refusal = refusedChange(was ? old | ACCESSOR : old & ~ACCESSOR, d, found, was?.$$get, was?.$$set);
     if (refusal) return !isQuiet && throwTypeError(refusal);
@@ -456,6 +492,10 @@ function describe(o, name) {
   if (!hasOwn(o, key)) return;
   const flags = flagsOf(o, key);
   const found = $raw("describe", o, key);
+  if (hasMarks && isMarked(o) && isExport(o, key, flags)) {
+    const own = exportOf(o, key, found instanceof Accessor);
+    if (own) return own;
+  }
   if (found instanceof Accessor)
     return { get: found.$$get, set: found.$$set, enumerable: !(flags & UNLISTED), configurable: !(flags & PERMANENT) };
   return {

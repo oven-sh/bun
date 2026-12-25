@@ -1001,7 +1001,7 @@ function bridge(roots, units, open) {
       }
       const flags = this.flags(key);
       if (flags < 0) return binding.store(this.parent() ?? { __proto__: null }, key, value, receiver);
-      if (flags & 2) return false;
+      if (flags & 2 || flags === EXPORT_FLAGS) return false;
       if (!(flags & 8) && receiver !== this.proxy) return binding.store({ __proto__: null }, key, value, receiver);
       flags & 8
         ? Reflect.apply(accessorOf(this.proxy, key, true), receiver, [value])
@@ -1043,6 +1043,7 @@ function bridge(roots, units, open) {
       const same = name => !!old && Object.is(old[name], d[name]);
       const flags = !d.enumerable | (d.writable ? 0 : 2) | (d.configurable ? 0 : 4);
       if (Object.keys(d).every(same)) return true;
+      if (old?.writable && !old.configurable && this.flags(key) === EXPORT_FLAGS) return false;
       if (this.isImplicit(key)) return Reflect.defineProperty(target, key, d);
       if (!("value" in d) && old && "get" in old && same("get") && same("set"))
         request(Op.RESTRICT, this.proxy, keyOf(key), d.set ? flags & ~2 : flags);

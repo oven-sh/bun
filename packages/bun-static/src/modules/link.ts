@@ -12,6 +12,7 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
+import { DESCRIBES, isPassed, marking, Rule, rulesOf } from "../namespaces";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { mentions } from "../parse";
@@ -96,6 +97,14 @@ function passesNamespace({ identifiers, imports, requests, computedImports }: Fi
   ].some(isPassed);
 }
 
+const isPassedIn = (file: File, n: Node, isPromise = false) =>
+  isPassed(
+    n,
+    ({ name, v }) =>
+      file.exports.values().some(local => local === name) ? undefined : v?.refs.map(({ node }: Var["refs"][0]) => node),
+    isPromise,
+  );
+
 /** What the program's own files can see of the loader. */
 function featuresOf(graph: Graph) {
   const own = graph.files.filter(file => file.isOwn);
@@ -169,6 +178,9 @@ class ModuleLinker {
   #required = new Set<File>();
   #imported = new Set<File>();
   #usedNamespaces = new Set<File>();
+  /** Those that code may get hold of as a whole, and the rules for the mark of each that is made. */
+  #passed = new Set<File>();
+  #exportRules = new Map<File, { rules: [string, Rule][]; isMerged: boolean }>();
   /** The CommonJS files all of whose names are needed. */
   #copied = new Set<File>();
   #declarations = new Set<string>();
@@ -350,6 +362,7 @@ class ModuleLinker {
       if (isDeferred) first += `__evaluateDeferred(${this.#numbers.get(of)}), `;
       [found, written] = [member, key];
     }
+    for (const b of found.candidates) if (b.isNamespace && isPassedIn(file, n)) this.#passed.add(b.file);
     const value = this.#read(found, file, written);
     const text = first ? `(${first}${value})` : value;
     if (text[0] !== "(") this.#meanings.set(n, found.candidates[0].v);
@@ -604,15 +617,20 @@ class ModuleLinker {
     const sources = [...reach([file], f => f.stars.map(star => star.target))];
     const keys = new Set(sources.flatMap(f => [...f.exports.keys(), ...namesOf(f)]));
     if (file.format === "data") keys.add("default");
+    const rules: [string, Rule][] = [];
     const members = [...keys].sort().flatMap(key => {
       const found = this.#names.resolve(file, key);
+      for (const b of found.candidates) if (b.isNamespace) this.#passed.add(b.file);
+      if (found.candidates.some(b => b.file.format === "host")) rules.push([key, Rule.GETTER]);
       return found.which ? { key: keyOf(key), which: found.which, value: this.#read(found, file, key) } : [];
     });
     const copies = sources
       .filter(f => f.format === "cjs")
       .map(f => (this.#live.add(f), this.#copied.add(f), this.#names.nameFor(f, "copy")));
     if (file.format === "cjs") return this.#declare(name);
-    if (copies.length || members.some(m => typeof m.which === "string")) {
+    const isMerged = copies.length > 0 || members.some(m => typeof m.which === "string");
+    this.#exportRules.set(file, { rules, isMerged });
+    if (isMerged) {
       const known = members.map(m => `${m.key}: [${m.which} > 0, () => ${m.value}]`);
       return this.#atLink(
         file,
@@ -621,6 +639,28 @@ class ModuleLinker {
     }
     const getters = members.flatMap(m => (m.which === -1 ? [] : `\n  get ${m.key}() { return ${m.value}; }`));
     this.#declare(name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
+  }
+  /** See src/namespaces.ts. The namespace of a CommonJS file is marked where it is made. */
+  #markNamespaces() {
+    const [live, passed, { REFLECTS, RUNS_DISK, COMPUTES }] = [[...this.#live], this.#passed, this.#features];
+    if (REFLECTS || !(RUNS_DISK || live.some(file => DESCRIBES.test(file.text)))) return passed.clear();
+    for (const file of live)
+      for (const { node, kind, target } of file.requests)
+        if (
+          node &&
+          (kind === "import" || (kind === "require" && isModule(target))) &&
+          isPassedIn(file, node, kind === "import")
+        )
+          passed.add(target);
+    if (live.some(file => file.computedImports.some(n => isPassedIn(file, n, true))))
+      for (const file of this.#imported) passed.add(file);
+    if (COMPUTES) for (const file of this.#required) if (isModule(file)) passed.add(file);
+    for (const [file, { rules, isMerged }] of this.#exportRules) {
+      if (!passed.has(file)) continue;
+      const usual = !file.isOwn && this.graph.isCyclic(file) ? Rule.ONCE_DEFINED : Rule.DATA;
+      const statement = marking(this.#names.namespace(file).name, rulesOf(usual, rules));
+      isMerged ? this.#atLink(file, statement) : this.#declarations.add(statement + "\n");
+    }
   }
   #tables() {
     const { graph } = this;
@@ -800,6 +840,8 @@ class ModuleLinker {
     }
     if (copy && this.#usedNamespaces.has(file))
       text += `${this.#names.namespace(file).name} = __copiedNamespace(${copy});`;
+    if (copy && this.#usedNamespaces.has(file) && this.#passed.has(file))
+      text += marking(this.#names.namespace(file).name, rulesOf(Rule.DATA));
     return text;
   }
   /** The members of data that nothing reads stay out of the executable. */
@@ -1029,6 +1071,7 @@ class ModuleLinker {
     const [{ entry, undeclared }, out, names, live] = [this.graph, this.#out, this.#names, this.#live];
     const [ending, tables] = [(live.add(entry), this.#ending()), this.#tables()];
     this.#editAll();
+    this.#markNamespaces();
     const makes = new Map(this.#files.map(file => [file, this.#make(file)]));
     const linkOf = (file: File) => [...(this.#links.get(file) ?? [])].join("\n");
     const isWrapped = (file: File) => file.format === "esm" && live.has(file) && !this.#flat.has(file);

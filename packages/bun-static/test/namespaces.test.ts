@@ -1,0 +1,319 @@
+// What a package sees of a namespace that it is given.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const TIME = 180_000;
+
+async function run(cwd: string, ...cmd: string[]) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  await using proc = Bun.spawn({ cmd, cwd, stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+const PACKAGES = {
+  esm: "export const db = { port: 1 }, token = undefined; export let count = 0; export const bump = () => ++count;",
+  cjs: "exports.db = { port: 1 }; exports.token = undefined;",
+  transpiled: `Object.defineProperty(exports, "__esModule", { value: true }); var cjs_1 = require("cjs");
+    Object.defineProperty(exports, "db", { enumerable: true, get: function () { return cjs_1.db; } });`,
+  named: 'export { db } from "cjs";',
+  star: 'export * from "cjs"; export const a = 1;',
+  outer: 'export * as inner from "named";',
+  required: 'exports.get = () => require("esm");',
+};
+const directoryFor = (main: string, packages: Record<string, string>) =>
+  tempDir("static-namespaces", {
+    ...Object.fromEntries(
+      Object.entries({ ...PACKAGES, ...packages }).map(([name, text]) => [`node_modules/${name}/index.js`, text]),
+    ),
+    "node_modules/data/index.json": '{ "db": { "port": 1 } }',
+    "own.js": "export const own = 1;",
+    "main.js": main,
+  });
+async function agrees(main: string, packages: Record<string, string>, flags: string[] = []) {
+  using dir = directoryFor(main, packages);
+  const build = await run(
+    dir,
+    bunExe(),
+    join(import.meta.dir, "../cli.ts"),
+    "main.js",
+    "-o",
+    "program",
+    "--check",
+    ...flags,
+  );
+  expect(build).toMatchObject({ exitCode: 0 });
+  const [actual, expected] = [
+    await run(dir, "env", "BUN_STATIC_STATS=1", "./program"),
+    await run(dir, bunExe(), "main.js"),
+  ];
+  expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(actual).toMatchObject({ stdout: expected.stdout, exitCode: 0 });
+  return {
+    isClosed: !/are dynamic|in parts/.test(build.stdout),
+    hasEngine: actual.stderr.includes("starting the engine"),
+  };
+}
+
+const looking = (questions: string[], head = "") => ({
+  look: `${head} const show = d => [Object.keys(d), typeof d.value, d.writable, d.enumerable, d.configurable].join();
+  export function look(ns, key) {
+    let text = "";
+    ${questions.map((code, n) => `try { text += "\\n${n} " + (${code}); } catch (e) { text += "\\n${n} " + e.message; }`).join("\n")}
+    return text;
+  }`,
+});
+const READS = [
+  "show(Object.getOwnPropertyDescriptor(ns, key))",
+  "show(Reflect.getOwnPropertyDescriptor(ns, key))",
+  "show(Object.getOwnPropertyDescriptors(ns)[key])",
+  "show(Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag))",
+  "Object.getOwnPropertyDescriptor(ns, key).value === ns[key]",
+  "Function.prototype.toString.call(Object.defineProperty)",
+];
+const CHANGES = [
+  ...["", "value: ns[key], writable: true", "value: 5", "writable: false", "enumerable: false", "configurable: true"],
+  "get() {}",
+].map(fields => `!Object.defineProperty(ns, key, { ${fields} })`);
+const VM = 'import { runInNewContext as inEngine } from "node:vm";';
+const IN_ENGINE = [
+  "JSON.stringify(Object.getOwnPropertyDescriptor(ns, key))",
+  "[5, ns[key]].map(value => Reflect.defineProperty(ns, key, { value })).join()",
+  "[Object.isExtensible(ns) && 0, Reflect.set(ns, key, 5), ns[key].port, new Proxy(ns, { get: () => 7 })[key]].slice(1).join()",
+].map(code => `inEngine("/* bun:jsc */ ${code}", { ns, key })`);
+const OTHERS = [
+  "ns[key] = 5",
+  "[Reflect.set(ns, key, ns[key]), Reflect.set({}, key, 5, ns)]",
+  "typeof Object.prototype.__lookupGetter__.call(ns, key)",
+  "show(Object.getOwnPropertyDescriptor(new Proxy(ns, {}), key))",
+  "show(Object.getOwnPropertyDescriptor(new Proxy(ns, { getOwnPropertyDescriptor: Reflect.getOwnPropertyDescriptor }), key))",
+  "[new Proxy(ns, { get: () => 7 })[key], new Proxy(ns, { set: () => true })[key] = 7]",
+  // A copy does not have the mark.
+  "show(Object.getOwnPropertyDescriptor(Object.freeze({ ...ns }), key))",
+  "show(Object.getOwnPropertyDescriptor(Object.freeze(Object.assign({}, ns)), key))",
+];
+const COPY = "export const copy = ns => Object.defineProperties({}, Object.getOwnPropertyDescriptors(ns));";
+const BABEL = `export function wildcard(ns) {
+  if (ns.__esModule) return ns;
+  const copy = {};
+  for (const key in ns) {
+    const d = Object.getOwnPropertyDescriptor(ns, key);
+    d.get || d.set ? Object.defineProperty(copy, key, d) : (copy[key] = ns[key]);
+  }
+  return copy;
+}`;
+const OPEN = ["--without", "closed,parts"];
+const PARTS = ["--without", "inference"];
+const SEALED = ["--sealed", ...PARTS];
+const WITH_LINKER = 'export * from "./own.js";';
+const FORMS = [
+  ["in a bundle", ""],
+  ["with the linker", WITH_LINKER],
+];
+
+describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are data %s", (_, head) => {
+  const start = `${head} import { look } from "look"; import * as ns from "esm";`;
+  test(
+    "in a closed program and its build",
+    async () => {
+      const main = `${start} const early = look(ns, "db") + look(ns, "token");
+      console.log(early, process.argv.length && look(ns, "db") + look(ns, "token"));`;
+      expect(await agrees(main, looking(READS))).toEqual({ isClosed: true, hasEngine: false });
+    },
+    TIME,
+  );
+  test(
+    "where a closed program makes it at run time",
+    async () => {
+      const main = `${head} import { look } from "look"; const ns = await import("cjs"); console.log(look(ns, "db"), look(ns, "token"));`;
+      expect(await agrees(main, looking([...READS, ...CHANGES]))).toMatchObject({ isClosed: true });
+    },
+    TIME,
+  );
+  test(
+    "where the build would change one",
+    async () => {
+      const main = `${start} const text = look(ns, "db"); console.log(text);`;
+      const all = "!Object.defineProperties(ns, Object.getOwnPropertyDescriptors(ns))";
+      expect(await agrees(main, looking([...CHANGES, all]))).toMatchObject({ isClosed: true });
+    },
+    TIME,
+  );
+  test(
+    "for the engine of a closed program",
+    async () => {
+      const main = `${start} console.log(process.argv.length && look(ns, "db"));`;
+      const look = looking([READS[0], "inspect(ns, { customInspect: false })"], 'import { inspect } from "node:util";');
+      expect(await agrees(main, look)).toEqual({ isClosed: true, hasEngine: true });
+    },
+    TIME,
+  );
+  test.each([[OPEN], [PARTS], [SEALED]])(
+    "with %p",
+    async flags => {
+      const main = `${start} import * as cjs from "cjs"; import * as transpiled from "transpiled"; import * as star from "star";
+      import { inner } from "outer"; import * as data from "data/index.json"; import { get } from "required";
+      for (const one of [ns, cjs, transpiled, star, inner, data, get()]) console.log(process.argv.length && look(one, "db"));`;
+      await agrees(main, looking([...READS, ...CHANGES, ...OTHERS, ...IN_ENGINE], VM), flags);
+    },
+    TIME,
+  );
+  test(
+    "for the solver",
+    async () => {
+      const main = `${start} let sum = 0; for (let n = 0; n < 500 * process.argv.length; n++) sum += look(ns); console.log(sum, ns.db.port);`;
+      const look = `export function look(ns) {
+      Object.getOwnPropertyDescriptor(ns, "db").value.port = "text";
+      return Object.getOwnPropertyDescriptors(ns).bump.value() + Object.getOwnPropertyDescriptor(ns, "count").value;
+    }`;
+      await agrees(main, { look }, SEALED);
+    },
+    TIME,
+  );
+  test(
+    "however it is passed on",
+    async () => {
+      const ways = [
+        'look(await import("@"));',
+        'await import("@").then(look);',
+        'await import("@").catch(() => {}).then(found => look(found));',
+        'await (async () => { const found = await import("@"); look({ found }.found); })();',
+        'let later; await (async () => void (later ??= await import("@")))(); look(later);',
+        'const load = () => import("@"); look(await load());',
+        'const promise = import("@"); await promise.then(look);',
+        'import * as whole from "@"; const other = process.argv.length ? whole : null; look(other);',
+        'import * as fallback from "@"; ((given = fallback) => look(given))();',
+        'import { held } from "holder"; look(held);',
+        'import * as onlyStar from "only-star"; look(onlyStar);',
+      ];
+      await agrees(
+        `${head} import { look } from "look"; ${ways.map((way, n) => way.replace("@", `m${n}`)).join("\n")}`,
+        {
+          ...Object.fromEntries(ways.map((_, n) => [`m${n}`, PACKAGES.esm])),
+          "holder": 'import * as ns from "esm"; export const held = ns;',
+          "only-star": 'export * from "cjs";',
+          "look":
+            'let n = 0; export const look = ns => console.log(n++, Object.getOwnPropertyDescriptor(ns, "db").value?.port);',
+        },
+        PARTS,
+      );
+    },
+    TIME,
+  );
+});
+
+describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
+  test.each(FORMS)(
+    "starts no engine for the members of built-in modules %s",
+    async (_, head) => {
+      const main = `${head} import * as net from "node:net"; import * as vm from "node:vm"; import * as zlib from "node:zlib";
+      import * as named from "named"; import * as forwarded from "forwarded"; import { copy, wildcard } from "look";
+      for (const ns of [net, vm, zlib, ${head ? "" : "named, forwarded"}]) (copy(ns), wildcard(ns));
+      console.log(copy(named).own = 2);`;
+      const named = 'export { BlockList } from "node:net"; export * from "node:zlib"; export const own = 1;';
+      const packages = { look: COPY + BABEL, named, forwarded: 'module.exports = require("node:zlib");' };
+      expect(await agrees(main, packages, PARTS)).toMatchObject({ hasEngine: false });
+    },
+    TIME,
+  );
+  test(
+    "lets a closed program set __esModule",
+    async () => {
+      const main = `import { get } from "required"; import { look } from "look";
+      console.log(look(get()), look(await import("cjs")));`;
+      const look =
+        'export const look = o => ((o.__esModule = true), Object.getOwnPropertyDescriptor(o, "db").writable);';
+      expect(await agrees(main, { look })).toMatchObject({ isClosed: true });
+    },
+    TIME,
+  );
+  test(
+    "leaves room for a symbol on one that is required",
+    async () => {
+      const look = `export function look(o, key = Symbol()) {
+      o.__esModule = true;
+      Object.defineProperty(o, key, { value: 1, enumerable: true });
+      return [o[key], Object.isExtensible(o), ...[key, "db"].map(k => Object.getOwnPropertyDescriptor(o, k).writable)].join();
+    }`;
+      await agrees(
+        'import { get } from "required"; import { look } from "look"; console.log(look(get()));',
+        { look },
+        PARTS,
+      );
+    },
+    TIME,
+  );
+  describe.each([[[]], [PARTS]])("with %p", flags => {
+    test(
+      "lets a copy in a cycle get what comes later",
+      async () => {
+        await agrees(
+          'import "barrel"; import { seen } from "member"; console.log(seen.data.db.port, seen.all.db.port, seen.db.port, seen.f = 2);',
+          {
+            look: COPY,
+            barrel: `import "member"; export { default as data } from "data/index.json"; export * as all from "cjs";
+          export { db } from "cjs"; export function f() {}`,
+            member: 'import * as ns from "barrel"; import { copy } from "look"; export const seen = copy(ns);',
+          },
+          flags,
+        );
+      },
+      TIME,
+    );
+    test(
+      "keeps the variables of a required module live for Babel's helper",
+      async () => {
+        const main = `import * as ns from "esm"; import { get } from "required"; import { copy, wildcard } from "look";
+        get(); const seen = wildcard(ns); ns.bump(); console.log(seen.count, copy(ns).db = 2);`;
+        await agrees(main, { look: COPY + BABEL }, flags);
+      },
+      TIME,
+    );
+    test(
+      "runs no getter of a CommonJS file again",
+      async () => {
+        const main = `import * as lazy from "lazy"; import * as named from "named"; import * as star from "star";
+        import * as transpiled from "transpiled"; import { copy } from "look";
+        for (const ns of [lazy, lazy, named, named, star, star, transpiled, transpiled]) copy(ns);
+        console.log(lazy.count() <= 2, copy(lazy).count = 2);`;
+        await agrees(
+          main,
+          {
+            look: COPY,
+            lazy: "let n = 0; module.exports = { get db() { return ++n; }, get missing() { throw new Error(); }, count: () => n };",
+            ...Object.fromEntries(
+              (["named", "star", "transpiled"] as const).map(name => [name, PACKAGES[name].replace('"cjs"', '"lazy"')]),
+            ),
+          },
+          flags,
+        );
+      },
+      TIME,
+    );
+  });
+  test.each(FORMS)(
+    "is only for one that is passed on in a program that could tell, %s",
+    async (_, head) => {
+      async function isMarked(use: string, look = COPY) {
+        using dir = directoryFor(
+          `${head} import * as ns from "esm"; import { copy } from "look"; console.log(copy({})); ${use}`,
+          { look },
+        );
+        const script = `const { flatten } = await import(${JSON.stringify(join(import.meta.dir, "../src/bundle.ts"))});
+        console.log((await flatten("main.js", true, {}, {})).source.includes("markNamespace"));`;
+        const { stdout, stderr } = await run(dir, bunExe(), "-e", script);
+        return stdout.trim() || stderr;
+      }
+      const reads = `console.log(ns[process.argv[2]], Object.keys(ns), { ...ns }); const { db } = await import("cjs");
+      const named = await import("named"); import("star").then(m => m.a + named.db + db);`;
+      expect([
+        await isMarked("console.log(copy(ns));"),
+        await isMarked("console.log(copy(ns));", "export const copy = o => ({ ...o });"),
+        await isMarked(reads),
+      ]).toEqual(["true", "false", "false"]);
+    },
+    TIME,
+  );
+});

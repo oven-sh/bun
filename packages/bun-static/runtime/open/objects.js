@@ -185,10 +185,18 @@ function describe(subject, name) {
     return found && completed(toDescriptor(found));
   }
   if (flags < 0) return;
+  if (hasMarks && isExport(o, key, flags)) {
+    const own = describeExport(o, key, flags);
+    if (own) return own;
+  }
   const [enumerable, configurable] = [!(flags & UNLISTED), !(flags & PERMANENT)];
   return flags & ACCESSOR
     ? { get: value[0], set: value[1], enumerable, configurable }
     : { value, writable: !(flags & READ_ONLY), enumerable, configurable };
+}
+function describeExport(o, key, flags) {
+  "use shared";
+  return exportOf(objectOnly(o), propertyKey(key), !!(flags & ACCESSOR));
 }
 const isAccessor = d => $hasOwn(d, "get") || $hasOwn(d, "set");
 const isData = d => $hasOwn(d, "value") || $hasOwn(d, "writable");
@@ -258,6 +266,10 @@ function defineOwn(o, key, d) {
       return "Attempting to define numeric property on array with non-writable length property.";
     if ($state(o) & CLOSED) return CLOSED_TEXT;
   } else if (old & PERMANENT) {
+    if (hasMarks && isExport(o, key, old)) {
+      const own = describeExport(o, key, old);
+      if (own) return refusedExport(d, own.value);
+    }
     const refusal = old & ACCESSOR ? refusedChange(old, d, undefined, was[0], was[1]) : refusedChange(old, d, was);
     if (refusal) return refusal;
   }

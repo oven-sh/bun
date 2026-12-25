@@ -94,7 +94,7 @@ enum : Key {
   SOME_ELEMENT = 1, SOME_KEY, COPIED, ALL_ELEMENTS, ALL_KEYS,
   FIRST_INDEX,
   // These are no properties. The contents are those of a collection, a promise or an iterator.
-  CONTENTS = FIRST_INDEX + INDEXES, MAP_KEYS, RETURNED, SENT, AWAITED, ITERATED, CONVERTED, SERIALIZED, IRREGULAR, ELEMENTS, HOOKED, CONSULTED,
+  CONTENTS = FIRST_INDEX + INDEXES, MAP_KEYS, RETURNED, SENT, AWAITED, ITERATED, CONVERTED, SERIALIZED, IRREGULAR, ELEMENTS, HOOKED, CONSULTED, IS_NAMESPACE,
   FIRST_NAME,
 };
 // The first letter of its text is "." for a string, "@" for a symbol, or that of a Link.

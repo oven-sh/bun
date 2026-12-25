@@ -43,6 +43,8 @@ static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
   if (n < 0) return op == FLAGS_OP ? JSC::jsNumber(-1) : (PART(Inherited)->putDirectIndex(BRIDGE.realm, 0, JSC::jsNull()), PART(Inherited));
   u32 flags = PROPERTIES(SHAPE(b))[n].flags;
   if (flags >= ACCESSOR || SLOT(b, n) == HOLE) return {};
+  // It may be an export of a namespace, which does not inherit from Object.prototype.
+  if (op == FLAGS_OP && flags == (READ_ONLY | PERMANENT) && b->proto != REALM->object && (!b->proto || !body_of(R_P(b->proto))->proto)) return {};
   return op == FLAGS_OP ? JSC::jsNumber(flags) : known_value(SLOT(b, n));
 }
 // In place of the trap "get", or of a request for the flags. Undefined stands for the "length" of an array.

@@ -794,10 +794,17 @@ template<B is_method> static V has_own(SIX) {
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
 SHORTCUT(prepare_private) { NEED(is_tagged(a, OBJECT_TAG, OBJECT_TAG) && b == boolean(false)); return 0; }
+// The prelude describes the exports of a namespace that the loader has marked. See src/namespaces.ts.
+INLINE B may_be_export(V o, i64 flags) { return UNLIKELY((flags & (UNLISTED | PERMANENT)) == PERMANENT) && shape_find(shape_of(V_P(o)), parts.export_rules_key) >= 0; }
 SHORTCUT(lookup_getter) {
   NEED(is_plain_name(a) && !may_be_unseen(a));
   for (V o = self; is_record(o) && !is_packed(V_P(o)); o = BODY(o)->proto)
-    if (i64 n = shape_find(SHAPE(BODY(o)), a); n >= 0) return PROPERTIES(SHAPE(BODY(o)))[n].flags & ACCESSOR ? +ELEMENT(FIELD(o, n), 0) : 0;
+    if (i64 n = shape_find(SHAPE(BODY(o)), a); n >= 0) {
+      u32 flags = PROPERTIES(SHAPE(BODY(o)))[n].flags;
+      if (!(flags & ACCESSOR)) return 0;
+      NEED(!may_be_export(o, flags));
+      return ELEMENT(FIELD(o, n), 0);
+    }
   SLOWLY;
 }
 // Other built-ins may stand for objects of the engine's. See "isInstance" in runtime/open/objects.js.

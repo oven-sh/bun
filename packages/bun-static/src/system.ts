@@ -18,6 +18,7 @@ import {
   TESTS_FOR_WORKER,
   TWINS,
 } from "./library";
+import { COPIERS } from "./namespaces";
 import type { PartOptions } from "./parts/front";
 import type { Precompiled } from "./parts/precompiled";
 import { symbolsIn } from "./parts/symbols";
@@ -117,16 +118,7 @@ function fromBun(id: string, patches: Patch[]) {
     .replace(/\$(?=(Promise|Object|Map|Set|Array|Buffer)\b)/g, "");
 }
 
-/** What follows it in those helpers of TypeScript, Rollup, esbuild and Rolldown that copy a module. The last two have it in a variable. */
-const COPIERS = [
-  /(?=\([\w$]+, [\w$]+\);\s*(?:if )?\(![\w$]+ \|\| \("get" in [\w$]+ \? ![\w$]+\.__esModule)/,
-  /(?=\([\w$]+, [\w$]+\);\s*Object\.defineProperty\([\w$]+, [\w$]+, [\w$]+\.get \? [\w$]+ : \{)/,
-  /(?=[;,])(?<=([\w$]+) = [\w.]+)(?=[^]{0,3000}?get: \(.{0,80},\s+enumerable: !\([\w$]+ = \1\()/,
-];
-const COPIES_EXPORT = new RegExp(
-  `\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS.map(after => after.source).join("|")})`,
-  "g",
-);
+const COPIES_EXPORT = new RegExp(`\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS})`, "g");
 /** With `cuts`, nothing of the program moves. */
 export function withSystemLibrary(program: string, system: SystemLibrary, cuts?: number[]) {
   const helper = `${SYSTEM_PREFIX}describeExport`;
